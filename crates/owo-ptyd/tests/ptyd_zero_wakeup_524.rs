@@ -15,9 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    recv_stream_fd, ClientIdentity, CtlClient, Envelope, EventReactor, HelloParams, PeerRole,
-    PollEvent, StreamFdKind, StreamOpenResult, WakePipe, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-    PROTOCOL_NAME, PROTOCOL_VERSION,
+    recv_stream_fd, ClientIdentity, CtlClient, EventReactor, HelloParams, PeerRole, PollEvent,
+    StreamFdKind, StreamOpenResult, WakePipe, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, PROTOCOL_NAME,
+    PROTOCOL_VERSION,
 };
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService, SERVICE_ID};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
@@ -193,13 +193,14 @@ fn ptyd_control_loop_zero_idle_wakeups_and_immediate_async_wakes() -> TestResult
     assert_eq!(tag_n, 4);
     assert_eq!(u32::from_be_bytes(tag), open_res.stream_id);
 
-    // Trigger PTY output + OSC 2 title over the viewer socket, then close viewer -> wakes log/telemetry/close.
+    // Snapshot wakeup count BEFORE triggering PTY output + viewer close so the assertion never
+    // races with fast async wake delivery.
+    let w_before_close = daemon.reactor_wakeups();
     let mut viewer_stream = std::os::unix::net::UnixStream::from(viewer_fd);
     viewer_stream.write_all(b"\x1b]2;ZeroWakeTitle\x07hello\n")?;
     drop(viewer_stream);
 
     // Wait briefly for close_rx + telemetry_rx wakeups to be processed, then verify idle again.
-    let w_before_close = daemon.reactor_wakeups();
     wait_until(Duration::from_secs(2), || daemon.reactor_wakeups() > w_before_close)?;
     thread::sleep(Duration::from_millis(320));
     let w4 = daemon.reactor_wakeups();
@@ -227,8 +228,6 @@ fn ptyd_control_loop_zero_idle_wakeups_and_immediate_async_wakes() -> TestResult
     assert!(exit_pipe.drain(), "exit_pipe must carry wake byte from ExitNotifier");
     let _ = exit_reactor.deregister(exit_pipe.read_fd());
 
-    // Sanity check clean hub stop without leftover unread frames.
-    let _ = Envelope::Ping { ts_ms: 0 };
     drop(ctl_io);
     hub_server.stop();
     Ok(())

@@ -8,7 +8,7 @@
 //! - Publishes immutable read-only projections to `owod` `StateTable` (`state.publish`) without
 //!   ever dropping an RPC reply on transient state-publish failures.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -120,6 +120,7 @@ pub struct AuthDaemon<K: KeychainBackend> {
     next_odd_id: u64,
     pending_config_gets: HashMap<u64, ConfigSyncKey>,
     pending_handoff_calls: HashSet<u64>,
+    pending_inbound: VecDeque<Envelope>,
     last_session_wakeups: u64,
 }
 
@@ -209,6 +210,13 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         let outcome = loop {
             if shutdown.load(Ordering::Acquire) {
                 break Ok(SessionExit::Shutdown);
+            }
+            if let Some(envelope) = self.pending_inbound.pop_front() {
+                match self.handle_envelope(envelope) {
+                    Ok(Some(exit)) => break Ok(exit),
+                    Ok(None) => continue,
+                    Err(err) => break Err(err),
+                }
             }
             // Indefinite wait when a live wake FD is supplied (`0 Hz` idle); bounded fallback only
             // for legacy `&AtomicBool`-only test harnesses (or if the wake pipe write end closed).
@@ -382,6 +390,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         if let Err(err) = sync_config_from_hub(&mut client, &mut service) {
             return Err(Box::new((service, err)));
         }
+        let mut buffered = Vec::new();
         let sub = EventSubscribeParams {
             topics: vec!["config.changed".to_owned()],
             since_seq: None,
@@ -392,7 +401,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             Ok(m) => m,
             Err(err) => return Err(Box::new((service, err))),
         };
-        if let Err(err) = client.call("events.subscribe", sub_map) {
+        if let Err(err) = client.call_buffering("events.subscribe", sub_map, &mut buffered) {
             return Err(Box::new((service, AuthError::Ctl(err))));
         }
         let abilities = match auth_ability_manifest() {
@@ -412,7 +421,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             Ok(m) => m,
             Err(err) => return Err(Box::new((service, err))),
         };
-        if let Err(err) = client.call("service.register", reg_map) {
+        if let Err(err) = client.call_buffering("service.register", reg_map, &mut buffered) {
             return Err(Box::new((service, AuthError::Ctl(err))));
         }
         let max_frame_bytes = client.max_frame_bytes();
@@ -430,6 +439,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             next_odd_id,
             pending_config_gets: HashMap::new(),
             pending_handoff_calls: HashSet::new(),
+            pending_inbound: VecDeque::from(buffered),
             last_session_wakeups: 0,
         };
         if let Err(err) = daemon.publish_state_snapshots() {

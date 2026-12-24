@@ -15,7 +15,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
     BackoffConfig, Clock, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventReactor,
@@ -130,6 +130,7 @@ impl Reactor {
             WaitTimeout::Indefinite => None,
             WaitTimeout::After(dur) => Some(dur),
         };
+        let started = opt_timeout.map(|_| Instant::now());
         let n = self.inner.wait(&mut self.events, opt_timeout)?;
         if n == 0 {
             if self.wake_pipe.drain() {
@@ -138,8 +139,12 @@ impl Reactor {
                     ..ReactorReady::default()
                 });
             }
+            let timed_out = matches!(
+                (opt_timeout, started),
+                (Some(dur), Some(t0)) if t0.elapsed() >= dur
+            );
             return Ok(ReactorReady {
-                timed_out: opt_timeout.is_some(),
+                timed_out,
                 ..ReactorReady::default()
             });
         }
@@ -260,7 +265,7 @@ pub struct StatsDaemon<M: MetricsSampler> {
     engine: StatsEngine,
     sampler: M,
     clock: Arc<dyn Clock + Send + Sync>,
-    // Declare `reactor` before `stream` so `kq_fd` drops before closing the socket fd.
+    // Declare `reactor` before `stream` so `reactor` deregisters and drops before closing `stream`.
     reactor: Reactor,
     stream: UnixStream,
     max_frame_bytes: usize,

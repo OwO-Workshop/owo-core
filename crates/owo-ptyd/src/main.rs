@@ -19,14 +19,14 @@ static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
-    wake_raw_fd(SIGNAL_WAKE_FD.load(Ordering::Acquire));
+    wake_raw_fd(SIGNAL_WAKE_FD.load(Ordering::SeqCst));
 }
 
 struct SignalWakeResetGuard;
 
 impl Drop for SignalWakeResetGuard {
     fn drop(&mut self) {
-        SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+        SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
     }
 }
 
@@ -108,9 +108,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
 }
 
 fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe),
-    // and ignoring `SIGHUP` prevents `owod` or terminal-parent restarts from killing live PTYs
-    // (child PTYs restore `SIGHUP` to `SIG_DFL` inside `pre_exec`).
+    // SAFETY: `handle_termination_signal` only performs lock-free `SeqCst` atomic ops and an
+    // async-signal-safe 1-byte `write(2)` via `wake_raw_fd` (preserving `errno`), while
+    // `SignalWakeResetGuard` clears `SIGNAL_WAKE_FD` before the wake pipe closes; ignoring
+    // `SIGHUP` prevents `owod` or terminal-parent restarts from killing live PTYs (child PTYs
+    // restore `SIGHUP` to `SIG_DFL` inside `pre_exec`).
     unsafe {
         let _ = libc::signal(libc::SIGHUP, libc::SIG_IGN);
         let _ = libc::signal(
@@ -157,9 +159,9 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
     reactor
         .register_read(wake_pipe.read_fd(), TOK_WAKE)
         .map_err(|err| format!("register wake pipe: {err}"))?;
-    SIGNAL_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::Release);
+    SIGNAL_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::SeqCst);
     let _wake_reset = SignalWakeResetGuard;
-    if STOP_REQUESTED.load(Ordering::Acquire) {
+    if STOP_REQUESTED.load(Ordering::SeqCst) {
         let _ = wake_pipe.wake();
     }
 

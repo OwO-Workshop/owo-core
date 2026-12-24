@@ -1764,17 +1764,19 @@ impl PtydService {
         Ok(())
     }
 
-    fn take_log_receiver_for_daemon(&mut self) -> Receiver<PtyLogChunk> {
+    fn take_log_receiver_for_daemon(&mut self) -> Result<Receiver<PtyLogChunk>, PtydError> {
         let (_tx, empty_rx) = mpsc::sync_channel(1);
         let prev = std::mem::replace(&mut self.log_rx, Arc::new(Mutex::new(empty_rx)));
         match Arc::try_unwrap(prev) {
-            Ok(mutex) => match mutex.into_inner() {
+            Ok(mutex) => Ok(match mutex.into_inner() {
                 Ok(rx) => rx,
                 Err(poisoned) => poisoned.into_inner(),
-            },
-            Err(_) => {
-                let (_tx2, rx2) = mpsc::sync_channel(1);
-                rx2
+            }),
+            Err(shared) => {
+                self.log_rx = shared;
+                Err(PtydError::InvalidParams(
+                    "cannot start PtydDaemon while log_receiver() handle is still held".into(),
+                ))
             }
         }
     }
@@ -3037,14 +3039,13 @@ impl PtydService {
         Ok(updated)
     }
 
-    fn flush_dirty_sizes_if_due(&mut self, now: Instant, idle_tick: bool) -> Result<usize, PtydError> {
+    fn flush_dirty_sizes_if_due(&mut self, now: Instant) -> Result<usize, PtydError> {
         if self.dirty_sizes.is_empty() {
             return Ok(0);
         }
-        let quiescent = idle_tick
-            && self
-                .dirty_sizes_last_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_DEBOUNCE);
+        let quiescent = self
+            .dirty_sizes_last_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_DEBOUNCE);
         let max_aged = self
             .dirty_sizes_first_at
             .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_MAX_DELAY);
@@ -4747,17 +4748,19 @@ fn spawn_wake_relay<T: Send + 'static>(
     thread_name: &str,
     rx: Receiver<T>,
     queue: Arc<Mutex<VecDeque<T>>>,
-    max_len: usize,
+    max_len: Option<usize>,
     waker: ControlWakerSlot,
 ) -> Result<JoinHandle<()>, PtydError> {
-    let cap = max_len.max(1);
+    let cap = max_len.map(|n| n.max(1));
     thread::Builder::new()
         .name(thread_name.to_owned())
         .spawn(move || {
             while let Ok(item) = rx.recv() {
                 if let Ok(mut guard) = queue.lock() {
-                    if guard.len() >= cap {
-                        let _ = guard.pop_front();
+                    if let Some(limit) = cap {
+                        if guard.len() >= limit {
+                            let _ = guard.pop_front();
+                        }
                     }
                     guard.push_back(item);
                 }
@@ -4770,8 +4773,7 @@ fn spawn_wake_relay<T: Send + 'static>(
         })
 }
 
-struct DaemonLoopCtx {
-    socket_path: PathBuf,
+struct ControlLoopState {
     service: Arc<Mutex<PtydService>>,
     log_queue: Arc<Mutex<VecDeque<PtyLogChunk>>>,
     close_tx: Sender<u32>,
@@ -4779,13 +4781,21 @@ struct DaemonLoopCtx {
     next_close_token: Arc<AtomicU32>,
     control_waker: ControlWakerSlot,
     shutdown: Arc<AtomicBool>,
+    reactor_wakeups: Arc<AtomicU64>,
+    // Persisted across hub reconnects so an in-flight helper turn continues publishing approval
+    // updates after `owod` restarts.
+    active_helper_deadlines: HashMap<u64, Instant>,
+}
+
+struct DaemonLoopCtx {
+    socket_path: PathBuf,
+    control: ControlLoopState,
     exited: Arc<AtomicBool>,
     exit_waker: Option<WakePipeWaker>,
     connected: Arc<AtomicBool>,
     halted: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
     registrations: Arc<AtomicU64>,
-    reactor_wakeups: Arc<AtomicU64>,
 }
 
 /// Independent LaunchAgent daemon host connecting outbound-only to `owod.sock`, surviving
@@ -4830,7 +4840,7 @@ impl PtydDaemon {
                 Arc::new(OwodAuthRefResolver::new(socket_path.clone()));
         }
         let queue_cap = service.config.log_queue_capacity.max(1);
-        let raw_log_rx = service.take_log_receiver_for_daemon();
+        let raw_log_rx = service.take_log_receiver_for_daemon()?;
         let raw_telemetry_rx = service.take_telemetry_receiver_for_daemon();
         let telemetry_queue = Arc::clone(&service.telemetry_queue);
         let log_queue = Arc::new(Mutex::new(VecDeque::new()));
@@ -4854,7 +4864,7 @@ impl PtydDaemon {
                 "owo-ptyd-log-wake",
                 raw_log_rx,
                 Arc::clone(&log_queue),
-                queue_cap,
+                Some(queue_cap),
                 control_waker.clone(),
             )?);
             if let Some(tel_rx) = raw_telemetry_rx {
@@ -4862,7 +4872,7 @@ impl PtydDaemon {
                     "owo-ptyd-tel-wake",
                     tel_rx,
                     telemetry_queue,
-                    queue_cap.max(256),
+                    Some(queue_cap.max(256)),
                     control_waker.clone(),
                 )?);
             }
@@ -4870,26 +4880,29 @@ impl PtydDaemon {
                 "owo-ptyd-close-wake",
                 raw_close_rx,
                 Arc::clone(&close_queue),
-                1024,
+                None,
                 control_waker.clone(),
             )?);
 
             let ctx = DaemonLoopCtx {
                 socket_path,
-                service: Arc::clone(&service),
-                log_queue,
-                close_tx,
-                close_queue,
-                next_close_token,
-                control_waker: control_waker.clone(),
-                shutdown: Arc::clone(&shutdown),
+                control: ControlLoopState {
+                    service: Arc::clone(&service),
+                    log_queue,
+                    close_tx,
+                    close_queue,
+                    next_close_token,
+                    control_waker: control_waker.clone(),
+                    shutdown: Arc::clone(&shutdown),
+                    reactor_wakeups: Arc::clone(&reactor_wakeups),
+                    active_helper_deadlines: HashMap::new(),
+                },
                 exited: Arc::clone(&exited),
                 exit_waker,
                 connected: Arc::clone(&connected),
                 halted: Arc::clone(&halted),
                 last_error: Arc::clone(&last_error),
                 registrations: Arc::clone(&registrations),
-                reactor_wakeups: Arc::clone(&reactor_wakeups),
             };
             thread::Builder::new()
                 .name("owo-ptyd-host".to_owned())
@@ -5018,20 +5031,13 @@ impl Drop for PtydDaemon {
 fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
     let DaemonLoopCtx {
         socket_path,
-        service,
-        log_queue,
-        close_tx,
-        close_queue,
-        next_close_token,
-        control_waker,
-        shutdown,
+        mut control,
         exited,
         exit_waker,
         connected,
         halted,
         last_error,
         registrations,
-        reactor_wakeups,
     } = ctx;
     let _exit_notifier = ExitNotifier { exited, exit_waker };
 
@@ -5041,6 +5047,8 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
     )
     .with_socket_path(&socket_path);
     let mut last_logged_err: Option<String> = None;
+    let shutdown = Arc::clone(&control.shutdown);
+    let service = Arc::clone(&control.service);
 
     let exit = runner.run(
         &shutdown,
@@ -5065,18 +5073,7 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
             }
         },
         |(mut stream, buffered)| {
-            let outcome = serve_control_loop(
-                &mut stream,
-                buffered,
-                &service,
-                &log_queue,
-                &close_tx,
-                &close_queue,
-                &next_close_token,
-                &control_waker,
-                &shutdown,
-                &reactor_wakeups,
-            );
+            let outcome = serve_control_loop(&mut stream, buffered, &mut control);
             connected.store(false, Ordering::Release);
             drop(stream);
             if let Ok(mut guard) = service.lock() {
@@ -5205,18 +5202,10 @@ fn connect_and_register(
 /// `lifecycle.quit`, and `hub.draining` frames from `owod` without ever touching or killing
 /// live PTYs on disconnect, while draining queued semantic PTY events and `stream.close` notices
 /// on a persistent zero-wakeup [`EventReactor`].
-#[allow(clippy::too_many_arguments)]
 fn serve_control_loop(
     stream: &mut UnixStream,
     mut buffered: VecDeque<Envelope>,
-    service: &Arc<Mutex<PtydService>>,
-    log_queue: &Arc<Mutex<VecDeque<PtyLogChunk>>>,
-    close_tx: &Sender<u32>,
-    close_queue: &Arc<Mutex<VecDeque<u32>>>,
-    next_close_token: &AtomicU32,
-    control_waker: &ControlWakerSlot,
-    shutdown: &AtomicBool,
-    reactor_wakeups: &AtomicU64,
+    state: &mut ControlLoopState,
 ) -> SessionExit {
     const TOK_STREAM: usize = 1;
     const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -5229,35 +5218,34 @@ fn serve_control_loop(
     if let Err(err) = reactor.register_read(raw_fd, TOK_STREAM) {
         return SessionExit::Error(err);
     }
-    control_waker.set(Some(reactor.waker()));
-    let _waker_guard = ControlWakerGuard(control_waker);
+    state.control_waker.set(Some(reactor.waker()));
+    let _waker_guard = ControlWakerGuard(&state.control_waker);
 
     // Discard any stale viewer-close tokens from prior hub connections before this session begins.
-    if let Ok(mut queue) = close_queue.lock() {
+    if let Ok(mut queue) = state.close_queue.lock() {
         queue.clear();
     }
 
     let mut active_streams: HashMap<u32, u32> = HashMap::new();
-    let mut active_helper_deadlines: HashMap<u64, Instant> = HashMap::new();
     let mut events: Vec<PollEvent> = Vec::with_capacity(8);
 
     let outcome = loop {
-        if shutdown.load(Ordering::Acquire) {
+        if state.shutdown.load(Ordering::Acquire) {
             break SessionExit::Shutdown;
         }
         let (close_ok, has_more_closes) =
-            drain_and_emit_stream_closes(stream, close_queue, &mut active_streams);
+            drain_and_emit_stream_closes(stream, &state.close_queue, &mut active_streams);
         if !close_ok {
             break SessionExit::Disconnected;
         }
-        let (logs_ok, has_more_logs) = drain_and_emit_pty_logs(stream, log_queue);
+        let (logs_ok, has_more_logs) = drain_and_emit_pty_logs(stream, &state.log_queue);
         if !logs_ok {
             break SessionExit::Disconnected;
         }
         let mut maintenance_wait = None;
-        if let Ok(mut guard) = service.lock() {
+        if let Ok(mut guard) = state.service.lock() {
             let now = Instant::now();
-            if let Err(err) = guard.flush_dirty_sizes_if_due(now, true) {
+            if let Err(err) = guard.flush_dirty_sizes_if_due(now) {
                 eprintln!("owo-ptyd: failed to flush dirty session sizes: {err}");
             }
             guard.drain_pty_telemetry_at(now);
@@ -5266,7 +5254,7 @@ fn serve_control_loop(
             maintenance_wait = guard.next_maintenance_deadline(now);
             drop(guard);
             if publish_due {
-                publish_telemetry_bundle_notify(stream, service);
+                publish_telemetry_bundle_notify(stream, &state.service);
             }
             if let Some(updates) = approval_updates {
                 publish_helper_approval_updates_notify(stream, updates);
@@ -5275,13 +5263,15 @@ fn serve_control_loop(
         let env = if let Some(frame) = buffered.pop_front() {
             frame
         } else {
-            if shutdown.load(Ordering::Acquire) {
+            if state.shutdown.load(Ordering::Acquire) {
                 break SessionExit::Shutdown;
             }
             let now = Instant::now();
-            active_helper_deadlines.retain(|_, deadline| *deadline > now);
+            state
+                .active_helper_deadlines
+                .retain(|_, deadline| *deadline > now);
             let mut wait_timeout = maintenance_wait;
-            if !active_helper_deadlines.is_empty() {
+            if !state.active_helper_deadlines.is_empty() {
                 wait_timeout = Some(match wait_timeout {
                     Some(d) => d.min(HELPER_POLL_INTERVAL),
                     None => HELPER_POLL_INTERVAL,
@@ -5298,9 +5288,9 @@ fn serve_control_loop(
                     SessionExit::Error(err)
                 };
             }
-            reactor_wakeups.fetch_add(1, Ordering::Release);
+            state.reactor_wakeups.fetch_add(1, Ordering::Release);
 
-            if shutdown.load(Ordering::Acquire) {
+            if state.shutdown.load(Ordering::Acquire) {
                 break SessionExit::Shutdown;
             }
             let stream_ready = events
@@ -5329,14 +5319,14 @@ fn serve_control_loop(
                 };
             }
             Envelope::Notify { method, .. } if method == "lifecycle.quit" => {
-                shutdown.store(true, Ordering::Release);
+                state.shutdown.store(true, Ordering::Release);
                 break SessionExit::Shutdown;
             }
             Envelope::Notify { method, params, .. } if method == "state.delta" => {
                 if params.get("service_id").and_then(Value::as_str) == Some("auth")
                     && params.get("key").and_then(Value::as_str) == Some("permissions.local")
                 {
-                    if let Ok(mut guard) = service.lock() {
+                    if let Ok(mut guard) = state.service.lock() {
                         if params.get("removed") == Some(&Value::Bool(true)) {
                             guard.tcc_gate_mut().set_dr_stable(false);
                         } else if let Some(payload) =
@@ -5375,15 +5365,19 @@ fn serve_control_loop(
                         if n != 4 || u32::from_be_bytes(tag) != expected_stream_id {
                             break SessionExit::Disconnected;
                         }
-                        let close_token = next_close_token.fetch_add(1, Ordering::Relaxed);
+                        let mut close_token =
+                            state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                        while active_streams.contains_key(&close_token) {
+                            close_token = state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                        }
                         active_streams.insert(close_token, expected_stream_id);
-                        let attached = service.lock().ok().is_some_and(|guard| {
+                        let attached = state.service.lock().ok().is_some_and(|guard| {
                             guard
                                 .attach_stream_fd_with_close(
                                     &purpose,
                                     fd,
                                     true,
-                                    Some((close_token, close_tx.clone())),
+                                    Some((close_token, state.close_tx.clone())),
                                 )
                                 .is_ok()
                         });
@@ -5398,8 +5392,9 @@ fn serve_control_loop(
                     "shm" => {
                         // Drain and drop the paired 4-byte tag + SCM_RIGHTS SHM FD so the control
                         // stream never desynchronizes if an unexpected `shm` stream is routed here.
-                        if drain_stream_fd(raw_fd, StreamFdKind::Shm).is_err() {
-                            break SessionExit::Disconnected;
+                        match drain_stream_fd(raw_fd, StreamFdKind::Shm) {
+                            Ok(tag_id) if tag_id == expected_stream_id => {}
+                            _ => break SessionExit::Disconnected,
                         }
                         if !emit_stream_close_notify(
                             stream,
@@ -5413,32 +5408,48 @@ fn serve_control_loop(
                 }
             }
             Envelope::Req { id, method, params } if method == "service.call" => {
-                let helper_timeout_ms = if params.get("action").and_then(Value::as_str)
-                    == Some("helper")
-                {
-                    Some(
-                        params
-                            .get("arguments")
-                            .and_then(|a| a.get("turn"))
-                            .and_then(|t| t.get("timeout_ms"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(90_000),
-                    )
+                let helper_op = if params.get("action").and_then(Value::as_str) == Some("helper") {
+                    let args = params.get("arguments");
+                    let op = args
+                        .and_then(|a| a.get("op"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let start_timeout_ms = if op.as_deref() == Some("start") {
+                        Some(
+                            args.and_then(|a| a.get("turn"))
+                                .and_then(|t| t.get("timeout_ms"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(90_000),
+                        )
+                    } else {
+                        None
+                    };
+                    Some((op, start_timeout_ms))
                 } else {
                     None
                 };
-                let (reply, mutated_topic) = handle_service_call(id, params, service);
-                if let (Some(timeout_ms), Envelope::ResOk { result, .. }) =
-                    (helper_timeout_ms, &reply)
+                let (reply, mutated_topic) = handle_service_call(id, params, &state.service);
+                if let (Some((op, start_timeout_ms)), Envelope::ResOk { result, .. }) =
+                    (helper_op, &reply)
                 {
                     if let Some(job_id) = result.get("id").and_then(Value::as_u64) {
-                        if result.get("done").and_then(Value::as_bool) == Some(false) {
-                            active_helper_deadlines.insert(
-                                job_id,
-                                Instant::now() + Duration::from_millis(timeout_ms.saturating_add(5_000)),
-                            );
-                        } else if result.get("done").and_then(Value::as_bool) == Some(true) {
-                            active_helper_deadlines.remove(&job_id);
+                        let done = result.get("done").and_then(Value::as_bool);
+                        if done == Some(true) {
+                            state.active_helper_deadlines.remove(&job_id);
+                        } else if done == Some(false) {
+                            if let Some(timeout_ms) = start_timeout_ms {
+                                state.active_helper_deadlines.insert(
+                                    job_id,
+                                    Instant::now()
+                                        + Duration::from_millis(timeout_ms.saturating_add(5_000)),
+                                );
+                            } else if op.as_deref() == Some("cancel") {
+                                let cancel_cap = Instant::now() + Duration::from_secs(2);
+                                state
+                                    .active_helper_deadlines
+                                    .entry(job_id)
+                                    .and_modify(|dl| *dl = (*dl).min(cancel_cap));
+                            }
                         }
                     }
                 }
@@ -5458,7 +5469,8 @@ fn serve_control_loop(
                     }
                     Err(_) => break SessionExit::Disconnected,
                 }
-                let (telemetry_due, approval_updates) = service
+                let (telemetry_due, approval_updates) = state
+                    .service
                     .lock()
                     .ok()
                     .map_or((false, None), |mut g| {
@@ -5470,12 +5482,12 @@ fn serve_control_loop(
                 if let Some((topic, action_name)) = mutated_topic {
                     emit_domain_event_notify(stream, topic, &action_name);
                     if telemetry_due {
-                        publish_telemetry_bundle_notify(stream, service);
+                        publish_telemetry_bundle_notify(stream, &state.service);
                     } else {
-                        publish_state_notify(stream, service);
+                        publish_state_notify(stream, &state.service);
                     }
                 } else if telemetry_due {
-                    publish_telemetry_bundle_notify(stream, service);
+                    publish_telemetry_bundle_notify(stream, &state.service);
                 }
                 if let Some(updates) = approval_updates {
                     publish_helper_approval_updates_notify(stream, updates);
