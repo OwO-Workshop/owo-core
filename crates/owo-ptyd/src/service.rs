@@ -2,7 +2,7 @@
 //! and independent LaunchAgent `owod.sock` reconnect loop (`CHARTER.md` §§3, 10.2, 10.5).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -4787,11 +4787,11 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
     let exit = runner.run(
         &shutdown,
         || match connect_and_register(&socket_path, &service) {
-            Ok(stream) => {
+            Ok(session) => {
                 last_logged_err = None;
                 connected.store(true, Ordering::Release);
                 registrations.fetch_add(1, Ordering::AcqRel);
-                Ok(stream)
+                Ok(session)
             }
             Err(err) => {
                 connected.store(false, Ordering::Release);
@@ -4806,8 +4806,8 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
                 Err(err)
             }
         },
-        |mut stream| {
-            let outcome = serve_control_loop(&mut stream, &service, &log_rx, &shutdown);
+        |(mut stream, buffered)| {
+            let outcome = serve_control_loop(&mut stream, buffered, &service, &log_rx, &shutdown);
             connected.store(false, Ordering::Release);
             drop(stream);
             if let Ok(mut guard) = service.lock() {
@@ -4835,7 +4835,7 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
 fn connect_and_register(
     socket_path: &Path,
     service: &Arc<Mutex<PtydService>>,
-) -> Result<UnixStream, CtlError> {
+) -> Result<(UnixStream, VecDeque<Envelope>), CtlError> {
     // Pre-build `hello` and `service.register` payloads BEFORE `connect(2)` so the mandatory
     // frame #1 `hello` hits the kernel socket buffer immediately on connect.
     let hello = HelloParams {
@@ -4887,29 +4887,14 @@ fn connect_and_register(
             catalog.import_legacy(entries).map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
         }
     }
-    let _ = client.call("service.register", reg_map)?;
-
-    // Publish initial immutable `StateTable` projections immediately upon registration / re-attach.
-    if let Ok(mut guard) = service.lock() {
-        if let Ok((summary_state, payload)) = guard.build_state_projection() {
-            publish_state_call(&mut client, STATE_KEY_OVERVIEW, summary_state, payload);
-        }
-        if let Ok((summary_state, payload)) = guard.build_telemetry_projection() {
-            publish_state_call(&mut client, STATE_KEY_TELEMETRY, summary_state, payload);
-        }
-        if guard.should_publish_usage() {
-            if let Ok((summary_state, payload)) = guard.build_usage_projection() {
-                publish_state_call(&mut client, STATE_KEY_USAGE, summary_state, payload);
-            }
-        }
-    }
-
-    // Subscribe to `auth:permissions.local` via `state.watch` so `ptyd`'s `TccScopeGate` tracks
-    // live DR audits and user folder grants without adding a single byte to `service.register`.
+    // Subscribe to `auth:permissions.local` BEFORE `service.register` so no inbound
+    // `service.call` or `stream.open` can race with the watch round-trip; buffer any
+    // interleaved `state.delta` frames arriving during `service.register` for the control loop.
+    let mut buffered = Vec::new();
     let mut watch_params = Map::new();
     watch_params.insert("service_id".into(), json!("auth"));
     watch_params.insert("key".into(), json!("permissions.local"));
-    if let Ok(watch_res) = client.call("state.watch", watch_params) {
+    if let Ok(watch_res) = client.call_buffering("state.watch", watch_params, &mut buffered) {
         if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
             for entry in entries {
                 if entry.get("service_id").and_then(Value::as_str) == Some("auth")
@@ -4925,10 +4910,30 @@ fn connect_and_register(
         }
     }
 
-    let stream = client.into_inner();
+    let _ = client.call_buffering("service.register", reg_map, &mut buffered)?;
+
+    let mut stream = client.into_inner();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    Ok(stream)
+
+    // Publish initial immutable `StateTable` projections via one-way `Notify` frames so we never
+    // run a blocking `client.call` read loop after `service.register` (which could drop an
+    // interleaved inbound `service.call` or desynchronize `stream.open` SCM_RIGHTS delivery).
+    if let Ok(mut guard) = service.lock() {
+        if let Ok((summary_state, payload)) = guard.build_state_projection() {
+            write_state_publish_notify(&mut stream, STATE_KEY_OVERVIEW, summary_state, payload);
+        }
+        if let Ok((summary_state, payload)) = guard.build_telemetry_projection() {
+            write_state_publish_notify(&mut stream, STATE_KEY_TELEMETRY, summary_state, payload);
+        }
+        if guard.should_publish_usage() {
+            if let Ok((summary_state, payload)) = guard.build_usage_projection() {
+                write_state_publish_notify(&mut stream, STATE_KEY_USAGE, summary_state, payload);
+            }
+        }
+    }
+
+    Ok((stream, VecDeque::from(buffered)))
 }
 
 /// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`,
@@ -4936,6 +4941,7 @@ fn connect_and_register(
 /// live PTYs on disconnect, while draining queued semantic PTY events and `stream.close` notices.
 fn serve_control_loop(
     stream: &mut UnixStream,
+    mut buffered: VecDeque<Envelope>,
     service: &Arc<Mutex<PtydService>>,
     log_rx: &Arc<Mutex<Receiver<PtyLogChunk>>>,
     shutdown: &AtomicBool,
@@ -4961,29 +4967,35 @@ fn serve_control_loop(
                 publish_telemetry_bundle_notify(stream, service);
             }
         }
-        match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
-            Ok(ready) if ready.readable || ready.hangup => {}
-            Ok(_) => {
-                if let Ok(mut guard) = service.lock() {
-                    if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), true) {
-                        eprintln!("owo-ptyd: failed to flush debounced dirty session sizes: {err}");
+        let env = if let Some(frame) = buffered.pop_front() {
+            frame
+        } else {
+            match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
+                Ok(ready) if ready.readable || ready.hangup => {}
+                Ok(_) => {
+                    if let Ok(mut guard) = service.lock() {
+                        if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), true) {
+                            eprintln!(
+                                "owo-ptyd: failed to flush debounced dirty session sizes: {err}"
+                            );
+                        }
                     }
+                    continue;
                 }
-                continue;
+                Err(err) => {
+                    return if err.is_peer_closed() {
+                        SessionExit::Disconnected
+                    } else {
+                        SessionExit::Error(err)
+                    };
+                }
             }
-            Err(err) => {
-                return if err.is_peer_closed() {
-                    SessionExit::Disconnected
-                } else {
-                    SessionExit::Error(err)
-                };
-            }
-        }
 
-        let env = match read_frame(stream, MAX_FRAME_BYTES) {
-            Ok(frame) => frame,
-            Err(err) if err.is_peer_closed() => return SessionExit::Disconnected,
-            Err(err) => return SessionExit::Error(err),
+            match read_frame(stream, MAX_FRAME_BYTES) {
+                Ok(frame) => frame,
+                Err(err) if err.is_peer_closed() => return SessionExit::Disconnected,
+                Err(err) => return SessionExit::Error(err),
+            }
         };
 
         match env {
@@ -5310,18 +5322,6 @@ fn state_publish_params(
     );
     params.insert("payload".into(), Value::Object(payload));
     params
-}
-
-fn publish_state_call(
-    client: &mut CtlClient<UnixStream>,
-    key: &str,
-    summary_state: SummaryState,
-    payload: Map<String, Value>,
-) {
-    let _ = client.call(
-        "state.publish",
-        state_publish_params(key, summary_state, payload),
-    );
 }
 
 fn write_state_publish_notify(
