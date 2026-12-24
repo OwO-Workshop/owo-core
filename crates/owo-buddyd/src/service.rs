@@ -469,12 +469,7 @@ impl BuddyService {
         };
 
         let models_dir = config.buddy_root.join(MODELS_SUBDIR);
-        let activate_llm = config.initial_brain == BrainKind::LocalLlm;
-        let brain = BuddyBrainRuntime::new_with_models_dir_active(
-            config.initial_brain,
-            models_dir,
-            activate_llm,
-        );
+        let brain = BuddyBrainRuntime::new_with_models_dir(config.initial_brain, models_dir);
         let initial_llm = brain.llm_status();
         let last_observed_llm_state = (
             initial_llm.model_loaded,
@@ -526,7 +521,7 @@ impl BuddyService {
         svc.sync_from_pack_snapshot(now_ms)?;
         let _ = svc
             .audio
-            .set_display_audio_enabled_gated(config.display_audio, svc.habitat_active());
+            .set_display_audio_enabled(config.display_audio, svc.habitat_active());
         svc.load_or_init_profile()?;
         Ok(svc)
     }
@@ -563,13 +558,16 @@ impl BuddyService {
     /// Returns `true` when the active biome permits the visual Buddy habitat diorama.
     #[must_use]
     pub fn active_biome_shows_habitat(&self) -> bool {
-        if let Some(biome) = self.watcher.snapshot().biomes.get(&self.display_biome) {
+        let normalized = self.display_biome.trim().to_ascii_lowercase();
+        let snap = self.watcher.snapshot();
+        if let Some(biome) = snap
+            .biomes
+            .get(&self.display_biome)
+            .or_else(|| snap.biomes.get(&normalized))
+        {
             return biome.effective_show_habitat();
         }
-        !matches!(
-            self.display_biome.as_str(),
-            "slate-dark" | "graphite" | "paper-light" | "nord-clean"
-        )
+        !crate::brain::is_minimal_biome_slug(&normalized)
     }
 
     /// Returns `true` iff both `buddy.enabled` is `true` and the active biome shows the habitat.
@@ -586,7 +584,6 @@ impl BuddyService {
     /// Replaces the underlying [`LocalLlmBrain`] instance (for deterministic backend tests).
     pub fn set_local_llm(&mut self, llm: LocalLlmBrain) {
         self.brain.set_local_llm(llm);
-        self.sync_llm_worker();
     }
 
     /// Synchronously loads local LLM weights if `LocalLlm` is active (used by `--self-check`).
@@ -594,11 +591,6 @@ impl BuddyService {
         if self.brain.kind() == BrainKind::LocalLlm {
             self.brain.reload_models_sync();
         }
-    }
-
-    fn sync_llm_worker(&mut self) {
-        self.brain
-            .set_active(self.brain.kind() == BrainKind::LocalLlm);
     }
 
     /// Sets an explicit low-battery fallback flag on the active `LocalLlm` worker.
@@ -716,10 +708,22 @@ impl BuddyService {
 
     /// Plans an immediate `hw.draw` right after `hw.lease_acquire` `ResOk` confirms a lease:
     /// Tier 2 draws the active mini-game frame; Tier 1 immediately lights up the ambient AMOLED.
+    /// If the display disconnected, habitat deactivated (Tier 1), or mini-game ended (Tier 2)
+    /// while the acquire RPC was in flight, immediately releases the lease instead of leaking it.
     pub fn plan_post_lease_acquire_hw_draw(
         &mut self,
         resolved_tier: u8,
     ) -> Result<BuddyEffects, BuddyError> {
+        let should_release = !self.hw.hw_display_active()
+            || (resolved_tier == HW_TIER_AMBIENT && !self.habitat_active())
+            || (resolved_tier == HW_TIER_INTERACTIVE && self.active_minigame.is_none());
+        if should_release {
+            let mut eff = BuddyEffects::default();
+            if let Some(rel) = self.hw.plan_lease_release() {
+                eff.hw_calls.push(rel);
+            }
+            return Ok(eff);
+        }
         if resolved_tier == HW_TIER_INTERACTIVE && self.active_minigame.is_some() {
             return self.plan_active_minigame_hw_draw();
         }
@@ -808,17 +812,18 @@ impl BuddyService {
         let mut ambient_visual_dirty = false;
 
         // 1. Sole FSEvents watcher debounced scan (packs + `~/.owo/buddy/models/`).
+        // Capture `was_habitat_active` BEFORE `watcher.poll()` mutates the biome pack snapshot.
+        let was_habitat_active = self.habitat_active();
         if self.watcher.poll()?.is_some() {
-            let was_habitat_active = self.habitat_active();
             self.sync_from_pack_snapshot(now_ms)?;
             self.apply_habitat_transition(was_habitat_active, &mut effects);
             effects.pack_updated = true;
             effects.state_dirty = true;
             ambient_visual_dirty = true;
         }
-        if self.watcher.take_models_changed() && self.brain.model_loaded() {
-            // Refresh resident weights on model-dir updates without breaking lazy standby.
-            self.brain.reload_models();
+        if self.watcher.take_models_changed() && self.brain.kind() == BrainKind::LocalLlm {
+            // Refresh resident weights or re-arm lazy 0 MB standby on model-dir updates.
+            self.brain.on_models_dir_changed();
             effects.state_dirty = true;
         }
 
@@ -1691,8 +1696,7 @@ impl BuddyService {
             .and_then(Value::as_str)
             .ok_or_else(|| BuddyError::InvalidParams("missing string 'brain'".into()))?;
         let kind = BrainKind::parse(raw)?;
-        self.brain.set_kind_if_active(kind, true);
-        self.sync_llm_worker();
+        self.brain.set_kind(kind);
         if let Some(ref db) = self.db {
             db.kv_set("buddy.brain", &Value::String(kind.as_str().to_owned()))?;
         }
@@ -2098,6 +2102,8 @@ impl BuddyService {
 
     fn action_pack_reload(&mut self) -> Result<BuddyActionOutcome, BuddyError> {
         let now_ms = self.clock.now_ms();
+        // Capture `was_habitat_active` BEFORE `force_rescan()` mutates the biome pack snapshot.
+        let was_habitat_active = self.habitat_active();
         let bumped = self.watcher.force_rescan()?;
         let models_changed = self.watcher.take_models_changed();
         let mut effects = BuddyEffects {
@@ -2106,12 +2112,11 @@ impl BuddyService {
             ..BuddyEffects::default()
         };
         if bumped.is_some() {
-            let was_habitat_active = self.habitat_active();
             self.sync_from_pack_snapshot(now_ms)?;
             self.apply_habitat_transition(was_habitat_active, &mut effects);
         }
-        if models_changed || self.brain.kind() == BrainKind::LocalLlm {
-            self.brain.reload_models_sync();
+        if models_changed && self.brain.kind() == BrainKind::LocalLlm {
+            self.brain.on_models_dir_changed();
         }
         let summary = self.pack_index_summary();
         Ok(BuddyActionOutcome {
@@ -2205,7 +2210,7 @@ impl BuddyService {
         if let Some(brain_str) = cfg.get("buddy.brain").and_then(Value::as_str) {
             let parsed = BrainKind::parse(brain_str)?;
             if self.brain.kind() != parsed {
-                self.brain.set_kind_if_active(parsed, true);
+                self.brain.set_kind(parsed);
                 brain_changed = true;
                 effects.state_dirty = true;
             }
@@ -2224,13 +2229,10 @@ impl BuddyService {
                 ),
             }
         }
-        if brain_changed {
-            self.sync_llm_worker();
-        }
         if let Some(audio_on) = cfg.get("display.audio").and_then(Value::as_bool) {
             let cmds = self
                 .audio
-                .set_display_audio_enabled_gated(audio_on, self.habitat_active());
+                .set_display_audio_enabled(audio_on, self.habitat_active());
             if !cmds.is_empty() {
                 effects.audio_cmds.extend(cmds);
             }
@@ -2279,7 +2281,7 @@ impl BuddyService {
 
         self.apply_habitat_transition(was_habitat_active, &mut effects);
 
-        if self.habitat_active() && self.hw.hw_display_active() {
+        if was_habitat_active && self.habitat_active() && self.hw.hw_display_active() {
             if !self.hw.has_active_lease() {
                 let tier = if self.active_minigame.is_some() {
                     HW_TIER_INTERACTIVE
@@ -3079,11 +3081,15 @@ fn connect_buddy_session(
     })?;
     let max_frame_bytes = (hello_res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
 
-    // 1. Fetch initial config before registering so biome / buddy.enabled / brain are live.
+    // 1. Fetch initial config before registering so biome / buddy.enabled / brain are live,
+    //    preserving any HW lease release / audio stop effects on reconnect.
+    let mut startup_hw_effects = BuddyEffects::default();
     let cfg_res = client.call("config.get", Map::new())?;
     if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        let _ = guard.apply_config_map(cfg_map)?;
+        let cfg_eff = guard.apply_config_map(cfg_map)?;
+        startup_hw_effects.hw_calls.extend(cfg_eff.hw_calls);
+        startup_hw_effects.audio_cmds.extend(cfg_eff.audio_cmds);
     }
 
     // 2. Subscribe to `log.subscribe` with explicit self-log suppression (`exclude_service: "buddy"`).
@@ -3118,7 +3124,6 @@ fn connect_buddy_session(
         since_seq: None,
     };
     let watch_res = client.call("state.watch", to_json_map(&watch)?)?;
-    let mut startup_hw_effects = BuddyEffects::default();
     if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
         for entry in entries {
@@ -3583,6 +3588,20 @@ fn serve_buddy_session_inner(
         }
     }
 
+    if let Ok((_, shut_effects)) = service
+        .lock()
+        .map_err(|_| BuddyError::LockPoisoned)
+        .and_then(|mut guard| guard.shutdown_cleanly())
+    {
+        let _ = flush_effects(
+            stream,
+            service,
+            &shut_effects,
+            next_req_id,
+            pending_reqs,
+            max_frame_bytes,
+        );
+    }
     send_clean_self_stop(stream, next_req_id, max_frame_bytes);
     *exit_reason = DaemonExitReason::ShutdownSignal;
     Ok(owo_ctl::SessionExit::Shutdown)

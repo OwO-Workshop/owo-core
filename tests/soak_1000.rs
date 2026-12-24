@@ -420,7 +420,7 @@ fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult
     assert_eq!(log_stats.failed_batches, 0);
     assert_eq!(log_stats.checkpoint_busy_skips, 0);
     assert!(wal_checkpoint_truncate(cfg_store.connection())?);
-    let (buddy_ckpt, _) = buddy_svc.shutdown_for_boring_mode()?;
+    let (buddy_ckpt, _) = buddy_svc.shutdown_cleanly()?;
     assert!(buddy_ckpt, "buddy.db WAL checkpoint must succeed cleanly");
     drop(buddy_svc);
     let buddy_reopen = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;

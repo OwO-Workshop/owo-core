@@ -792,10 +792,31 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
     let _pool = AutoreleasePool::push();
     let pal = BuddyStudioPalette::for_biome(&state.vm.snapshot.display_biome);
 
-    // Update panel window level (`NSNormalWindowLevel` = 0 vs `NSFloatingWindowLevel` = 3).
+    // Update panel window level (`NSNormalWindowLevel` = 0 vs `NSFloatingWindowLevel` = 3) and
+    // match NSAppearance to light vs. dark biome surfaces so button titles stay legible on `paper-light`.
     let level = state.vm.window_level() as isize;
+    let appearance_name = if pal.is_light() {
+        "NSAppearanceNameAqua"
+    } else {
+        "NSAppearanceNameDarkAqua"
+    };
+    let appearance_cls = get_class(c"NSAppearance")?;
+    let desired_appearance = unsafe {
+        msg_send!(
+            appearance_cls,
+            get_sel(c"appearanceNamed:")?,
+            (ns_string(appearance_name)?, NonNull<c_void>) => Option<NonNull<c_void>>
+        )
+    };
     // SAFETY: `state.panel` is a valid `NSPanel*`.
     unsafe {
+        if let Some(app_appearance) = desired_appearance {
+            msg_send!(
+                state.panel,
+                get_sel(c"setAppearance:")?,
+                (app_appearance, NonNull<c_void>) => ()
+            );
+        }
         msg_send!(state.panel, get_sel(c"setLevel:")?, (level, isize) => ());
     }
 
@@ -2171,7 +2192,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     });
 
     // Attach 250ms repeating main-thread timer (lock-only, zero socket I/O) to apply background
-    // sync updates, keep menu-bar tooltips fresh while closed, and handle Boring-mode exits.
+    // sync updates and keep menu-bar tooltips fresh while closed.
     let timer_cls = get_class(c"NSTimer")?;
     let sel_timer = get_sel(c"timerWithTimeInterval:target:selector:userInfo:repeats:")?;
     let timer_ptr = unsafe {
@@ -2205,7 +2226,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     // guarded by RAII shutdown + join.
     let _sync_worker = spawn_studio_sync_worker(config, Arc::clone(&coordinator));
 
-    // Enter AppKit run loop until Quit or Boring-mode self-exit.
+    // Enter AppKit run loop until Quit.
     unsafe {
         msg_send!(app, get_sel(c"run")? => ());
     }

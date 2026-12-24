@@ -387,13 +387,22 @@ fn headless_self_check_and_deleted_display_mode_flag() -> Result<(), Box<dyn std
     let daemon_bin = env!("CARGO_BIN_EXE_owo-buddyd");
     let app_bin = env!("CARGO_BIN_EXE_owo-buddy-app");
 
-    // 1. Deleted `--display-mode` CLI flag is rejected fail-closed by both binaries.
+    // 1. Deleted `--display-mode` CLI flag is rejected fail-closed by `owo-buddy-app`, and
+    //    ignored as a deprecated compat no-op (never self-exiting) by `owo-buddyd`.
+    let compat_root = tmp.path().join("compat-self-check");
     let out_daemon = Command::new(daemon_bin)
-        .args(["--display-mode", "boring"])
+        .args([
+            "--display-mode",
+            "boring",
+            "--self-check",
+            "--buddy-root",
+            &compat_root.to_string_lossy(),
+        ])
         .output()?;
     assert!(
-        !out_daemon.status.success(),
-        "owo-buddyd must reject deleted --display-mode flag"
+        out_daemon.status.success(),
+        "owo-buddyd must ignore deprecated --display-mode compat flag without self-exiting: {}",
+        String::from_utf8_lossy(&out_daemon.stderr)
     );
 
     let out_app = Command::new(app_bin)
@@ -629,6 +638,7 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
         let _ = handle.join();
     }
     server1.stop();
+    drop(server1);
     let _ = fs::remove_file(&socket_path);
 
     let outcome_down = step_studio_sync(&transport, || {
@@ -735,6 +745,12 @@ fn studio_stays_online_on_minimal_biome_and_default_config(
     assert!(!vm.snapshot.buddy_enabled);
     assert!(vm.habitat_status_label().contains("Hidden (slate-dark)"));
     assert!(vm.habitat_status_label().contains("Helper: code"));
+    vm.snapshot.buddy_enabled = true;
+    assert!(
+        vm.habitat_status_label().contains("Inactive (slate-dark)"),
+        "buddy_enabled=true on minimal biome must report Inactive, got {}",
+        vm.habitat_status_label()
+    );
 
     if let Some((stop, handle)) = worker.take() {
         stop.store(true, Ordering::Release);
@@ -815,6 +831,11 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
     assert_eq!(graphite.biome_label, "GRAPHITE");
     assert_eq!(paper.biome_label, "PAPER LIGHT");
     assert_eq!(nord.biome_label, "NORD CLEAN");
+    assert!(paper.is_light(), "paper-light must trigger light AppKit appearance");
+    assert!(!slate.is_light());
+    assert!(!graphite.is_light());
+    assert!(!nord.is_light());
+    assert!(!temple.is_light());
     assert_ne!(slate.root_bg, paper.root_bg);
     assert_ne!(slate.accent, nord.accent);
 

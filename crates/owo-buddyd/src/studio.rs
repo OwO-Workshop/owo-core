@@ -406,6 +406,14 @@ pub struct BuddyStudioPalette {
 }
 
 impl BuddyStudioPalette {
+    /// Returns `true` when the palette has a light surface background (e.g. `paper-light`),
+    /// signaling native AppKit controls to adopt Aqua appearance for dark button legibility.
+    #[must_use]
+    pub const fn is_light(&self) -> bool {
+        let (r, g, b) = self.root_bg;
+        (r as u32) * 299 + (g as u32) * 587 + (b as u32) * 114 >= 128_000
+    }
+
     /// Resolves the live Buddy Studio palette from the active `display.biome` pack ID.
     #[must_use]
     pub fn for_biome(biome_id: &str) -> Self {
@@ -1416,10 +1424,12 @@ impl BuddyStudioViewModel {
     pub fn habitat_status_label(&self) -> String {
         match self.connection_state {
             StudioConnectionState::Connected => {
-                let companion = if self.snapshot.buddy_enabled {
-                    "Enabled"
-                } else {
+                let companion = if !self.snapshot.buddy_enabled {
                     "Hidden"
+                } else if crate::brain::is_minimal_biome_slug(&self.snapshot.display_biome) {
+                    "Inactive"
+                } else {
+                    "Enabled"
                 };
                 let helper = match self.snapshot.brain {
                     BrainKind::LocalLlm => {

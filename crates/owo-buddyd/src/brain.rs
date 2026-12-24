@@ -62,35 +62,41 @@ const VALID_POSES: &[&str] = &[
 ];
 
 /// Built-in minimal clean biome slugs (ordered by default preference).
-const MINIMAL_BIOME_SLUGS: &[&str] = &["slate-dark", "graphite", "paper-light", "nord-clean"];
+pub(crate) const MINIMAL_BIOME_SLUGS: &[&str] =
+    &["slate-dark", "graphite", "paper-light", "nord-clean"];
 
-fn pick_minimal_biome(available_biomes: &[String]) -> String {
-    for candidate in MINIMAL_BIOME_SLUGS {
-        if let Some(found) = available_biomes
-            .iter()
-            .find(|b| b.eq_ignore_ascii_case(candidate))
-        {
-            return found.to_ascii_lowercase();
-        }
-    }
-    "slate-dark".to_owned()
+/// Returns `true` when `slug` matches a built-in minimal clean biome or legacy Boring alias
+/// (matching `owod::config_store::is_minimal_biome_id`).
+#[must_use]
+pub(crate) fn is_minimal_biome_slug(slug: &str) -> bool {
+    let trimmed = slug.trim();
+    MINIMAL_BIOME_SLUGS
+        .iter()
+        .any(|m| trimmed.eq_ignore_ascii_case(m))
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("slate")
+        || trimmed.eq_ignore_ascii_case("slate-enterprise")
 }
 
-fn pick_pixel_biome(available_biomes: &[String]) -> String {
-    if let Some(found) = available_biomes
+fn find_installed_minimal_biome(available_biomes: &[String]) -> Option<String> {
+    MINIMAL_BIOME_SLUGS.iter().find_map(|cand| {
+        available_biomes
+            .iter()
+            .find(|b| b.eq_ignore_ascii_case(cand))
+            .map(|b| b.to_ascii_lowercase())
+    })
+}
+
+fn find_installed_pixel_biome(available_biomes: &[String]) -> Option<String> {
+    available_biomes
         .iter()
         .find(|b| b.eq_ignore_ascii_case("ancient-temple"))
-    {
-        return found.to_ascii_lowercase();
-    }
-    if let Some(found) = available_biomes.iter().find(|b| {
-        !MINIMAL_BIOME_SLUGS
-            .iter()
-            .any(|m| b.eq_ignore_ascii_case(m))
-    }) {
-        return found.to_ascii_lowercase();
-    }
-    "ancient-temple".to_owned()
+        .or_else(|| {
+            available_biomes
+                .iter()
+                .find(|b| !is_minimal_biome_slug(b))
+        })
+        .map(|b| b.to_ascii_lowercase())
 }
 
 /// Allowed care actions for `WorkspaceAction::Care`.
@@ -501,44 +507,7 @@ impl CodeBrain {
             };
         }
 
-        // 1. Minimal/focus vs. playful/pixel biome switches (unless an explicit biome slug is named).
-        let explicit_biome_named = ctx.available_biomes.iter().any(|biome| {
-            let b_lower = biome.to_ascii_lowercase();
-            let spaced = b_lower.replace('-', " ");
-            lower.contains(&b_lower) || lower.contains(&spaced)
-        });
-        if !explicit_biome_named {
-            if let Some(style) = match_mode_intent(&lower, &words) {
-                let (biome, reply, default_quip, pose) = if style == "minimal" {
-                    let biome = pick_minimal_biome(&ctx.available_biomes);
-                    (
-                        biome.clone(),
-                        format!("{buddy_name}: Switching to clean minimal biome {biome}."),
-                        "minimal focus armed!".to_owned(),
-                        "cozy".to_owned(),
-                    )
-                } else {
-                    let biome = pick_pixel_biome(&ctx.available_biomes);
-                    (
-                        biome.clone(),
-                        format!("{buddy_name}: Switching to playful pixel biome {biome}!"),
-                        "pixel biome activated!".to_owned(),
-                        "excited".to_owned(),
-                    )
-                };
-                let quip = react_quip.unwrap_or(default_quip);
-                return BuddyAskResult {
-                    reply,
-                    pose,
-                    quip,
-                    action: Some(WorkspaceAction::SetBiome { biome }),
-                    brain_used: "code".to_owned(),
-                    latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-                };
-            }
-        }
-
-        // 2. Buddy selection (`select_buddy`) takes precedence when user explicitly asks to switch buddy.
+        // 1. Buddy selection (`select_buddy`) takes precedence when user explicitly asks to switch buddy.
         if let Some(buddy_id) = match_select_buddy_intent(&lower, &words, &ctx.available_buddies) {
             let reply = format!("{buddy_name}: Calling in {buddy_id} to take the helm!");
             let quip = react_quip
@@ -554,7 +523,7 @@ impl CodeBrain {
             };
         }
 
-        // 3. Biome switches with fuzzy/synonym resolution (e.g., "spooky"/"spoky" -> "halloween").
+        // 2. Specific biome switches (exact slugs & synonyms) run before generic minimal/pixel style intent.
         if let Some(biome) = match_biome_intent(&lower, &words, &ctx.available_biomes) {
             let reply = format!("{buddy_name}: Setting the workspace biome to {biome}!");
             let quip = react_quip
@@ -563,6 +532,38 @@ impl CodeBrain {
             return BuddyAskResult {
                 reply,
                 pose: "excited".to_owned(),
+                quip,
+                action: Some(WorkspaceAction::SetBiome { biome }),
+                brain_used: "code".to_owned(),
+                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+            };
+        }
+
+        // 3. Minimal/focus vs. playful/pixel style switches.
+        if let Some(style) = match_mode_intent(&lower, &words) {
+            let (biome, reply, default_quip, pose) = if style == "minimal" {
+                let biome = find_installed_minimal_biome(&ctx.available_biomes)
+                    .unwrap_or_else(|| "slate-dark".to_owned());
+                (
+                    biome.clone(),
+                    format!("{buddy_name}: Switching to clean minimal biome {biome}."),
+                    "minimal focus armed!".to_owned(),
+                    "cozy".to_owned(),
+                )
+            } else {
+                let biome = find_installed_pixel_biome(&ctx.available_biomes)
+                    .unwrap_or_else(|| "ancient-temple".to_owned());
+                (
+                    biome.clone(),
+                    format!("{buddy_name}: Switching to playful pixel biome {biome}!"),
+                    "pixel biome activated!".to_owned(),
+                    "excited".to_owned(),
+                )
+            };
+            let quip = react_quip.unwrap_or(default_quip);
+            return BuddyAskResult {
+                reply,
+                pose,
                 quip,
                 action: Some(WorkspaceAction::SetBiome { biome }),
                 brain_used: "code".to_owned(),
@@ -752,6 +753,10 @@ impl LocalLlmBrain {
         self.worker.reload_models_sync();
     }
 
+    pub fn on_models_dir_changed(&mut self) {
+        self.worker.on_models_dir_changed();
+    }
+
     /// Synchronously unloads Metal/CPU weights (`0 MB` RAM) with an explicit `fallback_reason`.
     pub fn unload_sync(&mut self, reason: &str) {
         self.worker.unload_sync(reason);
@@ -895,20 +900,11 @@ impl BuddyBrainRuntime {
 
     #[must_use]
     pub fn new_with_models_dir(kind: BrainKind, models_dir: PathBuf) -> Self {
-        Self::new_with_models_dir_active(kind, models_dir, kind == BrainKind::LocalLlm)
-    }
-
-    #[must_use]
-    pub fn new_with_models_dir_active(
-        kind: BrainKind,
-        models_dir: PathBuf,
-        activate_local_llm: bool,
-    ) -> Self {
         let mut local_llm = LocalLlmBrain {
             worker: LlmWorker::new(models_dir),
             voice_prompt: None,
         };
-        if activate_local_llm && kind == BrainKind::LocalLlm {
+        if kind == BrainKind::LocalLlm {
             local_llm.set_active(true);
         }
         Self {
@@ -924,11 +920,6 @@ impl BuddyBrainRuntime {
         }
     }
 
-    pub fn set_active(&mut self, active: bool) {
-        self.local_llm
-            .set_active(active && self.kind == BrainKind::LocalLlm);
-    }
-
     pub fn unload_with_reason(&mut self, reason: &str) {
         self.local_llm.unload_sync(reason);
     }
@@ -939,16 +930,10 @@ impl BuddyBrainRuntime {
     }
 
     /// Switches active brain mode. Switching away from `LocalLlm` immediately unloads weights to
-    /// `0 MB` RAM; switching to `LocalLlm` triggers model discovery & load.
+    /// `0 MB` RAM; switching to `LocalLlm` enables lazy/on-demand model loading.
     pub fn set_kind(&mut self, kind: BrainKind) {
-        self.set_kind_if_active(kind, true);
-    }
-
-    /// Switches active brain mode while gating model loading on `allow_active` (e.g. Fun + enabled).
-    pub fn set_kind_if_active(&mut self, kind: BrainKind, allow_active: bool) {
         self.kind = kind;
-        self.local_llm
-            .set_active(allow_active && kind == BrainKind::LocalLlm);
+        self.local_llm.set_active(kind == BrainKind::LocalLlm);
     }
 
     pub fn set_local_llm(&mut self, mut brain: LocalLlmBrain) {
@@ -985,6 +970,10 @@ impl BuddyBrainRuntime {
 
     pub fn reload_models_sync(&mut self) {
         self.local_llm.reload_models_sync();
+    }
+
+    pub fn on_models_dir_changed(&mut self) {
+        self.local_llm.on_models_dir_changed();
     }
 
     pub fn set_low_battery_fallback(&mut self, low_battery: bool) {
@@ -1231,28 +1220,10 @@ pub fn validate_workspace_action(
             // Translate legacy model-hallucinated `set_mode` fail-closed into an installed biome.
             let norm = mode.trim().to_ascii_lowercase();
             match norm.as_str() {
-                "boring" => MINIMAL_BIOME_SLUGS
-                    .iter()
-                    .find_map(|cand| {
-                        available_biomes
-                            .iter()
-                            .find(|b| b.eq_ignore_ascii_case(cand))
-                            .map(|b| b.to_ascii_lowercase())
-                    })
+                "boring" => find_installed_minimal_biome(available_biomes)
                     .map(|biome| WorkspaceAction::SetBiome { biome }),
-                "fun" => available_biomes
-                    .iter()
-                    .find(|b| b.eq_ignore_ascii_case("ancient-temple"))
-                    .or_else(|| {
-                        available_biomes.iter().find(|b| {
-                            !MINIMAL_BIOME_SLUGS
-                                .iter()
-                                .any(|m| b.eq_ignore_ascii_case(m))
-                        })
-                    })
-                    .map(|b| WorkspaceAction::SetBiome {
-                        biome: b.to_ascii_lowercase(),
-                    }),
+                "fun" => find_installed_pixel_biome(available_biomes)
+                    .map(|biome| WorkspaceAction::SetBiome { biome }),
                 _ => None,
             }
         }
@@ -2058,18 +2029,19 @@ fn extract_first_json_object(raw: &str) -> Option<&str> {
 fn match_mode_intent(lower: &str, words: &[&str]) -> Option<&'static str> {
     let mentions_mode = words.contains(&"mode")
         || words.contains(&"theme")
+        || words.contains(&"minimal")
         || lower.contains("distraction")
         || lower.contains("hide buddy")
         || lower.contains("bring buddy")
         || lower.contains("go boring")
-        || lower.contains("go fun")
-        || words.iter().any(|w| matches_fuzzy(w, &["minimal"]));
+        || lower.contains("go fun");
     if !mentions_mode {
         return None;
     }
     if words
         .iter()
-        .any(|w| matches_fuzzy(w, &["boring", "focus", "quiet", "minimal", "clean"]))
+        .any(|w| matches_fuzzy(w, &["boring", "focus", "quiet", "clean"]))
+        || words.contains(&"minimal")
         || lower.contains("hide buddy")
         || lower.contains("distraction free")
     {
@@ -2123,7 +2095,7 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
             &["christmas", "xmas", "holiday", "winter", "snow", "festive", "santa"],
         ),
         ("cozy-studio", &["cozy", "warm", "cabin", "lofi", "lo-fi", "amber"]),
-        ("clean-studio", &["clean-studio", "clean", "studio"]),
+        ("clean-studio", &["clean-studio", "studio"]),
         (
             "deep-ocean",
             &["ocean", "sea", "underwater", "aquarium", "reef", "aqua", "deep"],
@@ -2166,6 +2138,11 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
         for biome in available_biomes {
             let b_lower = biome.to_ascii_lowercase();
             for part in b_lower.split('-') {
+                // Skip generic style tokens (`clean`, `dark`, `light`) so "clean theme" routes
+                // to the default minimal biome (`slate-dark`) instead of hijacking `nord-clean`.
+                if matches!(part, "clean" | "dark" | "light") {
+                    continue;
+                }
                 if part.len() >= 4 && words.iter().any(|w| levenshtein(w, part) <= 2) {
                     return Some(b_lower);
                 }
@@ -2375,6 +2352,48 @@ mod tests {
             Some(WorkspaceAction::SetBiome {
                 biome: "halloween".to_owned()
             })
+        );
+    }
+
+    #[test]
+    fn code_brain_mode_intent_does_not_hijack_nominal_or_specific_biomes() {
+        let ctx = BuddyAskContext {
+            buddy_id: "pincer".to_owned(),
+            buddy_label: "Pincer".to_owned(),
+            available_biomes: vec![
+                "ancient-temple".to_owned(),
+                "halloween".to_owned(),
+                "nord-clean".to_owned(),
+                "slate-dark".to_owned(),
+            ],
+            available_buddies: vec!["pincer".to_owned()],
+            ..BuddyAskContext::default()
+        };
+        assert_eq!(
+            CodeBrain::ask("are all systems nominal?", None, &ctx, 1).action,
+            None,
+            "ordinary word 'nominal' must not fuzzy-match minimal mode"
+        );
+        assert_eq!(
+            CodeBrain::ask("fun spooky theme", None, &ctx, 1).action,
+            Some(WorkspaceAction::SetBiome {
+                biome: "halloween".to_owned()
+            }),
+            "specific biome synonym 'spooky' must win over generic 'fun' style"
+        );
+        assert_eq!(
+            CodeBrain::ask("clean theme", None, &ctx, 1).action,
+            Some(WorkspaceAction::SetBiome {
+                biome: "slate-dark".to_owned()
+            }),
+            "'clean theme' must pick default minimal biome slate-dark"
+        );
+        assert_eq!(
+            CodeBrain::ask("switch to nord-clean", None, &ctx, 1).action,
+            Some(WorkspaceAction::SetBiome {
+                biome: "nord-clean".to_owned()
+            }),
+            "explicit slug 'nord-clean' must resolve to nord-clean"
         );
     }
 }

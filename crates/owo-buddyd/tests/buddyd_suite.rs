@@ -548,7 +548,7 @@ fn declarative_prop_fsm_temple_brazier_tamagotchi_soft_floor_and_minigame_seam()
         focus_xp: 100,
         hearts: 2,
     };
-    // Boring mode pauses decay completely.
+    // Inactive habitat pauses decay completely.
     let paused = stats.tick_elapsed(86_400_000, true, false);
     assert_eq!(paused.delta_happiness, 0);
     assert_eq!(paused.delta_energy, 0);
@@ -1774,7 +1774,7 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     assert!(!svc.status().model_loaded);
     assert_eq!(svc.status().inference_device, "none");
 
-    // Re-enable AC power and wait for reload, then verify switching to `code` & Boring unloads!
+    // Re-enable AC power and wait for reload, then verify switching to `code` & clean shutdown unloads!
     svc.set_low_battery_fallback(false);
     for _ in 0..40 {
         if stats.loaded.load(Ordering::SeqCst) && svc.status().model_loaded {
@@ -2242,7 +2242,7 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
     assert!(ask_prompt.contains("set_biome"));
     assert!(ask_prompt.contains("halloween"));
 
-    // 2. Startup with `--display-mode fun --brain local_llm` must NEVER stay stuck on
+    // 2. Startup with `--brain local_llm` must NEVER stay stuck on
     //    `fallback_reason: "local_llm inactive"`!
     let tmp = TempDir::new("local_llm_startup_activation");
     let buddy_root = tmp.path().join("buddy");
@@ -3363,11 +3363,11 @@ fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
     assert_eq!(reconciled.hearts, 1);
     assert_eq!(reconciled.happiness, 60);
 
-    // 2. Gentle awake decay drains hearts; Boring mode and sleeping pause heart decay.
+    // 2. Gentle awake decay drains hearts; inactive habitat and sleeping pause heart decay.
     let mut stats = TamagotchiStats::default();
     assert_eq!(stats.hearts, 2);
-    let boring_tick = stats.tick_elapsed(86_400_000, true, false);
-    assert_eq!(boring_tick.delta_hearts, 0);
+    let paused_tick = stats.tick_elapsed(86_400_000, true, false);
+    assert_eq!(paused_tick.delta_hearts, 0);
     assert_eq!(stats.hearts, 2);
     let sleep_tick = stats.tick_elapsed(86_400_000, false, true);
     assert_eq!(sleep_tick.delta_hearts, 0);
@@ -3744,6 +3744,127 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
 
     let ask_after_disable = svc.dispatch_action("buddy.ask", &ask_args)?;
     assert_eq!(ask_after_disable.result["brain_used"], json!("local_llm"));
+
+    // 7. Step 4 review ratchets:
+    //    (a) In-flight Tier 1 `hw.lease_acquire` ResOk after habitat deactivated emits immediate lease_release.
+    let mut enable_again = Map::new();
+    enable_again.insert("buddy.enabled".into(), json!(true));
+    enable_again.insert("display.biome".into(), json!("ancient-temple"));
+    let _ = svc.apply_config_map(&enable_again)?;
+    let mut disable_while_inflight = Map::new();
+    disable_while_inflight.insert("display.biome".into(), json!("slate-dark"));
+    let _ = svc.apply_config_map(&disable_while_inflight)?;
+    svc.record_hw_lease_acquired(1, "lease_inflight_stale".to_owned());
+    let post_acquire_eff = svc.plan_post_lease_acquire_hw_draw(1)?;
+    assert!(
+        post_acquire_eff
+            .hw_calls
+            .iter()
+            .any(|c| c.action == "lease_release"),
+        "stale in-flight Tier 1 lease_acquire ResOk while !habitat_active must release immediately"
+    );
+    assert!(svc.hw_status().active_lease_id.is_none());
+
+    //    (b) Speak Listening emits ZERO AudioCmd while !habitat_active(), and unmutes cleanly
+    //        after Speak Listening -> minimal biome -> Speak Idle -> pixel biome.
+    let speak_while_inactive = svc.set_speak_listening(true);
+    assert!(
+        speak_while_inactive.audio_cmds.is_empty(),
+        "Speak Listening while !habitat_active must emit zero AudioCmds"
+    );
+    let _ = svc.set_speak_listening(false);
+    let _ = svc.apply_config_map(&enable_again)?;
+    let speak_while_active = svc.set_speak_listening(true);
+    assert!(speak_while_active
+        .audio_cmds
+        .iter()
+        .any(|c| matches!(c, AudioCmd::SetMute { muted: true, .. })));
+    let _ = svc.apply_config_map(&disable_while_inflight)?;
+    let _ = svc.set_speak_listening(false);
+    let rearm_eff = svc.apply_config_map(&enable_again)?;
+    assert!(
+        rearm_eff
+            .audio_cmds
+            .iter()
+            .any(|c| matches!(c, AudioCmd::SetMute { muted: false, .. })),
+        "re-arming habitat after Speak Listening ended must unmute downstream surfaces"
+    );
+
+    //    (c) Case-insensitive & legacy minimal aliases (`Slate-Dark`, `default`, `slate`, `slate-enterprise`).
+    for alias in ["Slate-Dark", "default", "slate", "slate-enterprise"] {
+        let mut alias_cfg = Map::new();
+        alias_cfg.insert("display.biome".into(), json!(alias));
+        let _ = svc.apply_config_map(&alias_cfg)?;
+        assert!(
+            !svc.active_biome_shows_habitat(),
+            "minimal alias '{alias}' must hide habitat"
+        );
+    }
+
+    //    (d) Pack reload (`buddy.pack_reload`) mutating `show_habitat` true -> false -> true
+    //        emits `hw.lease_release` + `AudioCmd::Stop` and preserves lazy `0 MB` standby.
+    let reload_tmp = TempDir::new("wave-b2-pack-reload");
+    let reload_root = reload_tmp.path().join("buddy");
+    let reload_models = reload_root.join("models");
+    let _ = write_stub_model_files(&reload_models)?;
+    let custom_biome_dir = reload_tmp.path().join("packs/biomes/custom-toggle");
+    copy_dir_recursive(
+        &workspace_root().join("spec/packs/biomes/ancient-temple"),
+        &custom_biome_dir,
+    )?;
+    let biome_json_path = custom_biome_dir.join("biome.json");
+    let orig_json = fs::read_to_string(&biome_json_path)?;
+    let toggled_on = orig_json.replace("\"id\": \"ancient-temple\"", "\"id\": \"custom-toggle\"");
+    fs::write(&biome_json_path, &toggled_on)?;
+
+    let mut rcfg = BuddyServiceConfig::new(reload_root);
+    rcfg.buddy_enabled = true;
+    rcfg.display_biome = "custom-toggle".to_owned();
+    rcfg.display_audio = true;
+    rcfg.initial_brain = BrainKind::LocalLlm;
+    let (mut rsvc, _) =
+        BuddyService::new_manual(rcfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    let (rmock, rstats) = MockLlmBackend::new(
+        r#"{"reply":"Ok","pose":"cozy","quip":"ok","action":null}"#,
+    );
+    let rlazy = LlmWorker::with_backend_lazy(
+        reload_models,
+        1_250_000_000,
+        AMBIENT_COOLDOWN_MS,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+        Box::new(rmock),
+    );
+    rsvc.set_local_llm(LocalLlmBrain::with_worker(rlazy, None)?);
+    let _ = rsvc.set_hw_display_active(true, false);
+    rsvc.record_hw_lease_acquired(1, "lease_reload_t1".to_owned());
+    assert!(rsvc.habitat_active());
+    assert!(!rstats.loaded.load(Ordering::SeqCst));
+
+    let toggled_off = toggled_on.replace("\"show_habitat\": true", "\"show_habitat\": false");
+    fs::write(&biome_json_path, &toggled_off)?;
+    let reload_off = rsvc.dispatch_action("buddy.pack_reload", &Map::new())?;
+    assert!(!rsvc.habitat_active());
+    assert!(
+        reload_off
+            .effects
+            .hw_calls
+            .iter()
+            .any(|c| c.action == "lease_release"),
+        "pack_reload flipping show_habitat true->false must release Tier 1 lease"
+    );
+    assert!(
+        reload_off
+            .effects
+            .audio_cmds
+            .iter()
+            .any(|c| matches!(c, AudioCmd::Stop { .. })),
+        "pack_reload flipping show_habitat true->false must stop Buddy audio"
+    );
+    assert!(
+        !rstats.loaded.load(Ordering::SeqCst),
+        "pack_reload must preserve lazy 0 MB LocalLlm standby"
+    );
 
     Ok(())
 }

@@ -1777,6 +1777,22 @@ impl LlmWorker {
         }
     }
 
+    /// Handles a `models/` directory change without breaking lazy `0 MB` standby: reloads weights
+    /// when already resident (or non-lazy), otherwise re-arms lazy standby so a newly dropped GGUF
+    /// loads transparently on the next `ask` or active-habitat trigger.
+    pub fn on_models_dir_changed(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        if self.model_loaded() || !self.lazy_load {
+            self.reload_models();
+        } else if !self.is_low_battery() {
+            if let Ok(mut snap) = self.status.lock() {
+                snap.fallback_reason = Some(LAZY_UNLOADED_REASON.to_owned());
+            }
+        }
+    }
+
     /// Triggers a non-blocking model rescan/load if `LocalLlm` is active and not on low battery.
     pub fn reload_models(&mut self) {
         if !self.enabled {

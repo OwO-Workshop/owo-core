@@ -23,6 +23,7 @@ pub struct AudioStatus {
 pub struct AudioController {
     display_audio_enabled: bool,
     speak_listening: bool,
+    speak_mute_sent: bool,
     hw_overlay_muted: bool,
     disposed: bool,
     emitted_cmds: u64,
@@ -34,6 +35,7 @@ impl Default for AudioController {
         Self {
             display_audio_enabled: false,
             speak_listening: false,
+            speak_mute_sent: false,
             hw_overlay_muted: false,
             disposed: true,
             emitted_cmds: 0,
@@ -66,64 +68,57 @@ impl AudioController {
         }
     }
 
-    /// Updates `display.audio` opt-in setting. Disabling disposes the audio queue immediately.
-    pub fn set_display_audio_enabled(&mut self, enabled: bool) -> Vec<AudioCmd> {
-        self.set_display_audio_enabled_gated(enabled, true)
-    }
-
     /// Updates `display.audio` opt-in setting gated on whether the visual habitat is active.
     /// When `habitat_active` is `false`, `display_audio_enabled` is recorded without un-disposing
     /// the queue so hidden/minimal biomes emit zero audio.
-    pub fn set_display_audio_enabled_gated(
-        &mut self,
-        enabled: bool,
-        habitat_active: bool,
-    ) -> Vec<AudioCmd> {
-        let was_active = self.display_audio_enabled && !self.disposed;
-        self.display_audio_enabled = enabled;
+    pub fn set_display_audio_enabled(&mut self, enabled: bool, habitat_active: bool) -> Vec<AudioCmd> {
         if enabled && habitat_active {
+            self.display_audio_enabled = true;
             self.disposed = false;
+            if self.speak_mute_sent && !self.is_effectively_muted() {
+                self.speak_mute_sent = false;
+                self.emitted_cmds = self.emitted_cmds.saturating_add(1);
+                return vec![AudioCmd::SetMute {
+                    muted: false,
+                    reason: Some("speak_idle".to_owned()),
+                }];
+            }
             Vec::new()
         } else {
-            self.disposed = true;
-            if was_active {
-                self.emitted_cmds = self.emitted_cmds.saturating_add(1);
-                vec![AudioCmd::Stop { cue_id: None }]
-            } else {
-                Vec::new()
-            }
+            let cmds = self.dispose();
+            self.display_audio_enabled = enabled;
+            cmds
         }
     }
 
     /// Re-arms or disposes Buddy audio when `habitat_active()` transitions.
     pub fn set_habitat_active(&mut self, active: bool) -> Vec<AudioCmd> {
-        if active {
-            if self.display_audio_enabled {
-                self.disposed = false;
-            }
-            Vec::new()
-        } else {
-            self.dispose()
-        }
+        self.set_display_audio_enabled(self.display_audio_enabled, active)
     }
 
     /// Updates `OwO Speak` `Listening` hard-mute state. Entering `Listening` immediately hard-mutes
-    /// and stops active cues across surfaces.
+    /// and stops active cues across surfaces (emitting zero commands when Buddy audio is disposed).
     pub fn set_speak_listening(&mut self, listening: bool) -> Vec<AudioCmd> {
         if self.speak_listening == listening {
             return Vec::new();
         }
         self.speak_listening = listening;
         if listening {
-            self.emitted_cmds = self.emitted_cmds.saturating_add(2);
-            vec![
-                AudioCmd::SetMute {
-                    muted: true,
-                    reason: Some("speak_listening".to_owned()),
-                },
-                AudioCmd::Stop { cue_id: None },
-            ]
-        } else if !self.is_effectively_muted() {
+            if !self.disposed && self.display_audio_enabled {
+                self.speak_mute_sent = true;
+                self.emitted_cmds = self.emitted_cmds.saturating_add(2);
+                vec![
+                    AudioCmd::SetMute {
+                        muted: true,
+                        reason: Some("speak_listening".to_owned()),
+                    },
+                    AudioCmd::Stop { cue_id: None },
+                ]
+            } else {
+                Vec::new()
+            }
+        } else if self.speak_mute_sent && !self.is_effectively_muted() {
+            self.speak_mute_sent = false;
             self.emitted_cmds = self.emitted_cmds.saturating_add(1);
             vec![AudioCmd::SetMute {
                 muted: false,
