@@ -762,18 +762,12 @@ impl HelloParams {
     /// daemon, populating protocol constants, `max_frame_bytes`, current `pid`, and a default
     /// `instance_id` (`"<service_id>-<pid>"`).
     #[must_use]
-    pub fn product<C, F>(
+    pub fn product(
         service_id: impl Into<String>,
         version: impl Into<String>,
-        capabilities: C,
-        features: F,
-    ) -> Self
-    where
-        C: IntoIterator,
-        C::Item: AsRef<str>,
-        F: IntoIterator,
-        F::Item: AsRef<str>,
-    {
+        capabilities: &[&str],
+        features: &[&str],
+    ) -> Self {
         let service_id = service_id.into();
         let pid = std::process::id().max(1);
         let instance_id = format!("{service_id}-{pid}");
@@ -790,11 +784,8 @@ impl HelloParams {
                 pid,
                 instance_id,
             },
-            capabilities: capabilities
-                .into_iter()
-                .map(|s| s.as_ref().to_owned())
-                .collect(),
-            features: features.into_iter().map(|s| s.as_ref().to_owned()).collect(),
+            capabilities: capabilities.iter().map(|&s| s.to_owned()).collect(),
+            features: features.iter().map(|&s| s.to_owned()).collect(),
             required_features: Vec::new(),
         }
     }
@@ -810,8 +801,8 @@ mod tests {
         let hello = HelloParams::product(
             "stats",
             "2.0.0",
-            ["commands", "state.publish"],
-            [FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS],
+            &["commands", "state.publish"],
+            &[FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS],
         );
         hello.validate()?;
         assert_eq!(hello.protocol, PROTOCOL_NAME);
@@ -829,10 +820,11 @@ mod tests {
         assert_eq!(hello.features, vec![FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS]);
         assert!(hello.required_features.is_empty());
 
-        // Supports empty feature/capability slices cleanly
-        let empty = HelloParams::product("pty", "2.0.0", ["state"], std::iter::empty::<&str>());
+        // Empty slices require zero type annotations; invalid service_id still fails validate()
+        let empty = HelloParams::product("pty", "2.0.0", &["state"], &[]);
         empty.validate()?;
         assert!(empty.features.is_empty());
+        assert!(HelloParams::product("", "2.0.0", &[], &[]).validate().is_err());
         Ok(())
     }
 }

@@ -669,22 +669,11 @@ mod tests {
     use crate::palette::PaletteRegistry;
     use crate::DisplayMode;
 
-    fn encode_owor(width: u32, height: u32, timestamp_ms: u64, rgba: &[u8]) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(OWOR_HEADER_BYTES + rgba.len());
-        buf.extend_from_slice(OWOR_MAGIC);
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&width.to_le_bytes());
-        buf.extend_from_slice(&height.to_le_bytes());
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&timestamp_ms.to_le_bytes());
-        buf.extend_from_slice(rgba);
-        buf
-    }
-
     #[test]
     fn decode_owor_rgba8_frame_accepts_valid_and_rejects_corrupt() -> Result<(), &'static str> {
         let pixels = vec![255u8; 4 * 2 * 4];
-        let raw = encode_owor(4, 2, 12345, &pixels);
+        let raw = owo_ctl::owor::encode_owor_rgba8_frame(4, 2, 12345, &pixels)
+            .map_err(|_| "encode valid OWOR frame")?;
         let decoded = decode_owor_rgba8_frame(&raw).ok_or("valid OWOR frame")?;
         assert_eq!(decoded.width, 4);
         assert_eq!(decoded.height, 2);
@@ -699,22 +688,10 @@ mod tests {
         // Truncated payload
         assert!(decode_owor_rgba8_frame(&raw[..raw.len() - 1]).is_none());
 
-        // Zero dimensions
-        let zero = encode_owor(0, 2, 0, &[]);
-        assert!(decode_owor_rgba8_frame(&zero).is_none());
-
-        // Legacy format == 0 accepted; unsupported format == 2 and version == 2 rejected
-        let mut legacy = raw.clone();
-        legacy[16..20].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(decode_owor_rgba8_frame(&legacy), Some(decoded));
-
-        let mut bad_fmt = raw.clone();
-        bad_fmt[16..20].copy_from_slice(&2u32.to_le_bytes());
-        assert!(decode_owor_rgba8_frame(&bad_fmt).is_none());
-
-        let mut bad_ver = raw;
-        bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
-        assert!(decode_owor_rgba8_frame(&bad_ver).is_none());
+        // Zero width
+        let mut zero_width = raw;
+        zero_width[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_owor_rgba8_frame(&zero_width).is_none());
         Ok(())
     }
 

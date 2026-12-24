@@ -685,7 +685,8 @@ pub fn recv_stream_fd(
 ///
 /// Delegates to [`recv_stream_fd`] (preserving `FD_CLOEXEC`, `MSG_CTRUNC`, `!= 1` FD, and
 /// `fstat(2)` verification with zero FD leaks) and fails closed if the received tag is not an
-/// exact 4-byte `u32 BE` `stream_id`.
+/// exact 4-byte `u32 BE` `stream_id`. Callers must treat `Err(CtlError::InvalidFrame(_))` as
+/// connection-fatal and never resume frame reads after a desynced drain.
 pub fn drain_stream_fd(sock_fd: RawFd, expected_kind: StreamFdKind) -> Result<u32, CtlError> {
     let mut tag = [0u8; INBAND_STREAM_ID_LEN];
     let (n, fd) = recv_stream_fd(sock_fd, &mut tag, expected_kind)?;
@@ -875,10 +876,6 @@ impl ShmRegion {
                 max: capacity,
             });
         }
-        let payload_len = u32::try_from(total_len).map_err(|_| CtlError::FrameTooLarge {
-            len: total_len,
-            max: capacity,
-        })?;
 
         let _guard = self.write_lock.lock().map_err(|_| CtlError::LockPoisoned)?;
         let header = self.header();
@@ -886,7 +883,8 @@ impl ShmRegion {
         header.seq.store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
 
-        header.payload_len.store(payload_len, Ordering::Relaxed);
+        // Compile-time assert guarantees `capacity < MAX_SHM_BYTES <= u32::MAX`.
+        header.payload_len.store(total_len as u32, Ordering::Relaxed);
         header.flags.store(flags, Ordering::Relaxed);
         let dst = self.payload_atoms();
         let mut offset = 0usize;
@@ -1201,30 +1199,40 @@ mod tests {
 
     #[test]
     fn write_slot_vectored_concurrent_writers_never_tear_readers() -> TestResult {
+        struct StopGuard(Arc<AtomicBool>);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         let dir = TempShmDir::create("vec-conc")?;
         let (writer, fd) = ShmRegion::create_unlinked(&dir.0, 28 + 1024)?;
         let writer = Arc::new(writer);
         let reader = ShmRegion::map_from_fd(&fd, false)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_guard = StopGuard(Arc::clone(&stop));
 
         let stop_r = Arc::clone(&stop);
-        let reader_thread = thread::spawn(move || -> Result<(), String> {
+        let reader_thread = thread::spawn(move || -> Result<ShmRegion, String> {
             let mut scratch = Vec::new();
             while !stop_r.load(Ordering::Acquire) {
-                if let Ok((seq, _)) = reader.read_slot(&mut scratch, 64)
-                    && seq > 0
-                {
-                    let frame = decode_owor_rgba8_frame(&scratch)
-                        .map_err(|e| format!("corrupt OWOR frame at seq {seq}: {e}"))?;
-                    let Some(&first) = frame.rgba.first() else {
-                        return Err("empty rgba".into());
-                    };
-                    if frame.rgba.iter().any(|&b| b != first) {
-                        return Err("torn vectored SHM payload observed".into());
+                match reader.read_slot(&mut scratch, 64) {
+                    Ok((0, _)) | Err(CtlError::Timeout(_)) => {}
+                    Ok((seq, _)) => {
+                        let frame = decode_owor_rgba8_frame(&scratch)
+                            .map_err(|e| format!("corrupt OWOR frame at seq {seq}: {e}"))?;
+                        let Some(&first) = frame.rgba.first() else {
+                            return Err("empty rgba".into());
+                        };
+                        if frame.rgba.iter().any(|&b| b != first) {
+                            return Err("torn vectored SHM payload observed".into());
+                        }
                     }
+                    Err(err) => return Err(format!("unexpected read_slot error: {err}")),
                 }
             }
-            Ok(())
+            Ok(reader)
         });
 
         let mut handles = Vec::new();
@@ -1246,10 +1254,21 @@ mod tests {
             let res = h.join().map_err(|_| "writer thread panicked")?;
             res?;
         }
-        stop.store(true, Ordering::Release);
-        let read_res = reader_thread.join().map_err(|_| "reader thread panicked")?;
-        read_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        drop(stop_guard);
+        let reader = reader_thread
+            .join()
+            .map_err(|_| "reader thread panicked")?
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         assert_eq!(writer.seq(), 4 * 80 * 2);
+
+        // Final quiescent read ensures at least one complete vectored frame is always verified.
+        let mut final_buf = Vec::new();
+        let (final_seq, _) = reader.read_slot(&mut final_buf, 16)?;
+        assert_eq!(final_seq, 4 * 80 * 2);
+        let final_frame = decode_owor_rgba8_frame(&final_buf)?;
+        assert_eq!((final_frame.width, final_frame.height), (16, 16));
+        let first = *final_frame.rgba.first().ok_or("empty final rgba")?;
+        assert!(final_frame.rgba.iter().all(|&b| b == first));
         Ok(())
     }
 
