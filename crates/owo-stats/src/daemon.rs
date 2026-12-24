@@ -10,8 +10,7 @@
 //!   `Ping`, and `service.call("stats", ...)` frames are never dropped or deadlocked.
 
 use std::collections::{HashMap, VecDeque};
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,12 +18,11 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use owo_ctl::{
-    BackoffConfig, ClientIdentity, Clock, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject,
-    FEATURE_RPC_CANCEL, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ProductDaemonRunner,
+    BackoffConfig, Clock, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventReactor,
+    FEATURE_RPC_CANCEL, HelloParams, PeerAuthPolicy, PollEvent, ProductDaemonRunner,
     RegisterParams, RunnerExit, ServiceCallParams, SessionExit, StateDeltaParams, StateEntry,
-    StateGetParams, StateGetResult, StateWatchParams, StateWatchResult,
-    parse_hub_draining_reconnect_ms, read_frame, set_fd_cloexec, write_frame,
+    StateGetParams, StateGetResult, StateWatchParams, StateWatchResult, WakePipe, WakePipeWaker,
+    parse_hub_draining_reconnect_ms, read_frame, write_frame,
 };
 use serde_json::{Map, Value, json};
 
@@ -41,9 +39,9 @@ const FALLBACK_LEASE_TTL_MS: u64 = 60_000;
 const FALLBACK_LEASE_RENEW_MARGIN_MS: u64 = 30_000;
 
 /// Non-blocking self-pipe wake handle allowing clean shutdown without polling timers.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct WakeHandle {
-    write_fd: OwnedFd,
+    waker: WakePipeWaker,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -51,9 +49,7 @@ impl WakeHandle {
     /// Signals shutdown and wakes the reactor immediately with 1 byte on the self-pipe.
     pub fn wake(&self) {
         self.shutdown.store(true, Ordering::Release);
-        let byte: [u8; 1] = [1];
-        // SAFETY: `write_fd` is an open non-blocking pipe write end; `byte` is valid stack memory.
-        let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        let _ = self.waker.wake();
     }
 
     #[must_use]
@@ -64,53 +60,27 @@ impl WakeHandle {
     /// Returns the raw write descriptor for async-signal-safe `SIGINT`/`SIGTERM` handlers.
     #[must_use]
     pub fn raw_write_fd(&self) -> RawFd {
-        self.write_fd.as_raw_fd()
+        self.waker.raw_fd()
     }
 }
 
-/// Pair of reactor read-end + [`WakeHandle`] created by [`create_wake_pair`].
+/// Pair of reactor wake-pipe + [`WakeHandle`] created by [`create_wake_pair`].
 pub struct WakePair {
-    pub read_fd: OwnedFd,
+    pub read_fd: WakePipe,
     pub handle: WakeHandle,
 }
 
 /// Creates a `FD_CLOEXEC | O_NONBLOCK` self-pipe for zero-timer shutdown wakeup.
 pub fn create_wake_pair() -> Result<WakePair, StatsError> {
-    let mut fds: [libc::c_int; 2] = [-1, -1];
-    // SAFETY: `fds` is a valid 2-element stack array.
-    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    if rc < 0 {
-        return Err(StatsError::Io(io::Error::last_os_error()));
-    }
-    // SAFETY: `pipe()` succeeded, so both fds are freshly allocated valid descriptors.
-    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-
-    set_fd_cloexec(read_fd.as_raw_fd())?;
-    set_fd_cloexec(write_fd.as_raw_fd())?;
-    set_fd_nonblock(read_fd.as_raw_fd())?;
-    set_fd_nonblock(write_fd.as_raw_fd())?;
-
+    let pipe = WakePipe::new()?;
+    let waker = pipe.waker();
     Ok(WakePair {
-        read_fd,
+        read_fd: pipe,
         handle: WakeHandle {
-            write_fd,
+            waker,
             shutdown: Arc::new(AtomicBool::new(false)),
         },
     })
-}
-
-fn set_fd_nonblock(fd: RawFd) -> Result<(), StatsError> {
-    // SAFETY: `fcntl(F_GETFL)` / `fcntl(F_SETFL)` on a valid owned descriptor.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(StatsError::Io(io::Error::last_os_error()));
-    }
-    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    if rc < 0 {
-        return Err(StatsError::Io(io::Error::last_os_error()));
-    }
-    Ok(())
 }
 
 /// Event returned by [`Reactor::wait`].
@@ -122,212 +92,86 @@ pub struct ReactorReady {
     pub timed_out: bool,
 }
 
-/// Persistent single-threaded OS reactor (`kqueue` on macOS, `poll(2)` on POSIX) supporting
-/// true `Indefinite` (`NULL` / `-1`) waits with **0 kernel timer wakeups** when parked.
+/// Persistent single-threaded OS reactor backed by [`owo_ctl::EventReactor`] supporting true
+/// `Indefinite` (`NULL` / `-1`) waits with **0 kernel timer wakeups** when parked.
 pub struct Reactor {
-    #[cfg(target_os = "macos")]
-    kq_fd: OwnedFd,
+    inner: EventReactor,
     socket_fd: RawFd,
-    wake_read_fd: OwnedFd,
+    wake_pipe: WakePipe,
+    events: Vec<PollEvent>,
 }
 
 impl Reactor {
-    /// Creates a reactor monitoring `socket_fd` and `wake_read_fd` for readability.
-    pub fn new(socket_fd: RawFd, wake_read_fd: OwnedFd) -> Result<Self, StatsError> {
-        #[cfg(target_os = "macos")]
-        {
-            // SAFETY: `kqueue()` takes no arguments and returns a new fd or `-1`.
-            let raw = unsafe { libc::kqueue() };
-            if raw < 0 {
-                return Err(StatsError::Io(io::Error::last_os_error()));
-            }
-            // SAFETY: `raw >= 0` is newly allocated and owned solely by `kq_fd`.
-            let kq_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            set_fd_cloexec(kq_fd.as_raw_fd())?;
+    const TOK_SOCKET: usize = 1;
+    const TOK_WAKE: usize = 2;
 
-            let mut changes: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
-            changes[0].ident = socket_fd as libc::uintptr_t;
-            changes[0].filter = libc::EVFILT_READ;
-            changes[0].flags = libc::EV_ADD | libc::EV_ENABLE;
-
-            changes[1].ident = wake_read_fd.as_raw_fd() as libc::uintptr_t;
-            changes[1].filter = libc::EVFILT_READ;
-            changes[1].flags = libc::EV_ADD | libc::EV_ENABLE;
-
-            let mut empty_out: [libc::kevent; 0] = [];
-            let zero_ts = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            // SAFETY: `changes` has len 2, `empty_out` has len 0, `zero_ts` is stack-allocated.
-            let rc = unsafe {
-                libc::kevent(
-                    kq_fd.as_raw_fd(),
-                    changes.as_ptr(),
-                    2,
-                    empty_out.as_mut_ptr(),
-                    0,
-                    &raw const zero_ts,
-                )
-            };
-            if rc < 0 {
-                return Err(StatsError::Io(io::Error::last_os_error()));
-            }
-
-            Ok(Self {
-                kq_fd,
-                socket_fd,
-                wake_read_fd,
-            })
+    /// Creates a reactor monitoring `socket_fd` and `wake_pipe` for readability.
+    pub fn new(socket_fd: RawFd, wake_pipe: WakePipe) -> Result<Self, StatsError> {
+        let mut inner = EventReactor::new()?;
+        inner.register_read(socket_fd, Self::TOK_SOCKET)?;
+        if let Err(err) = inner.register_read(wake_pipe.read_fd(), Self::TOK_WAKE) {
+            let _ = inner.deregister(socket_fd);
+            return Err(StatsError::Ctl(err));
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Ok(Self {
-                socket_fd,
-                wake_read_fd,
-            })
-        }
+        Ok(Self {
+            inner,
+            socket_fd,
+            wake_pipe,
+            events: Vec::with_capacity(4),
+        })
     }
 
-    /// Waits for `socket_fd`, `wake_read_fd`, or `timeout`.
+    /// Waits for `socket_fd`, `wake_pipe`, or `timeout`.
     ///
     /// When `timeout == WaitTimeout::Indefinite`, passes `NULL` (`kevent`) / `-1` (`poll`) so
     /// the kernel arms **zero** timers and produces **0 wakeups** while parked.
-    pub fn wait(&self, timeout: WaitTimeout) -> Result<ReactorReady, StatsError> {
-        #[cfg(target_os = "macos")]
-        {
-            let empty_in: [libc::kevent; 0] = [];
-            let mut events: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
-            let ts_storage = match timeout {
-                WaitTimeout::Indefinite => None,
-                WaitTimeout::After(dur) => Some(libc::timespec {
-                    tv_sec: i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
-                    tv_nsec: i64::from(dur.subsec_nanos()),
-                }),
-            };
-            let ts_ptr = match &ts_storage {
-                Some(ts) => &raw const *ts,
-                None => std::ptr::null(),
-            };
-
-            // SAFETY: `empty_in` has len 0, `events` has len 4, `ts_ptr` is valid or NULL.
-            let n = unsafe {
-                libc::kevent(
-                    self.kq_fd.as_raw_fd(),
-                    empty_in.as_ptr(),
-                    0,
-                    events.as_mut_ptr(),
-                    events.len() as libc::c_int,
-                    ts_ptr,
-                )
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    // Drain wake pipe check in case SIGINT/SIGTERM wrote to self-pipe.
-                    return Ok(ReactorReady {
-                        woken: self.drain_wake_pipe(),
-                        ..ReactorReady::default()
-                    });
-                }
-                return Err(StatsError::Io(err));
-            }
-            if n == 0 {
+    pub fn wait(&mut self, timeout: WaitTimeout) -> Result<ReactorReady, StatsError> {
+        let opt_timeout = match timeout {
+            WaitTimeout::Indefinite => None,
+            WaitTimeout::After(dur) => Some(dur),
+        };
+        let n = self.inner.wait(&mut self.events, opt_timeout)?;
+        if n == 0 {
+            if self.wake_pipe.drain() {
                 return Ok(ReactorReady {
-                    timed_out: true,
+                    woken: true,
                     ..ReactorReady::default()
                 });
             }
+            return Ok(ReactorReady {
+                timed_out: opt_timeout.is_some(),
+                ..ReactorReady::default()
+            });
+        }
 
-            let mut ready = ReactorReady::default();
-            let count = (n as usize).min(events.len());
-            for ev in &events[..count] {
-                if (ev.flags & libc::EV_ERROR) != 0 && ev.data != 0 {
-                    let errno = i32::try_from(ev.data).unwrap_or(libc::EINVAL);
-                    return Err(StatsError::Io(io::Error::from_raw_os_error(errno)));
-                }
-                if ev.ident == self.socket_fd as libc::uintptr_t {
+        let mut ready = ReactorReady::default();
+        for ev in &self.events {
+            if ev.token == Self::TOK_SOCKET {
+                if ev.readable {
                     ready.socket_readable = true;
-                    if (ev.flags & libc::EV_EOF) != 0 {
-                        ready.socket_hangup = true;
-                    }
-                } else if ev.ident == self.wake_read_fd.as_raw_fd() as libc::uintptr_t {
-                    let _ = self.drain_wake_pipe();
-                    ready.woken = true;
                 }
+                if ev.hangup {
+                    ready.socket_hangup = true;
+                }
+            } else if ev.token == Self::TOK_WAKE {
+                let _ = self.wake_pipe.drain();
+                ready.woken = true;
             }
-            Ok(ready)
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let mut pfds = [
-                libc::pollfd {
-                    fd: self.socket_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.wake_read_fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let timeout_ms: libc::c_int = match timeout {
-                WaitTimeout::Indefinite => -1,
-                WaitTimeout::After(dur) => {
-                    libc::c_int::try_from(dur.as_millis()).unwrap_or(libc::c_int::MAX)
-                }
-            };
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    return Ok(ReactorReady {
-                        woken: self.drain_wake_pipe(),
-                        ..ReactorReady::default()
-                    });
-                }
-                return Err(StatsError::Io(err));
-            }
-            if rc == 0 {
-                return Ok(ReactorReady {
-                    timed_out: true,
-                    ..ReactorReady::default()
-                });
-            }
-            let woken = (pfds[1].revents & libc::POLLIN) != 0;
-            if woken {
-                let _ = self.drain_wake_pipe();
-            }
-            Ok(ReactorReady {
-                socket_readable: (pfds[0].revents & libc::POLLIN) != 0,
-                socket_hangup: (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
-                    != 0,
-                woken,
-                timed_out: false,
-            })
-        }
+        Ok(ready)
     }
 
-    fn drain_wake_pipe(&self) -> bool {
-        let mut buf = [0u8; 32];
-        let mut drained = false;
-        loop {
-            // SAFETY: non-blocking read into stack buffer `buf`.
-            let n = unsafe {
-                libc::read(
-                    self.wake_read_fd.as_raw_fd(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
-            };
-            if n > 0 {
-                drained = true;
-                continue;
-            }
-            break;
-        }
-        drained
+    /// Total number of underlying [`EventReactor::wait`] returns observed by this reactor.
+    #[must_use]
+    pub const fn wakeups(&self) -> u64 {
+        self.inner.wakeups()
+    }
+}
+
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        let _ = self.inner.deregister(self.socket_fd);
+        let _ = self.inner.deregister(self.wake_pipe.read_fd());
     }
 }
 
@@ -454,37 +298,22 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<(Self, WakeHandle), StatsError> {
         let pid = std::process::id().max(1);
-        let hello = HelloParams {
-            protocol: PROTOCOL_NAME.to_owned(),
-            protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: MIN_PROTOCOL_VERSION,
-            spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-            max_frame_bytes: MAX_FRAME_BYTES as u32,
-            role: PeerRole::Product,
-            client: ClientIdentity {
-                service_id: Some(SERVICE_ID.to_owned()),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                pid,
-                instance_id: format!("owo-stats-{pid}"),
-            },
-            capabilities: vec!["commands".into(), "state.publish".into()],
-            features: vec![FEATURE_RPC_CANCEL.into()],
-            required_features: Vec::new(),
-        };
+        let hello = HelloParams::product(
+            SERVICE_ID,
+            env!("CARGO_PKG_VERSION"),
+            &["commands", "state.publish"],
+            &[FEATURE_RPC_CANCEL],
+        );
         let mut client =
             CtlClient::connect_with_policy(socket_path, connect_timeout, &PeerAuthPolicy::default())?;
         let _ = client.handshake(&hello)?;
 
-        let mut pending_inbound = VecDeque::new();
+        let mut buffered = Vec::new();
         // Subscribe to `StateTable` BEFORE `service.register`, buffering any async `state.delta`
         // notifications so startup RPCs never collide with interleaved frames.
         let watch_params = StateWatchParams::default();
-        let watch_raw = call_buffering_async(
-            &mut client,
-            "state.watch",
-            to_json_map(&watch_params)?,
-            &mut pending_inbound,
-        )?;
+        let watch_raw =
+            client.call_buffering("state.watch", to_json_map(&watch_params)?, &mut buffered)?;
         let watch_res: StateWatchResult = serde_json::from_value(Value::Object(watch_raw))
             .map_err(|err| StatsError::InvalidParams(format!("invalid state.watch result: {err}")))?;
 
@@ -494,9 +323,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         if sync_cadence_from_hub {
             let mut get_cfg = Map::new();
             get_cfg.insert("key".into(), Value::String("stats.cadence_ms".to_owned()));
-            if let Ok(cfg_res) =
-                call_buffering_async(&mut client, "config.get", get_cfg, &mut pending_inbound)
-            {
+            if let Ok(cfg_res) = client.call_buffering("config.get", get_cfg, &mut buffered) {
                 if cfg_res.get("found").and_then(Value::as_bool) == Some(true) {
                     if let Some(ms) = cfg_res.get("value").and_then(Value::as_u64) {
                         let _ = engine.set_cadence_ms(ms, clock.now_ms());
@@ -514,12 +341,8 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             abilities: build_ability_manifest(),
             extra: Map::new(),
         };
-        let _ = call_buffering_async(
-            &mut client,
-            "service.register",
-            to_json_map(&reg)?,
-            &mut pending_inbound,
-        )?;
+        let _ = client.call_buffering("service.register", to_json_map(&reg)?, &mut buffered)?;
+        let pending_inbound = VecDeque::from(buffered);
 
         let max_frame_bytes = client.max_frame_bytes();
         let next_odd_id = client.next_request_id();
@@ -529,10 +352,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
 
         let wake_pair = create_wake_pair()?;
         let reactor = Reactor::new(stream.as_raw_fd(), wake_pair.read_fd)?;
-        let external_handle = WakeHandle {
-            write_fd: wake_pair.handle.write_fd.try_clone()?,
-            shutdown: Arc::clone(&wake_pair.handle.shutdown),
-        };
+        let external_handle = wake_pair.handle.clone();
 
         let mut daemon = Self {
             engine,
@@ -705,6 +525,12 @@ impl<M: MetricsSampler> StatsDaemon<M> {
     #[must_use]
     pub const fn engine(&self) -> &StatsEngine {
         &self.engine
+    }
+
+    /// Total number of [`EventReactor::wait`] returns observed by this daemon session.
+    #[must_use]
+    pub const fn reactor_wakeups(&self) -> u64 {
+        self.reactor.wakeups()
     }
 
     fn sync_lease_tracking_with_gate(&mut self) {
@@ -1030,24 +856,6 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         };
         write_frame(&mut self.stream, &notify, self.max_frame_bytes)?;
         Ok(())
-    }
-}
-
-fn call_buffering_async(
-    client: &mut CtlClient<UnixStream>,
-    method: &str,
-    params: Map<String, Value>,
-    pending_inbound: &mut VecDeque<Envelope>,
-) -> Result<Map<String, Value>, StatsError> {
-    let id = client.send_request(method, params)?;
-    loop {
-        match client.recv_envelope()? {
-            Envelope::ResOk { id: res_id, result } if res_id == id => return Ok(result),
-            Envelope::ResErr { id: res_id, error } if res_id == id => {
-                return Err(StatsError::Ctl(CtlError::Remote(error)));
-            }
-            other => pending_inbound.push_back(other),
-        }
     }
 }
 

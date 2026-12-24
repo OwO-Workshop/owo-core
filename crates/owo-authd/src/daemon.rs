@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use owo_ctl::{
     drain_wake_fd, parse_hub_draining_reconnect_ms, read_frame, write_frame, BackoffConfig,
-    ClientIdentity, CtlClient, CtlError, Envelope, EventReactor, EventSubscribeParams, HelloParams,
-    PeerRole, PollEvent, ProductDaemonRunner, RegisterParams, RunnerExit, SessionExit,
-    FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_LOCAL,
+    CtlClient, CtlError, Envelope, EventReactor, EventSubscribeParams, HelloParams, PollEvent,
+    ProductDaemonRunner, RegisterParams, RunnerExit, SessionExit, FEATURE_RPC_CANCEL,
+    RESERVED_HOST_LOCAL,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -130,71 +130,9 @@ impl<K: KeychainBackend> AuthDaemon<K> {
     pub fn connect(
         socket_path: &Path,
         timeout: Duration,
-        mut service: AuthService<K>,
+        service: AuthService<K>,
     ) -> Result<Self, AuthError> {
-        let mut client = CtlClient::connect(socket_path, timeout)?;
-        let hello = HelloParams {
-            protocol: PROTOCOL_NAME.to_owned(),
-            protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: PROTOCOL_VERSION,
-            spec_version: None,
-            max_frame_bytes: MAX_FRAME_BYTES as u32,
-            role: PeerRole::Product,
-            client: ClientIdentity {
-                instance_id: format!("owo-authd-{}", std::process::id()),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                pid: std::process::id(),
-                service_id: Some(AUTH_SERVICE_ID.to_owned()),
-            },
-            capabilities: vec!["state".to_owned()],
-            features: vec![FEATURE_RPC_CANCEL.to_owned()],
-            required_features: Vec::new(),
-        };
-        let _hello_res = client.handshake(&hello)?;
-
-        // Sync config and subscribe BEFORE `service.register` so no incoming `service.call`
-        // can race with blocking `client.call` replies during startup.
-        sync_config_from_hub(&mut client, &mut service)?;
-
-        let sub = EventSubscribeParams {
-            topics: vec!["config.changed".to_owned()],
-            since_seq: None,
-            hub_epoch: None,
-            extra: Map::new(),
-        };
-        let _ = client.call("events.subscribe", to_json_map(&sub)?)?;
-
-        let reg = RegisterParams {
-            service_id: AUTH_SERVICE_ID.to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid: std::process::id(),
-            host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
-            capabilities: vec!["state".to_owned()],
-            abilities: auth_ability_manifest()?,
-            extra: Map::new(),
-        };
-        let _ = client.call("service.register", to_json_map(&reg)?)?;
-
-        let max_frame_bytes = client.max_frame_bytes();
-        let next_odd_id = client.next_request_id();
-        let stream = client.into_inner();
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-        let mut daemon = Self {
-            service,
-            stream,
-            socket_path: socket_path.to_path_buf(),
-            probe_schedule: None,
-            max_frame_bytes,
-            next_odd_id,
-            pending_config_gets: HashMap::new(),
-            pending_handoff_calls: HashSet::new(),
-            last_session_wakeups: 0,
-        };
-        // Publish initial snapshots via one-way `Notify` after registration.
-        daemon.publish_state_snapshots()?;
-        Ok(daemon)
+        Self::connect_returning_service(socket_path, timeout, service).map_err(|boxed| boxed.1)
     }
 
     /// Enables running the Zone B2 probe helper (`owo-auth-probe --once`) at daemon startup
@@ -432,23 +370,12 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             Ok(c) => c,
             Err(err) => return Err(Box::new((service, AuthError::Ctl(err)))),
         };
-        let hello = HelloParams {
-            protocol: PROTOCOL_NAME.to_owned(),
-            protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: PROTOCOL_VERSION,
-            spec_version: None,
-            max_frame_bytes: MAX_FRAME_BYTES as u32,
-            role: PeerRole::Product,
-            client: ClientIdentity {
-                instance_id: format!("owo-authd-{}", std::process::id()),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                pid: std::process::id(),
-                service_id: Some(AUTH_SERVICE_ID.to_owned()),
-            },
-            capabilities: vec!["state".to_owned()],
-            features: vec![FEATURE_RPC_CANCEL.to_owned()],
-            required_features: Vec::new(),
-        };
+        let hello = HelloParams::product(
+            AUTH_SERVICE_ID,
+            env!("CARGO_PKG_VERSION"),
+            &["state"],
+            &[FEATURE_RPC_CANCEL],
+        );
         if let Err(err) = client.handshake(&hello) {
             return Err(Box::new((service, AuthError::Ctl(err))));
         }

@@ -719,7 +719,7 @@ fn component_manifest_and_ability_manifest_satisfy_v2_schema_and_charter() -> Te
 fn os_reactor_indefinite_wait_blocks_with_zero_spurious_wakeups_until_woken() -> TestResult {
     let (sock_a, _sock_b) = UnixStream::pair()?;
     let wake_pair = create_wake_pair()?;
-    let reactor = Reactor::new(sock_a.as_raw_fd(), wake_pair.read_fd)?;
+    let mut reactor = Reactor::new(sock_a.as_raw_fd(), wake_pair.read_fd)?;
     let wake_handle = wake_pair.handle;
 
     let woke_at = Arc::new(AtomicU64::new(0));
@@ -755,6 +755,71 @@ fn os_reactor_indefinite_wait_blocks_with_zero_spurious_wakeups_until_woken() ->
         elapsed_ms >= 110,
         "reactor must remain parked until wake (elapsed={elapsed_ms}ms)"
     );
+    Ok(())
+}
+
+#[test]
+fn stats_daemon_zero_idle_wakeups_when_parked_and_wakes_immediately_on_shutdown() -> TestResult {
+    let tmp = temp_test_dir("zero-wake-524")?;
+    let sock_path = tmp.join("owod.sock");
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut hub_server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(UptimeClock::new());
+    let (mut daemon, wake_handle) = StatsDaemon::connect(
+        &sock_path,
+        Duration::from_secs(2),
+        StatsConfig::default(),
+        MacosMetricsSampler::new(),
+        clock,
+    )?;
+
+    let wakeups = Arc::new(AtomicU64::new(u64::MAX));
+    let wakeups_out = Arc::clone(&wakeups);
+    let started = Instant::now();
+    let worker = thread::spawn(move || -> Result<u64, String> {
+        daemon.run().map_err(|err| err.to_string())?;
+        let count = daemon.reactor_wakeups();
+        wakeups_out.store(count, Ordering::Release);
+        Ok(count)
+    });
+
+    // Park 320 ms with `hw.display_active == false` -> EventReactor must arm zero timers.
+    thread::sleep(Duration::from_millis(320));
+    assert_eq!(
+        wakeups.load(Ordering::Acquire),
+        u64::MAX,
+        "parked StatsDaemon must remain blocked until woken"
+    );
+
+    let wake_issued = Instant::now();
+    wake_handle.wake();
+    let observed_wakeups = worker
+        .join()
+        .map_err(|_| "stats worker panicked")?
+        .map_err(std::io::Error::other)?;
+    let shutdown_latency = wake_issued.elapsed();
+    let total_elapsed = started.elapsed();
+
+    // Expect at most 2 reactor wait returns over 320 ms:
+    // (1) `owod` echoing the initial `stats.card` `state.delta` to our own `state.watch`, and
+    // (2) our explicit `wake_handle.wake()` — proving 0 idle timer wakeups while parked.
+    assert!(
+        total_elapsed >= Duration::from_millis(300),
+        "daemon exited prematurely: {total_elapsed:?}"
+    );
+    assert!(
+        observed_wakeups <= 2,
+        "expected <= 2 EventReactor wakeups (initial state.delta echo + explicit wake), got {observed_wakeups}"
+    );
+    assert!(
+        shutdown_latency < Duration::from_millis(200),
+        "StatsDaemon wake latency too high: {shutdown_latency:?}"
+    );
+
+    hub_server.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 

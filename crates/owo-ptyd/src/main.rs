@@ -1,10 +1,11 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use owo_ctl::{
-    resolve_socket_path, ClientIdentity, CtlClient, HelloParams, PeerRole, ServiceInstanceLock,
-    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    resolve_socket_path, wake_raw_fd, ClientIdentity, CtlClient, EventReactor, HelloParams,
+    PeerRole, PollEvent, ServiceInstanceLock, WakePipe, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use owo_ptyd::{
     detect_tcc_attribution, LinkState, PtydConfig, PtydDaemon, PtydService, PtydTccAttribution,
@@ -14,9 +15,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    wake_raw_fd(SIGNAL_WAKE_FD.load(Ordering::Acquire));
+}
+
+struct SignalWakeResetGuard;
+
+impl Drop for SignalWakeResetGuard {
+    fn drop(&mut self) {
+        SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,38 +151,54 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
         }
     }
 
-    let service = PtydService::open(cfg).map_err(|err| format!("open ptyd service: {err}"))?;
-    let mut daemon =
-        PtydDaemon::start(sock, service).map_err(|err| format!("start ptyd daemon: {err}"))?;
+    let wake_pipe = WakePipe::new().map_err(|err| format!("create wake pipe: {err}"))?;
+    let mut reactor = EventReactor::new().map_err(|err| format!("create event reactor: {err}"))?;
+    const TOK_WAKE: usize = 1;
+    reactor
+        .register_read(wake_pipe.read_fd(), TOK_WAKE)
+        .map_err(|err| format!("register wake pipe: {err}"))?;
+    SIGNAL_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::Release);
+    let _wake_reset = SignalWakeResetGuard;
+    if STOP_REQUESTED.load(Ordering::Acquire) {
+        let _ = wake_pipe.wake();
+    }
 
-    while !STOP_REQUESTED.load(Ordering::Acquire) {
+    let service = PtydService::open(cfg).map_err(|err| format!("open ptyd service: {err}"))?;
+    let mut daemon = PtydDaemon::start_with_exit_waker(sock, service, Some(wake_pipe.waker()))
+        .map_err(|err| format!("start ptyd daemon: {err}"))?;
+
+    let mut events: Vec<PollEvent> = Vec::with_capacity(4);
+    let result = loop {
+        if STOP_REQUESTED.load(Ordering::Acquire) {
+            break Ok(());
+        }
         if daemon.is_halted() {
             let detail = daemon
                 .last_error()
                 .unwrap_or_else(|| "owod peer security check failed".to_owned());
-            daemon.stop();
-            return Err(format!("{detail}; daemon halted fail-closed"));
+            break Err(format!("{detail}; daemon halted fail-closed"));
         }
         if daemon.is_finished() {
             if daemon.is_shutdown_requested() {
-                daemon.stop();
-                return Ok(());
+                break Ok(());
             }
             if daemon
                 .last_error()
                 .is_some_and(|err| err.contains("CONFLICT"))
             {
-                daemon.stop();
-                return Ok(());
+                break Ok(());
             }
-            daemon.stop();
-            return Err("owod reconnect worker exited unexpectedly".to_owned());
+            break Err("owod reconnect worker exited unexpectedly".to_owned());
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        if let Err(err) = reactor.wait_indefinite(&mut events) {
+            break Err(format!("wait on daemon wake reactor: {err}"));
+        }
+        let _ = wake_pipe.drain();
+    };
 
+    let _ = reactor.deregister(wake_pipe.read_fd());
     daemon.stop();
-    Ok(())
+    result
 }
 
 /// Probes `owod` over `owod.sock` to determine whether `ptyd` is currently registered and online.
