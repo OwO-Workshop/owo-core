@@ -10,14 +10,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{InjectBatchParams, InjectEvent};
+use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
+use owo_mux::left_rail::{SessionLinkState, SessionStatus};
 use owo_mux::pty_pool::{
     shard_index_for_session, PtyWorkerPool, SessionSlot, SharedGhosttyVt,
 };
+use owo_mux::raster::SceneRasterTarget;
+use owo_mux::runtime_bridge::{MuxRuntime, PTY_IDLE_TIMEOUT_MS};
 use owo_mux::shell::BoringShell;
 use owo_mux::terminal_pane::{
     ProgramStatusKind, ProgramStatusState, ProgressState, ReplayFrameDecoder,
-    PTY_REPLAY_HEADER_MAGIC, PTY_REPLAY_HEADER_VERSION,
+    MAX_FRAMED_REPLAY_BYTES, PTY_REPLAY_HEADER_MAGIC, PTY_REPLAY_HEADER_VERSION,
 };
 use owo_mux::terminal_vt::{GhosttyVt, TerminalVt};
 
@@ -330,6 +334,353 @@ fn synchronized_update_2026_gates_active_wakeups_until_esu_or_watchdog() -> Test
 
     handle.detach();
     drop(peer);
+    Ok(())
+}
+
+#[test]
+fn fail_closed_owor_headers_and_peer_eof_update_link_state_and_epoch() -> TestResult {
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_cb = Arc::clone(&wake_count);
+    let pool = PtyWorkerPool::new(
+        2,
+        Arc::new(move || {
+            wake_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    )?;
+
+    let clock = ManualClock::new(1_000);
+    let mut rt = MuxRuntime::new_live(
+        clock,
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+    rt.set_pty_worker_pool(Arc::clone(&pool));
+    let active_id = rt.shell().left_rail().active_session_id().to_owned();
+
+    // 1. Bad OWOR magic in initial_bytes fails closed and leaves link_state == Disconnected.
+    let (client_bad, _peer_bad) = UnixStream::pair()?;
+    let bad_magic = b"NOPE\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00";
+    let err = rt
+        .shell_mut()
+        .attach_pty_stream_for_session_with_decoder_and_initial(
+            &active_id,
+            client_bad,
+            ReplayFrameDecoder::new_framed(),
+            bad_magic,
+        );
+    assert!(err.is_err(), "bad OWOR magic must fail closed");
+    assert!(!rt.shell().terminal().is_attached());
+    assert_eq!(
+        rt.shell().terminal().link_state(),
+        SessionLinkState::Disconnected
+    );
+    assert!(!pool.has_attached_sessions());
+
+    // 2. Oversized OWOR replay_bytes (> MAX_FRAMED_REPLAY_BYTES) fails closed.
+    let (client_big, _peer_big) = UnixStream::pair()?;
+    let mut oversized = Vec::with_capacity(16);
+    oversized.extend_from_slice(PTY_REPLAY_HEADER_MAGIC);
+    oversized.extend_from_slice(&PTY_REPLAY_HEADER_VERSION.to_be_bytes());
+    oversized.extend_from_slice(&(MAX_FRAMED_REPLAY_BYTES + 1).to_be_bytes());
+    let err = rt
+        .shell_mut()
+        .attach_pty_stream_for_session_with_decoder_and_initial(
+            &active_id,
+            client_big,
+            ReplayFrameDecoder::new_framed(),
+            &oversized,
+        );
+    assert!(err.is_err(), "oversized OWOR replay_bytes must fail closed");
+    assert_eq!(
+        rt.shell().terminal().link_state(),
+        SessionLinkState::Disconnected
+    );
+
+    // 3. Async malformed OWOR header over socket: zero parsed bytes, detaches, bumps epoch.
+    let (client_async, mut peer_async) = UnixStream::pair()?;
+    rt.shell_mut()
+        .attach_pty_stream_for_session_with_decoder(
+            &active_id,
+            client_async,
+            ReplayFrameDecoder::new_framed(),
+        )?;
+    let epoch_before = rt.pty_attachment_epoch();
+    let _ = rt.poll_live_data();
+    peer_async.write_all(bad_magic)?;
+    peer_async.flush()?;
+    assert!(wait_until(Duration::from_secs(2), || {
+        !rt.shell().terminal().is_attached()
+    }));
+    assert_eq!(
+        rt.shell().terminal().screen().slot().total_parsed_bytes(),
+        0,
+        "rejected async OWOR header bytes must not be counted as parsed"
+    );
+    assert_eq!(
+        rt.shell().terminal().screen().slot().take_active_bytes(),
+        0,
+        "rejected async OWOR header must not count as active bytes"
+    );
+    assert!(rt.poll_terminal_result().is_err());
+    assert!(
+        rt.pty_attachment_epoch() > epoch_before,
+        "pooled async OWOR error must bump pty_attachment_epoch"
+    );
+    assert!(rt.poll_live_data());
+    assert_eq!(
+        rt.shell().terminal().link_state(),
+        SessionLinkState::Disconnected
+    );
+
+    // 4. Clean peer EOF on active tab: detaches, wakes active callback, bumps epoch, marks dirty.
+    let (client_eof, peer_eof) = UnixStream::pair()?;
+    rt.attach_live_pty_for_session(&active_id, active_id.clone(), client_eof)?;
+    let _ = rt.poll_terminal_result()?;
+    let _ = rt.poll_live_data();
+    let epoch_before_eof = rt.pty_attachment_epoch();
+    let wakes_before_eof = wake_count.load(Ordering::SeqCst);
+    drop(peer_eof);
+    assert!(wait_until(Duration::from_secs(2), || {
+        !rt.shell().terminal().is_attached() && wake_count.load(Ordering::SeqCst) > wakes_before_eof
+    }));
+    let eof_res = rt.poll_terminal_result()?;
+    assert!(eof_res.status_changed);
+    assert!(
+        rt.pty_attachment_epoch() > epoch_before_eof,
+        "pooled peer EOF must bump pty_attachment_epoch"
+    );
+    assert!(
+        rt.poll_live_data(),
+        "pooled peer EOF must mark terminal dirty so offline banner repaints"
+    );
+    assert_eq!(
+        rt.shell().terminal().link_state(),
+        SessionLinkState::Disconnected
+    );
+
+    // 5. Hidden tab peer EOF: 0 active wakeups, reports status_changed on poll.
+    let hidden_id = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "hidden-eof",
+        "test-host",
+        "ws",
+    );
+    assert!(rt.shell_mut().left_rail_mut().select_session(&active_id));
+    let (hidden_client, hidden_peer) = UnixStream::pair()?;
+    rt.attach_live_pty_for_session(&hidden_id, hidden_id.clone(), hidden_client)?;
+    let wakes_before_hidden_eof = wake_count.load(Ordering::SeqCst);
+    drop(hidden_peer);
+    assert!(wait_until(Duration::from_secs(2), || {
+        rt.shell()
+            .terminal_for_session(&hidden_id)
+            .is_some_and(|t| !t.is_attached())
+    }));
+    assert_eq!(
+        wake_count.load(Ordering::SeqCst),
+        wakes_before_hidden_eof,
+        "hidden-tab EOF must not wake active DisplayLink"
+    );
+    let hidden_eof_res = rt.poll_terminal_result()?;
+    assert!(hidden_eof_res.status_changed);
+    Ok(())
+}
+
+#[test]
+fn send_input_large_backpressure_evfilt_write_and_broken_pipe() -> TestResult {
+    let pool = PtyWorkerPool::new(2, Arc::new(|| {}))?;
+    let mut shell = BoringShell::with_v16_live_workspace(
+        Some(std::path::PathBuf::from("/tmp")),
+        Some("test-host".into()),
+    );
+    shell.set_pty_worker_pool(Arc::clone(&pool));
+    let (client, mut peer) = UnixStream::pair()?;
+    shell.attach_active_pty_stream(client)?;
+
+    // Send 256 KiB payload (> default Unix socket send buffer) to exercise WouldBlock + EVFILT_WRITE.
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| b'A' + (i % 26) as u8).collect();
+    let sent = shell.send_terminal_input(&payload)?;
+    assert_eq!(sent, payload.len());
+
+    let expected = payload.clone();
+    let reader = thread::spawn(move || -> Result<UnixStream, String> {
+        // Brief pause lets the shard fill kernel SO_SNDBUF and arm EVFILT_WRITE.
+        thread::sleep(Duration::from_millis(20));
+        let mut received = Vec::with_capacity(expected.len());
+        let mut buf = [0u8; 8192];
+        while received.len() < expected.len() {
+            let n = peer.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err(format!(
+                    "unexpected EOF at {}/{}",
+                    received.len(),
+                    expected.len()
+                ));
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+        if received != expected {
+            return Err("received payload mismatch".into());
+        }
+        Ok(peer)
+    });
+    let peer = reader
+        .join()
+        .map_err(|_| "reader thread panicked")?
+        .map_err(std::io::Error::other)?;
+    assert!(wait_until(Duration::from_secs(2), || {
+        shell.terminal().pending_outbound_len() == 0
+    }));
+
+    // Peer closes -> subsequent send disconnects cleanly via BrokenPipe without spinning.
+    drop(peer);
+    let _ = shell.send_terminal_input(b"after-close");
+    assert!(wait_until(Duration::from_secs(2), || {
+        !shell.terminal().is_attached()
+    }));
+    Ok(())
+}
+
+#[test]
+fn mux_runtime_isolates_hidden_control_bytes_and_preserves_overflowed_osc_metadata() -> TestResult {
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_cb = Arc::clone(&wake_count);
+    let pool = PtyWorkerPool::new(
+        4,
+        Arc::new(move || {
+            wake_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    )?;
+
+    let clock = ManualClock::new(1_000);
+    let mut rt = MuxRuntime::new_live(
+        clock.clone(),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+    rt.set_pty_worker_pool(Arc::clone(&pool));
+
+    let active_id = rt.shell().left_rail().active_session_id().to_owned();
+    let hidden_id = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "hidden-tab",
+        "test-host",
+        "ws",
+    );
+    assert!(rt.shell_mut().left_rail_mut().select_session(&active_id));
+
+    let (active_client, mut active_peer) = UnixStream::pair()?;
+    let (hidden_client, mut hidden_peer) = UnixStream::pair()?;
+    rt.attach_live_pty_for_session(&active_id, active_id.clone(), active_client)?;
+    rt.attach_live_pty_for_session(&hidden_id, hidden_id.clone(), hidden_client)?;
+
+    // Move active session to Idle by advancing clock past PTY_IDLE_TIMEOUT_MS.
+    clock.advance_ms(PTY_IDLE_TIMEOUT_MS + 1_000);
+    let _ = rt.poll_terminal_result()?;
+    let active_status = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == active_id)
+        .map(|s| s.status);
+    assert_eq!(active_status, Some(SessionStatus::Idle));
+
+    // Stream control-only bytes (no grid gen bump) on hidden tab: must NOT wake active tab
+    // AND must NOT misattribute activity to the idle active tab!
+    let wakes_before = wake_count.load(Ordering::SeqCst);
+    hidden_peer.write_all(b"\x1b[0m\x1b[0m\x1b[0m")?;
+    hidden_peer.flush()?;
+    assert!(wait_until(Duration::from_secs(2), || {
+        rt.shell()
+            .terminal_for_session(&hidden_id)
+            .is_some_and(|t| t.screen().slot().total_parsed_bytes() >= 12)
+    }));
+    assert_eq!(wake_count.load(Ordering::SeqCst), wakes_before);
+    let ctrl_res = rt.poll_terminal_result()?;
+    assert_eq!(ctrl_res.active_bytes, 0);
+    assert!(ctrl_res.bg_bytes >= 12);
+    let active_status_after = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == active_id)
+        .map(|s| s.status);
+    assert_eq!(
+        active_status_after,
+        Some(SessionStatus::Idle),
+        "hidden control-only bytes must not flip idle active tab to Running"
+    );
+
+    // Overflow MAX_SLOT_EVENTS (4096) after OSC 2 title + OSC 7 CWD on hidden tab:
+    // sync_metadata() fallback must STILL propagate title & CWD onto left_rail!
+    let mut flood = Vec::with_capacity(5_100);
+    flood.extend_from_slice(b"\x1b]2;overflow-survived-title\x07\x1b]7;file://localhost/tmp\x07");
+    flood.resize(flood.len() + 5_000, 0x07);
+    let expected_total = rt
+        .shell()
+        .terminal_for_session(&hidden_id)
+        .map_or(0, |t| t.screen().slot().total_parsed_bytes())
+        + flood.len() as u64;
+    hidden_peer.write_all(&flood)?;
+    hidden_peer.flush()?;
+    assert!(wait_until(Duration::from_secs(3), || {
+        rt.shell()
+            .terminal_for_session(&hidden_id)
+            .is_some_and(|t| t.screen().slot().total_parsed_bytes() >= expected_total)
+    }));
+    assert_eq!(wake_count.load(Ordering::SeqCst), wakes_before);
+    let _ = rt.poll_terminal_result()?;
+    let hidden_sess = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == hidden_id)
+        .ok_or("missing hidden session")?;
+    assert_eq!(
+        rt.shell().left_rail().effective_session_title(hidden_sess),
+        "overflow-survived-title"
+    );
+
+    // Active tab output + concurrent resize + build_scene stress stays tear-free and updates status.
+    let writer = thread::spawn(move || -> Result<UnixStream, String> {
+        for i in 0..80 {
+            let line = format!("\x1b[32mstream-burst-{i:03}\x1b[0m\r\n");
+            active_peer
+                .write_all(line.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        active_peer.flush().map_err(|e| e.to_string())?;
+        Ok(active_peer)
+    });
+    for step in 0..10 {
+        let cols = if step % 2 == 0 { 80 } else { 92 };
+        let rows = if step % 2 == 0 { 24 } else { 28 };
+        let _ = rt.shell_mut().terminal_mut().resize(cols, rows);
+        let _ = rt.build_scene(1440, 900, 1.0)?;
+    }
+    let _keep_active_peer = writer
+        .join()
+        .map_err(|_| "active writer panicked")?
+        .map_err(std::io::Error::other)?;
+    assert!(wait_until(Duration::from_secs(2), || {
+        wake_count.load(Ordering::SeqCst) > wakes_before
+    }));
+    let active_res = rt.poll_terminal_result()?;
+    assert!(active_res.active_bytes > 0);
+    let active_status_live = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == active_id)
+        .map(|s| s.status);
+    assert_eq!(active_status_live, Some(SessionStatus::Running));
     Ok(())
 }
 

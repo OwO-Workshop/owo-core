@@ -4625,7 +4625,8 @@ mod macos_window {
                                     ui.sched.dirty = true;
                                 }
                             }
-                            let was_attached = rt.shell().terminal().is_attached();
+                            let was_attached = rt.shell().terminal().is_attached()
+                                || rt.shell().terminal().is_pooled();
                             match rt.poll_terminal_result() {
                                 Ok(res) => {
                                     if res.active_bytes > 0 {

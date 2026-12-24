@@ -1939,21 +1939,24 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         } else {
             ReplayFrameDecoder::Live
         };
-        let framed_initial = if framed {
+        let is_pooled = self.shell.pty_worker_pool().is_some();
+        let atomic_initial = if framed || is_pooled {
             initial_bytes.as_slice()
         } else {
             &[]
         };
+        let initial_is_raw_replay = !framed && is_pooled;
         self.shell
-            .attach_pty_stream_for_session_with_decoder_and_initial(
+            .attach_pty_stream_for_session_inner(
                 &key,
                 stream,
                 decoder,
-                framed_initial,
+                atomic_initial,
+                initial_is_raw_replay,
             )
             .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
         if !initial_bytes.is_empty() {
-            if framed {
+            if framed || is_pooled {
                 self.pending_replay_bytes.remove(&key);
             } else if self.shell.terminal().session_id() == key || key.is_empty() {
                 self.shell.terminal_mut().feed_replay_bytes(&initial_bytes);
@@ -2046,6 +2049,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// anti-flicker hysteresis, unfocused BEL (`0x07`), focus changes, and link/disconnect state.
     /// Returns `true` if any session's rendered status, link state, or `ctx_pct` changed.
     fn sync_live_session_statuses(&mut self, polled_bytes: usize) -> bool {
+        self.sync_live_session_statuses_split(polled_bytes, 0)
+    }
+
+    fn sync_live_session_statuses_split(
+        &mut self,
+        active_polled_bytes: usize,
+        bg_polled_bytes: usize,
+    ) -> bool {
+        let polled_bytes = active_polled_bytes.saturating_add(bg_polled_bytes);
         let now_ms = self.clock.now_ms();
         let active_id = self.shell.left_rail().active_session_id().to_owned();
         let session_switched = self.last_status_active_session_id != active_id;
@@ -2260,7 +2272,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         // Control-only output (e.g., SGR/cursor no-op) or live updates while scrolled up still
         // count as live PTY activity and refresh active telemetry when scrolled above bottom.
-        if polled_bytes > 0 && !any_output_attributed {
+        // Gate fallback attribution strictly on `active_polled_bytes > 0` so hidden-tab
+        // control-only bytes never falsely flip an idle active tab to `Running` (#463).
+        if active_polled_bytes > 0 && !any_output_attributed {
             let target_sid = if self
                 .session_activity
                 .get(&active_id)
@@ -2455,7 +2469,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
         let prev_title_rev = self.shell.left_rail().title_revision();
         let bg = std::mem::take(&mut self.pending_background_terminal_bytes);
-        let was_attached = self.shell.terminal().is_attached();
+        let was_attached =
+            self.shell.terminal().is_attached() || self.shell.terminal().is_pooled();
         let prev_active_gen = self.shell.terminal().screen().generation();
         match self.shell.poll_terminal_result() {
             Ok(res) => {
@@ -2476,8 +2491,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if title_changed {
                     self.pending_session_status_dirty = true;
                 }
-                let statuses_changed = self.sync_live_session_statuses(res.total_bytes());
-                if self.shell.terminal().screen().generation() != prev_active_gen {
+                let statuses_changed =
+                    self.sync_live_session_statuses_split(res.active_bytes, res.bg_bytes);
+                if res.active_bytes > 0
+                    || self.shell.terminal().screen().generation() != prev_active_gen
+                {
                     let now_ms = self.clock.now_ms();
                     self.shell.record_pty_output_activity(now_ms);
                 }
@@ -2517,13 +2535,29 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.poll_terminal_result().map(PollTerminalResult::total_bytes)
     }
 
+    /// Syncs hidden pooled tabs during `run_owod_mux_loop`'s 500ms parked status check so
+    /// OSC 0/2/7/133/7501/7577 updates propagate onto `left_rail` while the active tab is idle
+    /// without waking the host on plain hidden-tab byte output (`#463`).
+    pub(crate) fn sync_parked_background_sessions(&mut self) -> bool {
+        let prev_title_rev = self.shell.left_rail().title_revision();
+        let (bg_bytes, bg_meta_changed) = self.shell.sync_background_pooled_sessions();
+        let statuses_changed = self.sync_live_session_statuses_split(0, bg_bytes);
+        let title_changed = self.shell.left_rail().title_revision() != prev_title_rev;
+        let changed = bg_meta_changed || statuses_changed || title_changed;
+        if changed {
+            self.pending_session_status_dirty = true;
+        }
+        changed
+    }
+
     /// Polls the active PTY from the background `owod` loop without stealing `ui.dirty` or
     /// `bytes_read > 0` burst activity from the AppKit render thread.
     pub(crate) fn poll_active_terminal_from_bridge(&mut self) -> Result<usize, RenderError> {
         let _ = self.sync_active_session_scope();
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
         let prev_title_rev = self.shell.left_rail().title_revision();
-        let was_attached = self.shell.terminal().is_attached();
+        let was_attached =
+            self.shell.terminal().is_attached() || self.shell.terminal().is_pooled();
         let prev_generation = self.shell.terminal().screen().generation();
         match self.shell.poll_terminal_result() {
             Ok(res) => {
@@ -2538,7 +2572,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     let _ = self.sync_active_session_scope();
                 }
                 let title_changed = self.shell.left_rail().title_revision() != prev_title_rev;
-                let statuses_changed = self.sync_live_session_statuses(res.total_bytes());
+                let statuses_changed =
+                    self.sync_live_session_statuses_split(res.active_bytes, res.bg_bytes);
                 let active_changed = res.active_bytes > 0
                     || attach_changed
                     || self.shell.terminal().screen().generation() != prev_generation;
@@ -6238,6 +6273,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         let _metric = owo_ctl::metrics::span("mux", "mux.build_scene");
         let _ = self.poll_print_shm();
+        if self.shell.terminal().is_pooled() {
+            self.shell.terminal_mut().screen_mut().sync_from_slot();
+        }
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         self.pending_session_status_dirty = false;
@@ -9984,7 +10022,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             if host_owns_visible_pty {
                 if last_parked_status_sync.elapsed() >= Duration::from_millis(500) {
                     last_parked_status_sync = Instant::now();
-                    if guard.sync_live_session_statuses(0) {
+                    if guard.sync_parked_background_sessions() {
                         guard.notify_host_wake();
                     }
                 }

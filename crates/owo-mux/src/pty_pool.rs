@@ -16,7 +16,7 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -45,8 +45,8 @@ const MAX_SLOT_EVENTS: usize = 4_096;
 /// High bit tagging `EVFILT_TIMER` tokens so they never collide with FD slot tokens.
 const TIMER_TOKEN_BIT: usize = 1usize << (usize::BITS - 1);
 
-/// Watchdog timeout for `?2026h` synchronized updates inside a shard (`150ms` + 5ms slack).
-const SYNC_UPDATE_TIMER_MS: u64 = 155;
+/// Minimum watchdog timer re-arm interval in milliseconds.
+const MIN_SYNC_TIMER_MS: u64 = 5;
 
 /// Split result of draining active vs background terminal activity (`#463`).
 ///
@@ -72,7 +72,7 @@ pub type PtyWakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Deterministic 64-bit FNV-1a hash used to pin sessions to shards (`fnv1a(session_id) % N`).
 #[must_use]
-pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) const fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut i = 0;
     while i < bytes.len() {
@@ -108,6 +108,20 @@ const fn link_state_from_u8(raw: u8) -> SessionLinkState {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn sub_clamped(atomic: &AtomicUsize, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = atomic.load(Ordering::Acquire);
+    while cur > 0 {
+        let next = cur.saturating_sub(delta);
+        match atomic.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 fn current_thread_id_hash() -> u64 {
@@ -306,37 +320,99 @@ impl SessionSlot {
     }
 }
 
-struct OwnedCellSnapshot {
+struct CompactCell {
+    row: usize,
     col: u16,
     ch: char,
     width: u8,
-    zerowidth: Vec<char>,
+    zw_start: u32,
+    zw_len: u16,
     attrs: CellAttrs,
-    hyperlink_uri: Option<String>,
+    uri_idx: u32,
 }
 
-impl OwnedCellSnapshot {
-    fn from_view(cell: CellView<'_>) -> Self {
+const NO_URI_IDX: u32 = u32::MAX;
+
+/// Flat snapshot arena holding visited cells without per-cell `Vec<char>` or `String` allocations.
+struct CellSnapshotArena {
+    cells: Vec<CompactCell>,
+    zerowidth: Vec<char>,
+    uris: Vec<String>,
+}
+
+impl CellSnapshotArena {
+    fn with_capacity(cell_cap: usize) -> Self {
         Self {
+            cells: Vec::with_capacity(cell_cap),
+            zerowidth: Vec::new(),
+            uris: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, row: usize, cell: CellView<'_>) {
+        let zw_start = self.zerowidth.len() as u32;
+        let zw_len = u16::try_from(cell.zerowidth.len()).unwrap_or(u16::MAX);
+        if zw_len > 0 {
+            self.zerowidth
+                .extend_from_slice(&cell.zerowidth[..usize::from(zw_len)]);
+        }
+        let uri_idx = match cell.hyperlink_uri {
+            None => NO_URI_IDX,
+            Some(uri) => {
+                // Contiguous hyperlink runs match `uris.last()` in O(1) without extra allocations.
+                if let Some(last) = self.uris.last() {
+                    if last == uri {
+                        (self.uris.len() - 1) as u32
+                    } else if let Some(pos) = self.uris.iter().position(|u| u == uri) {
+                        pos as u32
+                    } else {
+                        let idx = self.uris.len() as u32;
+                        self.uris.push(uri.to_owned());
+                        idx
+                    }
+                } else {
+                    self.uris.push(uri.to_owned());
+                    0
+                }
+            }
+        };
+        self.cells.push(CompactCell {
+            row,
             col: cell.col,
             ch: cell.ch,
             width: cell.width,
-            zerowidth: cell.zerowidth.to_vec(),
+            zw_start,
+            zw_len,
             attrs: cell.attrs,
-            hyperlink_uri: cell.hyperlink_uri.map(str::to_owned),
-        }
+            uri_idx,
+        });
     }
 
-    fn as_view(&self) -> CellView<'_> {
+    fn view<'a>(&'a self, cell: &CompactCell) -> CellView<'a> {
+        let zw_start = cell.zw_start as usize;
+        let zw_end = zw_start.saturating_add(usize::from(cell.zw_len));
+        let zerowidth = self.zerowidth.get(zw_start..zw_end).unwrap_or(&[]);
+        let hyperlink_uri = if cell.uri_idx == NO_URI_IDX {
+            None
+        } else {
+            self.uris.get(cell.uri_idx as usize).map(String::as_str)
+        };
         CellView {
-            col: self.col,
-            ch: self.ch,
-            width: self.width,
-            zerowidth: &self.zerowidth,
-            attrs: self.attrs,
-            hyperlink_uri: self.hyperlink_uri.as_deref(),
+            col: cell.col,
+            ch: cell.ch,
+            width: cell.width,
+            zerowidth,
+            attrs: cell.attrs,
+            hyperlink_uri,
         }
     }
+}
+
+/// Summary of metadata fields that changed during [`SharedGhosttyVt::sync_metadata`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VtMetaChanges {
+    pub title_or_status_changed: bool,
+    pub cwd_changed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -350,23 +426,25 @@ struct VtMetaCache {
 }
 
 impl VtMetaCache {
-    fn sync_from_vt(&mut self, vt: &GhosttyVt) {
+    fn sync_from_vt(&mut self, vt: &GhosttyVt) -> VtMetaChanges {
+        let mut changes = VtMetaChanges::default();
         let next_title = vt.title();
         if self.title.as_deref() != next_title {
             self.title = next_title.map(str::to_owned);
+            changes.title_or_status_changed = true;
         }
         let next_cwd = vt.cwd();
-        if self.cwd.as_deref() != next_cwd {
-            self.cwd = next_cwd.map(str::to_owned);
-        }
         let next_host = vt.cwd_host();
-        if self.cwd_host != next_host {
+        if self.cwd.as_deref() != next_cwd || self.cwd_host != next_host {
+            self.cwd = next_cwd.map(str::to_owned);
             self.cwd_host.clear();
             self.cwd_host.push_str(next_host);
+            changes.cwd_changed = self.cwd.is_some();
         }
         let next_ps = vt.last_program_status();
         if self.last_program_status.as_ref() != next_ps {
             self.last_program_status = next_ps.cloned();
+            changes.title_or_status_changed = true;
         }
         let next_resume = vt.last_session_resume();
         if self.last_session_resume.as_ref() != next_resume {
@@ -377,6 +455,7 @@ impl VtMetaCache {
             self.image_placements.clear();
             self.image_placements.extend_from_slice(next_imgs);
         }
+        changes
     }
 }
 
@@ -410,7 +489,7 @@ impl SharedGhosttyVt {
         let mut meta = VtMetaCache::default();
         {
             let vt = lock_unpoisoned(&slot.vt);
-            meta.sync_from_vt(&vt);
+            let _ = meta.sync_from_vt(&vt);
         }
         Self { slot, meta }
     }
@@ -422,18 +501,11 @@ impl SharedGhosttyVt {
     }
 
     /// Refreshes cached borrowed metadata (`title`, `cwd`, `ProgramStatus`, `SessionResume`,
-    /// Kitty placements) from the inner `GhosttyVt`.
-    pub fn sync_metadata(&mut self) {
+    /// Kitty placements) from the inner `GhosttyVt`, returning which fields changed so overflow
+    /// in `MAX_SLOT_EVENTS` can never silently drop title/CWD dirty flags.
+    pub(crate) fn sync_metadata(&mut self) -> VtMetaChanges {
         let vt = lock_unpoisoned(&self.slot.vt);
-        self.meta.sync_from_vt(&vt);
-    }
-
-    /// Configures scrollback byte ceiling (clamped to the `4 MiB` charter cap).
-    pub fn set_scrollback_max_bytes(&mut self, max_bytes: usize) -> Result<(), TerminalError> {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.set_scrollback_max_bytes(max_bytes)?;
-        self.meta.sync_from_vt(&vt);
-        Ok(())
+        self.meta.sync_from_vt(&vt)
     }
 }
 
@@ -453,14 +525,14 @@ impl TerminalVt for SharedGhosttyVt {
     fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         vt.resize(cols, rows)?;
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
         Ok(())
     }
 
     fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         vt.feed_bytes(data, mode, out_events);
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
     }
 
     fn modes(&self) -> TermModes {
@@ -490,19 +562,19 @@ impl TerminalVt for SharedGhosttyVt {
     fn scroll_lines(&mut self, delta: isize) {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         vt.scroll_lines(delta);
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
     }
 
     fn scroll_to_bottom(&mut self) {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         vt.scroll_to_bottom();
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
     }
 
     fn clear_scrollback(&mut self) {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         vt.clear_scrollback();
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
     }
 
     fn is_synchronized_update_active(&self) -> bool {
@@ -513,7 +585,7 @@ impl TerminalVt for SharedGhosttyVt {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         let flushed = vt.flush_expired_sync_update(out_events);
         if flushed {
-            self.meta.sync_from_vt(&vt);
+            let _ = self.meta.sync_from_vt(&vt);
         }
         flushed
     }
@@ -521,7 +593,7 @@ impl TerminalVt for SharedGhosttyVt {
     fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         vt.force_flush_sync_update(out_events);
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
     }
 
     fn set_palette(&mut self, palette: VtPaletteRgb) {
@@ -572,46 +644,40 @@ impl TerminalVt for SharedGhosttyVt {
     fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
         // Snapshot under lock and invoke `f` after unlocking so re-entrant callbacks
         // (e.g. `hovered_link_span_in_vt` calling `hyperlink_at_abs`) can never self-deadlock.
-        let snapshot: Vec<OwnedCellSnapshot> = {
+        let arena = {
             let vt = lock_unpoisoned(&self.slot.vt);
-            let mut buf = Vec::with_capacity(usize::from(vt.cols()));
-            vt.visit_visible_row(vis_row, &mut |cell| {
-                buf.push(OwnedCellSnapshot::from_view(cell));
-            });
-            buf
+            let mut arena = CellSnapshotArena::with_capacity(usize::from(vt.cols()));
+            vt.visit_visible_row(vis_row, &mut |cell| arena.push(vis_row, cell));
+            arena
         };
-        for cell in &snapshot {
-            f(cell.as_view());
+        for cell in &arena.cells {
+            f(arena.view(cell));
         }
     }
 
     fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
-        let snapshot: Vec<(usize, OwnedCellSnapshot)> = {
+        let arena = {
             let vt = lock_unpoisoned(&self.slot.vt);
             let cap = usize::from(vt.rows()).saturating_mul(usize::from(vt.cols()));
-            let mut buf = Vec::with_capacity(cap);
-            vt.visit_visible_rows(&mut |row, cell| {
-                buf.push((row, OwnedCellSnapshot::from_view(cell)));
-            });
-            buf
+            let mut arena = CellSnapshotArena::with_capacity(cap);
+            vt.visit_visible_rows(&mut |row, cell| arena.push(row, cell));
+            arena
         };
-        for (row, cell) in &snapshot {
-            f(*row, cell.as_view());
+        for cell in &arena.cells {
+            f(cell.row, arena.view(cell));
         }
     }
 
     fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool {
-        let (found, snapshot): (bool, Vec<OwnedCellSnapshot>) = {
+        let (found, arena) = {
             let vt = lock_unpoisoned(&self.slot.vt);
-            let mut buf = Vec::with_capacity(usize::from(vt.cols()));
-            let ok = vt.visit_abs_row(abs_row, &mut |cell| {
-                buf.push(OwnedCellSnapshot::from_view(cell));
-            });
-            (ok, buf)
+            let mut arena = CellSnapshotArena::with_capacity(usize::from(vt.cols()));
+            let ok = vt.visit_abs_row(abs_row, &mut |cell| arena.push(abs_row, cell));
+            (ok, arena)
         };
         if found {
-            for cell in &snapshot {
-                f(cell.as_view());
+            for cell in &arena.cells {
+                f(arena.view(cell));
             }
         }
         found
@@ -673,7 +739,7 @@ impl TerminalVt for SharedGhosttyVt {
     fn scroll_prompts(&mut self, delta: isize) {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         vt.scroll_prompts(delta);
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
     }
 
     fn command_output_span_at(&self, abs_row: usize) -> Option<CommandOutputSpan> {
@@ -691,14 +757,20 @@ impl TerminalVt for SharedGhosttyVt {
     fn set_cell_pixel_size(&mut self, cell_width_px: u32, cell_height_px: u32) {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         vt.set_cell_pixel_size(cell_width_px, cell_height_px);
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
     }
 
     fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
         let mut vt = lock_unpoisoned(&self.slot.vt);
         let next = vt.tick_kitty_animations(now_ms);
-        self.meta.sync_from_vt(&vt);
+        let _ = self.meta.sync_from_vt(&vt);
         next
+    }
+
+    fn with_coherent_mut<R>(&mut self, f: &mut dyn FnMut(&mut dyn TerminalVt) -> R) -> R {
+        let mut vt = lock_unpoisoned(&self.slot.vt);
+        let _ = self.meta.sync_from_vt(&vt);
+        f(&mut *vt)
     }
 }
 
@@ -777,12 +849,6 @@ impl std::fmt::Debug for PtyPoolHandle {
 }
 
 impl PtyPoolHandle {
-    /// Returns the assigned shard index (`fnv1a(session_id) % N`).
-    #[must_use]
-    pub const fn shard_index(&self) -> usize {
-        self.shard_idx
-    }
-
     /// Enqueues outbound PTY bytes for non-blocking delivery on the owning shard.
     pub fn send_outbound(&self, bytes: &[u8]) -> Result<usize, TerminalError> {
         if self.detached.load(Ordering::Acquire) || !self.slot.is_attached() {
@@ -798,9 +864,7 @@ impl PtyPoolHandle {
             token: self.token,
             data: bytes.to_vec(),
         }) {
-            self.slot
-                .pending_outbound_bytes
-                .fetch_sub(bytes.len(), Ordering::AcqRel);
+            sub_clamped(&self.slot.pending_outbound_bytes, bytes.len());
             return Err(err);
         }
         Ok(bytes.len())
@@ -833,8 +897,8 @@ pub struct PtyWorkerPool {
     next_token: AtomicUsize,
     attached_count: Arc<AtomicUsize>,
     paused: Arc<AtomicBool>,
+    wake_deferred: Arc<AtomicBool>,
     on_active_ready: PtyWakeCallback,
-    tracked_slots: Mutex<Vec<Weak<SessionSlot>>>,
 }
 
 impl std::fmt::Debug for PtyWorkerPool {
@@ -865,6 +929,7 @@ impl PtyWorkerPool {
         let count = shard_count.clamp(1, PTY_POOL_MAX_SHARDS);
         let attached_count = Arc::new(AtomicUsize::new(0));
         let paused = Arc::new(AtomicBool::new(false));
+        let wake_deferred = Arc::new(AtomicBool::new(false));
         let mut shards = Vec::with_capacity(count);
         for idx in 0..count {
             let poller = FdPoller::new()
@@ -875,6 +940,7 @@ impl PtyWorkerPool {
             let shutdown_clone = Arc::clone(&shutdown);
             let attached_clone = Arc::clone(&attached_count);
             let paused_clone = Arc::clone(&paused);
+            let deferred_clone = Arc::clone(&wake_deferred);
             let wake_cb = Arc::clone(&on_active_ready);
             let join = thread::Builder::new()
                 .name(format!("mux-pty-{idx}"))
@@ -890,6 +956,7 @@ impl PtyWorkerPool {
                         shutdown_clone,
                         attached_clone,
                         paused_clone,
+                        deferred_clone,
                         wake_cb,
                     );
                 })
@@ -906,8 +973,8 @@ impl PtyWorkerPool {
             next_token: AtomicUsize::new(1),
             attached_count,
             paused,
+            wake_deferred,
             on_active_ready,
-            tracked_slots: Mutex::new(Vec::new()),
         }))
     }
 
@@ -931,53 +998,97 @@ impl PtyWorkerPool {
     /// Pauses or resumes main-queue wakeups (e.g. during window occlusion).
     ///
     /// While paused, shards still drain PTY sockets so `owo-ptyd` never stalls on write timeouts.
-    /// On unpause, immediately invokes `on_active_ready` if an active slot accumulated dirty output.
+    /// Uses `SeqCst` ordering paired with `notify_active_or_defer` so ARM64 Store-Load reordering
+    /// can never lose an occlusion-resume wakeup.
     pub fn set_paused(&self, paused: bool) {
-        let was_paused = self.paused.swap(paused, Ordering::AcqRel);
-        if was_paused && !paused {
-            let mut should_wake = false;
-            {
-                let mut slots = lock_unpoisoned(&self.tracked_slots);
-                slots.retain(|weak| {
-                    if let Some(slot) = weak.upgrade() {
-                        if slot.is_active() && slot.active_dirty.load(Ordering::Acquire) {
-                            should_wake = true;
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
-            if should_wake {
-                (self.on_active_ready)();
-            }
+        let was_paused = self.paused.swap(paused, Ordering::SeqCst);
+        if was_paused && !paused && self.wake_deferred.swap(false, Ordering::SeqCst) {
+            (self.on_active_ready)();
         }
     }
 
     /// Attaches `stream` + `decoder` to `slot` on shard `fnv1a(session_id) % N`.
     ///
-    /// Any `initial_bytes` (e.g. framed `OWOR` bytes pre-read during `stream.open`) are decoded
-    /// synchronously into `slot.vt` before registering `stream` with the shard so stream ordering
-    /// is strictly preserved and invalid `OWOR` headers fail closed immediately.
+    /// Any `initial_bytes` are decoded synchronously into `slot.vt` before registering `stream`
+    /// with the shard so stream ordering is strictly preserved and invalid `OWOR` headers fail
+    /// closed immediately.
     pub fn attach_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        slot: Arc<SessionSlot>,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        is_active: bool,
+    ) -> Result<PtyPoolHandle, TerminalError> {
+        self.attach_session_with_initial(
+            session_id,
+            slot,
+            stream,
+            decoder,
+            initial_bytes,
+            false,
+            is_active,
+        )
+    }
+
+    /// Attaches `stream` + `decoder`, feeding `initial_bytes` either through `decoder` (when
+    /// `initial_is_raw_replay == false`) or directly in `FeedMode::Replay` (for legacy unframed
+    /// replay payloads) atomically before the shard begins reading `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_session_with_initial(
         self: &Arc<Self>,
         session_id: &str,
         slot: Arc<SessionSlot>,
         stream: UnixStream,
         mut decoder: ReplayFrameDecoder,
         initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
         is_active: bool,
     ) -> Result<PtyPoolHandle, TerminalError> {
+        let initial_outbound = self.attach_session_with_replay_mode(
+            session_id,
+            Arc::clone(&slot),
+            &stream,
+            &mut decoder,
+            initial_bytes,
+            initial_is_raw_replay,
+            is_active,
+        )?;
+        self.finish_attach(
+            session_id,
+            slot,
+            stream,
+            decoder,
+            initial_outbound,
+            is_active,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_session_with_replay_mode(
+        &self,
+        _session_id: &str,
+        slot: Arc<SessionSlot>,
+        stream: &UnixStream,
+        decoder: &mut ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+        _is_active: bool,
+    ) -> Result<Vec<u8>, TerminalError> {
         stream.set_nonblocking(true)?;
         let mut initial_outbound = Vec::new();
         if !initial_bytes.is_empty() {
             let mut batch_events = Vec::new();
             {
                 let mut vt = lock_unpoisoned(&slot.vt);
-                decoder.feed(initial_bytes, &mut |mode, chunk| {
-                    vt.feed_bytes(chunk, mode, &mut batch_events);
-                })?;
+                if initial_is_raw_replay {
+                    vt.feed_bytes(initial_bytes, FeedMode::Replay, &mut batch_events);
+                } else {
+                    decoder.feed(initial_bytes, &mut |mode, chunk| {
+                        vt.feed_bytes(chunk, mode, &mut batch_events);
+                    })?;
+                }
             }
             let mut forwarded = Vec::new();
             for ev in batch_events {
@@ -996,7 +1107,18 @@ impl PtyWorkerPool {
                 let _ = slot.push_events(forwarded);
             }
         }
+        Ok(initial_outbound)
+    }
 
+    fn finish_attach(
+        self: &Arc<Self>,
+        session_id: &str,
+        slot: Arc<SessionSlot>,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_outbound: Vec<u8>,
+        is_active: bool,
+    ) -> Result<PtyPoolHandle, TerminalError> {
         let shard_idx = shard_index_for_session(session_id, self.shards.len());
         let token = alloc_slot_token(&self.next_token);
         let raw_fd = stream.as_raw_fd();
@@ -1018,17 +1140,12 @@ impl PtyWorkerPool {
             decoder,
             initial_outbound,
         }) {
-            self.attached_count.fetch_sub(1, Ordering::AcqRel);
+            sub_clamped(&self.attached_count, 1);
             slot.attached.store(false, Ordering::Release);
             slot.attached_fd.store(-1, Ordering::Release);
             slot.set_link_state(SessionLinkState::Disconnected);
+            slot.pending_outbound_bytes.store(0, Ordering::Release);
             return Err(err);
-        }
-
-        {
-            let mut slots = lock_unpoisoned(&self.tracked_slots);
-            slots.retain(|w| w.strong_count() > 0);
-            slots.push(Arc::downgrade(&slot));
         }
 
         Ok(PtyPoolHandle {
@@ -1073,18 +1190,20 @@ const fn timer_token_for(token: usize) -> usize {
     TIMER_TOKEN_BIT | (token & !TIMER_TOKEN_BIT)
 }
 
-fn decrement_attached(attached_count: &AtomicUsize) {
-    let mut cur = attached_count.load(Ordering::Acquire);
-    while cur > 0 {
-        match attached_count.compare_exchange_weak(
-            cur,
-            cur - 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return,
-            Err(next) => cur = next,
+fn notify_active_or_defer(
+    paused: &AtomicBool,
+    wake_deferred: &AtomicBool,
+    on_active_ready: &PtyWakeCallback,
+) {
+    if paused.load(Ordering::SeqCst) {
+        wake_deferred.store(true, Ordering::SeqCst);
+        // Re-check `paused` after storing `wake_deferred` to close the ARM64 Store-Load race
+        // with `set_paused(false)`.
+        if !paused.load(Ordering::SeqCst) && wake_deferred.swap(false, Ordering::SeqCst) {
+            on_active_ready();
         }
+    } else {
+        on_active_ready();
     }
 }
 
@@ -1106,7 +1225,7 @@ fn detach_shard_session(
     sess.slot.pending_outbound_bytes.store(0, Ordering::Release);
     if sess.counted_attached {
         sess.counted_attached = false;
-        decrement_attached(attached_count);
+        sub_clamped(attached_count, 1);
     }
 }
 
@@ -1122,18 +1241,29 @@ impl ShardSession {
         }
     }
 
-    fn sync_watchdog_timer(&mut self, token: usize, sync_active: bool, poller: &mut FdPoller) {
+    fn sync_watchdog_timer(
+        &mut self,
+        token: usize,
+        remaining_ms: Option<u64>,
+        force_rearm: bool,
+        poller: &mut FdPoller,
+    ) {
         let timer_token = timer_token_for(token);
-        if sync_active && !self.sync_timer_armed {
-            if poller
-                .arm_timer(timer_token, Duration::from_millis(SYNC_UPDATE_TIMER_MS))
-                .is_ok()
-            {
-                self.sync_timer_armed = true;
+        match remaining_ms {
+            Some(ms) if force_rearm || !self.sync_timer_armed => {
+                if poller
+                    .arm_timer(timer_token, Duration::from_millis(ms.max(MIN_SYNC_TIMER_MS)))
+                    .is_ok()
+                {
+                    self.sync_timer_armed = true;
+                }
             }
-        } else if !sync_active && self.sync_timer_armed {
-            let _ = poller.disarm_timer(timer_token);
-            self.sync_timer_armed = false;
+            Some(_) => {}
+            None if self.sync_timer_armed => {
+                let _ = poller.disarm_timer(timer_token);
+                self.sync_timer_armed = false;
+            }
+            None => {}
         }
     }
 }
@@ -1153,6 +1283,9 @@ fn dispatch_vt_events(sess: &mut ShardSession, vt_events: &mut Vec<VtEvent>) {
                     <= MAX_SHARD_PTY_REPLY_BYTES
                 {
                     sess.transport.enqueue_outbound(&bytes);
+                    sess.slot
+                        .pending_outbound_bytes
+                        .fetch_add(bytes.len(), Ordering::AcqRel);
                 }
             }
             other => forwarded.push(other),
@@ -1168,6 +1301,7 @@ fn record_slot_output(
     bytes: usize,
     sync_active: bool,
     paused: &AtomicBool,
+    wake_deferred: &AtomicBool,
     on_active_ready: &PtyWakeCallback,
 ) {
     if bytes == 0 {
@@ -1176,10 +1310,8 @@ fn record_slot_output(
     if slot.is_active() {
         slot.pending_active_bytes.fetch_add(bytes, Ordering::AcqRel);
         if !sync_active {
-            slot.active_dirty.store(true, Ordering::Release);
-            if !paused.load(Ordering::Acquire) {
-                on_active_ready();
-            }
+            slot.active_dirty.store(true, Ordering::SeqCst);
+            notify_active_or_defer(paused, wake_deferred, on_active_ready);
         }
     } else {
         slot.pending_bg_bytes.fetch_add(bytes, Ordering::AcqRel);
@@ -1187,12 +1319,14 @@ fn record_slot_output(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_disconnected_session(
     sess: &mut ShardSession,
     token: usize,
     poller: &mut FdPoller,
     attached_count: &AtomicUsize,
     paused: &AtomicBool,
+    wake_deferred: &AtomicBool,
     on_active_ready: &PtyWakeCallback,
     error_msg: Option<String>,
 ) {
@@ -1202,10 +1336,8 @@ fn finish_disconnected_session(
     sess.slot.status_changed.store(true, Ordering::Release);
     detach_shard_session(token, sess, poller, attached_count);
     if sess.slot.is_active() {
-        sess.slot.active_dirty.store(true, Ordering::Release);
-        if !paused.load(Ordering::Acquire) {
-            on_active_ready();
-        }
+        sess.slot.active_dirty.store(true, Ordering::SeqCst);
+        notify_active_or_defer(paused, wake_deferred, on_active_ready);
     } else {
         sess.slot.bg_gen.fetch_add(1, Ordering::AcqRel);
     }
@@ -1217,14 +1349,17 @@ fn flush_shard_outbound(
     poller: &mut FdPoller,
     attached_count: &AtomicUsize,
     paused: &AtomicBool,
+    wake_deferred: &AtomicBool,
     on_active_ready: &PtyWakeCallback,
 ) -> bool {
     let flush_res = sess.transport.flush_outbound();
-    sess.slot
-        .pending_outbound_bytes
-        .store(sess.transport.pending_outbound_len(), Ordering::Release);
+    if !sess.transport.is_attached() {
+        // Immediately clean up `FdPoller`'s internal registration map before any other work.
+        let _ = poller.deregister(sess.fd);
+    }
     match flush_res {
-        Ok(_) => {
+        Ok(written) => {
+            sub_clamped(&sess.slot.pending_outbound_bytes, written);
             if !sess.transport.is_attached() {
                 finish_disconnected_session(
                     sess,
@@ -1232,6 +1367,7 @@ fn flush_shard_outbound(
                     poller,
                     attached_count,
                     paused,
+                    wake_deferred,
                     on_active_ready,
                     None,
                 );
@@ -1241,24 +1377,19 @@ fn flush_shard_outbound(
             true
         }
         Err(err) => {
-            let detached = !sess.transport.is_attached();
-            if detached {
-                finish_disconnected_session(
-                    sess,
-                    token,
-                    poller,
-                    attached_count,
-                    paused,
-                    on_active_ready,
-                    Some(err.to_string()),
-                );
-                false
-            } else {
-                sess.slot.set_error(err.to_string());
-                sess.slot.status_changed.store(true, Ordering::Release);
-                sess.sync_poll_interest(token, poller);
-                true
-            }
+            // Disconnect fail-closed on ANY non-WouldBlock/non-Interrupted write error so
+            // level-triggered `EVFILT_WRITE` can never spin at 100% CPU on ESHUTDOWN/EIO.
+            finish_disconnected_session(
+                sess,
+                token,
+                poller,
+                attached_count,
+                paused,
+                wake_deferred,
+                on_active_ready,
+                Some(err.to_string()),
+            );
+            false
         }
     }
 }
@@ -1269,6 +1400,7 @@ fn run_pty_shard(
     shutdown: Arc<AtomicBool>,
     attached_count: Arc<AtomicUsize>,
     paused: Arc<AtomicBool>,
+    wake_deferred: Arc<AtomicBool>,
     on_active_ready: PtyWakeCallback,
 ) {
     let worker_hash = current_thread_id_hash();
@@ -1290,17 +1422,25 @@ fn run_pty_shard(
                     let mut transport = PtyTransport::new();
                     if let Err(err) = transport.attach(stream) {
                         slot.set_error(err.to_string());
+                        slot.status_changed.store(true, Ordering::Release);
                         slot.attached.store(false, Ordering::Release);
                         slot.attached_fd.store(-1, Ordering::Release);
                         slot.set_link_state(SessionLinkState::Disconnected);
-                        decrement_attached(&attached_count);
+                        slot.pending_outbound_bytes.store(0, Ordering::Release);
+                        sub_clamped(&attached_count, 1);
+                        if slot.is_active() {
+                            slot.active_dirty.store(true, Ordering::SeqCst);
+                            notify_active_or_defer(&paused, &wake_deferred, &on_active_ready);
+                        }
                         continue;
                     }
                     let Some(fd) = transport.attached_fd() else {
+                        slot.status_changed.store(true, Ordering::Release);
                         slot.attached.store(false, Ordering::Release);
                         slot.attached_fd.store(-1, Ordering::Release);
                         slot.set_link_state(SessionLinkState::Disconnected);
-                        decrement_attached(&attached_count);
+                        slot.pending_outbound_bytes.store(0, Ordering::Release);
+                        sub_clamped(&attached_count, 1);
                         continue;
                     };
                     if !initial_outbound.is_empty() {
@@ -1321,13 +1461,21 @@ fn run_pty_shard(
                         PollInterest::Readable
                     };
                     if let Err(err) = poller.register(fd, token, interest) {
-                        sess.slot.set_error(err.to_string());
-                        detach_shard_session(token, &mut sess, &mut poller, &attached_count);
+                        finish_disconnected_session(
+                            &mut sess,
+                            token,
+                            &mut poller,
+                            &attached_count,
+                            &paused,
+                            &wake_deferred,
+                            &on_active_ready,
+                            Some(err.to_string()),
+                        );
                         continue;
                     }
                     sess.interest = interest;
-                    let sync_active = lock_unpoisoned(&sess.slot.vt).is_synchronized_update_active();
-                    sess.sync_watchdog_timer(token, sync_active, &mut poller);
+                    let remaining_ms = lock_unpoisoned(&sess.slot.vt).sync_update_remaining_ms();
+                    sess.sync_watchdog_timer(token, remaining_ms, true, &mut poller);
                     if sess.transport.pending_outbound_len() > 0
                         && !flush_shard_outbound(
                             &mut sess,
@@ -1335,6 +1483,7 @@ fn run_pty_shard(
                             &mut poller,
                             &attached_count,
                             &paused,
+                            &wake_deferred,
                             &on_active_ready,
                         )
                     {
@@ -1351,6 +1500,7 @@ fn run_pty_shard(
                             &mut poller,
                             &attached_count,
                             &paused,
+                            &wake_deferred,
                             &on_active_ready,
                         )
                     } else {
@@ -1389,13 +1539,13 @@ fn run_pty_shard(
                 let keep = if let Some(sess) = sessions.get_mut(&token) {
                     sess.sync_timer_armed = false;
                     vt_events.clear();
-                    let (flushed, sync_active) = {
+                    let (flushed, remaining_ms) = {
                         let mut vt = lock_unpoisoned(&sess.slot.vt);
                         let flushed = vt.flush_expired_sync_update(&mut vt_events);
-                        (flushed, vt.is_synchronized_update_active())
+                        (flushed, vt.sync_update_remaining_ms())
                     };
                     dispatch_vt_events(sess, &mut vt_events);
-                    sess.sync_watchdog_timer(token, sync_active, &mut poller);
+                    sess.sync_watchdog_timer(token, remaining_ms, true, &mut poller);
                     if flushed {
                         sess.slot
                             .last_worker_thread_hash
@@ -1403,8 +1553,9 @@ fn run_pty_shard(
                         record_slot_output(
                             &sess.slot,
                             1,
-                            sync_active,
+                            remaining_ms.is_some(),
                             &paused,
+                            &wake_deferred,
                             &on_active_ready,
                         );
                     }
@@ -1415,6 +1566,7 @@ fn run_pty_shard(
                             &mut poller,
                             &attached_count,
                             &paused,
+                            &wake_deferred,
                             &on_active_ready,
                         )
                     } else {
@@ -1437,10 +1589,14 @@ fn run_pty_shard(
                     let drain_res = sess
                         .transport
                         .drain_readable(&mut coalesced, PTY_MAX_POLL_READ_BYTES);
+                    if !sess.transport.is_attached() {
+                        // Clean up `FdPoller` immediately upon EOF/disconnect before VT parsing.
+                        let _ = poller.deregister(sess.fd);
+                    }
                     let total = coalesced.len();
                     vt_events.clear();
                     let mut decode_err: Option<TerminalError> = None;
-                    let (flushed_sync, sync_active) = {
+                    let (flushed_sync, remaining_ms) = {
                         let mut vt = lock_unpoisoned(&sess.slot.vt);
                         if !coalesced.is_empty() {
                             if let Err(err) = sess.decoder.feed(&coalesced, &mut |mode, chunk| {
@@ -1449,31 +1605,17 @@ fn run_pty_shard(
                                 decode_err = Some(err);
                             }
                         }
-                        let flushed = vt.flush_expired_sync_update(&mut vt_events);
-                        (flushed, vt.is_synchronized_update_active())
+                        let flushed = if decode_err.is_none() {
+                            vt.flush_expired_sync_update(&mut vt_events)
+                        } else {
+                            false
+                        };
+                        (flushed, vt.sync_update_remaining_ms())
                     };
 
-                    if total > 0 || flushed_sync {
-                        sess.slot
-                            .total_parsed_bytes
-                            .fetch_add(total as u64, Ordering::AcqRel);
-                        sess.slot
-                            .last_worker_thread_hash
-                            .store(worker_hash, Ordering::Release);
-                    }
-
-                    dispatch_vt_events(sess, &mut vt_events);
-                    let effective_bytes = total.max(usize::from(flushed_sync));
-                    record_slot_output(
-                        &sess.slot,
-                        effective_bytes,
-                        sync_active,
-                        &paused,
-                        &on_active_ready,
-                    );
-                    sess.sync_watchdog_timer(token, sync_active, &mut poller);
-
                     if let Some(err) = decode_err {
+                        // Fail closed immediately without counting rejected OWOR header bytes or
+                        // double-waking the main queue.
                         sess.decoder = ReplayFrameDecoder::Live;
                         finish_disconnected_session(
                             sess,
@@ -1481,32 +1623,58 @@ fn run_pty_shard(
                             &mut poller,
                             &attached_count,
                             &paused,
+                            &wake_deferred,
                             &on_active_ready,
                             Some(err.to_string()),
                         );
                         remove_session = true;
-                    } else if let Err(err) = drain_res {
-                        finish_disconnected_session(
-                            sess,
-                            token,
-                            &mut poller,
-                            &attached_count,
+                    } else {
+                        if total > 0 || flushed_sync {
+                            sess.slot
+                                .total_parsed_bytes
+                                .fetch_add(total as u64, Ordering::AcqRel);
+                            sess.slot
+                                .last_worker_thread_hash
+                                .store(worker_hash, Ordering::Release);
+                        }
+
+                        dispatch_vt_events(sess, &mut vt_events);
+                        let effective_bytes = total.max(usize::from(flushed_sync));
+                        record_slot_output(
+                            &sess.slot,
+                            effective_bytes,
+                            remaining_ms.is_some(),
                             &paused,
+                            &wake_deferred,
                             &on_active_ready,
-                            Some(err.to_string()),
                         );
-                        remove_session = true;
-                    } else if !sess.transport.is_attached() {
-                        finish_disconnected_session(
-                            sess,
-                            token,
-                            &mut poller,
-                            &attached_count,
-                            &paused,
-                            &on_active_ready,
-                            None,
-                        );
-                        remove_session = true;
+                        sess.sync_watchdog_timer(token, remaining_ms, false, &mut poller);
+
+                        if let Err(err) = drain_res {
+                            finish_disconnected_session(
+                                sess,
+                                token,
+                                &mut poller,
+                                &attached_count,
+                                &paused,
+                                &wake_deferred,
+                                &on_active_ready,
+                                Some(err.to_string()),
+                            );
+                            remove_session = true;
+                        } else if !sess.transport.is_attached() {
+                            finish_disconnected_session(
+                                sess,
+                                token,
+                                &mut poller,
+                                &attached_count,
+                                &paused,
+                                &wake_deferred,
+                                &on_active_ready,
+                                None,
+                            );
+                            remove_session = true;
+                        }
                     }
                 }
 
@@ -1518,6 +1686,7 @@ fn run_pty_shard(
                         &mut poller,
                         &attached_count,
                         &paused,
+                        &wake_deferred,
                         &on_active_ready,
                     )
                 {
@@ -1582,5 +1751,14 @@ mod tests {
         }));
         assert!(saw_abs);
         Ok(())
+    }
+
+    #[test]
+    fn sub_clamped_never_underflows() {
+        let count = AtomicUsize::new(5);
+        sub_clamped(&count, 3);
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        sub_clamped(&count, 100);
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 }

@@ -32,7 +32,6 @@ use crate::terminal_vt::{
     PromptJumpResult, RowSemanticPrompt, TermModes, TerminalError, TerminalImageLayer,
     TerminalImagePlacement, TerminalVt, UnderlineStyle as VtUnderlineStyle, VtDamage, VtEvent,
 };
-use crate::DisplayMode;
 
 /// Default monospace terminal font size in logical points (`Variant #16`).
 pub const TERM_FONT_SIZE: f64 = 13.0;
@@ -263,7 +262,7 @@ pub struct TerminalRenderOptions<'a> {
 
 /// Cached cell-run draw primitives for a single visible terminal row (`#463`).
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct CachedRowDrawList {
+pub(crate) struct CachedRowDrawList {
     pub quads: Vec<SceneQuad>,
     pub texts: Vec<SceneText>,
     pub hit_rects: Vec<LayoutRect>,
@@ -279,14 +278,13 @@ impl CachedRowDrawList {
     }
 }
 
+// shortcut: hover/selection changes invalidate full RowDrawCache, upgrade to per-row dirty marking if drag/hover frame time regresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RowCacheKey {
     cols: u16,
     rows: u16,
     rect_bits: [u64; 4],
     metrics_bits: [u64; 3],
-    theme_id: String,
-    theme_mode: DisplayMode,
     theme_colors: [ColorRgba; 8],
     scroll_offset: usize,
     base_abs_row: Option<usize>,
@@ -294,6 +292,36 @@ struct RowCacheKey {
     selection: Option<TerminalSelection>,
     selection_mode: SelectionMode,
     hovered_link: Option<HoveredLinkSpan>,
+}
+
+impl RowCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        cols: u16,
+        rows: u16,
+        rect_bits: [u64; 4],
+        metrics_bits: [u64; 3],
+        theme_colors: [ColorRgba; 8],
+        scroll_offset: usize,
+        base_abs_row: Option<usize>,
+        alt_screen: bool,
+        selection: Option<TerminalSelection>,
+        selection_mode: SelectionMode,
+        hovered_link: Option<&HoveredLinkSpan>,
+    ) -> bool {
+        self.cols == cols
+            && self.rows == rows
+            && self.rect_bits == rect_bits
+            && self.metrics_bits == metrics_bits
+            && self.theme_colors == theme_colors
+            && self.scroll_offset == scroll_offset
+            && self.base_abs_row == base_abs_row
+            && self.alt_screen == alt_screen
+            && self.selection == selection
+            && self.selection_mode == selection_mode
+            && self.hovered_link.as_ref() == hovered_link
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,14 +395,6 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         self.row_cache.last_rebuilt_rows
     }
 
-    /// Invalidates all cached per-row draw lists so the next cached render rebuilds the full grid.
-    pub fn invalidate_row_cache(&mut self) {
-        self.row_cache.key = None;
-        self.row_cache.last_cursor = None;
-        self.row_cache.rows.clear();
-        self.row_cache.last_rebuilt_rows = 0;
-    }
-
     /// Reconciles selection, hover, and open search state after an out-of-band VT mutation
     /// performed on a [`crate::pty_pool::PtyWorkerPool`] shard thread.
     pub fn reconcile_external_vt_mutation(&mut self) {
@@ -388,10 +408,12 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
             self.clear_selection();
             self.hovered_link = None;
         } else if let Some(sel) = self.selection {
+            // shortcut: clamps selection without eviction shift after shard VT mutation, add evicted-row counter to SessionSlot if selection drifts during 4 MiB cap streaming.
             self.set_selection_with_mode(sel, self.selection_mode);
         }
         self.last_known_alt = now_alt;
         self.last_known_history = after_history;
+        // shortcut: rescans open search matches on shard sync, upgrade to incremental scan if streaming heavy output with Cmd+F open.
         if self.search.open && !self.search.query.is_empty() {
             self.recompute_search_matches(false);
         }
@@ -470,6 +492,7 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
     /// Resizes the inner VT grid and clamps any active selection to the new bounds.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
         self.vt.resize(cols, rows)?;
+        self.last_known_history = self.vt.scrollback_len();
         if let Some(sel) = self.selection {
             self.set_selection_with_mode(sel, self.selection_mode);
         }
@@ -654,7 +677,7 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
     /// Emits the terminal surface scene using `TerminalVt::take_damage()` and per-row
     /// [`CachedRowDrawList`] caching (`#463`), rebuilding only dirty + old/new cursor rows
     /// on `VtDamage::Partial` while matching [`Self::append_surface_scene_in_rect_with_options`]
-    /// bit-for-bit.
+    /// bit-for-bit. Holds any shared VT mutex once across the snapshot to prevent torn frames.
     pub fn append_surface_scene_in_rect_with_options_cached(
         &mut self,
         rect: Rect,
@@ -663,47 +686,29 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        append_vt_surface_grid_cached(
-            &mut self.vt,
-            &mut self.row_cache,
-            SurfaceRenderOverlay {
-                selection: self.selection,
-                selection_mode: self.selection_mode,
-                hovered_link: self.hovered_link.as_ref(),
-                search: &self.search,
-                ime_preedit: self.ime_preedit.as_deref(),
-                metrics: self.metrics,
-                cursor_blink_visible: opts.cursor_blink_visible,
-                empty_placeholder: opts.empty_placeholder,
-            },
-            rect,
-            opts.viewport_focused,
-            theme,
-            scene,
-            hit_rects,
-        );
-    }
-
-    /// Emits the cached terminal surface scene pinned to `self.grid_content_rect`.
-    pub fn append_surface_scene_cached(
-        &mut self,
-        viewport_focused: bool,
-        theme: &ResolvedTheme,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        let rect = self.grid_content_rect;
-        self.append_surface_scene_in_rect_with_options_cached(
-            rect,
-            TerminalRenderOptions {
-                viewport_focused,
-                cursor_blink_visible: true,
-                empty_placeholder: None,
-            },
-            theme,
-            scene,
-            hit_rects,
-        );
+        let overlay = SurfaceRenderOverlay {
+            selection: self.selection,
+            selection_mode: self.selection_mode,
+            hovered_link: self.hovered_link.as_ref(),
+            search: &self.search,
+            ime_preedit: self.ime_preedit.as_deref(),
+            metrics: self.metrics,
+            cursor_blink_visible: opts.cursor_blink_visible,
+            empty_placeholder: opts.empty_placeholder,
+        };
+        let row_cache = &mut self.row_cache;
+        self.vt.with_coherent_mut(&mut |vt| {
+            append_vt_surface_grid_cached(
+                vt,
+                row_cache,
+                overlay,
+                rect,
+                opts.viewport_focused,
+                theme,
+                scene,
+                hit_rects,
+            );
+        });
     }
 
     /// Computes a lightweight hash fingerprint of interactive surface overlay state
@@ -1702,6 +1707,7 @@ pub fn extract_selected_text(
 // VT-Authoritative RenderScene Emitter (CellGridSpan + Styled Underlines)
 // ============================================================================
 
+#[derive(Clone, Copy)]
 struct SurfaceRenderOverlay<'a> {
     selection: Option<TerminalSelection>,
     selection_mode: SelectionMode,
@@ -2382,321 +2388,261 @@ fn append_kitty_image_placements(
     }
 }
 
-fn append_vt_surface_grid(
-    vt: &dyn TerminalVt,
-    overlay: SurfaceRenderOverlay<'_>,
+struct GridFrameState {
+    grid_x: f64,
+    grid_y: f64,
+    grid_w: f64,
+    grid_right: f64,
+    grid_bottom: f64,
+    total_rows: u16,
+    row_count: usize,
+    total_cols: u16,
+    visible_row_limit: usize,
+    cur_row_idx: usize,
+    cursor_col_idx: usize,
+    scroll_offset: usize,
+    live_cursor: bool,
+    cursor_shape: CursorShape,
+    cursor_active: bool,
+    show_cursor: bool,
+    solid_block_cursor: bool,
+    cursor_is_wide: bool,
+    cursor_row_visible: bool,
+    alt_screen: bool,
+    can_be_empty: bool,
+    sel_color: ColorRgba,
+    base_abs_row: Option<usize>,
+}
+
+impl GridFrameState {
+    fn compute(
+        vt: &dyn TerminalVt,
+        overlay: &SurfaceRenderOverlay<'_>,
+        rect: Rect,
+        viewport_focused: bool,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+    ) -> Option<Self> {
+        if !rect_is_finite(rect) || rect.width <= 0.0 || rect.height <= 0.0 {
+            return None;
+        }
+        let metrics = overlay.metrics;
+        let cell_width = metrics.cell_width;
+        let line_height = metrics.line_height;
+        let t = &theme.tokens;
+        let grid_x = rect.x + TERM_PAD_X;
+        let grid_y = rect.y + TERM_PAD_Y;
+        let grid_w = rect.width - TERM_PAD_X * 2.0;
+        let grid_right = grid_x + grid_w;
+        let grid_bottom = rect.y + rect.height - TERM_PAD_Y;
+        if grid_w < cell_width || grid_y + line_height > grid_bottom {
+            return None;
+        }
+
+        let total_rows = vt.rows();
+        let row_count = usize::from(total_rows);
+        let total_cols = vt.cols();
+        let cur_state = vt.cursor();
+        let cur_row = cur_state.row.min(total_rows.saturating_sub(1));
+        let cur_col = cur_state.col.min(total_cols.saturating_sub(1));
+        let cur_row_idx = usize::from(cur_row);
+        let cursor_col_idx = usize::from(cur_col);
+        let scroll_offset = vt.scroll_offset();
+        let live_cursor = scroll_offset == 0;
+        let cursor_shape = cur_state.shape;
+        let cursor_active = live_cursor && cur_state.visible && cursor_shape != CursorShape::Hidden;
+        let show_cursor = cursor_active && overlay.cursor_blink_visible;
+        let solid_block_cursor =
+            show_cursor && viewport_focused && cursor_shape == CursorShape::Block;
+        let cursor_is_wide = cursor_active && cur_state.wide;
+        let alt_screen = vt.modes().contains(TermModes::ALT_SCREEN);
+        let base_abs_row = vt.visible_row_to_abs(0);
+
+        let kitty_placements = vt.image_placements();
+        let can_be_empty =
+            live_cursor && kitty_placements.is_empty() && !alt_screen && vt.scrollback_len() == 0;
+
+        if !kitty_placements.is_empty() {
+            append_kitty_image_placements(
+                kitty_placements,
+                Rect::new(grid_x, grid_y, grid_w, grid_bottom - grid_y),
+                metrics,
+                scene,
+            );
+        }
+
+        let visible_row_limit = (0..row_count)
+            .take_while(|&r| grid_y + (r as f64) * line_height + line_height <= grid_bottom)
+            .count();
+        let cursor_row_visible = cur_row_idx < visible_row_limit;
+
+        Some(Self {
+            grid_x,
+            grid_y,
+            grid_w,
+            grid_right,
+            grid_bottom,
+            total_rows,
+            row_count,
+            total_cols,
+            visible_row_limit,
+            cur_row_idx,
+            cursor_col_idx,
+            scroll_offset,
+            live_cursor,
+            cursor_shape,
+            cursor_active,
+            show_cursor,
+            solid_block_cursor,
+            cursor_is_wide,
+            cursor_row_visible,
+            alt_screen,
+            can_be_empty,
+            sel_color: ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 96),
+            base_abs_row,
+        })
+    }
+
+    fn row_build_params<'a>(
+        &self,
+        row_idx: usize,
+        cursor_split: Option<(usize, usize)>,
+        overlay: &SurfaceRenderOverlay<'a>,
+        theme: &'a ResolvedTheme,
+    ) -> RowBuildParams<'a> {
+        let row_y = self.grid_y + (row_idx as f64) * overlay.metrics.line_height;
+        let sel_bounds = self.base_abs_row.and_then(|base| {
+            selection_bounds_for_abs_row(
+                overlay.selection,
+                overlay.selection_mode,
+                base.saturating_add(row_idx),
+                self.total_cols,
+            )
+        });
+        RowBuildParams {
+            flush_ctx: RowFlushCtx {
+                row_idx,
+                row_y,
+                grid_x: self.grid_x,
+                grid_right: self.grid_right,
+                metrics: overlay.metrics,
+            },
+            vis_row_u16: row_idx as u16,
+            is_cursor_row: self.show_cursor && row_idx == self.cur_row_idx,
+            solid_block_cursor: self.solid_block_cursor,
+            cursor_col_idx: self.cursor_col_idx,
+            cursor_is_wide: self.cursor_is_wide,
+            sel_bounds,
+            cursor_split: if row_idx == self.cur_row_idx {
+                cursor_split
+            } else {
+                None
+            },
+            hovered_link: overlay.hovered_link,
+            sel_color: self.sel_color,
+            theme,
+        }
+    }
+}
+
+fn append_empty_terminal_placeholder(
+    frame: &GridFrameState,
+    overlay: &SurfaceRenderOverlay<'_>,
     rect: Rect,
     viewport_focused: bool,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) {
-    if !rect_is_finite(rect) || rect.width <= 0.0 || rect.height <= 0.0 {
-        return;
+    let t = &theme.tokens;
+    let metrics = overlay.metrics;
+    scene.push_text(SceneText {
+        id: "term_welcome_line".into(),
+        x: frame.grid_x,
+        y: frame.grid_y,
+        width: frame.grid_w,
+        height: metrics.line_height,
+        text: overlay
+            .empty_placeholder
+            .unwrap_or("$ waiting for owo-ptyd shell...")
+            .into(),
+        font_size: metrics.font_size,
+        bold: false,
+        color: t.muted,
+        align: TextAlign::Left,
+        z_layer: Z_TERM_CELLS,
+    });
+    if frame.show_cursor {
+        push_cursor_quad(
+            scene,
+            CursorRenderParams {
+                cursor_x: frame.grid_x,
+                cursor_y: frame.grid_y + metrics.line_height,
+                cursor_cols: 1.0,
+                cell_width: metrics.cell_width,
+                line_height: metrics.line_height,
+                grid_right: frame.grid_right,
+                grid_bottom: frame.grid_bottom,
+                accent: t.accent,
+                viewport_focused,
+                shape: frame.cursor_shape,
+            },
+        );
     }
+    if let Some(preedit) = overlay.ime_preedit {
+        append_ime_preedit(
+            scene,
+            preedit,
+            frame.grid_x,
+            frame.grid_y + metrics.line_height,
+            frame.grid_right,
+            metrics,
+            theme,
+        );
+    }
+    if overlay.search.open {
+        append_search_bar(scene, hit_rects, rect, overlay.search, theme);
+    }
+}
+
+fn append_terminal_row_overlays(
+    frame: &GridFrameState,
+    overlay: &SurfaceRenderOverlay<'_>,
+    rect: Rect,
+    viewport_focused: bool,
+    theme: &ResolvedTheme,
+    scene: &mut RenderScene,
+    hit_rects: &mut Vec<LayoutRect>,
+) {
+    let t = &theme.tokens;
     let metrics = overlay.metrics;
     let cell_width = metrics.cell_width;
     let line_height = metrics.line_height;
-    let t = &theme.tokens;
-    let grid_x = rect.x + TERM_PAD_X;
-    let grid_y = rect.y + TERM_PAD_Y;
-    let grid_w = rect.width - TERM_PAD_X * 2.0;
-    let grid_right = grid_x + grid_w;
-    let grid_bottom = rect.y + rect.height - TERM_PAD_Y;
-    if grid_w < cell_width || grid_y + line_height > grid_bottom {
-        return;
-    }
-
-    let row_count = usize::from(vt.rows());
-    let total_cols = vt.cols();
-    let cur_state = vt.cursor();
-    let cur_row = cur_state.row.min(vt.rows().saturating_sub(1));
-    let cur_col = cur_state.col.min(total_cols.saturating_sub(1));
-    let cur_row_idx = usize::from(cur_row);
-    let cursor_col_idx = usize::from(cur_col);
-    let live_cursor = vt.scroll_offset() == 0;
-    let cursor_shape = cur_state.shape;
-    let cursor_active = live_cursor && cur_state.visible && cursor_shape != CursorShape::Hidden;
-    let show_cursor = cursor_active && overlay.cursor_blink_visible;
-    let solid_block_cursor = show_cursor && viewport_focused && cursor_shape == CursorShape::Block;
-    let cursor_is_wide = cursor_active && cur_state.wide;
-
-    let kitty_placements = vt.image_placements();
-    let can_be_empty = live_cursor
-        && kitty_placements.is_empty()
-        && !vt.modes().contains(TermModes::ALT_SCREEN)
-        && vt.scrollback_len() == 0;
-
-    if !kitty_placements.is_empty() {
-        append_kitty_image_placements(
-            kitty_placements,
-            Rect::new(grid_x, grid_y, grid_w, grid_bottom - grid_y),
-            metrics,
-            scene,
-        );
-    }
-
-    let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 96);
     let match_color = ColorRgba::rgba(t.warn.r, t.warn.g, t.warn.b, 84);
     let active_match_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 144);
     let active_match = overlay.search.active_match();
-    let base_abs_row = vt.visible_row_to_abs(0);
-    let cursor_row_visible = cur_row_idx < row_count
-        && grid_y + (cur_row_idx as f64) * line_height + line_height <= grid_bottom;
-    let cursor_split = (cursor_active && cursor_row_visible)
-        .then(|| cursor_ligature_split_span(vt, cur_row_idx, cursor_col_idx, cursor_is_wide));
 
-    let mut any_non_empty = !can_be_empty;
-    let mut current_row: Option<usize> = None;
-    let mut current_row_clipped = true;
-    let mut current_is_cursor_row = false;
-    let mut current_vis_row_u16 = 0u16;
-    let mut current_sel_bounds: Option<(usize, usize)> = None;
-    let mut current_cursor_split: Option<(usize, usize)> = None;
-    let mut current_flush_ctx = RowFlushCtx {
-        row_idx: 0,
-        row_y: grid_y,
-        grid_x,
-        grid_right,
-        metrics,
-    };
-    let mut active_run: Option<ActiveRun> = None;
-
-    vt.visit_visible_rows(&mut |row_idx, cell| {
-        if !any_non_empty {
-            if cell.ch != ' '
-                || !cell.zerowidth.is_empty()
-                || cell.attrs.fg.is_some()
-                || cell.attrs.bg.is_some()
-                || cell.attrs.bold
-                || cell.attrs.dim
-                || cell.attrs.italic
-                || cell.attrs.underline.is_underlined()
-                || cell.attrs.strikethrough
-                || cell.attrs.inverse
-                || cell.hyperlink_uri.is_some()
-            {
-                any_non_empty = true;
-            } else {
-                // Plain empty cells cannot emit runs or quads, keeping empty buffers side-effect-free.
-                return;
-            }
-        }
-
-        if current_row != Some(row_idx) {
-            if let Some(prev) = active_run.take() {
-                prev.flush(current_flush_ctx, scene, hit_rects);
-            }
-            current_row = Some(row_idx);
-            let row_y = grid_y + (row_idx as f64) * line_height;
-            current_row_clipped = row_idx >= row_count || row_y + line_height > grid_bottom;
-            current_is_cursor_row = show_cursor && row_idx == cur_row_idx;
-            current_vis_row_u16 = row_idx as u16;
-            if current_row_clipped {
-                current_sel_bounds = None;
-                current_cursor_split = None;
-            } else {
-                current_sel_bounds = base_abs_row.and_then(|base| {
-                    selection_bounds_for_abs_row(
-                        overlay.selection,
-                        overlay.selection_mode,
-                        base.saturating_add(row_idx),
-                        total_cols,
-                    )
-                });
-                current_cursor_split = if row_idx == cur_row_idx {
-                    cursor_split
-                } else {
-                    None
-                };
-            }
-            current_flush_ctx = RowFlushCtx {
-                row_idx,
-                row_y,
-                grid_x,
-                grid_right,
-                metrics,
-            };
-        }
-
-        if current_row_clipped {
-            return;
-        }
-
-        let col = usize::from(cell.col);
-        let cell_x = grid_x + (col as f64) * cell_width;
-        if cell_x >= grid_right {
-            return;
-        }
-        let is_cur = solid_block_cursor
-            && current_is_cursor_row
-            && (col == cursor_col_idx || (cursor_is_wide && col == cursor_col_idx + 1));
-        let is_hov = overlay
-            .hovered_link
-            .is_some_and(|h| h.contains_cell(current_vis_row_u16, cell.col));
-        let is_sel = current_sel_bounds.is_some_and(|(c0, c1)| col >= c0 && col <= c1);
-        let disable_lig = current_cursor_split.is_some_and(|(s0, s1)| col >= s0 && col <= s1);
-        let style = effective_cell_style(
-            &cell,
-            is_cur,
-            is_hov,
-            is_sel,
-            sel_color,
-            disable_lig,
-            theme,
-        );
-
-        let style_matches = active_run.as_ref().is_some_and(|run| {
-            run.style == style && run.hyperlink_uri.as_deref() == cell.hyperlink_uri
-        });
-        if !style_matches {
-            if let Some(prev) = active_run.take() {
-                prev.flush(current_flush_ctx, scene, hit_rects);
-            }
-            if cell.width == 0 {
-                return;
-            }
-            let is_plain_blank = cell.ch == ' '
-                && cell.zerowidth.is_empty()
-                && !cell.attrs.hidden
-                && style.bg.is_none()
-                && matches!(style.underline_style, UnderlineStyle::None)
-                && !style.strikethrough
-                && cell.hyperlink_uri.is_none()
-                && !is_cur;
-            if is_plain_blank {
-                return;
-            }
-            active_run = Some(ActiveRun {
-                start_col: col,
-                end_col: col,
-                style,
-                hyperlink_uri: cell.hyperlink_uri.map(str::to_owned),
-                text: String::new(),
-                spans: Vec::new(),
-                trimmed_text_len: 0,
-                trimmed_spans_len: 0,
-                trimmed_end_col: col,
-            });
-        }
-
-        if let Some(run) = active_run.as_mut() {
-            run.end_col = run.end_col.max(col + usize::from(cell.width.max(1)));
-            if cell.width == 0 {
-                return;
-            }
-            let rel_col = (col - run.start_col) as u16;
-            let cell_w = cell.width.max(1);
-            let byte_start = run.text.len();
-
-            if cell.attrs.hidden || cell.ch == KITTY_UNICODE_PLACEHOLDER {
-                run.text.push(' ');
-                let byte_end = run.text.len();
-                run.spans.push(CellGridSpan::new(
-                    rel_col,
-                    u16::from(cell_w),
-                    byte_start as u32,
-                    byte_end as u32,
-                ));
-                return;
-            }
-            run.text.push(cell.ch);
-            for &zch in cell.zerowidth {
-                run.text.push(zch);
-            }
-            let byte_end = run.text.len();
-            run.spans.push(CellGridSpan::new(
-                rel_col,
-                u16::from(cell_w),
-                byte_start as u32,
-                byte_end as u32,
-            ));
-            if cell.ch != ' ' || !cell.zerowidth.is_empty() {
-                run.trimmed_text_len = run.text.len();
-                run.trimmed_spans_len = run.spans.len();
-                run.trimmed_end_col = col + usize::from(cell_w);
-            }
-        }
-    });
-    if let Some(prev) = active_run.take() {
-        prev.flush(current_flush_ctx, scene, hit_rects);
-    }
-
-    if !any_non_empty {
-        scene.push_text(SceneText {
-            id: "term_welcome_line".into(),
-            x: grid_x,
-            y: grid_y,
-            width: grid_w,
-            height: line_height,
-            text: overlay
-                .empty_placeholder
-                .unwrap_or("$ waiting for owo-ptyd shell...")
-                .into(),
-            font_size: metrics.font_size,
-            bold: false,
-            color: t.muted,
-            align: TextAlign::Left,
-            z_layer: Z_TERM_CELLS,
-        });
-        if show_cursor {
-            push_cursor_quad(
-                scene,
-                CursorRenderParams {
-                    cursor_x: grid_x,
-                    cursor_y: grid_y + line_height,
-                    cursor_cols: 1.0,
-                    cell_width,
-                    line_height,
-                    grid_right,
-                    grid_bottom,
-                    accent: t.accent,
-                    viewport_focused,
-                    shape: cursor_shape,
-                },
-            );
-        }
-        if let Some(preedit) = overlay.ime_preedit {
-            append_ime_preedit(
-                scene,
-                preedit,
-                grid_x,
-                grid_y + line_height,
-                grid_right,
-                metrics,
-                theme,
-            );
-        }
-        if overlay.search.open {
-            append_search_bar(scene, hit_rects, rect, overlay.search, theme);
-        }
-        return;
-    }
-
-    for row_idx in 0..row_count {
-        let row_y = grid_y + (row_idx as f64) * line_height;
-        if row_y + line_height > grid_bottom {
-            break;
-        }
+    for row_idx in 0..frame.visible_row_limit {
+        let row_y = frame.grid_y + (row_idx as f64) * line_height;
         let vis_row_u16 = row_idx as u16;
-        let is_cursor_row = show_cursor && row_idx == cur_row_idx;
-        let abs_row_opt = base_abs_row.map(|base| base.saturating_add(row_idx));
+        let is_cursor_row = frame.show_cursor && row_idx == frame.cur_row_idx;
+        let abs_row_opt = frame.base_abs_row.map(|base| base.saturating_add(row_idx));
         let sel_col_bounds = abs_row_opt.and_then(|abs_row| {
             selection_bounds_for_abs_row(
                 overlay.selection,
                 overlay.selection_mode,
                 abs_row,
-                total_cols,
+                frame.total_cols,
             )
         });
 
         if let Some(hov) = overlay.hovered_link {
             for &(seg_row, c0, c1) in &hov.segments {
                 if seg_row == vis_row_u16 && c0 <= c1 {
-                    let hx = grid_x + f64::from(c0) * cell_width;
+                    let hx = frame.grid_x + f64::from(c0) * cell_width;
                     let hw = (f64::from(u32::from(c1 - c0) + 1) * cell_width)
-                        .min((grid_right - hx).max(0.0));
-                    if hx < grid_right && hw > 0.0 {
+                        .min((frame.grid_right - hx).max(0.0));
+                    if hx < frame.grid_right && hw > 0.0 {
                         scene.push_quad(
                             SceneQuad::new(
                                 format!("term_link_hover_{row_idx}_{c0}"),
@@ -2724,11 +2670,11 @@ fn append_vt_surface_grid(
                     if m.abs_row != abs_row {
                         break;
                     }
-                    let mx = grid_x + f64::from(m.start_col) * cell_width;
+                    let mx = frame.grid_x + f64::from(m.start_col) * cell_width;
                     let mw = (f64::from(u32::from(m.end_col.saturating_sub(m.start_col)) + 1)
                         * cell_width)
-                        .min((grid_right - mx).max(0.0));
-                    if mx < grid_right && mw > 0.0 {
+                        .min((frame.grid_right - mx).max(0.0));
+                    if mx < frame.grid_right && mw > 0.0 {
                         let is_active = active_match == Some(*m);
                         let mut quad = SceneQuad::new(
                             if is_active {
@@ -2758,10 +2704,10 @@ fn append_vt_surface_grid(
 
             if let Some((c0, c1)) = sel_col_bounds {
                 if c0 <= c1 {
-                    let sel_x = grid_x + (c0 as f64) * cell_width;
+                    let sel_x = frame.grid_x + (c0 as f64) * cell_width;
                     let sel_w = (((c1 - c0 + 1) as f64) * cell_width)
-                        .min((grid_right - sel_x).max(0.0));
-                    if sel_x < grid_right && sel_w > 0.0 {
+                        .min((frame.grid_right - sel_x).max(0.0));
+                    if sel_x < frame.grid_right && sel_w > 0.0 {
                         scene.push_quad(
                             SceneQuad::new(
                                 format!("terminal_sel_{row_idx}"),
@@ -2770,7 +2716,7 @@ fn append_vt_surface_grid(
                                 row_y,
                                 sel_w,
                                 line_height,
-                                sel_color,
+                                frame.sel_color,
                             )
                             .with_z_layer(Z_TERM_CELLS),
                         );
@@ -2780,28 +2726,28 @@ fn append_vt_surface_grid(
         }
 
         if is_cursor_row {
-            let cx = grid_x + (cursor_col_idx as f64) * cell_width;
+            let cx = frame.grid_x + (frame.cursor_col_idx as f64) * cell_width;
             push_cursor_quad(
                 scene,
                 CursorRenderParams {
                     cursor_x: cx,
                     cursor_y: row_y,
-                    cursor_cols: if cursor_is_wide { 2.0 } else { 1.0 },
+                    cursor_cols: if frame.cursor_is_wide { 2.0 } else { 1.0 },
                     cell_width,
                     line_height,
-                    grid_right,
-                    grid_bottom,
+                    grid_right: frame.grid_right,
+                    grid_bottom: frame.grid_bottom,
                     accent: t.accent,
                     viewport_focused,
-                    shape: cursor_shape,
+                    shape: frame.cursor_shape,
                 },
             );
         }
         // Render inline IME preedit even when a TUI hides the hardware cursor (`?25l`).
-        if live_cursor && row_idx == cur_row_idx {
+        if frame.live_cursor && row_idx == frame.cur_row_idx {
             if let Some(preedit) = overlay.ime_preedit {
-                let cx = grid_x + (cursor_col_idx as f64) * cell_width;
-                append_ime_preedit(scene, preedit, cx, row_y, grid_right, metrics, theme);
+                let cx = frame.grid_x + (frame.cursor_col_idx as f64) * cell_width;
+                append_ime_preedit(scene, preedit, cx, row_y, frame.grid_right, metrics, theme);
             }
         }
     }
@@ -2809,6 +2755,85 @@ fn append_vt_surface_grid(
     if overlay.search.open {
         append_search_bar(scene, hit_rects, rect, overlay.search, theme);
     }
+}
+
+fn append_vt_surface_grid(
+    vt: &dyn TerminalVt,
+    overlay: SurfaceRenderOverlay<'_>,
+    rect: Rect,
+    viewport_focused: bool,
+    theme: &ResolvedTheme,
+    scene: &mut RenderScene,
+    hit_rects: &mut Vec<LayoutRect>,
+) {
+    let Some(frame) = GridFrameState::compute(vt, &overlay, rect, viewport_focused, theme, scene)
+    else {
+        return;
+    };
+    let cursor_split = (frame.cursor_active && frame.cursor_row_visible).then(|| {
+        cursor_ligature_split_span(vt, frame.cur_row_idx, frame.cursor_col_idx, frame.cursor_is_wide)
+    });
+
+    let mut any_non_empty = !frame.can_be_empty;
+    let mut current_row: Option<usize> = None;
+    let mut current_params: Option<RowBuildParams<'_>> = None;
+    let mut active_run: Option<ActiveRun> = None;
+
+    vt.visit_visible_rows(&mut |row_idx, cell| {
+        if !any_non_empty {
+            if cell_has_visible_content(&cell) {
+                any_non_empty = true;
+            } else {
+                return;
+            }
+        }
+
+        if current_row != Some(row_idx) {
+            if let (Some(params), Some(prev)) = (current_params.as_ref(), active_run.take()) {
+                prev.flush(params.flush_ctx, scene, hit_rects);
+            }
+            current_row = Some(row_idx);
+            current_params = (row_idx < frame.visible_row_limit)
+                .then(|| frame.row_build_params(row_idx, cursor_split, &overlay, theme));
+        }
+
+        if let Some(ref params) = current_params {
+            step_row_cell(
+                &cell,
+                params,
+                &mut active_run,
+                &mut scene.quads,
+                &mut scene.texts,
+                hit_rects,
+            );
+        }
+    });
+    if let (Some(params), Some(prev)) = (current_params.as_ref(), active_run.take()) {
+        prev.flush(params.flush_ctx, scene, hit_rects);
+    }
+
+    if !any_non_empty {
+        append_empty_terminal_placeholder(
+            &frame,
+            &overlay,
+            rect,
+            viewport_focused,
+            theme,
+            scene,
+            hit_rects,
+        );
+        return;
+    }
+
+    append_terminal_row_overlays(
+        &frame,
+        &overlay,
+        rect,
+        viewport_focused,
+        theme,
+        scene,
+        hit_rects,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2822,106 +2847,71 @@ fn append_vt_surface_grid_cached(
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) {
-    if !rect_is_finite(rect) || rect.width <= 0.0 || rect.height <= 0.0 {
+    let Some(frame) = GridFrameState::compute(vt, &overlay, rect, viewport_focused, theme, scene)
+    else {
         return;
-    }
-    let metrics = overlay.metrics;
-    let cell_width = metrics.cell_width;
-    let line_height = metrics.line_height;
-    let t = &theme.tokens;
-    let grid_x = rect.x + TERM_PAD_X;
-    let grid_y = rect.y + TERM_PAD_Y;
-    let grid_w = rect.width - TERM_PAD_X * 2.0;
-    let grid_right = grid_x + grid_w;
-    let grid_bottom = rect.y + rect.height - TERM_PAD_Y;
-    if grid_w < cell_width || grid_y + line_height > grid_bottom {
-        return;
-    }
-
-    let row_count = usize::from(vt.rows());
-    let total_cols = vt.cols();
-    let cur_state = vt.cursor();
-    let cur_row = cur_state.row.min(vt.rows().saturating_sub(1));
-    let cur_col = cur_state.col.min(total_cols.saturating_sub(1));
-    let cur_row_idx = usize::from(cur_row);
-    let cursor_col_idx = usize::from(cur_col);
-    let scroll_offset = vt.scroll_offset();
-    let live_cursor = scroll_offset == 0;
-    let cursor_shape = cur_state.shape;
-    let cursor_active = live_cursor && cur_state.visible && cursor_shape != CursorShape::Hidden;
-    let show_cursor = cursor_active && overlay.cursor_blink_visible;
-    let solid_block_cursor = show_cursor && viewport_focused && cursor_shape == CursorShape::Block;
-    let cursor_is_wide = cursor_active && cur_state.wide;
-    let alt_screen = vt.modes().contains(TermModes::ALT_SCREEN);
-    let base_abs_row = vt.visible_row_to_abs(0);
-
-    let kitty_placements = vt.image_placements();
-    let can_be_empty =
-        live_cursor && kitty_placements.is_empty() && !alt_screen && vt.scrollback_len() == 0;
-
-    if !kitty_placements.is_empty() {
-        append_kitty_image_placements(
-            kitty_placements,
-            Rect::new(grid_x, grid_y, grid_w, grid_bottom - grid_y),
-            metrics,
-            scene,
-        );
-    }
-
-    let next_key = RowCacheKey {
-        cols: total_cols,
-        rows: vt.rows(),
-        rect_bits: [
-            rect.x.to_bits(),
-            rect.y.to_bits(),
-            rect.width.to_bits(),
-            rect.height.to_bits(),
-        ],
-        metrics_bits: [
-            metrics.font_size.to_bits(),
-            metrics.cell_width.to_bits(),
-            metrics.line_height.to_bits(),
-        ],
-        theme_id: theme.palette_id.clone(),
-        theme_mode: theme.mode,
-        theme_colors: [
-            t.term_bg, t.text, t.accent, t.accent_2, t.muted, t.ok, t.warn, t.err,
-        ],
-        scroll_offset,
-        base_abs_row: overlay.selection.and(base_abs_row),
-        alt_screen,
-        selection: overlay.selection,
-        selection_mode: overlay.selection_mode,
-        hovered_link: overlay.hovered_link.cloned(),
     };
+
+    let t = &theme.tokens;
+    let rect_bits = [
+        rect.x.to_bits(),
+        rect.y.to_bits(),
+        rect.width.to_bits(),
+        rect.height.to_bits(),
+    ];
+    let metrics_bits = [
+        overlay.metrics.font_size.to_bits(),
+        overlay.metrics.cell_width.to_bits(),
+        overlay.metrics.line_height.to_bits(),
+    ];
+    let theme_colors = [
+        t.term_bg, t.text, t.accent, t.accent_2, t.muted, t.ok, t.warn, t.err,
+    ];
+    let key_base_abs_row = overlay.selection.and(frame.base_abs_row);
     let next_cursor = CursorCacheState {
-        row: cur_row_idx,
-        col: cursor_col_idx,
-        active: cursor_active,
-        show: show_cursor,
-        solid_block: solid_block_cursor,
-        wide: cursor_is_wide,
-        shape: cursor_shape,
+        row: frame.cur_row_idx,
+        col: frame.cursor_col_idx,
+        active: frame.cursor_active,
+        show: frame.show_cursor,
+        solid_block: frame.solid_block_cursor,
+        wide: frame.cursor_is_wide,
+        shape: frame.cursor_shape,
     };
 
     let damage = vt.take_damage();
-    let key_matches = cache.key.as_ref() == Some(&next_key) && cache.rows.len() == row_count;
-    let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 96);
-    let cursor_row_visible = cur_row_idx < row_count
-        && grid_y + (cur_row_idx as f64) * line_height + line_height <= grid_bottom;
-
-    let visible_row_limit = (0..row_count)
-        .take_while(|&r| grid_y + (r as f64) * line_height + line_height <= grid_bottom)
-        .count();
+    let key_matches = cache.rows.len() == frame.row_count
+        && cache.key.as_ref().is_some_and(|k| {
+            k.matches(
+                frame.total_cols,
+                frame.total_rows,
+                rect_bits,
+                metrics_bits,
+                theme_colors,
+                frame.scroll_offset,
+                key_base_abs_row,
+                frame.alt_screen,
+                overlay.selection,
+                overlay.selection_mode,
+                overlay.hovered_link,
+            )
+        });
 
     let full_rebuild = !key_matches || matches!(damage, VtDamage::Full);
     if full_rebuild {
-        cache.rows.resize_with(row_count, CachedRowDrawList::default);
+        cache
+            .rows
+            .resize_with(frame.row_count, CachedRowDrawList::default);
         for row_draw in &mut cache.rows {
             row_draw.clear();
         }
-        let cursor_split = (cursor_active && cursor_row_visible)
-            .then(|| cursor_ligature_split_span(vt, cur_row_idx, cursor_col_idx, cursor_is_wide));
+        let cursor_split = (frame.cursor_active && frame.cursor_row_visible).then(|| {
+            cursor_ligature_split_span(
+                vt,
+                frame.cur_row_idx,
+                frame.cursor_col_idx,
+                frame.cursor_is_wide,
+            )
+        });
 
         let mut current_row: Option<usize> = None;
         let mut current_params: Option<RowBuildParams<'_>> = None;
@@ -2942,42 +2932,8 @@ fn append_vt_surface_grid_cached(
                     }
                 }
                 current_row = Some(row_idx);
-                if row_idx < visible_row_limit {
-                    let row_y = grid_y + (row_idx as f64) * line_height;
-                    let sel_bounds = base_abs_row.and_then(|base| {
-                        selection_bounds_for_abs_row(
-                            overlay.selection,
-                            overlay.selection_mode,
-                            base.saturating_add(row_idx),
-                            total_cols,
-                        )
-                    });
-                    current_params = Some(RowBuildParams {
-                        flush_ctx: RowFlushCtx {
-                            row_idx,
-                            row_y,
-                            grid_x,
-                            grid_right,
-                            metrics,
-                        },
-                        vis_row_u16: row_idx as u16,
-                        is_cursor_row: show_cursor && row_idx == cur_row_idx,
-                        solid_block_cursor,
-                        cursor_col_idx,
-                        cursor_is_wide,
-                        sel_bounds,
-                        cursor_split: if row_idx == cur_row_idx {
-                            cursor_split
-                        } else {
-                            None
-                        },
-                        hovered_link: overlay.hovered_link,
-                        sel_color,
-                        theme,
-                    });
-                } else {
-                    current_params = None;
-                }
+                current_params = (row_idx < frame.visible_row_limit)
+                    .then(|| frame.row_build_params(row_idx, cursor_split, &overlay, theme));
             }
 
             if let Some(slot) = cache.rows.get_mut(row_idx) {
@@ -3008,311 +2964,131 @@ fn append_vt_surface_grid_cached(
                 );
             }
         }
-        cache.key = Some(next_key);
+        if !key_matches {
+            cache.key = Some(RowCacheKey {
+                cols: frame.total_cols,
+                rows: frame.total_rows,
+                rect_bits,
+                metrics_bits,
+                theme_colors,
+                scroll_offset: frame.scroll_offset,
+                base_abs_row: key_base_abs_row,
+                alt_screen: frame.alt_screen,
+                selection: overlay.selection,
+                selection_mode: overlay.selection_mode,
+                hovered_link: overlay.hovered_link.cloned(),
+            });
+        }
         cache.last_cursor = Some(next_cursor);
-        cache.last_rebuilt_rows = row_count;
+        cache.last_rebuilt_rows = frame.row_count;
     } else if let VtDamage::Partial(lines) = damage {
-        let mut dirty_rows = vec![false; row_count];
-        for line in lines {
-            let r = usize::from(line.row);
-            if r < row_count {
-                dirty_rows[r] = true;
-            }
-        }
-        if cache.last_cursor != Some(next_cursor) {
-            if let Some(prev_cur) = cache.last_cursor {
-                if prev_cur.row < row_count {
-                    dirty_rows[prev_cur.row] = true;
-                }
-            }
-            if next_cursor.row < row_count {
-                dirty_rows[next_cursor.row] = true;
-            }
-        }
-
-        let cursor_split = if cursor_active
-            && cursor_row_visible
-            && dirty_rows.get(cur_row_idx).copied().unwrap_or(false)
-        {
-            Some(cursor_ligature_split_span(
-                vt,
-                cur_row_idx,
-                cursor_col_idx,
-                cursor_is_wide,
-            ))
+        let cursor_changed = cache.last_cursor != Some(next_cursor);
+        if lines.is_empty() && !cursor_changed {
+            cache.last_rebuilt_rows = 0;
         } else {
-            None
-        };
-
-        let mut rebuilt = 0usize;
-        for (row_idx, is_dirty) in dirty_rows.into_iter().enumerate() {
-            if !is_dirty {
-                continue;
-            }
-            rebuilt = rebuilt.saturating_add(1);
-            let Some(slot) = cache.rows.get_mut(row_idx) else {
-                continue;
-            };
-            slot.clear();
-            let clipped = row_idx >= visible_row_limit;
-            let row_y = grid_y + (row_idx as f64) * line_height;
-            let sel_bounds = if clipped {
-                None
-            } else {
-                base_abs_row.and_then(|base| {
-                    selection_bounds_for_abs_row(
-                        overlay.selection,
-                        overlay.selection_mode,
-                        base.saturating_add(row_idx),
-                        total_cols,
-                    )
-                })
-            };
-            let params = RowBuildParams {
-                flush_ctx: RowFlushCtx {
-                    row_idx,
-                    row_y,
-                    grid_x,
-                    grid_right,
-                    metrics,
-                },
-                vis_row_u16: row_idx as u16,
-                is_cursor_row: show_cursor && row_idx == cur_row_idx,
-                solid_block_cursor,
-                cursor_col_idx,
-                cursor_is_wide,
-                sel_bounds,
-                cursor_split: if row_idx == cur_row_idx {
-                    cursor_split
-                } else {
-                    None
-                },
-                hovered_link: overlay.hovered_link,
-                sel_color,
-                theme,
-            };
-            let mut active_run: Option<ActiveRun> = None;
-            vt.visit_visible_row(row_idx, &mut |cell| {
-                if cell_has_visible_content(&cell) {
-                    slot.has_content = true;
+            let mut dirty_rows = vec![false; frame.row_count];
+            for line in lines {
+                let r = usize::from(line.row);
+                if r < frame.row_count {
+                    dirty_rows[r] = true;
                 }
-                if !clipped {
-                    step_row_cell(
-                        &cell,
-                        &params,
-                        &mut active_run,
+            }
+            if cursor_changed {
+                if let Some(prev_cur) = cache.last_cursor {
+                    if prev_cur.row < frame.row_count {
+                        dirty_rows[prev_cur.row] = true;
+                    }
+                }
+                if next_cursor.row < frame.row_count {
+                    dirty_rows[next_cursor.row] = true;
+                }
+            }
+
+            let cursor_split = if frame.cursor_active
+                && frame.cursor_row_visible
+                && dirty_rows.get(frame.cur_row_idx).copied().unwrap_or(false)
+            {
+                Some(cursor_ligature_split_span(
+                    vt,
+                    frame.cur_row_idx,
+                    frame.cursor_col_idx,
+                    frame.cursor_is_wide,
+                ))
+            } else {
+                None
+            };
+
+            let mut rebuilt = 0usize;
+            for (row_idx, is_dirty) in dirty_rows.into_iter().enumerate() {
+                if !is_dirty {
+                    continue;
+                }
+                rebuilt = rebuilt.saturating_add(1);
+                let Some(slot) = cache.rows.get_mut(row_idx) else {
+                    continue;
+                };
+                slot.clear();
+                let params = (row_idx < frame.visible_row_limit)
+                    .then(|| frame.row_build_params(row_idx, cursor_split, &overlay, theme));
+                let mut active_run: Option<ActiveRun> = None;
+                vt.visit_visible_row(row_idx, &mut |cell| {
+                    if cell_has_visible_content(&cell) {
+                        slot.has_content = true;
+                    }
+                    if let Some(ref p) = params {
+                        step_row_cell(
+                            &cell,
+                            p,
+                            &mut active_run,
+                            &mut slot.quads,
+                            &mut slot.texts,
+                            &mut slot.hit_rects,
+                        );
+                    }
+                });
+                if let (Some(p), Some(run)) = (params.as_ref(), active_run.take()) {
+                    run.flush_into(
+                        p.flush_ctx,
                         &mut slot.quads,
                         &mut slot.texts,
                         &mut slot.hit_rects,
                     );
                 }
-            });
-            if let Some(run) = active_run.take() {
-                run.flush_into(
-                    params.flush_ctx,
-                    &mut slot.quads,
-                    &mut slot.texts,
-                    &mut slot.hit_rects,
-                );
             }
+            cache.last_cursor = Some(next_cursor);
+            cache.last_rebuilt_rows = rebuilt;
         }
-        cache.last_cursor = Some(next_cursor);
-        cache.last_rebuilt_rows = rebuilt;
     }
 
-    let any_non_empty = !can_be_empty || cache.rows.iter().any(|r| r.has_content);
+    let any_non_empty = !frame.can_be_empty || cache.rows.iter().any(|r| r.has_content);
     if !any_non_empty {
-        scene.push_text(SceneText {
-            id: "term_welcome_line".into(),
-            x: grid_x,
-            y: grid_y,
-            width: grid_w,
-            height: line_height,
-            text: overlay
-                .empty_placeholder
-                .unwrap_or("$ waiting for owo-ptyd shell...")
-                .into(),
-            font_size: metrics.font_size,
-            bold: false,
-            color: t.muted,
-            align: TextAlign::Left,
-            z_layer: Z_TERM_CELLS,
-        });
-        if show_cursor {
-            push_cursor_quad(
-                scene,
-                CursorRenderParams {
-                    cursor_x: grid_x,
-                    cursor_y: grid_y + line_height,
-                    cursor_cols: 1.0,
-                    cell_width,
-                    line_height,
-                    grid_right,
-                    grid_bottom,
-                    accent: t.accent,
-                    viewport_focused,
-                    shape: cursor_shape,
-                },
-            );
-        }
-        if let Some(preedit) = overlay.ime_preedit {
-            append_ime_preedit(
-                scene,
-                preedit,
-                grid_x,
-                grid_y + line_height,
-                grid_right,
-                metrics,
-                theme,
-            );
-        }
-        if overlay.search.open {
-            append_search_bar(scene, hit_rects, rect, overlay.search, theme);
-        }
+        append_empty_terminal_placeholder(
+            &frame,
+            &overlay,
+            rect,
+            viewport_focused,
+            theme,
+            scene,
+            hit_rects,
+        );
         return;
     }
 
-    for row_draw in cache.rows.iter().take(visible_row_limit) {
+    for row_draw in cache.rows.iter().take(frame.visible_row_limit) {
         scene.quads.extend(row_draw.quads.iter().cloned());
         scene.texts.extend(row_draw.texts.iter().cloned());
         hit_rects.extend(row_draw.hit_rects.iter().cloned());
     }
 
-    let match_color = ColorRgba::rgba(t.warn.r, t.warn.g, t.warn.b, 84);
-    let active_match_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 144);
-    let active_match = overlay.search.active_match();
-    for row_idx in 0..visible_row_limit {
-        let row_y = grid_y + (row_idx as f64) * line_height;
-        let vis_row_u16 = row_idx as u16;
-        let is_cursor_row = show_cursor && row_idx == cur_row_idx;
-        let abs_row_opt = base_abs_row.map(|base| base.saturating_add(row_idx));
-        let sel_col_bounds = abs_row_opt.and_then(|abs_row| {
-            selection_bounds_for_abs_row(
-                overlay.selection,
-                overlay.selection_mode,
-                abs_row,
-                total_cols,
-            )
-        });
-
-        if let Some(hov) = overlay.hovered_link {
-            for &(seg_row, c0, c1) in &hov.segments {
-                if seg_row == vis_row_u16 && c0 <= c1 {
-                    let hx = grid_x + f64::from(c0) * cell_width;
-                    let hw = (f64::from(u32::from(c1 - c0) + 1) * cell_width)
-                        .min((grid_right - hx).max(0.0));
-                    if hx < grid_right && hw > 0.0 {
-                        scene.push_quad(
-                            SceneQuad::new(
-                                format!("term_link_hover_{row_idx}_{c0}"),
-                                "decoration",
-                                hx,
-                                row_y + line_height - 2.0,
-                                hw,
-                                1.5,
-                                t.accent,
-                            )
-                            .with_z_layer(Z_TERM_CELLS),
-                        );
-                    }
-                }
-            }
-        }
-
-        if let Some(abs_row) = abs_row_opt {
-            if overlay.search.open && !overlay.search.matches.is_empty() {
-                let start_idx = overlay
-                    .search
-                    .matches
-                    .partition_point(|m| m.abs_row < abs_row);
-                for m in &overlay.search.matches[start_idx..] {
-                    if m.abs_row != abs_row {
-                        break;
-                    }
-                    let mx = grid_x + f64::from(m.start_col) * cell_width;
-                    let mw = (f64::from(u32::from(m.end_col.saturating_sub(m.start_col)) + 1)
-                        * cell_width)
-                        .min((grid_right - mx).max(0.0));
-                    if mx < grid_right && mw > 0.0 {
-                        let is_active = active_match == Some(*m);
-                        let mut quad = SceneQuad::new(
-                            if is_active {
-                                format!("term_search_active_{row_idx}_{}", m.start_col)
-                            } else {
-                                format!("term_search_match_{row_idx}_{}", m.start_col)
-                            },
-                            "decoration",
-                            mx,
-                            row_y,
-                            mw,
-                            line_height,
-                            if is_active {
-                                active_match_color
-                            } else {
-                                match_color
-                            },
-                        )
-                        .with_z_layer(Z_TERM_CELLS);
-                        if is_active {
-                            quad = quad.with_border(t.accent, 1.0);
-                        }
-                        scene.push_quad(quad);
-                    }
-                }
-            }
-
-            if let Some((c0, c1)) = sel_col_bounds {
-                if c0 <= c1 {
-                    let sel_x = grid_x + (c0 as f64) * cell_width;
-                    let sel_w = (((c1 - c0 + 1) as f64) * cell_width)
-                        .min((grid_right - sel_x).max(0.0));
-                    if sel_x < grid_right && sel_w > 0.0 {
-                        scene.push_quad(
-                            SceneQuad::new(
-                                format!("terminal_sel_{row_idx}"),
-                                "decoration",
-                                sel_x,
-                                row_y,
-                                sel_w,
-                                line_height,
-                                sel_color,
-                            )
-                            .with_z_layer(Z_TERM_CELLS),
-                        );
-                    }
-                }
-            }
-        }
-
-        if is_cursor_row {
-            let cx = grid_x + (cursor_col_idx as f64) * cell_width;
-            push_cursor_quad(
-                scene,
-                CursorRenderParams {
-                    cursor_x: cx,
-                    cursor_y: row_y,
-                    cursor_cols: if cursor_is_wide { 2.0 } else { 1.0 },
-                    cell_width,
-                    line_height,
-                    grid_right,
-                    grid_bottom,
-                    accent: t.accent,
-                    viewport_focused,
-                    shape: cursor_shape,
-                },
-            );
-        }
-        if live_cursor && row_idx == cur_row_idx {
-            if let Some(preedit) = overlay.ime_preedit {
-                let cx = grid_x + (cursor_col_idx as f64) * cell_width;
-                append_ime_preedit(scene, preedit, cx, row_y, grid_right, metrics, theme);
-            }
-        }
-    }
-
-    if overlay.search.open {
-        append_search_bar(scene, hit_rects, rect, overlay.search, theme);
-    }
+    append_terminal_row_overlays(
+        &frame,
+        &overlay,
+        rect,
+        viewport_focused,
+        theme,
+        scene,
+        hit_rects,
+    );
 }
 
 fn append_ime_preedit(

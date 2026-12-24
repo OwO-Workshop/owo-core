@@ -389,7 +389,128 @@ fn partial_row_cached_renders_match_full_grid_bit_for_bit_across_all_states() ->
         &mut raster,
         "after-resize",
     )?;
-    assert_eq!(surface.last_row_cache_rebuilds(), 20);
+    // 14. Wide char directly under cursor (solid block, hollow/unfocused, beam, blink toggle).
+    surface.feed_bytes(
+        b"\x1b[2J\x1b[1;1Hrow0\r\nwide \xE7\x95\x8C end\x1b[2;6H\x1b[2 q",
+        FeedMode::Live,
+        &mut events,
+    );
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        default_opts,
+        &alt_theme,
+        &mut raster,
+        "wide-char-solid-block-cursor",
+    )?;
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        TerminalRenderOptions {
+            viewport_focused: true,
+            cursor_blink_visible: false,
+            empty_placeholder: None,
+        },
+        &alt_theme,
+        &mut raster,
+        "wide-char-blink-off",
+    )?;
+    assert_eq!(surface.last_row_cache_rebuilds(), 1);
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        TerminalRenderOptions {
+            viewport_focused: false,
+            cursor_blink_visible: true,
+            empty_placeholder: None,
+        },
+        &alt_theme,
+        &mut raster,
+        "wide-char-unfocused-hollow",
+    )?;
+    assert_eq!(surface.last_row_cache_rebuilds(), 1);
+
+    // 15. Pure overlay toggles (IME preedit & search bar without scroll jump) rebuild 0 cached rows.
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        default_opts,
+        &alt_theme,
+        &mut raster,
+        "restore-focus-before-overlay",
+    )?;
+    assert_eq!(surface.last_row_cache_rebuilds(), 1);
+    surface.set_ime_preedit(Some("漢".into()));
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        default_opts,
+        &alt_theme,
+        &mut raster,
+        "pure-overlay-ime-preedit",
+    )?;
+    assert_eq!(surface.last_row_cache_rebuilds(), 0);
+    surface.open_search();
+    surface.set_search_query("wide".into());
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        default_opts,
+        &alt_theme,
+        &mut raster,
+        "pure-overlay-search-query",
+    )?;
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        default_opts,
+        &alt_theme,
+        &mut raster,
+        "pure-overlay-steady",
+    )?;
+    assert_eq!(surface.last_row_cache_rebuilds(), 0);
+    surface.set_ime_preedit(None);
+    surface.close_search();
+
+    // 16. Inner DEC 2026 hold (>32-byte CSI overflows SyncFrameGate into GhosttyTerminal) +
+    //     cursor blink/focus toggle must NOT leak uncommitted post-BSU cells onto cursor row.
+    surface.feed_bytes(
+        b"\x1b[?00000000000000000000000000000002026h\x1b[2;1HUNCOMMITTED_TORN_ROW",
+        FeedMode::Live,
+        &mut events,
+    );
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        TerminalRenderOptions {
+            viewport_focused: false,
+            cursor_blink_visible: false,
+            empty_placeholder: None,
+        },
+        &alt_theme,
+        &mut raster,
+        "inner-dec-2026-hold-blink-focus-toggle",
+    )?;
+    surface.feed_bytes(b"\x1b[?2026l", FeedMode::Live, &mut events);
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        default_opts,
+        &alt_theme,
+        &mut raster,
+        "inner-dec-2026-esu-commit",
+    )?;
+
+    // 17. Clear back to empty (\x1b[3J\x1b[2J\x1b[H) restores welcome placeholder bit-for-bit.
+    surface.clear_scrollback();
+    assert_cached_matches_full_bit_for_bit(
+        &mut surface,
+        rect,
+        default_opts,
+        &alt_theme,
+        &mut raster,
+        "cleared-back-to-empty",
+    )?;
     Ok(())
 }
 

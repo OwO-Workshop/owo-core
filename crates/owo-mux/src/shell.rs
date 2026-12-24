@@ -6768,6 +6768,38 @@ impl BoringShell {
         self.attach_active_pty_stream_with_decoder_and_initial(stream, decoder, &[])
     }
 
+    fn attach_stream_to_terminal(
+        pool: Option<&Arc<PtyWorkerPool>>,
+        term: &mut PtyStreamTerminal,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+        is_active: bool,
+    ) -> Result<(), TerminalError> {
+        if let Some(pool) = pool {
+            term.attach_stream_pooled_with_initial(
+                pool,
+                stream,
+                decoder,
+                initial_bytes,
+                initial_is_raw_replay,
+                is_active,
+            )
+        } else {
+            term.attach_stream_with_decoder(stream, decoder)?;
+            if !initial_bytes.is_empty() {
+                if initial_is_raw_replay {
+                    term.feed_replay_bytes(initial_bytes);
+                } else if let Err(err) = term.feed_framed_bytes(initial_bytes) {
+                    term.detach_stream();
+                    return Err(err);
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// Attaches a live `owo-ptyd` stream to the active session, atomically feeding any
     /// pre-drained `initial_bytes` through `decoder` before handing the stream to a
     /// [`PtyWorkerPool`] shard (when installed).
@@ -6777,20 +6809,27 @@ impl BoringShell {
         decoder: ReplayFrameDecoder,
         initial_bytes: &[u8],
     ) -> Result<(), TerminalError> {
+        self.attach_active_pty_stream_inner(stream, decoder, initial_bytes, false)
+    }
+
+    fn attach_active_pty_stream_inner(
+        &mut self,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+    ) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
         let was_offline = self.terminal.is_offline_banner_visible();
-        if let Some(pool) = self.pty_pool.clone() {
-            self.terminal
-                .attach_stream_pooled(&pool, stream, decoder, initial_bytes, true)?;
-        } else {
-            self.terminal.attach_stream_with_decoder(stream, decoder)?;
-            if !initial_bytes.is_empty() {
-                if let Err(err) = self.terminal.feed_framed_bytes(initial_bytes) {
-                    self.terminal.detach_stream();
-                    return Err(err);
-                }
-            }
-        }
+        Self::attach_stream_to_terminal(
+            self.pty_pool.as_ref(),
+            &mut self.terminal,
+            stream,
+            decoder,
+            initial_bytes,
+            initial_is_raw_replay,
+            true,
+        )?;
         let theme = self.resolved_theme();
         self.terminal.set_theme_colors(&theme);
         let sid = self.terminal.session_id().to_owned();
@@ -6849,12 +6888,24 @@ impl BoringShell {
         decoder: ReplayFrameDecoder,
         initial_bytes: &[u8],
     ) -> Result<(), TerminalError> {
+        self.attach_pty_stream_for_session_inner(session_id, stream, decoder, initial_bytes, false)
+    }
+
+    pub(crate) fn attach_pty_stream_for_session_inner(
+        &mut self,
+        session_id: &str,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+    ) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
         if self.terminal.session_id() == session_id || session_id.is_empty() {
-            return self.attach_active_pty_stream_with_decoder_and_initial(
+            return self.attach_active_pty_stream_inner(
                 stream,
                 decoder,
                 initial_bytes,
+                initial_is_raw_replay,
             );
         }
         let cols = self.terminal.screen().cols();
@@ -6896,17 +6947,15 @@ impl BoringShell {
                 });
                 t
             });
-        if let Some(pool) = pool_opt {
-            entry.attach_stream_pooled(&pool, stream, decoder, initial_bytes, false)?;
-        } else {
-            entry.attach_stream_with_decoder(stream, decoder)?;
-            if !initial_bytes.is_empty() {
-                if let Err(err) = entry.feed_framed_bytes(initial_bytes) {
-                    entry.detach_stream();
-                    return Err(err);
-                }
-            }
-        }
+        Self::attach_stream_to_terminal(
+            pool_opt.as_ref(),
+            entry,
+            stream,
+            decoder,
+            initial_bytes,
+            initial_is_raw_replay,
+            false,
+        )?;
         entry.set_theme_colors(&theme);
         self.synced_pty_dims.remove(session_id);
         let mut tele = *entry.telemetry();
@@ -6938,9 +6987,14 @@ impl BoringShell {
         let mut bg_status_changed = false;
         for term in self.session_terminals.values_mut() {
             if term.is_pooled() {
-                if let Ok((a, b, sc)) = term.sync_pooled_output() {
-                    bg_total = bg_total.saturating_add(a).saturating_add(b);
-                    bg_status_changed |= sc;
+                match term.sync_pooled_output() {
+                    Ok((a, b, sc)) => {
+                        bg_total = bg_total.saturating_add(a).saturating_add(b);
+                        bg_status_changed |= sc;
+                    }
+                    Err(_) => {
+                        bg_status_changed = true;
+                    }
                 }
                 let _ = term.take_pending_clipboard_store();
             } else if term.is_attached() {
@@ -6957,6 +7011,31 @@ impl BoringShell {
             bg_bytes: bg_total.saturating_add(extra_bg),
             status_changed: active_sc || bg_status_changed || cwds_changed || titles_changed,
         })
+    }
+
+    /// Syncs ONLY hidden pooled sessions (without touching the active terminal's dirty state)
+    /// so `run_owod_mux_loop`'s 500ms parked check propagates hidden-tab OSC 0/2/7/133/7501/7577
+    /// metadata onto `left_rail` while the active tab is idle (`#463`).
+    pub(crate) fn sync_background_pooled_sessions(&mut self) -> (usize, bool) {
+        let mut bg_bytes = 0usize;
+        let mut status_changed = false;
+        for term in self.session_terminals.values_mut() {
+            if term.is_pooled() {
+                match term.sync_pooled_output() {
+                    Ok((a, b, sc)) => {
+                        bg_bytes = bg_bytes.saturating_add(a).saturating_add(b);
+                        status_changed |= sc;
+                    }
+                    Err(_) => {
+                        status_changed = true;
+                    }
+                }
+                let _ = term.take_pending_clipboard_store();
+            }
+        }
+        let cwds_changed = self.sync_terminal_cwds();
+        let titles_changed = self.sync_terminal_titles();
+        (bg_bytes, status_changed || cwds_changed || titles_changed)
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, TerminalError> {
@@ -14618,9 +14697,12 @@ impl BoringShell {
         let mut prev_term = std::mem::replace(&mut self.terminal, next_term);
         prev_term.set_pool_active(false);
         self.terminal.set_pool_active(true);
-        if self.terminal.is_pooled() {
+        let pooled_disconnected = if self.terminal.is_pooled() {
             let _ = self.terminal.sync_pooled_output();
-        }
+            !self.terminal.is_attached()
+        } else {
+            false
+        };
         if !prev_id.is_empty() && self.left_rail.sessions().iter().any(|s| s.id == prev_id) {
             self.session_terminals.insert(prev_id, prev_term);
         } else {
@@ -14629,7 +14711,9 @@ impl BoringShell {
         if let Some(ref s) = active_meta {
             let eff = self.left_rail.effective_session_title(s).to_owned();
             self.terminal.set_session_name(eff);
-            self.terminal.set_link_state(s.link_state);
+            if !pooled_disconnected {
+                self.terminal.set_link_state(s.link_state);
+            }
         }
         self.sync_active_agent_telemetry();
         let theme = self.resolved_theme();

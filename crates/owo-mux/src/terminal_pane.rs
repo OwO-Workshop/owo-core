@@ -532,7 +532,16 @@ impl Vt100Screen {
         if !events.is_empty() {
             self.apply_vt_events(events);
         }
-        self.surface.vt_mut().sync_metadata();
+        let changes = self.surface.vt_mut().sync_metadata();
+        if changes.title_or_status_changed {
+            self.title_signal_dirty = true;
+        }
+        if changes.cwd_changed && self.pending_cwd_change.is_none() {
+            if let Some(cwd) = self.surface.vt_ref().cwd().map(str::to_owned) {
+                let host = self.surface.vt_ref().cwd_host().to_owned();
+                self.pending_cwd_change = Some((cwd, host));
+            }
+        }
         self.surface.reconcile_external_vt_mutation();
     }
 
@@ -1222,11 +1231,32 @@ impl PtyStreamTerminal {
         initial_bytes: &[u8],
         is_active: bool,
     ) -> Result<(), TerminalError> {
+        self.attach_stream_pooled_with_initial(
+            pool,
+            stream,
+            decoder,
+            initial_bytes,
+            false,
+            is_active,
+        )
+    }
+
+    /// Attaches `stream` + `decoder` to a [`PtyWorkerPool`] shard, feeding `initial_bytes`
+    /// either through `decoder` (`initial_is_raw_replay == false`) or directly in
+    /// `FeedMode::Replay` (`initial_is_raw_replay == true`) atomically before shard registration.
+    pub fn attach_stream_pooled_with_initial(
+        &mut self,
+        pool: &Arc<PtyWorkerPool>,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+        is_active: bool,
+    ) -> Result<(), TerminalError> {
         if let Some(handle) = self.pool_handle.take() {
             handle.detach();
         }
         self.transport.detach();
-        self.transport.set_link_state(SessionLinkState::Connected);
         let palette = self.screen.surface().vt_ref().palette();
         let grid_rect = self.screen.surface().grid_content_rect();
         let metrics = self.screen.surface().cell_metrics();
@@ -1235,15 +1265,17 @@ impl PtyStreamTerminal {
         fresh.surface_mut().set_grid_content_rect(grid_rect);
         fresh.surface_mut().set_cell_metrics(metrics);
         let slot = Arc::clone(fresh.slot());
-        let handle = pool.attach_session(
+        let handle = pool.attach_session_with_initial(
             &self.session_id,
             slot,
             stream,
             decoder,
             initial_bytes,
+            initial_is_raw_replay,
             is_active,
         )?;
         fresh.sync_from_slot();
+        self.transport.set_link_state(SessionLinkState::Connected);
         self.screen = fresh;
         self.pool_handle = Some(handle);
         self.replay_decoder = ReplayFrameDecoder::Live;
@@ -1589,18 +1621,12 @@ impl PtyStreamTerminal {
     /// Enqueues interactive user keystrokes or pastes into the non-truncating outbound PTY queue
     /// and flushes immediately while preserving any `WouldBlock` remainder for subsequent polls.
     pub fn send_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
-        if self.pool_handle.is_some() {
-            let replies = if self.screen.has_pending_pty_writes() {
-                self.screen.take_pending_pty_writes()
-            } else {
-                Vec::new()
-            };
-            if let Some(ref handle) = self.pool_handle {
-                if !replies.is_empty() {
-                    let _ = handle.send_outbound(&replies)?;
-                }
-                return handle.send_outbound(bytes);
+        if let Some(ref handle) = self.pool_handle {
+            if self.screen.has_pending_pty_writes() {
+                let replies = self.screen.take_pending_pty_writes();
+                let _ = handle.send_outbound(&replies)?;
             }
+            return handle.send_outbound(bytes);
         }
         if !self.transport.is_attached() {
             return Err(TerminalError::NotAttached);
@@ -1856,128 +1882,25 @@ impl PtyStreamTerminal {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        let viewport_focused = opts.viewport_focused;
-        let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
-        let pane = sanitize_pane(pane_rect);
-        if pane.width <= 0.0 || pane.height <= 0.0 {
-            return;
-        }
-        let main_rect = main_frame_rect(pane);
-        let tele_rect = telemetry_frame_rect(pane);
-
-        // Export full center-column hit_rect without painting an opaque quad over the 8px gap.
-        hit_rects.push(LayoutRect {
-            id: "terminal_pane".into(),
-            x: pane.x,
-            y: pane.y,
-            width: pane.width,
-            height: pane.height,
-            kind: Some("terminal".into()),
-            extra: serde_json::Map::new(),
-        });
-
-        if main_rect.height > 0.0 {
-            let main_frame = SceneQuad::v16_frame_for_biome(
-                "terminal_main_frame",
-                main_rect,
-                t.term_bg,
-                t.border,
-                &theme.palette_id,
-                is_fun,
-            )
-            .with_z_layer(Z_PANEL);
-            scene.push_quad(main_frame);
-
-            let show_offline = self.is_offline_banner_visible();
-            let vp = terminal_viewport_layout(pane, show_offline);
-            let viewport_rect = vp.viewport_rect;
-
-            hit_rects.push(LayoutRect {
-                id: "terminal_viewport".into(),
-                x: viewport_rect.x,
-                y: viewport_rect.y,
-                width: viewport_rect.width,
-                height: viewport_rect.height,
-                kind: Some("terminal_viewport".into()),
-                extra: serde_json::Map::new(),
-            });
-
-            if viewport_focused && vp.banner_rect.width > 0.0 && vp.banner_rect.height > 0.0 {
-                let focus_accent = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 140);
-                scene.push_quad(
-                    SceneQuad::new(
-                        "terminal_viewport_focus_border",
-                        "decoration",
-                        vp.banner_rect.x,
-                        vp.banner_rect.y,
-                        vp.banner_rect.width,
-                        vp.banner_rect.height,
-                        ColorRgba::rgba(0, 0, 0, 0),
-                    )
-                    .with_border(focus_accent, 1.5)
-                    .with_z_layer(Z_PANEL),
-                );
-            }
-            if vp.banner_h > 0.0 {
-                append_offline_banner(
-                    vp.banner_rect,
-                    vp.banner_h,
-                    self.link_state(),
-                    theme,
-                    scene,
-                    hit_rects,
-                );
-            }
-
-            if vp.grid_content_rect.width > 0.0 {
+        let chrome = TerminalPaneChromeState::from_terminal(self);
+        append_terminal_pane_chrome(
+            chrome,
+            pane_rect,
+            theme,
+            opts.viewport_focused,
+            scene,
+            hit_rects,
+            |grid_rect, scene, hit_rects| {
                 self.screen
                     .surface()
                     .append_surface_scene_in_rect_with_options(
-                        vp.grid_content_rect,
+                        grid_rect,
                         opts,
                         theme,
                         scene,
                         hit_rects,
                     );
-            }
-            if !self.screen.in_alternate_screen() {
-                let total_sb = self.screen.scrollback_len();
-                let visible_rows = usize::from(self.screen.rows());
-                if total_sb > 0 && visible_rows > 0 && viewport_rect.height > 16.0 {
-                    let top_offset = total_sb.saturating_sub(self.screen.scroll_offset());
-                    let track_rect = Rect::new(
-                        viewport_rect.right() - PIXEL_SCROLLBAR_WIDTH - 2.0,
-                        viewport_rect.y + 4.0,
-                        PIXEL_SCROLLBAR_WIDTH,
-                        (viewport_rect.height - 8.0).max(0.0),
-                    );
-                    let _ = push_pixel_scrollbar(
-                        scene,
-                        "terminal_scrollbar",
-                        PixelScrollbarParams {
-                            track_rect,
-                            total: (total_sb + visible_rows) as f64,
-                            visible: visible_rows as f64,
-                            offset: top_offset as f64,
-                            border: t.border,
-                            thumb: t.border_hi,
-                            is_fun,
-                            z_layer: Z_PANEL + 4,
-                        },
-                    );
-                }
-            }
-        }
-
-        append_telemetry_strip(
-            &self.telemetry,
-            self.show_agent_gauges,
-            tele_rect,
-            is_fun,
-            theme,
-            scene,
-            hit_rects,
+            },
         );
     }
 
@@ -1991,129 +1914,177 @@ impl PtyStreamTerminal {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        let viewport_focused = opts.viewport_focused;
-        let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
-        let pane = sanitize_pane(pane_rect);
-        if pane.width <= 0.0 || pane.height <= 0.0 {
-            return;
-        }
-        let main_rect = main_frame_rect(pane);
-        let tele_rect = telemetry_frame_rect(pane);
-
-        hit_rects.push(LayoutRect {
-            id: "terminal_pane".into(),
-            x: pane.x,
-            y: pane.y,
-            width: pane.width,
-            height: pane.height,
-            kind: Some("terminal".into()),
-            extra: serde_json::Map::new(),
-        });
-
-        if main_rect.height > 0.0 {
-            let main_frame = SceneQuad::v16_frame_for_biome(
-                "terminal_main_frame",
-                main_rect,
-                t.term_bg,
-                t.border,
-                &theme.palette_id,
-                is_fun,
-            )
-            .with_z_layer(Z_PANEL);
-            scene.push_quad(main_frame);
-
-            let show_offline = self.is_offline_banner_visible();
-            let vp = terminal_viewport_layout(pane, show_offline);
-            let viewport_rect = vp.viewport_rect;
-
-            hit_rects.push(LayoutRect {
-                id: "terminal_viewport".into(),
-                x: viewport_rect.x,
-                y: viewport_rect.y,
-                width: viewport_rect.width,
-                height: viewport_rect.height,
-                kind: Some("terminal_viewport".into()),
-                extra: serde_json::Map::new(),
-            });
-
-            if viewport_focused && vp.banner_rect.width > 0.0 && vp.banner_rect.height > 0.0 {
-                let focus_accent = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 140);
-                scene.push_quad(
-                    SceneQuad::new(
-                        "terminal_viewport_focus_border",
-                        "decoration",
-                        vp.banner_rect.x,
-                        vp.banner_rect.y,
-                        vp.banner_rect.width,
-                        vp.banner_rect.height,
-                        ColorRgba::rgba(0, 0, 0, 0),
-                    )
-                    .with_border(focus_accent, 1.5)
-                    .with_z_layer(Z_PANEL),
-                );
-            }
-            if vp.banner_h > 0.0 {
-                append_offline_banner(
-                    vp.banner_rect,
-                    vp.banner_h,
-                    self.link_state(),
-                    theme,
-                    scene,
-                    hit_rects,
-                );
-            }
-
-            if vp.grid_content_rect.width > 0.0 {
+        let chrome = TerminalPaneChromeState::from_terminal(self);
+        append_terminal_pane_chrome(
+            chrome,
+            pane_rect,
+            theme,
+            opts.viewport_focused,
+            scene,
+            hit_rects,
+            |grid_rect, scene, hit_rects| {
                 self.screen
                     .surface_mut()
                     .append_surface_scene_in_rect_with_options_cached(
-                        vp.grid_content_rect,
+                        grid_rect,
                         opts,
                         theme,
                         scene,
                         hit_rects,
                     );
-            }
-            if !self.screen.in_alternate_screen() {
-                let total_sb = self.screen.scrollback_len();
-                let visible_rows = usize::from(self.screen.rows());
-                if total_sb > 0 && visible_rows > 0 && viewport_rect.height > 16.0 {
-                    let top_offset = total_sb.saturating_sub(self.screen.scroll_offset());
-                    let track_rect = Rect::new(
-                        viewport_rect.right() - PIXEL_SCROLLBAR_WIDTH - 2.0,
-                        viewport_rect.y + 4.0,
-                        PIXEL_SCROLLBAR_WIDTH,
-                        (viewport_rect.height - 8.0).max(0.0),
-                    );
-                    let _ = push_pixel_scrollbar(
-                        scene,
-                        "terminal_scrollbar",
-                        PixelScrollbarParams {
-                            track_rect,
-                            total: (total_sb + visible_rows) as f64,
-                            visible: visible_rows as f64,
-                            offset: top_offset as f64,
-                            border: t.border,
-                            thumb: t.border_hi,
-                            is_fun,
-                            z_layer: Z_PANEL + 4,
-                        },
-                    );
-                }
-            }
-        }
-
-        append_telemetry_strip(
-            &self.telemetry,
-            self.show_agent_gauges,
-            tele_rect,
-            is_fun,
-            theme,
-            scene,
-            hit_rects,
+            },
         );
     }
+}
+
+struct TerminalPaneChromeState {
+    show_offline: bool,
+    link_state: SessionLinkState,
+    in_alt_screen: bool,
+    scrollback_len: usize,
+    visible_rows: usize,
+    scroll_offset: usize,
+    telemetry: TelemetryStripData,
+    show_agent_gauges: bool,
+}
+
+impl TerminalPaneChromeState {
+    fn from_terminal(term: &PtyStreamTerminal) -> Self {
+        Self {
+            show_offline: term.is_offline_banner_visible(),
+            link_state: term.link_state(),
+            in_alt_screen: term.screen.in_alternate_screen(),
+            scrollback_len: term.screen.scrollback_len(),
+            visible_rows: usize::from(term.screen.rows()),
+            scroll_offset: term.screen.scroll_offset(),
+            telemetry: term.telemetry,
+            show_agent_gauges: term.show_agent_gauges,
+        }
+    }
+}
+
+fn append_terminal_pane_chrome(
+    chrome: TerminalPaneChromeState,
+    pane_rect: Rect,
+    theme: &ResolvedTheme,
+    viewport_focused: bool,
+    scene: &mut RenderScene,
+    hit_rects: &mut Vec<LayoutRect>,
+    emit_grid: impl FnOnce(Rect, &mut RenderScene, &mut Vec<LayoutRect>),
+) {
+    let t = &theme.tokens;
+    let is_fun = theme.mode == DisplayMode::Fun;
+    let pane = sanitize_pane(pane_rect);
+    if pane.width <= 0.0 || pane.height <= 0.0 {
+        return;
+    }
+    let main_rect = main_frame_rect(pane);
+    let tele_rect = telemetry_frame_rect(pane);
+
+    // Export full center-column hit_rect without painting an opaque quad over the 8px gap.
+    hit_rects.push(LayoutRect {
+        id: "terminal_pane".into(),
+        x: pane.x,
+        y: pane.y,
+        width: pane.width,
+        height: pane.height,
+        kind: Some("terminal".into()),
+        extra: serde_json::Map::new(),
+    });
+
+    if main_rect.height > 0.0 {
+        let main_frame = SceneQuad::v16_frame_for_biome(
+            "terminal_main_frame",
+            main_rect,
+            t.term_bg,
+            t.border,
+            &theme.palette_id,
+            is_fun,
+        )
+        .with_z_layer(Z_PANEL);
+        scene.push_quad(main_frame);
+
+        let vp = terminal_viewport_layout(pane, chrome.show_offline);
+        let viewport_rect = vp.viewport_rect;
+
+        hit_rects.push(LayoutRect {
+            id: "terminal_viewport".into(),
+            x: viewport_rect.x,
+            y: viewport_rect.y,
+            width: viewport_rect.width,
+            height: viewport_rect.height,
+            kind: Some("terminal_viewport".into()),
+            extra: serde_json::Map::new(),
+        });
+
+        if viewport_focused && vp.banner_rect.width > 0.0 && vp.banner_rect.height > 0.0 {
+            let focus_accent = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 140);
+            scene.push_quad(
+                SceneQuad::new(
+                    "terminal_viewport_focus_border",
+                    "decoration",
+                    vp.banner_rect.x,
+                    vp.banner_rect.y,
+                    vp.banner_rect.width,
+                    vp.banner_rect.height,
+                    ColorRgba::rgba(0, 0, 0, 0),
+                )
+                .with_border(focus_accent, 1.5)
+                .with_z_layer(Z_PANEL),
+            );
+        }
+        if vp.banner_h > 0.0 {
+            append_offline_banner(
+                vp.banner_rect,
+                vp.banner_h,
+                chrome.link_state,
+                theme,
+                scene,
+                hit_rects,
+            );
+        }
+
+        if vp.grid_content_rect.width > 0.0 {
+            emit_grid(vp.grid_content_rect, scene, hit_rects);
+        }
+        if !chrome.in_alt_screen
+            && chrome.scrollback_len > 0
+            && chrome.visible_rows > 0
+            && viewport_rect.height > 16.0
+        {
+            let top_offset = chrome.scrollback_len.saturating_sub(chrome.scroll_offset);
+            let track_rect = Rect::new(
+                viewport_rect.right() - PIXEL_SCROLLBAR_WIDTH - 2.0,
+                viewport_rect.y + 4.0,
+                PIXEL_SCROLLBAR_WIDTH,
+                (viewport_rect.height - 8.0).max(0.0),
+            );
+            let _ = push_pixel_scrollbar(
+                scene,
+                "terminal_scrollbar",
+                PixelScrollbarParams {
+                    track_rect,
+                    total: (chrome.scrollback_len + chrome.visible_rows) as f64,
+                    visible: chrome.visible_rows as f64,
+                    offset: top_offset as f64,
+                    border: t.border,
+                    thumb: t.border_hi,
+                    is_fun,
+                    z_layer: Z_PANEL + 4,
+                },
+            );
+        }
+    }
+
+    append_telemetry_strip(
+        &chrome.telemetry,
+        chrome.show_agent_gauges,
+        tele_rect,
+        is_fun,
+        theme,
+        scene,
+        hit_rects,
+    );
 }
 
 // Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
