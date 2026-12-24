@@ -416,7 +416,7 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
     // Drop a minimal valid `buddy` component manifest so `service.component.list` returns `buddy`
     // and `service.start("buddy")` invokes our RecordingLauncher.
     let buddy_manifest = json!({
-        "schema_version": "2.0.0",
+        "schema_version": 2,
         "service_id": "buddy",
         "name": "OwO Buddy",
         "version": "2.0.0",
