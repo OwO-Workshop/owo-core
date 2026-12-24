@@ -3637,10 +3637,10 @@ impl LeftRailState {
     /// - `SceneQuad::v16_frame(..., theme.tokens.border, is_pixel)` at `Z_PANEL`
     /// - Living `268x92` 10-biome Habitat Diorama (`biome_art::append_habitat_room_scene`,
     ///   walking/hopping `BuddyCatalog` helper with `flip_x`, auto-Santa hat in Christmas,
-    ///   accessory, and alert/biome speech bubble) OR exact Boring `WORKSPACE STATUS` strip
+    ///   accessory, and alert/biome speech bubble) OR minimal `WORKSPACE STATUS` strip
     /// - Collapsible folders (`PxIcon` chevron + folder, hover/empty-only delete, drag-drop zone)
     ///   & `62px` session cards with distinct 16-buddy species sprites + `zZ`/`!`/`?` pose badges,
-    ///   biome-native `8x8` pixel status pips, `DISCONNECTED` pill, and Boring monograms
+    ///   biome-native `8x8` pixel status pips, `DISCONNECTED` pill, and minimal monograms
     /// - `4x2` keybar with `PxIcon::Cmd`, `PxIcon::ArrowUpDown`, twin `3x2` double-tap pips
     ///   (1st/2nd tap tick illumination), `cmd_held` accent border highlight, and per-keycap depress.
     pub fn append_v16_left_rail_scene(
@@ -5088,7 +5088,7 @@ impl LeftRailState {
             tile_rect.width,
             SESSION_TILE_HEIGHT,
         );
-        if is_pixel {
+        if is_pixel && theme.show_habitat && opts.buddy_enabled {
             push_hit(
                 hit_rects,
                 avatar_id,

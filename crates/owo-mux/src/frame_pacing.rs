@@ -907,10 +907,11 @@ impl Drop for PtyFdWakeup {
 /// - Minigames and active high-rate motion (`fast_motion`) target full `display_hz` (60–120 Hz
 ///   ProMotion) on the Metal GPU renderer.
 /// - Discrete state changes (`dirty`) render immediately (`DiscreteDirty`) when visible.
-/// - Idle Fun mode without `Reduce Motion` is capped to actual sprite/pip cadence (`8 Hz` active
-///   ambient, `2 Hz` snoozing, `0 Hz` inactive).
+/// - Idle habitat biomes without `Reduce Motion` are capped to actual sprite/pip cadence (`8 Hz`
+///   active ambient, `2 Hz` snoozing, `0 Hz` inactive).
 /// - Blinking status pips without `Reduce Motion` wake at `2 Hz`.
-/// - Boring mode and `Reduce Motion` remain strictly event-driven (`DiscreteDirty` or `0 Hz` `Idle`).
+/// - Minimal biomes (`ambient_enabled == false`) and `Reduce Motion` remain strictly event-driven
+///   (`DiscreteDirty` or `0 Hz` `Idle`).
 #[must_use]
 pub const fn compute_frame_demand(
     ambient_enabled: bool,
@@ -1119,7 +1120,7 @@ mod tests {
             ActivityDemand::InteractiveStream { desired_hz: 60 }
         );
 
-        // Boring mode and Reduce Motion stay strictly event-driven.
+        // Minimal biomes and Reduce Motion stay strictly event-driven.
         assert_eq!(
             compute_frame_demand(
                 false,
@@ -1401,7 +1402,7 @@ mod tests {
             }
         );
 
-        // Reduce Motion and Boring mode drop Screensaver motion to 0 fps (`Idle`).
+        // Reduce Motion and minimal biomes drop Screensaver motion to 0 fps (`Idle`).
         assert_eq!(
             compute_frame_demand(
                 true,

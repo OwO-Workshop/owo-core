@@ -2603,6 +2603,9 @@ impl BoringShell {
     }
 
     fn open_buddy_picker(&mut self, target: BuddyPickerTarget, tab: BuddyPickerTab) {
+        if !self.habitat_active() {
+            return;
+        }
         self.close_all_overlays();
         self.active_overlay = ActiveOverlay::BuddyPicker(target);
         self.buddy_picker_tab = tab;
@@ -3902,6 +3905,10 @@ impl BoringShell {
     #[must_use]
     pub const fn is_helper_thinking(&self) -> bool {
         self.helper_thinking_request_id.is_some()
+    }
+
+    pub(crate) const fn helper_thinking_request_id(&self) -> Option<u64> {
+        self.helper_thinking_request_id
     }
 
     /// Returns the single authoritative `owo-buddyd` buddy bubble store.
@@ -5905,7 +5912,6 @@ impl BoringShell {
     pub fn load_runtime_packs_from(&mut self, owo_home: &Path) -> RuntimePackLoadReport {
         let report = load_runtime_packs(
             owo_home,
-            true,
             self.pack_rev,
             &mut self.palette_registry,
             &mut self.buddy_catalog,
@@ -8187,7 +8193,7 @@ impl BoringShell {
             }
             Some(query) => {
                 if let Some(found) = self.resolve_biome_id(query) {
-                    let _ = self.select_biome_recorded(&found, now_ms);
+                    let _ = self.select_biome(&found);
                     found
                 } else {
                     if !is_slash && self.can_route_to_helper_brain() {
@@ -8226,6 +8232,13 @@ impl BoringShell {
                 self.left_rail.habitat_click_buddy();
             }
             Some("picker" | "customize" | "customizer" | "open") => {
+                if !self.habitat_active() {
+                    self.push_helper_line(
+                        HelperLogKind::Sys,
+                        "[?] Buddy Picker requires an active habitat biome (select a pixel biome with buddy.enabled = true)",
+                    );
+                    return;
+                }
                 self.open_buddy_picker(BuddyPickerTarget::Helper, BuddyPickerTab::Buddy);
                 self.push_helper_line(HelperLogKind::Ok, "[OK] opened Buddy Picker");
                 return;
@@ -10264,7 +10277,7 @@ impl BoringShell {
 
         let mut cursor_y = my + hdr_h + 3.0;
 
-        // Interactive 88px Biome Hallway Stage (Fun mode only)
+        // Interactive 88px Biome Hallway Stage (pixel chrome biomes only)
         if is_pixel {
             let hallway_rect = Rect::new(mx + 2.0, cursor_y, modal_w - 4.0, hallway_h);
             hit_rects.push(make_rect(
@@ -13199,7 +13212,7 @@ impl BoringShell {
                 let has_shm_quad = desc.quads.iter().any(|q| q.kind == "shm_quad");
                 habitat_has_shm_quad = has_shm_quad;
                 if !has_shm_quad {
-                    // Ambient Fun mode (no active SHM minigame): sync `buddy_ambient_sprite`
+                    // Ambient habitat mode (no active SHM minigame): sync `buddy_ambient_sprite`
                     // directly with `left_rail.rs`'s live roaming, hopping, flipping,
                     // 16-species `habitat_buddy_sprite` so the pet runs around & responds to
                     // clicks while keeping single-draw `buddy_ambient_sprite` parity!

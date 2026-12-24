@@ -9300,6 +9300,115 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
             "unified biome picker missing '{required}'"
         );
     }
+    // Settings view `display.biome` must expose the exact same 14 unified biomes & cycle cleanly,
+    // while ignoring retired legacy keys (`display.mode`, `display.palette`, `display.theme`).
+    let settings_biome_opts = rt
+        .shell()
+        .settings()
+        .entries()
+        .iter()
+        .find(|e| e.key == "display.biome")
+        .ok_or("missing display.biome settings entry")?
+        .options
+        .clone();
+    assert_eq!(
+        settings_biome_opts.len(),
+        14,
+        "Settings display.biome must list 4 minimal + 10 pixel biomes"
+    );
+    assert!(settings_biome_opts.iter().any(|s| s == "slate-dark"));
+    assert!(settings_biome_opts.iter().any(|s| s == "ancient-temple"));
+    let _ = rt.apply_config_map(
+        json!({
+            "display.mode": "fun",
+            "display.palette": "graphite",
+            "display.theme": "legacy",
+            "display.biome": "../evil-traversal",
+            "display.audio": true
+        })
+        .as_object()
+        .ok_or("obj")?,
+    )?;
+    assert_eq!(
+        rt.shell().active_biome_id(),
+        "slate-dark",
+        "invalid display.biome must fail open without aborting config apply"
+    );
+    assert!(
+        !rt.shell()
+            .settings()
+            .entries()
+            .iter()
+            .any(|e| matches!(e.key.as_str(), "display.mode" | "display.palette" | "display.theme")),
+        "retired legacy keys must not synthesize ghost Settings cards"
+    );
+    assert!(
+        !rt.is_audio_disposed(),
+        "subsequent valid keys (display.audio) must still apply after ignored invalid display.biome"
+    );
+    assert!(rt.shell_mut().settings_mut().apply_click("settings_val_display.biome_cycle", 10_005));
+    rt.shell_mut().sync_shell_from_settings();
+    assert_eq!(rt.shell().active_biome_id(), "graphite");
+    assert!(rt.shell_mut().select_biome_recorded("slate-dark", 10_006));
+
+    // Helper `/buddy picker` in minimal `slate-dark` must NOT open an invisible BuddyPicker modal,
+    // and `/biome ancient-temple` must record exactly ONE Settings revision so single-step Undo reverts cleanly.
+    let rev_before_biome = rt.shell().settings().config_rev();
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            },
+            InjectEvent::Text {
+                text: "/buddy picker".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    assert!(
+        !rt.shell().buddy_picker_open(),
+        "/buddy picker must not open an invisible overlay in minimal slate-dark"
+    );
+    let _ = rt.inject(&InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::Text {
+                text: "/biome ancient-temple".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+            InjectEvent::KeyTap {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    assert_eq!(rt.shell().active_biome_id(), "ancient-temple");
+    assert_eq!(
+        rt.shell().settings().config_rev(),
+        rev_before_biome + 1,
+        "/biome must record exactly one config_rev increment"
+    );
+    assert!(rt.shell_mut().settings_mut().undo_last().is_some());
+    rt.shell_mut().sync_shell_from_settings();
+    assert_eq!(
+        rt.shell().active_biome_id(),
+        "slate-dark",
+        "single-step Settings Undo after /biome must restore slate-dark"
+    );
     assert!(
         min_scene
             .quads

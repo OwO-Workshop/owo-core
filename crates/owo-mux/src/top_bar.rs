@@ -271,9 +271,15 @@ impl TopBarState {
                 .available_biomes
                 .iter()
                 .zip(list.iter())
-                .all(|(a, b)| a.id == b.id && a.chrome_style == b.chrome_style);
+                .all(|(a, b)| a == *b);
         if !same {
             self.available_biomes = list.into_iter().cloned().collect();
+            if self
+                .palette_focused_idx
+                .is_some_and(|i| i >= self.available_biomes.len())
+            {
+                self.palette_focused_idx = None;
+            }
         }
     }
 
@@ -669,7 +675,7 @@ impl TopBarState {
         let pill_radius = if is_pixel { 0.0 } else { 5.0 };
 
         // Outer `.v16-topbar.v16-frame` using `t.border` (#634d39 in Ancient Temple), `#120d0a`
-        // outer outline, TL/BR inset bevels & shadows in Fun; clean 1px border in Boring.
+        // outer outline, TL/BR inset bevels & shadows in pixel chrome; clean 1px border in minimal.
         let bar_rect = Rect::new(x, y, width, height);
         let mut bar_quad = SceneQuad::v16_frame_for_biome(
             "top_bar",

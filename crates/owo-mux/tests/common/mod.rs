@@ -54,7 +54,12 @@ pub fn load_shipped_packs_into_shell(shell: &mut BoringShell) {
         let _ = load_biome_pack_dir(&root.join(id), shell.palette_registry_mut());
     }
     let _ = load_buddy_packs_from_dir(&shipped_buddies_dir(), 1, shell.buddy_catalog_mut());
-    let ids: Vec<String> = SHIPPED_BIOME_IDS.iter().map(|&s| s.to_owned()).collect();
+    let ids: Vec<String> = shell
+        .palette_registry()
+        .all_biomes()
+        .into_iter()
+        .map(|d| d.id.clone())
+        .collect();
     shell.settings_mut().sync_available_biomes(&ids);
 }
 

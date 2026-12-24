@@ -911,8 +911,8 @@ impl ScreensaverRoamState {
     }
 
     /// Appends the strictly read-only Screensaver Buddy & biome-dictated poof overlay to `scene`
-    /// at [`Z_SCREENSAVER_OVERLAY`] (`25`). Emits ZERO `hit_rects` and zero primitives in Boring
-    /// mode or under `Reduce Motion`.
+    /// at [`Z_SCREENSAVER_OVERLAY`] (`25`). Emits ZERO `hit_rects` and zero primitives when
+    /// `!show_habitat`, `!buddy_enabled`, or under `Reduce Motion`.
     pub fn append_overlay_scene(&self, scene: &mut RenderScene, params: &RoamRenderParams<'_>) {
         if !params.show_habitat
             || !params.buddy_enabled

@@ -5632,19 +5632,25 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
 
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
-            let norm_biome = crate::headless::HeadlessCaptureState::validate_biome(biome)
-                .map_err(RenderError::CommandExecution)?;
-            self.custom_skin_override = false;
-            self.last_synced_skin_key = None;
-            if self.shell.apply_biome_from_config(&norm_biome) {
-                let _ = self.shell.settings_mut().set_value(
-                    "display.biome",
-                    Value::String(norm_biome.clone()),
-                    now,
-                );
-                self.skin = MuxSkin::from_registry(self.shell.palette_registry(), &norm_biome);
-                if self.shell.habitat_active() {
-                    let _ = self.bridge.seed_fun_ambient_if_idle();
+            match crate::headless::HeadlessCaptureState::validate_biome(biome) {
+                Ok(norm_biome) => {
+                    self.custom_skin_override = false;
+                    self.last_synced_skin_key = None;
+                    if self.shell.apply_biome_from_config(&norm_biome) {
+                        let _ = self.shell.settings_mut().set_value(
+                            "display.biome",
+                            Value::String(norm_biome.clone()),
+                            now,
+                        );
+                        self.skin =
+                            MuxSkin::from_registry(self.shell.palette_registry(), &norm_biome);
+                        if self.shell.habitat_active() {
+                            let _ = self.bridge.seed_fun_ambient_if_idle();
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Mux ignored invalid display.biome '{biome}': {err}");
                 }
             }
         }
@@ -5746,17 +5752,24 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .shell
             .settings_mut()
             .sync_from_config_map(cfg, config_rev);
+        let active_biome = self.shell.active_biome_id().to_owned();
+        self.shell.settings_mut().set_biome_silently(&active_biome);
         let _ = self.shell.sync_terminal_typography_from_settings();
         let ss_cfg = self.shell.settings().screensaver_config();
         self.screensaver.apply_config(ss_cfg, now);
 
         self.sync_helper_agent_badge();
         self.sync_skin_from_shell();
+        let effective_chrome_style = if self.custom_skin_override {
+            self.skin.chrome_style()
+        } else {
+            self.shell.chrome_style()
+        };
         self.host
-            .set_display(self.skin.active_id(), self.shell.chrome_style());
+            .set_display(self.skin.active_id(), effective_chrome_style);
         self.refresh_caffeine();
         self.notify_host_wake();
-        Ok(self.shell.chrome_style())
+        Ok(effective_chrome_style)
     }
 
     /// Processes a `StateTable` update (`buddy.ambient`, `buddy.pack_index`, `buddy.minigame`,
@@ -8318,6 +8331,7 @@ struct TickSnapshot {
     actions: Vec<PtyShellAction>,
     auth_actions: Vec<AuthShellAction>,
     buddy_actions: Vec<BuddyShellAction>,
+    helper_thinking_request_id: Option<u64>,
     monitor_actions: Vec<MonitorAction>,
     speak_actions: Vec<SpeakShellAction>,
     helper_approval_actions: Vec<HelperApprovalAction>,
@@ -8352,6 +8366,7 @@ struct ConnectedSessionState {
     buddy_start_backoff: ReconnectMachine,
     buddy_seen: bool,
     buddy_online: bool,
+    buddy_service_missing: bool,
     mux_perms_bootstrapped: bool,
     prev_wants_buddy_start: bool,
     buddy_start_retry_after: Option<Instant>,
@@ -8449,6 +8464,7 @@ impl ConnectedSessionState {
             ),
             buddy_seen: false,
             buddy_online: false,
+            buddy_service_missing: false,
             mux_perms_bootstrapped: false,
             prev_wants_buddy_start: false,
             buddy_start_retry_after: None,
@@ -8775,6 +8791,7 @@ impl ConnectedSessionState {
         let actions = guard.drain_pty_actions();
         let auth_actions = guard.shell_mut().take_auth_actions();
         let buddy_actions = guard.shell_mut().take_buddy_actions();
+        let helper_thinking_request_id = guard.shell().helper_thinking_request_id();
         let monitor_actions = guard.shell_mut().take_monitor_actions();
         let speak_actions = guard.shell_mut().take_speak_actions();
         let helper_approval_actions = guard.shell_mut().take_helper_approval_actions();
@@ -8819,6 +8836,7 @@ impl ConnectedSessionState {
             actions,
             auth_actions,
             buddy_actions,
+            helper_thinking_request_id,
             monitor_actions,
             speak_actions,
             helper_approval_actions,
@@ -8867,6 +8885,7 @@ impl ConnectedSessionState {
             actions,
             auth_actions,
             buddy_actions,
+            helper_thinking_request_id,
             monitor_actions,
             speak_actions,
             helper_approval_actions,
@@ -9170,14 +9189,25 @@ impl ConnectedSessionState {
         }
         let preset_edit_pending = self.flags.preset_edit_in_flight || self.preset_sync.has_queued_edits();
 
+        if force_owod_refresh {
+            self.buddy_service_missing = false;
+        }
+        self.deferred_buddy_asks.retain(|(action, _)| {
+            !matches!(action, BuddyShellAction::Ask { request_id, .. } if helper_thinking_request_id != Some(*request_id))
+        });
+
         // Cold-start `owo-buddyd` cleanly whenever needed for either habitat (`show_habitat &&
         // buddy_enabled`) or a pending Helper `buddy.ask` in any biome (including `slate-dark`).
-        let has_pending_buddy_ask = !self.deferred_buddy_asks.is_empty()
+        let has_pending_buddy_ask = self
+            .deferred_buddy_asks
+            .iter()
+            .any(|(_, deadline)| now_cfg < *deadline)
             || buddy_actions
                 .iter()
                 .any(|a| matches!(a, BuddyShellAction::Ask { .. }));
-        let wants_buddy_start =
-            ((show_habitat && buddy_enabled) || has_pending_buddy_ask) && !self.buddy_online;
+        let wants_buddy_start = ((show_habitat && buddy_enabled) || has_pending_buddy_ask)
+            && !self.buddy_online
+            && !self.buddy_service_missing;
         if wants_buddy_start
             && (self.config_sync.pending_entries.contains_key("display.biome")
                 || self.config_sync.pending_entries.contains_key("buddy.enabled"))
@@ -9220,7 +9250,6 @@ impl ConnectedSessionState {
         } else {
             self.buddy_start_backoff.on_handshake_complete();
             self.buddy_start_retry_after = None;
-            self.flags.buddy_start_in_flight = false;
         }
 
         self.dispatch_monitor_actions(
@@ -9900,7 +9929,11 @@ impl ConnectedSessionState {
             self.deferred_buddy_asks = still_waiting;
         }
         for buddy_action in buddy_actions {
-            if !self.buddy_online && matches!(buddy_action, BuddyShellAction::Ask { .. }) {
+            if !self.buddy_online
+                && !self.buddy_service_missing
+                && matches!(buddy_action, BuddyShellAction::Ask { .. })
+            {
+                self.deferred_buddy_asks.clear();
                 self.deferred_buddy_asks
                     .push((buddy_action, now_cfg + Duration::from_secs(5)));
             } else {
@@ -9916,6 +9949,17 @@ impl ConnectedSessionState {
                 &buddy_action,
             ) {
                 eprintln!("owo-mux buddy RPC dispatch failed: {err}");
+                if let BuddyShellAction::Ask { request_id, .. } = buddy_action {
+                    if let Ok(mut guard) = runtime.lock() {
+                        let now_ms = guard.clock.now_ms();
+                        let _ = guard.shell_mut().apply_buddy_ask_response(
+                            request_id,
+                            Err(format!("Buddy request failed: {err}")),
+                            now_ms,
+                        );
+                        guard.notify_host_wake();
+                    }
+                }
             }
         }
 
@@ -11111,11 +11155,13 @@ impl ConnectedSessionState {
                 }
             }
             PendingMuxReq::ComponentList => {
+                self.buddy_service_missing = false;
                 if let Ok(mut guard) = runtime.lock() {
                     let _ = guard.apply_component_list(&result);
                 }
             }
             PendingMuxReq::ServiceDiscover => {
+                self.buddy_service_missing = false;
                 let print_disc_on =
                     service_entry_is_online(&result, "products", "print", true);
                 if let Ok(mut guard) = runtime.lock() {
@@ -11528,6 +11574,7 @@ impl ConnectedSessionState {
                         self.pty_backoff.on_handshake_complete();
                     }
                     if buddy_now_on && !self.buddy_online {
+                        self.buddy_service_missing = false;
                         self.buddy_seen = true;
                         self.shm_backoff.on_handshake_complete();
                         self.flags.shm_retry_after = None;
@@ -12620,6 +12667,17 @@ impl ConnectedSessionState {
             PendingMuxReq::ServiceStart { service_id } => {
                 if service_id == "buddy" {
                     self.flags.buddy_start_in_flight = false;
+                    let reason = error
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(Value::as_str);
+                    if matches!(reason, Some("unknown_component" | "cold_start_unsupported")) {
+                        self.buddy_service_missing = true;
+                    }
+                    if reason != Some("boot_reconciling") {
+                        self.fail_deferred_buddy_asks(runtime, &error.message);
+                    }
                 }
                 eprintln!(
                     "owo-mux service.start({service_id}) rejected ({}): {}",
@@ -12844,6 +12902,60 @@ impl ConnectedSessionState {
         }
     }
 
+    fn fail_deferred_buddy_asks<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+        &mut self,
+        runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
+        reason: &str,
+    ) {
+        let deferred = std::mem::take(&mut self.deferred_buddy_asks);
+        if deferred.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = runtime.lock() {
+            let now_ms = guard.clock.now_ms();
+            for (action, _) in deferred {
+                if let BuddyShellAction::Ask { request_id, .. } = action {
+                    let _ = guard.shell_mut().apply_buddy_ask_response(
+                        request_id,
+                        Err(reason.to_owned()),
+                        now_ms,
+                    );
+                }
+            }
+            guard.notify_host_wake();
+        }
+    }
+
+    fn fail_all_pending_buddy_asks<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+        &mut self,
+        runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
+        reason: &str,
+    ) {
+        self.fail_deferred_buddy_asks(runtime, reason);
+        let mut req_ids = Vec::new();
+        self.pending.retain(|_, req| {
+            if let PendingMuxReq::BuddyAsk { request_id } = req.kind {
+                req_ids.push(request_id);
+                false
+            } else {
+                true
+            }
+        });
+        if !req_ids.is_empty() {
+            if let Ok(mut guard) = runtime.lock() {
+                let now_ms = guard.clock.now_ms();
+                for request_id in req_ids {
+                    let _ = guard.shell_mut().apply_buddy_ask_response(
+                        request_id,
+                        Err(reason.to_owned()),
+                        now_ms,
+                    );
+                }
+                guard.notify_host_wake();
+            }
+        }
+    }
+
     fn shutdown_flush<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         &mut self,
         stream: &mut UnixStream,
@@ -13039,65 +13151,72 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
         control_guard: mut session_control_guard,
     } = ConnectedSessionState::handshake(socket_path, hub, &runtime, sync_cursor_out)?;
 
-    while !shutdown.load(Ordering::Acquire) {
-        let snap = state.drain_tick_snapshot(&runtime)?;
-        state.dispatch_outbound(&mut stream, &runtime, snap)?;
+    let result: Result<ConnectedMuxExit, RenderError> = (|| {
+        while !shutdown.load(Ordering::Acquire) {
+            let snap = state.drain_tick_snapshot(&runtime)?;
+            state.dispatch_outbound(&mut stream, &runtime, snap)?;
 
-        if state.buffered_envelopes.is_empty() {
-            match wait_ready(
-                stream.as_raw_fd(),
-                PollInterest::Readable,
-                Duration::from_millis(25),
-            ) {
-                Ok(ready) if ready.readable => {}
-                Ok(ready) if ready.hangup => return Ok(ConnectedMuxExit::HubDisconnected),
-                Ok(_) => continue,
-                Err(err) => return Err(RenderError::Ctl(err)),
-            }
-        }
-
-        'drain_frames: for frame_idx in 0..MAX_FRAMES_PER_POLL {
-            let env = if let Some(buffered) = state.buffered_envelopes.pop_front() {
-                buffered
-            } else {
-                if frame_idx > 0 {
-                    if shutdown.load(Ordering::Acquire) {
-                        break 'drain_frames;
-                    }
-                    match wait_ready(stream.as_raw_fd(), PollInterest::Readable, Duration::ZERO) {
-                        Ok(ready) if ready.readable => {}
-                        Ok(ready) if ready.hangup => return Ok(ConnectedMuxExit::HubDisconnected),
-                        Ok(_) => break 'drain_frames,
-                        Err(err) => return Err(RenderError::Ctl(err)),
-                    }
-                }
-                match owo_ctl::read_frame(&mut stream, state.max_frame_bytes) {
-                    Ok(e) => e,
-                    Err(CtlError::Io { ref source, .. })
-                        if matches!(
-                            source.kind(),
-                            io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::BrokenPipe
-                        ) =>
-                    {
-                        return Ok(ConnectedMuxExit::HubDisconnected);
-                    }
+            if state.buffered_envelopes.is_empty() {
+                match wait_ready(
+                    stream.as_raw_fd(),
+                    PollInterest::Readable,
+                    Duration::from_millis(25),
+                ) {
+                    Ok(ready) if ready.readable => {}
+                    Ok(ready) if ready.hangup => return Ok(ConnectedMuxExit::HubDisconnected),
+                    Ok(_) => continue,
                     Err(err) => return Err(RenderError::Ctl(err)),
                 }
-            };
+            }
 
-            if let Some(exit) =
-                state.handle_inbound_envelope(&mut stream, &runtime, sync_cursor_out, env)?
-            {
-                return Ok(exit);
+            'drain_frames: for frame_idx in 0..MAX_FRAMES_PER_POLL {
+                let env = if let Some(buffered) = state.buffered_envelopes.pop_front() {
+                    buffered
+                } else {
+                    if frame_idx > 0 {
+                        if shutdown.load(Ordering::Acquire) {
+                            break 'drain_frames;
+                        }
+                        match wait_ready(stream.as_raw_fd(), PollInterest::Readable, Duration::ZERO)
+                        {
+                            Ok(ready) if ready.readable => {}
+                            Ok(ready) if ready.hangup => {
+                                return Ok(ConnectedMuxExit::HubDisconnected);
+                            }
+                            Ok(_) => break 'drain_frames,
+                            Err(err) => return Err(RenderError::Ctl(err)),
+                        }
+                    }
+                    match owo_ctl::read_frame(&mut stream, state.max_frame_bytes) {
+                        Ok(e) => e,
+                        Err(CtlError::Io { ref source, .. })
+                            if matches!(
+                                source.kind(),
+                                io::ErrorKind::UnexpectedEof
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::BrokenPipe
+                            ) =>
+                        {
+                            return Ok(ConnectedMuxExit::HubDisconnected);
+                        }
+                        Err(err) => return Err(RenderError::Ctl(err)),
+                    }
+                };
+
+                if let Some(exit) =
+                    state.handle_inbound_envelope(&mut stream, &runtime, sync_cursor_out, env)?
+                {
+                    return Ok(exit);
+                }
             }
         }
-    }
 
-    state.shutdown_flush(&mut stream, &runtime);
-    session_control_guard.clean_shutdown = true;
-    Ok(ConnectedMuxExit::ShutdownSignal)
+        state.shutdown_flush(&mut stream, &runtime);
+        session_control_guard.clean_shutdown = true;
+        Ok(ConnectedMuxExit::ShutdownSignal)
+    })();
+    state.fail_all_pending_buddy_asks(&runtime, "Hub connection closed before Buddy replied");
+    result
 }
 
 #[derive(Default)]

@@ -4484,7 +4484,7 @@ mod macos_window {
     ) {
         let post_now = Instant::now();
         let post_demand = compute_frame_demand(
-            rt.chrome_style() == owo_mux::ChromeStyle::Pixel || rt.habitat_active(),
+            rt.habitat_active(),
             display_hz,
             rt.shell().reduce_motion(),
             rt.minigame_active() || fast_motion,
@@ -4630,9 +4630,7 @@ mod macos_window {
                             let fun_ambient = resolve_fun_ambient_state(&rt, now_ms);
                             let has_blinking = rt.shell().has_blinking_status_pip()
                                 || rt.shell().has_blinking_terminal_cursor();
-                            let ambient_enabled =
-                                rt.chrome_style() == owo_mux::ChromeStyle::Pixel
-                                    || rt.habitat_active();
+                            let ambient_enabled = rt.habitat_active();
                             let demand = compute_frame_demand(
                                 ambient_enabled,
                                 ui.display_hz,

@@ -185,12 +185,6 @@ impl MuxSkinSpec {
         }
     }
 
-    /// Alias preserving ergonomic construction of the default clean-studio spec.
-    #[must_use]
-    pub fn boring_default() -> Self {
-        Self::minimal_default()
-    }
-
     /// Builds a declarative skin spec from a resolved [`PaletteRegistry`] theme.
     #[must_use]
     pub fn from_resolved_theme(theme: &ResolvedTheme) -> Self {

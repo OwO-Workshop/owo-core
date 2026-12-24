@@ -1,5 +1,5 @@
 //! 1,000-cycle soak test for `owo-core-v2` (`OwO-Workshop/owo-core-v2#12`, `CHARTER.md` §10.6):
-//! exercises alternating Boring <-> Fun mode flips, monotonic `pack_rev` reloads & `AtlasCache`
+//! exercises alternating minimal (`slate-dark`) <-> pixel (`deep-ocean`) biome flips, monotonic `pack_rev` reloads & `AtlasCache`
 //! invalidation, `ShmRegion` seqlock slot frames, SQLite WAL checkpoint/truncate cycles across
 //! `owo.db`, `owo-log.db`, and `buddy.db`, and asserts bounded RSS + zero FD/lock leaks.
 
@@ -328,7 +328,7 @@ fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult
             let _ = shm_writer.write_slot(&bytes, 1)?;
         }
 
-        // Render slot frame (0 Fun quads in Boring mode, clamped Fun quads in Fun mode).
+        // Render slot frame (0 SHM habitat quads in minimal biome, clamped habitat quads in pixel biome).
         let scene_rects = mux_rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         assert!(!scene_rects.1.is_empty());
 

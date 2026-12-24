@@ -546,7 +546,7 @@ fn malformed_symlinks_traversal_and_invalid_pngs_fail_closed_preserving_lkg() ->
 
     let mut reg = PaletteRegistry::new();
     let mut catalog = BuddyCatalog::new_empty();
-    let report = load_runtime_packs(tmp.path(), true, 1, &mut reg, &mut catalog);
+    let report = load_runtime_packs(tmp.path(), 1, &mut reg, &mut catalog);
 
     // All valid LKG entries loaded cleanly:
     assert_eq!(report.boring_palettes_loaded, 1);
@@ -572,7 +572,7 @@ fn malformed_symlinks_traversal_and_invalid_pngs_fail_closed_preserving_lkg() ->
 
     // Overwriting lkg-biome with broken JSON on reload must preserve LKG entry in registry!
     fs::write(packs_dir.join("lkg-biome").join("biome.json"), "{broken")?;
-    let report2 = load_runtime_packs(tmp.path(), true, 2, &mut reg, &mut catalog);
+    let report2 = load_runtime_packs(tmp.path(), 2, &mut reg, &mut catalog);
     assert!(
         reg.get("lkg-biome").is_some(),
         "corrupted reload must preserve existing LKG pixel biome"

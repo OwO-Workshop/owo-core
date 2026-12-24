@@ -3,7 +3,7 @@
 //! `spec/schemas/v2/owo-component.schema.json`).
 //!
 //! Renders the biome-overgrown `780px` `.v16-frame` modal at `Z_MODAL` over `Z_MODAL_SCRIM`
-//! with `biome_art::append_modal_ornaments` at `Z_MODAL_ORNAMENT` in Fun mode, two-row
+//! with `biome_art::append_modal_ornaments` at `Z_MODAL_ORNAMENT` in pixel chrome biomes, two-row
 //! SQLite WAL / `config_rev` snapshot rollback & `Undo` bar, `PxIcon::Search` bar, `196px`
 //! 8-category left rail, and interactive segmented cards (unified Biome picker,
 //! `buddy.enabled`, `display.audio`, `display.reduce_motion`, auth chips, BuddyBrain, etc.).
@@ -396,7 +396,7 @@ impl SettingsViewState {
                     "title": "Biome Auto Buddy Gear",
                     "value_type": "bool",
                     "default_value": true,
-                    "description": "Automatically equip biome-matched hats on the habitat helper buddy in Fun mode."
+                    "description": "Automatically equip biome-matched hats on the habitat helper buddy when a habitat biome is active."
                 },
                 {
                     "key": "mux.left_option_as_alt",
@@ -468,7 +468,7 @@ impl SettingsViewState {
                     "title": "Push-to-Talk Hotkey",
                     "value_type": "string",
                     "default_value": "Fn / Right Opt",
-                    "description": "Local zero-network Whisper trigger; pill skin follows Identity (pixel-biome vs native-minimal).",
+                    "description": "Local zero-network Whisper trigger; pill skin follows active biome chrome style (pixel vs minimal).",
                     "readOnly": true
                 },
                 {
@@ -484,7 +484,7 @@ impl SettingsViewState {
                     "title": "OwO Pad (RP2040 3-Key HID)",
                     "value_type": "string",
                     "default_value": "Talk / Hop / Confirm",
-                    "description": "Identical 3-key hardware macros across Fun and Boring modes.",
+                    "description": "Identical 3-key hardware macros across minimal and pixel biomes.",
                     "readOnly": true
                 },
                 {
@@ -506,7 +506,7 @@ impl SettingsViewState {
                     "title": "Buddy Actor Enabled",
                     "value_type": "bool",
                     "default_value": true,
-                    "description": "Pause or resume the buddy actor and SHM overlay without leaving Fun mode or uninstalling owo-buddy."
+                    "description": "Pause or resume the buddy actor and SHM overlay without changing your active biome."
                 },
                 {
                     "key": "buddy.brain",
@@ -1013,6 +1013,13 @@ impl SettingsViewState {
     pub fn set_buddy_enabled(&mut self, enabled: bool) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.key == "buddy.enabled") {
             entry.current_value = Value::Bool(enabled);
+        }
+    }
+
+    /// Mirrors the active shell biome into `display.biome` without bumping `config_rev` or Undo history.
+    pub fn set_biome_silently(&mut self, biome_id: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == "display.biome") {
+            entry.current_value = Value::String(biome_id.to_owned());
         }
     }
 
@@ -1593,12 +1600,6 @@ impl SettingsViewState {
                 return self.rollback_to_rev(target_rev) > 0;
             }
         }
-        if let Some(biome_val) = target_id.strip_prefix("settings_val_display.biome_") {
-            self.active_edit = None;
-            return self
-                .set_value("display.biome", json!(biome_val), ts_ms)
-                .is_ok();
-        }
         if let Some(brain_val) = target_id.strip_prefix("settings_val_buddy.brain_") {
             self.active_edit = None;
             return self
@@ -1707,7 +1708,10 @@ impl SettingsViewState {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| SettingsError::InvalidSchema("schema field missing 'key'".into()))?
                 .to_owned();
-            if matches!(key.as_str(), "display.mode" | "display.palette") {
+            if matches!(
+                key.as_str(),
+                "display.mode" | "display.palette" | "display.theme"
+            ) {
                 continue;
             }
             let category = category_from_key(&key);
@@ -1817,7 +1821,10 @@ impl SettingsViewState {
         };
         let mut count = 0usize;
         for (key, prop_val) in props {
-            if matches!(key.as_str(), "display.mode" | "display.palette") {
+            if matches!(
+                key.as_str(),
+                "display.mode" | "display.palette" | "display.theme"
+            ) {
                 continue;
             }
             let prop = prop_val.as_object().ok_or_else(|| {
@@ -1959,7 +1966,10 @@ impl SettingsViewState {
         }
         for (key, val) in cfg {
             if key == "mux.session_presets"
-                || matches!(key.as_str(), "display.mode" | "display.palette")
+                || matches!(
+                    key.as_str(),
+                    "display.mode" | "display.palette" | "display.theme"
+                )
             {
                 continue;
             }
@@ -4289,20 +4299,7 @@ fn card_bg(theme: &ResolvedTheme) -> ColorRgba {
 
 fn biome_display_name(slug: &str) -> String {
     match slug {
-        "slate-dark" => "Slate Dark".to_owned(),
-        "graphite" => "Graphite".to_owned(),
-        "paper-light" => "Paper Light".to_owned(),
-        "nord-clean" => "Nord Clean".to_owned(),
-        "ancient-temple" => "Ancient Temple".to_owned(),
-        "space" => "Space".to_owned(),
-        "christmas" => "Christmas".to_owned(),
-        "cozy-studio" => "Cozy Studio".to_owned(),
-        "deep-ocean" => "Deep Ocean".to_owned(),
-        "sakura-shrine" => "Sakura Shrine".to_owned(),
-        "cyber-arcade" => "Cyber Arcade".to_owned(),
-        "enchanted-forest" => "Enchanted Forest".to_owned(),
         "fourth-of-july" => "4th of July".to_owned(),
-        "halloween" => "Halloween".to_owned(),
         other => other
             .split(['-', '_'])
             .filter(|s| !s.is_empty())

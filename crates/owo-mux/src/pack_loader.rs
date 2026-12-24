@@ -1,10 +1,10 @@
-//! Fail-closed runtime pack & custom Boring palette discovery for `owo-mux`
+//! Fail-closed runtime pack & custom minimal palette discovery for `owo-mux`
 //! (`OwO-Workshop/owo-core-v2#135`, `CHARTER.md` §§4–5).
 //!
 //! Scans:
-//! - `$OWO_HOME/global/palettes/*.json` (always allowed in Boring mode; `fun_assets_loaded == 0`)
+//! - `$OWO_HOME/global/palettes/*.json` (custom minimal palettes; zero habitat or pixel assets)
 //! - `$OWO_HOME/packs/`, `$OWO_HOME/buddy/global/buddies/`, and `$OWO_HOME/buddy/products/mux/`
-//!   when optional `owo-buddy` / Fun packs are enabled.
+//!   for runtime biome, buddy, gear, prop, and sprite packs.
 //!
 //! Every pack directory is validated fail-closed via [`owo_packs::load_pack`] (`O_NOFOLLOW`,
 //! zero remote URLs, PNG/SVG/WCAG/FSM bounds). Invalid packs, symlinks, or traversal paths
@@ -59,33 +59,27 @@ impl RuntimePackLoadReport {
     }
 }
 
-/// Discovers and validates custom Boring palettes and (when `load_fun_packs` is true)
-/// runtime Fun packs under `owo_home`, registering valid descriptors and sheets into
-/// `palette_registry` and `buddy_catalog`.
+/// Discovers and validates custom minimal palettes and runtime packs under `owo_home`,
+/// registering valid descriptors and sheets into `palette_registry` and `buddy_catalog`.
 ///
 /// Malformed JSON, symlinks, invalid PNGs, or path-traversal manifests are rejected
 /// fail-closed into [`RuntimePackLoadReport::notices`] without corrupting existing LKG entries.
 pub fn load_runtime_packs(
     owo_home: &Path,
-    load_fun_packs: bool,
     pack_rev: u64,
     palette_registry: &mut PaletteRegistry,
     buddy_catalog: &mut BuddyCatalog,
 ) -> RuntimePackLoadReport {
     let mut report = RuntimePackLoadReport::default();
 
-    // 1. Custom Boring palettes (`$OWO_HOME/global/palettes/*.json`) — always allowed in Boring mode.
+    // 1. Custom minimal palettes (`$OWO_HOME/global/palettes/*.json`).
     load_custom_boring_palettes(
         &owo_home.join("global").join("palettes"),
         palette_registry,
         &mut report,
     );
 
-    if !load_fun_packs {
-        return report;
-    }
-
-    // 2. Runtime Fun packs:
+    // 2. Runtime packs:
     //    - `$OWO_HOME/buddy/global/buddies/` (single-file buddy packs or legacy raw sheets)
     //    - `$OWO_HOME/buddy/products/mux/` (mux biome packs, up to depth 2)
     //    - `$OWO_HOME/packs/` (unified runtime packs, up to depth 2)
@@ -132,7 +126,7 @@ pub fn load_biome_pack_dir(
         eprintln!("owo-mux: failed to load biome pack ({msg})");
         msg
     })?;
-    crate::biome_art::register_runtime_biome(dir, &biome, desc.clone()).map_err(|e| {
+    crate::biome_art::register_runtime_biome(dir, &biome).map_err(|e| {
         let msg = format!("{}: artwork load failed ({e})", dir.display());
         eprintln!("owo-mux: failed to load biome pack ({msg})");
         msg
@@ -314,7 +308,7 @@ fn load_validated_pack_dir(
     match validated.manifest {
         PackManifest::Biome(biome) => match biome_pack_to_descriptor(&biome) {
             Ok(desc) => {
-                if let Err(err) = crate::biome_art::register_runtime_biome(dir, &biome, desc.clone()) {
+                if let Err(err) = crate::biome_art::register_runtime_biome(dir, &biome) {
                     let notice = format!("{}: artwork load failed ({err})", dir.display());
                     eprintln!("owo-mux: rejecting biome pack ({notice})");
                     report.notices.push(notice);

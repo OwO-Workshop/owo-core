@@ -1,9 +1,9 @@
 //! Data-driven runtime biome artwork renderer (`OwO-Workshop/owo-core#297`, `CHARTER.md` §5).
 //!
-//! Ships ZERO hardcoded Fun biome IDs or embedded pixel-art assets. All biomes are loaded at
+//! Ships ZERO hardcoded pixel biome IDs or embedded pixel-art assets. All biomes are loaded at
 //! runtime from validated disk packs (`$OWO_HOME/packs/biomes/<id>/` or
 //! `$OWO_HOME/buddy/products/mux/`) via [`crate::pack_loader`]. Unknown or unloaded biome IDs
-//! cleanly no-op (falling back to Boring mode without panicking).
+//! cleanly no-op (falling back to minimal `slate-dark` chrome without panicking).
 
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -19,7 +19,6 @@ use owo_packs::{
 
 use crate::anim::{derive_anim_seed, splitmix64, OrganicAnim, SeededAnimation};
 use crate::pack_loader::{parse_pack_color, read_rel_regular_file_nofollow};
-use crate::palette::{PaletteDescriptor, PaletteRegistry};
 use crate::px_icon::{px_icon_sprite, PixelCanvas, PxIcon};
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
@@ -95,7 +94,6 @@ struct DecodedSprite {
 
 #[derive(Debug, Clone)]
 struct RuntimeBiomeArt {
-    descriptor: PaletteDescriptor,
     sprites: HashMap<String, DecodedSprite>,
     frame_texture: Option<FrameTextureSpec>,
     backdrop_layers: Option<BackdropLayersSpec>,
@@ -137,20 +135,6 @@ pub fn loaded_biome_ids() -> Vec<String> {
     ids
 }
 
-/// Returns unified biome descriptors combining the 4 built-in minimal packs
-/// (`slate-dark`, `graphite`, `paper-light`, `nord-clean`) with all runtime-loaded biome packs
-/// (10 shipped pixel biomes + any custom minimal/pixel packs).
-#[must_use]
-pub fn all_unified_biomes() -> Vec<PaletteDescriptor> {
-    let mut reg = PaletteRegistry::new();
-    if let Ok(map) = biome_store().read() {
-        for art in map.values() {
-            reg.register_descriptor(art.descriptor.clone());
-        }
-    }
-    reg.all_biomes().into_iter().cloned().collect()
-}
-
 /// Returns the optional auto-hat slug declared by a loaded biome pack (e.g. `"santa"`).
 #[must_use]
 pub fn biome_auto_hat_slug(biome_id: &str) -> Option<String> {
@@ -171,11 +155,7 @@ pub fn has_top_bar_underlay(biome_id: &str) -> bool {
 ///
 /// Fails closed if any referenced PNG asset cannot be read (`O_NOFOLLOW`) or decoded,
 /// leaving any previous Last-Known-Good (LKG) entry intact.
-pub fn register_runtime_biome(
-    pack_dir: &Path,
-    biome: &BiomePack,
-    descriptor: PaletteDescriptor,
-) -> Result<(), String> {
+pub fn register_runtime_biome(pack_dir: &Path, biome: &BiomePack) -> Result<(), String> {
     let mut sprites = HashMap::new();
     let mut asset_paths: Vec<&str> = Vec::new();
 
@@ -227,7 +207,6 @@ pub fn register_runtime_biome(
     };
 
     let art = Arc::new(RuntimeBiomeArt {
-        descriptor,
         sprites,
         frame_texture: biome.frame_style.as_ref().and_then(|f| f.texture.clone()),
         backdrop_layers: biome.backdrop_fx.as_ref().and_then(|b| b.layers.clone()),
@@ -2833,8 +2812,8 @@ fn shuffled_delete_cells(seed: u64) -> Vec<(i32, i32)> {
 }
 
 /// Renders one pure deterministic frame of the `140x31` nearest-neighbor hold-to-delete overlay
-/// driven by the loaded biome pack's `delete_fx.preset`, falling back cleanly to the Boring
-/// linear bar when in Boring mode, `reduce_motion`, or when no biome pack is loaded.
+/// driven by the loaded biome pack's `delete_fx.preset`, falling back cleanly to the minimal
+/// linear bar when `chrome_style == ChromeStyle::Minimal`, `reduce_motion`, or no biome pack is loaded.
 #[must_use]
 pub fn build_delete_fx_overlay(
     session_id: &str,
@@ -3715,9 +3694,7 @@ mod poof_tests {
             let _ = fs::remove_dir_all(&tmp);
             return Err("expected biome manifest".into());
         };
-        let desc = crate::pack_loader::biome_pack_to_descriptor(&biome)
-            .map_err(|e| format!("descriptor failed: {e}"))?;
-        register_runtime_biome(&tmp, &biome, desc)?;
+        register_runtime_biome(&tmp, &biome)?;
         let _ = fs::remove_dir_all(&tmp);
 
         let mut scene = RenderScene::new(
