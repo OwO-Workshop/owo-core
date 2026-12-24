@@ -118,8 +118,8 @@
     {
       "service": "ptyd",
       "source": "core",
-      "human": "OwO Mux single Cmd+N terminal, double Cmd+N picker, named tile creation, editing and launch, hold to close a session, folders and boxes",
-      "observable": "Agent manifest registry, preset catalog, session tree, explicit session telemetry/usage projections, scrollback, files and PTY writes",
+      "human": "OwO Mux single Cmd+N terminal, double Cmd+N picker, named tile creation, editing and launch, hold to close a session, folders and boxes, and ⌘K×2 Helper PI brain picker & inline Pillar 5 Micro-Approval Card",
+      "observable": "Agent manifest registry, preset catalog, session tree, helper turns & Pillar 5 approvals, explicit session telemetry/usage projections, scrollback, files and PTY writes",
       "actions": [
         "ptyd.agent",
         "ptyd.artifact_list",
@@ -165,7 +165,7 @@
     },
     {
       "service": "speak",
-      "source": "31671a68f2d4d8421a534e0887715963f644ff8e",
+      "source": "7e9a60d8907008efb83fc1404d88f899043c19c3",
       "human": "Speak Studio, pill, menu, hotkeys and Mux ⌘M permissions",
       "observable": "Recording, transcript, preferences, permissions and camera readiness",
       "actions": [
@@ -201,9 +201,9 @@
     },
     {
       "service": "macros",
-      "source": "86fef76a80dd3b97ea3fe83ccfecb5bf49859bda",
+      "source": "ab8cd5612540d8f70aaf3b4806f986dad96bb40c",
       "human": "Macros Studio and Mux ⌘M permissions",
-      "observable": "Bindings, pause state, default preset, permissions and emitted input",
+      "observable": "Bindings, pause state, default preset, permissions, relaunch and emitted input",
       "actions": [
         "macros.capture_start",
         "macros.capture_stop",
@@ -214,6 +214,7 @@
         "macros.list_layers",
         "macros.panel_close",
         "macros.panel_open",
+        "macros.relaunch",
         "macros.request_permission",
         "macros.reset_wooting",
         "macros.set_paused",
@@ -224,7 +225,7 @@
     },
     {
       "service": "harness",
-      "source": "0eb54ada20e5d0050b0a4bf86effa35889504716",
+      "source": "a6b85d3fe8560afa46d022cc40ee471846b3b598",
       "human": "Harness tools, native setup and Monitor",
       "observable": "Tool result and workspace changes",
       "actions": [
@@ -283,9 +284,9 @@
     },
     {
       "product": "macros",
-      "human": "Pause, reset to the Wooting preset and physical input",
+      "human": "Pause, reset to the Wooting preset, relaunch and physical input",
       "status": "blocked",
-      "reason": "Pause, reset and trigger replays use inert input. Physical key assignments and delivery to the focused application remain unverified."
+      "reason": "Pause, reset and trigger replays use inert input. Physical key assignments, delivery to the focused application, and live macOS app relaunch (macros.relaunch) remain unverified."
     },
     {
       "product": "harness",

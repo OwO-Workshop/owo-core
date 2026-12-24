@@ -83,20 +83,34 @@ impl MockAuthHub {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
+        let responses = Arc::new(responses);
         let handle = thread::spawn(move || {
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        serve_mock_conn(&mut stream, &responses);
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let resp = Arc::clone(&responses);
+                        let stop_conn = Arc::clone(&stop_bg);
+                        workers.push(thread::spawn(move || {
+                            if stream.set_nonblocking(false).is_err() {
+                                return;
+                            }
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                            serve_mock_conn(&mut stream, &resp, &stop_conn);
+                        }));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
                 }
+            }
+            for worker in workers {
+                let _ = worker.join();
             }
         });
 
@@ -119,18 +133,29 @@ impl MockAuthHub {
 impl Drop for MockAuthHub {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = UnixStream::connect(&self.socket_path);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
 }
 
+fn read_frame_until_stop(stream: &mut UnixStream, stop: &AtomicBool) -> Option<Envelope> {
+    while !stop.load(Ordering::Acquire) {
+        match read_frame(stream, MAX_FRAME_BYTES) {
+            Ok(env) => return Some(env),
+            Err(owo_ctl::CtlError::Timeout(_)) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn serve_mock_conn(
     stream: &mut UnixStream,
     responses: &BTreeMap<(String, String, Option<String>), Value>,
+    stop: &AtomicBool,
 ) {
-    let Ok(Envelope::Req { id, method, .. }) = read_frame(stream, MAX_FRAME_BYTES) else {
+    let Some(Envelope::Req { id, method, .. }) = read_frame_until_stop(stream, stop) else {
         return;
     };
     if method != "hello" {
@@ -157,7 +182,7 @@ fn serve_mock_conn(
         let _ = write_frame(stream, &Envelope::ResOk { id, result: map }, MAX_FRAME_BYTES);
     }
 
-    while let Ok(env) = read_frame(stream, MAX_FRAME_BYTES) {
+    while let Some(env) = read_frame_until_stop(stream, stop) {
         let Envelope::Req { id, method, params } = env else {
             continue;
         };

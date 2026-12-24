@@ -1,6 +1,6 @@
 //! Replay the live workspace bridge, status queries and explicit ⌘R against
 //! an isolated owner. Only the network-capable helper is replaced.
-use super::{invoke_frontend, until, Entry, Result, RpcClient, LIMIT};
+use super::{invoke_frontend, until, Entry, Result, RpcClient, TempDirGuard, LIMIT};
 use owo_authd::{AuthConfig, AuthDaemon, AuthService, AuthStore, MemoryKeychainBackend};
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::{
@@ -9,6 +9,7 @@ use owo_mux::{
     render_target::MetalOffscreenTarget,
     runtime_bridge::{run_owod_mux_loop, MuxRuntime},
 };
+use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 use std::{
@@ -224,11 +225,244 @@ fn replay(refresh: bool) -> Result {
     );
     Ok(())
 }
+fn exercise_open_quota_and_telemetry(root: &Path, entry: Entry) -> Result<Value> {
+    let socket = root.join("owod.sock");
+    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let (store, _) = AuthStore::open(&root.join("auth.db"))?;
+    let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let helper = root.join("probe-open");
+    let marker = root.join("open-calls");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+set -eu
+test "$1" = --workspace
+DIR=$(dirname "$0")
+echo called >> "$DIR/open-calls"
+echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"profiles":[{"provider":"gh","profile":"demo","status":"fresh"}],"quota":{"provider":"anthropic","five_h_pct":37,"seven_d_pct":14}}'
+"#,
+    )?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+    owner.set_workspace_helper(helper, Duration::from_millis(1400));
+
+    let ptyd_dir = root.join("ptyd");
+    fs::create_dir(&ptyd_dir)?;
+    let mut ptyd = PtydDaemon::start(
+        socket.clone(),
+        PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
+    )?;
+    until(|| Ok(ptyd.is_connected()))?;
+
+    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    observer.dispatch_dynamic(
+        "ptyd",
+        "session_create",
+        serde_json::from_value(json!({
+            "title": "Pi Open",
+            "session_id": "local-1",
+            "program": "/bin/cat",
+            "cwd": root
+        }))?,
+        None,
+    )?;
+
+    let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
+    let mux = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(root.to_owned()),
+        )?
+        .with_owo_home(root.to_owned()),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let auth = {
+        let signal = stop.clone();
+        thread::spawn(move || daemon.run_until(&signal))
+    };
+    let bridge = {
+        let signal = stop.clone();
+        let runtime = mux.clone();
+        let path = socket.clone();
+        thread::spawn(move || run_owod_mux_loop(&path, runtime, signal))
+    };
+
+    let result = (|| -> Result<Value> {
+        until(|| {
+            Ok(mux
+                .lock()
+                .map_err(|_| "Mux lock")?
+                .shell()
+                .terminal()
+                .is_attached())
+        })?;
+        let ui = matches!(entry, Entry::Simulator);
+
+        // 1. Patch explicit `ptyd.session_telemetry` FIRST (without quota) so a subsequent
+        // `workspace_refresh` proves both open workspace quota projection AND explicit ctx_pct retention.
+        let tele_args = json!({
+            "session_id": "local-1",
+            "agent": "pi",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "ctx_pct": 61
+        });
+        if ui {
+            let _ = observer.dispatch_dynamic(
+                "ptyd",
+                "session_telemetry",
+                serde_json::from_value(tele_args)?,
+                None,
+            )?;
+        } else {
+            let patched = invoke_frontend(entry, &socket, "ptyd", "session_telemetry", tele_args)?
+                .ok_or("missing session_telemetry reply")?;
+            assert_eq!(patched["telemetry"]["ctx_pct"], json!(61), "{patched}");
+        }
+        until(|| {
+            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            Ok(guard
+                .shell()
+                .session_telemetry("local-1")
+                .is_some_and(|t| {
+                    t.ctx_pct == Some(61)
+                        && t.agent.as_deref() == Some("pi")
+                        && t.provider.as_deref() == Some("anthropic")
+                })
+                && guard.shell().telemetry().ctx_pct == Some(61))
+        })?;
+
+        // 2. Trigger `auth.workspace_refresh` returning open `anthropic` quota (37% / 14%).
+        if ui {
+            mux.lock()
+                .map_err(|_| "Mux lock")?
+                .inject(&InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![InjectEvent::KeyTap {
+                        key: "r".into(),
+                        modifiers: vec!["cmd".into()],
+                        count: 1,
+                    }],
+                    extra: Map::new(),
+                })?;
+        } else {
+            let accepted =
+                invoke_frontend(entry, &socket, "auth", "workspace_refresh", json!({"cwd": root}))?
+                    .ok_or("missing workspace_refresh reply")?;
+            assert_eq!(accepted["refreshing"], true, "{accepted}");
+        }
+
+        let mut read_ws = || -> Result<Value> {
+            Ok(Value::Object(observer.dispatch_dynamic(
+                "auth",
+                "workspace_status",
+                serde_json::from_value(json!({"cwd": root}))?,
+                None,
+            )?))
+        };
+        until(|| {
+            let data = read_ws()?;
+            Ok(data["updated_unix_ms"].is_u64()
+                && data["refreshing"] == false
+                && data["quotas"][0]["provider"] == "anthropic")
+        })?;
+        let ws = read_ws()?;
+        let observed_quota = if ui {
+            until(|| {
+                let guard = mux.lock().map_err(|_| "Mux lock")?;
+                Ok(guard
+                    .shell()
+                    .provider_quota("anthropic")
+                    .is_some_and(|q| q.five_h_pct == Some(37) && q.seven_d_pct == Some(14))
+                    && guard.shell().telemetry().ctx_pct == Some(61))
+            })?;
+            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            let mux_quota = guard
+                .shell()
+                .provider_quota("anthropic")
+                .ok_or("missing open anthropic quota in Mux")?;
+            json!({
+                "provider": mux_quota.provider,
+                "five_h_pct": mux_quota.five_h_pct,
+                "seven_d_pct": mux_quota.seven_d_pct,
+            })
+        } else {
+            let status_reply =
+                invoke_frontend(entry, &socket, "auth", "workspace_status", json!({"cwd": root}))?
+                    .ok_or("missing workspace_status reply")?;
+            for key in ["tickets", "profiles", "quotas", "failed", "updated_unix_ms"] {
+                assert_eq!(ws[key], status_reply[key], "workspace_status mismatch on {key}");
+            }
+            json!({
+                "provider": status_reply["quotas"][0]["provider"],
+                "five_h_pct": status_reply["quotas"][0]["five_h_pct"],
+                "seven_d_pct": status_reply["quotas"][0]["seven_d_pct"],
+            })
+        };
+        thread::sleep(Duration::from_millis(200));
+
+        let calls = fs::read_to_string(&marker)?.lines().count();
+        assert_eq!(calls, 1);
+        let guard = mux.lock().map_err(|_| "Mux lock")?;
+        let explicit = guard
+            .shell()
+            .session_telemetry("local-1")
+            .ok_or("missing explicit telemetry in Mux")?;
+        assert_eq!(guard.shell().telemetry().ctx_pct, Some(61));
+        Ok(json!({
+            "ws_quota_provider": ws["quotas"][0]["provider"],
+            "observed_quota": observed_quota,
+            "explicit_agent": explicit.agent,
+            "explicit_provider": explicit.provider,
+            "explicit_ctx_pct": explicit.ctx_pct,
+            "mux_ctx_pct": guard.shell().telemetry().ctx_pct,
+            "calls": calls,
+        }))
+    })();
+
+    stop.store(true, Ordering::SeqCst);
+    let bridge_res = bridge.join().map_err(|_| "bridge panic");
+    let auth_res = auth.join().map_err(|_| "daemon panic");
+    ptyd.stop();
+    let trace = result?;
+    bridge_res?.map_err(|e| e.to_string())?;
+    auth_res??;
+    Ok(trace)
+}
+
 pub(super) fn status() -> Result {
     replay(false)
 }
 pub(super) fn refresh() -> Result {
-    replay(true)
+    replay(true)?;
+    let mut baseline = None;
+    for (entry, label) in [
+        (Entry::Simulator, "Mux"),
+        (Entry::Cli, "CLI"),
+        (Entry::Mcp, "MCP"),
+    ] {
+        let root = TempDirGuard::new(&format!("wp-open-{label}"))?;
+        let trace = exercise_open_quota_and_telemetry(root.path(), entry)?;
+        println!(
+            "{}",
+            json!({"action":"auth.workspace_refresh","mode":"open-quota-telemetry","entry":label,"trace":trace})
+        );
+        if let Some(expected) = &baseline {
+            assert_eq!(expected, &trace);
+        } else {
+            baseline = Some(trace.clone());
+        }
+        let mut duplicate = trace;
+        duplicate["calls"] = json!(2);
+        assert_ne!(Some(duplicate), baseline);
+    }
+    println!(
+        "{}",
+        json!({"action":"auth.workspace_refresh","case":"explicit ptyd.session_telemetry retention + open provider quota (anthropic) parity across Mux, CLI and MCP","status":"verified"})
+    );
+    Ok(())
 }
 
 pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {

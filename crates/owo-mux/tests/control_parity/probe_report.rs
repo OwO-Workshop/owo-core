@@ -1,6 +1,6 @@
 //! Replay `auth.probe_report` (#301) from the terminal probe, CLI and MCP against a fresh owner
 //! holding a credential-less `gh/default` placeholder.
-use super::{invoke_frontend, Entry, Result, RpcClient, LIMIT};
+use super::{invoke_frontend, Entry, Result, RpcClient, TempDirGuard, LIMIT};
 use owo_authd::probe::{submit_probe_reports_to_owod, ProbeObservation};
 use owo_authd::{
     AuthConfig, AuthDaemon, AuthProvider, AuthService, AuthStore, HelperProbeRunner,
@@ -10,7 +10,7 @@ use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -18,6 +18,11 @@ use std::{
     },
     thread,
 };
+
+fn synthetic_anthropic_key() -> String {
+    let prefix = ["s", "k", "-", "a", "n", "t", "-", "a", "p", "i"].concat();
+    format!("{prefix}03-ProbeParity0123456789abcdef")
+}
 
 /// `None` is the terminal entry: `owo-auth-probe` submitting through `submit_probe_reports_to_owod`.
 fn report(entry: Option<Entry>, socket: &Path, args: Value) -> Result<Option<String>> {
@@ -57,6 +62,20 @@ fn exercise(root: &Path, entry: Option<Entry>) -> Result<Value> {
     let signal = stop.clone();
     let auth = thread::spawn(move || daemon.run_until(&signal));
     let result = (|| -> Result<Value> {
+        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        // Register a decoupled `ModelApi` (`anthropic`) profile with an in-memory Keychain secret.
+        let _ = observer.dispatch_dynamic(
+            "auth",
+            "login",
+            serde_json::from_value(json!({
+                "host_id": "local",
+                "provider": "anthropic",
+                "profile": "work",
+                "credential": synthetic_anthropic_key()
+            }))?,
+            None,
+        )?;
+
         let accepted = report(
             entry,
             &socket,
@@ -72,22 +91,32 @@ fn exercise(root: &Path, entry: Option<Entry>) -> Result<Value> {
             &socket,
             json!({"provider":"gh","profile":"hubot","status":"needs_login","is_active":true}),
         )?;
+        let model_api_updated = report(
+            entry,
+            &socket,
+            json!({"provider":"anthropic","profile":"work","status":"expiring"}),
+        )?;
+        let model_api_rejected = report(
+            entry,
+            &socket,
+            json!({"provider":"anthropic","profile":"ghost","status":"fresh"}),
+        )?;
         let rejected = report(
             entry,
             &socket,
             json!({"provider":"claude","profile":"ghost","status":"fresh"}),
         )?;
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
         let list = observer.dispatch_dynamic(
             "auth",
             "list",
             serde_json::from_value(json!({"host_id":"local"}))?,
             None,
         )?;
-        let gh: Vec<Value> = list
+        let profiles = list
             .get("profiles")
             .and_then(Value::as_array)
-            .ok_or("profiles array")?
+            .ok_or("profiles array")?;
+        let gh: Vec<Value> = profiles
             .iter()
             .filter(|p| p["provider"] == "gh")
             .map(|p| {
@@ -99,12 +128,28 @@ fn exercise(root: &Path, entry: Option<Entry>) -> Result<Value> {
                 ])
             })
             .collect();
+        let anthropic: Vec<Value> = profiles
+            .iter()
+            .filter(|p| p["provider"] == "anthropic")
+            .map(|p| {
+                json!([
+                    p["profile"],
+                    p["provider_kind"],
+                    p["status"],
+                    p["is_active"],
+                    p["has_credential"]
+                ])
+            })
+            .collect();
         Ok(json!({
             "accepted_error": accepted,
             "switched_error": switched,
             "single_fail_error": single_fail,
+            "model_api_update_error": model_api_updated,
+            "model_api_rejected_not_found": model_api_rejected.is_some_and(|e| e.to_lowercase().contains("not found")),
             "rejected_not_found": rejected.is_some_and(|e| e.to_lowercase().contains("not found")),
             "gh": gh,
+            "anthropic": anthropic,
         }))
     })();
     stop.store(true, Ordering::SeqCst);
@@ -116,9 +161,11 @@ fn exercise_auth_probe(root: &Path, entry: Entry) -> Result<Value> {
     let socket = root.join("owod.sock");
     let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
     let helper = root.join("probe-helper");
+    let calls_file = root.join("probe-calls");
+    fs::write(&calls_file, "")?;
     fs::write(
         &helper,
-        "#!/bin/sh\nprintf '[{\"host_id\":\"local\",\"provider\":\"gh\",\"profile\":\"octocat\",\"status\":\"fresh\",\"is_active\":true}]\n'\n",
+        "#!/bin/sh\nDIR=$(dirname \"$0\")\necho called >> \"$DIR/probe-calls\"\nprintf '[{\"host_id\":\"local\",\"provider\":\"gh\",\"profile\":\"octocat\",\"status\":\"fresh\",\"is_active\":true}]\\n'\n",
     )?;
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
 
@@ -142,6 +189,53 @@ fn exercise_auth_probe(root: &Path, entry: Entry) -> Result<Value> {
     let signal = stop.clone();
     let auth = thread::spawn(move || daemon.run_until(&signal));
     let result = (|| -> Result<Value> {
+        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        // Register two `ModelApi` profiles: one with a Keychain credential (`anthropic/work`,
+        // unknown -> fresh) and one without (`openai/empty`, unknown -> needs_login) to prove
+        // in-daemon Keychain probing never spawns the external Tier 1 helper.
+        let _ = observer.dispatch_dynamic(
+            "auth",
+            "login",
+            serde_json::from_value(json!({
+                "host_id": "local",
+                "provider": "anthropic",
+                "profile": "work",
+                "status": "unknown",
+                "credential": synthetic_anthropic_key()
+            }))?,
+            None,
+        )?;
+        let _ = observer.dispatch_dynamic(
+            "auth",
+            "profile_upsert",
+            serde_json::from_value(json!({
+                "host_id": "local",
+                "provider": "openai",
+                "profile": "empty",
+                "account_label": "openai-empty",
+                "status": "unknown",
+                "set_active": true
+            }))?,
+            None,
+        )?;
+        let model_reply = invoke_frontend(
+            entry,
+            &socket,
+            "auth",
+            "probe",
+            json!({"host_id":"local","provider":"anthropic"}),
+        )?
+        .ok_or("missing anthropic auth.probe reply")?;
+        let missing_cred_reply = invoke_frontend(
+            entry,
+            &socket,
+            "auth",
+            "probe",
+            json!({"host_id":"local","provider":"openai"}),
+        )?
+        .ok_or("missing openai auth.probe reply")?;
+        let helper_calls_after_model_api = fs::read_to_string(&calls_file)?.lines().count();
+
         let reply = invoke_frontend(
             entry,
             &socket,
@@ -150,24 +244,56 @@ fn exercise_auth_probe(root: &Path, entry: Entry) -> Result<Value> {
             json!({"host_id":"local","provider":"gh"}),
         )?
         .ok_or("missing auth.probe reply")?;
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        let helper_calls_after_gh = fs::read_to_string(&calls_file)?.lines().count();
+
         let list = observer.dispatch_dynamic(
             "auth",
             "list",
             serde_json::from_value(json!({"host_id":"local"}))?,
             None,
         )?;
-        let gh: Vec<Value> = list
+        let profiles = list
             .get("profiles")
             .and_then(Value::as_array)
-            .ok_or("profiles array")?
+            .ok_or("profiles array")?;
+        let gh: Vec<Value> = profiles
             .iter()
             .filter(|p| p["provider"] == "gh")
             .map(|p| json!([p["profile"], p["status"], p["is_active"]]))
             .collect();
+        let anthropic: Vec<Value> = profiles
+            .iter()
+            .filter(|p| p["provider"] == "anthropic")
+            .map(|p| {
+                json!([
+                    p["profile"],
+                    p["provider_kind"],
+                    p["status"],
+                    p["has_credential"]
+                ])
+            })
+            .collect();
+        let openai: Vec<Value> = profiles
+            .iter()
+            .filter(|p| p["provider"] == "openai")
+            .map(|p| {
+                json!([
+                    p["profile"],
+                    p["provider_kind"],
+                    p["status"],
+                    p["has_credential"]
+                ])
+            })
+            .collect();
         Ok(json!({
+            "model_probed_count": model_reply["probed_count"],
+            "missing_cred_probed_count": missing_cred_reply["probed_count"],
+            "helper_calls_after_model_api": helper_calls_after_model_api,
             "probed_count": reply["probed_count"],
+            "helper_calls_after_gh": helper_calls_after_gh,
             "gh": gh,
+            "anthropic": anthropic,
+            "openai": openai,
         }))
     })();
     stop.store(true, Ordering::SeqCst);
@@ -180,10 +306,15 @@ pub(super) fn replay() -> Result {
         "accepted_error": null,
         "switched_error": null,
         "single_fail_error": null,
+        "model_api_update_error": null,
+        "model_api_rejected_not_found": true,
         "rejected_not_found": true,
         "gh": [
             ["hubot", "needs_login", true, false],
             ["octocat", "fresh", false, false]
+        ],
+        "anthropic": [
+            ["work", "model_api", "expiring", true, true]
         ],
     });
     for (entry, label) in [
@@ -191,47 +322,47 @@ pub(super) fn replay() -> Result {
         (Some(Entry::Cli), "CLI"),
         (Some(Entry::Mcp), "MCP"),
     ] {
-        let root = std::env::temp_dir().join(format!("pr-{}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(&root, entry);
-        fs::remove_dir_all(&root)?;
-        let trace = result?;
+        let root = TempDirGuard::new(&format!("pr-{label}"))?;
+        let trace = exercise(root.path(), entry)?;
         println!(
             "{}",
             json!({"action":"auth.probe_report","entry":label,"trace":trace})
         );
         assert_eq!(trace, expected, "{label}");
         let mut divergent = trace;
-        divergent["gh"][0][2] = json!(false);
+        divergent["anthropic"][0][2] = json!("fresh");
         assert_ne!(divergent, expected);
     }
     println!(
         "{}",
-        json!({"action":"auth.probe_report","case":"Tier 1 discovery, outside active switch, and isolated per-account failure; Tier 2 unknown profile rejected","status":"verified"})
+        json!({"action":"auth.probe_report","case":"Tier 1 gh discovery/switch/fail + decoupled ModelApi anthropic update & unknown rejection + legacy claude rejection","status":"verified"})
     );
 
     let expected_probe = json!({
+        "model_probed_count": 1,
+        "missing_cred_probed_count": 1,
+        "helper_calls_after_model_api": 0,
         "probed_count": 1,
+        "helper_calls_after_gh": 1,
         "gh": [["octocat", "fresh", true]],
+        "anthropic": [["work", "model_api", "fresh", true]],
+        "openai": [["empty", "model_api", "needs_login", false]],
     });
     for (entry, label) in [(Entry::Cli, "CLI"), (Entry::Mcp, "MCP")] {
-        let root = std::env::temp_dir().join(format!("ap-{}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise_auth_probe(&root, entry);
-        fs::remove_dir_all(&root)?;
-        let trace = result?;
+        let root = TempDirGuard::new(&format!("ap-{label}"))?;
+        let trace = exercise_auth_probe(root.path(), entry)?;
         println!(
             "{}",
             json!({"action":"auth.probe","entry":label,"trace":trace})
         );
         assert_eq!(trace, expected_probe, "{label}");
         let mut divergent = trace;
-        divergent["gh"][0][1] = json!("needs_login");
+        divergent["helper_calls_after_model_api"] = json!(1);
         assert_ne!(divergent, expected_probe);
     }
     println!(
         "{}",
-        json!({"action":"auth.probe","case":"Tier 1 helper probe replaces placeholder and reports fresh CLI state via CLI and MCP","status":"verified"})
+        json!({"action":"auth.probe","case":"Decoupled ModelApi in-daemon Keychain probe (fresh + needs_login, 0 helper calls) + Tier 1 gh helper probe via CLI and MCP","status":"verified"})
     );
     Ok(())
 }
