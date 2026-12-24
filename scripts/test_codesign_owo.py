@@ -34,6 +34,7 @@ OWO_DEV_NAME = "OwO Dev"
 
 ALL_CANONICAL_TARGETS = [
     ("OwO Mux.app", "dev.owo.mux"),
+    ("OwO Pty.app", "dev.owo.ptyd"),
     ("owo-mux", "dev.owo.mux"),
     ("OwO Buddy.app", "dev.owo.buddy"),
     ("owo-buddy-app", "dev.owo.buddy"),
@@ -211,7 +212,7 @@ if "-d" in args and "-r-" in args:
     sys.stdout.write(dr + "\\n")
     sys.exit(0)
 
-# Sign invocation: record identifier, team_id, and requirements for subsequent -dvv / -r- checks.
+# Sign invocation: record identifier, team_id, requirements, and entitlements for subsequent checks.
 entry = {{}}
 sign_id = ""
 for i, tok in enumerate(args):
@@ -221,6 +222,11 @@ for i, tok in enumerate(args):
         entry["requirements"] = args[i + 1]
     elif tok in ("--sign", "-s") and i + 1 < len(args):
         sign_id = args[i + 1]
+    elif tok == "--entitlements" and i + 1 < len(args):
+        import plistlib
+        ent_p = pathlib.Path(args[i + 1])
+        if ent_p.is_file():
+            entry["entitlements"] = plistlib.loads(ent_p.read_bytes())
 
 if sign_id != "-":
     sha_upper = sign_id.upper()
@@ -1153,19 +1159,25 @@ class CodesignOwoTests(unittest.TestCase):
         ptyd_app = mux_app / "Contents/Helpers/OwO Pty.app"
         mux_plist = plistlib.loads((mux_app / "Contents/Info.plist").read_bytes())
         ptyd_plist = plistlib.loads((ptyd_app / "Contents/Info.plist").read_bytes())
-        self.assertIn("NSAppleEventsUsageDescription", mux_plist)
-        self.assertEqual(ptyd_plist["CFBundleIdentifier"], "dev.owo.ptyd")
-        self.assertEqual(ptyd_plist["CFBundleExecutable"], "owo-ptyd")
-        self.assertTrue(ptyd_plist["LSUIElement"])
         for key in (
             "NSAppleEventsUsageDescription",
             "NSDesktopFolderUsageDescription",
             "NSDocumentsFolderUsageDescription",
             "NSDownloadsFolderUsageDescription",
         ):
-            self.assertTrue(ptyd_plist.get(key), f"missing {key} in OwO Pty.app Info.plist")
+            self.assertTrue(
+                isinstance(mux_plist.get(key), str) and mux_plist[key].strip(),
+                f"missing or empty {key} in OwO Mux.app Info.plist",
+            )
+            self.assertTrue(
+                isinstance(ptyd_plist.get(key), str) and ptyd_plist[key].strip(),
+                f"missing or empty {key} in OwO Pty.app Info.plist",
+            )
+        self.assertEqual(ptyd_plist["CFBundleIdentifier"], "dev.owo.ptyd")
+        self.assertEqual(ptyd_plist["CFBundleExecutable"], "owo-ptyd")
+        self.assertTrue(ptyd_plist["LSUIElement"])
 
-        # Verify inside-out signing order: OwO Pty.app (dev.owo.ptyd) before OwO Mux.app (dev.owo.mux).
+        # Verify inside-out signing order AND actual generated entitlements plist content.
         sign_calls = [c for c in self.read_codesign_calls() if "--sign" in c]
         self.assertEqual(len(sign_calls), 2, f"expected 2 inside-out sign calls, got {sign_calls}")
         self.assertEqual(sign_calls[0][sign_calls[0].index("--identifier") + 1], "dev.owo.ptyd")
@@ -1174,6 +1186,49 @@ class CodesignOwoTests(unittest.TestCase):
         self.assertEqual(sign_calls[1][sign_calls[1].index("--identifier") + 1], "dev.owo.mux")
         self.assertEqual(sign_calls[1][-1], str(mux_app))
         self.assertIn("--entitlements", sign_calls[1])
+        recorded_state = json.loads((self.bin_dir / "codesign_state.json").read_text(encoding="utf-8"))
+        for target_app in (ptyd_app, mux_app):
+            ent = recorded_state[str(target_app.resolve())].get("entitlements")
+            self.assertEqual(ent, {"com.apple.security.automation.apple-events": True})
+
+        # 2. Negative checks: empty, nonexistent, symlinked --ptyd-binary, and forbidden dylib linkage.
+        neg_out = self.tmp / "out-neg"
+        neg_out.mkdir()
+        for bad_args in (
+            ["--out", str(neg_out), "--binary", str(mux_bin), "--ptyd-binary", ""],
+            ["--out", str(neg_out), "--binary", str(mux_bin), "--ptyd-binary", str(self.tmp / "missing-ptyd")],
+        ):
+            bad_res = subprocess.run(
+                ["bash", str(PKG_MUX_SCRIPT), *bad_args, "--no-sign"],
+                env=clean_env(self.bin_dir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_res.returncode, 0, f"expected failure for {bad_args}")
+        sym_ptyd = self.tmp / "sym-ptyd"
+        sym_ptyd.symlink_to(ptyd_bin)
+        sym_res = subprocess.run(
+            ["bash", str(PKG_MUX_SCRIPT), "--out", str(neg_out), "--binary", str(mux_bin), "--ptyd-binary", str(sym_ptyd), "--no-sign"],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(sym_res.returncode, 0, "symlinked --ptyd-binary must fail closed")
+
+        bad_otool_dir = self.tmp / "bad-otool-bin"
+        bad_otool_dir.mkdir()
+        write_executable(
+            bad_otool_dir / "otool",
+            "#!/bin/sh\ncase \"$2\" in *owo-ptyd) printf '%s:\\n\\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0)\\n' \"$2\" ;; *) printf '%s:\\n\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n' \"$2\" ;; esac\n",
+        )
+        dylib_res = subprocess.run(
+            ["bash", str(PKG_MUX_SCRIPT), "--out", str(neg_out), "--binary", str(mux_bin), "--ptyd-binary", str(ptyd_bin), "--no-sign"],
+            env=clean_env(bad_otool_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(dylib_res.returncode, 0, "forbidden libc++ in owo-ptyd must fail closed")
+        self.assertIn("libc++", dylib_res.stderr)
 
         # 2. Sibling auto-discovery (dev-swap.sh / cutting_edge.py path without --ptyd-binary).
         self.log_path.unlink(missing_ok=True)
@@ -1259,13 +1314,14 @@ class CodesignOwoTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(deep_verify.returncode, 0, msg=deep_verify.stderr)
-            ent_check = subprocess.run(
-                ["codesign", "-d", "--entitlements", ":-", "--", str(live_ptyd_app)],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(ent_check.returncode, 0, msg=ent_check.stderr)
-            self.assertIn("com.apple.security.automation.apple-events", ent_check.stdout)
+            for target_check in (live_ptyd_app, live_mux_app):
+                ent_check = subprocess.run(
+                    ["codesign", "-d", "--entitlements", ":-", "--", str(target_check)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(ent_check.returncode, 0, msg=ent_check.stderr)
+                self.assertIn("com.apple.security.automation.apple-events", ent_check.stdout)
 
     def test_dev_watch_respects_owo_home_and_drops_owo_dev_default(self) -> None:
         custom_home = self.tmp / "custom-owo-home"

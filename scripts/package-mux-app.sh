@@ -22,7 +22,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --out)
-      if [ "$#" -lt 2 ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "package-mux-app.sh: --out requires a directory path" >&2
         exit 2
       fi
@@ -30,7 +30,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --binary)
-      if [ "$#" -lt 2 ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "package-mux-app.sh: --binary requires a file path" >&2
         exit 2
       fi
@@ -38,7 +38,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --ptyd-binary)
-      if [ "$#" -lt 2 ]; then
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "package-mux-app.sh: --ptyd-binary requires a file path" >&2
         exit 2
       fi
@@ -324,58 +324,93 @@ def normalize_permissions(root: Path, executables: set[Path]) -> None:
 normalize_permissions(app_dir, executable_paths)
 
 # Validate generated bundle structure, Info.plist, owo-component.json, fonts, and modes.
-with plist_path.open("rb") as fh:
-    loaded = plistlib.load(fh)
-
-assert loaded["CFBundleName"] == name
-assert loaded["CFBundleDisplayName"] == name
-assert loaded["CFBundleIdentifier"] == bundle_id
-assert loaded["CFBundleExecutable"] == exec_name
-assert loaded["CFBundleIconFile"] == "AppIcon"
-assert loaded["CFBundleVersion"] == bundle_version
-assert loaded["CFBundleShortVersionString"] == version
-assert loaded["CFBundlePackageType"] == "APPL"
-assert loaded["LSMinimumSystemVersion"] == "15.0"
-for usage_key in (
+USAGE_DESC_KEYS = (
     "NSAppleEventsUsageDescription",
     "NSDesktopFolderUsageDescription",
     "NSDocumentsFolderUsageDescription",
     "NSDownloadsFolderUsageDescription",
-):
-    desc = loaded.get(usage_key)
-    assert isinstance(desc, str) and desc.strip(), f"missing or empty {usage_key} in Info.plist"
-assert loaded["NSHighResolutionCapable"] is True
-
+)
+bundle_specs = [
+    (
+        bundle_name,
+        plist_path,
+        name,
+        bundle_id,
+        exec_name,
+        dest_icon,
+        contents_dir,
+        macos_dir,
+        dest_bin,
+        {"NSHighResolutionCapable": True},
+    )
+]
 if bundle_ptyd_helper:
-    assert ptyd_plist_path is not None and ptyd_dest_bin is not None and ptyd_dest_icon is not None
-    with ptyd_plist_path.open("rb") as fh:
-        loaded_ptyd = plistlib.load(fh)
-    assert loaded_ptyd["CFBundleName"] == PTY_HELPER_DISPLAY_NAME
-    assert loaded_ptyd["CFBundleDisplayName"] == PTY_HELPER_DISPLAY_NAME
-    assert loaded_ptyd["CFBundleIdentifier"] == PTY_HELPER_BUNDLE_ID
-    assert loaded_ptyd["CFBundleExecutable"] == PTY_HELPER_EXEC_NAME
-    assert loaded_ptyd["CFBundleIconFile"] == "AppIcon"
-    assert loaded_ptyd["CFBundleVersion"] == bundle_version
-    assert loaded_ptyd["CFBundleShortVersionString"] == version
-    assert loaded_ptyd["CFBundlePackageType"] == "APPL"
-    assert loaded_ptyd["LSMinimumSystemVersion"] == "15.0"
-    assert loaded_ptyd["LSUIElement"] is True
-    for usage_key in (
-        "NSAppleEventsUsageDescription",
-        "NSDesktopFolderUsageDescription",
-        "NSDocumentsFolderUsageDescription",
-        "NSDownloadsFolderUsageDescription",
-    ):
-        desc = loaded_ptyd.get(usage_key)
+    assert (
+        ptyd_plist_path is not None
+        and ptyd_dest_icon is not None
+        and ptyd_contents_dir is not None
+        and ptyd_macos_dir is not None
+        and ptyd_dest_bin is not None
+    )
+    bundle_specs.append(
+        (
+            PTY_HELPER_APP_NAME,
+            ptyd_plist_path,
+            PTY_HELPER_DISPLAY_NAME,
+            PTY_HELPER_BUNDLE_ID,
+            PTY_HELPER_EXEC_NAME,
+            ptyd_dest_icon,
+            ptyd_contents_dir,
+            ptyd_macos_dir,
+            ptyd_dest_bin,
+            {"LSUIElement": True},
+        )
+    )
+
+for (
+    spec_bundle_name,
+    spec_plist,
+    spec_display_name,
+    spec_id,
+    spec_exec_name,
+    spec_icon,
+    spec_contents,
+    spec_macos,
+    spec_bin,
+    extra_keys,
+) in bundle_specs:
+    with spec_plist.open("rb") as fh:
+        loaded = plistlib.load(fh)
+    assert loaded["CFBundleName"] == spec_display_name
+    assert loaded["CFBundleDisplayName"] == spec_display_name
+    assert loaded["CFBundleIdentifier"] == spec_id
+    assert loaded["CFBundleExecutable"] == spec_exec_name
+    assert loaded["CFBundleIconFile"] == "AppIcon"
+    assert loaded["CFBundleVersion"] == bundle_version
+    assert loaded["CFBundleShortVersionString"] == version
+    assert loaded["CFBundlePackageType"] == "APPL"
+    assert loaded["LSMinimumSystemVersion"] == "15.0"
+    for k, expected_val in extra_keys.items():
+        assert loaded[k] is expected_val
+    for usage_key in USAGE_DESC_KEYS:
+        desc = loaded.get(usage_key)
         assert isinstance(desc, str) and desc.strip(), (
-            f"missing or empty {usage_key} in OwO Pty.app Info.plist"
+            f"missing or empty {usage_key} in {spec_bundle_name} Info.plist"
         )
     assert (
-        ptyd_dest_icon.is_file()
-        and not ptyd_dest_icon.is_symlink()
-        and ptyd_dest_icon.stat().st_size > 0
-        and ptyd_dest_icon.read_bytes()[:4] == b"icns"
+        spec_icon.is_file()
+        and not spec_icon.is_symlink()
+        and spec_icon.stat().st_size > 0
+        and spec_icon.read_bytes()[:4] == b"icns"
     )
+    if sys.platform == "darwin" and shutil.which("plutil"):
+        subprocess.run(["plutil", "-lint", str(spec_plist)], check=True, stdout=subprocess.DEVNULL)
+    if list(spec_macos.iterdir()) != [spec_bin]:
+        raise SystemExit(
+            f"{spec_bundle_name} Contents/MacOS must contain only {spec_exec_name}, found: {list(spec_macos.iterdir())}"
+        )
+    if (spec_contents / "Frameworks").exists():
+        raise SystemExit(f"{spec_bundle_name} must not bundle Contents/Frameworks dylibs")
 
 with dest_manifest.open("r", encoding="utf-8") as fh:
     loaded_manifest = json.load(fh)
@@ -385,20 +420,11 @@ assert loaded_manifest["version"] == version
 assert loaded_manifest["executable_rel"] == bundle_exec_rel
 assert loaded_manifest["launch"]["bin_rel"] == bundle_exec_rel
 assert (app_dir / loaded_manifest["executable_rel"]).is_file()
-assert (
-    dest_icon.is_file()
-    and not dest_icon.is_symlink()
-    and dest_icon.stat().st_size > 0
-    and dest_icon.read_bytes()[:4] == b"icns"
-)
 
 for font_path in copied_fonts:
     assert font_path.is_file() and not font_path.is_symlink()
 
-expected_exec_set = {dest_bin}
-if ptyd_dest_bin is not None:
-    expected_exec_set.add(ptyd_dest_bin)
-
+expected_exec_set = {spec[8] for spec in bundle_specs}
 for exec_path in expected_exec_set:
     st = exec_path.lstat()
     if not stat.S_ISREG(st.st_mode) or (st.st_mode & stat.S_IXUSR) == 0:
@@ -421,31 +447,6 @@ for dirpath, dirnames, filenames in os.walk(app_dir, followlinks=False):
                 raise SystemExit(
                     f"bundle file mode mismatch: {item} ({oct(perm)} != {oct(expected_mode)})"
                 )
-
-if sys.platform == "darwin" and shutil.which("plutil"):
-    subprocess.run(["plutil", "-lint", str(plist_path)], check=True, stdout=subprocess.DEVNULL)
-    if ptyd_plist_path is not None:
-        subprocess.run(
-            ["plutil", "-lint", str(ptyd_plist_path)], check=True, stdout=subprocess.DEVNULL
-        )
-
-# Enforce single zero-symlink Mach-O executable layout (no bundled Frameworks/dylibs)
-# and verify static libghostty-vt linkage with zero libc++/libstdc++/non-system dylibs.
-macos_entries = list(macos_dir.iterdir())
-if macos_entries != [dest_bin]:
-    raise SystemExit(f"Contents/MacOS must contain only {exec_name}, found: {macos_entries}")
-if (contents_dir / "Frameworks").exists():
-    raise SystemExit("OwO Mux.app must not bundle Contents/Frameworks dylibs")
-
-if bundle_ptyd_helper:
-    assert ptyd_macos_dir is not None and ptyd_contents_dir is not None and ptyd_dest_bin is not None
-    ptyd_macos_entries = list(ptyd_macos_dir.iterdir())
-    if ptyd_macos_entries != [ptyd_dest_bin]:
-        raise SystemExit(
-            f"OwO Pty.app Contents/MacOS must contain only {PTY_HELPER_EXEC_NAME}, found: {ptyd_macos_entries}"
-        )
-    if (ptyd_contents_dir / "Frameworks").exists():
-        raise SystemExit("OwO Pty.app must not bundle Contents/Frameworks dylibs")
 
 
 def verify_macho_system_linkage(target_bin: Path) -> None:
@@ -491,39 +492,29 @@ if sys.platform == "darwin" and binary_arg and not no_sign:
     ent_fd, ent_tmp = tempfile.mkstemp(prefix="owo-entitlements-", suffix=".plist")
     ent_path = Path(ent_tmp)
     try:
-        os.chmod(ent_path, 0o600)
         with os.fdopen(ent_fd, "wb") as fh:
             plistlib.dump(entitlements_data, fh, fmt=plistlib.FMT_XML, sort_keys=True)
         if shutil.which("plutil"):
             subprocess.run(["plutil", "-lint", str(ent_path)], check=True, stdout=subprocess.DEVNULL)
         # Sign strictly inside-out (TN3127): nested OwO Pty.app first, then outer OwO Mux.app.
+        sign_targets = []
         if resolved_ptyd_src is not None and ptyd_app_dir is not None:
+            sign_targets.append((PTY_HELPER_BUNDLE_ID, ptyd_app_dir))
+        sign_targets.append((bundle_id, app_dir))
+        for target_id, target_app in sign_targets:
             subprocess.run(
                 [
                     "bash",
                     str(codesign_helper),
                     "--identifier",
-                    PTY_HELPER_BUNDLE_ID,
+                    target_id,
                     "--entitlements",
                     str(ent_path),
                     "--",
-                    str(ptyd_app_dir),
+                    str(target_app),
                 ],
                 check=True,
             )
-        subprocess.run(
-            [
-                "bash",
-                str(codesign_helper),
-                "--identifier",
-                bundle_id,
-                "--entitlements",
-                str(ent_path),
-                "--",
-                str(app_dir),
-            ],
-            check=True,
-        )
     finally:
         ent_path.unlink(missing_ok=True)
     signed = True

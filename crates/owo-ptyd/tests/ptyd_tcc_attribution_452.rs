@@ -186,6 +186,71 @@ fn detect_tcc_attribution_distinguishes_packaged_bundle_bare_versioned_and_symli
     assert_eq!(sym_exec_attr.mode, TccAttributionMode::BareExecutable);
     assert!(!sym_exec_attr.stable_path);
 
+    // 6. Relative path, traversal, `.app`-only name, nested-dict CFBundleIdentifier spoofing,
+    //    and symlinked enclosing `Helpers` dir all fail closed.
+    assert_eq!(
+        detect_tcc_attribution(Path::new("OwO Pty.app/Contents/MacOS/owo-ptyd")).mode,
+        TccAttributionMode::BareExecutable
+    );
+    assert_eq!(
+        detect_tcc_attribution(Path::new("/Applications/../Applications/.app/Contents/MacOS/owo-ptyd")).mode,
+        TccAttributionMode::BareExecutable
+    );
+
+    let nested_spoof_apps = tmp.path().join("NestedSpoofApps");
+    fs::create_dir_all(&nested_spoof_apps)?;
+    let nested_helper = package_mux_with_ptyd_helper(&nested_spoof_apps)?;
+    fs::write(
+        nested_helper.join("Contents/Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Nested</key>
+  <dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.owo.ptyd</string>
+  </dict>
+</dict>
+</plist>
+"#,
+    )?;
+    assert_eq!(
+        detect_tcc_attribution(&nested_helper.join("Contents/MacOS/owo-ptyd")).mode,
+        TccAttributionMode::BareExecutable
+    );
+
+    let sym_helpers_root = tmp.path().join("SymHelpersApps/OwO Mux.app/Contents");
+    fs::create_dir_all(&sym_helpers_root)?;
+    symlink(
+        versioned_helper.parent().ok_or("missing Helpers parent")?,
+        sym_helpers_root.join("Helpers"),
+    )?;
+    assert_eq!(
+        detect_tcc_attribution(
+            &sym_helpers_root.join("Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd")
+        )
+        .mode,
+        TccAttributionMode::BareExecutable
+    );
+
+    // 7. Live `owo-ptyd --health` executed from the packaged OwO Pty.app reports Bundle attribution.
+    let health_out = Command::new(&helper_exe)
+        .args(["--health", "--socket"])
+        .arg(tmp.path().join("nonexistent-owod.sock"))
+        .output()?;
+    assert!(
+        health_out.status.success(),
+        "bundled owo-ptyd --health failed: {}",
+        String::from_utf8_lossy(&health_out.stderr)
+    );
+    let health_json: Value = serde_json::from_slice(&health_out.stdout)?;
+    assert_eq!(health_json["tcc_attribution"]["mode"], "bundle");
+    assert_eq!(
+        health_json["tcc_attribution"]["bundle_id"],
+        PTY_HELPER_BUNDLE_ID
+    );
+    assert_eq!(health_json["tcc_attribution"]["stable_path"], true);
+
     Ok(())
 }
 
@@ -305,6 +370,94 @@ fn pty_spawn_prepends_canonical_releases_current_bin_to_child_path() -> TestResu
     assert!(
         scrollback.contains(&expected_prefix),
         "expected canonical releases/current/bin prepended to PTY PATH ({expected_prefix}), got:\n{scrollback}"
+    );
+
+    // Negative security checks: absolute symlink `bin -> /tmp/...`, symlinked `bin/owo`, and
+    // group-writable `bin/` must NEVER be prepended to child PTY PATH.
+    let attacker_dir = tmp.path().join("attacker-bin");
+    fs::create_dir_all(&attacker_dir)?;
+    fs::write(attacker_dir.join("owo"), b"#!/bin/sh\necho evil\n")?;
+    fs::set_permissions(attacker_dir.join("owo"), fs::Permissions::from_mode(0o700))?;
+
+    let spawn_and_read_path = |home_dir: &Path| -> Result<String, Box<dyn std::error::Error>> {
+        let mut sess = LivePtySession::spawn(
+            "path-neg",
+            &PtySpawnConfig {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "printf 'PATH_OUT=%s\\n' \"$PATH\"".into()],
+                env: vec![
+                    ("OWO_HOME".into(), home_dir.to_string_lossy().into_owned()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                ],
+                ..Default::default()
+            },
+        )?;
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut out = String::new();
+        while Instant::now() < dl {
+            out = String::from_utf8_lossy(&sess.scrollback_snapshot()?).into_owned();
+            if out.contains("PATH_OUT=") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sess.terminate();
+        Ok(out)
+    };
+
+    // (a) Absolute symlink `releases/current/bin -> attacker_dir` rejected.
+    let sym_bin_home = tmp.path().join("sym-bin-home");
+    let sym_rel = sym_bin_home.join("global/releases/rev-sym");
+    fs::create_dir_all(&sym_rel)?;
+    symlink(&attacker_dir, sym_rel.join("bin"))?;
+    symlink("rev-sym", sym_bin_home.join("global/releases/current"))?;
+    let sym_bin_out = spawn_and_read_path(&sym_bin_home)?;
+    assert!(
+        sym_bin_out.contains("PATH_OUT=/usr/bin:/bin"),
+        "absolute symlink releases/current/bin must not be prepended:\n{sym_bin_out}"
+    );
+
+    // (b) Group-writable `releases/current/bin` rejected.
+    let gw_home = tmp.path().join("gw-bin-home");
+    let gw_bin = gw_home.join("global/releases/rev-gw/bin");
+    fs::create_dir_all(&gw_bin)?;
+    fs::write(gw_bin.join("owo"), b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&gw_bin, fs::Permissions::from_mode(0o775))?;
+    symlink("rev-gw", gw_home.join("global/releases/current"))?;
+    let gw_out = spawn_and_read_path(&gw_home)?;
+    assert!(
+        gw_out.contains("PATH_OUT=/usr/bin:/bin"),
+        "group-writable releases/current/bin must not be prepended:\n{gw_out}"
+    );
+
+    // (c) Symlinked `releases/current/bin/owo` rejected.
+    let sym_owo_home = tmp.path().join("sym-owo-home");
+    let sym_owo_bin = sym_owo_home.join("global/releases/rev-sowo/bin");
+    fs::create_dir_all(&sym_owo_bin)?;
+    fs::set_permissions(&sym_owo_bin, fs::Permissions::from_mode(0o700))?;
+    symlink(attacker_dir.join("owo"), sym_owo_bin.join("owo"))?;
+    symlink("rev-sowo", sym_owo_home.join("global/releases/current"))?;
+    let sym_owo_out = spawn_and_read_path(&sym_owo_home)?;
+    assert!(
+        sym_owo_out.contains("PATH_OUT=/usr/bin:/bin"),
+        "symlinked releases/current/bin/owo must not be prepended:\n{sym_owo_out}"
+    );
+
+    // (d) Legacy flat `releases/current/owo` still works when `bin/` is absent.
+    let flat_home = tmp.path().join("flat-owo-home");
+    let flat_rel = flat_home.join("global/releases/rev-flat");
+    fs::create_dir_all(&flat_rel)?;
+    fs::write(flat_rel.join("owo"), b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(flat_rel.join("owo"), fs::Permissions::from_mode(0o700))?;
+    symlink("rev-flat", flat_home.join("global/releases/current"))?;
+    let flat_out = spawn_and_read_path(&flat_home)?;
+    let expected_flat = format!(
+        "PATH_OUT={}:/usr/bin:/bin",
+        flat_home.join("global/releases/current").display()
+    );
+    assert!(
+        flat_out.contains(&expected_flat),
+        "expected legacy flat releases/current fallback ({expected_flat}), got:\n{flat_out}"
     );
     Ok(())
 }

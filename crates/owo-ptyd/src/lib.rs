@@ -23,7 +23,7 @@ pub mod service;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,59 +57,26 @@ pub struct PtydTccAttribution {
 /// Inspects `exe_path` to determine whether `owo-ptyd` is executing inside a non-versioned `.app`
 /// bundle with a bound `Contents/Info.plist` (e.g. `/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app`).
 ///
-/// Fails closed on relative paths, `..` traversal, or symlinked `Contents` / `Info.plist`.
+/// Fails closed on relative paths, `..`/`.` traversal, non-regular/FIFO/oversized `Info.plist`,
+/// nested-dict spoofing, or symlinked bundle components.
 #[must_use]
 pub fn detect_tcc_attribution(exe_path: &Path) -> PtydTccAttribution {
+    detect_bundle_attribution(exe_path).unwrap_or(PtydTccAttribution {
+        mode: TccAttributionMode::BareExecutable,
+        bundle_id: None,
+        bundle_path: None,
+        stable_path: false,
+    })
+}
+
+fn detect_bundle_attribution(exe_path: &Path) -> Option<PtydTccAttribution> {
     if !exe_path.is_absolute()
         || exe_path
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
-        return PtydTccAttribution {
-            mode: TccAttributionMode::BareExecutable,
-            bundle_id: None,
-            bundle_path: None,
-            stable_path: false,
-        };
+        return None;
     }
-
-    let Some(bundle_root) = app_bundle_root_for_executable(exe_path) else {
-        return PtydTccAttribution {
-            mode: TccAttributionMode::BareExecutable,
-            bundle_id: None,
-            bundle_path: None,
-            stable_path: false,
-        };
-    };
-
-    if !verify_bundle_exec_not_symlink(exe_path) {
-        return PtydTccAttribution {
-            mode: TccAttributionMode::BareExecutable,
-            bundle_id: None,
-            bundle_path: None,
-            stable_path: false,
-        };
-    }
-
-    let Some(bundle_id) = read_bundle_identifier_nofollow(&bundle_root) else {
-        return PtydTccAttribution {
-            mode: TccAttributionMode::BareExecutable,
-            bundle_id: None,
-            bundle_path: None,
-            stable_path: false,
-        };
-    };
-
-    let stable_path = !is_versioned_release_path(&bundle_root);
-    PtydTccAttribution {
-        mode: TccAttributionMode::Bundle,
-        bundle_id: Some(bundle_id),
-        bundle_path: Some(bundle_root.to_string_lossy().into_owned()),
-        stable_path,
-    }
-}
-
-fn app_bundle_root_for_executable(exe_path: &Path) -> Option<PathBuf> {
     let macos_dir = exe_path.parent()?;
     if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
         return None;
@@ -123,68 +90,116 @@ fn app_bundle_root_for_executable(exe_path: &Path) -> Option<PathBuf> {
     if !bundle_name.ends_with(".app") || bundle_name == ".app" {
         return None;
     }
-    Some(bundle_root.to_path_buf())
-}
 
-fn is_versioned_release_path(path: &Path) -> bool {
-    path.components().any(|c| {
-        matches!(c, Component::Normal(seg) if seg.to_str() == Some("releases"))
-    })
-}
-
-fn verify_bundle_exec_not_symlink(exe_path: &Path) -> bool {
-    let Some(macos_dir) = exe_path.parent() else {
-        return false;
-    };
-    let Ok(macos_meta) = fs::symlink_metadata(macos_dir) else {
-        return false;
-    };
-    if macos_meta.file_type().is_symlink() || !macos_meta.is_dir() {
-        return false;
-    }
-    let Ok(exe_meta) = fs::symlink_metadata(exe_path) else {
-        return false;
-    };
-    !exe_meta.file_type().is_symlink() && exe_meta.is_file()
-}
-
-fn read_bundle_identifier_nofollow(bundle_root: &Path) -> Option<String> {
-    let bundle_meta = fs::symlink_metadata(bundle_root).ok()?;
-    if bundle_meta.file_type().is_symlink() || !bundle_meta.is_dir() {
-        return None;
-    }
-    let contents_dir = bundle_root.join("Contents");
-    let contents_meta = fs::symlink_metadata(&contents_dir).ok()?;
-    if contents_meta.file_type().is_symlink() || !contents_meta.is_dir() {
-        return None;
-    }
-    let plist_path = contents_dir.join("Info.plist");
-    let plist_meta = fs::symlink_metadata(&plist_path).ok()?;
-    if plist_meta.file_type().is_symlink() || !plist_meta.is_file() {
-        return None;
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true).custom_flags(libc::O_NOFOLLOW);
-    let file = opts.open(&plist_path).ok()?;
-    let mut raw = String::new();
-    file.take(MAX_INFO_PLIST_BYTES)
-        .read_to_string(&mut raw)
-        .ok()?;
-    let key_tag = "<key>CFBundleIdentifier</key>";
-    let after_key = raw.split_once(key_tag)?.1.trim_start();
-    let after_open = after_key.strip_prefix("<string>")?;
-    let id = after_open.split_once("</string>")?.0.trim();
-    if id.is_empty()
-        || id.len() > 128
-        || !id.contains('.')
-        || id.contains("..")
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    // Reject symlinks on the executable, bundle directories, and any enclosing `.app` chain
+    // (e.g. `OwO Mux.app/Contents/Helpers/OwO Pty.app`).
+    if !is_real_file(exe_path)
+        || !is_real_dir(macos_dir)
+        || !is_real_dir(contents_dir)
+        || !is_real_dir(bundle_root)
     {
         return None;
     }
-    Some(id.to_owned())
+    if let Some(helpers_dir) = bundle_root.parent() {
+        if helpers_dir.file_name().and_then(|n| n.to_str()) == Some("Helpers") {
+            let outer_contents = helpers_dir.parent()?;
+            let outer_app = outer_contents.parent()?;
+            if !is_real_dir(helpers_dir)
+                || !is_real_dir(outer_contents)
+                || !is_real_dir(outer_app)
+            {
+                return None;
+            }
+        }
+    }
+
+    let bundle_id = read_top_level_bundle_id(&contents_dir.join("Info.plist"))?;
+    let resolved_root = fs::canonicalize(bundle_root).unwrap_or_else(|_| bundle_root.to_path_buf());
+    let stable_path =
+        !is_versioned_release_path(bundle_root) && !is_versioned_release_path(&resolved_root);
+
+    Some(PtydTccAttribution {
+        mode: TccAttributionMode::Bundle,
+        bundle_id: Some(bundle_id),
+        bundle_path: Some(bundle_root.to_string_lossy().into_owned()),
+        stable_path,
+    })
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+fn is_real_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn is_versioned_release_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(seg) if seg.to_str() == Some("releases")))
+}
+
+fn read_top_level_bundle_id(plist_path: &Path) -> Option<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(plist_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_INFO_PLIST_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(MAX_INFO_PLIST_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_INFO_PLIST_BYTES {
+        return None;
+    }
+
+    // Track XML `<dict>` depth (skipping comments) so nested dicts cannot spoof CFBundleIdentifier.
+    let mut depth: usize = 0;
+    let mut rest = raw.as_str();
+    while !rest.is_empty() {
+        let lt = rest.find('<')?;
+        rest = &rest[lt..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let end = after_comment.find("-->")?;
+            rest = &after_comment[end + 3..];
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix("<dict>") {
+            depth = depth.saturating_add(1);
+            rest = after_open;
+        } else if let Some(after_close) = rest.strip_prefix("</dict>") {
+            depth = depth.saturating_sub(1);
+            rest = after_close;
+        } else if depth == 1 && rest.starts_with("<key>CFBundleIdentifier</key>") {
+            let after_key = &rest["<key>CFBundleIdentifier</key>".len()..];
+            let trimmed = after_key.trim_start();
+            let after_str = trimmed.strip_prefix("<string>")?;
+            let id = after_str.split_once("</string>")?.0.trim();
+            if id.is_empty()
+                || id.len() > 128
+                || !id.contains('.')
+                || id.ends_with('.')
+                || id.contains("..")
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                return None;
+            }
+            return Some(id.to_owned());
+        } else {
+            let gt = rest.find('>')?;
+            rest = &rest[gt + 1..];
+        }
+    }
+    None
 }
 
 pub use agent_profile::{

@@ -553,34 +553,12 @@ pub fn render_component_plist(
             "OWO_UPDATER_EXEC".to_owned(),
             resolved_bin.display().to_string(),
         );
-        let overrides = load_updater_env_overrides(&env.owo_home, &env.plist_dir)?;
-        for (k, v) in overrides {
-            if k == "PATH" {
-                let merged = dedup_absolute_path_entries(
-                    std::env::split_paths(&v)
-                        .chain(std::env::split_paths(
-                            env_vars.get("PATH").map_or("", String::as_str),
-                        )),
-                );
-                if !merged.is_empty() {
-                    env_vars.insert("PATH".to_owned(), merged);
-                }
-            } else if !matches!(k.as_str(), "OWO_HOME" | "OWO_CTL_SOCK" | "OWO_UPDATER_EXEC") {
-                env_vars.insert(k, v);
-            }
-        }
+        apply_updater_env_overrides(env, &mut env_vars)?;
     }
     for (k, v) in &manifest.launch_env {
         env_vars.insert(k.clone(), v.replace("${OWO_HOME}", &owo_home_raw));
     }
-    let mut env_xml = String::new();
-    for (k, v) in &env_vars {
-        env_xml.push_str(&format!(
-            "    <key>{}</key>\n    <string>{}</string>\n",
-            xml_escape(k),
-            xml_escape(v)
-        ));
-    }
+    let env_xml = render_env_vars_xml(&env_vars);
     let keep_alive = match manifest.launch_keep_alive {
         crate::doctor_backup::KeepAlivePolicy::Bool(true) => "<true/>".to_owned(),
         crate::doctor_backup::KeepAlivePolicy::Bool(false) => "<false/>".to_owned(),
@@ -1248,50 +1226,123 @@ fn bootout_and_remove_plist(
 }
 
 /// Resolves the canonical `owo` CLI path (`<owo_home>/global/releases/current/bin/owo`)
-/// used by `dev.owo.updater.check.plist`.
+/// used by `dev.owo.updater.check.plist`, falling back to legacy `releases/current/owo`
+/// only when `bin/owo` is absent and the legacy binary exists.
 #[must_use]
 pub fn resolve_canonical_owo_bin(owo_home: &Path) -> PathBuf {
-    owo_home
-        .join("global")
-        .join("releases")
-        .join("current")
-        .join("bin")
-        .join("owo")
+    let current = owo_home.join("global").join("releases").join("current");
+    let canonical = current.join("bin").join("owo");
+    if canonical.exists() {
+        return canonical;
+    }
+    let legacy = current.join("owo");
+    if legacy.exists() {
+        return legacy;
+    }
+    canonical
+}
+
+fn is_trusted_helper_entry(allow_root: bool, expected_uid: u32, uid: u32, mode: u32) -> bool {
+    (mode & 0o022) == 0 && (uid == expected_uid || (allow_root && uid == 0))
+}
+
+fn apply_updater_env_overrides(
+    env: &DaemonEnv,
+    env_vars: &mut BTreeMap<String, String>,
+) -> Result<(), RpcError> {
+    let overrides = load_updater_env_overrides(&env.owo_home, &env.plist_dir)?;
+    for (k, v) in overrides {
+        if k == "PATH" {
+            let merged = dedup_absolute_path_entries(
+                std::env::split_paths(&v).chain(std::env::split_paths(
+                    env_vars.get("PATH").map_or("", String::as_str),
+                )),
+            );
+            if !merged.is_empty() {
+                env_vars.insert("PATH".to_owned(), merged);
+            }
+        } else if !matches!(k.as_str(), "OWO_HOME" | "OWO_CTL_SOCK" | "OWO_UPDATER_EXEC") {
+            env_vars.insert(k, v);
+        }
+    }
+    Ok(())
+}
+
+fn render_env_vars_xml(env_vars: &BTreeMap<String, String>) -> String {
+    let mut env_xml = String::new();
+    for (k, v) in env_vars {
+        env_xml.push_str(&format!(
+            "    <key>{}</key>\n    <string>{}</string>\n",
+            xml_escape(k),
+            xml_escape(v)
+        ));
+    }
+    env_xml
 }
 
 /// Resolves an installed, symlink-free `OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd`
 /// executable from `roots.app_bundle_dirs` (fail-closed on traversal, symlinks, group/world-writable
-/// files, non-executable binaries, or missing/mismatched `CFBundleIdentifier`).
+/// bundle directories or files, setuid/setgid, untrusted UIDs, non-executable binaries, or
+/// missing/mismatched `CFBundleIdentifier`).
 #[must_use]
 pub fn resolve_ptyd_helper_bundle_bin(roots: &ManifestDiscoveryRoots) -> Option<PathBuf> {
+    let expected_uid = owo_ctl::transport::current_euid();
     for app_dir in &roots.app_bundle_dirs {
         if !app_dir.is_absolute() || reject_traversal(app_dir, "app_bundle_dir").is_err() {
             continue;
         }
+        let allow_root = app_dir == Path::new("/Applications");
         let mux_app = app_dir.join(MUX_APP_BUNDLE_NAME);
-        let pty_app = mux_app
-            .join("Contents")
-            .join("Helpers")
-            .join(PTY_HELPER_APP_NAME);
-        let info_plist = pty_app.join("Contents").join("Info.plist");
-        let exec_path = pty_app.join("Contents").join("MacOS").join("owo-ptyd");
+        let mux_contents = mux_app.join("Contents");
+        let helpers_dir = mux_contents.join("Helpers");
+        let pty_app = helpers_dir.join(PTY_HELPER_APP_NAME);
+        let pty_contents = pty_app.join("Contents");
+        let pty_macos = pty_contents.join("MacOS");
+        let info_plist = pty_contents.join("Info.plist");
+        let exec_path = pty_macos.join("owo-ptyd");
 
         if check_no_symlink_components_under(app_dir, &info_plist).is_err()
             || check_no_symlink_components_under(app_dir, &exec_path).is_err()
         {
             continue;
         }
-        let Ok(Some(exec_meta)) = check_not_symlink(&exec_path) else {
+        let dir_chain_ok = [
+            &mux_app,
+            &mux_contents,
+            &helpers_dir,
+            &pty_app,
+            &pty_contents,
+            &pty_macos,
+        ]
+        .into_iter()
+        .all(|dir| {
+            fs::symlink_metadata(dir).ok().is_some_and(|meta| {
+                !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                    && is_trusted_helper_entry(
+                        allow_root,
+                        expected_uid,
+                        meta.uid(),
+                        meta.permissions().mode() & 0o7777,
+                    )
+            })
+        });
+        if !dir_chain_ok {
+            continue;
+        }
+        let Ok(exec_file) = open_regular_nofollow(&exec_path) else {
             continue;
         };
-        let expected_uid = owo_ctl::transport::current_euid();
-        let allow_root = app_dir == Path::new("/Applications");
+        let Ok(exec_meta) = exec_file.metadata() else {
+            continue;
+        };
         let exec_uid = exec_meta.uid();
         let exec_mode = exec_meta.permissions().mode() & 0o7777;
+        let required_exec_bit = if exec_uid == expected_uid { 0o100 } else { 0o001 };
         if !exec_meta.is_file()
-            || (exec_mode & 0o100) == 0
-            || (exec_mode & 0o022) != 0
-            || (exec_uid != expected_uid && !(allow_root && exec_uid == 0))
+            || (exec_mode & 0o6000) != 0
+            || (exec_mode & required_exec_bit) == 0
+            || !is_trusted_helper_entry(allow_root, expected_uid, exec_uid, exec_mode)
         {
             continue;
         }
@@ -1301,10 +1352,12 @@ pub fn resolve_ptyd_helper_bundle_bin(roots: &ManifestDiscoveryRoots) -> Option<
         let Ok(plist_meta) = plist_file.metadata() else {
             continue;
         };
-        let plist_uid = plist_meta.uid();
-        if (plist_meta.permissions().mode() & 0o022) != 0
-            || (plist_uid != expected_uid && !(allow_root && plist_uid == 0))
-        {
+        if !is_trusted_helper_entry(
+            allow_root,
+            expected_uid,
+            plist_meta.uid(),
+            plist_meta.permissions().mode() & 0o7777,
+        ) {
             continue;
         }
         let mut raw_plist = String::new();
@@ -1345,31 +1398,8 @@ pub fn render_updater_check_plist(env: &DaemonEnv) -> Result<(PathBuf, String), 
         env.socket_path.display().to_string(),
     );
     env_vars.insert("PATH".to_owned(), env.path.clone());
-
-    let overrides = load_updater_env_overrides(&env.owo_home, &env.plist_dir)?;
-    for (k, v) in overrides {
-        if k == "PATH" {
-            let merged = dedup_absolute_path_entries(
-                std::env::split_paths(&v).chain(std::env::split_paths(
-                    env_vars.get("PATH").map_or("", String::as_str),
-                )),
-            );
-            if !merged.is_empty() {
-                env_vars.insert("PATH".to_owned(), merged);
-            }
-        } else if !matches!(k.as_str(), "OWO_HOME" | "OWO_CTL_SOCK" | "OWO_UPDATER_EXEC") {
-            env_vars.insert(k, v);
-        }
-    }
-
-    let mut env_xml = String::new();
-    for (k, v) in &env_vars {
-        env_xml.push_str(&format!(
-            "    <key>{}</key>\n    <string>{}</string>\n",
-            xml_escape(k),
-            xml_escape(v)
-        ));
-    }
+    apply_updater_env_overrides(env, &mut env_vars)?;
+    let env_xml = render_env_vars_xml(&env_vars);
 
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1845,9 +1875,12 @@ pub fn check_launch_agents_full(
                     }
                     let repair_res = runner.check_host_write(&env.plist_dir).and_then(|()| {
                         if !content_current {
-                            if label == PTYD_LAUNCHD_LABEL && !bin_changed {
-                                // Never boot out a live `owo-ptyd` (killing active terminal sessions)
-                                // for non-binary metadata refreshes; update disk at 0600 cleanly.
+                            if label == PTYD_LAUNCHD_LABEL {
+                                // Never boot out a live `owo-ptyd` inside `owo doctor --fix`
+                                // (which would kill active terminal sessions and could terminate
+                                // `owo doctor --fix` itself if invoked from inside OwO Mux);
+                                // update disk atomically at 0600 so the next idle reload or
+                                // explicit `owo daemon install` activates the updated plist.
                                 write_atomic_0600_external(path, xml.as_bytes(), "plist")
                             } else {
                                 let mut cmds = Vec::new();
@@ -1863,9 +1896,16 @@ pub fn check_launch_agents_full(
                             status: "fixed".to_owned(),
                             target: target_str,
                             message: if !content_current {
-                                if label == PTYD_LAUNCHD_LABEL && !bin_changed {
-                                    "updated dev.owo.ptyd plist at 0600 (kept live PTY sessions running)"
-                                        .to_owned()
+                                if label == PTYD_LAUNCHD_LABEL {
+                                    if bin_changed {
+                                        format!(
+                                            "updated dev.owo.ptyd plist at 0600 to '{}' (kept live PTY sessions running; run `owo daemon install` from outside Mux or restart when idle to activate)",
+                                            bin_path.display()
+                                        )
+                                    } else {
+                                        "updated dev.owo.ptyd plist at 0600 (kept live PTY sessions running)"
+                                            .to_owned()
+                                    }
                                 } else {
                                     "re-rendered stale LaunchAgent plist at 0600 and reloaded"
                                         .to_owned()

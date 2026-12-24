@@ -23,6 +23,10 @@ BINARY_APPS = {
     'owo-macrosd': 'OwO Macros.app',
     'owo-printd': 'OwO Print.app',
 }
+# Nested helper `.app` bundles hosted inside a parent OwO `.app` (never launched via `/usr/bin/open`).
+HELPER_APPS = {
+    'owo-ptyd': 'OwO Mux.app/Contents/Helpers/OwO Pty.app',
+}
 PRODUCT_REPOS = {
     'core': 'OwO-Workshop/owo-core.git',
     'speak': 'OwO-Workshop/owo-speak.git',
@@ -534,8 +538,9 @@ def running(root, services, app_dirs=None):
                 allowed.add(f'{BINARY_APPS[binary]}/Contents/MacOS/{binary}')
             if cand in allowed:
                 relative = cand
-        elif binary in BINARY_APPS:
-            expected_rel = f'{BINARY_APPS[binary]}/Contents/MacOS/{binary}'
+        elif binary in BINARY_APPS or binary in HELPER_APPS:
+            app_rel = BINARY_APPS.get(binary) or HELPER_APPS[binary]
+            expected_rel = f'{app_rel}/Contents/MacOS/{binary}'
             for raw_dir, res_dir in resolved_app_dirs:
                 for base in (raw_dir, res_dir):
                     if base in norm_exe.parents:
@@ -581,6 +586,8 @@ def app_bundle(exe):
     if sys.platform != 'darwin':
         return None
     path = Path(exe)
+    if path.name in HELPER_APPS:
+        return None
     if (len(path.parents) >= 3 and path.parent.name == 'MacOS'
             and path.parents[1].name == 'Contents'
             and path.parents[2].suffix == '.app'):

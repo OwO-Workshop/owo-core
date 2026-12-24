@@ -96,6 +96,10 @@ esac
             )
             self.assertEqual(check_data['ProgramArguments'][1:], ['updater', 'check'])
             self.assertEqual(check_data['AssociatedBundleIdentifiers'], ['dev.owo.mux'])
+            env_vars = check_data['EnvironmentVariables']
+            self.assertEqual(env_vars['OWO_HOME'], str((home / '.owo').resolve()))
+            self.assertEqual(env_vars['OWO_CTL_SOCK'], str((home / '.owo').resolve() / 'global/run/owod.sock'))
+            self.assertIn(str((home / '.owo').resolve() / 'global/releases/current/bin'), env_vars['PATH'].split(':'))
 
 
 if __name__ == '__main__':

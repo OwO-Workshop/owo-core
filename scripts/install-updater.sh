@@ -29,14 +29,18 @@ current = root / 'current'
 
 
 def _build_env():
-    env = {k: os.environ[k] for k in ('OWO_HOME', 'OWO_CTL_SOCK', 'OWO_DEV_CERT', 'OWO_CODESIGN_IDENTITY', 'CARGO_HOME', 'RUSTUP_HOME') if os.environ.get(k)}
+    env = {k: os.environ[k] for k in ('OWO_DEV_CERT', 'OWO_CODESIGN_IDENTITY', 'CARGO_HOME', 'RUSTUP_HOME') if os.environ.get(k)}
+    env['OWO_HOME'] = str(owo_home)
+    env['OWO_CTL_SOCK'] = os.environ.get('OWO_CTL_SOCK') or str(global_dir / 'run' / 'owod.sock')
     if os.environ.get('OWO_CODESIGN_IDENTITY') or os.environ.get('OWO_DEV_CERT'):
         env['OWO_CODESIGN_IDENTITY'] = (
             os.environ.get('OWO_CODESIGN_IDENTITY')
             or os.environ.get('OWO_DEV_CERT')
         )
-    # Preserve absolute developer tool directories but never persist a relative PATH.
+    # Preserve absolute developer tool directories and canonical releases/current/bin,
+    # never persisting a relative PATH.
     env['PATH'] = os.pathsep.join(dict.fromkeys([
+        str(current / 'bin'),
         str(home / '.cargo/bin'),
         *(p for p in os.get_exec_path() if os.path.isabs(p)),
         '/usr/bin', '/bin', '/usr/sbin', '/sbin',

@@ -2220,7 +2220,8 @@ fn ptyd_launch_agent_uses_stable_nested_helper_bundle_and_fails_closed_on_tamper
     assert!(ptyd_xml.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
     assert!(ptyd_xml.contains(&format!("<string>{MUX_BUNDLE_ID}</string>")));
 
-    // 3. Doctor detects legacy bare libexec/owo-ptyd drift and --fix migrates + reloads to OwO Pty.app.
+    // 3. Doctor detects legacy bare libexec/owo-ptyd drift and --fix migrates on disk at 0600
+    //    WITHOUT booting out live dev.owo.ptyd sessions (protecting active terminals / doctor itself).
     let stale_bare_xml = ptyd_xml.replace(
         &helper_exec.display().to_string(),
         &prefix.join("libexec/owo-ptyd").display().to_string(),
@@ -2236,30 +2237,73 @@ fn ptyd_launch_agent_uses_stable_nested_helper_bundle_and_fails_closed_on_tamper
     );
     let mut fix_runner = FakeLaunchctl::new(Vec::new());
     let fixed = check_launch_agents_full(&env, &roots, true, &mut fix_runner, false);
-    assert_eq!(
-        find_check(&fixed, "launchd.dev.owo.ptyd.plist").map(|c| c.status.as_str()),
-        Some("fixed")
-    );
+    let fixed_ptyd = find_check(&fixed, "launchd.dev.owo.ptyd.plist")
+        .ok_or("missing ptyd fix check")?;
+    assert_eq!(fixed_ptyd.status, "fixed");
+    assert!(fixed_ptyd.message.contains("kept live PTY sessions running"));
     assert!(
         fix_runner
             .calls
             .iter()
-            .any(|call| call.iter().any(|arg| arg.contains(PTYD_LAUNCHD_LABEL))),
-        "binary migration to OwO Pty.app must reload dev.owo.ptyd: {:?}",
+            .all(|call| !call.iter().any(|arg| arg.contains(PTYD_LAUNCHD_LABEL))),
+        "doctor --fix must NEVER boot out live dev.owo.ptyd sessions during binary migration: {:?}",
         fix_runner.calls
     );
     assert!(fs::read_to_string(&ptyd_plist_path)?.contains(&helper_exec.display().to_string()));
 
-    // 4. Fail-closed checks: wrong CFBundleIdentifier, group-writable exec, non-exec, symlinked
-    //    Info.plist, and symlinked helper binary are all rejected.
+    // 4. Fail-closed checks: wrong CFBundleIdentifier, group-writable exec/plist/intermediate dirs,
+    //    setuid exec, non-exec, symlinked Info.plist, symlinked helper binary, relative/traversal
+    //    app_bundle_dirs, and multi-root fallback ([bad, good]).
     let bad_id_apps = tmp.path().join("BadIdApps");
     create_fake_ptyd_helper_bundle(&bad_id_apps, "com.evil.ptyd", 0o755)?;
-    roots.app_bundle_dirs = vec![bad_id_apps];
+    roots.app_bundle_dirs = vec![bad_id_apps.clone()];
     assert_eq!(resolve_ptyd_helper_bundle_bin(&roots), None);
 
     let gw_apps = tmp.path().join("GroupWritableApps");
     create_fake_ptyd_helper_bundle(&gw_apps, PTY_HELPER_BUNDLE_ID, 0o775)?;
     roots.app_bundle_dirs = vec![gw_apps];
+    assert_eq!(resolve_ptyd_helper_bundle_bin(&roots), None);
+
+    let gw_plist_apps = tmp.path().join("GroupWritablePlistApps");
+    create_fake_ptyd_helper_bundle(&gw_plist_apps, PTY_HELPER_BUNDLE_ID, 0o755)?;
+    fs::set_permissions(
+        gw_plist_apps
+            .join(MUX_APP_BUNDLE_NAME)
+            .join("Contents/Helpers")
+            .join(PTY_HELPER_APP_NAME)
+            .join("Contents/Info.plist"),
+        fs::Permissions::from_mode(0o664),
+    )?;
+    roots.app_bundle_dirs = vec![gw_plist_apps];
+    assert_eq!(resolve_ptyd_helper_bundle_bin(&roots), None);
+
+    let gw_helpers_apps = tmp.path().join("GroupWritableHelpersDirApps");
+    create_fake_ptyd_helper_bundle(&gw_helpers_apps, PTY_HELPER_BUNDLE_ID, 0o755)?;
+    fs::set_permissions(
+        gw_helpers_apps
+            .join(MUX_APP_BUNDLE_NAME)
+            .join("Contents/Helpers"),
+        fs::Permissions::from_mode(0o775),
+    )?;
+    roots.app_bundle_dirs = vec![gw_helpers_apps];
+    assert_eq!(resolve_ptyd_helper_bundle_bin(&roots), None);
+
+    let gw_macos_apps = tmp.path().join("GroupWritableMacOSDirApps");
+    create_fake_ptyd_helper_bundle(&gw_macos_apps, PTY_HELPER_BUNDLE_ID, 0o755)?;
+    fs::set_permissions(
+        gw_macos_apps
+            .join(MUX_APP_BUNDLE_NAME)
+            .join("Contents/Helpers")
+            .join(PTY_HELPER_APP_NAME)
+            .join("Contents/MacOS"),
+        fs::Permissions::from_mode(0o775),
+    )?;
+    roots.app_bundle_dirs = vec![gw_macos_apps];
+    assert_eq!(resolve_ptyd_helper_bundle_bin(&roots), None);
+
+    let setuid_apps = tmp.path().join("SetuidApps");
+    create_fake_ptyd_helper_bundle(&setuid_apps, PTY_HELPER_BUNDLE_ID, 0o4755)?;
+    roots.app_bundle_dirs = vec![setuid_apps];
     assert_eq!(resolve_ptyd_helper_bundle_bin(&roots), None);
 
     let noexec_apps = tmp.path().join("NonExecApps");
@@ -2287,6 +2331,18 @@ fn ptyd_launch_agent_uses_stable_nested_helper_bundle_and_fails_closed_on_tamper
     symlink(&sym_exec, &sym_bin)?;
     roots.app_bundle_dirs = vec![sym_bin_apps];
     assert_eq!(resolve_ptyd_helper_bundle_bin(&roots), None);
+
+    // Relative/traversal roots are skipped while a later valid root still succeeds.
+    roots.app_bundle_dirs = vec![
+        PathBuf::from("relative/Applications"),
+        tmp.path().join("../traversal"),
+        bad_id_apps,
+        apps_dir,
+    ];
+    assert_eq!(
+        resolve_ptyd_helper_bundle_bin(&roots).as_deref(),
+        Some(helper_exec.as_path())
+    );
 
     Ok(())
 }
@@ -2411,7 +2467,55 @@ fn updater_check_plist_repairs_legacy_current_owo_and_stamps_associated_bundle_i
         Some("ok")
     );
 
-    // 4. Symlinked dev.owo.updater.check.plist fails closed.
+    // 4. ProgramArguments args drift and missing StartCalendarInterval are caught by doctor.
+    let bad_args_check = canonical_check_xml.replace("<string>check</string>", "<string>status</string>");
+    fs::write(&check_plist_path, &bad_args_check)?;
+    let args_checks = check_launch_agents_full(&env, &roots, false, &mut ok_runner, false);
+    assert!(find_check(&args_checks, "launchd.dev.owo.updater.check.plist")
+        .is_some_and(|c| c.status == "failed" && c.message.contains("ProgramArguments drifted")));
+
+    let no_cal_check = canonical_check_xml.replace("<key>StartCalendarInterval</key>", "<key>OldInterval</key>");
+    fs::write(&check_plist_path, &no_cal_check)?;
+    let cal_checks = check_launch_agents_full(&env, &roots, false, &mut ok_runner, false);
+    assert!(find_check(&cal_checks, "launchd.dev.owo.updater.check.plist")
+        .is_some_and(|c| c.status == "failed" && c.message.contains("StartCalendarInterval")));
+
+    // 5. DaemonAction::Install re-renders stale dev.owo.updater.check.plist (merging updater-env.json
+    //    while dropping OWO_UPDATER_EXEC and preserving signing vars).
+    write_json_0600(
+        &owo_home.join("global").join(UPDATER_ENV_FILENAME),
+        &json!({
+            "OWO_CODESIGN_IDENTITY": "Developer ID Application: OwO Test (TEAM999999)",
+            "OWO_UPDATER_EXEC": "/tmp/should-be-dropped",
+            "PATH": "/tmp/custom-cargo/bin:/usr/bin"
+        }),
+    )?;
+    fs::write(&check_plist_path, &stale_check)?;
+    let mut install_runner = FakeLaunchctl::new(Vec::new());
+    let _ = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut install_runner,
+    )?;
+    let installed_check = fs::read_to_string(&check_plist_path)?;
+    assert!(installed_check.contains(&format!("<string>{}</string>", canon_owo.display())));
+    assert!(installed_check.contains("Developer ID Application: OwO Test (TEAM999999)"));
+    assert!(!installed_check.contains("OWO_UPDATER_EXEC"));
+    assert!(installed_check.contains("/tmp/custom-cargo/bin"));
+
+    // 6. Legacy flat release (only releases/current/owo, no bin/owo) falls back to current/owo.
+    let flat_home = tmp.path().join("flat-home");
+    setup_owo_home(&flat_home)?;
+    let flat_rel = flat_home.join("global/releases/legacy-rev");
+    write_exec_script(&flat_rel.join("owo"), "#!/bin/sh\nexit 0\n")?;
+    symlink("legacy-rev", flat_home.join("global/releases/current"))?;
+    assert_eq!(
+        resolve_canonical_owo_bin(&flat_home),
+        flat_home.join("global/releases/current/owo")
+    );
+
+    // 7. Symlinked dev.owo.updater.check.plist fails closed in both doctor and daemon install.
     let decoy = tmp.path().join("decoy-check.plist");
     fs::write(&decoy, &canonical_check_xml)?;
     fs::remove_file(&check_plist_path)?;
@@ -2421,6 +2525,13 @@ fn updater_check_plist_repairs_legacy_current_owo_and_stamps_associated_bundle_i
         find_check(&sym_checks, "launchd.dev.owo.updater.check.plist").map(|c| c.status.as_str()),
         Some("failed")
     );
+    assert!(execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: true },
+        &env,
+        &roots,
+        &mut ok_runner,
+    )
+    .is_err());
 
     Ok(())
 }
