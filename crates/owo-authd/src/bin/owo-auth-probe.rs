@@ -128,7 +128,19 @@ fn workspace_in_dir(
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis() as u64;
-    let in_git_repo = cwd.ancestors().any(|dir| dir.join(".git").exists());
+    let mut in_git_repo = false;
+    for dir in cwd.ancestors() {
+        match std::fs::symlink_metadata(dir.join(".git")) {
+            Ok(_) => {
+                in_git_repo = true;
+                break;
+            }
+            Err(err) if owo_ctl::is_permission_denied_io_error(&err) => {
+                return Err(format!("Operation not permitted: {err}"));
+            }
+            Err(_) => {}
+        }
+    }
     let issues = if enabled(AuthProvider::Gh) && in_git_repo {
         let output = executor.run_probe(
             "gh",
@@ -154,6 +166,8 @@ fn workspace_in_dir(
                     }
                     rows
                 })
+        } else if owo_ctl::is_permission_denied_message(&output.stderr) {
+            return Err("Operation not permitted".to_owned());
         } else {
             None
         }

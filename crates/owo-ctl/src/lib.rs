@@ -25,6 +25,7 @@ pub mod session_presets;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod stream;
+pub mod tcc_gate;
 pub mod transport;
 pub mod version;
 
@@ -173,6 +174,11 @@ pub use stream::{
     ShmSeqlockHeader, StreamFdKind, StreamTransport, decode_inband_frame, encode_inband_frame,
     parse_wire_header, read_inband_frame, recv_stream_fd, send_stream_fd, set_fd_cloexec,
     verify_fd_kind, write_inband_frame,
+};
+pub use tcc_gate::{
+    TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate, TccScopePermission,
+    aggregate_scope_permission, is_permission_denied_io_error, is_permission_denied_message,
+    normalize_lexical_path,
 };
 pub use transport::{
     CtlUnixListener, DEFAULT_LOCK_NAME, DEFAULT_SOCKET_NAME, ServiceInstanceLock, connect_verified,

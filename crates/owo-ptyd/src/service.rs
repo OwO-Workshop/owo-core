@@ -2,7 +2,7 @@
 //! and independent LaunchAgent `owod.sock` reconnect loop (`CHARTER.md` §§3, 10.2, 10.5).
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -16,11 +16,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    is_valid_host_id, parse_hub_draining_reconnect_ms, read_frame, recv_stream_fd, set_fd_cloexec,
-    wait_ready, write_frame, AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock,
-    CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventSpec, HelloParams,
-    PeerRole, PollInterest, ProductDaemonRunner, RegisterParams, Reversibility, RiskTier,
-    RunnerExit, SessionExit, StreamFdKind, SummaryState, UptimeClock, FEATURE_SCM_RIGHTS,
+    aggregate_scope_permission, is_valid_host_id, parse_hub_draining_reconnect_ms, read_frame,
+    recv_stream_fd, set_fd_cloexec, wait_ready, write_frame, AbilityManifest, ArtifactRef,
+    BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError, Envelope, ErrorCode,
+    ErrorObject, EventSpec, HelloParams, PeerRole, PollInterest, ProductDaemonRunner,
+    RegisterParams, Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind, SummaryState,
+    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, FEATURE_SCM_RIGHTS,
     MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION,
     RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
@@ -1443,6 +1444,7 @@ pub struct PtydService {
     log_tx: SyncSender<PtyLogChunk>,
     log_rx: Arc<Mutex<Receiver<PtyLogChunk>>>,
     has_custom_workspace_resolver: bool,
+    tcc_gate: TccScopeGate,
 }
 
 impl PtydService {
@@ -1510,7 +1512,126 @@ impl PtydService {
             log_tx,
             log_rx: Arc::new(Mutex::new(log_rx)),
             has_custom_workspace_resolver: false,
+            tcc_gate: TccScopeGate::new(),
         })
+    }
+
+    /// Returns a read-only reference to the per-scope macOS TCC circuit breaker.
+    #[must_use]
+    pub fn tcc_gate(&self) -> &TccScopeGate {
+        &self.tcc_gate
+    }
+
+    /// Returns a mutable reference to the per-scope macOS TCC circuit breaker.
+    pub fn tcc_gate_mut(&mut self) -> &mut TccScopeGate {
+        &mut self.tcc_gate
+    }
+
+    /// Synchronizes `ptyd`'s [`TccScopeGate`] from an `auth:permissions.local` `StateTable` payload.
+    /// Requires `dev.owo.ptyd` affirmatively audited with `dr_stable == true` and zero unstable
+    /// Mux/bare-daemon DR rows.
+    pub fn sync_tcc_from_permissions_payload(&mut self, payload: &Map<String, Value>) {
+        let mut any_unstable = payload
+            .get("bare_daemon_warnings")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let mut own_verified_stable = false;
+        let mut scopes: BTreeMap<TccProtectedFolder, (TccScopePermission, bool)> = BTreeMap::new();
+
+        if let Some(items) = payload.get("items").and_then(Value::as_array) {
+            for obj in items.iter().filter_map(Value::as_object) {
+                let bid = obj
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = obj
+                    .get("id")
+                    .or_else(|| obj.get("permission"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let dr_stable = obj.get("dr_stable").and_then(Value::as_bool);
+                let has_fp = obj
+                    .get("dr_fingerprint")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let is_unstable =
+                    dr_stable == Some(false) && (has_fp || id == "code_signing");
+                if is_unstable
+                    && matches!(
+                        bid,
+                        "dev.owo.ptyd"
+                            | "dev.owo.mux"
+                            | "dev.owo.authd"
+                            | "dev.owo.auth-probe"
+                            | "dev.owo.owod"
+                            | "dev.owo.buddyd"
+                            | "dev.owo.hw-broker"
+                            | "dev.owo.stats"
+                            | "dev.owo.ssh-bridge"
+                            | "dev.owo.updater"
+                    )
+                {
+                    any_unstable = true;
+                }
+                if bid == "dev.owo.ptyd" && dr_stable == Some(true) {
+                    own_verified_stable = true;
+                }
+                if matches!(bid, "dev.owo.ptyd" | "dev.owo.mux" | "dev.owo.authd") {
+                    if let Some(folder) = TccProtectedFolder::from_permission_slug(id) {
+                        let status = obj
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let latched = status != "granted"
+                            && (obj.get("latched").and_then(Value::as_bool).unwrap_or(false)
+                                || matches!(status, "latched" | "paused"));
+                        let perm = TccScopePermission::parse_status(status);
+                        let next =
+                            aggregate_scope_permission(scopes.get(&folder).copied(), perm, latched);
+                        scopes.insert(folder, next);
+                    }
+                }
+            }
+        }
+
+        for arr_key in ["latched_folders", "paused_scopes"] {
+            if let Some(entries) = payload.get(arr_key).and_then(Value::as_array) {
+                for entry in entries {
+                    let slug = match entry {
+                        Value::String(s) => s.as_str(),
+                        Value::Object(m) => m
+                            .get("permission")
+                            .or_else(|| m.get("id"))
+                            .or_else(|| m.get("folder"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                        _ => "",
+                    };
+                    if let Some(folder) = TccProtectedFolder::from_permission_slug(slug) {
+                        let next = aggregate_scope_permission(
+                            scopes.get(&folder).copied(),
+                            TccScopePermission::Unknown,
+                            true,
+                        );
+                        scopes.insert(folder, next);
+                    }
+                }
+            }
+        }
+
+        let dr_ok = !any_unstable && own_verified_stable;
+        self.tcc_gate.apply_permission_snapshot(dr_ok, &scopes);
+        // When permissions.local reports an explicit Granted (not latched) under healthy DR,
+        // release any prior local EPERM latch for that folder so artifact scans resume cleanly.
+        if dr_ok {
+            for (&folder, &(perm, latched)) in &scopes {
+                if perm == TccScopePermission::Granted && !latched {
+                    let _ = self.tcc_gate.unlock_scope(folder);
+                    self.tcc_gate
+                        .set_scope_permission(folder, TccScopePermission::Granted);
+                }
+            }
+        }
     }
 
     /// Replaces the late [`WorkspaceResolver`] used when `session_create` receives a
@@ -3769,30 +3890,61 @@ impl PtydService {
                     session_id: Option<String>,
                 }
                 let args: List = parse_args(val, action)?;
-                let files = if let Some(ref id) = args.session_id {
+                let scan = if let Some(ref id) = args.session_id {
                     self.drain_pty_telemetry();
                     let mut record = self
                         .store
                         .get_session(id)?
                         .ok_or_else(|| PtydError::NotFound("Unknown PTY session".into()))?;
                     self.sync_live_cwd_for_session(&mut record);
-                    let home = &self.config.artifact_home;
+                    let home = self.config.artifact_home.clone();
                     let cwd = self
                         .spawn_configs
                         .get(&record.session_id)
                         .and_then(|cfg| cfg.cwd.clone())
                         .or_else(|| record.cwd.map(PathBuf::from).filter(|p| p.is_absolute()));
                     match cwd.filter(|_| record.host_id == RESERVED_HOST_LOCAL) {
-                        Some(dir) => {
-                            crate::artifacts::scan_session_artifacts(id, &dir, Some(home), 25)
-                        }
-                        None => crate::artifacts::session_history(home, id),
+                        Some(dir) => crate::artifacts::scan_session_artifacts_gated(
+                            id,
+                            &dir,
+                            Some(&home),
+                            25,
+                            &mut self.tcc_gate,
+                        ),
+                        None => crate::artifacts::session_history_gated(
+                            &home,
+                            id,
+                            &mut self.tcc_gate,
+                        ),
                     }
                 } else {
-                    let home = &self.config.artifact_home;
-                    crate::artifacts::scan_artifacts_dir(&home.join("artifacts"), 25)
+                    let dir = self.config.artifact_home.join("artifacts");
+                    crate::artifacts::scan_artifacts_dir_gated(&dir, 25, &mut self.tcc_gate)
                 };
-                to_map(&json!({"session_id":args.session_id,"files":files}))
+                let mut payload = json!({"session_id": args.session_id, "files": scan.files});
+                if scan.tcc_paused {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("tcc_paused".into(), Value::Bool(true));
+                        if let Some(folder) = scan.paused_folder {
+                            if let Some(slug) = folder.permission_slug() {
+                                obj.insert("tcc_folder".into(), Value::String(slug.to_owned()));
+                            }
+                            if let Some(label) = folder.display_name() {
+                                obj.insert(
+                                    "tcc_folder_label".into(),
+                                    Value::String(label.to_owned()),
+                                );
+                            }
+                        }
+                        if let Some(reason) = scan.paused_reason {
+                            obj.insert(
+                                "tcc_reason".into(),
+                                Value::String(reason.as_str().to_owned()),
+                            );
+                        }
+                    }
+                }
+                to_map(&payload)
             }
             "artifact_open" => {
                 #[derive(Deserialize)]
@@ -4635,11 +4787,11 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
     let exit = runner.run(
         &shutdown,
         || match connect_and_register(&socket_path, &service) {
-            Ok(stream) => {
+            Ok(session) => {
                 last_logged_err = None;
                 connected.store(true, Ordering::Release);
                 registrations.fetch_add(1, Ordering::AcqRel);
-                Ok(stream)
+                Ok(session)
             }
             Err(err) => {
                 connected.store(false, Ordering::Release);
@@ -4654,8 +4806,8 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
                 Err(err)
             }
         },
-        |mut stream| {
-            let outcome = serve_control_loop(&mut stream, &service, &log_rx, &shutdown);
+        |(mut stream, buffered)| {
+            let outcome = serve_control_loop(&mut stream, buffered, &service, &log_rx, &shutdown);
             connected.store(false, Ordering::Release);
             drop(stream);
             if let Ok(mut guard) = service.lock() {
@@ -4683,7 +4835,7 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
 fn connect_and_register(
     socket_path: &Path,
     service: &Arc<Mutex<PtydService>>,
-) -> Result<UnixStream, CtlError> {
+) -> Result<(UnixStream, VecDeque<Envelope>), CtlError> {
     // Pre-build `hello` and `service.register` payloads BEFORE `connect(2)` so the mandatory
     // frame #1 `hello` hits the kernel socket buffer immediately on connect.
     let hello = HelloParams {
@@ -4735,27 +4887,53 @@ fn connect_and_register(
             catalog.import_legacy(entries).map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
         }
     }
-    let _ = client.call("service.register", reg_map)?;
-
-    // Publish initial immutable `StateTable` projections immediately upon registration / re-attach.
-    if let Ok(mut guard) = service.lock() {
-        if let Ok((summary_state, payload)) = guard.build_state_projection() {
-            publish_state_call(&mut client, STATE_KEY_OVERVIEW, summary_state, payload);
-        }
-        if let Ok((summary_state, payload)) = guard.build_telemetry_projection() {
-            publish_state_call(&mut client, STATE_KEY_TELEMETRY, summary_state, payload);
-        }
-        if guard.should_publish_usage() {
-            if let Ok((summary_state, payload)) = guard.build_usage_projection() {
-                publish_state_call(&mut client, STATE_KEY_USAGE, summary_state, payload);
+    // Subscribe to `auth:permissions.local` BEFORE `service.register` so no inbound
+    // `service.call` or `stream.open` can race with the watch round-trip; buffer any
+    // interleaved `state.delta` frames arriving during `service.register` for the control loop.
+    let mut buffered = Vec::new();
+    let mut watch_params = Map::new();
+    watch_params.insert("service_id".into(), json!("auth"));
+    watch_params.insert("key".into(), json!("permissions.local"));
+    if let Ok(watch_res) = client.call_buffering("state.watch", watch_params, &mut buffered) {
+        if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
+            for entry in entries {
+                if entry.get("service_id").and_then(Value::as_str) == Some("auth")
+                    && entry.get("key").and_then(Value::as_str) == Some("permissions.local")
+                {
+                    if let Some(payload) = entry.get("payload").and_then(Value::as_object) {
+                        if let Ok(mut guard) = service.lock() {
+                            guard.sync_tcc_from_permissions_payload(payload);
+                        }
+                    }
+                }
             }
         }
     }
 
-    let stream = client.into_inner();
+    let _ = client.call_buffering("service.register", reg_map, &mut buffered)?;
+
+    let mut stream = client.into_inner();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    Ok(stream)
+
+    // Publish initial immutable `StateTable` projections via one-way `Notify` frames so we never
+    // run a blocking `client.call` read loop after `service.register` (which could drop an
+    // interleaved inbound `service.call` or desynchronize `stream.open` SCM_RIGHTS delivery).
+    if let Ok(mut guard) = service.lock() {
+        if let Ok((summary_state, payload)) = guard.build_state_projection() {
+            write_state_publish_notify(&mut stream, STATE_KEY_OVERVIEW, summary_state, payload);
+        }
+        if let Ok((summary_state, payload)) = guard.build_telemetry_projection() {
+            write_state_publish_notify(&mut stream, STATE_KEY_TELEMETRY, summary_state, payload);
+        }
+        if guard.should_publish_usage() {
+            if let Ok((summary_state, payload)) = guard.build_usage_projection() {
+                write_state_publish_notify(&mut stream, STATE_KEY_USAGE, summary_state, payload);
+            }
+        }
+    }
+
+    Ok((stream, VecDeque::from(buffered)))
 }
 
 /// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`,
@@ -4763,6 +4941,7 @@ fn connect_and_register(
 /// live PTYs on disconnect, while draining queued semantic PTY events and `stream.close` notices.
 fn serve_control_loop(
     stream: &mut UnixStream,
+    mut buffered: VecDeque<Envelope>,
     service: &Arc<Mutex<PtydService>>,
     log_rx: &Arc<Mutex<Receiver<PtyLogChunk>>>,
     shutdown: &AtomicBool,
@@ -4788,29 +4967,35 @@ fn serve_control_loop(
                 publish_telemetry_bundle_notify(stream, service);
             }
         }
-        match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
-            Ok(ready) if ready.readable || ready.hangup => {}
-            Ok(_) => {
-                if let Ok(mut guard) = service.lock() {
-                    if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), true) {
-                        eprintln!("owo-ptyd: failed to flush debounced dirty session sizes: {err}");
+        let env = if let Some(frame) = buffered.pop_front() {
+            frame
+        } else {
+            match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
+                Ok(ready) if ready.readable || ready.hangup => {}
+                Ok(_) => {
+                    if let Ok(mut guard) = service.lock() {
+                        if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), true) {
+                            eprintln!(
+                                "owo-ptyd: failed to flush debounced dirty session sizes: {err}"
+                            );
+                        }
                     }
+                    continue;
                 }
-                continue;
+                Err(err) => {
+                    return if err.is_peer_closed() {
+                        SessionExit::Disconnected
+                    } else {
+                        SessionExit::Error(err)
+                    };
+                }
             }
-            Err(err) => {
-                return if err.is_peer_closed() {
-                    SessionExit::Disconnected
-                } else {
-                    SessionExit::Error(err)
-                };
-            }
-        }
 
-        let env = match read_frame(stream, MAX_FRAME_BYTES) {
-            Ok(frame) => frame,
-            Err(err) if err.is_peer_closed() => return SessionExit::Disconnected,
-            Err(err) => return SessionExit::Error(err),
+            match read_frame(stream, MAX_FRAME_BYTES) {
+                Ok(frame) => frame,
+                Err(err) if err.is_peer_closed() => return SessionExit::Disconnected,
+                Err(err) => return SessionExit::Error(err),
+            }
         };
 
         match env {
@@ -4827,6 +5012,21 @@ fn serve_control_loop(
             Envelope::Notify { method, .. } if method == "lifecycle.quit" => {
                 shutdown.store(true, Ordering::Release);
                 return SessionExit::Shutdown;
+            }
+            Envelope::Notify { method, params, .. } if method == "state.delta" => {
+                if params.get("service_id").and_then(Value::as_str) == Some("auth")
+                    && params.get("key").and_then(Value::as_str) == Some("permissions.local")
+                {
+                    if let Ok(mut guard) = service.lock() {
+                        if params.get("removed") == Some(&Value::Bool(true)) {
+                            guard.tcc_gate_mut().set_dr_stable(false);
+                        } else if let Some(payload) =
+                            params.get("payload").and_then(Value::as_object)
+                        {
+                            guard.sync_tcc_from_permissions_payload(payload);
+                        }
+                    }
+                }
             }
             Envelope::Notify { method, params, .. } if method == "stream.open" => {
                 let Some(expected_stream_id) = params
@@ -5122,18 +5322,6 @@ fn state_publish_params(
     );
     params.insert("payload".into(), Value::Object(payload));
     params
-}
-
-fn publish_state_call(
-    client: &mut CtlClient<UnixStream>,
-    key: &str,
-    summary_state: SummaryState,
-    payload: Map<String, Value>,
-) {
-    let _ = client.call(
-        "state.publish",
-        state_publish_params(key, summary_state, payload),
-    );
 }
 
 fn write_state_publish_notify(
