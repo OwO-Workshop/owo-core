@@ -2,24 +2,28 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use owo_buddyd::{
     BUDDY_SERVICE_ID, BrainKind, BuddyError, BuddyService, BuddyServiceConfig,
-    resolve_default_buddy_root, run_owod_service_loop_with_stop, should_self_exit,
+    resolve_default_buddy_root, run_owod_service_loop_with_wake, should_self_exit,
     validate_single_file_buddy_dir,
 };
-use owo_ctl::{ServiceInstanceLock, UptimeClock, resolve_socket_path};
+use owo_ctl::{ServiceInstanceLock, UptimeClock, WakePipe, resolve_socket_path, wake_raw_fd};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STOP_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static PROCESS_WAKE_PIPE: OnceLock<WakePipe> = OnceLock::new();
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    wake_raw_fd(STOP_WAKE_FD.load(Ordering::Acquire));
 }
 
 fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
+    // SAFETY: `handle_termination_signal` touches only lock-free atomics (`STOP_REQUESTED`,
+    // `STOP_WAKE_FD`) and `errno`-preserving `wake_raw_fd` on the process-lifetime `WakePipe`.
     unsafe {
         let _ = libc::signal(
             libc::SIGTERM,
@@ -239,9 +243,26 @@ fn run() -> Result<(), BuddyError> {
     let (svc, _) = BuddyService::new_manual(cfg, Arc::new(UptimeClock::new()))?;
 
     STOP_REQUESTED.store(false, Ordering::SeqCst);
+    let wake_pipe = match PROCESS_WAKE_PIPE.get() {
+        Some(pipe) => pipe,
+        None => {
+            let created = WakePipe::new()?;
+            let _ = PROCESS_WAKE_PIPE.set(created);
+            PROCESS_WAKE_PIPE.get().ok_or_else(|| {
+                BuddyError::InvalidParams("process wake pipe unavailable".into())
+            })?
+        }
+    };
+    let _ = wake_pipe.drain();
+    STOP_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::Release);
     install_signal_handlers();
     let shared = Arc::new(Mutex::new(svc));
-    let _exit_reason = run_owod_service_loop_with_stop(&socket_path, shared, &STOP_REQUESTED)?;
+    let _exit_reason = run_owod_service_loop_with_wake(
+        &socket_path,
+        shared,
+        &STOP_REQUESTED,
+        Some(wake_pipe.read_fd()),
+    )?;
     Ok(())
 }
 

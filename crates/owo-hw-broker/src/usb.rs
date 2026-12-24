@@ -11,10 +11,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use owo_ctl::{wait_ready, DrawCmd, PollInterest};
+use owo_ctl::{wait_ready, DrawCmd, FdPollerWaker, PollInterest};
 use serde::{Deserialize, Serialize};
 
 use crate::cobs::{
@@ -561,6 +562,13 @@ pub trait PadTransport: Send {
     fn try_reopen(&mut self) -> Result<(), HidOpenError> {
         Ok(())
     }
+    /// Attaches (or detaches) an [`FdPollerWaker`] driven by OS HID hotplug notifications
+    /// (`IOKit` `IONotificationPort` for `"IOHIDDevice"` on macOS) for `0 Hz` idle waits.
+    fn set_hotplug_waker(&mut self, _waker: Option<FdPollerWaker>) {}
+    /// Returns `true` when OS hotplug notifications are active (no periodic HID probe needed).
+    fn uses_hotplug_notifications(&self) -> bool {
+        false
+    }
 }
 
 fn enqueue_hid_report(queue: &mut VecDeque<[u8; RAW_HID_REPORT_LEN]>, raw: &[u8]) -> bool {
@@ -603,6 +611,9 @@ pub struct RealUsbPadTransport {
     opener: HidOpener,
     last_open_error: Option<HidOpenError>,
     requires_restart: bool,
+    hid_dirty: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    hotplug_watcher: Option<macos_iokit::IoServiceHotplugWatcher>,
 }
 
 impl std::fmt::Debug for RealUsbPadTransport {
@@ -648,6 +659,9 @@ impl RealUsbPadTransport {
             opener: Box::new(opener),
             last_open_error: None,
             requires_restart: false,
+            hid_dirty: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            hotplug_watcher: None,
         };
         let _ = transport.try_reopen();
         transport
@@ -741,8 +755,39 @@ impl PadTransport for RealUsbPadTransport {
     }
 
     fn poll_connection(&mut self) {
+        let _ = self.hid_dirty.swap(false, Ordering::AcqRel);
         if let Some(ref mut hid) = self.hid {
             hid.pump();
+        }
+    }
+
+    fn set_hotplug_waker(&mut self, waker: Option<FdPollerWaker>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.hotplug_watcher = None;
+            if let Some(w) = waker {
+                self.hotplug_watcher = macos_iokit::IoServiceHotplugWatcher::start(
+                    c"IOHIDDevice",
+                    c"dev.owo.hw-broker.hid-notify",
+                    w,
+                    Arc::clone(&self.hid_dirty),
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = waker;
+        }
+    }
+
+    fn uses_hotplug_notifications(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.hotplug_watcher.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
         }
     }
 
@@ -921,6 +966,17 @@ impl PadActor {
         self.transport.try_reopen()
     }
 
+    /// Wires an [`FdPollerWaker`] into the underlying pad transport's OS hotplug notification port.
+    pub fn set_hotplug_waker(&mut self, waker: Option<FdPollerWaker>) {
+        self.transport.set_hotplug_waker(waker);
+    }
+
+    /// Returns `true` when OS hotplug notifications replace periodic HID polling while idle.
+    #[must_use]
+    pub fn uses_hotplug_notifications(&self) -> bool {
+        self.transport.uses_hotplug_notifications()
+    }
+
     #[must_use]
     pub const fn heartbeat_seq(&self) -> u32 {
         self.heartbeat_seq
@@ -1063,6 +1119,13 @@ pub trait TerminalTransport: Send {
     fn is_connected(&self) -> bool;
     /// Polls transport connection health or probes for newly attached USB CDC hardware.
     fn poll_connection(&mut self, _now_mono_ms: u64) {}
+    /// Attaches (or detaches) an [`FdPollerWaker`] driven by OS USB hotplug notifications
+    /// (`IOKit` `IONotificationPort` for `"IOSerialBSDClient"` on macOS) for `0 Hz` idle waits.
+    fn set_hotplug_waker(&mut self, _waker: Option<FdPollerWaker>) {}
+    /// Returns `true` when OS hotplug notifications are active (no periodic USB scan needed).
+    fn uses_hotplug_notifications(&self) -> bool {
+        false
+    }
     fn write_cobs_packet(&mut self, packet: &[u8]) -> Result<(), HwError>;
 }
 
@@ -1077,12 +1140,25 @@ const fn is_cdc_disconnect_errno(errno: Option<i32>) -> bool {
 /// Real macOS POSIX USB CDC transport for `OwO Terminal` (`VID 0x303A`, `/dev/cu.usbmodem*`).
 ///
 /// Discovers `/dev/cu.usbmodem*` callout devices filtered to IOKit `idVendor == 0x303A`,
-/// auto-opens them on startup and reconnect probes, and degrades cleanly when absent.
-#[derive(Debug)]
+/// auto-opens them on startup and IOKit `IONotificationPort` hotplug callbacks (`0 Hz` idle),
+/// and degrades cleanly when absent.
 pub struct RealUsbTerminalTransport {
     device_path: Option<PathBuf>,
     fd: Option<OwnedFd>,
     last_probe_mono_ms: Option<u64>,
+    serial_dirty: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    hotplug_watcher: Option<macos_iokit::IoServiceHotplugWatcher>,
+}
+
+impl fmt::Debug for RealUsbTerminalTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealUsbTerminalTransport")
+            .field("device_path", &self.device_path)
+            .field("connected", &self.fd.is_some())
+            .field("hotplug_active", &self.uses_hotplug_notifications())
+            .finish()
+    }
 }
 
 impl Default for RealUsbTerminalTransport {
@@ -1100,6 +1176,9 @@ impl RealUsbTerminalTransport {
             device_path: None,
             fd: None,
             last_probe_mono_ms: None,
+            serial_dirty: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            hotplug_watcher: None,
         };
         let _ = transport.probe_and_open();
         transport
@@ -1249,13 +1328,58 @@ impl TerminalTransport for RealUsbTerminalTransport {
             }
         }
         if self.fd.is_none() {
-            let probe_due = self
-                .last_probe_mono_ms
-                .is_none_or(|prev| now_mono_ms.saturating_sub(prev) >= USB_CDC_PROBE_INTERVAL_MS);
-            if probe_due {
-                self.last_probe_mono_ms = Some(now_mono_ms);
-                let _ = self.probe_and_open();
+            if self.uses_hotplug_notifications() {
+                // Event-driven via IOKit `IONotificationPort` (`0 Hz` idle scan).
+                if self.serial_dirty.swap(false, Ordering::AcqRel) {
+                    self.last_probe_mono_ms = Some(now_mono_ms);
+                    let _ = self.probe_and_open();
+                }
+            } else {
+                let probe_due = self.last_probe_mono_ms.is_none_or(|prev| {
+                    now_mono_ms.saturating_sub(prev) >= USB_CDC_PROBE_INTERVAL_MS
+                });
+                if probe_due {
+                    self.last_probe_mono_ms = Some(now_mono_ms);
+                    let _ = self.probe_and_open();
+                }
             }
+        } else {
+            let _ = self.serial_dirty.swap(false, Ordering::AcqRel);
+        }
+    }
+
+    fn set_hotplug_waker(&mut self, waker: Option<FdPollerWaker>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.hotplug_watcher = None;
+            if let Some(w) = waker {
+                // Probe once on attach if disconnected so devices plugged in during startup/reconnect
+                // are not missed before the first hotplug notification.
+                if self.fd.is_none() {
+                    self.serial_dirty.store(true, Ordering::Release);
+                }
+                self.hotplug_watcher = macos_iokit::IoServiceHotplugWatcher::start(
+                    c"IOSerialBSDClient",
+                    c"dev.owo.hw-broker.serial-notify",
+                    w,
+                    Arc::clone(&self.serial_dirty),
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = waker;
+        }
+    }
+
+    fn uses_hotplug_notifications(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.hotplug_watcher.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
         }
     }
 
@@ -1429,6 +1553,23 @@ impl TerminalActor {
     #[must_use]
     pub const fn packets_sent(&self) -> u64 {
         self.packets_sent
+    }
+
+    /// Wires an [`FdPollerWaker`] into the underlying transport's OS hotplug notification port.
+    pub fn set_hotplug_waker(&mut self, waker: Option<FdPollerWaker>) {
+        self.transport.set_hotplug_waker(waker);
+    }
+
+    /// Returns `true` when OS hotplug notifications replace periodic USB CDC scanning.
+    #[must_use]
+    pub fn uses_hotplug_notifications(&self) -> bool {
+        self.transport.uses_hotplug_notifications()
+    }
+
+    /// Returns `true` if deferred settle packets are still queued for transmission.
+    #[must_use]
+    pub fn has_pending_settle_packets(&self) -> bool {
+        !self.pending_settle_packets.is_empty()
     }
 
     /// Polls transport connection health / auto-open and re-arms the mandatory `250 ms`
@@ -1691,6 +1832,17 @@ mod macos_iokit {
             matching: *mut c_void,
             existing: *mut u32,
         ) -> i32;
+        fn IONotificationPortCreate(main_port: u32) -> *mut c_void;
+        fn IONotificationPortDestroy(notify: *mut c_void);
+        fn IONotificationPortSetDispatchQueue(notify: *mut c_void, queue: *mut c_void);
+        fn IOServiceAddMatchingNotification(
+            notify_port: *mut c_void,
+            notification_type: *const c_char,
+            matching: *mut c_void,
+            callback: unsafe extern "C" fn(*mut c_void, u32),
+            ref_con: *mut c_void,
+            notification: *mut u32,
+        ) -> i32;
         fn IOIteratorNext(iterator: u32) -> u32;
         fn IORegistryEntryCreateCFProperty(
             entry: u32,
@@ -1706,6 +1858,16 @@ mod macos_iokit {
             options: u32,
         ) -> *const c_void;
         fn IOObjectRelease(object: u32) -> i32;
+    }
+
+    unsafe extern "C" {
+        fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+        fn dispatch_sync_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_release(object: *mut c_void);
     }
 
     struct CfRef(NonNull<c_void>);
@@ -2236,6 +2398,157 @@ mod macos_iokit {
         paths.dedup();
         paths
     }
+
+    struct SerialNotifyCtx {
+        waker: owo_ctl::FdPollerWaker,
+        dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    unsafe extern "C" fn drain_serial_notify_cb(ref_con: *mut c_void, iterator: u32) {
+        if iterator != 0 {
+            loop {
+                // SAFETY: `iterator` is a valid IOKit `io_iterator_t` owned by this notification.
+                let next = unsafe { IOIteratorNext(iterator) };
+                if next == 0 {
+                    break;
+                }
+                // SAFETY: Releases each matched/terminated `io_object_t` handle.
+                let _ = unsafe { IOObjectRelease(next) };
+            }
+        }
+        if !ref_con.is_null() {
+            // SAFETY: `ref_con` is kept alive by `SerialBsdClientWatcher` until after the GCD
+            // barrier in `Drop` completes.
+            let ctx = unsafe { &*ref_con.cast::<SerialNotifyCtx>() };
+            ctx.dirty.store(true, std::sync::atomic::Ordering::Release);
+            let _ = ctx.waker.wake();
+        }
+    }
+
+    unsafe extern "C" fn gcd_noop_barrier(_ctx: *mut c_void) {}
+
+    /// Event-driven IOKit `IONotificationPort` watcher for an IOKit service class
+    /// (e.g. `"IOSerialBSDClient"` or `"IOHIDDevice"`) delivered on a private serial GCD queue
+    /// (`0 Hz` idle CPU).
+    pub(super) struct IoServiceHotplugWatcher {
+        notify_port: NonNull<c_void>,
+        queue: NonNull<c_void>,
+        matched_iter: Option<IoObject>,
+        terminated_iter: Option<IoObject>,
+        ctx_raw: *const SerialNotifyCtx,
+    }
+
+    // SAFETY: All IOKit/GCD handles are exclusively owned; callbacks execute serially on `queue`
+    // and `Drop` drops iterators, destroys the notification port, and barriers `queue` via
+    // `dispatch_sync_f` before freeing `ctx_raw`.
+    unsafe impl Send for IoServiceHotplugWatcher {}
+
+    impl IoServiceHotplugWatcher {
+        pub(super) fn start(
+            service_class: &'static CStr,
+            queue_label: &'static CStr,
+            waker: owo_ctl::FdPollerWaker,
+            dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Option<Self> {
+            // SAFETY: Creates a new IOKit notification port on the default main port.
+            let port_ptr = unsafe { IONotificationPortCreate(IO_MAIN_PORT_DEFAULT) };
+            let notify_port = NonNull::new(port_ptr)?;
+
+            // SAFETY: Creates a private serial GCD dispatch queue (`attr = NULL`).
+            let queue_ptr = unsafe { dispatch_queue_create(queue_label.as_ptr(), ptr::null()) };
+            let Some(queue) = NonNull::new(queue_ptr) else {
+                // SAFETY: Releases the notification port on early failure.
+                unsafe { IONotificationPortDestroy(notify_port.as_ptr()) };
+                return None;
+            };
+            // SAFETY: Associates `notify_port` with our dedicated serial GCD queue.
+            unsafe { IONotificationPortSetDispatchQueue(notify_port.as_ptr(), queue.as_ptr()) };
+
+            let ctx_raw = std::sync::Arc::into_raw(std::sync::Arc::new(SerialNotifyCtx {
+                waker,
+                dirty,
+            }));
+            // Construct `Self` immediately so every subsequent `?` early-return cleans up through
+            // one audited `Drop` implementation (zero duplicated unsafe teardown).
+            let mut watcher = Self {
+                notify_port,
+                queue,
+                matched_iter: None,
+                terminated_iter: None,
+                ctx_raw,
+            };
+
+            let matched_matching = unsafe { IOServiceMatching(service_class.as_ptr()) };
+            if matched_matching.is_null() {
+                return None;
+            }
+            let mut matched_raw: u32 = 0;
+            // SAFETY: Consumes `matched_matching` and arms `kIOFirstMatchNotification`.
+            let kr_match = unsafe {
+                IOServiceAddMatchingNotification(
+                    watcher.notify_port.as_ptr(),
+                    c"IOServiceFirstMatch".as_ptr(),
+                    matched_matching,
+                    drain_serial_notify_cb,
+                    watcher.ctx_raw.cast_mut().cast::<c_void>(),
+                    &raw mut matched_raw,
+                )
+            };
+            let matched_iter = (kr_match == 0).then(|| IoObject::new(matched_raw)).flatten()?;
+            loop {
+                let next = unsafe { IOIteratorNext(matched_iter.0) };
+                if next == 0 {
+                    break;
+                }
+                let _ = unsafe { IOObjectRelease(next) };
+            }
+            watcher.matched_iter = Some(matched_iter);
+
+            let term_matching = unsafe { IOServiceMatching(service_class.as_ptr()) };
+            if term_matching.is_null() {
+                return None;
+            }
+            let mut term_raw: u32 = 0;
+            // SAFETY: Consumes `term_matching` and arms `kIOTerminatedNotification`.
+            let kr_term = unsafe {
+                IOServiceAddMatchingNotification(
+                    watcher.notify_port.as_ptr(),
+                    c"IOServiceTerminate".as_ptr(),
+                    term_matching,
+                    drain_serial_notify_cb,
+                    watcher.ctx_raw.cast_mut().cast::<c_void>(),
+                    &raw mut term_raw,
+                )
+            };
+            let terminated_iter = (kr_term == 0).then(|| IoObject::new(term_raw)).flatten()?;
+            loop {
+                let next = unsafe { IOIteratorNext(terminated_iter.0) };
+                if next == 0 {
+                    break;
+                }
+                let _ = unsafe { IOObjectRelease(next) };
+            }
+            watcher.terminated_iter = Some(terminated_iter);
+
+            Some(watcher)
+        }
+    }
+
+    impl Drop for IoServiceHotplugWatcher {
+        fn drop(&mut self) {
+            // Release both IOKit iterators first so no new notifications arm while tearing down.
+            drop(self.matched_iter.take());
+            drop(self.terminated_iter.take());
+            // SAFETY: `notify_port` and `queue` are live owned handles; destroying the port then
+            // barriering the serial queue drains any in-flight callback before freeing `ctx_raw`.
+            unsafe {
+                IONotificationPortDestroy(self.notify_port.as_ptr());
+                dispatch_sync_f(self.queue.as_ptr(), ptr::null_mut(), gcd_noop_barrier);
+                dispatch_release(self.queue.as_ptr());
+                let _ = std::sync::Arc::from_raw(self.ctx_raw);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2258,6 +2571,9 @@ mod tests {
             device_path: None,
             fd: Some(writer),
             last_probe_mono_ms: None,
+            serial_dirty: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            hotplug_watcher: None,
         };
         let packets = encode_draw_batch_cobs(&[
             DrawCmd::Clear {

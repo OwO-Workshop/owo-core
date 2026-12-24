@@ -20,7 +20,9 @@ use crate::brain::BrainKind;
 use crate::care::{CareAction, HEARTS_MAX};
 use crate::db::{BuddyDb, BUDDY_DB_FILENAME};
 use crate::error::BuddyError;
-use crate::service::{run_owod_service_loop, should_self_exit, BuddyService, BuddyServiceConfig};
+use crate::service::{
+    run_owod_service_loop_with_wake, should_self_exit, BuddyService, BuddyServiceConfig,
+};
 use crate::studio::{
     display_buddy_root, effective_display_mode, render_pixel_head_template_rgba,
     render_studio_heart_rgba, should_close_on_status_click, step_studio_sync, BuddyStudioLayout,
@@ -1787,18 +1789,20 @@ fn checkpoint_buddy_db_if_present(buddy_root: &std::path::Path) -> Result<(), Bu
     Ok(())
 }
 
+type EmbeddedBuddyWorker = (Option<owo_ctl::WakePipeWaker>, JoinHandle<()>);
+
 fn ensure_embedded_service(
     config: &BuddyAppLaunchConfig,
     transport: &OwodStudioClient,
-    worker: &mut Option<JoinHandle<()>>,
+    worker: &mut Option<EmbeddedBuddyWorker>,
     shutdown: &Arc<AtomicBool>,
 ) -> bool {
     if shutdown.load(Ordering::Acquire) {
         return false;
     }
-    if let Some(handle) = worker.as_ref() {
+    if let Some((_, handle)) = worker.as_ref() {
         if handle.is_finished() {
-            if let Some(finished) = worker.take() {
+            if let Some((_, finished)) = worker.take() {
                 let _ = finished.join();
             }
         }
@@ -1814,9 +1818,15 @@ fn ensure_embedded_service(
         let shared = Arc::new(Mutex::new(svc));
         let sock = config.socket_path.clone();
         let flag = Arc::clone(shutdown);
-        *worker = Some(thread::spawn(move || {
-            let _ = run_owod_service_loop(&sock, shared, flag);
-        }));
+        let wake_pipe = owo_ctl::WakePipe::new().ok();
+        let wake_waker = wake_pipe.as_ref().map(owo_ctl::WakePipe::waker);
+        *worker = Some((
+            wake_waker,
+            thread::spawn(move || {
+                let wake_fd = wake_pipe.as_ref().map(owo_ctl::WakePipe::read_fd);
+                let _ = run_owod_service_loop_with_wake(&sock, shared, &flag, wake_fd);
+            }),
+        ));
     }
 
     // Give the embedded service up to 1s to register `service_id = "buddy"` before fetching,
@@ -1855,7 +1865,7 @@ fn spawn_studio_sync_worker(
     let handle = thread::spawn(move || {
         let poll_transport =
             OwodStudioClient::with_timeout(config.socket_path.clone(), STUDIO_POLL_TIMEOUT);
-        let mut embedded_worker: Option<JoinHandle<()>> = None;
+        let mut embedded_worker: Option<EmbeddedBuddyWorker> = None;
 
         while !worker_coord.shutdown.load(Ordering::Acquire) {
             let outcome = step_studio_sync(&poll_transport, || {
@@ -1875,7 +1885,10 @@ fn spawn_studio_sync_worker(
             worker_coord.wait_for_next_tick(STUDIO_SYNC_INTERVAL);
         }
 
-        if let Some(handle) = embedded_worker {
+        if let Some((waker, handle)) = embedded_worker {
+            if let Some(w) = waker {
+                let _ = w.wake();
+            }
             let _ = handle.join();
         }
     });

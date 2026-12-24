@@ -219,6 +219,8 @@ fn parked_when_display_inactive_guarantees_zero_wakeups_samples_and_cards() -> T
     let mut engine = StatsEngine::new(StatsConfig::new(500)?);
     let (mut sampler, sample_calls) = CountingSampler::new(HostMetrics {
         cpu_pct: 25.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 50.0,
         ram_used_bytes: 8 * 1024 * 1024 * 1024,
         ram_total_bytes: 16 * 1024 * 1024 * 1024,
@@ -271,6 +273,8 @@ fn higher_tier_preemption_hides_tier0_and_parks_with_zero_wakeups() -> TestResul
     let mut engine = StatsEngine::new(StatsConfig::new(500)?);
     let (mut sampler, sample_calls) = CountingSampler::new(HostMetrics {
         cpu_pct: 33.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 61.0,
         ram_used_bytes: 10,
         ram_total_bytes: 16,
@@ -353,6 +357,8 @@ fn cadence_enforces_strict_1_to_2_hz_bounds_and_paces_ticks() -> TestResult {
     let mut engine = StatsEngine::new(StatsConfig::new(500)?);
     let (mut sampler, _) = CountingSampler::new(HostMetrics {
         cpu_pct: 40.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 55.0,
         ram_used_bytes: 8,
         ram_total_bytes: 16,
@@ -398,6 +404,8 @@ fn cadence_enforces_strict_1_to_2_hz_bounds_and_paces_ticks() -> TestResult {
 fn boring_card_renders_all_six_metrics_and_fits_single_cobs_packet() -> TestResult {
     let mut sampler_host = HostMetrics {
         cpu_pct: 24.4,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 61.2,
         ram_used_bytes: 10 * 1024 * 1024 * 1024,
         ram_total_bytes: 16 * 1024 * 1024 * 1024,
@@ -797,6 +805,8 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
     // 4. Start real `owo-stats` (`service_id = "stats"`) at 2 Hz (`500 ms`) with CountingSampler.
     let (sampler, sample_calls) = CountingSampler::new(HostMetrics {
         cpu_pct: 28.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 58.0,
         ram_used_bytes: 9 * 1024 * 1024 * 1024,
         ram_total_bytes: 16 * 1024 * 1024 * 1024,
@@ -1409,6 +1419,8 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
 
     let (sampler1, _) = CountingSampler::new(HostMetrics {
         cpu_pct: 12.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 40.0,
         ram_used_bytes: 4,
         ram_total_bytes: 10,
@@ -1426,6 +1438,8 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
 
     let (sampler2, _) = CountingSampler::new(HostMetrics {
         cpu_pct: 10.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 30.0,
         ram_used_bytes: 3,
         ram_total_bytes: 10,
@@ -1462,5 +1476,148 @@ fn cli_once_snapshot_and_invalid_cadence_fail_closed() -> TestResult {
 
     let bad_out = Command::new(bin).args(["--cadence-ms", "499"]).output()?;
     assert!(!bad_out.status.success(), "--cadence-ms 499 must fail closed");
+    Ok(())
+}
+
+#[test]
+fn cluster_aware_pe_cpu_activity_monitor_ram_and_cobs_card_budget() -> TestResult {
+    // 1. 4 pegged E-cores (indices 0..4) + 8 idle P-cores (indices 4..12) on Apple Silicon:
+    //    must report P:0% E:100% instead of masking into flat 33%.
+    let prev = [[100u32, 0, 100, 0]; 12];
+    let mut curr = prev;
+    for core in &mut curr[0..4] {
+        core[0] += 100; // E-cores 100% busy
+    }
+    for core in &mut curr[4..12] {
+        core[2] += 100; // P-cores 100% idle
+    }
+    let (overall, p_pct, e_pct) = owo_stats::compute_cluster_cpu_pcts(Some(&prev), &curr, 8, 4);
+    assert!((overall - 33.33).abs() < 0.5, "overall expected ~33.3%, got {overall}");
+    assert_eq!(p_pct, Some(0.0));
+    assert_eq!(e_pct, Some(100.0));
+    assert_eq!(
+        owo_stats::format_cpu_cluster_text(overall, p_pct, e_pct),
+        "P:0% E:100%"
+    );
+
+    // 2. Activity Monitor RAM math: app = (internal - purgeable) * page, used = app + wired + compressed.
+    let (app, wired, compressed, used) =
+        owo_stats::compute_activity_monitor_ram_bytes(1_000, 200, 300, 100, 16_384);
+    assert_eq!(app, 800 * 16_384);
+    assert_eq!(wired, 300 * 16_384);
+    assert_eq!(compressed, 100 * 16_384);
+    assert_eq!(used, 1_200 * 16_384);
+
+    // Edge cases: purgeable > internal saturates to 0; cluster math handles wraparound, empty,
+    // mismatched lengths, and mismatched topology counts; HostMetrics::sanitized clamps NaN/Inf;
+    // StatsSnapshot serde remains backward-compatible when p_cpu_pct/e_cpu_pct are omitted.
+    let (app_sat, _, _, used_sat) =
+        owo_stats::compute_activity_monitor_ram_bytes(100, 500, 50, 25, 16_384);
+    assert_eq!(app_sat, 0);
+    assert_eq!(used_sat, 75 * 16_384);
+
+    let wrap_prev = [[u32::MAX - 5, 0, 10, 0], [10, 0, u32::MAX - 5, 0]];
+    let wrap_curr = [[4, 0, 10, 0], [10, 0, 4, 0]];
+    let (wrap_all, wrap_p, wrap_e) =
+        owo_stats::compute_cluster_cpu_pcts(Some(&wrap_prev), &wrap_curr, 1, 1);
+    assert!((wrap_all - 50.0).abs() < 0.5);
+    assert_eq!(wrap_e, Some(100.0));
+    assert_eq!(wrap_p, Some(0.0));
+    assert_eq!(owo_stats::compute_cluster_cpu_pcts(None, &[], 4, 4), (0.0, None, None));
+    let (mm_all, mm_p, mm_e) =
+        owo_stats::compute_cluster_cpu_pcts(Some(&wrap_prev[..1]), &wrap_curr, 1, 1);
+    assert!((mm_all - 50.0).abs() < 0.5);
+    assert!(mm_p.is_some() && mm_e.is_some());
+    let (_, bad_p, bad_e) = owo_stats::compute_cluster_cpu_pcts(Some(&wrap_prev), &wrap_curr, 2, 2);
+    assert_eq!((bad_p, bad_e), (None, None));
+
+    let dirty = HostMetrics {
+        cpu_pct: f32::NAN,
+        p_cpu_pct: Some(f32::INFINITY),
+        e_cpu_pct: Some(-12.5),
+        ram_pct: 180.0,
+        ram_used_bytes: 10,
+        ram_total_bytes: 20,
+    }
+    .sanitized();
+    assert_eq!(dirty.cpu_pct, 0.0);
+    assert_eq!(dirty.p_cpu_pct, Some(0.0));
+    assert_eq!(dirty.e_cpu_pct, Some(0.0));
+    assert_eq!(dirty.ram_pct, 100.0);
+
+    let legacy_snap_json = json!({
+        "sampled_at_mono_ms": 123,
+        "cpu_pct": 11.0,
+        "ram_pct": 44.0,
+        "ram_used_bytes": 1024,
+        "ram_total_bytes": 2048,
+        "active_sessions": 0,
+        "total_sessions": 0,
+        "session_summary": "SESSIONS: 0 IDLE"
+    });
+    let legacy_snap: StatsSnapshot = serde_json::from_value(legacy_snap_json)?;
+    assert_eq!(legacy_snap.p_cpu_pct, None);
+    assert_eq!(legacy_snap.e_cpu_pct, None);
+
+    // 3. Boring card renders P:0% E:100% cleanly within the strict < 2 KB COBS budget.
+    let snap = StatsSnapshot::compose(
+        1_000,
+        HostMetrics {
+            cpu_pct: overall,
+            p_cpu_pct: p_pct,
+            e_cpu_pct: e_pct,
+            ram_pct: 52.0,
+            ram_used_bytes: used,
+            ram_total_bytes: 2_400 * 16_384,
+        },
+        UsageMetrics::default(),
+        &SessionsSummary::default(),
+    );
+    let cmds = build_boring_card_draw_cmds(&snap);
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text == "P:0% E:100%")));
+    let packets = encode_draw_batch_cobs(&cmds)?;
+    assert!(!packets.is_empty());
+    assert!(packets.iter().all(|p| p.len() < owo_hw_broker::MAX_COBS_PACKET_BYTES));
+
+    // 4. Homogeneous single-perf-level VM fallback (`hw.nperflevels == 1`, `e_cores == 0` or `(0, 0)`):
+    //    must cleanly omit P/E cluster split and format flat aggregate CPU%.
+    let (vm_overall, vm_p, vm_e) =
+        owo_stats::compute_cluster_cpu_pcts(Some(&prev[..4]), &curr[..4], 4, 0);
+    assert!((vm_overall - 100.0).abs() < 0.5);
+    assert_eq!((vm_p, vm_e), (None, None));
+    assert_eq!(
+        owo_stats::format_cpu_cluster_text(vm_overall, vm_p, vm_e),
+        "100%"
+    );
+
+    // 5. On live macOS, `MacosMetricsSampler` populates P/E cluster percentages iff the host
+    //    exposes >= 2 perf levels (both P and E logical CPUs > 0); single-perf-level VMs
+    //    (e.g. Apple Virtualization.framework CI runners) cleanly report `None` and aggregate CPU%.
+    #[cfg(target_os = "macos")]
+    {
+        let (host_p, host_e) = owo_stats::host_cluster_topology();
+        let mut sampler = MacosMetricsSampler::new();
+        let _ = sampler.sample()?;
+        let s2 = sampler.sample()?;
+        assert!((0.0..=100.0).contains(&s2.cpu_pct));
+        if host_p > 0 && host_e > 0 {
+            assert!(
+                s2.p_cpu_pct.is_some(),
+                "heterogeneous Apple Silicon host ({host_p}P+{host_e}E) must report P-core CPU%"
+            );
+            assert!(
+                s2.e_cpu_pct.is_some(),
+                "heterogeneous Apple Silicon host ({host_p}P+{host_e}E) must report E-core CPU%"
+            );
+        } else {
+            assert_eq!(
+                (s2.p_cpu_pct, s2.e_cpu_pct),
+                (None, None),
+                "homogeneous single-cluster host/VM must omit P/E split"
+            );
+        }
+    }
     Ok(())
 }

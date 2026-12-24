@@ -1937,6 +1937,12 @@ fn real_usb_terminal_transport_vid_discovery_and_probe_auto_open_are_safe_headle
         )
     };
     assert_eq!(rc, 0, "openpty must succeed on macOS");
+    // SAFETY: `master_fd` and `slave_fd` are newly opened by `openpty`; set `FD_CLOEXEC` so
+    // parallel tests spawning subprocesses cannot inherit the PTY master and delay `POLLHUP`.
+    unsafe {
+        let _ = libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(slave_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
     // SAFETY: `master_fd` and `slave_fd` are newly opened by `openpty`.
     let mut master_file = fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(master_fd) });
     let slave_keepalive = unsafe { std::os::fd::OwnedFd::from_raw_fd(slave_fd) };
@@ -2731,5 +2737,232 @@ fn hw_permissions_state_table_request_permission_watch_ttl_and_restart() -> Test
     assert_eq!(payload["items"][0]["requires_restart"], false);
     assert_eq!(payload["items"][0]["watching"], false);
     assert_eq!(payload["items"][0]["affects"], json!(["hw.pad_input"]));
+    Ok(())
+}
+
+#[test]
+fn zero_wakeup_hw_broker_idles_at_zero_hz_and_wakes_on_evfilt_proc_and_hotplug() -> TestResult {
+    struct HwJoinGuard {
+        stop: Arc<AtomicBool>,
+        waker: owo_ctl::WakePipeWaker,
+        handle: Option<thread::JoinHandle<Result<(), HwError>>>,
+    }
+    impl Drop for HwJoinGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.waker.wake();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    let tmp_path = unique_tmp_dir("hw-zero-wake")?;
+    let _cleanup = DirCleanup(tmp_path.clone());
+    let sock_path = tmp_path.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp_path))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let broker = HwBroker::with_transports(
+        AdapterMode::HeadlessVirtual,
+        clock,
+        Box::new(VirtualPadTransport::new("zero-wake-pad")),
+        Box::new(VirtualTerminalTransport::new("zero-wake-term")),
+        Some(tmp_path.clone()),
+        64 * 1024,
+        true,
+        0,
+    )?;
+    assert_eq!(
+        broker.next_wake_timeout(),
+        None,
+        "completely idle HwBroker must schedule None (indefinite wait)"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        broker.proc_watcher_kq_fd().is_some(),
+        "live_os_proc_watch must expose LeaseProcWatcher::kq_fd for outer EventReactor"
+    );
+
+    let broker_arc = Arc::new(Mutex::new(broker));
+    let wake_pipe = owo_ctl::WakePipe::new()?;
+    let waker = wake_pipe.waker();
+    let wake_fd = wake_pipe.read_fd();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let broker_bg = Arc::clone(&broker_arc);
+    let sock_bg = sock_path.clone();
+
+    let mut srv_guard = HwJoinGuard {
+        stop: Arc::clone(&stop),
+        waker: waker.clone(),
+        handle: Some(thread::spawn(move || {
+            owo_hw_broker::run_owod_service_loop_with_wake(
+                &sock_bg,
+                broker_bg,
+                &stop_bg,
+                Some(wake_fd),
+            )
+        })),
+    };
+
+    // Wait until `hw` registers with `owod`.
+    let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("hw-zero-wake-test-{pid}"),
+        },
+        capabilities: vec!["commands".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    let mut registered = false;
+    for _ in 0..80 {
+        let res = client.call("service.health", Map::new())?;
+        if res
+            .get("services")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s.get("service_id").and_then(Value::as_str) == Some("hw")
+                        && s.get("online").and_then(Value::as_bool) == Some(true)
+                })
+            })
+        {
+            registered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(registered, "hw service must register online on owod");
+
+    // Idle 350ms (previously ~22 wakeups at 62 Hz); indefinite kqueue must perform 0 timer wakeups.
+    thread::sleep(Duration::from_millis(350));
+
+    // Verify nested `EVFILT_PROC` kqueue FD wakes the outer `EventReactor` immediately when a
+    // lease-owning child process exits — without waiting for the 30s lease TTL!
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let child_pid = child.id();
+        let child_stdin = child.stdin.take();
+
+        let mut lease_args = Map::new();
+        lease_args.insert("tier".into(), json!(2));
+        lease_args.insert("owner_id".into(), json!("proc-exit-wakeup"));
+        lease_args.insert("owner_pid".into(), json!(child_pid));
+        lease_args.insert("pidversion".into(), json!(1));
+        lease_args.insert("ttl_ms".into(), json!(30_000));
+        let mut call_params = Map::new();
+        call_params.insert("service_id".into(), json!("hw"));
+        call_params.insert("action".into(), json!("lease_acquire"));
+        call_params.insert("arguments".into(), Value::Object(lease_args));
+        let _ = client.call("service.call", call_params)?;
+
+        {
+            let guard = broker_arc.lock().map_err(|_| "broker lock poisoned")?;
+            assert_eq!(guard.leases().active_tier(), Some(LeaseTier::Interactive));
+            assert!(
+                guard.next_wake_timeout().is_some(),
+                "active lease TTL must arm a bounded timeout"
+            );
+        }
+
+        // Close stdin so `/bin/cat` exits cleanly right away.
+        drop(child_stdin);
+        let _ = child.wait()?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut auto_released = false;
+        while std::time::Instant::now() < deadline {
+            if broker_arc
+                .lock()
+                .map_err(|_| "broker lock poisoned")?
+                .leases()
+                .active_tier()
+                .is_none()
+            {
+                auto_released = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            auto_released,
+            "outer EventReactor must wake immediately on nested EVFILT_PROC child exit (<2s vs 30s TTL)"
+        );
+        assert_eq!(
+            broker_arc
+                .lock()
+                .map_err(|_| "broker lock poisoned")?
+                .next_wake_timeout(),
+            None,
+            "after EVFILT_PROC release, idle HwBroker must return to None (indefinite wait)"
+        );
+    }
+
+    stop.store(true, Ordering::Release);
+    waker.wake()?;
+    srv_guard
+        .handle
+        .take()
+        .ok_or("missing hw service handle")?
+        .join()
+        .map_err(|_| "hw service thread panicked")??;
+
+    let wakeups = broker_arc
+        .lock()
+        .map_err(|_| "broker lock poisoned")?
+        .last_session_wakeups();
+    // Max expected wakeups: 0 idle timer wakes + 1 lease_acquire RPC + 1 EVFILT_PROC exit + 1 shutdown.
+    assert!(
+        wakeups <= 4,
+        "idle owo-hw-broker must perform 0 timer wakeups (expected <=4 event-driven wakes, got {wakeups})"
+    );
+
+    // Verify macOS IOKit IONotificationPort arms and tears down cleanly on both USB transports.
+    #[cfg(target_os = "macos")]
+    {
+        let reactor = owo_ctl::EventReactor::new()?;
+        let mut usb_term = owo_hw_broker::RealUsbTerminalTransport::new();
+        assert!(!usb_term.uses_hotplug_notifications());
+        usb_term.set_hotplug_waker(Some(reactor.waker()));
+        assert!(
+            usb_term.uses_hotplug_notifications(),
+            "IONotificationPort for IOSerialBSDClient must arm cleanly on macOS"
+        );
+        usb_term.set_hotplug_waker(None);
+        assert!(!usb_term.uses_hotplug_notifications());
+
+        let mut usb_pad = owo_hw_broker::RealUsbPadTransport::new();
+        assert!(!usb_pad.uses_hotplug_notifications());
+        usb_pad.set_hotplug_waker(Some(reactor.waker()));
+        assert!(
+            usb_pad.uses_hotplug_notifications(),
+            "IONotificationPort for IOHIDDevice must arm cleanly on macOS"
+        );
+        usb_pad.set_hotplug_waker(None);
+        assert!(!usb_pad.uses_hotplug_notifications());
+    }
+
+    drop(wake_pipe);
+    drop(client);
+    server.stop();
     Ok(())
 }

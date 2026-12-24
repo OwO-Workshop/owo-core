@@ -99,8 +99,8 @@ pub use hash::{
     sha256_hex,
 };
 pub use io_poll::{
-    DirWatcher, FdPoller, FdPollerWaker, PollEvent, PollInterest, PollReady, SplitStream,
-    wait_ready,
+    DirWatcher, EventReactor, FdPoller, FdPollerWaker, PollEvent, PollInterest, PollReady,
+    SplitStream, WakePipe, WakePipeWaker, drain_wake_fd, wait_ready, wake_raw_fd,
 };
 pub use legacy_toml::{
     LEGACY_TOML_IMPORT_TAG, LegacyTomlParseResult, RejectedSecretKey, is_legacy_secret_key,

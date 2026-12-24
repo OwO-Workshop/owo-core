@@ -730,6 +730,20 @@ impl LocalLlmBrain {
         self.worker.refresh_battery_status();
     }
 
+    pub fn set_event_waker(&mut self, waker: Option<owo_ctl::FdPollerWaker>) {
+        self.worker.set_event_waker(waker);
+    }
+
+    #[must_use]
+    pub fn has_pending_ambient(&self) -> bool {
+        self.worker.has_pending_ambient()
+    }
+
+    #[must_use]
+    pub fn next_idle_unload_ms(&self, now_ms: u64) -> Option<u64> {
+        self.worker.next_idle_unload_ms(now_ms)
+    }
+
     #[must_use]
     pub fn model_loaded(&self) -> bool {
         self.worker.model_loaded()
@@ -945,6 +959,29 @@ impl BuddyBrainRuntime {
     pub fn refresh_battery_status(&mut self) {
         if self.kind == BrainKind::LocalLlm {
             self.local_llm.refresh_battery_status();
+        }
+    }
+
+    pub fn set_event_waker(&mut self, waker: Option<owo_ctl::FdPollerWaker>) {
+        self.local_llm.set_event_waker(waker);
+    }
+
+    #[must_use]
+    pub fn model_loaded(&self) -> bool {
+        self.kind == BrainKind::LocalLlm && self.local_llm.model_loaded()
+    }
+
+    #[must_use]
+    pub fn has_pending_ambient(&self) -> bool {
+        self.kind == BrainKind::LocalLlm && self.local_llm.has_pending_ambient()
+    }
+
+    #[must_use]
+    pub fn next_idle_unload_ms(&self, now_ms: u64) -> Option<u64> {
+        if self.kind == BrainKind::LocalLlm {
+            self.local_llm.next_idle_unload_ms(now_ms)
+        } else {
+            None
         }
     }
 

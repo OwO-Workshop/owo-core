@@ -396,7 +396,7 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
             "owo-speak",
             "owo-macros",
         ],
-        "MonitorSnapshot must match exact 7-daemon order"
+        "MonitorSnapshot must match exact 7-daemon baseline order"
     );
 
     mw.on_cmd_m(false);
@@ -4007,5 +4007,53 @@ fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_colli
         .available_auth_providers()
         .iter()
         .any(|(id, _)| id == "pi_cloud"));
+    Ok(())
+}
+
+#[test]
+fn monitor_renders_pe_cluster_cpu_header_core_labels_and_activity_monitor_ram_legend() -> TestResult {
+    let registry = common::registry_with_shipped_biomes();
+    let boring = registry.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let mut mw = MonitorWireState::new();
+    {
+        let snap = mw.snapshot_mut();
+        // 4 pegged E-cores + 8 idle P-cores
+        snap.cpu_cores = vec![100, 100, 100, 100, 0, 0, 0, 0, 0, 0, 0, 0];
+        snap.cpu_p_core_count = 8;
+        snap.cpu_e_core_count = 4;
+        snap.ram_active_gb = 12.0;
+        snap.ram_wired_gb = 4.5;
+        snap.ram_cached_gb = 3.5;
+        snap.ram_total_gb = 64.0;
+    }
+    mw.on_cmd_m(false);
+    let mut scene = RenderScene::new(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        2.0,
+        boring.tokens.bg,
+        &boring.skin,
+        boring.mode,
+    );
+    let mut hits = Vec::new();
+    mw.append_modal_scene(
+        f64::from(DEFAULT_CAPTURE_WIDTH),
+        f64::from(DEFAULT_CAPTURE_HEIGHT),
+        &boring,
+        &mut scene,
+        &mut hits,
+    );
+    assert!(
+        scene.texts.iter().any(|t| t.text == "P:0% E:100% | 12 CORES"),
+        "heterogeneous P/E topology must display P:0% E:100% | 12 CORES"
+    );
+    assert!(scene.texts.iter().any(|t| t.text == "E0"));
+    assert!(scene.texts.iter().any(|t| t.text == "E3"));
+    assert!(scene.texts.iter().any(|t| t.text == "P0"));
+    assert!(scene.texts.iter().any(|t| t.text == "P7"));
+    assert!(scene.texts.iter().any(|t| t.text == "20.0 / 64 GB"));
+    assert!(scene.texts.iter().any(|t| t.text == "App 12.0 GB"));
+    assert!(scene.texts.iter().any(|t| t.text == "Wired 4.5 GB"));
+    assert!(scene.texts.iter().any(|t| t.text == "Compressed 3.5 GB"));
     Ok(())
 }

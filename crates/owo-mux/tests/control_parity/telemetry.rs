@@ -271,6 +271,8 @@ impl MetricsSampler for FixedSampler {
     fn sample(&mut self) -> std::result::Result<HostMetrics, StatsError> {
         Ok(HostMetrics {
             cpu_pct: 12.5,
+            p_cpu_pct: None,
+            e_cpu_pct: None,
             ram_pct: 48.0,
             ram_used_bytes: 8 * 1024 * 1024 * 1024,
             ram_total_bytes: 16 * 1024 * 1024 * 1024,

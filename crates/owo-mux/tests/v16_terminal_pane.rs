@@ -1289,3 +1289,39 @@ fn vt100_bracketed_paste_mode_and_injection_stripping() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn telemetry_strip_renders_cluster_aware_pe_cpu_percentages() -> TestResult {
+    let registry = common::registry_with_shipped_biomes();
+    let theme = registry.resolve(
+        DisplayMode::Boring,
+        DEFAULT_BORING_PALETTE,
+        DEFAULT_FUN_BIOME,
+        false,
+    );
+    let mut term = PtyStreamTerminal::new_empty("pe-cpu-strip", 80, 24)?;
+    term.set_telemetry(TelemetryStripData {
+        ctx_pct: None,
+        five_h_pct: None,
+        seven_d_pct: None,
+        pace_delta_pct: None,
+        cpu_pct: 33,
+        ram_pct: 48,
+        ssd_pct: 55,
+        link_offline: false,
+    });
+    term.set_cpu_cluster_pcts(Some((0, 100)));
+
+    let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut hit_rects = Vec::new();
+    term.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hit_rects);
+
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.id == "telemetry_value_cpu" && t.text == "P:0% E:100%"),
+        "telemetry strip CPU gauge must render P:0% E:100% when cluster percentages are set"
+    );
+    Ok(())
+}

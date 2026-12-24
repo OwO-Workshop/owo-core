@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -20,10 +20,10 @@ use std::thread;
 use std::time::Duration;
 
 use owo_ctl::{
-    parse_hub_draining_reconnect_ms, read_frame, wait_ready, write_frame, BackoffConfig,
-    ClientIdentity, CtlClient, CtlError, Envelope, EventSubscribeParams, HelloParams, PeerRole,
-    PollInterest, ProductDaemonRunner, RegisterParams, RunnerExit, SessionExit, FEATURE_RPC_CANCEL,
-    MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_LOCAL,
+    drain_wake_fd, parse_hub_draining_reconnect_ms, read_frame, write_frame, BackoffConfig,
+    ClientIdentity, CtlClient, CtlError, Envelope, EventReactor, EventSubscribeParams, HelloParams,
+    PeerRole, PollEvent, ProductDaemonRunner, RegisterParams, RunnerExit, SessionExit,
+    FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_LOCAL,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -120,6 +120,7 @@ pub struct AuthDaemon<K: KeychainBackend> {
     next_odd_id: u64,
     pending_config_gets: HashMap<u64, ConfigSyncKey>,
     pending_handoff_calls: HashSet<u64>,
+    last_session_wakeups: u64,
 }
 
 impl<K: KeychainBackend> AuthDaemon<K> {
@@ -189,6 +190,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             next_odd_id,
             pending_config_gets: HashMap::new(),
             pending_handoff_calls: HashSet::new(),
+            last_session_wakeups: 0,
         };
         // Publish initial snapshots via one-way `Notify` after registration.
         daemon.publish_state_snapshots()?;
@@ -224,8 +226,15 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         self.service
     }
 
-    /// Runs the idle-safe (`0.0%` CPU `wait_ready`) event loop until `shutdown` is raised,
-    /// `lifecycle.quit` or `hub.draining` arrives, or the control-plane connection closes.
+    /// Number of reactor wait returns observed in the most recent [`Self::run_session`] /
+    /// [`Self::run_session_with_wake`] call (used to verify zero idle timer wakeups).
+    #[must_use]
+    pub const fn last_session_wakeups(&self) -> u64 {
+        self.last_session_wakeups
+    }
+
+    /// Runs the event loop until `shutdown` is raised, `lifecycle.quit` or `hub.draining` arrives,
+    /// or the control-plane connection closes.
     pub fn run_until(&mut self, shutdown: &Arc<AtomicBool>) -> Result<(), AuthError> {
         let _ = self.run_session(shutdown)?;
         Ok(())
@@ -233,26 +242,84 @@ impl<K: KeychainBackend> AuthDaemon<K> {
 
     /// Runs one connected hub session and returns a [`SessionExit`] for [`ProductDaemonRunner`].
     pub fn run_session(&mut self, shutdown: &AtomicBool) -> Result<SessionExit, AuthError> {
+        self.run_session_with_wake(shutdown, None)
+    }
+
+    /// Runs one connected hub session on a persistent [`EventReactor`].
+    ///
+    /// When `wake_fd` is `Some(fd)` (production `--serve` and wake-driven callers), waits
+    /// indefinitely (`None` timeout -> **0 kernel timer wakeups**, `0.0%` idle CPU) and wakes
+    /// immediately on `owod.sock` frames or a byte written to `wake_fd`.
+    pub fn run_session_with_wake(
+        &mut self,
+        shutdown: &AtomicBool,
+        wake_fd: Option<RawFd>,
+    ) -> Result<SessionExit, AuthError> {
+        const TOK_STREAM: usize = 1;
+        const TOK_WAKE: usize = 2;
+
         let _scheduler = self.spawn_probe_scheduler()?;
-        while !shutdown.load(Ordering::Acquire) {
-            let ready = wait_ready(
-                self.stream.as_raw_fd(),
-                PollInterest::Readable,
-                Duration::from_millis(100),
-            )?;
-            if !(ready.readable || ready.hangup) {
+        let mut reactor = EventReactor::new()?;
+        let stream_fd = self.stream.as_raw_fd();
+        reactor.register_read(stream_fd, TOK_STREAM)?;
+        if let Some(wfd) = wake_fd {
+            reactor.register_read(wfd, TOK_WAKE)?;
+        }
+
+        let mut active_wake_fd = wake_fd;
+        let mut events: Vec<PollEvent> = Vec::with_capacity(8);
+        let outcome = loop {
+            if shutdown.load(Ordering::Acquire) {
+                break Ok(SessionExit::Shutdown);
+            }
+            // Indefinite wait when a live wake FD is supplied (`0 Hz` idle); bounded fallback only
+            // for legacy `&AtomicBool`-only test harnesses (or if the wake pipe write end closed).
+            let idle_timeout = if active_wake_fd.is_some() {
+                None
+            } else {
+                Some(Duration::from_millis(100))
+            };
+            if let Err(err) = reactor.wait(&mut events, idle_timeout) {
+                break Err(AuthError::Ctl(err));
+            }
+            let mut stream_ready = false;
+            for ev in &events {
+                if ev.token == TOK_WAKE {
+                    if let Some(wfd) = active_wake_fd {
+                        let _ = drain_wake_fd(wfd);
+                        if ev.hangup {
+                            let _ = reactor.deregister(wfd);
+                            active_wake_fd = None;
+                        }
+                    }
+                } else if ev.token == TOK_STREAM && (ev.readable || ev.hangup) {
+                    stream_ready = true;
+                }
+            }
+            if shutdown.load(Ordering::Acquire) {
+                break Ok(SessionExit::Shutdown);
+            }
+            if !stream_ready {
                 continue;
             }
             let envelope = match read_frame(&mut self.stream, self.max_frame_bytes) {
                 Ok(env) => env,
-                Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
-                Err(err) => return Ok(SessionExit::Error(err)),
+                Err(err) if err.is_peer_closed() => break Ok(SessionExit::Disconnected),
+                Err(err) => break Ok(SessionExit::Error(err)),
             };
-            if let Some(exit) = self.handle_envelope(envelope)? {
-                return Ok(exit);
+            match self.handle_envelope(envelope) {
+                Ok(Some(exit)) => break Ok(exit),
+                Ok(None) => {}
+                Err(err) => break Err(err),
             }
+        };
+
+        self.last_session_wakeups = reactor.wakeups();
+        let _ = reactor.deregister(stream_fd);
+        if let Some(wfd) = active_wake_fd {
+            let _ = reactor.deregister(wfd);
         }
-        Ok(SessionExit::Shutdown)
+        outcome
     }
 
     /// Runs `owo-authd` with automatic hub reconnection via [`ProductDaemonRunner`], retaining
@@ -263,6 +330,18 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         service: AuthService<K>,
         probe_schedule: Option<ProbeSchedule>,
         shutdown: &AtomicBool,
+    ) -> Result<(), AuthError> {
+        Self::run_reconnecting_with_wake(socket_path, service, probe_schedule, shutdown, None)
+    }
+
+    /// Runs `owo-authd` with automatic hub reconnection and an optional async-signal-safe
+    /// [`owo_ctl::WakePipe`] read descriptor for true `0 Hz` indefinite `kqueue` waits.
+    pub fn run_reconnecting_with_wake(
+        socket_path: &Path,
+        service: AuthService<K>,
+        probe_schedule: Option<ProbeSchedule>,
+        shutdown: &AtomicBool,
+        wake_fd: Option<RawFd>,
     ) -> Result<(), AuthError> {
         let service_slot: std::cell::RefCell<Option<AuthService<K>>> =
             std::cell::RefCell::new(Some(service));
@@ -317,7 +396,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                 let Some(mut daemon) = maybe_daemon else {
                     return SessionExit::Shutdown;
                 };
-                let outcome = match daemon.run_session(shutdown) {
+                let outcome = match daemon.run_session_with_wake(shutdown, wake_fd) {
                     Ok(exit) => exit,
                     Err(AuthError::Ctl(err)) if err.is_peer_closed() => SessionExit::Disconnected,
                     Err(AuthError::Ctl(err)) => SessionExit::Error(err),
@@ -424,6 +503,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             next_odd_id,
             pending_config_gets: HashMap::new(),
             pending_handoff_calls: HashSet::new(),
+            last_session_wakeups: 0,
         };
         if let Err(err) = daemon.publish_state_snapshots() {
             return Err(Box::new((daemon.into_service(), err)));

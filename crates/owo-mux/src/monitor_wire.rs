@@ -405,6 +405,8 @@ impl DaemonHealthRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorSnapshot {
     pub cpu_cores: Vec<u8>,
+    pub cpu_p_core_count: u8,
+    pub cpu_e_core_count: u8,
     pub ram_active_gb: f32,
     pub ram_wired_gb: f32,
     pub ram_cached_gb: f32,
@@ -454,6 +456,8 @@ impl MonitorSnapshot {
         };
         Self {
             cpu_cores: vec![24, 14, 31, 12, 19, 8, 22, 14],
+            cpu_p_core_count: 0,
+            cpu_e_core_count: 0,
             ram_active_gb: 11.8,
             ram_wired_gb: 5.2,
             ram_cached_gb: 5.4,
@@ -501,6 +505,8 @@ impl MonitorSnapshot {
     pub fn empty_live() -> Self {
         Self {
             cpu_cores: Vec::new(),
+            cpu_p_core_count: 0,
+            cpu_e_core_count: 0,
             ram_active_gb: 0.0,
             ram_wired_gb: 0.0,
             ram_cached_gb: 0.0,
@@ -1927,16 +1933,35 @@ impl MonitorWireState {
             .with_border(t.border, 1.0)
             .with_z_layer(Z_MODAL),
         );
-        let avg_cpu = if self.snapshot.cpu_cores.is_empty() {
-            0
+        let (p_cores, e_cores) = if self.snapshot.cpu_p_core_count > 0
+            && self.snapshot.cpu_e_core_count > 0
+        {
+            (self.snapshot.cpu_p_core_count, self.snapshot.cpu_e_core_count)
+        } else if self.live_mode {
+            crate::live_data::host_cpu_cluster_topology()
         } else {
-            let sum: usize = self
-                .snapshot
-                .cpu_cores
-                .iter()
-                .map(|&c| usize::from(c))
-                .sum();
-            sum / self.snapshot.cpu_cores.len()
+            (0, 0)
+        };
+        let cluster_pcts = crate::live_data::compute_cluster_pcts_from_per_core(
+            &self.snapshot.cpu_cores,
+            p_cores,
+            e_cores,
+        );
+        let cpu_header_subtitle = if let Some((p_pct, e_pct)) = cluster_pcts {
+            format!("P:{p_pct}% E:{e_pct}% | {} CORES", self.snapshot.cpu_cores.len())
+        } else {
+            let avg_cpu = if self.snapshot.cpu_cores.is_empty() {
+                0
+            } else {
+                let sum: usize = self
+                    .snapshot
+                    .cpu_cores
+                    .iter()
+                    .map(|&c| usize::from(c))
+                    .sum();
+                sum / self.snapshot.cpu_cores.len()
+            };
+            format!("CPU {avg_cpu}% | {} CORES", self.snapshot.cpu_cores.len())
         };
         let content_y = append_modal_section_header(
             sink,
@@ -1945,7 +1970,7 @@ impl MonitorWireState {
             cy + 7.0,
             (bw - 20.0).max(24.0),
             "COMPUTE & MEMORY",
-            &format!("CPU {avg_cpu}% | {} CORES", self.snapshot.cpu_cores.len()),
+            &cpu_header_subtitle,
         );
 
         // Per-core vertical bar boxes C0..CN (up to 16 cores on Apple Silicon; 28px track)
@@ -2004,13 +2029,23 @@ impl MonitorWireState {
                     )
                     .with_z_layer(Z_MODAL),
                 );
+                let core_label = if cluster_pcts.is_some() {
+                    let e_n = usize::from(e_cores);
+                    if idx < e_n {
+                        format!("E{idx}")
+                    } else {
+                        format!("P{}", idx - e_n)
+                    }
+                } else {
+                    format!("C{idx}")
+                };
                 sink.scene.push_text(SceneText {
                     id: format!("monitor_modal_core_lbl_{idx}"),
                     x: cx,
                     y: content_y + track_h + 2.0,
                     width: bar_w,
                     height: 14.0,
-                    text: format!("C{idx}"),
+                    text: core_label,
                     font_size: if n > 8 { 8.0 } else { 9.0 },
                     bold: false,
                     color: t.muted,
@@ -2109,9 +2144,9 @@ impl MonitorWireState {
 
         let legend_y = track_y + 11.0;
         let legend_items = [
-            (format!("Active {:.1} GB", ram.active_gb), t.accent),
+            (format!("App {:.1} GB", ram.active_gb), t.accent),
             (format!("Wired {:.1} GB", ram.wired_gb), wired_amber),
-            (format!("Cached {:.1} GB", ram.cached_gb), t.ok),
+            (format!("Compressed {:.1} GB", ram.cached_gb), t.ok),
         ];
         let mut lx = cores_x;
         for (li, (lbl, col)) in legend_items.iter().enumerate() {

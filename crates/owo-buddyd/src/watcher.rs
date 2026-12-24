@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use owo_ctl::Clock;
+use owo_ctl::{Clock, FdPollerWaker};
 use owo_packs::{
     AudioPack, BiomePack, BuddyPersonality, GearPack, PackKind, PackManifest, PropPack, PropRef,
     load_pack, parse_manifest_str, validate_png_bytes,
@@ -95,6 +95,9 @@ impl Default for PackIndexSnapshot {
 pub trait FsEventSource: Send {
     /// Returns paths reported changed since the last drain (non-blocking).
     fn drain_events(&mut self) -> Vec<PathBuf>;
+
+    /// Attaches (or detaches) an [`FdPollerWaker`] woken when filesystem events arrive.
+    fn set_waker(&mut self, _waker: Option<FdPollerWaker>) {}
 }
 
 /// Deterministic in-memory event source for zero-sleep unit and integration tests.
@@ -143,6 +146,7 @@ unsafe impl Send for MacOsFsEventsSource {}
 struct FsEventChannel {
     root: PathBuf,
     events: Mutex<Vec<PathBuf>>,
+    waker: Mutex<Option<FdPollerWaker>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -288,6 +292,15 @@ unsafe extern "C" fn fsevents_callback(
     } else if num_events > 0 {
         guard.push(channel.root.clone());
     }
+    let pushed = !guard.is_empty();
+    drop(guard);
+    if pushed {
+        if let Ok(wguard) = channel.waker.lock() {
+            if let Some(ref waker) = *wguard {
+                let _ = waker.wake();
+            }
+        }
+    }
 }
 
 /// Returns the roots watched by `FSEvents` for a given `buddy_root`: `buddy_root` itself plus
@@ -329,6 +342,7 @@ impl MacOsFsEventsSource {
         let channel = Arc::new(FsEventChannel {
             root: buddy_root.to_path_buf(),
             events: Mutex::new(Vec::new()),
+            waker: Mutex::new(None),
         });
 
         let label = CString::new("dev.owo.buddyd.fsevents")
@@ -468,6 +482,12 @@ impl FsEventSource for MacOsFsEventsSource {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
     }
+
+    fn set_waker(&mut self, waker: Option<FdPollerWaker>) {
+        if let Ok(mut guard) = self.channel.waker.lock() {
+            *guard = waker;
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -587,6 +607,11 @@ impl PackWatcher {
     #[must_use]
     pub const fn last_scan_revalidated_packs(&self) -> usize {
         self.last_scan_revalidated_packs
+    }
+
+    /// Attaches (or detaches) an [`FdPollerWaker`] notified when FSEvents delivers paths.
+    pub fn set_event_waker(&mut self, waker: Option<FdPollerWaker>) {
+        self.source.set_waker(waker);
     }
 
     #[must_use]

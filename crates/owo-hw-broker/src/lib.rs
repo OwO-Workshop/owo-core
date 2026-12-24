@@ -15,7 +15,8 @@ pub mod usb;
 
 pub use broker::{
     build_ability_manifest, run_headless_self_capture, run_owod_service_loop,
-    run_owod_service_loop_with_stop, run_sim_attach_client_loop, ActionDispatchOutcome,
+    run_owod_service_loop_with_stop, run_owod_service_loop_with_wake, run_sim_attach_client_loop,
+    ActionDispatchOutcome,
     AdapterMode, AssetUploadParams, DrawOutcome, DrawRequestParams, HwBroker, HwBrokerConfig,
     HwStatusResult, InjectOutcome, LeaseReleaseParams, LedOutcome, LedRequestParams,
     PermissionActionTaken, PermissionItem, PermissionsState, RequestPermissionMode,
