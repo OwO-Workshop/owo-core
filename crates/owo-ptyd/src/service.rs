@@ -1820,37 +1820,6 @@ impl PtydService {
         }
     }
 
-    fn is_shared_cwd_ambiguous_single(
-        &self,
-        session_id: &str,
-        profile_id: &str,
-        target_cwd: &Path,
-    ) -> bool {
-        let mut canon_cache: HashMap<String, PathBuf> = HashMap::new();
-        self.live_ptys
-            .keys()
-            .filter(|other_id| other_id.as_str() != session_id)
-            .filter_map(|other_id| self.store.get_session(other_id).ok().flatten())
-            .any(|other| {
-                let (op, oa) = self.effective_program_args(&other);
-                let other_fg = self
-                    .live_ptys
-                    .get(&other.session_id)
-                    .and_then(|p| p.foreground_process_name());
-                let other_prof = detect_agent_profile(&op, &oa, other_fg.as_deref());
-                if other_prof.id() != profile_id {
-                    return false;
-                }
-                other.cwd.as_deref().is_some_and(|oc| {
-                    let oc_canon = canon_cache.entry(oc.to_owned()).or_insert_with(|| {
-                        let oc_path = PathBuf::from(oc);
-                        std::fs::canonicalize(&oc_path).unwrap_or(oc_path)
-                    });
-                    oc_canon.as_path() == target_cwd
-                })
-            })
-    }
-
     fn build_session_view(
         &mut self,
         mut record: SessionRecord,
@@ -1893,62 +1862,36 @@ impl PtydService {
                 if let Some(pct) = layer_a {
                     (Some(pct), Some(TelemetrySource::LegacyLayerA))
                 } else {
+                    let owned_batch;
+                    let ctx = match batch {
+                        Some(ctx) => ctx,
+                        None => {
+                            let rows = self.store.list_sessions_with_scrollback_len()?;
+                            owned_batch = self.precompute_session_view_batch(&rows);
+                            &owned_batch
+                        }
+                    };
                     let cwd_path = record.cwd.as_deref().map(PathBuf::from);
-                    let owned_home;
-                    let owned_codex;
-                    let owned_claude;
-                    let (home_dir, codex_home, claude_dir, now_unix_ms, shared_cwd_ambiguous) =
-                        if let Some(ctx) = batch {
-                            let ambiguous = record
-                                .cwd
-                                .as_deref()
-                                .and_then(|raw| ctx.canonical_cwds.get(raw))
-                                .is_some_and(|canon| {
-                                    ctx.shared_cwd_counts
-                                        .get(&(profile.id(), canon.clone()))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        > 1
-                                });
-                            (
-                                ctx.home_dir.as_deref(),
-                                ctx.codex_home.as_deref(),
-                                ctx.claude_dir.as_deref(),
-                                ctx.now_unix_ms,
-                                ambiguous,
-                            )
-                        } else {
-                            let canon_cwd = cwd_path.as_deref().map(|p| {
-                                std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-                            });
-                            let ambiguous = canon_cwd.as_deref().is_some_and(|target_cwd| {
-                                self.is_shared_cwd_ambiguous_single(
-                                    &record.session_id,
-                                    profile.id(),
-                                    target_cwd,
-                                )
-                            });
-                            owned_home = std::env::var_os("HOME").map(PathBuf::from);
-                            owned_codex = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-                            owned_claude =
-                                std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-                            (
-                                owned_home.as_deref(),
-                                owned_codex.as_deref(),
-                                owned_claude.as_deref(),
-                                crate::db::now_unix_ms(),
-                                ambiguous,
-                            )
-                        };
+                    let shared_cwd_ambiguous = record
+                        .cwd
+                        .as_deref()
+                        .and_then(|raw| ctx.canonical_cwds.get(raw))
+                        .is_some_and(|canon| {
+                            ctx.shared_cwd_counts
+                                .get(&(profile.id(), canon.clone()))
+                                .copied()
+                                .unwrap_or(0)
+                                > 1
+                        });
                     let agent_start_time = std::time::UNIX_EPOCH
                         .checked_add(std::time::Duration::from_millis(record.created_ts_ms));
                     let probe = LocalSessionProbe {
                         cwd: cwd_path.as_deref(),
                         fg_args: &args,
-                        home_dir,
-                        codex_home,
-                        claude_config_dir: claude_dir,
-                        now_unix_ms,
+                        home_dir: ctx.home_dir.as_deref(),
+                        codex_home: ctx.codex_home.as_deref(),
+                        claude_config_dir: ctx.claude_dir.as_deref(),
+                        now_unix_ms: ctx.now_unix_ms,
                         agent_start_time,
                         open_paths: &[],
                         shared_cwd_ambiguous,
@@ -5139,15 +5082,20 @@ mod set_cwd_tests {
         fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))?;
         let fake_claude_str = fake_claude.to_string_lossy().into_owned();
 
+        let fake_codex = bin_dir.join("codex");
+        fs::write(&fake_codex, b"#!/bin/sh\nexec /bin/cat\n")?;
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755))?;
+        let fake_codex_str = fake_codex.to_string_lossy().into_owned();
+
         let mut svc = PtydService::open(PtydConfig::in_dir(&root.join("ptyd")))?;
-        let mk = |id: &str, cwd: &Path, spawn_pty: bool| CreateSessionParams {
+        let mk = |id: &str, program: &str, cwd: &Path, spawn_pty: bool| CreateSessionParams {
             session_id: Some(id.to_owned()),
             title: id.to_owned(),
             folder_id: None,
             host_id: None,
             transport: None,
             ssh_target: None,
-            program: fake_claude_str.clone(),
+            program: program.to_owned(),
             args: Vec::new(),
             cwd: Some(cwd.to_string_lossy().into_owned()),
             env: Vec::new(),
@@ -5159,22 +5107,29 @@ mod set_cwd_tests {
             auth_bindings: Vec::new(),
             spawn_pty,
         };
-        let _ = svc.create_session(mk("c-shared-1", &shared, true))?;
-        let _ = svc.create_session(mk("c-shared-2", &shared_link, true))?;
-        let _ = svc.create_session(mk("c-unique-1", &unique, true))?;
+        let _ = svc.create_session(mk("c-shared-1", &fake_claude_str, &shared, true))?;
+        let _ = svc.create_session(mk("c-shared-2", &fake_claude_str, &shared_link, true))?;
+        // Distinct profile (`codex`) in the same `shared` cwd must NOT collide with `claude`.
+        let _ = svc.create_session(mk("x-shared-1", &fake_codex_str, &shared, true))?;
+        let _ = svc.create_session(mk("c-unique-1", &fake_claude_str, &unique, true))?;
         // Detached session in `unique` must NOT increment live shared_cwd_counts.
-        let _ = svc.create_session(mk("c-detached", &unique, false))?;
+        let _ = svc.create_session(mk("c-detached", &fake_claude_str, &unique, false))?;
 
         let rows = svc.store.list_sessions_with_scrollback_len()?;
         let batch = svc.precompute_session_view_batch(&rows);
 
-        assert_eq!(batch.fg_procs.len(), 3, "only live sessions are probed");
+        assert_eq!(batch.fg_procs.len(), 4, "only live sessions are probed");
         let canon_shared = fs::canonicalize(&shared)?;
         let canon_unique = fs::canonicalize(&unique)?;
         assert_eq!(
-            batch.shared_cwd_counts.get(&("claude", canon_shared)),
+            batch.shared_cwd_counts.get(&("claude", canon_shared.clone())),
             Some(&2),
             "direct path and symlink alias must canonicalize to the same shared count"
+        );
+        assert_eq!(
+            batch.shared_cwd_counts.get(&("codex", canon_shared)),
+            Some(&1),
+            "distinct profile sharing the same cwd must keep its own count"
         );
         assert_eq!(
             batch.shared_cwd_counts.get(&("claude", canon_unique)),
@@ -5183,7 +5138,7 @@ mod set_cwd_tests {
         );
 
         let views = svc.list_sessions()?;
-        assert_eq!(views.len(), 4);
+        assert_eq!(views.len(), 5);
         assert_eq!(
             views
                 .iter()
@@ -5191,8 +5146,15 @@ mod set_cwd_tests {
                 .count(),
             3
         );
+        assert_eq!(
+            views
+                .iter()
+                .filter(|v| v.live && v.agent_profile == "codex")
+                .count(),
+            1
+        );
 
-        for id in ["c-shared-1", "c-shared-2", "c-unique-1"] {
+        for id in ["c-shared-1", "c-shared-2", "x-shared-1", "c-unique-1"] {
             let _ = svc.close_session(id)?;
         }
         drop(svc);

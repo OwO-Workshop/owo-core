@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use owo_ctl::{wait_ready, FdPoller, PollEvent, PollInterest};
 use owo_ptyd::{
-    CreateSessionParams, LivePtySession, PtyIoPool, PtyLogChunk, PtySpawnConfig, PtydConfig,
-    PtydService,
+    CreateSessionParams, LivePtySession, PtyIoPool, PtyLogChunk, PtySpawnConfig, PtyTelemetryEvent,
+    PtyTelemetryUpdate, PtydConfig, PtydService,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -161,8 +161,6 @@ fn list_sessions_scales_linearly_across_32_live_sessions_with_shared_cwds() -> T
 
     let mut svc = PtydService::open(PtydConfig::in_dir(&ptyd_dir))?;
 
-    // Spawn 32 live sessions (including `claude` arg so `supports_ctx == true` exercises
-    // the O(N) `shared_cwd_counts` + cached canonicalization path on every session).
     let shared_alias = dir.path.join("shared-ws-link");
     std::os::unix::fs::symlink(&shared_cwd, &shared_alias)?;
 
@@ -434,5 +432,265 @@ fn pty_io_pool_handles_concurrent_bursts_backpressure_eviction_and_idle_timer() 
     drop(healthy_client);
     drop(sibling_viewers);
     drop(pool);
+    Ok(())
+}
+
+#[test]
+fn post_exit_large_replay_survives_viewer_input_and_half_close_and_reaps_cleanly() -> TestResult {
+    let pool = PtyIoPool::new(2)?;
+    let (log_tx, log_rx) = mpsc::sync_channel::<PtyLogChunk>(32);
+    let (tel_tx, tel_rx) = mpsc::sync_channel::<PtyTelemetryEvent>(32);
+
+    // Emit >300 KiB (exceeding OS AF_UNIX socket buffer) and exit naturally with code 42.
+    let total_lines: usize = 5_000;
+    let cmd = format!(
+        "awk 'BEGIN {{ for (i = 1; i <= {total_lines}; i++) {{ printf \"R%05d-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop\\n\", i }} }}'; exit 42"
+    );
+    let mut sess = LivePtySession::spawn_with_sinks_and_ephemeral_env_in_pool(
+        Arc::clone(&pool),
+        "post-exit-replay",
+        &PtySpawnConfig {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), cmd],
+            ..Default::default()
+        },
+        &[],
+        Default::default(),
+        Some(log_tx),
+        Some(tel_tx),
+    )?;
+    let child_pid = sess.child_pid();
+
+    // Wait for natural exit, semantic `session_exited` (exit_code=42), and `ChildExited` telemetry.
+    assert!(
+        wait_until(Duration::from_secs(5), || !sess.is_alive()),
+        "child did not exit in time"
+    );
+    let mut saw_exit_42 = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !saw_exit_42 && Instant::now() < deadline {
+        if let Ok(ev) = log_rx.recv_timeout(Duration::from_millis(50)) {
+            if ev.message == "session_exited" && ev.payload.get("exit_code").and_then(|v| v.as_i64()) == Some(42) {
+                saw_exit_42 = true;
+            }
+        }
+    }
+    assert!(saw_exit_42, "expected session_exited with exit_code=42");
+
+    let mut saw_child_exited = false;
+    let tel_deadline = Instant::now() + Duration::from_secs(2);
+    while !saw_child_exited && Instant::now() < tel_deadline {
+        if let Ok(ev) = tel_rx.recv_timeout(Duration::from_millis(50)) {
+            if matches!(ev.update, PtyTelemetryUpdate::ChildExited) {
+                saw_child_exited = true;
+            }
+        }
+    }
+    assert!(saw_child_exited, "expected PtyTelemetryUpdate::ChildExited");
+
+    // Verify child was reaped (no zombie): waitpid(pid, WNOHANG) -> -1 / ECHILD.
+    let pid_i32 = i32::try_from(child_pid)?;
+    // SAFETY: inspecting direct child PID with WNOHANG only.
+    let wait_rc = unsafe { libc::waitpid(pid_i32, std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(wait_rc, -1, "expected child to already be reaped");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+
+    // 1. Attach to the already-exited session, immediately write inbound bytes AND half-close
+    //    (SHUT_WR) before reading — the full >300 KiB scrollback must still flush losslessly!
+    let expected = sess.scrollback_snapshot()?;
+    assert!(
+        expected.len() > 256 * 1024,
+        "expected >256 KiB scrollback, got {}",
+        expected.len()
+    );
+    let (mut client, pty_end) = UnixStream::pair()?;
+    client.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let (close_tx, close_rx) = mpsc::channel::<u32>();
+    let _vid = sess.attach_stream_with_close(OwnedFd::from(pty_end), true, Some((101, close_tx)))?;
+
+    // Simulate terminal DA/OSC reply + write-half close while replay is still queued in out_buf.
+    let _ = client.write_all(b"\x1b[?1;2c");
+    // SAFETY: `SHUT_WR` on an open UnixStream fd only half-closes our write side.
+    unsafe {
+        let _ = libc::shutdown(client.as_raw_fd(), libc::SHUT_WR);
+    }
+
+    let mut received = Vec::with_capacity(expected.len());
+    let mut buf = [0u8; 16 * 1024];
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < drain_deadline {
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    assert_eq!(
+        received.len(),
+        expected.len(),
+        "post-exit replay was truncated by viewer input/SHUT_WR"
+    );
+    assert_eq!(received, expected);
+    assert_eq!(close_rx.recv_timeout(Duration::from_secs(2))?, 101);
+
+    // 2. Stalled non-reading viewer attached to an exited session with >256 KiB queued must
+    //    time out after PTY_WRITE_TIMEOUT (~2s) and emit its StreamCloseGuard notification.
+    let (_stalled_client, stalled_end) = UnixStream::pair()?;
+    let (stall_tx, stall_rx) = mpsc::channel::<u32>();
+    let _ = sess.attach_stream_with_close(OwnedFd::from(stalled_end), true, Some((202, stall_tx)))?;
+    assert_eq!(
+        stall_rx.recv_timeout(Duration::from_secs(5))?,
+        202,
+        "stalled post-exit viewer must be evicted by write-stall timer"
+    );
+
+    // 3. Terminating then attempting attach must fail closed WITHOUT firing StreamCloseGuard
+    //    (preventing double `stream.close` emission).
+    sess.terminate();
+    let (_dead_client, dead_end) = UnixStream::pair()?;
+    let (fail_tx, fail_rx) = mpsc::channel::<u32>();
+    assert!(sess
+        .attach_stream_with_close(OwnedFd::from(dead_end), false, Some((303, fail_tx)))
+        .is_err());
+    assert!(
+        fail_rx.try_recv().is_err(),
+        "failed attach must not trigger StreamCloseGuard"
+    );
+
+    drop(pool);
+    Ok(())
+}
+
+#[test]
+fn large_viewer_paste_applies_backpressure_without_disconnecting_viewer() -> TestResult {
+    let pool = PtyIoPool::new(2)?;
+    // Slow consumer reads stdin in 4 KiB chunks with short sleeps so master_in_buf (>64 KiB)
+    // exercises pause/resume backpressure before printing total byte count.
+    let py_script = concat!(
+        "import os, sys, time\n",
+        "os.write(1, b'PASTE_READY\\n')\n",
+        "total = 0\n",
+        "target = 131072\n",
+        "while total < target:\n",
+        "    chunk = os.read(0, 4096)\n",
+        "    if not chunk: break\n",
+        "    total += len(chunk)\n",
+        "    time.sleep(0.005)\n",
+        "os.write(1, f'PASTE_BYTES={total}\\n'.encode())\n",
+    );
+    let mut sess = LivePtySession::spawn_in_pool(
+        Arc::clone(&pool),
+        "large-paste-bp",
+        &PtySpawnConfig {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("stty raw -echo; exec /usr/bin/python3 -u -c \"{py_script}\""),
+            ],
+            ..Default::default()
+        },
+    )?;
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sess.scrollback_snapshot()
+                .is_ok_and(|b| String::from_utf8_lossy(&b).contains("PASTE_READY"))
+        }),
+        "paste child did not become ready"
+    );
+
+    let (mut client, pty_end) = UnixStream::pair()?;
+    client.set_read_timeout(Some(Duration::from_millis(200)))?;
+    client.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let _vid = sess.attach_stream(OwnedFd::from(pty_end), false)?;
+
+    // Send 128 KiB (> 64 KiB MASTER_IN_QUEUE_MAX_BYTES) from a writer thread.
+    let mut writer = client.try_clone()?;
+    let writer_thread = thread::spawn(move || -> std::io::Result<()> {
+        let payload = vec![b'P'; 131_072];
+        writer.write_all(&payload)
+    });
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&out).contains("PASTE_BYTES=131072") {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    writer_thread.join().map_err(|_| "writer thread panicked")??;
+    let out_text = String::from_utf8_lossy(&out);
+    assert!(
+        out_text.contains("PASTE_BYTES=131072"),
+        "expected full 128 KiB paste delivery without viewer eviction, got: {out_text:?}"
+    );
+    sess.terminate();
+    drop(pool);
+    Ok(())
+}
+
+#[test]
+fn ptyd_service_drop_tears_down_live_sessions_and_viewers_cleanly() -> TestResult {
+    let dir = ScratchDir::new("drop-live")?;
+    let ptyd_dir = dir.path.join("ptyd");
+    fs::create_dir_all(&ptyd_dir)?;
+
+    let mut svc = PtydService::open(PtydConfig::in_dir(&ptyd_dir))?;
+    let mut clients = Vec::new();
+    let mut close_rxs = Vec::new();
+    for idx in 0..4u32 {
+        let sid = format!("drop-live-{idx}");
+        let _ = svc.create_session(mk_session_params(
+            sid.clone(),
+            sid.clone(),
+            "/bin/sh".to_owned(),
+            vec!["-c".to_owned(), "exec /bin/cat".to_owned()],
+            None,
+            true,
+        ))?;
+        let (client, pty_end) = UnixStream::pair()?;
+        let (tx, rx) = mpsc::channel::<u32>();
+        let _ = svc.attach_stream_fd_with_close(
+            &format!("pty.{sid}"),
+            OwnedFd::from(pty_end),
+            false,
+            Some((idx + 1, tx)),
+        )?;
+        clients.push(client);
+        close_rxs.push((idx + 1, rx));
+    }
+
+    let started = Instant::now();
+    drop(svc);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "PtydService::drop hung tearing down live sessions + io_pool: {:?}",
+        started.elapsed()
+    );
+    for (expected_id, rx) in close_rxs {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1))?, expected_id);
+    }
+    drop(clients);
     Ok(())
 }

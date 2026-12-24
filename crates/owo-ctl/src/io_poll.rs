@@ -93,14 +93,6 @@ pub fn wait_ready(
     interest: PollInterest,
     timeout: Duration,
 ) -> Result<PollReady, CtlError> {
-    wait_ready_poll(fd, interest, timeout)
-}
-
-fn wait_ready_poll(
-    fd: RawFd,
-    interest: PollInterest,
-    timeout: Duration,
-) -> Result<PollReady, CtlError> {
     if fd < 0 {
         return Err(CtlError::io(
             "poll",
@@ -222,7 +214,7 @@ impl FdPoller {
                 std::io::Error::from_raw_os_error(libc::EBADF),
             ));
         }
-        self.inner.register(fd, token, interest)
+        self.inner.set_interest(fd, token, interest)
     }
 
     /// Updates the readiness `interest` (and `token`) for a previously registered `fd`.
@@ -232,7 +224,13 @@ impl FdPoller {
         token: usize,
         interest: PollInterest,
     ) -> Result<(), CtlError> {
-        self.inner.modify(fd, token, interest)
+        if fd < 0 {
+            return Err(CtlError::io(
+                "FdPoller::modify",
+                std::io::Error::from_raw_os_error(libc::EBADF),
+            ));
+        }
+        self.inner.set_interest(fd, token, interest)
     }
 
     /// Deregisters `fd` from this poller. Must be called before closing `fd`.
@@ -240,19 +238,14 @@ impl FdPoller {
         self.inner.deregister(fd)
     }
 
-    /// Arms (or resets) a oneshot timer identified by `timer_id` to fire after `after` with `token`.
-    pub fn arm_timer(
-        &mut self,
-        timer_id: usize,
-        token: usize,
-        after: Duration,
-    ) -> Result<(), CtlError> {
-        self.inner.arm_timer(timer_id, token, after)
+    /// Arms (or resets) a oneshot timer identified by `token` to fire after `after`.
+    pub fn arm_timer(&mut self, token: usize, after: Duration) -> Result<(), CtlError> {
+        self.inner.arm_timer(token, after)
     }
 
     /// Cancels a previously armed timer (no-op if already fired or not armed).
-    pub fn disarm_timer(&mut self, timer_id: usize) -> Result<(), CtlError> {
-        self.inner.disarm_timer(timer_id)
+    pub fn disarm_timer(&mut self, token: usize) -> Result<(), CtlError> {
+        self.inner.disarm_timer(token)
     }
 
     /// Blocks until at least one registered FD, timer, or [`FdPollerWaker::wake`] fires,
@@ -335,31 +328,39 @@ mod macos {
         }
     }
 
-    fn apply_changes(
+    fn apply_changes_with_receipts(
         kq_fd: RawFd,
         changes: &[libc::kevent],
         ignore_delete_missing: bool,
-    ) -> Result<(), CtlError> {
+    ) -> Result<[i32; 2], CtlError> {
+        let mut results = [0i32; 2];
         if changes.is_empty() {
-            return Ok(());
+            return Ok(results);
         }
         let mut receipts = [empty_kevent(); 2];
         let count = changes.len().min(receipts.len());
-        // SAFETY: `changes` and `receipts` have at least `count` initialized `kevent` slots.
-        let n = unsafe {
-            libc::kevent(
-                kq_fd,
-                changes.as_ptr(),
-                count as libc::c_int,
-                receipts.as_mut_ptr(),
-                count as libc::c_int,
-                std::ptr::null(),
-            )
+        let n = loop {
+            // SAFETY: `changes` and `receipts` have at least `count` initialized `kevent` slots.
+            let rc = unsafe {
+                libc::kevent(
+                    kq_fd,
+                    changes.as_ptr(),
+                    count as libc::c_int,
+                    receipts.as_mut_ptr(),
+                    count as libc::c_int,
+                    std::ptr::null(),
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(CtlError::io("kevent", err));
+            }
+            break rc as usize;
         };
-        if n < 0 {
-            return Err(CtlError::io("kevent", std::io::Error::last_os_error()));
-        }
-        for (idx, ev) in receipts[..(n as usize)].iter().enumerate() {
+        for (idx, ev) in receipts[..n.min(count)].iter().enumerate() {
             if (ev.flags & libc::EV_ERROR) != 0 && ev.data != 0 {
                 let errno = i32::try_from(ev.data).unwrap_or(libc::EINVAL);
                 let is_delete = changes
@@ -369,6 +370,20 @@ mod macos {
                 {
                     continue;
                 }
+                results[idx] = errno;
+            }
+        }
+        Ok(results)
+    }
+
+    fn apply_changes(
+        kq_fd: RawFd,
+        changes: &[libc::kevent],
+        ignore_delete_missing: bool,
+    ) -> Result<(), CtlError> {
+        let results = apply_changes_with_receipts(kq_fd, changes, ignore_delete_missing)?;
+        for errno in results.into_iter().take(changes.len()) {
+            if errno != 0 {
                 return Err(CtlError::io(
                     "kevent(EV_ERROR)",
                     std::io::Error::from_raw_os_error(errno),
@@ -393,25 +408,27 @@ mod macos {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            // SAFETY: `self.kq` is a live kqueue descriptor and `trigger` is a valid stack kevent.
-            let rc = unsafe {
-                libc::kevent(
-                    self.kq.as_raw_fd(),
-                    &trigger,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    return Ok(());
+            loop {
+                // SAFETY: `self.kq` is a live kqueue descriptor and `trigger` is a valid stack kevent.
+                let rc = unsafe {
+                    libc::kevent(
+                        self.kq.as_raw_fd(),
+                        &trigger,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(CtlError::io("kevent(EVFILT_USER, NOTE_TRIGGER)", err));
                 }
-                return Err(CtlError::io("kevent(EVFILT_USER, NOTE_TRIGGER)", err));
+                return Ok(());
             }
-            Ok(())
         }
     }
 
@@ -453,141 +470,114 @@ mod macos {
             }
         }
 
-        pub(super) fn register(
+        pub(super) fn set_interest(
             &mut self,
             fd: RawFd,
             token: usize,
             interest: PollInterest,
         ) -> Result<(), CtlError> {
-            let mut changes = [empty_kevent(); 2];
-            let mut n = 0;
-            if interest.wants_read() {
-                changes[n] = libc::kevent {
-                    ident: fd as usize,
-                    filter: libc::EVFILT_READ,
-                    flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut libc::c_void,
-                };
-                n += 1;
-            }
-            if interest.wants_write() {
-                changes[n] = libc::kevent {
-                    ident: fd as usize,
-                    filter: libc::EVFILT_WRITE,
-                    flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut libc::c_void,
-                };
-                n += 1;
-            }
-            apply_changes(self.kq.as_raw_fd(), &changes[..n], false)?;
-            self.registered.insert(fd, interest);
-            Ok(())
-        }
-
-        pub(super) fn modify(
-            &mut self,
-            fd: RawFd,
-            token: usize,
-            interest: PollInterest,
-        ) -> Result<(), CtlError> {
-            let Some(prev) = self.registered.get(&fd).copied() else {
-                return self.register(fd, token, interest);
-            };
-            let mut changes = [empty_kevent(); 2];
-            let mut n = 0;
-            if interest.wants_read() {
-                changes[n] = libc::kevent {
-                    ident: fd as usize,
-                    filter: libc::EVFILT_READ,
-                    flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut libc::c_void,
-                };
-                n += 1;
-            } else if prev.wants_read() {
-                changes[n] = libc::kevent {
-                    ident: fd as usize,
-                    filter: libc::EVFILT_READ,
-                    flags: libc::EV_DELETE | libc::EV_RECEIPT,
-                    fflags: 0,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
-                };
-                n += 1;
-            }
-            if interest.wants_write() {
-                changes[n] = libc::kevent {
-                    ident: fd as usize,
-                    filter: libc::EVFILT_WRITE,
-                    flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut libc::c_void,
-                };
-                n += 1;
-            } else if prev.wants_write() {
-                changes[n] = libc::kevent {
-                    ident: fd as usize,
-                    filter: libc::EVFILT_WRITE,
-                    flags: libc::EV_DELETE | libc::EV_RECEIPT,
-                    fflags: 0,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
-                };
-                n += 1;
-            }
-            apply_changes(self.kq.as_raw_fd(), &changes[..n], true)?;
-            self.registered.insert(fd, interest);
-            Ok(())
+            self.update_filters(fd, token, Some(interest))
         }
 
         pub(super) fn deregister(&mut self, fd: RawFd) -> Result<(), CtlError> {
-            let Some(prev) = self.registered.remove(&fd) else {
+            if !self.registered.contains_key(&fd) {
                 return Ok(());
-            };
-            let mut changes = [empty_kevent(); 2];
-            let mut n = 0;
-            if prev.wants_read() {
-                changes[n] = libc::kevent {
-                    ident: fd as usize,
-                    filter: libc::EVFILT_READ,
-                    flags: libc::EV_DELETE | libc::EV_RECEIPT,
-                    fflags: 0,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
-                };
-                n += 1;
             }
-            if prev.wants_write() {
-                changes[n] = libc::kevent {
-                    ident: fd as usize,
-                    filter: libc::EVFILT_WRITE,
-                    flags: libc::EV_DELETE | libc::EV_RECEIPT,
-                    fflags: 0,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
-                };
-                n += 1;
-            }
-            apply_changes(self.kq.as_raw_fd(), &changes[..n], true)
+            self.update_filters(fd, 0, None)
         }
 
-        pub(super) fn arm_timer(
+        fn update_filters(
             &mut self,
-            timer_id: usize,
+            fd: RawFd,
             token: usize,
-            after: Duration,
+            next: Option<PollInterest>,
         ) -> Result<(), CtlError> {
+            let prev = self.registered.get(&fd).copied();
+            let had_r = prev.is_some_and(PollInterest::wants_read);
+            let had_w = prev.is_some_and(PollInterest::wants_write);
+            let want_r = next.is_some_and(PollInterest::wants_read);
+            let want_w = next.is_some_and(PollInterest::wants_write);
+
+            let mut changes = [empty_kevent(); 2];
+            let mut is_read_slot = [false; 2];
+            let mut is_add_slot = [false; 2];
+            let mut n = 0;
+
+            for (filter, is_read, want, had) in [
+                (libc::EVFILT_READ, true, want_r, had_r),
+                (libc::EVFILT_WRITE, false, want_w, had_w),
+            ] {
+                if want {
+                    changes[n] = libc::kevent {
+                        ident: fd as usize,
+                        filter,
+                        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
+                        fflags: 0,
+                        data: 0,
+                        udata: token as *mut libc::c_void,
+                    };
+                    is_read_slot[n] = is_read;
+                    is_add_slot[n] = true;
+                    n += 1;
+                } else if had {
+                    changes[n] = libc::kevent {
+                        ident: fd as usize,
+                        filter,
+                        flags: libc::EV_DELETE | libc::EV_RECEIPT,
+                        fflags: 0,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    };
+                    is_read_slot[n] = is_read;
+                    is_add_slot[n] = false;
+                    n += 1;
+                }
+            }
+
+            let receipts = apply_changes_with_receipts(self.kq.as_raw_fd(), &changes[..n], true)?;
+            let mut now_r = had_r;
+            let mut now_w = had_w;
+            let mut first_errno = 0i32;
+            for idx in 0..n {
+                if receipts[idx] == 0 {
+                    if is_read_slot[idx] {
+                        now_r = is_add_slot[idx];
+                    } else {
+                        now_w = is_add_slot[idx];
+                    }
+                } else if first_errno == 0 {
+                    first_errno = receipts[idx];
+                }
+            }
+            match (now_r, now_w) {
+                (true, true) => {
+                    self.registered.insert(fd, PollInterest::ReadWrite);
+                }
+                (true, false) => {
+                    self.registered.insert(fd, PollInterest::Readable);
+                }
+                (false, true) => {
+                    self.registered.insert(fd, PollInterest::Writable);
+                }
+                (false, false) => {
+                    self.registered.remove(&fd);
+                }
+            }
+            if first_errno != 0 {
+                return Err(CtlError::io(
+                    "kevent(EV_ERROR)",
+                    std::io::Error::from_raw_os_error(first_errno),
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn arm_timer(&mut self, token: usize, after: Duration) -> Result<(), CtlError> {
             let ms = isize::try_from(after.as_millis())
                 .unwrap_or(isize::MAX)
                 .max(1);
             let change = libc::kevent {
-                ident: timer_id,
+                ident: token,
                 filter: libc::EVFILT_TIMER,
                 flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT | libc::EV_RECEIPT,
                 fflags: 0,
@@ -597,9 +587,9 @@ mod macos {
             apply_changes(self.kq.as_raw_fd(), &[change], false)
         }
 
-        pub(super) fn disarm_timer(&mut self, timer_id: usize) -> Result<(), CtlError> {
+        pub(super) fn disarm_timer(&mut self, token: usize) -> Result<(), CtlError> {
             let change = libc::kevent {
-                ident: timer_id,
+                ident: token,
                 filter: libc::EVFILT_TIMER,
                 flags: libc::EV_DELETE | libc::EV_RECEIPT,
                 fflags: 0,
@@ -819,25 +809,27 @@ mod posix {
     impl PipeWaker {
         pub(super) fn wake(&self) -> Result<(), CtlError> {
             let byte: u8 = 1;
-            // SAFETY: `write_fd` is a valid non-blocking pipe write end and `&byte` is 1 readable byte.
-            let rc = unsafe {
-                libc::write(
-                    self.write_fd.as_raw_fd(),
-                    (&byte as *const u8).cast::<libc::c_void>(),
-                    1,
-                )
-            };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
-                    return Ok(());
+            loop {
+                // SAFETY: `write_fd` is a valid non-blocking pipe write end and `&byte` is 1 readable byte.
+                let rc = unsafe {
+                    libc::write(
+                        self.write_fd.as_raw_fd(),
+                        (&byte as *const u8).cast::<libc::c_void>(),
+                        1,
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        return Ok(());
+                    }
+                    return Err(CtlError::io("wake pipe write", err));
                 }
-                return Err(CtlError::io("wake pipe write", err));
+                return Ok(());
             }
-            Ok(())
         }
     }
 
@@ -845,7 +837,7 @@ mod posix {
         wake_read: OwnedFd,
         wake_write: Arc<OwnedFd>,
         entries: HashMap<RawFd, (usize, PollInterest)>,
-        timers: HashMap<usize, (usize, Instant)>,
+        timers: HashMap<usize, Instant>,
         pollfds: Vec<libc::pollfd>,
         tokens: Vec<usize>,
     }
@@ -858,8 +850,12 @@ mod posix {
                 return Err(CtlError::io("pipe", std::io::Error::last_os_error()));
             }
             // SAFETY: both ends returned by `pipe(2)` are valid new descriptors.
-            let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-            let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let (wake_read, wake_write) = unsafe {
+                (
+                    OwnedFd::from_raw_fd(fds[0]),
+                    OwnedFd::from_raw_fd(fds[1]),
+                )
+            };
             set_fd_cloexec(wake_read.as_raw_fd())?;
             set_fd_cloexec(wake_write.as_raw_fd())?;
             set_nonblocking(wake_read.as_raw_fd())?;
@@ -881,17 +877,7 @@ mod posix {
             }
         }
 
-        pub(super) fn register(
-            &mut self,
-            fd: RawFd,
-            token: usize,
-            interest: PollInterest,
-        ) -> Result<(), CtlError> {
-            self.entries.insert(fd, (token, interest));
-            Ok(())
-        }
-
-        pub(super) fn modify(
+        pub(super) fn set_interest(
             &mut self,
             fd: RawFd,
             token: usize,
@@ -906,19 +892,14 @@ mod posix {
             Ok(())
         }
 
-        pub(super) fn arm_timer(
-            &mut self,
-            timer_id: usize,
-            token: usize,
-            after: Duration,
-        ) -> Result<(), CtlError> {
+        pub(super) fn arm_timer(&mut self, token: usize, after: Duration) -> Result<(), CtlError> {
             let deadline = Instant::now() + after.max(Duration::from_millis(1));
-            self.timers.insert(timer_id, (token, deadline));
+            self.timers.insert(token, deadline);
             Ok(())
         }
 
-        pub(super) fn disarm_timer(&mut self, timer_id: usize) -> Result<(), CtlError> {
-            self.timers.remove(&timer_id);
+        pub(super) fn disarm_timer(&mut self, token: usize) -> Result<(), CtlError> {
+            self.timers.remove(&token);
             Ok(())
         }
 
@@ -929,7 +910,7 @@ mod posix {
         ) -> Result<usize, CtlError> {
             events.clear();
             let now = Instant::now();
-            let next_timer = self.timers.values().map(|(_, dl)| *dl).min();
+            let next_timer = self.timers.values().copied().min();
             let eff_timeout = match (timeout, next_timer) {
                 (Some(t), Some(dl)) => Some(t.min(dl.saturating_duration_since(now))),
                 (Some(t), None) => Some(t),
@@ -1021,7 +1002,7 @@ mod posix {
             }
 
             let after = Instant::now();
-            self.timers.retain(|_, &mut (token, dl)| {
+            self.timers.retain(|&token, &mut dl| {
                 if dl <= after {
                     events.push(PollEvent {
                         token,
@@ -1140,6 +1121,10 @@ mod tests {
     fn wait_ready_poll_detects_readable_writable_hangup_timeout_and_ebadf() -> TestResult {
         let (a, mut b) = UnixStream::pair()?;
 
+        // Sub-millisecond non-zero timeout does not error and returns idle cleanly.
+        let sub_ms = wait_ready(a.as_raw_fd(), PollInterest::Readable, Duration::from_micros(100))?;
+        assert!(!sub_ms.readable && !sub_ms.hangup);
+
         // Timeout when nothing is readable.
         let idle = wait_ready(a.as_raw_fd(), PollInterest::Readable, Duration::from_millis(10))?;
         assert!(!idle.readable && !idle.hangup);
@@ -1211,23 +1196,24 @@ mod tests {
         a.read_exact(&mut buf)?;
         assert_eq!(&buf, b"hello");
 
-        // 3. On-demand EVFILT_WRITE arm + disarm.
+        // 3. On-demand EVFILT_WRITE arm + disarm, plus re-register narrowing removes stale write filter.
         poller.modify(a.as_raw_fd(), TOK_A, PollInterest::ReadWrite)?;
         let n = poller.wait(&mut events, Some(Duration::from_millis(200)))?;
         assert!(n >= 1);
         assert!(events.iter().any(|e| e.token == TOK_A && e.writable));
 
-        poller.modify(a.as_raw_fd(), TOK_A, PollInterest::Readable)?;
+        poller.register(a.as_raw_fd(), TOK_A, PollInterest::Readable)?;
         assert_eq!(
             poller.wait(&mut events, Some(Duration::from_millis(15)))?,
             0,
-            "disarming EVFILT_WRITE must stop writable wakeups"
+            "re-registering with narrowed Readable interest must remove EVFILT_WRITE"
         );
 
-        // 4. Oneshot EVFILT_TIMER arm, fire once, and disarm.
-        const TIMER_ID: usize = 99;
+        // 4. Oneshot EVFILT_TIMER arm, reset/extend, fire once, and disarm.
         const TIMER_TOK: usize = 9900;
-        poller.arm_timer(TIMER_ID, TIMER_TOK, Duration::from_millis(25))?;
+        poller.arm_timer(TIMER_TOK, Duration::from_millis(25))?;
+        // Resetting the same timer extends its deadline cleanly.
+        poller.arm_timer(TIMER_TOK, Duration::from_millis(35))?;
         let n = poller.wait(&mut events, Some(Duration::from_millis(500)))?;
         assert!(n >= 1);
         assert!(events.iter().any(|e| e.token == TIMER_TOK && e.timer));
@@ -1235,11 +1221,21 @@ mod tests {
         assert_eq!(poller.wait(&mut events, Some(Duration::from_millis(40)))?, 0);
 
         // Armed then disarmed timer must not fire.
-        poller.arm_timer(TIMER_ID, TIMER_TOK, Duration::from_millis(20))?;
-        poller.disarm_timer(TIMER_ID)?;
+        poller.arm_timer(TIMER_TOK, Duration::from_millis(20))?;
+        poller.disarm_timer(TIMER_TOK)?;
         assert_eq!(poller.wait(&mut events, Some(Duration::from_millis(50)))?, 0);
 
-        // 5. Hangup delivery on peer close, then clean deregister before close.
+        // 5. Negative fd rejected fail-closed with EBADF on both register and modify.
+        assert!(matches!(
+            poller.register(-1, 1, PollInterest::Readable),
+            Err(CtlError::Io { ref source, .. }) if source.raw_os_error() == Some(libc::EBADF)
+        ));
+        assert!(matches!(
+            poller.modify(-1, 1, PollInterest::Readable),
+            Err(CtlError::Io { ref source, .. }) if source.raw_os_error() == Some(libc::EBADF)
+        ));
+
+        // 6. Hangup delivery on peer close, then clean deregister before close.
         drop(b);
         let n = poller.wait(&mut events, Some(Duration::from_millis(200)))?;
         assert!(n >= 1);
@@ -1248,7 +1244,7 @@ mod tests {
         drop(a);
 
         // Disarming an already-absent timer and deregistering an already-absent fd are no-ops.
-        poller.disarm_timer(TIMER_ID)?;
+        poller.disarm_timer(TIMER_TOK)?;
         poller.deregister(-1)?;
         Ok(())
     }
