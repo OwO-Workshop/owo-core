@@ -693,6 +693,9 @@ impl BuddyService {
     /// Plans an immediate `hw.draw` for an active mini-game right after a Tier 2 lease is granted.
     pub fn plan_active_minigame_hw_draw(&mut self) -> Result<BuddyEffects, BuddyError> {
         let mut effects = BuddyEffects::default();
+        if !self.habitat_active() {
+            return Ok(effects);
+        }
         if let Some(ref game) = self.active_minigame {
             let frame = game.render_frame();
             let sprite_hash = self.plan_minigame_sprite_upload(&frame, &mut effects)?;
@@ -715,7 +718,7 @@ impl BuddyService {
         resolved_tier: u8,
     ) -> Result<BuddyEffects, BuddyError> {
         let should_release = !self.hw.hw_display_active()
-            || (resolved_tier == HW_TIER_AMBIENT && !self.habitat_active())
+            || !self.habitat_active()
             || (resolved_tier == HW_TIER_INTERACTIVE && self.active_minigame.is_none());
         if should_release {
             let mut eff = BuddyEffects::default();
@@ -1929,6 +1932,11 @@ impl BuddyService {
         &mut self,
         args: &Map<String, Value>,
     ) -> Result<BuddyActionOutcome, BuddyError> {
+        if !self.habitat_active() {
+            return Err(BuddyError::Conflict(
+                "cannot start mini-game while visual Buddy habitat is inactive".into(),
+            ));
+        }
         let game_id = args
             .get("game_id")
             .and_then(Value::as_str)

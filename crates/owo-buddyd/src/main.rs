@@ -76,13 +76,6 @@ fn parse_args() -> Result<CliArgs, BuddyError> {
                 })?;
                 out.buddy_root = Some(PathBuf::from(val));
             }
-            // Deprecated Wave B2->B3 compat shim: ignored until `owod/tests/daemon_reconnect.rs`
-            // drops `--display-mode fun` in Wave B3 (never triggers Boring self-exit).
-            "--display-mode" => {
-                let _ = args.next().ok_or_else(|| {
-                    BuddyError::InvalidParams("--display-mode requires a value".into())
-                })?;
-            }
             "--brain" => {
                 let val = args.next().ok_or_else(|| {
                     BuddyError::InvalidParams("--brain requires code|local_llm|off".into())

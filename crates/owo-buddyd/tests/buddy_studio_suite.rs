@@ -387,22 +387,13 @@ fn headless_self_check_and_deleted_display_mode_flag() -> Result<(), Box<dyn std
     let daemon_bin = env!("CARGO_BIN_EXE_owo-buddyd");
     let app_bin = env!("CARGO_BIN_EXE_owo-buddy-app");
 
-    // 1. Deleted `--display-mode` CLI flag is rejected fail-closed by `owo-buddy-app`, and
-    //    ignored as a deprecated compat no-op (never self-exiting) by `owo-buddyd`.
-    let compat_root = tmp.path().join("compat-self-check");
+    // 1. Deleted `--display-mode` CLI flag is rejected fail-closed by both binaries.
     let out_daemon = Command::new(daemon_bin)
-        .args([
-            "--display-mode",
-            "boring",
-            "--self-check",
-            "--buddy-root",
-            &compat_root.to_string_lossy(),
-        ])
+        .args(["--display-mode", "boring"])
         .output()?;
     assert!(
-        out_daemon.status.success(),
-        "owo-buddyd must ignore deprecated --display-mode compat flag without self-exiting: {}",
-        String::from_utf8_lossy(&out_daemon.stderr)
+        !out_daemon.status.success(),
+        "owo-buddyd must reject deleted --display-mode flag"
     );
 
     let out_app = Command::new(app_bin)

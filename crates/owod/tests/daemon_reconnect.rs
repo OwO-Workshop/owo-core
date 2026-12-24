@@ -419,8 +419,6 @@ fn all_core_daemons_survive_owod_kill_and_reregister_within_10s() -> TestResult 
         Command::new(buddyd_bin)
             .arg("--socket")
             .arg(&sock)
-            .arg("--display-mode")
-            .arg("fun")
             .arg("--buddy-root")
             .arg(home.root().join("products/buddy"))
             .env("OWO_HOME", home.root())

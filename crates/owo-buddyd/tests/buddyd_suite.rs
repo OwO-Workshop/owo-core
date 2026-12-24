@@ -3640,6 +3640,10 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     assert!(suppressed_eff.hw_calls.is_empty());
     assert!(suppressed_eff.audio_cmds.is_empty());
     assert!(!mock_stats.loaded.load(Ordering::SeqCst), "ambient logs must not wake lazy LLM");
+    assert!(
+        svc.dispatch_action("minigame_start", &Map::new()).is_err(),
+        "minigame_start must fail closed while !habitat_active()"
+    );
 
     // 3. `buddy.ask` works in `slate-dark` with `buddy.enabled = false`, loads lazy LLM on demand,
     //    returns structured action, and leaves visual pose/quip/AMOLED untouched!
