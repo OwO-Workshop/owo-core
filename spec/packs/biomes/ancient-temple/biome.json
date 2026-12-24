@@ -5,6 +5,8 @@
   "short_label": "Temple",
   "tag": "TORCH + MOSS",
   "mode": "pixel",
+  "chrome_style": "pixel",
+  "show_habitat": true,
   "palette": {
     "bg": "#14100d",
     "surface": "#1f1915",

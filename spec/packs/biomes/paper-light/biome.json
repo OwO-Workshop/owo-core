@@ -1,0 +1,36 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "paper-light",
+  "name": "Paper Light",
+  "short_label": "Paper Light",
+  "tag": "HIGH-CONTRAST",
+  "mode": "boring",
+  "chrome_style": "minimal",
+  "show_habitat": false,
+  "palette": {
+    "bg": "#f3f4f6",
+    "surface": "#f8f9fb",
+    "chrome": "#eef0f4",
+    "panel2": "#eef0f4",
+    "term_bg": "#fafbfc",
+    "border": "#d0d5dd",
+    "border_hi": "#98a2b3",
+    "text": "#101828",
+    "muted": "#475467",
+    "accent": "#2563eb",
+    "accent2": "#0284c7",
+    "ok": "#15803d",
+    "warn": "#b45309",
+    "err": "#b91c1c",
+    "idle": "#667085",
+    "glow": "#2563eb24"
+  },
+  "frame_style": {
+    "border_width": 1,
+    "border_radius": 4
+  },
+  "backdrop_fx": {
+    "preset": "none"
+  },
+  "speak_pill_skin": "minimal"
+}

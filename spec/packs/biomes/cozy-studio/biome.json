@@ -5,6 +5,8 @@
   "short_label": "Studio",
   "tag": "PEGBOARD",
   "mode": "pixel",
+  "chrome_style": "pixel",
+  "show_habitat": true,
   "palette": {
     "bg": "#171412",
     "surface": "#231f1c",

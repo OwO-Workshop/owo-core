@@ -5,6 +5,8 @@
   "short_label": "Ocean",
   "tag": "KELP + SONAR",
   "mode": "pixel",
+  "chrome_style": "pixel",
+  "show_habitat": true,
   "biome_auto_hat": "scuba",
   "palette": {
     "bg": "#04131a",

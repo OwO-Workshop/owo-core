@@ -1,8 +1,8 @@
 use owo_packs::{
     install_pack, load_pack, parse_manifest_str, png_crc32, validate_pack, validate_png_bytes,
-    validate_sprite_png, validate_svg_str, wcag_contrast_ratio, AnimationSpec, PackError, PackKind,
-    PackManifest, SpriteDescriptor, MAX_DECODED_RGBA_BYTES, MIN_DELETE_HOLD_MS,
-    MIN_WCAG_AA_CONTRAST,
+    validate_sprite_png, validate_svg_str, wcag_contrast_ratio, AnimationSpec, ChromeStyle,
+    PackError, PackKind, PackManifest, SpriteDescriptor, MAX_DECODED_RGBA_BYTES,
+    MIN_DELETE_HOLD_MS, MIN_WCAG_AA_CONTRAST,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -170,6 +170,7 @@ fn validates_all_v2_schema_valid_pack_fixtures() -> TestResult {
         ("sprite-pincer.json", PackKind::Sprite),
         ("biome-pack-boring.json", PackKind::Biome),
         ("biome-pack-living.json", PackKind::Biome),
+        ("biome-pack-minimal.json", PackKind::Biome),
         ("buddy-personality-pincer.json", PackKind::Buddy),
         ("gear-pack-crown.json", PackKind::Gear),
         ("gear-pack-custom-slug.json", PackKind::Gear),
@@ -194,7 +195,7 @@ fn validates_all_v2_schema_valid_pack_fixtures() -> TestResult {
 fn rejects_all_v2_schema_invalid_pack_fixtures() -> TestResult {
     let invalid_dir = repo_root().join("spec/schemas/v2/fixtures/invalid");
     type ErrorPred = fn(&PackError) -> bool;
-    let cases: [(&str, ErrorPred); 14] = [
+    let cases: [(&str, ErrorPred); 15] = [
         ("audio-pack-opus-over-512kib.json", |e| {
             matches!(e, PackError::AudioCapViolation { .. })
         }),
@@ -203,6 +204,9 @@ fn rejects_all_v2_schema_invalid_pack_fixtures() -> TestResult {
         }),
         ("audio-pack-wav-over-128kib.json", |e| {
             matches!(e, PackError::AudioCapViolation { .. })
+        }),
+        ("biome-pack-contradictory-chrome-style.json", |e| {
+            matches!(e, PackError::SchemaViolation { .. })
         }),
         ("biome-pack-hold-ms-below-floor.json", |e| {
             matches!(e, PackError::DeleteHoldTooShort { hold_ms: 400, .. })
@@ -1521,6 +1525,156 @@ fn habitat_diorama_poof_validation_and_asset_refs() -> Result<(), Box<dyn std::e
             "{id}: duration_ms {dur} outside 280..=360"
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn ticket_537_chrome_style_minimal_and_pixel_shipped_packs_validate() -> TestResult {
+    let biomes_root = repo_root().join("spec/packs/biomes");
+
+    for id in ["slate-dark", "graphite", "paper-light", "nord-clean"] {
+        let validated = validate_pack(&biomes_root.join(id), true)?;
+        assert_eq!(validated.kind, PackKind::Biome);
+        let PackManifest::Biome(biome) = validated.manifest else {
+            return Err(format!("{id}: expected Biome manifest").into());
+        };
+        assert_eq!(biome.id, id);
+        assert_eq!(biome.chrome_style, Some(ChromeStyle::Minimal));
+        assert_eq!(biome.show_habitat, Some(false));
+        assert_eq!(biome.effective_chrome_style(), ChromeStyle::Minimal);
+        assert!(!biome.effective_show_habitat());
+        assert_eq!(biome.speak_pill_skin.as_deref(), Some("minimal"));
+        assert_eq!(
+            biome.frame_style.as_ref().and_then(|f| f.border_radius),
+            Some(4)
+        );
+        assert!(wcag_contrast_ratio(&biome.palette.text, &biome.palette.bg)? >= MIN_WCAG_AA_CONTRAST);
+        assert!(
+            wcag_contrast_ratio(&biome.palette.text, &biome.palette.surface)?
+                >= MIN_WCAG_AA_CONTRAST
+        );
+        assert!(
+            wcag_contrast_ratio(&biome.palette.text, &biome.palette.chrome)?
+                >= MIN_WCAG_AA_CONTRAST
+        );
+    }
+
+    for id in [
+        "ancient-temple",
+        "christmas",
+        "cozy-studio",
+        "cyber-arcade",
+        "deep-ocean",
+        "enchanted-forest",
+        "fourth-of-july",
+        "halloween",
+        "sakura-shrine",
+        "space",
+    ] {
+        let validated = validate_pack(&biomes_root.join(id), true)?;
+        assert_eq!(validated.kind, PackKind::Biome);
+        let PackManifest::Biome(biome) = validated.manifest else {
+            return Err(format!("{id}: expected Biome manifest").into());
+        };
+        assert_eq!(biome.chrome_style, Some(ChromeStyle::Pixel));
+        assert_eq!(biome.show_habitat, Some(true));
+        assert_eq!(biome.effective_chrome_style(), ChromeStyle::Pixel);
+        assert!(biome.effective_show_habitat());
+    }
+
+    // Legacy packs omitting chrome_style and show_habitat default cleanly from mode.
+    let legacy_boring = r##"{
+        "schema": "owo.biome-pack.v1",
+        "id": "legacy-boring",
+        "name": "Legacy Boring",
+        "mode": "boring",
+        "palette": {
+            "bg": "#0f1117", "surface": "#12151d", "chrome": "#1a1e29",
+            "border": "#2b3242", "accent": "#5b8def", "glow": "#5b8def2e",
+            "text": "#e6eaf2", "muted": "#8b95a8"
+        }
+    }"##;
+    let PackManifest::Biome(lb) = parse_manifest_str(legacy_boring, true)? else {
+        return Err("expected Biome".into());
+    };
+    assert_eq!(lb.chrome_style, None);
+    assert_eq!(lb.show_habitat, None);
+    assert_eq!(lb.effective_chrome_style(), ChromeStyle::Minimal);
+    assert!(!lb.effective_show_habitat());
+
+    let legacy_pixel = r##"{
+        "schema": "owo.biome-pack.v1",
+        "id": "legacy-pixel",
+        "name": "Legacy Pixel",
+        "mode": "pixel",
+        "palette": {
+            "bg": "#14100d", "surface": "#1f1915", "chrome": "#2a211b",
+            "border": "#634d39", "accent": "#ff9f1c", "glow": "#ff9f1c7a",
+            "text": "#f6eedc", "muted": "#b8a38b"
+        }
+    }"##;
+    let PackManifest::Biome(lp) = parse_manifest_str(legacy_pixel, true)? else {
+        return Err("expected Biome".into());
+    };
+    assert_eq!(lp.chrome_style, None);
+    assert_eq!(lp.show_habitat, None);
+    assert_eq!(lp.effective_chrome_style(), ChromeStyle::Pixel);
+    assert!(lp.effective_show_habitat());
+
+    // Contradictory mode/chrome_style combinations fail closed.
+    let boring_with_pixel_chrome = r##"{
+        "schema": "owo.biome-pack.v2",
+        "id": "bad-combo-1",
+        "name": "Bad Combo 1",
+        "mode": "boring",
+        "chrome_style": "pixel",
+        "palette": {
+            "bg": "#0f1117", "surface": "#12151d", "chrome": "#1a1e29",
+            "border": "#2b3242", "accent": "#5b8def", "glow": "#5b8def2e",
+            "text": "#e6eaf2", "muted": "#8b95a8"
+        }
+    }"##;
+    assert!(matches!(
+        parse_manifest_str(boring_with_pixel_chrome, true),
+        Err(PackError::SchemaViolation { .. })
+    ));
+
+    let pixel_with_minimal_chrome = r##"{
+        "schema": "owo.biome-pack.v2",
+        "id": "bad-combo-2",
+        "name": "Bad Combo 2",
+        "mode": "pixel",
+        "chrome_style": "minimal",
+        "palette": {
+            "bg": "#14100d", "surface": "#1f1915", "chrome": "#2a211b",
+            "border": "#634d39", "accent": "#ff9f1c", "glow": "#ff9f1c7a",
+            "text": "#f6eedc", "muted": "#b8a38b"
+        }
+    }"##;
+    assert!(matches!(
+        parse_manifest_str(pixel_with_minimal_chrome, true),
+        Err(PackError::SchemaViolation { .. })
+    ));
+
+    // Pixel chrome_style with non-zero border_radius fails closed.
+    let pixel_nonzero_radius = r##"{
+        "schema": "owo.biome-pack.v2",
+        "id": "bad-radius",
+        "name": "Bad Radius",
+        "mode": "pixel",
+        "chrome_style": "pixel",
+        "palette": {
+            "bg": "#14100d", "surface": "#1f1915", "chrome": "#2a211b",
+            "border": "#634d39", "accent": "#ff9f1c", "glow": "#ff9f1c7a",
+            "text": "#f6eedc", "muted": "#b8a38b"
+        },
+        "frame_style": { "border_width": 2, "border_radius": 2 }
+    }"##;
+    assert!(matches!(
+        parse_manifest_str(pixel_nonzero_radius, true),
+        Err(PackError::SchemaViolation { .. })
+    ));
 
     Ok(())
 }

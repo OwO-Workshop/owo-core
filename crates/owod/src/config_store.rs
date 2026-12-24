@@ -21,6 +21,48 @@ use crate::log_store::contains_raw_secret_str;
 /// Maximum entries permitted in a single `config.set` / `import_batch` transaction.
 pub const MAX_BATCH_ENTRIES: usize = 4_096;
 
+/// Canonical default unified biome slug (Boring-by-default minimal clean theme).
+pub const DEFAULT_BIOME_ID: &str = "slate-dark";
+
+/// Default pixel biome slug used when migrating or aliasing `display.mode == "fun"` without a
+/// persisted pixel biome.
+pub const DEFAULT_PIXEL_BIOME_ID: &str = "ancient-temple";
+
+/// Built-in minimal clean biome slugs shipped in `spec/packs/biomes/`.
+pub const BUILTIN_MINIMAL_BIOME_IDS: &[&str] =
+    &["slate-dark", "graphite", "paper-light", "nord-clean"];
+
+const KEY_DISPLAY_BIOME: &str = "display.biome";
+const KEY_DISPLAY_MODE: &str = "display.mode";
+const KEY_DISPLAY_PALETTE: &str = "display.palette";
+
+/// Returns `true` when `biome_id` identifies a built-in minimal clean biome or legacy Boring alias.
+#[must_use]
+pub fn is_minimal_biome_id(biome_id: &str) -> bool {
+    BUILTIN_MINIMAL_BIOME_IDS.contains(&biome_id)
+        || matches!(biome_id, "default" | "slate" | "slate-enterprise")
+}
+
+/// Derives the compatibility `display.mode` (`"boring"` | `"fun"`) from a biome slug without
+/// importing `owo-packs` (keeping `owod` 100% display-blind).
+#[must_use]
+pub fn derive_display_mode_for_biome(biome_id: &str) -> &'static str {
+    if is_minimal_biome_id(biome_id) {
+        "boring"
+    } else {
+        "fun"
+    }
+}
+
+fn normalize_minimal_biome_slug(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "default" | "slate") {
+        DEFAULT_BIOME_ID
+    } else {
+        trimmed
+    }
+}
+
 /// Normalized sensitive key segments that classify an unregistered config key as secret-typed
 /// (`CHARTER.md` §10.6, `ADR-0002`). Hyphens are normalized to underscores before matching.
 const SECRET_KEY_SEGMENTS: &[&str] = &[
@@ -200,22 +242,25 @@ impl ConfigSchemaRegistry {
         let mut reg = Self::new();
         let defaults = [
             ConfigSchemaField {
-                key: "display.mode".to_owned(),
+                key: KEY_DISPLAY_MODE.to_owned(),
                 value_type: ConfigValueType::Enum(vec!["boring".to_owned(), "fun".to_owned()]),
                 default_value: Some(Value::String("boring".to_owned())),
-                description: "Global display skin mode (boring | fun)".to_owned(),
+                description: "Deprecated compatibility alias for global display mode (boring | fun)"
+                    .to_owned(),
             },
             ConfigSchemaField {
-                key: "display.palette".to_owned(),
+                key: KEY_DISPLAY_PALETTE.to_owned(),
                 value_type: ConfigValueType::String,
-                default_value: Some(Value::String("default".to_owned())),
-                description: "Active Boring color palette slug".to_owned(),
+                default_value: Some(Value::String(DEFAULT_BIOME_ID.to_owned())),
+                description: "Deprecated compatibility alias for active minimal color palette slug"
+                    .to_owned(),
             },
             ConfigSchemaField {
-                key: "display.biome".to_owned(),
+                key: KEY_DISPLAY_BIOME.to_owned(),
                 value_type: ConfigValueType::String,
-                default_value: Some(Value::String("default".to_owned())),
-                description: "Active Fun biome slug".to_owned(),
+                default_value: Some(Value::String(DEFAULT_BIOME_ID.to_owned())),
+                description: "Active unified biome slug (minimal clean theme or pixel biome)"
+                    .to_owned(),
             },
             ConfigSchemaField {
                 key: "display.audio".to_owned(),
@@ -985,13 +1030,28 @@ impl ConfigStore {
         read_current_rev(&self.conn)
     }
 
-    /// Reads a single key snapshot from `config_kv`.
+    /// Reads a single key snapshot from `config_kv`, applying `config_kv.rev`-ordered read
+    /// compatibility aliasing for `display.biome`, `display.mode`, and `display.palette`.
     pub fn get(&self, key: &str) -> Result<Option<ConfigEntrySnapshot>, ConfigStoreError> {
         if !is_valid_config_key(key) {
             return Err(ConfigStoreError::InvalidParams(format!(
                 "invalid config key '{key}'"
             )));
         }
+        if matches!(key, KEY_DISPLAY_BIOME | KEY_DISPLAY_MODE | KEY_DISPLAY_PALETTE) {
+            let raw = self.read_raw_display_entries()?;
+            let resolved = resolve_display_compat(&raw);
+            return Ok(match key {
+                KEY_DISPLAY_BIOME => resolved.biome,
+                KEY_DISPLAY_MODE => resolved.mode,
+                KEY_DISPLAY_PALETTE => resolved.palette,
+                _ => None,
+            });
+        }
+        self.get_raw(key)
+    }
+
+    fn get_raw(&self, key: &str) -> Result<Option<ConfigEntrySnapshot>, ConfigStoreError> {
         let row = self
             .conn
             .query_row(
@@ -1015,37 +1075,94 @@ impl ConfigStore {
         match row {
             None => Ok(None),
             Some((k, val_json, rev, ts, actor_id, origin_client_id)) => {
-                let value: Value = serde_json::from_str(&val_json)
-                    .map_err(|err| ConfigStoreError::json("decode config_kv value", err))?;
-                Ok(Some(ConfigEntrySnapshot {
-                    key: k,
-                    value,
-                    rev: parse_nonneg_u64(rev, "config_kv.rev")?,
-                    updated_ts_ms: parse_nonneg_u64(ts, "config_kv.updated_ts_ms")?,
-                    actor_id,
-                    origin_client_id,
-                }))
+                decode_entry_snapshot(k, &val_json, rev, ts, actor_id, origin_client_id).map(Some)
             }
         }
     }
 
-    /// Returns all current `config_kv` entries in deterministic key order.
+    fn read_raw_display_entries(&self) -> Result<DisplayCompatEntries, ConfigStoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT key, value_json, rev, updated_ts_ms, actor_id, origin_client_id
+                 FROM config_kv
+                 WHERE key IN ('display.biome', 'display.mode', 'display.palette')",
+            )
+            .map_err(|err| ConfigStoreError::sqlite("prepare read_raw_display_entries", err))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|err| ConfigStoreError::sqlite("query read_raw_display_entries", err))?;
+
+        let mut raw = DisplayCompatEntries::default();
+        for row in rows {
+            let (k, val_json, rev, ts, actor_id, origin_client_id) =
+                row.map_err(|err| ConfigStoreError::sqlite("row read_raw_display_entries", err))?;
+            let snap = decode_entry_snapshot(k, &val_json, rev, ts, actor_id, origin_client_id)?;
+            match snap.key.as_str() {
+                KEY_DISPLAY_BIOME => raw.biome = Some(snap),
+                KEY_DISPLAY_MODE => raw.mode = Some(snap),
+                KEY_DISPLAY_PALETTE => raw.palette = Some(snap),
+                _ => {}
+            }
+        }
+        Ok(raw)
+    }
+
+    /// Returns all current `config_kv` entries in deterministic key order, projecting derived
+    /// display compatibility keys whenever any display key is persisted.
     pub fn get_all(&self) -> Result<BTreeMap<String, Value>, ConfigStoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT key, value_json FROM config_kv ORDER BY key ASC")
+            .prepare(
+                "SELECT key, value_json, rev, updated_ts_ms, actor_id, origin_client_id
+                 FROM config_kv
+                 ORDER BY key ASC",
+            )
             .map_err(|err| ConfigStoreError::sqlite("prepare get_all", err))?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
             .map_err(|err| ConfigStoreError::sqlite("query get_all", err))?;
 
         let mut out = BTreeMap::new();
+        let mut raw = DisplayCompatEntries::default();
         for row in rows {
-            let (key, val_json) =
+            let (key, val_json, rev, ts, actor_id, origin_client_id) =
                 row.map_err(|err| ConfigStoreError::sqlite("row get_all", err))?;
-            let val: Value = serde_json::from_str(&val_json)
-                .map_err(|err| ConfigStoreError::json("decode get_all value", err))?;
-            out.insert(key, val);
+            let snap = decode_entry_snapshot(key, &val_json, rev, ts, actor_id, origin_client_id)?;
+            out.insert(snap.key.clone(), snap.value.clone());
+            match snap.key.as_str() {
+                KEY_DISPLAY_BIOME => raw.biome = Some(snap),
+                KEY_DISPLAY_MODE => raw.mode = Some(snap),
+                KEY_DISPLAY_PALETTE => raw.palette = Some(snap),
+                _ => {}
+            }
+        }
+        if raw.biome.is_some() || raw.mode.is_some() || raw.palette.is_some() {
+            let resolved = resolve_display_compat(&raw);
+            for entry in [resolved.biome, resolved.mode, resolved.palette]
+                .into_iter()
+                .flatten()
+            {
+                out.insert(entry.key, entry.value);
+            }
         }
         Ok(out)
     }
@@ -1783,6 +1900,182 @@ impl ConfigStore {
     pub fn write_lkg(&self) -> Result<PathBuf, ConfigStoreError> {
         Ok(write_lkg_checkpoint(&self.conn, &self.db_path)?)
     }
+}
+
+#[derive(Default)]
+struct DisplayCompatEntries {
+    biome: Option<ConfigEntrySnapshot>,
+    mode: Option<ConfigEntrySnapshot>,
+    palette: Option<ConfigEntrySnapshot>,
+}
+
+fn synth_display_entry(
+    key: &str,
+    value: &str,
+    src: &ConfigEntrySnapshot,
+) -> ConfigEntrySnapshot {
+    ConfigEntrySnapshot {
+        key: key.to_owned(),
+        value: Value::String(value.to_owned()),
+        rev: src.rev,
+        updated_ts_ms: src.updated_ts_ms,
+        actor_id: src.actor_id.clone(),
+        origin_client_id: src.origin_client_id.clone(),
+    }
+}
+
+fn resolve_display_compat(raw: &DisplayCompatEntries) -> DisplayCompatEntries {
+    let biome = raw.biome.as_ref();
+    let mode = raw.mode.as_ref();
+    let palette = raw.palette.as_ref();
+    if biome.is_none() && mode.is_none() && palette.is_none() {
+        return DisplayCompatEntries::default();
+    }
+
+    let resolved_mode = match (biome, mode) {
+        (Some(b), Some(m)) if b.rev > m.rev => b
+            .value
+            .as_str()
+            .map(|bs| synth_display_entry(KEY_DISPLAY_MODE, derive_display_mode_for_biome(bs), b))
+            .or_else(|| Some(m.clone())),
+        (Some(b), None) => b
+            .value
+            .as_str()
+            .map(|bs| synth_display_entry(KEY_DISPLAY_MODE, derive_display_mode_for_biome(bs), b)),
+        (_, Some(m)) => Some(m.clone()),
+        (None, None) => palette.map(|p| synth_display_entry(KEY_DISPLAY_MODE, "boring", p)),
+    };
+
+    let resolved_palette = match (biome, palette) {
+        (None, Some(p)) => Some(p.clone()),
+        (Some(b), Some(p)) if p.rev >= b.rev => Some(p.clone()),
+        (Some(b), _)
+            if b.value
+                .as_str()
+                .is_some_and(|bs| is_minimal_biome_id(bs.trim())) =>
+        {
+            let derived = b
+                .value
+                .as_str()
+                .map(normalize_minimal_biome_slug)
+                .unwrap_or(DEFAULT_BIOME_ID);
+            Some(synth_display_entry(KEY_DISPLAY_PALETTE, derived, b))
+        }
+        (_, Some(p)) => Some(p.clone()),
+        _ => None,
+    };
+
+    let effective_mode_is_boring = resolved_mode
+        .as_ref()
+        .and_then(|m| m.value.as_str())
+        != Some("fun");
+
+    let resolved_biome = match biome {
+        Some(b) => {
+            if let Some(m) = mode.filter(|m| m.rev > b.rev) {
+                match m.value.as_str() {
+                    Some("boring") => {
+                        let derived = palette
+                            .and_then(|p| p.value.as_str())
+                            .map(normalize_minimal_biome_slug)
+                            .unwrap_or(DEFAULT_BIOME_ID);
+                        let src = palette.filter(|p| p.rev > m.rev).unwrap_or(m);
+                        Some(synth_display_entry(KEY_DISPLAY_BIOME, derived, src))
+                    }
+                    Some("fun") => {
+                        let keep_pixel = b
+                            .value
+                            .as_str()
+                            .map(str::trim)
+                            .is_some_and(|bs| !bs.is_empty() && !is_minimal_biome_id(bs));
+                        if keep_pixel {
+                            Some(b.clone())
+                        } else {
+                            Some(synth_display_entry(
+                                KEY_DISPLAY_BIOME,
+                                DEFAULT_PIXEL_BIOME_ID,
+                                m,
+                            ))
+                        }
+                    }
+                    _ => Some(b.clone()),
+                }
+            } else if effective_mode_is_boring
+                && palette.is_some_and(|p| p.rev > b.rev)
+            {
+                let Some(p) = palette else {
+                    return DisplayCompatEntries {
+                        biome: Some(b.clone()),
+                        mode: resolved_mode,
+                        palette: resolved_palette,
+                    };
+                };
+                let derived = p
+                    .value
+                    .as_str()
+                    .map(normalize_minimal_biome_slug)
+                    .unwrap_or(DEFAULT_BIOME_ID);
+                Some(synth_display_entry(KEY_DISPLAY_BIOME, derived, p))
+            } else {
+                Some(b.clone())
+            }
+        }
+        None => {
+            if let Some(m) = mode {
+                match m.value.as_str() {
+                    Some("boring") => {
+                        let derived = palette
+                            .and_then(|p| p.value.as_str())
+                            .map(normalize_minimal_biome_slug)
+                            .unwrap_or(DEFAULT_BIOME_ID);
+                        let src = palette.filter(|p| p.rev > m.rev).unwrap_or(m);
+                        Some(synth_display_entry(KEY_DISPLAY_BIOME, derived, src))
+                    }
+                    Some("fun") => Some(synth_display_entry(
+                        KEY_DISPLAY_BIOME,
+                        DEFAULT_PIXEL_BIOME_ID,
+                        m,
+                    )),
+                    _ => None,
+                }
+            } else {
+                palette.map(|p| {
+                    let derived = p
+                        .value
+                        .as_str()
+                        .map(normalize_minimal_biome_slug)
+                        .unwrap_or(DEFAULT_BIOME_ID);
+                    synth_display_entry(KEY_DISPLAY_BIOME, derived, p)
+                })
+            }
+        }
+    };
+
+    DisplayCompatEntries {
+        biome: resolved_biome,
+        mode: resolved_mode,
+        palette: resolved_palette,
+    }
+}
+
+fn decode_entry_snapshot(
+    key: String,
+    val_json: &str,
+    rev: i64,
+    ts: i64,
+    actor_id: String,
+    origin_client_id: Option<String>,
+) -> Result<ConfigEntrySnapshot, ConfigStoreError> {
+    let value: Value = serde_json::from_str(val_json)
+        .map_err(|err| ConfigStoreError::json("decode config_kv value", err))?;
+    Ok(ConfigEntrySnapshot {
+        key,
+        value,
+        rev: parse_nonneg_u64(rev, "config_kv.rev")?,
+        updated_ts_ms: parse_nonneg_u64(ts, "config_kv.updated_ts_ms")?,
+        actor_id,
+        origin_client_id,
+    })
 }
 
 fn parse_nonneg_u64(raw: i64, column: &str) -> Result<u64, ConfigStoreError> {

@@ -5,6 +5,8 @@
   "short_label": "Space",
   "tag": "PCB + LEDS",
   "mode": "pixel",
+  "chrome_style": "pixel",
+  "show_habitat": true,
   "palette": {
     "bg": "#070b14",
     "surface": "#0e1726",
