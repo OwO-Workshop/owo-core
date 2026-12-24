@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::MAX_SUN_PATH_BYTES;
+use crate::{FRAME_HEADER_LEN, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES};
 use crate::error::CtlError;
 use crate::model::is_valid_service_id;
 use crate::peer::{
@@ -384,6 +384,48 @@ pub fn verify_socket_file(path: &Path) -> Result<(), CtlError> {
             expected_uid,
             reason: "socket exposes group or world permission bits (must be 0600)".into(),
         });
+    }
+    Ok(())
+}
+
+/// Target `AF_UNIX` `SO_SNDBUF`/`SO_RCVBUF` size (`MAX_FRAME_BYTES + FRAME_HEADER_LEN` = `262_148` B).
+///
+/// Compile-time capped so peer input can never inflate kernel socket buffers.
+const AF_UNIX_MTU_BUF_BYTES: usize = MAX_FRAME_BYTES + FRAME_HEADER_LEN;
+
+const _: () = assert!(AF_UNIX_MTU_BUF_BYTES <= libc::c_int::MAX as usize);
+
+/// Applies best-effort full-MTU `SO_SNDBUF` and `SO_RCVBUF` tuning (`262_148` B, compile-time
+/// capped and never peer-controlled) on an `AF_UNIX` socket.
+///
+/// Treats `ENOBUFS`, `EINVAL`, and `ENOTCONN` as a clean fallback to kernel defaults while
+/// propagating descriptor errors (`EBADF`, `ENOTSOCK`) and leaving `SO_NOSIGPIPE` fail-closed.
+pub fn tune_af_unix_buffers(fd: std::os::fd::RawFd) -> Result<(), CtlError> {
+    let target = AF_UNIX_MTU_BUF_BYTES as libc::c_int;
+    for (opt_name, opt_label) in [
+        (libc::SO_SNDBUF, "setsockopt(SO_SNDBUF)"),
+        (libc::SO_RCVBUF, "setsockopt(SO_RCVBUF)"),
+    ] {
+        // SAFETY: `target` is a valid `c_int` matching `SO_SNDBUF` / `SO_RCVBUF`.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt_name,
+                (&target as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOBUFS | libc::EINVAL | libc::ENOTCONN)
+            ) {
+                continue;
+            }
+            return Err(CtlError::io(opt_label, err));
+        }
     }
     Ok(())
 }
@@ -921,8 +963,9 @@ impl CtlUnixListener {
             .map_err(|err| CtlError::io(format!("set_nonblocking {}", self.path.display()), err))
     }
 
-    /// Accepts one connection, sets `SO_NOSIGPIPE`, and runs strict fail-closed server peer
-    /// authentication (`peer_euid == geteuid()`; never permits `launchd` UID 0).
+    /// Accepts one connection, sets `SO_NOSIGPIPE`, runs strict fail-closed server peer
+    /// authentication (`peer_euid == geteuid()`; never permits `launchd` UID 0), and applies
+    /// best-effort full-MTU `SO_SNDBUF`/`SO_RCVBUF` tuning.
     pub fn accept_verified(&self) -> Result<(UnixStream, VerifiedPeer), CtlError> {
         let (stream, _addr) = self
             .listener
@@ -935,6 +978,7 @@ impl CtlUnixListener {
         })?;
         set_nosigpipe(stream.as_raw_fd())?;
         let peer = verify_peer_with_policy(stream.as_raw_fd(), &self.policy)?;
+        tune_af_unix_buffers(stream.as_raw_fd())?;
         Ok((stream, peer))
     }
 }
@@ -954,9 +998,9 @@ impl Drop for CtlUnixListener {
 }
 
 /// Connects to a verified `0600` `AF_UNIX` socket (inside a verified `0700` user-owned parent dir),
-/// sets `SO_NOSIGPIPE` and timeouts, and runs mutual fail-closed peer authentication before reading
+/// sets `SO_NOSIGPIPE` and timeouts, runs mutual fail-closed peer authentication before reading
 /// byte 0 — permitting macOS `launchd` socket activation (`peer_euid == 0 && LOCAL_PEERPID == 1`)
-/// on the client side only.
+/// on the client side only — and applies best-effort full-MTU `SO_SNDBUF`/`SO_RCVBUF` tuning.
 pub fn connect_verified(
     path: &Path,
     timeout: Duration,
@@ -965,9 +1009,10 @@ pub fn connect_verified(
 }
 
 /// Connects to a verified `0600` `AF_UNIX` socket with an explicit [`PeerAuthPolicy`],
-/// permitting macOS `launchd` socket activation (cold `pid == 1` and warm user-UID handoff) on
-/// the client side only. Callers enforcing `verify_code_signing` that receive a cold `launchd`
-/// peer (`peer.pid == 1`) should re-verify `LOCAL_PEERTOKEN` once the spawned daemon accepts.
+/// applies best-effort full-MTU `SO_SNDBUF`/`SO_RCVBUF` tuning after peer auth, and permits
+/// macOS `launchd` socket activation (cold `pid == 1` and warm user-UID handoff) on the client
+/// side only. Callers enforcing `verify_code_signing` that receive a cold `launchd` peer
+/// (`peer.pid == 1`) should re-verify `LOCAL_PEERTOKEN` once the spawned daemon accepts.
 pub fn connect_verified_with_policy(
     path: &Path,
     timeout: Duration,
@@ -984,6 +1029,7 @@ pub fn connect_verified_with_policy(
         .set_write_timeout(Some(timeout))
         .map_err(|err| CtlError::io("set_write_timeout", err))?;
     let peer = verify_client_peer_with_policy(stream.as_raw_fd(), policy)?;
+    tune_af_unix_buffers(stream.as_raw_fd())?;
     Ok((stream, peer))
 }
 
@@ -1301,6 +1347,138 @@ pub(crate) mod tests {
             "accepted stream must clear inherited O_NONBLOCK"
         );
         drop(client);
+        Ok(())
+    }
+
+    fn getsockopt_c_int(
+        fd: std::os::fd::RawFd,
+        opt_name: libc::c_int,
+    ) -> Result<libc::c_int, Box<dyn std::error::Error>> {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `val` and `len` match `SO_SNDBUF` / `SO_RCVBUF` (`c_int`).
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt_name,
+                (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(Box::new(std::io::Error::last_os_error()));
+        }
+        Ok(val)
+    }
+
+    fn build_padded_json_frame(target_payload_bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let probe = crate::model::Envelope::Req {
+            id: 1,
+            method: "mtu.probe".into(),
+            params: serde_json::Map::from_iter([("p".into(), serde_json::Value::String(String::new()))]),
+        };
+        let overhead = serde_json::to_vec(&probe)?.len();
+        assert!(
+            target_payload_bytes >= overhead,
+            "target payload {target_payload_bytes} smaller than envelope overhead {overhead}"
+        );
+        let pad_len = target_payload_bytes - overhead;
+        let env = crate::model::Envelope::Req {
+            id: 1,
+            method: "mtu.probe".into(),
+            params: serde_json::Map::from_iter([(
+                "p".into(),
+                serde_json::Value::String("a".repeat(pad_len)),
+            )]),
+        };
+        let wire = crate::codec::encode_frame(&env, crate::MAX_FRAME_BYTES)?;
+        assert_eq!(wire.len(), target_payload_bytes + crate::FRAME_HEADER_LEN);
+        Ok(wire)
+    }
+
+    #[test]
+    fn accept_and_connect_tune_af_unix_buffers_and_roundtrip_full_mtu_without_deadlock() -> TestResult {
+        use std::io::Write;
+
+        // Wire compatibility invariants MUST remain unchanged (#527).
+        assert_eq!(crate::MAX_FRAME_BYTES, 262_144);
+        assert_eq!(crate::MIN_NEGOTIATED_FRAME_BYTES, 4_096);
+
+        let expected_min = AF_UNIX_MTU_BUF_BYTES as libc::c_int;
+        let dir = ScratchDir::new("mtu-rt")?;
+        let sock_path = dir.path().join("owod.sock");
+        let listener = CtlUnixListener::bind(&sock_path)?;
+
+        let accept_handle = thread::spawn(move || listener.accept_verified());
+        let (mut client_stream, _client_peer) =
+            connect_verified(&sock_path, Duration::from_secs(2))?;
+        let (mut server_stream, _server_peer) = accept_handle
+            .join()
+            .map_err(|_| "accept thread panicked")??;
+        server_stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        server_stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+        for (label, fd) in [
+            ("client", client_stream.as_raw_fd()),
+            ("server", server_stream.as_raw_fd()),
+        ] {
+            let snd = getsockopt_c_int(fd, libc::SO_SNDBUF)?;
+            let rcv = getsockopt_c_int(fd, libc::SO_RCVBUF)?;
+            assert!(
+                snd >= expected_min,
+                "{label} SO_SNDBUF={snd} must be >= {expected_min}"
+            );
+            assert!(
+                rcv >= expected_min,
+                "{label} SO_RCVBUF={rcv} must be >= {expected_min}"
+            );
+        }
+
+        // Simultaneous > 8 KiB (16 KiB) and full 256 KiB (MAX_FRAME_BYTES) writes before
+        // either peer reads: deadlocks on untuned 8 KiB Darwin buffers, succeeds with full-MTU tuning.
+        for payload_len in [16 * 1024, crate::MAX_FRAME_BYTES] {
+            let wire = build_padded_json_frame(payload_len)?;
+            client_stream.write_all(&wire)?;
+            server_stream.write_all(&wire)?;
+
+            let from_client = crate::codec::read_frame(&mut server_stream, crate::MAX_FRAME_BYTES)?;
+            let from_server = crate::codec::read_frame(&mut client_stream, crate::MAX_FRAME_BYTES)?;
+            let reencoded_c = crate::codec::encode_frame(&from_client, crate::MAX_FRAME_BYTES)?;
+            let reencoded_s = crate::codec::encode_frame(&from_server, crate::MAX_FRAME_BYTES)?;
+            assert_eq!(reencoded_c.len(), payload_len + crate::FRAME_HEADER_LEN);
+            assert_eq!(reencoded_s.len(), payload_len + crate::FRAME_HEADER_LEN);
+            assert_eq!(reencoded_c, wire);
+            assert_eq!(reencoded_s, wire);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tune_af_unix_buffers_best_effort_fallback_and_fail_closed_nosigpipe() -> TestResult {
+        assert_eq!(AF_UNIX_MTU_BUF_BYTES, 262_148);
+
+        // Closed peer triggers EINVAL/ENOTCONN on Darwin AF_UNIX; tuning must degrade cleanly.
+        let (sock_a, sock_b) = UnixStream::pair()?;
+        drop(sock_b);
+        tune_af_unix_buffers(sock_a.as_raw_fd())?;
+
+        // Non-best-effort descriptor errors (EBADF) still fail closed.
+        let bad_tune = tune_af_unix_buffers(-1);
+        assert!(matches!(
+            bad_tune,
+            Err(CtlError::Io { ref source, .. }) if source.raw_os_error() == Some(libc::EBADF)
+        ));
+
+        // SO_NOSIGPIPE remains strictly fail-closed on Darwin.
+        #[cfg(target_os = "macos")]
+        {
+            let bad_nosigpipe = set_nosigpipe(-1);
+            assert!(matches!(
+                bad_nosigpipe,
+                Err(CtlError::Io { ref source, .. }) if source.raw_os_error() == Some(libc::EBADF)
+            ));
+        }
         Ok(())
     }
 }

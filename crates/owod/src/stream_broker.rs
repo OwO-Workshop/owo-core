@@ -430,8 +430,9 @@ pub fn dup_fd_cloexec(fd: RawFd) -> Result<OwnedFd, CtlError> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// Creates a connected `AF_UNIX` `SOCK_STREAM` socket pair with `FD_CLOEXEC` and `SO_NOSIGPIPE`
-/// applied immediately on both ends (zero leaked descriptors on any error path).
+/// Creates a connected `AF_UNIX` `SOCK_STREAM` socket pair with `FD_CLOEXEC`, `SO_NOSIGPIPE`,
+/// and best-effort full-MTU `SO_SNDBUF`/`SO_RCVBUF` applied immediately on both ends
+/// (zero leaked descriptors on any error path).
 pub fn create_socketpair() -> Result<(OwnedFd, OwnedFd), CtlError> {
     let mut fds = [-1 as RawFd; 2];
     // SAFETY: `fds` is a valid writable 2-element `c_int` array for `socketpair(2)`.
@@ -450,6 +451,8 @@ pub fn create_socketpair() -> Result<(OwnedFd, OwnedFd), CtlError> {
     set_fd_cloexec(fd_b.as_raw_fd())?;
     set_nosigpipe(fd_a.as_raw_fd())?;
     set_nosigpipe(fd_b.as_raw_fd())?;
+    owo_ctl::transport::tune_af_unix_buffers(fd_a.as_raw_fd())?;
+    owo_ctl::transport::tune_af_unix_buffers(fd_b.as_raw_fd())?;
     Ok((fd_a, fd_b))
 }
 

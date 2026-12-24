@@ -3162,3 +3162,275 @@ fn a5_8_deleted_dead_rpc_aliases_return_method_not_found() -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+/// #527: `create_socketpair` tunes `SO_SNDBUF`/`SO_RCVBUF` to full `MAX_FRAME_BYTES + 4` MTU
+/// so both ends can simultaneously enqueue a full 256 KiB wire frame without deadlock.
+#[test]
+fn create_socketpair_tunes_af_unix_mtu_buffers_and_passes_256kib_roundtrip(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (fd_a, fd_b) = create_socketpair()?;
+
+    let mut sock_a = UnixStream::from(fd_a);
+    let mut sock_b = UnixStream::from(fd_b);
+    sock_a.set_read_timeout(Some(Duration::from_secs(2)))?;
+    sock_a.set_write_timeout(Some(Duration::from_secs(2)))?;
+    sock_b.set_read_timeout(Some(Duration::from_secs(2)))?;
+    sock_b.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    let payload_a: Vec<u8> = (0..(MAX_FRAME_BYTES + owo_ctl::FRAME_HEADER_LEN))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let payload_b: Vec<u8> = (0..(MAX_FRAME_BYTES + owo_ctl::FRAME_HEADER_LEN))
+        .map(|i| ((i * 7 + 13) % 251) as u8)
+        .collect();
+
+    // Both ends write a full 262_148 B wire frame before either reads (deadlocks/times out on
+    // untuned 8 KiB Darwin buffers).
+    sock_a.write_all(&payload_a)?;
+    sock_b.write_all(&payload_b)?;
+
+    let mut recv_on_b = vec![0u8; payload_a.len()];
+    let mut recv_on_a = vec![0u8; payload_b.len()];
+    sock_b.read_exact(&mut recv_on_b)?;
+    sock_a.read_exact(&mut recv_on_a)?;
+    assert_eq!(recv_on_b, payload_a);
+    assert_eq!(recv_on_a, payload_b);
+    Ok(())
+}
+
+/// #527: live `HubServer` + `CtlClient` round-trip a full-MTU (~256 KiB) `service.call`
+/// request and response over a real `AF_UNIX` socket without deadlock or truncation.
+#[test]
+fn hub_server_roundtrips_full_mtu_256kib_service_call() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let mut svc_client = connect_client(
+        &sock_path,
+        PeerRole::Product,
+        "owo-mtu-svc",
+        Some("buddy"),
+        true,
+    )?;
+    let _reg = svc_client.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "buddy",
+            std::process::id(),
+        ))?)?,
+    )?;
+
+    let mut svc_io = svc_client.into_inner();
+    svc_io.set_read_timeout(Some(Duration::from_secs(5)))?;
+    svc_io.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let svc_thread = std::thread::spawn(move || -> Result<(), String> {
+        let req = read_frame(&mut svc_io, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        let Envelope::Req { id, params, .. } = req else {
+            return Err(format!("expected Req on service peer, got {req:?}"));
+        };
+        let echoed = params
+            .get("arguments")
+            .and_then(|a| a.get("blob"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing arguments.blob".to_owned())?
+            .to_owned();
+        let mut res_map = Map::new();
+        res_map.insert("echo".into(), Value::String(echoed));
+        let res = Envelope::ResOk {
+            id,
+            result: res_map,
+        };
+        write_frame(&mut svc_io, &res, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    let mut caller = connect_client(&sock_path, PeerRole::Client, "owo-mtu-caller", None, true)?;
+    let big_blob = "m".repeat(240 * 1024);
+    let reply = caller.call(
+        "service.call",
+        to_map(json!({
+            "service_id": "buddy",
+            "action": "ping",
+            "arguments": { "blob": big_blob }
+        }))?,
+    )?;
+
+    let svc_res = svc_thread
+        .join()
+        .map_err(|_| "service echo thread panicked")?;
+    svc_res.map_err(|msg| format!("service thread failed: {msg}"))?;
+    assert_eq!(
+        reply.get("echo").and_then(Value::as_str),
+        Some(big_blob.as_str())
+    );
+
+    server.stop();
+    Ok(())
+}
+
+/// #527 regression: a peer negotiating `MIN_NEGOTIATED_FRAME_BYTES` (`4_096` B, decoder
+/// `hard_cap = 8_200` B) that pipelines `> 24 KiB` of valid small frames in one burst — both
+/// immediately behind `hello` and post-`hello` — must never suffer spurious `FrameTooLarge`
+/// disconnects under 256 KiB socket buffers and 64 KiB reactor reads.
+#[test]
+fn hub_server_pipelines_small_mtu_frames_without_false_frame_too_large(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let (mut stream, _peer) = connect_verified(&sock_path, Duration::from_secs(5))?;
+    let small_mtu = owo_ctl::MIN_NEGOTIATED_FRAME_BYTES as usize;
+
+    let mut hello = make_hello(PeerRole::Client, "small-mtu-pipe", None, false);
+    hello.max_frame_bytes = small_mtu as u32;
+    let hello_env = Envelope::Req {
+        id: 1,
+        method: "hello".into(),
+        params: to_map(serde_json::to_value(&hello)?)?,
+    };
+
+    // Build valid ~3 KiB requests (each well under 4_096 B, total burst > 24 KiB >> 8_200 B).
+    let pad = "p".repeat(3_000);
+    let mut initial_burst = owo_ctl::encode_frame(&hello_env, small_mtu)?;
+    for idx in 0..8u64 {
+        let req = Envelope::Req {
+            id: 3 + idx * 2,
+            method: "service.discover".into(),
+            params: to_map(json!({ "pad": pad }))?,
+        };
+        initial_burst.extend_from_slice(&owo_ctl::encode_frame(&req, small_mtu)?);
+    }
+    stream.write_all(&initial_burst)?;
+
+    let hello_res = read_frame(&mut stream, small_mtu)?;
+    assert!(
+        matches!(hello_res, Envelope::ResOk { id: 1, .. }),
+        "expected hello ResOk, got {hello_res:?}"
+    );
+    for idx in 0..8u64 {
+        let expected_id = 3 + idx * 2;
+        let res = read_frame(&mut stream, small_mtu)?;
+        assert!(
+            matches!(res, Envelope::ResOk { id, .. } | Envelope::ResErr { id, .. } if id == expected_id),
+            "expected response for pipelined req {expected_id}, got {res:?}"
+        );
+    }
+
+    // Active phase: pipeline 10 more ~3 KiB frames (~30 KiB >> 8_200 B hard_cap) in one write.
+    let mut active_burst = Vec::new();
+    for idx in 0..10u64 {
+        let req = Envelope::Req {
+            id: 21 + idx * 2,
+            method: "service.discover".into(),
+            params: to_map(json!({ "pad": pad }))?,
+        };
+        active_burst.extend_from_slice(&owo_ctl::encode_frame(&req, small_mtu)?);
+    }
+    stream.write_all(&active_burst)?;
+    for idx in 0..10u64 {
+        let expected_id = 21 + idx * 2;
+        let res = read_frame(&mut stream, small_mtu)?;
+        assert!(
+            matches!(res, Envelope::ResOk { id, .. } | Envelope::ResErr { id, .. } if id == expected_id),
+            "expected active pipelined response {expected_id}, got {res:?}"
+        );
+    }
+
+    server.stop();
+    Ok(())
+}
+
+/// #527 regression: `drain_final_replies` uses the raised `266_240` B per-turn budget so an
+/// exiting service's `> 64 KiB` (`200 KiB`) final response survives a failed concurrent hub write
+/// (fails with `Unavailable` under the old `64 KiB` `MAX_READ_BYTES_PER_TURN`).
+#[test]
+fn hub_server_drains_over_64kib_final_reply_on_service_teardown(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let mut svc = connect_client(
+        &sock_path,
+        PeerRole::Product,
+        "final-mtu-svc",
+        Some("buddy"),
+        true,
+    )?;
+    svc.call("state.watch", Map::new())?;
+    svc.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "buddy",
+            std::process::id(),
+        ))?)?,
+    )?;
+    let mut svc_io = svc.into_inner();
+    let mut caller_io = connect_client(&sock_path, PeerRole::Client, "final-mtu-caller", None, true)?
+        .into_inner();
+
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 77,
+            method: "service.call".into(),
+            params: to_map(json!({
+                "service_id": "buddy",
+                "action": "ping",
+                "arguments": {},
+                "timeout_ms": 5000
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let Envelope::Req { id: fwd_id, .. } = read_frame(&mut svc_io, MAX_FRAME_BYTES)? else {
+        return Err("expected forwarded Req on service peer".into());
+    };
+
+    // Hold the hub lock so the hub's concurrent `state.delta` write fails after `svc_io` drops,
+    // forcing `close_peer(write_failed=true)` -> `drain_final_replies` to drain the 200 KiB reply.
+    let big_reply = "r".repeat(200 * 1024);
+    let hub_handle = server.hub_handle();
+    let guard = hub_handle.lock().map_err(|_| "hub lock poisoned")?;
+    write_frame(
+        &mut svc_io,
+        &Envelope::Notify {
+            method: "state.publish".into(),
+            seq: None,
+            ts_ms: None,
+            params: to_map(json!({
+                "service_id": "buddy",
+                "key": "ambient",
+                "payload": { "closing": true }
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    write_frame(
+        &mut svc_io,
+        &Envelope::ResOk {
+            id: fwd_id,
+            result: to_map(json!({ "blob": big_reply }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    drop(svc_io);
+    drop(guard);
+
+    let final_res = read_frame(&mut caller_io, MAX_FRAME_BYTES)?;
+    match final_res {
+        Envelope::ResOk { id: 77, result } => {
+            assert_eq!(result.get("blob").and_then(Value::as_str), Some(big_reply.as_str()));
+        }
+        other => return Err(format!("expected 200 KiB ResOk for id 77, got {other:?}").into()),
+    }
+
+    server.stop();
+    Ok(())
+}
