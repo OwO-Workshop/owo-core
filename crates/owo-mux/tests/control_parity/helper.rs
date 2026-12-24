@@ -206,13 +206,284 @@ esac
     result
 }
 
+fn exercise_pi_rpc(root: &Path, entry: Entry) -> Result<Value> {
+    let socket = root.join("owod.sock");
+    let calls_file = root.join("pi-calls");
+    let resp_file = root.join("pi-responses.jsonl");
+    let fake_pi = root.join("pi");
+    fs::write(
+        &fake_pi,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" != "--mode" ] || [ "$2" != "rpc" ] || [ "$3" != "--no-session" ]; then
+  echo "bad argv: $*" >&2
+  exit 9
+fi
+echo run >> "{calls}"
+IFS= read -r _prompt
+printf '{{"type":"extension_ui_request","id":"p5-c","method":"confirm","title":"Approve Deploy","message":"Proceed?"}}\n'
+IFS= read -r r1
+printf '%s\n' "$r1" >> "{resp}"
+printf '{{"type":"extension_ui_request","id":"p5-s","method":"select","title":"Pick Region","message":"Region","options":["us-east","eu-west"]}}\n'
+IFS= read -r r2
+printf '%s\n' "$r2" >> "{resp}"
+printf '{{"type":"extension_ui_request","id":"p5-i","method":"input","title":"Release Tag","message":"Tag","placeholder":"v2.0"}}\n'
+IFS= read -r r3
+printf '%s\n' "$r3" >> "{resp}"
+printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"approved deploy eu-west v2.4"}}]}}}}\n'
+printf '{{"type":"agent_settled"}}\n'
+IFS= read -r _stats
+printf '{{"type":"response","command":"get_session_stats","success":true,"data":{{"tokens":{{"total":33}},"cost":0.006,"contextUsage":{{"percent":3.3}}}}}}\n'
+"#,
+            calls = calls_file.display(),
+            resp = resp_file.display(),
+        ),
+    )?;
+    fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o700))?;
+    fs::write(&calls_file, "")?;
+    fs::write(&resp_file, "")?;
+
+    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let data = root.join("ptyd");
+    fs::create_dir(&data)?;
+    let mut service = PtydService::open(PtydConfig::in_dir(&data))?;
+    service.set_helper_search_path(root.as_os_str().to_owned());
+    let mut daemon = PtydDaemon::start(socket.clone(), service)?;
+    until(|| Ok(daemon.is_connected()))?;
+
+    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    observer.dispatch_dynamic(
+        "ptyd",
+        "session_create",
+        serde_json::from_value(
+            json!({"title":"Base","session_id":"local-1","program":"/bin/cat","cwd":root}),
+        )?,
+        None,
+    )?;
+
+    let outcome = if matches!(entry, Entry::Keyboard) {
+        let mux = Arc::new(Mutex::new(
+            MuxRuntime::new_live(
+                UptimeClock::new(),
+                MetalOffscreenTarget::new()?,
+                MockAudioBackend::new(),
+                false,
+                Some(root.to_owned()),
+            )?
+            .with_owo_home(root.to_owned()),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let signal = stop.clone();
+            let path = socket.clone();
+            let runtime = mux.clone();
+            thread::spawn(move || run_owod_mux_loop(&path, runtime, signal))
+        };
+        let run_res = (|| -> Result<Value> {
+            until(|| {
+                Ok(mux
+                    .lock()
+                    .map_err(|_| "mux lock")?
+                    .shell()
+                    .terminal()
+                    .is_attached())
+            })?;
+            {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                rt.set_helper_agent_timeout(Duration::from_secs(5));
+                rt.apply_config_map(&serde_json::from_value(
+                    json!({"display.mode":"fun","helper.agent":"pi"}),
+                )?)?;
+                let open = rt.inject(&InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![InjectEvent::KeyTap {
+                        key: "k".into(),
+                        modifiers: vec!["cmd".into()],
+                        count: 2,
+                    }],
+                    extra: Map::new(),
+                })?;
+                assert!(open.helper_modal_open);
+                let _ = rt.inject(&submit("deploy now"))?;
+            }
+
+            // Confirm -> Enter
+            until(|| {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                rt.poll_helper_agent();
+                Ok(rt
+                    .shell()
+                    .helper_pending_approval()
+                    .is_some_and(|a| a.title == "Approve Deploy"))
+            })?;
+            let _ = mux
+                .lock()
+                .map_err(|_| "mux lock")?
+                .inject(&InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![InjectEvent::KeyTap {
+                        key: "Enter".into(),
+                        modifiers: vec![],
+                        count: 1,
+                    }],
+                    extra: Map::new(),
+                })?;
+
+            // Select -> Down + Enter ("eu-west")
+            until(|| {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                rt.poll_helper_agent();
+                Ok(rt
+                    .shell()
+                    .helper_pending_approval()
+                    .is_some_and(|a| a.title == "Pick Region"))
+            })?;
+            let _ = mux
+                .lock()
+                .map_err(|_| "mux lock")?
+                .inject(&InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![
+                        InjectEvent::KeyTap {
+                            key: "Down".into(),
+                            modifiers: vec![],
+                            count: 1,
+                        },
+                        InjectEvent::KeyTap {
+                            key: "Enter".into(),
+                            modifiers: vec![],
+                            count: 1,
+                        },
+                    ],
+                    extra: Map::new(),
+                })?;
+
+            // Input -> "v2.4" + Enter
+            until(|| {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                rt.poll_helper_agent();
+                Ok(rt
+                    .shell()
+                    .helper_pending_approval()
+                    .is_some_and(|a| a.title == "Release Tag"))
+            })?;
+            let _ = mux
+                .lock()
+                .map_err(|_| "mux lock")?
+                .inject(&submit("v2.4"))?;
+
+            let mut out = Value::Null;
+            until(|| {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                rt.poll_helper_agent();
+                if rt.shell().is_helper_thinking() {
+                    return Ok(false);
+                }
+                out = Value::Object(observer.dispatch_dynamic(
+                    "ptyd",
+                    "helper",
+                    serde_json::from_value(json!({"op":"result","id":1}))?,
+                    None,
+                )?);
+                Ok(out["done"] == true)
+            })?;
+            let rt = mux.lock().map_err(|_| "mux lock")?;
+            assert!(rt
+                .shell()
+                .helper_lines()
+                .iter()
+                .any(|l| l.text.contains("approved deploy eu-west v2.4")));
+            assert!(rt.shell().helper_pending_approval().is_none());
+            Ok(out)
+        })();
+        stop.store(true, Ordering::SeqCst);
+        worker.join().map_err(|_| "Mux worker panic")??;
+        run_res
+    } else {
+        let frontend = |request: Value| -> Result<Value> {
+            invoke_frontend(entry, &socket, "ptyd", "helper", request)?
+                .ok_or("missing helper result".into())
+        };
+        (|| -> Result<Value> {
+            let started = frontend(json!({
+                "op": "start",
+                "turn": {"agent": "pi", "prompt": "deploy now", "cwd": root, "timeout_ms": 5000}
+            }))?;
+            let id = started["id"].as_u64().ok_or("missing turn id")?;
+            for (expected_title, decision, val) in [
+                ("Approve Deploy", "allow", None),
+                ("Pick Region", "value", Some("eu-west")),
+                ("Release Tag", "value", Some("v2.4")),
+            ] {
+                let mut approval_id = String::new();
+                until(|| {
+                    let res = frontend(json!({"op":"result","id":id}))?;
+                    if let Some(pa) = res.get("pending_approval") {
+                        if pa.get("title").and_then(Value::as_str) == Some(expected_title) {
+                            approval_id = pa
+                                .get("approval_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            return Ok(!approval_id.is_empty());
+                        }
+                    }
+                    Ok(false)
+                })?;
+                let mut req = json!({
+                    "op": "approve",
+                    "id": id,
+                    "approval_id": approval_id,
+                    "decision": decision
+                });
+                if let Some(v) = val {
+                    req["value"] = json!(v);
+                }
+                let ack = frontend(req)?;
+                assert_eq!(ack["resolved"], json!(true), "{ack}");
+            }
+            let mut out = Value::Null;
+            until(|| {
+                out = frontend(json!({"op":"result","id":id}))?;
+                Ok(out["done"] == true)
+            })?;
+            Ok(out)
+        })()
+    };
+
+    daemon.stop();
+    let state = outcome?;
+    let responses: Vec<Value> = fs::read_to_string(&resp_file)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    let executions = fs::read_to_string(&calls_file)?.lines().count();
+    assert_eq!(state["reply"], json!("approved deploy eu-west v2.4"));
+    assert_eq!(state["usage"]["tokens"], json!(33));
+    assert_eq!(executions, 1);
+    assert_eq!(
+        responses,
+        vec![
+            json!({"type":"extension_ui_response","id":"p5-c","confirmed":true}),
+            json!({"type":"extension_ui_response","id":"p5-s","value":"eu-west"}),
+            json!({"type":"extension_ui_response","id":"p5-i","value":"v2.4"}),
+        ]
+    );
+    Ok(json!({
+        "state": state,
+        "executions": executions,
+        "responses": responses,
+    }))
+}
+
 pub(super) fn replay() -> Result {
     let mut baseline = None;
     for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
         let root = std::env::temp_dir().join(format!("t5h-{}-{entry:?}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let result = exercise(&root, entry);
-        fs::remove_dir_all(root)?;
+        let _ = fs::remove_dir_all(&root);
         let trace = result?;
         println!(
             "{}",
@@ -230,6 +501,32 @@ pub(super) fn replay() -> Result {
     println!(
         "{}",
         json!({"action":"ptyd.helper","human":"Mux Cmd+K twice, prompt, Enter and /clear","observable":"Owner reply, error or cancellation and launch count","case":"launch, failure, timeout and clear","status":"verified"})
+    );
+
+    let mut pi_baseline = None;
+    for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
+        let root = std::env::temp_dir().join(format!("t5h-pi-{}-{entry:?}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let result = exercise_pi_rpc(&root, entry);
+        let _ = fs::remove_dir_all(&root);
+        let trace = result?;
+        println!(
+            "{}",
+            json!({"action":"ptyd.helper","mode":"pi-rpc-approve","entry":format!("{entry:?}"),"trace":trace})
+        );
+        if let Some(expected) = &pi_baseline {
+            assert_eq!(&trace, expected);
+        } else {
+            pi_baseline = Some(trace.clone());
+        }
+        let mut duplicate = trace;
+        duplicate["executions"] = json!(2);
+        assert_ne!(Some(duplicate), pi_baseline);
+    }
+    println!(
+        "{}",
+        json!({"action":"ptyd.helper","human":"Mux Cmd+K twice (BRAIN: PI), prompt, Enter and inline Pillar 5 Micro-Approval Card","observable":"Owner reply, extension_ui_response bridge and launch count","case":"pi --mode rpc turn + Pillar 5 approve parity","status":"verified"})
     );
     Ok(())
 }
