@@ -24,7 +24,7 @@ use owo_mux::render_target::{
     ensure_prohibited_activation_policy,
 };
 use owo_mux::shell::{BoringShell, MuxSlotId};
-use owo_mux::{DisplayMode, MonitorOverlay};
+use owo_mux::{ChromeStyle, MonitorOverlay};
 
 /// RAII temporary directory under `std::env::temp_dir()` cleaned up on drop.
 struct TempDir {
@@ -94,10 +94,10 @@ impl MuxSlotBridge for TestFunSlotBridge {
     fn sync_frame(
         &mut self,
         now_ms: u64,
-        display_mode: DisplayMode,
+        habitat_active: bool,
     ) -> Result<Option<SlotDescriptor>, RenderError> {
         let frame_seq = self.sync_calls.fetch_add(1, Ordering::Relaxed) + 1;
-        if display_mode != DisplayMode::Fun {
+        if !habitat_active {
             return Ok(None);
         }
         let offset_x = 16.0 + ((now_ms / 100) % 4) as f64 * 12.0;
@@ -114,7 +114,7 @@ impl MuxSlotBridge for TestFunSlotBridge {
             slot_id: "habitat".into(),
             bounds,
             pack_rev: self.pack_rev,
-            display_mode,
+            chrome_style: ChromeStyle::Pixel,
             frame_seq,
             quads: vec![SceneQuad::new(
                 "slot_habitat_sprite",
@@ -351,38 +351,43 @@ fn mux_inject_and_deterministic_clock_drive_visual_state_and_layout_invariant()
         Some(RIGHT_PANEL_WIDTH)
     );
 
-    // Fun mode without `owo-buddy` downgrades cleanly to Boring;
-    // with `owo-buddy` switches to Fun while keeping §3.4 layout_rects geometry identical.
-    shell.set_buddy_installed(false);
-    shell.set_display_mode(DisplayMode::Fun);
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    // Switching to an unloaded biome fails closed on slate-dark;
+    // loading shipped packs + selecting ancient-temple switches to Pixel while keeping §3.4 layout geometry identical.
+    assert!(!shell.select_biome("ancient-temple"));
+    assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
     assert_eq!(
         shell.capture_with_host(&mut host, &base_req)?.skin,
         boring_cap.skin
     );
 
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
+    assert!(shell.select_biome("ancient-temple"));
+    assert_eq!(shell.chrome_style(), ChromeStyle::Pixel);
     let fun_cap = shell.capture_with_host(&mut host, &base_req)?;
     assert_eq!(fun_cap.display_mode, "fun");
     assert_ne!(fun_cap.sha256, boring_cap.sha256);
-    assert_eq!(
-        fun_cap.layout_rects.as_ref().map(|rects| {
-            rects
-                .iter()
-                .map(|r| (&r.id, r.x, r.y, r.width, r.height))
-                .collect::<Vec<_>>()
-        }),
-        Some(
-            boring_rects
-                .iter()
-                .map(|r| (&r.id, r.x, r.y, r.width, r.height))
-                .collect::<Vec<_>>()
-        ),
-        "§3.4 Strict Layout Invariant: Fun and Boring layout_rects geometry must be identical"
-    );
+    let fun_rects = fun_cap
+        .layout_rects
+        .as_ref()
+        .ok_or_else(|| RenderError::CommandExecution("missing fun layout_rects".into()))?;
+    for id in [
+        "top_bar",
+        "top_bar_auth",
+        "left_rail",
+        "habitat_stage",
+        "terminal_viewport",
+        "right_panel",
+    ] {
+        let b = find_rect(boring_rects, id)
+            .ok_or_else(|| RenderError::CommandExecution(format!("missing minimal rect {id}")))?;
+        let f = find_rect(fun_rects, id)
+            .ok_or_else(|| RenderError::CommandExecution(format!("missing pixel rect {id}")))?;
+        assert_eq!(
+            (b.x, b.y, b.width, b.height),
+            (f.x, f.y, f.width, f.height),
+            "§3.4 Strict Layout Invariant: Pixel and Minimal {id} geometry must be identical"
+        );
+    }
 
     // Attach `MuxSlotBridge`: verify Fun slot renders and animates on isolated Clock advance.
     let sync_calls = Arc::new(AtomicU64::new(0));

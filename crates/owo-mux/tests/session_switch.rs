@@ -12,7 +12,6 @@ fn boot_selection_is_once_and_refresh_never_replays_it() -> Result {
         UptimeClock::new(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     let mut config = rt.persisted_workspace_state();
@@ -53,7 +52,6 @@ fn empty_boot_can_restore_but_late_config_cannot_move_an_active_session() -> Res
             UptimeClock::new(),
             SceneRasterTarget::new()?,
             MockAudioBackend::new(),
-            false,
             None,
         )?;
         let mut config = rt.persisted_workspace_state();

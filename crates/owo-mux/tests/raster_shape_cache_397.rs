@@ -10,7 +10,7 @@ use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     CellGridSpan, CellGridStyle, ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneText, Z_PANEL,
 };
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -42,7 +42,7 @@ fn build_unicode_tui_scene() -> RenderScene {
         "Emoji: 🔥🚀🦀🎉✨🌈 + combining e\u{0301}a\u{0308}n\u{0303}X",
         "Nerd/PUA: \u{E0A0}main \u{F8FF}apple \u{E999}unmapped ❯->中文🔥",
     ];
-    let mut scene = RenderScene::new(560, 180, 2.0, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(560, 180, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
     for (idx, line) in rows.iter().enumerate() {
         scene.push_text(
             SceneText::cell_grid(
@@ -140,7 +140,7 @@ fn unicode_heavy_terminal_screen_warm_frames_stay_pixel_identical_with_zero_atla
     let style = CellGridStyle::new(CELL_ADVANCE);
 
     // 32 dense Unicode-heavy TUI rows (Starship/Claude/Codex style prompts, CJK, emoji, ligatures).
-    let mut scene = RenderScene::new(720, 700, 2.0, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(720, 700, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
     for row in 0..32usize {
         let text = format!(
             "❯row{row:02} ➜src/raster.rs ●active ⏺diff ✓ok… 中文{row:02} 🔥->=>e\u{0301}x"

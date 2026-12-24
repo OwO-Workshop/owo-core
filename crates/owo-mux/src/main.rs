@@ -56,9 +56,6 @@ struct CliOpts {
     verify_parity: bool,
     socket: Option<PathBuf>,
     owo_home: Option<PathBuf>,
-    buddy_installed: bool,
-    fun_mode: bool,
-    boring_mode: bool,
     show_fps_overlay: bool,
     capture_state: HeadlessCaptureState,
     show_version: bool,
@@ -107,20 +104,6 @@ fn parse_args_with_context(
                 opts.window = true;
                 idx += 1;
             }
-            "--buddy-installed" => {
-                opts.buddy_installed = true;
-                idx += 1;
-            }
-            "--fun" => {
-                opts.fun_mode = true;
-                opts.boring_mode = false;
-                idx += 1;
-            }
-            "--boring" => {
-                opts.boring_mode = true;
-                opts.fun_mode = false;
-                idx += 1;
-            }
             "--fps-overlay" => {
                 opts.show_fps_overlay = true;
                 idx += 1;
@@ -130,10 +113,6 @@ fn parse_args_with_context(
                     return Err("--biome requires a biome id argument".to_owned());
                 };
                 opts.capture_state.biome = Some(HeadlessCaptureState::validate_biome(val)?);
-                if !opts.boring_mode {
-                    opts.buddy_installed = true;
-                    opts.fun_mode = true;
-                }
                 idx += 2;
             }
             "--palette" => {
@@ -248,17 +227,14 @@ Options:
   --headless-capture [out.png]  Render one offscreen Variant #16 PNG via MetalSceneRenderer (CPU fallback)
   --renderer <mode>             Headless renderer backend: auto (default), metal, raster (or cpu)
   --verify-parity               With --headless-capture, verify Metal GPU vs CPU raster parity (MAD <= 3.0)
-  --biome <id>                  Select one of 10 Fun biomes (ancient-temple, space, christmas, ...)
-  --palette <id>                Select one of 4 Boring palettes (slate-dark, graphite, paper-light, nord-clean)
-  --popover <auth|biome>        Open top-bar Auth or Biome/Palette popover before capture
+  --biome <id>                  Select any biome (slate-dark, graphite, paper-light, nord-clean, ancient-temple, ...)
+  --palette <id>                Alias for --biome selecting a minimal biome (slate-dark, graphite, paper-light, nord-clean)
+  --popover <auth|biome>        Open top-bar Auth or Biome popover before capture
   --modal <name>                Open modal (palette|helper|picker|sysmon|wire|settings|buddy|ticket)
   --tab <tickets|speak|files>   Select Right Panel tab before capture
   --collapse-right              Collapse the 316px Right Panel before capture
   --socket <path>               Path to owod.sock (defaults to resolved owo-ctl socket)
   --owo-home <path>             Override $OWO_HOME for captures & buddy assets
-  --buddy-installed             Mark optional owo-buddy component present
-  --fun                         Request Fun display.mode (requires --buddy-installed)
-  --boring                      Force 100% Boring display.mode (default)
   --fps-overlay                 Show floating bottom-right FPS/CPU/RAM/GPU HUD overlay (or OWO_SHOW_FPS=1)
   -V, --version                 Print version and protocol metadata
   -h, --help                    Print this help message";
@@ -1014,7 +990,7 @@ mod macos_window {
                     &self.fps_history,
                     process_usage,
                     gpu_ms,
-                    scene.display_mode,
+                    scene.chrome_style,
                 );
             }
 
@@ -1519,10 +1495,7 @@ mod macos_window {
         rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
         now_ms: u64,
     ) -> FunAmbientState {
-        if rt.display_mode() != owo_mux::DisplayMode::Fun
-            || rt.shell().reduce_motion()
-            || !rt.shell().buddy_enabled()
-        {
+        if !rt.habitat_active() || rt.shell().reduce_motion() {
             return FunAmbientState::Inactive;
         }
         if let Some(roam_state) = rt.shell().screensaver_roam_pacing(now_ms) {
@@ -4511,7 +4484,7 @@ mod macos_window {
     ) {
         let post_now = Instant::now();
         let post_demand = compute_frame_demand(
-            rt.display_mode(),
+            rt.habitat_active(),
             display_hz,
             rt.shell().reduce_motion(),
             rt.minigame_active() || fast_motion,
@@ -4657,8 +4630,9 @@ mod macos_window {
                             let fun_ambient = resolve_fun_ambient_state(&rt, now_ms);
                             let has_blinking = rt.shell().has_blinking_status_pip()
                                 || rt.shell().has_blinking_terminal_cursor();
+                            let ambient_enabled = rt.habitat_active();
                             let demand = compute_frame_demand(
-                                rt.display_mode(),
+                                ambient_enabled,
                                 ui.display_hz,
                                 rt.shell().reduce_motion(),
                                 rt.minigame_active() || fast_motion,
@@ -4689,7 +4663,7 @@ mod macos_window {
                                             )
                                         {
                                             compute_frame_demand(
-                                                rt.display_mode(),
+                                                ambient_enabled,
                                                 ui.display_hz,
                                                 rt.shell().reduce_motion(),
                                                 false,
@@ -6041,15 +6015,9 @@ fn build_capture_runtime<C: Clock>(
 ) -> Result<MuxRuntime<CaptureRenderTarget, C, MockAudioBackend>, RenderError> {
     let now_ms = clock.now_ms();
     let mut rt = if use_demo_workspace {
-        MuxRuntime::new_demo(clock, target, MockAudioBackend::new(), opts.buddy_installed)?
+        MuxRuntime::new_demo(clock, target, MockAudioBackend::new())?
     } else {
-        let mut live = MuxRuntime::new_live(
-            clock,
-            target,
-            MockAudioBackend::new(),
-            opts.buddy_installed,
-            None,
-        )?;
+        let mut live = MuxRuntime::new_live(clock, target, MockAudioBackend::new(), None)?;
         live.start_live_poller();
         live
     };
@@ -6059,11 +6027,6 @@ fn build_capture_runtime<C: Clock>(
         .or_else(|| resolve_owo_home(None).ok())
     {
         rt = rt.with_owo_home(home);
-    }
-    if opts.fun_mode && rt.shell().has_fun_packs() {
-        let mut cfg = Map::new();
-        cfg.insert("display.mode".into(), Value::String("fun".into()));
-        let _ = rt.apply_config_map(&cfg)?;
     }
     rt.shell_mut()
         .apply_capture_state(&opts.capture_state, now_ms);
@@ -6317,7 +6280,6 @@ fn main() -> ExitCode {
                 clock,
                 target,
                 owo_mux::audio_queue::CoreAudioBackend::new(),
-                opts.buddy_installed,
                 None,
             ) {
                 Ok(r) => r,
@@ -6333,14 +6295,6 @@ fn main() -> ExitCode {
                 .or_else(|| resolve_owo_home(None).ok())
             {
                 rt = rt.with_owo_home(home);
-            }
-            if opts.fun_mode && rt.shell().has_fun_packs() {
-                let mut cfg = Map::new();
-                cfg.insert("display.mode".into(), Value::String("fun".into()));
-                if let Err(err) = rt.apply_config_map(&cfg) {
-                    eprintln!("owo-mux windowed config error: {err}");
-                    return ExitCode::FAILURE;
-                }
             }
             rt.shell_mut()
                 .set_anim_boot_seed(owo_mux::anim::boot_random_seed());
@@ -6467,10 +6421,15 @@ mod tests {
             "--headless".into(),
             "--socket".into(),
             "/tmp/owod.sock".into(),
-            "--buddy-installed".into(),
-            "--fun".into(),
+            "--biome".into(),
+            "ancient-temple".into(),
         ]);
-        assert!(matches!(headless, Ok(o) if o.headless && o.buddy_installed && o.fun_mode));
+        assert!(matches!(
+            headless,
+            Ok(ref o)
+                if o.headless
+                    && o.capture_state.biome.as_deref() == Some("ancient-temple")
+        ));
         let windowed = parse_args(&["--window".into()]);
         assert!(matches!(windowed, Ok(o) if o.window && !o.headless));
 
@@ -6488,12 +6447,13 @@ mod tests {
         assert!(matches!(
             rich_cap,
             Ok(ref o)
-                if o.fun_mode
-                    && o.buddy_installed
-                    && o.capture_state.biome.as_deref() == Some("ancient-temple")
+                if o.capture_state.biome.as_deref() == Some("ancient-temple")
                     && o.capture_state.modal == Some(CaptureModal::Buddy)
                     && o.capture_state.collapse_right
         ));
+        assert!(parse_args(&["--fun".into()]).is_err());
+        assert!(parse_args(&["--boring".into()]).is_err());
+        assert!(parse_args(&["--buddy-installed".into()]).is_err());
         assert!(parse_args(&["--biome".into(), "../traversal".into()]).is_err());
         assert!(parse_args(&["--palette".into(), "invalid-pal".into()]).is_err());
         assert!(parse_args(&["--popover".into(), "bogus".into()]).is_err());
@@ -6601,7 +6561,7 @@ mod tests {
                     1.0,
                     owo_mux::render_target::ColorRgba::rgb(12, 14, 18),
                     "slate-dark",
-                    owo_mux::DisplayMode::Boring,
+                    owo_mux::ChromeStyle::Minimal,
                 );
                 let err = strict_parity.render_frame(&scene);
                 assert!(matches!(err, Err(RenderError::CommandExecution(_))));
@@ -6694,12 +6654,19 @@ mod tests {
         let psn_launch = parse_args_with_context(bundle_argv0, &["-psn_0_123456".to_owned()], None);
         assert!(matches!(psn_launch, Ok(o) if o.window && !o.headless));
 
-        let psn_with_fun = parse_args_with_context(
+        let psn_with_biome = parse_args_with_context(
             bundle_argv0,
-            &["-psn_0_987654".to_owned(), "--fun".to_owned()],
+            &[
+                "-psn_0_987654".to_owned(),
+                "--biome".to_owned(),
+                "ancient-temple".to_owned(),
+            ],
             None,
         );
-        assert!(matches!(psn_with_fun, Ok(o) if o.window && o.fun_mode));
+        assert!(matches!(
+            psn_with_biome,
+            Ok(ref o) if o.window && o.capture_state.biome.as_deref() == Some("ancient-temple")
+        ));
 
         let explicit_headless =
             parse_args_with_context(bundle_argv0, &["--headless".to_owned()], None);

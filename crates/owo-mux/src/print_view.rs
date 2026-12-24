@@ -667,7 +667,7 @@ fn parse_hex_color(raw: &str) -> Option<ColorRgba> {
 mod tests {
     use super::*;
     use crate::palette::PaletteRegistry;
-    use crate::DisplayMode;
+    use crate::ChromeStyle;
 
     #[test]
     fn decode_owor_rgba8_frame_accepts_valid_and_rejects_corrupt() -> Result<(), &'static str> {
@@ -776,17 +776,17 @@ mod tests {
         let pane = Rect::new(300.0, 50.0, 800.0, 600.0);
 
         // 1. Offline placeholder (no camera frame)
-        let boring_theme = reg.resolve(DisplayMode::Boring, "owo-dark", "cozy-desk", true);
+        let minimal_theme = reg.resolve("slate-dark");
         let mut scene_offline = RenderScene::new(
             1200,
             700,
             2.0,
-            boring_theme.tokens.bg,
-            boring_theme.skin.clone(),
-            boring_theme.mode,
+            minimal_theme.tokens.bg,
+            minimal_theme.skin.clone(),
+            minimal_theme.chrome_style,
         );
         let mut hits = Vec::new();
-        append_print_center_scene(pane, None, &boring_theme, &mut scene_offline, &mut hits);
+        append_print_center_scene(pane, None, &minimal_theme, &mut scene_offline, &mut hits);
         assert!(scene_offline
             .texts
             .iter()
@@ -817,21 +817,22 @@ mod tests {
             ..PrintViewState::default()
         };
 
-        for mode in [DisplayMode::Boring, DisplayMode::Fun] {
-            let theme = reg.resolve(mode, "owo-dark", "cozy-desk", true);
+        for style in [ChromeStyle::Minimal, ChromeStyle::Pixel] {
+            let mut theme = reg.resolve("slate-dark");
+            theme.chrome_style = style;
             let mut scene = RenderScene::new(
                 1200,
                 700,
                 2.0,
                 theme.tokens.bg,
                 theme.skin.clone(),
-                theme.mode,
+                theme.chrome_style,
             );
             let mut mode_hits = Vec::new();
             append_print_center_scene(pane, Some(&view), &theme, &mut scene, &mut mode_hits);
             assert!(
                 scene.sprites.iter().any(|s| s.id == "print_camera_frame"),
-                "expected print_camera_frame sprite in {mode:?} mode"
+                "expected print_camera_frame sprite in {style:?} chrome style"
             );
             assert!(scene.quads.iter().any(|q| q.id == "print_progress_fill"));
             assert!(scene.quads.iter().any(|q| q.id == "print_ams_swatch_1"));

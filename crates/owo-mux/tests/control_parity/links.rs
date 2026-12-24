@@ -11,7 +11,6 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
         UptimeClock::new(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(root.to_owned()),
     )?
     .with_owo_home(root.to_owned());
@@ -54,7 +53,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
         })?;
         let mut state = || -> Result<_> {
             let s = observer.dispatch_dynamic("mux", "status", Default::default(), None)?;
-            Ok(json!([s["display_mode"], s["skin"], s["pty_attached"]]))
+            Ok(json!([s["biome"], s["chrome_style"], s["skin"], s["pty_attached"]]))
         };
         let before = state()?;
         let mut traces = Vec::new();

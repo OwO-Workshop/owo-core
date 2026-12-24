@@ -263,7 +263,6 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(root.to_owned()),
         )?
         .with_owo_home(root.to_owned()),

@@ -3,7 +3,7 @@
 //!
 //! Strictly presentation-only: zero buddy/mood/Tamagotchi/mini-game domain logic,
 //! zero remote URLs or executable code, zero `LayoutRect` geometry mutation, and
-//! fail-closed fallback to Boring (`clean-studio` / `slate-dark`).
+//! fail-closed fallback to minimal (`clean-studio` / `slate-dark`).
 
 use std::error::Error;
 use std::fmt;
@@ -11,15 +11,15 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use owo_packs::{PackError, PackManifest, SCHEMA_SKIN, SkinMode, parse_manifest_str};
+use owo_packs::{parse_manifest_str, PackError, PackManifest, SCHEMA_SKIN};
 
 use crate::headless::DEFAULT_BORING_SKIN;
 use crate::palette::{
-    DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME, PaletteError, PaletteKind, PaletteRegistry,
-    PaletteTokens, ResolvedTheme, default_slate_tokens, parse_hex_rgba,
+    default_slate_tokens, parse_hex_rgba, PaletteError, PaletteRegistry, PaletteTokens,
+    ResolvedTheme, DEFAULT_BIOME,
 };
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad};
-use crate::{DisplayMode, resolve_display_mode};
+use crate::ChromeStyle;
 
 /// Canonical z-index for strictly non-interactive decorative frame ornaments (`CHARTER.md` §5).
 pub const ORNAMENT_Z_INDEX: u16 = 25;
@@ -78,7 +78,7 @@ pub struct SkinChromeTokens {
 
 impl SkinChromeTokens {
     #[must_use]
-    pub const fn boring_default() -> Self {
+    pub const fn minimal_default() -> Self {
         Self {
             border_px: 1,
             corner_radius_px: 6,
@@ -88,7 +88,7 @@ impl SkinChromeTokens {
     }
 
     #[must_use]
-    pub const fn fun_default() -> Self {
+    pub const fn pixel_default() -> Self {
         Self {
             border_px: 2,
             corner_radius_px: 0,
@@ -163,7 +163,7 @@ impl SkinOrnamentSpec {
 pub struct MuxSkinSpec {
     pub id: String,
     pub label: String,
-    pub mode: DisplayMode,
+    pub chrome_style: ChromeStyle,
     pub palette_id: String,
     pub tokens: PaletteTokens,
     pub chrome: SkinChromeTokens,
@@ -171,16 +171,16 @@ pub struct MuxSkinSpec {
 }
 
 impl MuxSkinSpec {
-    /// Canonical 100% Boring fallback (`clean-studio` / `slate-dark`, `0` ornaments, zero registry alloc).
+    /// Canonical minimal fallback (`clean-studio` / `slate-dark`, `0` ornaments, zero registry alloc).
     #[must_use]
-    pub fn boring_default() -> Self {
+    pub fn minimal_default() -> Self {
         Self {
             id: DEFAULT_BORING_SKIN.to_owned(),
             label: "Slate Dark".to_owned(),
-            mode: DisplayMode::Boring,
-            palette_id: DEFAULT_BORING_PALETTE.to_owned(),
-            tokens: default_boring_slate_tokens(),
-            chrome: SkinChromeTokens::boring_default(),
+            chrome_style: ChromeStyle::Minimal,
+            palette_id: DEFAULT_BIOME.to_owned(),
+            tokens: default_slate_tokens(),
+            chrome: SkinChromeTokens::minimal_default(),
             ornaments: Vec::new(),
         }
     }
@@ -188,14 +188,14 @@ impl MuxSkinSpec {
     /// Builds a declarative skin spec from a resolved [`PaletteRegistry`] theme.
     #[must_use]
     pub fn from_resolved_theme(theme: &ResolvedTheme) -> Self {
-        let chrome = match theme.mode {
-            DisplayMode::Boring => SkinChromeTokens::boring_default(),
-            DisplayMode::Fun => SkinChromeTokens::fun_default(),
+        let chrome = match theme.chrome_style {
+            ChromeStyle::Minimal => SkinChromeTokens::minimal_default(),
+            ChromeStyle::Pixel => SkinChromeTokens::pixel_default(),
         };
         Self {
             id: theme.skin.clone(),
             label: theme.label.clone(),
-            mode: theme.mode,
+            chrome_style: theme.chrome_style,
             palette_id: theme.palette_id.clone(),
             tokens: theme.tokens,
             chrome,
@@ -214,9 +214,9 @@ impl MuxSkinSpec {
                 self.ornaments.len()
             )));
         }
-        if self.mode == DisplayMode::Boring && !self.ornaments.is_empty() {
+        if self.chrome_style == ChromeStyle::Minimal && !self.ornaments.is_empty() {
             return Err(SkinError::InvalidOrnament(
-                "boring skins must carry zero Fun ornaments".into(),
+                "minimal skins must carry zero pixel ornaments".into(),
             ));
         }
         for ornament in &self.ornaments {
@@ -247,14 +247,7 @@ impl MuxSkinSpec {
         };
 
         let id = raw.id.trim().to_owned();
-        let mode = match raw.mode.unwrap_or(SkinMode::Boring) {
-            SkinMode::Boring => DisplayMode::Boring,
-            SkinMode::Fun => DisplayMode::Fun,
-        };
-        let default_palette = match mode {
-            DisplayMode::Boring => DEFAULT_BORING_PALETTE,
-            DisplayMode::Fun => DEFAULT_FUN_BIOME,
-        };
+        let chrome_style = raw.effective_chrome_style();
         let palette_id = match raw.palette_id {
             Some(p) => {
                 let trimmed = p.trim();
@@ -263,20 +256,13 @@ impl MuxSkinSpec {
                 }
                 trimmed.to_owned()
             }
-            None => default_palette.to_owned(),
+            None => DEFAULT_BIOME.to_owned(),
         };
 
-        let kind = match mode {
-            DisplayMode::Boring => PaletteKind::Boring,
-            DisplayMode::Fun => PaletteKind::Fun,
-        };
         let mut tokens = base_registry
-            .get(kind, &palette_id)
+            .get(&palette_id)
             .ok_or_else(|| {
-                SkinError::InvalidToken(format!(
-                    "unknown palette_id '{palette_id}' for mode '{}'",
-                    mode.as_str()
-                ))
+                SkinError::InvalidToken(format!("unknown palette_id '{palette_id}'"))
             })?
             .tokens;
 
@@ -292,9 +278,9 @@ impl MuxSkinSpec {
             .unwrap_or(&id)
             .to_owned();
 
-        let mut chrome = match mode {
-            DisplayMode::Boring => SkinChromeTokens::boring_default(),
-            DisplayMode::Fun => SkinChromeTokens::fun_default(),
+        let mut chrome = match chrome_style {
+            ChromeStyle::Minimal => SkinChromeTokens::minimal_default(),
+            ChromeStyle::Pixel => SkinChromeTokens::pixel_default(),
         };
         if let Some(ch) = raw.chrome {
             if let Some(v) = ch.border_px {
@@ -331,7 +317,7 @@ impl MuxSkinSpec {
         let spec = Self {
             id,
             label,
-            mode,
+            chrome_style,
             palette_id,
             tokens,
             chrome,
@@ -342,12 +328,12 @@ impl MuxSkinSpec {
     }
 }
 
-/// Result returned by [`MuxSkin::apply_spec`] describing active skin and any Boring fallback.
+/// Result returned by [`MuxSkin::apply_spec`] describing active skin and any minimal fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkinApplyOutcome {
     pub active_skin_id: String,
-    pub effective_mode: DisplayMode,
-    pub fell_back_to_boring: bool,
+    pub effective_chrome_style: ChromeStyle,
+    pub fell_back_to_minimal: bool,
     pub fallback_notice: Option<String>,
 }
 
@@ -367,48 +353,32 @@ impl Default for MuxSkin {
 }
 
 impl MuxSkin {
-    /// Boots into 100% Boring (`clean-studio` / `slate-dark`, `0` ornaments).
+    /// Boots into minimal (`clean-studio` / `slate-dark`, `0` ornaments).
     #[must_use]
     pub fn boring_default() -> Self {
         Self {
-            spec: MuxSkinSpec::boring_default(),
+            spec: MuxSkinSpec::minimal_default(),
         }
     }
 
-    /// Resolves a skin directly from [`PaletteRegistry`], failing closed to Boring when
-    /// `owo-buddy` is absent.
+    /// Resolves a skin directly from [`PaletteRegistry`] for `biome_id`.
     #[must_use]
-    pub fn from_registry(
-        registry: &PaletteRegistry,
-        requested_mode: DisplayMode,
-        boring_palette_id: &str,
-        fun_biome_id: &str,
-        buddy_installed: bool,
-    ) -> Self {
-        let theme = registry.resolve(
-            requested_mode,
-            boring_palette_id,
-            fun_biome_id,
-            buddy_installed,
-        );
+    pub fn from_registry(registry: &PaletteRegistry, biome_id: &str) -> Self {
+        let theme = registry.resolve(biome_id);
         Self {
             spec: MuxSkinSpec::from_resolved_theme(&theme),
         }
     }
 
-    /// Applies a validated [`MuxSkinSpec`], falling back cleanly to `clean-studio` (Boring)
-    /// whenever `spec` is invalid or requests `Fun` mode without `owo-buddy` installed.
-    pub fn apply_spec(
-        &mut self,
-        spec: Result<MuxSkinSpec, SkinError>,
-        buddy_installed: bool,
-    ) -> SkinApplyOutcome {
+    /// Applies a validated [`MuxSkinSpec`], falling back cleanly to `clean-studio` (minimal)
+    /// whenever `spec` is invalid.
+    pub fn apply_spec(&mut self, spec: Result<MuxSkinSpec, SkinError>) -> SkinApplyOutcome {
         let fallback = |skin: &mut Self, notice: String| {
-            skin.spec = MuxSkinSpec::boring_default();
+            skin.spec = MuxSkinSpec::minimal_default();
             SkinApplyOutcome {
                 active_skin_id: DEFAULT_BORING_SKIN.to_owned(),
-                effective_mode: DisplayMode::Boring,
-                fell_back_to_boring: true,
+                effective_chrome_style: ChromeStyle::Minimal,
+                fell_back_to_minimal: true,
                 fallback_notice: Some(notice),
             }
         };
@@ -430,22 +400,11 @@ impl MuxSkin {
             );
         }
 
-        let effective = resolve_display_mode(candidate.mode, buddy_installed);
-        if candidate.mode == DisplayMode::Fun && effective == DisplayMode::Boring {
-            return fallback(
-                self,
-                format!(
-                    "Fell back to {DEFAULT_BORING_SKIN}: Fun skin '{}' requires owo-buddy",
-                    candidate.id
-                ),
-            );
-        }
-
         self.spec = candidate;
         SkinApplyOutcome {
             active_skin_id: self.spec.id.clone(),
-            effective_mode: self.spec.mode,
-            fell_back_to_boring: false,
+            effective_chrome_style: self.spec.chrome_style,
+            fell_back_to_minimal: false,
             fallback_notice: None,
         }
     }
@@ -455,7 +414,7 @@ impl MuxSkin {
     pub fn apply_to_scene(&self, scene: &mut RenderScene) {
         scene.clear_color = self.spec.tokens.bg;
         scene.skin = self.spec.id.clone();
-        scene.display_mode = self.spec.mode;
+        scene.chrome_style = self.spec.chrome_style;
 
         scene
             .quads
@@ -467,7 +426,7 @@ impl MuxSkin {
             }
         }
 
-        if self.spec.mode == DisplayMode::Fun {
+        if self.spec.chrome_style == ChromeStyle::Pixel {
             for orn in &self.spec.ornaments {
                 if !orn.pointer_events && orn.z_index == ORNAMENT_Z_INDEX {
                     scene.quads.push(SceneQuad::new(
@@ -495,8 +454,8 @@ impl MuxSkin {
     }
 
     #[must_use]
-    pub const fn mode(&self) -> DisplayMode {
-        self.spec.mode
+    pub const fn chrome_style(&self) -> ChromeStyle {
+        self.spec.chrome_style
     }
 
     #[must_use]
@@ -508,10 +467,6 @@ impl MuxSkin {
     pub fn ornaments(&self) -> &[SkinOrnamentSpec] {
         &self.spec.ornaments
     }
-}
-
-const fn default_boring_slate_tokens() -> PaletteTokens {
-    default_slate_tokens()
 }
 
 const fn color_for_semantic_kind(tokens: &PaletteTokens, kind: &str) -> Option<ColorRgba> {
@@ -606,14 +561,9 @@ mod tests {
     #[test]
     fn default_skin_matches_registry_slate_dark_tokens() {
         let reg = PaletteRegistry::new();
-        let resolved = reg.resolve(
-            DisplayMode::Boring,
-            DEFAULT_BORING_PALETTE,
-            DEFAULT_FUN_BIOME,
-            false,
-        );
+        let resolved = reg.resolve(DEFAULT_BIOME);
         let skin = MuxSkin::boring_default();
-        assert_eq!(skin.mode(), DisplayMode::Boring);
+        assert_eq!(skin.chrome_style(), ChromeStyle::Minimal);
         assert_eq!(skin.active_id(), DEFAULT_BORING_SKIN);
         assert_eq!(*skin.tokens(), resolved.tokens);
         assert!(skin.ornaments().is_empty());
@@ -623,8 +573,8 @@ mod tests {
     fn corrupt_skin_json_falls_back_to_clean_studio() {
         let reg = PaletteRegistry::new();
         let mut skin = MuxSkin::boring_default();
-        let res = skin.apply_spec(MuxSkinSpec::from_json("{not valid", &reg), true);
-        assert!(res.fell_back_to_boring);
+        let res = skin.apply_spec(MuxSkinSpec::from_json("{not valid", &reg));
+        assert!(res.fell_back_to_minimal);
         assert_eq!(res.active_skin_id, DEFAULT_BORING_SKIN);
         assert!(res.fallback_notice.is_some());
     }

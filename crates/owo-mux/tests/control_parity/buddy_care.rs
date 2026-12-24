@@ -10,7 +10,6 @@ use owo_mux::{
     clock::ManualClock,
     render_target::MetalOffscreenTarget,
     runtime_bridge::{run_owod_mux_loop, MuxRuntime},
-    DisplayMode,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
@@ -35,12 +34,12 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
     let socket = root.join("owod.sock");
     let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
 
-    // Seed Fun mode so `owo-buddyd` stays live and Mux renders the clickable habitat hearts.
+    // Seed ancient-temple biome + buddy.enabled so `owo-buddyd` stays live and Mux renders clickable habitat hearts.
     {
         let mut admin = RpcClient::connect(&socket, LIMIT)?;
         let params: Map<String, Value> = serde_json::from_value(json!({
             "entries": [
-                { "key": "display.mode", "value": "fun" },
+                { "key": "display.biome", "value": "ancient-temple" },
                 { "key": "buddy.enabled", "value": true }
             ]
         }))?;
@@ -49,7 +48,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
 
     let buddy_root = root.join("buddy");
     let mut cfg = BuddyServiceConfig::new(buddy_root.clone());
-    cfg.display_mode = "fun".to_owned();
+    cfg.display_biome = "ancient-temple".to_owned();
     cfg.buddy_enabled = true;
     let clock = Arc::new(SimClock::new(10_000));
     let (svc, _) = BuddyService::new_manual(cfg, clock)?;
@@ -88,7 +87,6 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
                     ManualClock::new(10_000),
                     MetalOffscreenTarget::new()?,
                     MockAudioBackend::new(),
-                    true,
                 )?;
                 let temple_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../spec/packs/biomes/ancient-temple");
@@ -96,7 +94,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
                     &temple_dir,
                     mux.shell_mut().palette_registry_mut(),
                 )?;
-                mux.shell_mut().set_display_mode(DisplayMode::Fun);
+                mux.shell_mut().apply_biome_from_config("ancient-temple");
                 mux.shell_mut().set_buddy_enabled(true);
                 let shared_mux = Arc::new(Mutex::new(mux));
                 let stop_mux = Arc::new(AtomicBool::new(false));
@@ -257,7 +255,7 @@ fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<
         let mut admin = RpcClient::connect(&socket, LIMIT)?;
         let params: Map<String, Value> = serde_json::from_value(json!({
             "entries": [
-                { "key": "display.mode", "value": "fun" },
+                { "key": "display.biome", "value": "ancient-temple" },
                 { "key": "buddy.enabled", "value": true }
             ]
         }))?;
@@ -277,7 +275,7 @@ fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<
     fs::write(prop_dir.join("temple-brazier.png"), png)?;
 
     let mut cfg = BuddyServiceConfig::new(buddy_root);
-    cfg.display_mode = "fun".to_owned();
+    cfg.display_biome = "ancient-temple".to_owned();
     cfg.buddy_enabled = true;
     let (svc, _) = BuddyService::new_manual(cfg, Arc::new(SimClock::new(10_000)))?;
     let shared_svc = Arc::new(Mutex::new(svc));
@@ -311,7 +309,6 @@ fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<
                     ManualClock::new(10_000),
                     MetalOffscreenTarget::new()?,
                     MockAudioBackend::new(),
-                    true,
                 )?;
                 let temple_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../spec/packs/biomes/ancient-temple");
@@ -319,7 +316,7 @@ fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<
                     &temple_dir,
                     mux.shell_mut().palette_registry_mut(),
                 )?;
-                mux.shell_mut().set_display_mode(DisplayMode::Fun);
+                mux.shell_mut().apply_biome_from_config("ancient-temple");
                 mux.shell_mut().set_buddy_enabled(true);
                 let shared_mux = Arc::new(Mutex::new(mux));
                 let stop_mux = Arc::new(AtomicBool::new(false));

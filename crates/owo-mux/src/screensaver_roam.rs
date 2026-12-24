@@ -16,7 +16,6 @@ use crate::frame_pacing::FunAmbientState;
 use crate::px_icon::{BuddyAccessory, BuddyHat};
 use crate::render_target::{ColorRgba, Rect, RenderScene, SceneQuad};
 use crate::screensaver::ScreensaverPhase;
-use crate::DisplayMode;
 
 /// Non-interactive visual overlay layer (`CHARTER.md` §5: above panels/ornaments, below popovers/modals).
 pub const Z_SCREENSAVER_OVERLAY: u8 = 25;
@@ -212,7 +211,7 @@ fn reappear_only_started_ms(now_ms: u64, duration_ms: u64) -> u64 {
 /// Frame evaluation context passed to [`ScreensaverRoamState::sync_phase`] and [`ScreensaverRoamState::tick`].
 #[derive(Debug, Clone, Copy)]
 pub struct RoamTickCtx<'a> {
-    pub is_fun: bool,
+    pub show_habitat: bool,
     pub buddy_enabled: bool,
     pub reduce_motion: bool,
     pub now_ms: u64,
@@ -222,7 +221,7 @@ pub struct RoamTickCtx<'a> {
 
 /// Render context for [`ScreensaverRoamState::append_overlay_scene`].
 pub struct RoamRenderParams<'a> {
-    pub display_mode: DisplayMode,
+    pub show_habitat: bool,
     pub buddy_enabled: bool,
     pub reduce_motion: bool,
     pub now_ms: u64,
@@ -361,14 +360,14 @@ impl ScreensaverRoamState {
         ctx: RoamTickCtx<'_>,
     ) -> bool {
         let RoamTickCtx {
-            is_fun,
+            show_habitat,
             buddy_enabled,
             reduce_motion,
             now_ms,
             anim_seed,
             layout,
         } = ctx;
-        if !is_fun || !buddy_enabled || reduce_motion {
+        if !show_habitat || !buddy_enabled || reduce_motion {
             return self.reset_dormant();
         }
         let dur = poof_duration_ms.clamp(160, 600);
@@ -548,14 +547,14 @@ impl ScreensaverRoamState {
     /// Returns `true` when visual state is actively animating.
     pub fn tick(&mut self, ctx: RoamTickCtx<'_>) -> bool {
         let RoamTickCtx {
-            is_fun,
+            show_habitat,
             buddy_enabled,
             reduce_motion,
             now_ms,
             anim_seed,
             layout,
         } = ctx;
-        if !is_fun || !buddy_enabled || reduce_motion {
+        if !show_habitat || !buddy_enabled || reduce_motion {
             return self.reset_dormant();
         }
 
@@ -912,10 +911,10 @@ impl ScreensaverRoamState {
     }
 
     /// Appends the strictly read-only Screensaver Buddy & biome-dictated poof overlay to `scene`
-    /// at [`Z_SCREENSAVER_OVERLAY`] (`25`). Emits ZERO `hit_rects` and zero primitives in Boring
-    /// mode or under `Reduce Motion`.
+    /// at [`Z_SCREENSAVER_OVERLAY`] (`25`). Emits ZERO `hit_rects` and zero primitives when
+    /// `!show_habitat`, `!buddy_enabled`, or under `Reduce Motion`.
     pub fn append_overlay_scene(&self, scene: &mut RenderScene, params: &RoamRenderParams<'_>) {
-        if params.display_mode != DisplayMode::Fun
+        if !params.show_habitat
             || !params.buddy_enabled
             || params.reduce_motion
         {
@@ -1392,14 +1391,14 @@ mod tests {
     }
 
     fn ctx<'a>(
-        is_fun: bool,
+        show_habitat: bool,
         reduce_motion: bool,
         now_ms: u64,
         anim_seed: u64,
         layout: &'a RoamLayoutSnapshot,
     ) -> RoamTickCtx<'a> {
         RoamTickCtx {
-            is_fun,
+            show_habitat,
             buddy_enabled: true,
             reduce_motion,
             now_ms,

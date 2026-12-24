@@ -8,7 +8,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use crate::render_target::{ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign};
-use crate::DisplayMode;
+use crate::ChromeStyle;
 
 /// Fixed ring-buffer capacity (60 most recent rendered frames).
 pub const FPS_HISTORY_CAPACITY: usize = 60;
@@ -420,8 +420,8 @@ pub fn append_fps_overlay(
     height_pt: f64,
     history: &FpsHistory,
 ) {
-    let mode = scene.display_mode;
-    append_fps_overlay_with_usage(scene, width_pt, height_pt, history, None, None, mode);
+    let style = scene.chrome_style;
+    append_fps_overlay_with_usage(scene, width_pt, height_pt, history, None, None, style);
 }
 
 /// Appends the temporary floating bottom-right FPS counter, process CPU%/RAM/GPU% telemetry strip,
@@ -433,16 +433,16 @@ pub fn append_fps_overlay_with_usage(
     history: &FpsHistory,
     process_usage: Option<ProcessResourceUsage>,
     gpu_ms: Option<f32>,
-    display_mode: DisplayMode,
+    chrome_style: ChromeStyle,
 ) {
     if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
         return;
     }
 
     let card = card_rect(width_pt, height_pt);
-    let card_radius = match display_mode {
-        DisplayMode::Fun => 0.0,
-        DisplayMode::Boring => 4.0,
+    let card_radius = match chrome_style {
+        ChromeStyle::Pixel => 0.0,
+        ChromeStyle::Minimal => 4.0,
     };
 
     // 1. Floating translucent slate card with 1px border and subtle drop shadow.
@@ -695,7 +695,7 @@ fn guide_line_y(plot_y: f64, threshold_ms: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::render_target::{DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_MODAL_ORNAMENT};
-    use crate::DisplayMode;
+    use crate::ChromeStyle;
 
     #[test]
     fn ring_buffer_handles_empty_single_zero_dt_spike_and_non_finite() {
@@ -779,7 +779,7 @@ mod tests {
             2.0,
             ColorRgba::rgb(16, 18, 22),
             "slate-dark",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         append_fps_overlay(
             &mut scene,
@@ -843,7 +843,7 @@ mod tests {
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "slate-dark",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         append_fps_overlay(&mut empty_scene, 0.0, 100.0, &h);
         append_fps_overlay(&mut empty_scene, f64::NAN, 100.0, &h);
@@ -860,7 +860,7 @@ mod tests {
                 2.0,
                 ColorRgba::rgb(16, 18, 22),
                 "slate-dark",
-                DisplayMode::Boring,
+                ChromeStyle::Minimal,
             );
             append_fps_overlay(
                 &mut s,
@@ -1016,7 +1016,7 @@ mod tests {
             2.0,
             ColorRgba::rgb(16, 18, 22),
             "slate-dark",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         append_fps_overlay_with_usage(
             &mut scene,
@@ -1028,7 +1028,7 @@ mod tests {
                 phys_footprint_bytes: 48 * 1024 * 1024,
             }),
             Some(0.6),
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
 
         let card = card_rect(
@@ -1099,7 +1099,7 @@ mod tests {
             2.0,
             ColorRgba::rgb(16, 18, 22),
             "slate-dark",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         let sample_usage = Some(ProcessResourceUsage {
             cpu_pct: 3.4,
@@ -1113,7 +1113,7 @@ mod tests {
             &history,
             sample_usage,
             Some(0.6),
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
 
         let mut target = SceneRasterTarget::new().map_err(|e| e.to_string())?;
@@ -1186,7 +1186,7 @@ mod tests {
                 &history,
                 sample_usage,
                 Some(0.6),
-                DisplayMode::Boring,
+                ChromeStyle::Minimal,
             );
             let _ = target
                 .render_frame_into(&s, &mut overlay_buf)

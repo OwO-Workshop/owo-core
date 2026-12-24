@@ -4719,7 +4719,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Arc;
         use crate::render_target::{ColorRgba, Rect, RenderScene, SceneSprite, SceneText, TextAlign};
-        use crate::DisplayMode;
+        use crate::ChromeStyle;
 
         let mut gpu = MetalSceneRenderer::new()?;
         let mut scene = RenderScene::new(
@@ -4728,7 +4728,7 @@ mod tests {
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "clean-studio",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         scene.push_text(SceneText::new(
             "t",

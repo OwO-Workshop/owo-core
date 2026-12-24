@@ -292,7 +292,6 @@ pub(super) fn perm_list() -> Result {
             ManualClock::new(10_000),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::default(),
-            false,
             Some(mux_root.clone()),
         )?;
         rt.set_mux_tcc_probe_override(Vec::new());
@@ -447,7 +446,6 @@ pub(super) fn perm_report() -> Result {
             ManualClock::new(20_000),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::default(),
-            false,
             Some(mux_root.clone()),
         )?;
         rt.set_mux_tcc_probe_override(vec![MuxTccProbeEntry {
@@ -602,7 +600,6 @@ pub(super) fn perm_audit() -> Result {
             ManualClock::new(30_000),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::default(),
-            false,
             Some(mux_root.clone()),
         )?;
         rt.set_mux_tcc_probe_override(Vec::new());
@@ -772,7 +769,6 @@ pub(super) fn perm_guide() -> Result {
             ManualClock::new(40_000),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::default(),
-            false,
             Some(mux_root.clone()),
         )?;
         rt.set_permission_url_opener(Arc::new(move |url| {

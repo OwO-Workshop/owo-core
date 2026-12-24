@@ -188,7 +188,6 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                     UptimeClock::new(),
                     MetalOffscreenTarget::new()?,
                     MockAudioBackend::new(),
-                    false,
                     Some(root.to_owned()),
                 )?
                 .with_owo_home(root.to_owned()),
@@ -213,7 +212,7 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                     let mut rt = mux.lock().map_err(|_| "mux lock")?;
                     rt.set_helper_agent_timeout(Duration::from_secs(8));
                     rt.apply_config_map(&serde_json::from_value(
-                        json!({"display.mode":"fun","helper.agent":"pi"}),
+                        json!({"helper.agent":"pi"}),
                     )?)?;
                     let open = rt.inject(&InjectBatchParams {
                         surface: Some("mux".into()),

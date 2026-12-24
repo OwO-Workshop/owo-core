@@ -350,7 +350,6 @@ fn fail_closed_owor_headers_and_peer_eof_update_link_state_and_epoch() -> TestRe
         clock,
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     rt.set_pty_worker_pool(Arc::clone(&pool));
@@ -555,7 +554,6 @@ fn mux_runtime_isolates_hidden_control_bytes_and_preserves_overflowed_osc_metada
         clock.clone(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     rt.set_pty_worker_pool(Arc::clone(&pool));

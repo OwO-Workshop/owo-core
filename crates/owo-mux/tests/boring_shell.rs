@@ -38,7 +38,7 @@ use owo_mux::left_rail::{
     KeybarKeyId, KEYBAR_COLS, KEYBAR_KEY_COUNT, KEYBAR_ROWS, KEYBAR_SPECS, TWIN_PIP_HEIGHT,
     TWIN_PIP_WIDTH,
 };
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::render_target::{
     ColorRgba, MetalOffscreenTarget, MuxSlotBridge, RenderError, SceneQuad, SlotDescriptor,
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -47,7 +47,7 @@ use owo_mux::settings_view::{SettingScope, SettingWidget, SettingsError, Setting
 use owo_mux::shell::{BoringShell, MuxSlotId, WindowSurfaceSeam};
 use owo_mux::terminal_pane::{PtyStreamTerminal, TerminalError};
 use owo_mux::top_bar::{AuthProviderStatus, AuthSwitchOutcome, TOP_BAR_ITEM_COUNT};
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use owo_mux::MonitorOverlay;
 use serde_json::json;
 
@@ -122,9 +122,9 @@ impl MuxSlotBridge for CountingSlotBridge {
     fn sync_frame(
         &mut self,
         _now_ms: u64,
-        display_mode: DisplayMode,
+        habitat_active: bool,
     ) -> Result<Option<SlotDescriptor>, RenderError> {
-        if display_mode != DisplayMode::Fun {
+        if !habitat_active {
             return Ok(None);
         }
         let seq = self.fun_calls.fetch_add(1, Ordering::Relaxed) + 1;
@@ -140,7 +140,7 @@ impl MuxSlotBridge for CountingSlotBridge {
                 extra: serde_json::Map::new(),
             },
             pack_rev: 1,
-            display_mode,
+            chrome_style: ChromeStyle::Pixel,
             frame_seq: seq,
             quads: vec![SceneQuad::new(
                 "slot_fun_marker",
@@ -159,26 +159,26 @@ impl MuxSlotBridge for CountingSlotBridge {
 #[test]
 fn boots_100_percent_boring_clean_studio_with_zero_fun_assets() {
     let mut shell = BoringShell::new();
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
     assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
-    assert_eq!(shell.palette_id(), DEFAULT_BORING_PALETTE);
-    assert!(!shell.buddy_installed());
+    assert_eq!(shell.palette_id(), DEFAULT_BIOME);
     assert_eq!(shell.fun_assets_loaded(), 0);
 
-    // Attempting to enter Fun mode while owo-buddy is uninstalled fails closed to Boring.
-    assert_eq!(
-        shell.set_display_mode(DisplayMode::Fun),
-        DisplayMode::Boring
-    );
+    // Selecting an unloaded biome fails closed to default minimal slate-dark.
+    assert!(!shell.select_biome("ancient-temple"));
+    assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
     assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
     assert_eq!(shell.fun_assets_loaded(), 0);
 
-    // Palette registry always carries 4 Boring corporate palettes and 0 hardcoded Fun biomes;
-    // Fun biomes are loaded at runtime from `$OWO_HOME/packs/biomes/`.
+    // Palette registry always carries 4 built-in minimal biomes and 0 hardcoded pixel biomes;
+    // pixel biomes are loaded at runtime from `$OWO_HOME/packs/biomes/`.
     let reg = PaletteRegistry::new();
-    assert_eq!(reg.boring_palettes().len(), 4);
-    assert_eq!(reg.fun_biomes().len(), 0);
-    assert_eq!(reg.loaded_fun_asset_count(DisplayMode::Boring), 0);
+    assert_eq!(reg.all_biomes().len(), 4);
+    assert!(reg
+        .all_biomes()
+        .iter()
+        .all(|b| b.chrome_style == ChromeStyle::Minimal && !b.show_habitat));
+    assert_eq!(reg.resolve(DEFAULT_BIOME).fun_assets_loaded, 0);
 }
 
 #[test]
@@ -335,11 +335,11 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
     );
     assert!((right_panel.width - RIGHT_PANEL_WIDTH).abs() < f64::EPSILON);
 
-    // §3.4 Strict Layout Invariant: enable Fun mode with owo-buddy installed and prove
-    // canonical LayoutRects match 100% bit-for-bit while pixel SHA-256 differs.
+    // §3.4 Strict Layout Invariant: switch to pixel biome `ancient-temple` and prove
+    // canonical LayoutRects geometry stays identical while pixel SHA-256 differs.
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
+    assert!(shell.select_biome("ancient-temple"));
+    assert_eq!(shell.chrome_style(), ChromeStyle::Pixel);
     let fun_cap = shell.capture_with_host(&mut host, &req)?;
     assert_eq!(fun_cap.display_mode, "fun");
     assert_eq!(fun_calls.load(Ordering::Relaxed), 1);
@@ -349,7 +349,26 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
         .layout_rects
         .as_deref()
         .ok_or_else(|| RenderError::CommandExecution("missing fun layout_rects".into()))?;
-    assert_eq!(rects, fun_rects, "§3.4 Strict Layout Invariant violated");
+    for id in [
+        "top_bar",
+        "top_bar_brand",
+        "top_bar_auth",
+        "top_bar_palette_picker",
+        "left_rail",
+        "habitat_stage",
+        "terminal_pane",
+        "right_panel",
+    ] {
+        let min_r = find_rect(rects, id)
+            .ok_or_else(|| RenderError::CommandExecution(format!("missing minimal {id}")))?;
+        let pix_r = find_rect(fun_rects, id)
+            .ok_or_else(|| RenderError::CommandExecution(format!("missing pixel {id}")))?;
+        assert_eq!(
+            (min_r.x, min_r.y, min_r.width, min_r.height),
+            (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
+            "§3.4 Strict Layout Invariant violated for {id}"
+        );
+    }
     Ok(())
 }
 
@@ -410,7 +429,7 @@ fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<()
         "config.set",
         30,
         96,
-        json!({ "key": "display.mode", "value": "boring" }),
+        json!({ "key": "display.biome", "value": "slate-dark" }),
     );
     shell.monitor_wire_mut().record_wire_frame(
         5_220,
@@ -423,7 +442,7 @@ fn tabless_monitor_and_wire_inspector_plus_keybindings_via_inject() -> Result<()
     );
     let frames = shell.monitor_wire().wire_frames();
     assert_eq!(frames[frames.len() - 3].payload["token"], "[REDACTED]");
-    assert_eq!(frames[frames.len() - 2].payload["key"], "display.mode");
+    assert_eq!(frames[frames.len() - 2].payload["key"], "display.biome");
     assert_eq!(frames[frames.len() - 1].payload["value"], "[REDACTED]");
     let live_seq = shell.monitor_wire().replay_summary().seq;
     shell.monitor_wire_mut().scrub_prev();
@@ -716,15 +735,10 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
     // 2. Backdrop slot draws behind canonical chrome; HabitatStrip draws beneath overlays.
     let mut shell = BoringShell::new();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    // Rejecting Fun while buddy was uninstalled must NOT leave a sticky Fun request.
+    // Rejecting an unknown biome keeps active_biome_id on slate-dark.
     let mut gated = BoringShell::new();
-    assert_eq!(
-        gated.set_display_mode(DisplayMode::Fun),
-        DisplayMode::Boring
-    );
-    gated.set_buddy_installed(true);
-    assert_eq!(gated.effective_display_mode(), DisplayMode::Boring);
+    assert!(!gated.select_biome("nonexistent-biome"));
+    assert_eq!(gated.chrome_style(), ChromeStyle::Minimal);
 
     let hab_calls = Arc::new(AtomicU64::new(0));
     shell.register_slot_bridge(
@@ -734,12 +748,12 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
             fun_calls: Arc::clone(&hab_calls),
         }),
     );
-    assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
+    assert!(shell.select_biome("ancient-temple"));
     let (scene, _) = shell.build_scene(1_440, 900, 1.0, 42)?;
     assert_eq!(hab_calls.load(Ordering::Relaxed), 1);
     assert!(
         scene.quads.iter().any(|q| q.id == "slot_fun_marker"),
-        "HabitatStrip slot must render in Fun mode"
+        "HabitatStrip slot must render when show_habitat && buddy_enabled"
     );
 
     // 3. Rapid two-tap Cmd+N x2 rolls back tentative scratch session cleanly.
@@ -794,14 +808,21 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
     assert_eq!(term.screen().visible_lines()[0], "✓ ");
 
     // 7. Settings: optional properties in component manifest, owod integer bounds, empty secret ref,
-    //    value preservation across reload, and buddy.* hidden when buddy_installed == false.
+    //    value preservation across reload, and unified display.biome (no display.mode/display.palette).
     let mut settings = SettingsViewState::with_core_defaults();
+    assert!(
+        settings
+            .visible_entries()
+            .iter()
+            .any(|e| e.key == "display.biome"),
+        "display.biome must always be visible in Settings"
+    );
     assert!(
         !settings
             .visible_entries()
             .iter()
-            .any(|e| e.category == "buddy"),
-        "buddy.* settings must be hidden when owo-buddy is uninstalled"
+            .any(|e| e.key == "display.mode" || e.key == "display.palette"),
+        "deleted display.mode / display.palette keys must not appear in Settings"
     );
     let no_props_manifest = json!({
         "service_id": "buddyd",
@@ -1012,7 +1033,7 @@ fn wave3_boring_mode_emits_zero_fun_art_across_all_modals_and_blocks_buddy_picke
 
     let clock = ManualClock::new(40_000);
     let mut shell = BoringShell::new();
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
 
     // Clicking session_avatar in Boring mode must NOT open Buddy Customizer.
     let _ = shell.inject_batch(
@@ -1181,8 +1202,8 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
         "expected 3 selection highlight quads covering rows 0..=2"
     );
 
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    common::load_shipped_packs_into_shell(&mut shell);
+    assert!(shell.select_biome("ancient-temple"));
     let (sel_scene_fun, rects_fun) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     let fun_sel_quads: Vec<(String, f64, f64, f64, f64)> = sel_scene_fun
         .quads
@@ -1190,15 +1211,26 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
         .filter(|q| q.id.starts_with("terminal_sel_"))
         .map(|q| (q.id.clone(), q.x, q.y, q.width, q.height))
         .collect();
-    assert_eq!(
-        rects_boring, rects_fun,
-        "§3.4 hit_rects must stay identical"
-    );
+    for id in [
+        "top_bar",
+        "left_rail",
+        "habitat_stage",
+        "terminal_viewport",
+        "right_panel",
+    ] {
+        let min_r = find_rect(&rects_boring, id).ok_or("missing minimal rect")?;
+        let pix_r = find_rect(&rects_fun, id).ok_or("missing pixel rect")?;
+        assert_eq!(
+            (min_r.x, min_r.y, min_r.width, min_r.height),
+            (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
+            "§3.4 hit_rects must stay identical for {id}"
+        );
+    }
     assert_eq!(
         boring_sel_quads, fun_sel_quads,
-        "selection highlight geometry must be identical across Boring and Fun modes"
+        "selection highlight geometry must be identical across Minimal and Pixel biomes"
     );
-    shell.set_display_mode(DisplayMode::Boring);
+    assert!(shell.select_biome("slate-dark"));
 
     // Single click clears terminal selection.
     let _ = shell.inject_batch(

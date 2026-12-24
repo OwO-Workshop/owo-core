@@ -25,7 +25,6 @@ use crate::render_target::{
 };
 use crate::right_panel::is_light_theme;
 use crate::text_editor::{clamp_utf8_cursor, TextEditor};
-use crate::{resolve_display_mode, DisplayMode};
 
 /// Keybar grid columns (`4x2` symmetrical cluster).
 /// Canonical `4x2` keybar geometry constants.
@@ -1109,8 +1108,6 @@ pub enum SessionDropOutcome {
 /// Render configuration passed into [`LeftRailState::append_v16_left_rail_scene`].
 #[derive(Debug, Clone, Copy)]
 pub struct LeftRailRenderOptions<'a> {
-    pub display_mode: DisplayMode,
-    pub buddy_installed: bool,
     pub buddy_enabled: bool,
     pub pack_rev: u64,
     pub now_ms: u64,
@@ -1131,13 +1128,11 @@ pub struct LeftRailRenderOptions<'a> {
 }
 
 impl<'a> LeftRailRenderOptions<'a> {
-    /// Creates default V16 left-rail render options for `display_mode` and `buddy_installed`.
+    /// Creates default V16 left-rail render options for `buddy_enabled`.
     #[must_use]
-    pub const fn new(display_mode: DisplayMode, buddy_installed: bool) -> Self {
+    pub const fn new(buddy_enabled: bool) -> Self {
         Self {
-            display_mode,
-            buddy_installed,
-            buddy_enabled: true,
+            buddy_enabled,
             pack_rev: 1,
             now_ms: 0,
             reduce_motion: false,
@@ -3639,13 +3634,13 @@ impl LeftRailState {
     }
 
     /// Appends the full Variant `#16` Left Rail scene using Wave 1 primitives:
-    /// - `SceneQuad::v16_frame(..., theme.tokens.border, is_fun)` at `Z_PANEL`
+    /// - `SceneQuad::v16_frame(..., theme.tokens.border, is_pixel)` at `Z_PANEL`
     /// - Living `268x92` 10-biome Habitat Diorama (`biome_art::append_habitat_room_scene`,
     ///   walking/hopping `BuddyCatalog` helper with `flip_x`, auto-Santa hat in Christmas,
-    ///   accessory, and alert/biome speech bubble) OR exact Boring `WORKSPACE STATUS` strip
+    ///   accessory, and alert/biome speech bubble) OR minimal `WORKSPACE STATUS` strip
     /// - Collapsible folders (`PxIcon` chevron + folder, hover/empty-only delete, drag-drop zone)
     ///   & `62px` session cards with distinct 16-buddy species sprites + `zZ`/`!`/`?` pose badges,
-    ///   biome-native `8x8` pixel status pips, `DISCONNECTED` pill, and Boring monograms
+    ///   biome-native `8x8` pixel status pips, `DISCONNECTED` pill, and minimal monograms
     /// - `4x2` keybar with `PxIcon::Cmd`, `PxIcon::ArrowUpDown`, twin `3x2` double-tap pips
     ///   (1st/2nd tap tick illumination), `cmd_held` accent border highlight, and per-keycap depress.
     pub fn append_v16_left_rail_scene(
@@ -3665,8 +3660,7 @@ impl LeftRailState {
         {
             return;
         }
-        let effective_mode = resolve_display_mode(opts.display_mode, opts.buddy_installed);
-        let is_fun = effective_mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let t = &theme.tokens;
 
         scene.push_quad(
@@ -3676,11 +3670,11 @@ impl LeftRailState {
                 t.panel,
                 t.border,
                 &theme.palette_id,
-                is_fun,
+                is_pixel,
             )
             .with_z_layer(Z_PANEL),
         );
-        if is_fun {
+        if is_pixel {
             append_biome_frame_texture(scene, &theme.palette_id, bounds, Z_PANEL);
         }
 
@@ -3688,7 +3682,7 @@ impl LeftRailState {
         let inner_w = (bounds.width - pad * 2.0).max(32.0);
         let stage_rect = Rect::new(bounds.x + pad, bounds.y + pad, inner_w, STATUS_STRIP_HEIGHT);
 
-        if is_fun {
+        if theme.show_habitat && opts.buddy_enabled {
             self.append_v16_habitat_diorama(stage_rect, theme, opts, scene, hit_rects);
         } else {
             self.append_v16_workspace_status_strip(stage_rect, theme, opts, scene, hit_rects);
@@ -3704,15 +3698,8 @@ impl LeftRailState {
         );
         let list_rect = Self::v16_list_rect(bounds);
 
-        self.append_v16_folders_and_sessions(
-            list_rect,
-            theme,
-            effective_mode,
-            opts,
-            scene,
-            hit_rects,
-        );
-        self.append_v16_keybar(keybar_rect, theme, is_fun, opts, scene, hit_rects);
+        self.append_v16_folders_and_sessions(list_rect, theme, opts, scene, hit_rects);
+        self.append_v16_keybar(keybar_rect, theme, is_pixel, opts, scene, hit_rects);
     }
 
     fn append_v16_habitat_diorama(
@@ -3759,7 +3746,7 @@ impl LeftRailState {
             .find(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected());
         let is_alert = alert_sess.is_some() || self.habitat.is_alert;
 
-        // Push parent stage first, then props, and (when buddy actor is enabled) buddy + bubble.
+        // Push parent stage first, then props, buddy, and bubble.
         let prop_y = inner_stage.bottom() - 56.0;
         push_hit(
             hit_rects,
@@ -3788,23 +3775,6 @@ impl LeftRailState {
             32.0,
             40.0,
         );
-
-        if !opts.buddy_enabled {
-            push_text(
-                scene,
-                "habitat_buddy_paused_label",
-                inner_stage.x + 8.0,
-                inner_stage.bottom() - 18.0,
-                (inner_stage.width - 16.0).max(24.0),
-                14.0,
-                "owo-buddy: paused",
-                8.5,
-                false,
-                t.muted,
-                TextAlign::Left,
-            );
-            return;
-        }
 
         let max_local_x = (stage_rect.width - 62.0).max(HABITAT_STAGE_MIN_X);
         let clamped_x = self
@@ -4153,9 +4123,7 @@ impl LeftRailState {
             )
             .with_z_layer(Z_PANEL),
         );
-        let buddy_text = if !opts.buddy_installed {
-            "owo-buddy: uninstalled"
-        } else if !opts.buddy_enabled {
+        let buddy_text = if !opts.buddy_enabled {
             "owo-buddy: paused"
         } else {
             "owo-buddy: parked"
@@ -4201,13 +4169,12 @@ impl LeftRailState {
         &self,
         list_rect: Rect,
         theme: &ResolvedTheme,
-        effective_mode: DisplayMode,
         opts: LeftRailRenderOptions<'_>,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
-        let is_fun = effective_mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let drop_cyan = ColorRgba::rgb(0x38, 0xbd, 0xf8);
         let list_top = list_rect.y;
         let list_bottom = list_rect.bottom();
@@ -4320,7 +4287,7 @@ impl LeftRailState {
                 };
                 let hdr_bg = if editing_folder {
                     t.panel_2
-                } else if is_fun {
+                } else if is_pixel {
                     ColorRgba::rgba(0, 0, 0, 61)
                 } else if is_light_theme(theme) {
                     ColorRgba::rgb(0xd8, 0xdd, 0xe7)
@@ -4622,7 +4589,7 @@ impl LeftRailState {
         }
 
         if scrollable {
-            append_v16_left_scrollbar(scene, list_rect, content_h, effective_scroll, theme, is_fun);
+            append_v16_left_scrollbar(scene, list_rect, content_h, effective_scroll, theme, is_pixel);
         }
     }
 
@@ -4636,8 +4603,7 @@ impl LeftRailState {
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
-        let effective_mode = resolve_display_mode(opts.display_mode, opts.buddy_installed);
-        let is_fun = effective_mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let drop_cyan = ColorRgba::rgb(0x38, 0xbd, 0xf8);
 
         let is_active = sess.id == self.active_session_id;
@@ -4660,7 +4626,7 @@ impl LeftRailState {
                 Some(build_delete_fx_overlay(
                     &sess.id,
                     &theme.palette_id,
-                    effective_mode,
+                    theme.chrome_style,
                     opts.reduce_motion,
                     elapsed_ms,
                     tile_rect,
@@ -4676,7 +4642,7 @@ impl LeftRailState {
         let card_x = tile_rect.x + sh_dx;
         let card_y = tile_rect.y + sh_dy;
 
-        let base_card_bg = if is_fun {
+        let base_card_bg = if is_pixel {
             if is_active {
                 t.panel_2
             } else {
@@ -4754,7 +4720,7 @@ impl LeftRailState {
         let av_x = card_x + 8.0;
         let av_y = card_y + 12.0;
         let avatar_id = format!("session_avatar_{}", sess.id);
-        let avatar_bg = if is_fun {
+        let avatar_bg = if is_pixel {
             ColorRgba::rgba(0, 0, 0, 107)
         } else {
             t.surface
@@ -4764,7 +4730,7 @@ impl LeftRailState {
                 .with_border(t.border, 1.0)
                 .with_z_layer(Z_PANEL),
         );
-        if is_fun {
+        if is_pixel {
             let (pose, badge) = sess.buddy_pose_and_badge();
             let buddy_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 12);
             let buddy_seed =
@@ -4809,7 +4775,7 @@ impl LeftRailState {
         }
 
         // Biome-native 8x8 pixel status pip sprite (`9x9` logical)
-        let pip_biome = if is_fun {
+        let pip_biome = if is_pixel {
             theme.palette_id.as_str()
         } else {
             "boring"
@@ -4853,7 +4819,7 @@ impl LeftRailState {
         };
         let pip_rect = Rect::new(card_x + 54.0, card_y + 15.0, 9.0, 9.0);
         let pip_z = if is_warn_pip { Z_PANEL + 1 } else { Z_PANEL };
-        if is_warn_pip && blink_on && is_fun {
+        if is_warn_pip && blink_on && is_pixel {
             scene.push_glow(SceneGlow::new(
                 format!("session_pip_glow_{}", sess.id),
                 pip_rect.x + pip_rect.width * 0.5,
@@ -5122,7 +5088,7 @@ impl LeftRailState {
             tile_rect.width,
             SESSION_TILE_HEIGHT,
         );
-        if is_fun {
+        if is_pixel && theme.show_habitat && opts.buddy_enabled {
             push_hit(
                 hit_rects,
                 avatar_id,
@@ -5159,7 +5125,7 @@ impl LeftRailState {
         &self,
         keybar_rect: Rect,
         theme: &ResolvedTheme,
-        is_fun: bool,
+        is_pixel: bool,
         opts: LeftRailRenderOptions<'_>,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
@@ -5202,7 +5168,7 @@ impl LeftRailState {
 
             let bg = if is_pressed {
                 t.accent
-            } else if is_fun {
+            } else if is_pixel {
                 t.panel
             } else {
                 t.panel_2
@@ -5382,7 +5348,7 @@ fn append_v16_left_scrollbar(
     content_h: f64,
     effective_scroll: f64,
     theme: &ResolvedTheme,
-    is_fun: bool,
+    is_pixel: bool,
 ) {
     let t = &theme.tokens;
     let _ = push_pixel_scrollbar(
@@ -5395,7 +5361,7 @@ fn append_v16_left_scrollbar(
             offset: effective_scroll,
             border: t.border,
             thumb: t.accent,
-            is_fun,
+            is_pixel,
             z_layer: Z_PANEL,
         },
     );
@@ -5694,6 +5660,7 @@ mod habitat_issue_148_tests {
 mod habitat_bubble_marquee_tests {
     use super::*;
     use crate::palette::PaletteRegistry;
+    use crate::ChromeStyle;
 
     #[test]
     fn short_text_fits_untouched_and_stays_centered() -> Result<(), &'static str> {
@@ -5721,21 +5688,21 @@ mod habitat_bubble_marquee_tests {
                 .join("../../spec/packs/biomes/ancient-temple"),
             &mut reg,
         );
-        let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
-        assert_eq!(theme.mode, DisplayMode::Fun);
+        let theme = reg.resolve("ancient-temple");
+        assert_eq!(theme.chrome_style, ChromeStyle::Pixel);
         let mut scene = RenderScene::new(
             288,
             760,
             1.0,
             theme.tokens.bg,
             "ancient-temple",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         let mut hits = Vec::new();
         rail.append_v16_left_rail_scene(
             Rect::new(0.0, 0.0, 288.0, 760.0),
             &theme,
-            LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(2_000, false),
+            LeftRailRenderOptions::new(true).with_clock(2_000, false),
             &mut scene,
             &mut hits,
         );
@@ -5832,8 +5799,8 @@ mod habitat_bubble_marquee_tests {
                 .join("../../spec/packs/biomes/ancient-temple"),
             &mut reg,
         );
-        let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
-        assert_eq!(theme.mode, DisplayMode::Fun);
+        let theme = reg.resolve("ancient-temple");
+        assert_eq!(theme.chrome_style, ChromeStyle::Pixel);
 
         let render_v16 = |now_ms: u64, reduce_motion: bool| -> Result<SceneText, &'static str> {
             let mut scene = RenderScene::new(
@@ -5842,14 +5809,13 @@ mod habitat_bubble_marquee_tests {
                 1.0,
                 theme.tokens.bg,
                 "ancient-temple",
-                DisplayMode::Fun,
+                ChromeStyle::Pixel,
             );
             let mut hits = Vec::new();
             rail.append_v16_left_rail_scene(
                 Rect::new(0.0, 0.0, 288.0, 760.0),
                 &theme,
-                LeftRailRenderOptions::new(DisplayMode::Fun, true)
-                    .with_clock(now_ms, reduce_motion),
+                LeftRailRenderOptions::new(true).with_clock(now_ms, reduce_motion),
                 &mut scene,
                 &mut hits,
             );
@@ -5880,6 +5846,7 @@ mod habitat_bubble_marquee_tests {
 mod v16_session_card_layout_tests {
     use super::*;
     use crate::palette::PaletteRegistry;
+    use crate::ChromeStyle;
 
     #[test]
     fn v16_session_card_places_status_badge_left_of_addr_without_close_overlap()
@@ -5898,20 +5865,20 @@ mod v16_session_card_layout_tests {
                 .join("../../spec/packs/biomes/ancient-temple"),
             &mut reg,
         );
-        let modes = [
-            (DisplayMode::Fun, true, "slate-dark", "ancient-temple"),
-            (DisplayMode::Boring, false, "slate-dark", "ancient-temple"),
+        let cases = [
+            (ChromeStyle::Pixel, true, "ancient-temple"),
+            (ChromeStyle::Minimal, false, "slate-dark"),
         ];
 
-        for (mode, buddy_installed, palette, biome) in modes {
-            let theme = reg.resolve(mode, palette, biome, buddy_installed);
-            assert_eq!(theme.mode, mode);
-            let mut scene = RenderScene::new(288, 760, 1.0, theme.tokens.bg, biome, mode);
+        for (style, buddy_enabled, biome) in cases {
+            let theme = reg.resolve(biome);
+            assert_eq!(theme.chrome_style, style);
+            let mut scene = RenderScene::new(288, 760, 1.0, theme.tokens.bg, biome, style);
             let mut hits = Vec::new();
             rail.append_v16_left_rail_scene(
                 Rect::new(0.0, 0.0, 288.0, 760.0),
                 &theme,
-                LeftRailRenderOptions::new(mode, buddy_installed),
+                LeftRailRenderOptions::new(buddy_enabled),
                 &mut scene,
                 &mut hits,
             );
@@ -6120,20 +6087,15 @@ mod v16_session_card_layout_tests {
         assert_eq!(rail.sessions()[0].name, "shell");
 
         // Rendered tile text displays the dynamic title.
-        let theme = crate::palette::PaletteRegistry::new().resolve(
-            DisplayMode::Boring,
-            "slate-dark",
-            "ancient-temple",
-            false,
-        );
-        let opts = LeftRailRenderOptions::new(DisplayMode::Boring, false);
+        let theme = crate::palette::PaletteRegistry::new().resolve("slate-dark");
+        let opts = LeftRailRenderOptions::new(false);
         let mut scene = RenderScene::new(
             1_440,
             900,
             1.0,
             theme.tokens.bg,
             theme.skin.clone(),
-            theme.mode,
+            theme.chrome_style,
         );
         let mut hits = Vec::new();
         rail.append_v16_left_rail_scene(

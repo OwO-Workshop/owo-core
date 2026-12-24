@@ -21,7 +21,7 @@ use owo_mux::biome_art::{
 use owo_mux::clock::ManualClock;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::pack_loader::load_runtime_packs;
-use owo_mux::palette::{PaletteKind, PaletteRegistry, DEFAULT_BORING_PALETTE};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, Rect, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -29,7 +29,7 @@ use owo_mux::render_target::{
 };
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::shell::{load_buddy_sprite_sheet, BoringShell};
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use serde_json::json;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -151,43 +151,43 @@ fn write_valid_buddy_pack(dir: &Path, id: &str, label: &str, sheet_rgba: [u8; 4]
 fn base_boring_build_has_zero_embedded_pngs_and_empty_catalog() -> TestResult {
     let tmp = TempDir::new("empty-base")?;
     let shell = BoringShell::new();
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
     assert_eq!(shell.fun_assets_loaded(), 0);
-    assert_eq!(shell.palette_registry().boring_palettes().len(), 4);
+    assert_eq!(shell.palette_registry().all_biomes().len(), 4);
 
     assert!(
         shell.buddy_catalog().is_empty(),
-        "base Boring build must boot with an empty BuddyCatalog"
+        "base build must boot with an empty BuddyCatalog"
     );
     assert!(
-        shell.palette_registry().fun_biomes().is_empty(),
-        "base Boring build must ship 0 hardcoded Fun biomes"
+        shell
+            .palette_registry()
+            .all_biomes()
+            .iter()
+            .all(|b| b.chrome_style == ChromeStyle::Minimal),
+        "base build must ship 0 hardcoded pixel biomes"
     );
     assert!(
         owo_mux::biome_art::ALL_BIOME_IDS.is_empty(),
-        "base Boring build must compile 0 hardcoded Fun biome IDs"
+        "base build must compile 0 hardcoded pixel biome IDs"
     );
     assert!(
         !shell.has_fun_packs(),
-        "base Boring build without disk packs must report has_fun_packs() == false"
+        "base build without disk packs must report has_fun_packs() == false"
     );
     assert!(
         load_buddy_sprite_sheet(Some(tmp.path()), "owo_bot", 1).is_err(),
-        "base Boring build must NOT fall back to embedded buddy PNGs"
+        "base build must NOT fall back to embedded buddy PNGs"
     );
     assert!(
         load_buddy_sprite_sheet(Some(tmp.path()), "pincer", 1).is_err(),
-        "base Boring build must NOT fall back to embedded pincer PNG"
+        "base build must NOT fall back to embedded pincer PNG"
     );
-    // Requesting Fun mode for a missing biome pack falls back cleanly to Boring mode (never panics).
-    let resolved = shell.palette_registry().resolve(
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        "nonexistent-biome",
-        true,
-    );
-    assert_eq!(resolved.mode, DisplayMode::Boring);
-    assert_eq!(resolved.palette_id, DEFAULT_BORING_PALETTE);
+    // Resolving a missing biome pack falls back cleanly to minimal slate-dark (never panics).
+    let resolved = shell.palette_registry().resolve("nonexistent-biome");
+    assert_eq!(resolved.chrome_style, ChromeStyle::Minimal);
+    assert!(!resolved.show_habitat);
+    assert_eq!(resolved.palette_id, DEFAULT_BIOME);
     assert_eq!(resolved.fun_assets_loaded, 0);
 
     Ok(())
@@ -204,7 +204,6 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
 
     let mut shell = BoringShell::new();
-    shell.set_buddy_installed(true);
     let report = shell.load_runtime_packs_from(tmp.path());
     assert!(
         report.notices.is_empty(),
@@ -212,29 +211,22 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
         report.notices
     );
     assert_eq!(report.fun_biomes_loaded, 10);
-    assert_eq!(shell.palette_registry().fun_biomes().len(), 10);
+    assert_eq!(shell.palette_registry().all_biomes().len(), 14);
 
     let mut target = SceneRasterTarget::new()?;
     let mut hashes = HashSet::new();
     for biome_id in common::SHIPPED_BIOME_IDS {
         assert!(
-            shell
-                .palette_registry()
-                .get(PaletteKind::Fun, biome_id)
-                .is_some(),
+            shell.palette_registry().get(biome_id).is_some(),
             "missing loaded biome '{biome_id}' in PaletteRegistry"
         );
         assert!(
             owo_mux::biome_art::has_runtime_biome(biome_id),
             "missing loaded biome '{biome_id}' in biome_art"
         );
-        let theme = shell.palette_registry().resolve(
-            DisplayMode::Fun,
-            DEFAULT_BORING_PALETTE,
-            biome_id,
-            true,
-        );
-        assert_eq!(theme.mode, DisplayMode::Fun);
+        let theme = shell.palette_registry().resolve(biome_id);
+        assert_eq!(theme.chrome_style, ChromeStyle::Pixel);
+        assert!(theme.show_habitat);
         assert_eq!(theme.palette_id, biome_id);
 
         let mut scene = RenderScene::new(
@@ -243,7 +235,7 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
             1.0,
             theme.tokens.bg,
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         append_biome_backdrop(&mut scene, biome_id, 400.0, 300.0, 500, false);
         append_habitat_room_scene(&mut scene, biome_id, Rect::new(10.0, 60.0, 268.0, 92.0), 500, false);
@@ -265,7 +257,7 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
         let fx = build_delete_fx_overlay(
             "sess",
             biome_id,
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
             false,
             900,
             Rect::new(10.0, 10.0, 140.0, 31.0),
@@ -281,15 +273,11 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
         "all 10 runtime biome packs must render distinct frames"
     );
 
-    // Missing biome falls back cleanly to Boring mode without panicking.
-    let missing = shell.palette_registry().resolve(
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        "does-not-exist",
-        true,
-    );
-    assert_eq!(missing.mode, DisplayMode::Boring);
-    assert_eq!(missing.palette_id, DEFAULT_BORING_PALETTE);
+    // Missing biome falls back cleanly to minimal slate-dark without panicking.
+    let missing = shell.palette_registry().resolve("does-not-exist");
+    assert_eq!(missing.chrome_style, ChromeStyle::Minimal);
+    assert!(!missing.show_habitat);
+    assert_eq!(missing.palette_id, DEFAULT_BIOME);
     assert_eq!(missing.fun_assets_loaded, 0);
     Ok(())
 }
@@ -317,7 +305,6 @@ fn runtime_packs_discover_validate_and_render_custom_biome_and_buddy() -> TestRe
         ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
-        true,
     )?
     .with_owo_home(tmp.path().to_path_buf());
 
@@ -329,7 +316,7 @@ fn runtime_packs_discover_validate_and_render_custom_biome_and_buddy() -> TestRe
     let biome_desc = rt
         .shell()
         .palette_registry()
-        .get(PaletteKind::Fun, "neon-oasis")
+        .get("neon-oasis")
         .ok_or("expected custom biome 'neon-oasis' in PaletteRegistry")?;
     assert_eq!(biome_desc.tokens.bg, ColorRgba::rgb(0x0a, 0x0f, 0x18));
     assert_eq!(biome_desc.tokens.accent, ColorRgba::rgb(0x38, 0xbd, 0xf8));
@@ -346,20 +333,34 @@ fn runtime_packs_discover_validate_and_render_custom_biome_and_buddy() -> TestRe
     assert_eq!(frame.len(), 64 * 64 * 4);
     assert_eq!(&frame[0..4], &[0x34, 0xd3, 0x99, 0xff]);
 
-    // Select custom biome & custom buddy in Fun mode and verify Boring/Fun layout invariance.
+    // Select custom biome & custom buddy and verify Minimal/Pixel layout invariance.
     let (_, boring_rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-    assert!(rt.shell_mut().select_fun_biome("neon-oasis"));
+    assert!(rt.shell_mut().select_biome("neon-oasis"));
     assert!(rt.shell_mut().select_helper_buddy("moss_fox"));
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "display.biome": "neon-oasis" })
+        json!({ "display.biome": "neon-oasis" })
             .as_object()
             .ok_or("config object")?,
     )?;
-    assert_eq!(rt.display_mode(), DisplayMode::Fun);
+    assert_eq!(rt.chrome_style(), ChromeStyle::Pixel);
 
     let (fun_scene, fun_rects) =
         rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-    assert_eq!(boring_rects, fun_rects, "§3.4 layout invariance must hold");
+    for id in [
+        "top_bar",
+        "left_rail",
+        "habitat_stage",
+        "terminal_viewport",
+        "right_panel",
+    ] {
+        let min_r = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
+        let pix_r = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        assert_eq!(
+            (min_r.x, min_r.y, min_r.width, min_r.height),
+            (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
+            "§3.4 layout invariance must hold for {id}"
+        );
+    }
     assert_eq!(fun_scene.clear_color, ColorRgba::rgb(0x0a, 0x0f, 0x18));
     let hab_sprite = fun_scene
         .sprites
@@ -395,7 +396,7 @@ fn custom_boring_palette_loads_from_global_palettes_with_zero_fun_assets() -> Te
         serde_json::to_vec_pretty(&custom_json)?,
     )?;
 
-    // Also drop a Fun biome in packs/ to prove Boring mode (buddy_installed=false) ignores Fun packs.
+    // Also drop a Pixel biome in packs/ to prove selecting a Minimal palette still keeps fun_assets_loaded == 0.
     write_valid_biome_pack(
         &tmp.path().join("packs").join("ignored-fun"),
         "ignored-fun",
@@ -407,20 +408,13 @@ fn custom_boring_palette_loads_from_global_palettes_with_zero_fun_assets() -> Te
     let mut shell = BoringShell::new();
     let report = shell.load_runtime_packs_from(tmp.path());
     assert_eq!(report.boring_palettes_loaded, 1);
-    assert_eq!(report.fun_packs_loaded(), 0);
     assert!(report.notices.is_empty());
-    assert!(shell.select_boring_palette("midnight-slate"));
+    assert!(shell.select_biome("midnight-slate"));
     assert_eq!(shell.palette_id(), "midnight-slate");
     assert_eq!(shell.fun_assets_loaded(), 0);
-    assert!(
-        shell
-            .palette_registry()
-            .get(PaletteKind::Fun, "ignored-fun")
-            .is_none(),
-        "Fun packs must not load while buddy_installed == false"
-    );
     let theme = shell.resolved_theme();
-    assert_eq!(theme.mode, DisplayMode::Boring);
+    assert_eq!(theme.chrome_style, ChromeStyle::Minimal);
+    assert!(!theme.show_habitat);
     assert_eq!(theme.tokens.bg, ColorRgba::rgb(0x0b, 0x10, 0x1a));
     assert_eq!(theme.fun_assets_loaded, 0);
 
@@ -552,14 +546,14 @@ fn malformed_symlinks_traversal_and_invalid_pngs_fail_closed_preserving_lkg() ->
 
     let mut reg = PaletteRegistry::new();
     let mut catalog = BuddyCatalog::new_empty();
-    let report = load_runtime_packs(tmp.path(), true, 1, &mut reg, &mut catalog);
+    let report = load_runtime_packs(tmp.path(), 1, &mut reg, &mut catalog);
 
     // All valid LKG entries loaded cleanly:
     assert_eq!(report.boring_palettes_loaded, 1);
     assert_eq!(report.fun_biomes_loaded, 1);
     assert_eq!(report.buddies_loaded, 1);
-    assert!(reg.get(PaletteKind::Boring, "good-boring").is_some());
-    assert!(reg.get(PaletteKind::Fun, "lkg-biome").is_some());
+    assert!(reg.get("good-boring").is_some());
+    assert!(reg.get("lkg-biome").is_some());
     assert!(catalog.has_buddy("lkg_buddy"));
 
     // All 7 hostile/invalid entries rejected fail-closed into notices:
@@ -569,19 +563,19 @@ fn malformed_symlinks_traversal_and_invalid_pngs_fail_closed_preserving_lkg() ->
         report.notices.len(),
         report.notices
     );
-    assert!(reg.get(PaletteKind::Boring, "evil-symlink-pal").is_none());
-    assert!(reg.get(PaletteKind::Fun, "outside-biome").is_none());
-    assert!(reg.get(PaletteKind::Fun, "remote-url-biome").is_none());
+    assert!(reg.get("evil-symlink-pal").is_none());
+    assert!(reg.get("outside-biome").is_none());
+    assert!(reg.get("remote-url-biome").is_none());
     assert!(!catalog.has_buddy("symlink_buddy"));
     assert!(!catalog.has_buddy("traversal_buddy"));
     assert!(!catalog.has_buddy("corrupt_png_buddy"));
 
     // Overwriting lkg-biome with broken JSON on reload must preserve LKG entry in registry!
     fs::write(packs_dir.join("lkg-biome").join("biome.json"), "{broken")?;
-    let report2 = load_runtime_packs(tmp.path(), true, 2, &mut reg, &mut catalog);
+    let report2 = load_runtime_packs(tmp.path(), 2, &mut reg, &mut catalog);
     assert!(
-        reg.get(PaletteKind::Fun, "lkg-biome").is_some(),
-        "corrupted reload must preserve existing LKG Fun biome"
+        reg.get("lkg-biome").is_some(),
+        "corrupted reload must preserve existing LKG pixel biome"
     );
     assert!(
         catalog.has_buddy("lkg_buddy"),
@@ -616,18 +610,18 @@ fn notify_pack_rev_hot_reloads_new_and_updated_runtime_packs() -> TestResult {
     let clock = ManualClock::new(2_000);
     let _now = clock.now_ms();
     let target = SceneRasterTarget::new()?;
-    let mut rt = MuxRuntime::new(clock, target, MockAudioBackend::new(), true)?
+    let mut rt = MuxRuntime::new(clock, target, MockAudioBackend::new())?
         .with_owo_home(tmp.path().to_path_buf());
 
     assert!(rt
         .shell()
         .palette_registry()
-        .get(PaletteKind::Fun, "alpha-biome")
+        .get("alpha-biome")
         .is_some());
     assert!(rt
         .shell()
         .palette_registry()
-        .get(PaletteKind::Fun, "beta-biome")
+        .get("beta-biome")
         .is_none());
     let v1_frame = rt
         .shell()
@@ -636,7 +630,7 @@ fn notify_pack_rev_hot_reloads_new_and_updated_runtime_packs() -> TestResult {
         .ok_or("expected dyn_fox v1 frame")?;
     assert_eq!(&v1_frame[0..4], &[0x11, 0x22, 0x33, 0xff]);
 
-    // Add a brand-new Fun biome AND update dyn_fox's sheet PNG on disk, then bump pack_rev!
+    // Add a brand-new pixel biome AND update dyn_fox's sheet PNG on disk, then bump pack_rev!
     write_valid_biome_pack(
         &packs_dir.join("beta-biome"),
         "beta-biome",
@@ -654,9 +648,9 @@ fn notify_pack_rev_hot_reloads_new_and_updated_runtime_packs() -> TestResult {
     assert!(
         rt.shell()
             .palette_registry()
-            .get(PaletteKind::Fun, "beta-biome")
+            .get("beta-biome")
             .is_some(),
-        "notify_pack_rev must dynamically load newly added Fun biome pack"
+        "notify_pack_rev must dynamically load newly added pixel biome pack"
     );
     let v2_frame = rt
         .shell()

@@ -19,7 +19,6 @@ use owo_mux::{
     screensaver::{ScreensaverPhase, ScreensaverStopReason, ScreensaverTrigger},
     screensaver_roam::{RoamBehavior, RoamPhase, ROAM_BUDDY_SIZE, Z_SCREENSAVER_OVERLAY},
     shell::{compute_v16_layout, ShellInjectOutcome},
-    DisplayMode,
 };
 use owo_packs::HabitatPoofStyle;
 use serde_json::Map;
@@ -32,12 +31,11 @@ fn new_fun_runtime(
 ) -> Result<MuxRuntime<MetalOffscreenTarget, ManualClock, MockAudioBackend>, Box<dyn std::error::Error>>
 {
     let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new(clock, target, MockAudioBackend::new(), true)?;
+    let mut rt = MuxRuntime::new(clock, target, MockAudioBackend::new())?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
-    rt.shell_mut().set_display_mode(DisplayMode::Fun);
     rt.shell_mut().set_buddy_enabled(true);
     assert!(
-        rt.shell_mut().select_fun_biome(biome_id),
+        rt.shell_mut().select_biome(biome_id),
         "failed to select shipped biome '{biome_id}'"
     );
     rt.shell_mut().right_panel_mut().is_open = true;
@@ -114,8 +112,8 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
     let clock = ManualClock::new(10_000);
     let mut rt = new_fun_runtime(clock.clone(), "ancient-temple")?;
 
-    // Baseline Boring canonical_rects for strict parity comparison.
-    rt.shell_mut().set_display_mode(DisplayMode::Boring);
+    // Baseline Minimal canonical_rects for strict parity comparison.
+    assert!(rt.shell_mut().select_biome("slate-dark"));
     let (boring_scene, boring_rects) =
         rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
     assert!(
@@ -123,18 +121,18 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
             .sprites
             .iter()
             .any(|s| s.id.starts_with("screensaver_buddy")),
-        "Boring mode must emit zero screensaver buddy sprites"
+        "Minimal biome must emit zero screensaver buddy sprites"
     );
     assert!(
         !boring_scene
             .quads
             .iter()
             .any(|q| q.id.starts_with("screensaver_poof")),
-        "Boring mode must emit zero screensaver poof quads"
+        "Minimal biome must emit zero screensaver poof quads"
     );
 
-    // Switch back to Fun mode and prime live hit rects.
-    rt.shell_mut().set_display_mode(DisplayMode::Fun);
+    // Switch back to Pixel biome and prime live hit rects.
+    assert!(rt.shell_mut().select_biome("ancient-temple"));
     let (idle_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
     assert!(
         idle_scene
@@ -824,10 +822,10 @@ fn metal_capture_proof_frames_across_biomes_and_boring_mode() -> TestResult {
         }
     }
 
-    // Boring mode zero-roaming Metal proof capture.
+    // Minimal biome zero-roaming Metal proof capture.
     let clock = ManualClock::new(60_000);
     let mut rt = new_fun_runtime(clock, "ancient-temple")?;
-    rt.shell_mut().set_display_mode(DisplayMode::Boring);
+    assert!(rt.shell_mut().select_biome("slate-dark"));
     let _ = rt.start_screensaver(ScreensaverTrigger::Manual);
     inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 400 }])?;
     assert_eq!(rt.shell().screensaver_roam().phase(), RoamPhase::Dormant);

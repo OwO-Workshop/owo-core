@@ -20,7 +20,7 @@ use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
     SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
-use crate::DisplayMode;
+use crate::ChromeStyle;
 
 /// Standard workspace tabs when Monitor / Wire Inspector are inactive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -876,7 +876,7 @@ impl RightPanelState {
         if inner_w < 24.0 || height < 64.0 {
             return;
         }
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let panel_border = if self.is_focused { t.accent } else { t.border };
         let panel_quad = SceneQuad::v16_frame_for_biome(
             "right_panel",
@@ -884,12 +884,12 @@ impl RightPanelState {
             t.panel,
             panel_border,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         )
         .with_z_layer(Z_PANEL);
         hit_rects.push(panel_quad.to_layout_rect());
         scene.push_quad(panel_quad);
-        if is_fun {
+        if is_pixel {
             biome_art::append_biome_frame_texture(
                 scene,
                 &theme.palette_id,
@@ -951,7 +951,7 @@ impl RightPanelState {
             let content_x = (tx + (tab_w - content_w) * 0.5).max(tx + 3.0);
             push_px_icon_themed(
                 scene,
-                theme.mode,
+                theme.chrome_style,
                 &format!("{rect_id}_icon"),
                 *icon,
                 Rect::new(content_x, tab_y + (tab_h - icon_sz) * 0.5, icon_sz, icon_sz),
@@ -1033,7 +1033,7 @@ impl RightPanelState {
             return;
         }
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let modal_w = (viewport_w * 0.92).min(520.0).min(viewport_w);
         if modal_w < 120.0 {
             return;
@@ -1068,14 +1068,14 @@ impl RightPanelState {
         hit_rects.push(scrim_quad.to_layout_rect());
         scene.push_quad(scrim_quad);
 
-        let modal_border = if is_fun { t.accent } else { t.border };
+        let modal_border = if is_pixel { t.accent } else { t.border };
         let modal_quad = SceneQuad::v16_modal_frame(
             "ticket_detail_modal",
             modal_rect,
             t.panel,
             modal_border,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         );
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
@@ -1108,7 +1108,7 @@ impl RightPanelState {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "ticket_modal_title_icon",
             PxIcon::Ticket,
             Rect::new(mx + 14.0, my + 14.0, 12.0, 12.0),
@@ -1147,7 +1147,7 @@ impl RightPanelState {
         scene.push_quad(close_quad);
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "ticket_modal_close_icon",
             PxIcon::Close,
             Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
@@ -1300,7 +1300,7 @@ impl RightPanelState {
             scene.push_quad(copy_quad);
             push_px_icon_themed(
                 scene,
-                theme.mode,
+                theme.chrome_style,
                 "ticket_modal_copy_url_icon",
                 PxIcon::Files,
                 Rect::new(copy_x + 9.0, cta_y + 8.5, 11.0, 11.0),
@@ -1337,7 +1337,7 @@ impl RightPanelState {
         scene.push_quad(cta_quad);
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "ticket_modal_open_github_icon",
             PxIcon::Insert,
             Rect::new(cta_x + 10.0, cta_y + 8.5, 11.0, 11.0),
@@ -1358,7 +1358,7 @@ impl RightPanelState {
             z_layer: Z_MODAL,
         });
 
-        if is_fun {
+        if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
                 &theme.palette_id,
@@ -1379,7 +1379,7 @@ impl RightPanelState {
     ) {
         let theme = sink.theme;
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         if self.tickets.is_empty() {
             let msg = self
                 .tickets_empty_reason
@@ -1469,7 +1469,7 @@ impl RightPanelState {
             // Top row left: 10x10 PxIcon::Ticket + #id
             push_px_icon_themed(
                 sink.scene,
-                theme.mode,
+                theme.chrome_style,
                 &format!("{rect_id}_icon"),
                 PxIcon::Ticket,
                 Rect::new(rx + 9.0, row_y + 10.0, 10.0, 10.0),
@@ -1496,7 +1496,7 @@ impl RightPanelState {
             let pill_w = (raw_status.len() as f64 * 5.6 + 12.0)
                 .clamp(24.0, 96.0)
                 .min(max_pill_w);
-            let pip_sz = if is_fun { 9.0 } else { 7.0 };
+            let pip_sz = if is_pixel { 9.0 } else { 7.0 };
             let pip_x = rx + content_w - 9.0 - pip_sz;
             let pill_x = (pip_x - 6.0 - pill_w).max(rx + 24.0);
             let pill_id = format!("{rect_id}_status_pill");
@@ -1542,7 +1542,7 @@ impl RightPanelState {
             } else {
                 Z_PANEL
             };
-            if is_fun {
+            if is_pixel {
                 let pip_rect = Rect::new(pip_x, row_y + 10.5, pip_sz, pip_sz);
                 if is_blinking_pip && blink_on {
                     sink.scene.push_glow(SceneGlow::new(
@@ -1692,7 +1692,7 @@ impl RightPanelState {
     ) {
         let theme = sink.theme;
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
 
         // Section 1: OWO SPEAK | status tag + Dictate / Meeting action buttons
         let status_tag = if !self.speak_online {
@@ -1721,7 +1721,7 @@ impl RightPanelState {
             let btn_gap = 8.0;
             let btn_w = ((inner_w - btn_gap) * 0.5).floor().max(60.0);
             let btn_h = stage_h;
-            let btn_radius = if is_fun { 0.0 } else { 6.0 };
+            let btn_radius = if is_pixel { 0.0 } else { 6.0 };
 
             let dictate_active = self.speak_status.is_active();
             let dictate_hovered = self.hovered_id.as_deref() == Some("right_speak_dictate_btn");
@@ -1754,7 +1754,7 @@ impl RightPanelState {
             sink.scene.push_quad(dictate_quad);
             push_px_icon_themed(
                 sink.scene,
-                theme.mode,
+                theme.chrome_style,
                 "right_speak_dictate_icon",
                 PxIcon::Mic,
                 Rect::new(dictate_x + 10.0, row_y + (btn_h - 11.0) * 0.5, 11.0, 11.0),
@@ -1922,7 +1922,7 @@ impl RightPanelState {
             // Meta row: 10x10 PxIcon::Mic + relative time left, duration pill right
             push_px_icon_themed(
                 sink.scene,
-                theme.mode,
+                theme.chrome_style,
                 &format!("{card_id}_mic"),
                 PxIcon::Mic,
                 Rect::new(rx + 9.0, row_y + 9.0, 10.0, 10.0),
@@ -2009,7 +2009,7 @@ impl RightPanelState {
             sink.scene.push_quad(btn);
             push_px_icon_themed(
                 sink.scene,
-                theme.mode,
+                theme.chrome_style,
                 &format!("{btn_id}_icon"),
                 PxIcon::Insert,
                 Rect::new(rx + 16.0, btn_y + 5.5, 11.0, 11.0),
@@ -2137,7 +2137,7 @@ impl RightPanelState {
             // Left: 11x11 PxIcon::Files + bold wrapping filename
             push_px_icon_themed(
                 sink.scene,
-                theme.mode,
+                theme.chrome_style,
                 &format!("{rect_id}_icon"),
                 PxIcon::Files,
                 Rect::new(rx + 8.0, row_y + (row_h - 11.0) * 0.5, 11.0, 11.0),
@@ -2265,14 +2265,14 @@ struct SceneSink<'a> {
 
 pub(crate) fn push_px_icon_themed(
     scene: &mut RenderScene,
-    mode: DisplayMode,
+    chrome_style: ChromeStyle,
     id: &str,
     icon: PxIcon,
     rect: Rect,
     tint: Option<ColorRgba>,
     z_layer: u8,
 ) {
-    if mode == DisplayMode::Fun {
+    if chrome_style == ChromeStyle::Pixel {
         push_px_icon(scene, id, icon, rect, tint, z_layer);
         return;
     }
@@ -2430,7 +2430,7 @@ fn append_right_scrollbar(sink: &mut SceneSink<'_>, right_edge: f64, scroll: Rig
         return;
     }
     let t = &sink.theme.tokens;
-    let is_fun = sink.theme.mode == DisplayMode::Fun;
+    let is_pixel = sink.theme.is_pixel();
     let track_rect = Rect::new(
         right_edge - PIXEL_SCROLLBAR_WIDTH,
         scroll.list_top,
@@ -2447,7 +2447,7 @@ fn append_right_scrollbar(sink: &mut SceneSink<'_>, right_edge: f64, scroll: Rig
             offset: scroll.effective_scroll,
             border: t.border,
             thumb: t.accent,
-            is_fun,
+            is_pixel,
             z_layer: Z_PANEL,
         },
     );
@@ -2632,7 +2632,6 @@ fn wrap_text_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String
 mod tests {
     use super::is_light_theme;
     use crate::palette::PaletteRegistry;
-    use crate::DisplayMode;
 
     #[test]
     fn luminance_based_is_light_theme_detects_custom_light_and_dark_palettes() {
@@ -2646,14 +2645,14 @@ mod tests {
         );
         assert!(dark_ok.is_ok());
 
-        let custom_light = reg.resolve(DisplayMode::Boring, "custom-ivory", "ancient-temple", false);
+        let custom_light = reg.resolve("custom-ivory");
         assert!(
             is_light_theme(&custom_light),
             "custom light bg must be classified as light via luminance, not hardcoded paper-light"
         );
-        let custom_dark = reg.resolve(DisplayMode::Boring, "custom-midnight", "ancient-temple", false);
+        let custom_dark = reg.resolve("custom-midnight");
         assert!(!is_light_theme(&custom_dark));
-        let paper_light = reg.resolve(DisplayMode::Boring, "paper-light", "ancient-temple", false);
+        let paper_light = reg.resolve("paper-light");
         assert!(is_light_theme(&paper_light));
     }
 }

@@ -53,7 +53,7 @@ use crate::monitor_wire::{
     MonitorAction, MonitorWireState,
 };
 use crate::pack_loader::{load_buddy_sheet_from_dir, load_runtime_packs, RuntimePackLoadReport};
-use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BIOME};
 use crate::px_icon::{
     buddy_accessory_preview_sprite, buddy_hat_preview_sprite, BuddyAccessory, BuddyHat, PxIcon,
 };
@@ -99,7 +99,7 @@ use crate::text_editor::{
     DroppedPayload, FormattedDrop, TextEditor, TextEditorRenderSpec,
 };
 use crate::top_bar::{AuthFocusItem, TopBarState};
-use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
+use crate::{chrome_style_as_str, ChromeStyle, MonitorOverlay};
 
 /// Double-tap arrow window unified with [`DOUBLE_TAP_WINDOW_MS`] (`300ms`).
 pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = DOUBLE_TAP_WINDOW_MS;
@@ -1591,11 +1591,8 @@ pub struct BoringShell {
     palette_registry: PaletteRegistry,
     buddy_catalog: BuddyCatalog,
     pack_load_notices: Vec<String>,
-    requested_mode: DisplayMode,
-    buddy_installed: bool,
     buddy_enabled: bool,
-    boring_palette_id: String,
-    fun_biome_id: String,
+    active_biome_id: String,
     pack_rev: u64,
     buddy_sheet: Option<AtlasSpriteSheet>,
     top_bar: TopBarState,
@@ -1785,11 +1782,8 @@ impl BoringShell {
             palette_registry: PaletteRegistry::new(),
             buddy_catalog: BuddyCatalog::new_empty(),
             pack_load_notices: Vec::new(),
-            requested_mode: DisplayMode::Boring,
-            buddy_installed: false,
             buddy_enabled: true,
-            boring_palette_id: DEFAULT_BORING_PALETTE.to_owned(),
-            fun_biome_id: DEFAULT_FUN_BIOME.to_owned(),
+            active_biome_id: DEFAULT_BIOME.to_owned(),
             pack_rev: 1,
             buddy_sheet: None,
             top_bar: TopBarState::empty_live(),
@@ -1949,11 +1943,8 @@ impl BoringShell {
             palette_registry: PaletteRegistry::new(),
             buddy_catalog: BuddyCatalog::new_empty(),
             pack_load_notices: Vec::new(),
-            requested_mode: DisplayMode::Boring,
-            buddy_installed: false,
             buddy_enabled: true,
-            boring_palette_id: DEFAULT_BORING_PALETTE.to_owned(),
-            fun_biome_id: DEFAULT_FUN_BIOME.to_owned(),
+            active_biome_id: DEFAULT_BIOME.to_owned(),
             pack_rev: 1,
             buddy_sheet: None,
             top_bar: TopBarState::default_boring(),
@@ -2239,13 +2230,18 @@ impl BoringShell {
     }
 
     #[must_use]
-    pub const fn effective_display_mode(&self) -> DisplayMode {
-        resolve_display_mode(self.requested_mode, self.buddy_installed)
+    pub fn chrome_style(&self) -> ChromeStyle {
+        self.resolved_theme().chrome_style
     }
 
     #[must_use]
-    pub const fn buddy_installed(&self) -> bool {
-        self.buddy_installed
+    pub fn show_habitat(&self) -> bool {
+        self.resolved_theme().show_habitat
+    }
+
+    #[must_use]
+    pub fn habitat_active(&self) -> bool {
+        self.show_habitat() && self.buddy_enabled
     }
 
     #[must_use]
@@ -2253,7 +2249,7 @@ impl BoringShell {
         self.buddy_enabled
     }
 
-    /// Toggles the buddy actor independently of `display.mode` and `display.buddy_installed`.
+    /// Toggles the buddy actor independently of `display.biome`.
     pub fn set_buddy_enabled(&mut self, enabled: bool) {
         self.buddy_enabled = enabled;
         self.settings.set_buddy_enabled(enabled);
@@ -2341,46 +2337,9 @@ impl BoringShell {
         self.right_panel.reduce_motion = reduce;
     }
 
-    pub fn set_buddy_installed(&mut self, installed: bool) {
-        self.buddy_installed = installed;
-        self.settings.set_buddy_installed(installed);
-        if !installed {
-            self.requested_mode = DisplayMode::Boring;
-            self.buddy_sheet = None;
-            self.clear_buddy_picker_overlay();
-        }
-    }
-
-    /// Switches requested display mode; fails closed to [`DisplayMode::Boring`] when `!buddy_installed`.
-    pub fn set_display_mode(&mut self, requested: DisplayMode) -> DisplayMode {
-        let effective = resolve_display_mode(requested, self.buddy_installed);
-        self.requested_mode = effective;
-        if effective == DisplayMode::Boring {
-            self.buddy_sheet = None;
-            self.clear_buddy_picker_overlay();
-        }
-        self.sync_terminal_theme_colors();
-        effective
-    }
-
-    /// Switches display mode AND records the change in [`SettingsViewState`] so `config_rev` and
-    /// Undo/Rollback stay synchronized.
-    pub fn set_display_mode_recorded(&mut self, requested: DisplayMode, ts_ms: u64) -> DisplayMode {
-        let effective = self.set_display_mode(requested);
-        let _ = self
-            .settings
-            .set_value("display.mode", json!(effective.as_str()), ts_ms);
-        effective
-    }
-
     #[must_use]
     pub fn resolved_theme(&self) -> ResolvedTheme {
-        self.palette_registry.resolve(
-            self.requested_mode,
-            &self.boring_palette_id,
-            &self.fun_biome_id,
-            self.buddy_installed,
-        )
+        self.palette_registry.resolve(&self.active_biome_id)
     }
 
     #[must_use]
@@ -2389,106 +2348,67 @@ impl BoringShell {
     }
 
     #[must_use]
+    pub fn active_biome_id(&self) -> &str {
+        &self.active_biome_id
+    }
+
+    #[must_use]
     pub fn palette_id(&self) -> &str {
-        match self.effective_display_mode() {
-            DisplayMode::Boring => &self.boring_palette_id,
-            DisplayMode::Fun => &self.fun_biome_id,
-        }
+        &self.active_biome_id
     }
 
+    /// Base `owo-mux` never embeds Fun sprites/biomes/audio (always `0`).
     #[must_use]
-    pub fn boring_palette_id(&self) -> &str {
-        &self.boring_palette_id
+    pub const fn fun_assets_loaded(&self) -> usize {
+        0
     }
 
-    #[must_use]
-    pub fn fun_biome_id(&self) -> &str {
-        &self.fun_biome_id
+    /// Selects any unified biome (minimal or pixel) by ID from the registry.
+    pub fn select_biome(&mut self, id: &str) -> bool {
+        self.select_biome_inner(id, true)
     }
 
-    /// Always returns `0` in Boring mode (base `owo-mux` never loads Fun sprites/biomes/audio).
-    #[must_use]
-    pub fn fun_assets_loaded(&self) -> usize {
-        self.palette_registry
-            .loaded_fun_asset_count(self.effective_display_mode())
+    /// Applies a persisted/remote `display.biome` config value without queueing a synthetic
+    /// `mux.biome_changed` buddy event (startup hydration & `owod` config sync).
+    pub fn apply_biome_from_config(&mut self, id: &str) -> bool {
+        self.select_biome_inner(id, false)
     }
 
-    pub fn select_boring_palette(&mut self, id: &str) -> bool {
-        if self
-            .palette_registry
-            .get(crate::palette::PaletteKind::Boring, id)
-            .is_some()
-        {
-            self.boring_palette_id = id.to_owned();
-            self.sync_terminal_theme_colors();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn select_fun_biome(&mut self, id: &str) -> bool {
-        if self
-            .palette_registry
-            .get(crate::palette::PaletteKind::Fun, id)
-            .is_some()
-        {
-            let changed = self.fun_biome_id != id;
-            self.fun_biome_id = id.to_owned();
-            self.left_rail.set_habitat_biome(id);
-            self.sync_terminal_theme_colors();
-            if changed {
-                let now_ms = self.last_shell_now_ms;
-                self.queue_mux_buddy_event("mux.biome_changed", id, None, Some(id), now_ms);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Cycles the active Boring palette or Fun biome by `delta` (`-1` prev, `+1` next).
-    pub fn step_palette(&mut self, delta: isize) -> String {
-        let chosen = match self.effective_display_mode() {
-            DisplayMode::Boring => {
-                let ids: Vec<String> = self
-                    .palette_registry
-                    .boring_palettes()
-                    .into_iter()
-                    .map(|p| p.id.clone())
-                    .collect();
-                if let Some(next) = cycle_id(&ids, &self.boring_palette_id, delta) {
-                    self.boring_palette_id = next;
-                }
-                self.boring_palette_id.clone()
-            }
-            DisplayMode::Fun => {
-                let ids: Vec<String> = self
-                    .palette_registry
-                    .fun_biomes()
-                    .into_iter()
-                    .map(|p| p.id.clone())
-                    .collect();
-                if let Some(next) = cycle_id(&ids, &self.fun_biome_id, delta) {
-                    let changed = self.fun_biome_id != next;
-                    self.fun_biome_id = next.clone();
-                    self.left_rail.set_habitat_biome(&next);
-                    if changed {
-                        let now_ms = self.last_shell_now_ms;
-                        self.queue_mux_buddy_event(
-                            "mux.biome_changed",
-                            &next,
-                            None,
-                            Some(&next),
-                            now_ms,
-                        );
-                    }
-                }
-                self.fun_biome_id.clone()
-            }
+    fn select_biome_inner(&mut self, id: &str, emit_buddy_event: bool) -> bool {
+        let Some(desc) = self.palette_registry.get(id) else {
+            return false;
         };
+        let show_habitat = desc.show_habitat;
+        let changed = self.active_biome_id != id;
+        self.active_biome_id = id.to_owned();
+        if !show_habitat {
+            self.buddy_sheet = None;
+            self.clear_buddy_picker_overlay();
+        }
+        self.left_rail.set_habitat_biome(id);
         self.sync_terminal_theme_colors();
-        chosen
+        if changed && emit_buddy_event {
+            let now_ms = self.last_shell_now_ms;
+            self.queue_mux_buddy_event("mux.biome_changed", id, None, Some(id), now_ms);
+        }
+        true
+    }
+
+    /// Selects a unified biome AND records `display.biome` in [`SettingsViewState`].
+    pub fn select_biome_recorded(&mut self, id: &str, ts_ms: u64) -> bool {
+        if self.select_biome(id) {
+            self.record_biome_in_settings(ts_ms);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cycles cyclically through all unified biomes (minimal + pixel) by `delta`.
+    pub fn step_palette(&mut self, delta: isize) -> String {
+        let next = self.palette_registry.step_biome(&self.active_biome_id, delta);
+        let _ = self.select_biome(&next);
+        self.active_biome_id.clone()
     }
 
     /// Synchronizes the active palette RGBs onto all terminal screens so OSC 10/11/12 queries
@@ -2501,62 +2421,17 @@ impl BoringShell {
         }
     }
 
-    fn record_palette_or_biome_in_settings(&mut self, ts_ms: u64) {
-        match self.effective_display_mode() {
-            DisplayMode::Boring => {
-                let id = self.boring_palette_id.clone();
-                let _ = self.settings.set_value("display.palette", json!(id), ts_ms);
-            }
-            DisplayMode::Fun => {
-                let id = self.fun_biome_id.clone();
-                let _ = self.settings.set_value("display.biome", json!(id), ts_ms);
-            }
-        }
+    fn record_biome_in_settings(&mut self, ts_ms: u64) {
+        let id = self.active_biome_id.clone();
+        let _ = self.settings.set_value("display.biome", json!(id), ts_ms);
     }
 
-    /// Synchronizes shell display mode, palette, biome, reduce-motion, auth providers, and Speak
+    /// Synchronizes shell biome, buddy actor, reduce-motion, auth providers, and Speak
     /// encryption flags from [`SettingsViewState`] after any Settings click, Undo, or Rollback.
     pub fn sync_shell_from_settings(&mut self) {
-        let installed = self
-            .settings
-            .entries()
-            .iter()
-            .find(|e| e.key == "display.buddy_installed")
-            .and_then(|e| e.current_value.as_bool())
-            .unwrap_or(self.buddy_installed);
-        if installed != self.buddy_installed {
-            self.set_buddy_installed(installed);
-        }
-
         let enabled = self.settings.buddy_enabled();
         if enabled != self.buddy_enabled {
             self.set_buddy_enabled(enabled);
-        }
-
-        if let Some(mode_str) = self
-            .settings
-            .entries()
-            .iter()
-            .find(|e| e.key == "display.mode")
-            .and_then(|e| e.current_value.as_str())
-        {
-            let target = if mode_str == "fun" {
-                DisplayMode::Fun
-            } else {
-                DisplayMode::Boring
-            };
-            self.set_display_mode(target);
-        }
-
-        if let Some(pal) = self
-            .settings
-            .entries()
-            .iter()
-            .find(|e| e.key == "display.palette")
-            .and_then(|e| e.current_value.as_str())
-            .map(str::to_owned)
-        {
-            let _ = self.select_boring_palette(&pal);
         }
 
         if let Some(biome) = self
@@ -2567,7 +2442,7 @@ impl BoringShell {
             .and_then(|e| e.current_value.as_str())
             .map(str::to_owned)
         {
-            let _ = self.select_fun_biome(&biome);
+            let _ = self.select_biome(&biome);
         }
 
         let reduce = self.settings.reduce_motion();
@@ -2643,14 +2518,9 @@ impl BoringShell {
     /// `--modal`, `--tab`, `--collapse-right`) cleanly before rendering.
     pub fn apply_capture_state(&mut self, state: &HeadlessCaptureState, now_ms: u64) {
         if let Some(ref biome) = state.biome {
-            self.set_buddy_installed(true);
-            self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
-            let _ = self.select_fun_biome(biome);
-            self.record_palette_or_biome_in_settings(now_ms);
+            let _ = self.select_biome_recorded(biome, now_ms);
         } else if let Some(ref palette) = state.palette {
-            self.set_display_mode_recorded(DisplayMode::Boring, now_ms);
-            let _ = self.select_boring_palette(palette);
-            self.record_palette_or_biome_in_settings(now_ms);
+            let _ = self.select_biome_recorded(palette, now_ms);
         }
 
         if let Some(tab) = state.tab {
@@ -2720,7 +2590,7 @@ impl BoringShell {
     }
 
     fn open_buddy_picker_for_active(&mut self, tab: BuddyPickerTab) {
-        if self.effective_display_mode() != DisplayMode::Fun {
+        if !self.habitat_active() {
             return;
         }
         let sid = self.left_rail.active_session_id().to_owned();
@@ -2733,6 +2603,9 @@ impl BoringShell {
     }
 
     fn open_buddy_picker(&mut self, target: BuddyPickerTarget, tab: BuddyPickerTab) {
+        if !self.habitat_active() {
+            return;
+        }
         self.close_all_overlays();
         self.active_overlay = ActiveOverlay::BuddyPicker(target);
         self.buddy_picker_tab = tab;
@@ -2808,10 +2681,10 @@ impl BoringShell {
         self.pack_rev
     }
 
-    /// Supplies a decoded `512x256` PNG-32 buddy sheet for Fun mode sprites (ignored when Boring
-    /// or when the buddy actor is paused via `buddy.enabled = false`).
+    /// Supplies a decoded `512x256` PNG-32 buddy sheet for active habitat sprites (ignored when
+    /// `!show_habitat` or when the buddy actor is paused via `buddy.enabled = false`).
     pub fn set_buddy_sheet(&mut self, sheet: Option<AtlasSpriteSheet>) {
-        if self.effective_display_mode() == DisplayMode::Fun && self.buddy_enabled {
+        if self.habitat_active() {
             self.buddy_sheet = sheet;
         } else {
             self.buddy_sheet = None;
@@ -3409,9 +3282,9 @@ impl BoringShell {
     fn helper_input_geometry(&self, viewport: (u32, u32)) -> (f64, Rect, Rect, usize) {
         let viewport_w = f64::from(viewport.0);
         let viewport_h = f64::from(viewport.1);
-        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        let is_pixel = self.chrome_style() == ChromeStyle::Pixel;
         let modal_w = (viewport_w * 0.92).clamp(240.0, 600.0).min(viewport_w);
-        let hallway_h = if is_fun { 88.0 } else { 0.0 };
+        let hallway_h = if is_pixel { 88.0 } else { 0.0 };
         let desired_h: f64 = 38.0 + hallway_h + 44.0 + 218.0 + 62.0;
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
         let modal_h = desired_h.min((viewport_h - my - 16.0).max(220.0));
@@ -4034,6 +3907,10 @@ impl BoringShell {
         self.helper_thinking_request_id.is_some()
     }
 
+    pub(crate) const fn helper_thinking_request_id(&self) -> Option<u64> {
+        self.helper_thinking_request_id
+    }
+
     /// Returns the single authoritative `owo-buddyd` buddy bubble store.
     #[must_use]
     pub const fn buddy_bubble(&self) -> &crate::left_rail::BuddyBubble {
@@ -4430,27 +4307,11 @@ impl BoringShell {
     fn execute_helper_workspace_action(&mut self, action: HelperWorkspaceAction, now_ms: u64) {
         match action {
             HelperWorkspaceAction::SetBiome { biome } => {
-                if !self.buddy_installed {
-                    return;
-                }
-                if let Some(found) = self.resolve_fun_biome_id(&biome) {
-                    if self.effective_display_mode() != DisplayMode::Fun {
-                        let _ = self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
-                    }
-                    let _ = self.select_fun_biome(&found);
-                    self.record_palette_or_biome_in_settings(now_ms);
+                if let Some(found) = self.resolve_biome_id(&biome) {
+                    let _ = self.select_biome_recorded(&found, now_ms);
                 }
             }
-            HelperWorkspaceAction::SetMode { mode } => {
-                let target = match mode.trim().to_ascii_lowercase().as_str() {
-                    "boring" => Some(DisplayMode::Boring),
-                    "fun" if self.buddy_installed => Some(DisplayMode::Fun),
-                    _ => None,
-                };
-                if let Some(mode_val) = target {
-                    let _ = self.set_display_mode_recorded(mode_val, now_ms);
-                }
-            }
+            HelperWorkspaceAction::SetMode { .. } => {}
             HelperWorkspaceAction::SelectBuddy { buddy_id } => {
                 let norm = buddy_id.trim().to_ascii_lowercase();
                 if norm.is_empty() {
@@ -4898,10 +4759,12 @@ impl BoringShell {
     /// motion is in progress.
     pub fn tick_animations(&mut self, now_ms: u64) -> bool {
         let reduce = self.reduce_motion();
-        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        let theme = self.resolved_theme();
+        let is_pixel = theme.is_pixel();
+        let habitat_active = theme.show_habitat && self.buddy_enabled;
         let _ = self.tick_screensaver_roam(now_ms);
         let roam_active = self.screensaver_roam.is_active();
-        if is_fun && self.buddy_enabled && !roam_active {
+        if habitat_active && !roam_active {
             let roaming = self.buddy_roaming();
             self.left_rail.tick_habitat(now_ms, reduce, roaming);
         }
@@ -4953,8 +4816,8 @@ impl BoringShell {
             || self.keycap_flash_until_ms.is_some()
             || self.keycap_tap_until_ms.is_some()
             || (!reduce && !self.click_bounces.is_empty());
-        if is_fun && !reduce {
-            // Habitat walking/hopping/marquee bubbles run on the 8 Hz Fun ambient cadence (#415)
+        if is_pixel && !reduce {
+            // Habitat walking/hopping/marquee bubbles run on the 8 Hz ambient cadence (#415)
             // instead of escalating to 120 Hz CVDisplayLink.
             if self.is_helper_modal_open() {
                 let delta = self.helper_target_x - self.helper_walk_x;
@@ -5317,11 +5180,7 @@ impl BoringShell {
     /// bursts (`60 Hz`), or `None` when Buddy is dormant in the habitat (`#404`).
     #[must_use]
     pub fn screensaver_roam_pacing(&self, now_ms: u64) -> Option<crate::frame_pacing::FunAmbientState> {
-        if self.effective_display_mode() != DisplayMode::Fun
-            || !self.buddy_enabled
-            || self.habitat_has_shm_quad
-            || self.reduce_motion()
-        {
+        if !self.habitat_active() || self.habitat_has_shm_quad || self.reduce_motion() {
             return None;
         }
         self.screensaver_roam.pacing_state(now_ms)
@@ -5336,9 +5195,10 @@ impl BoringShell {
     ) -> bool {
         self.screensaver_phase = phase;
         self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
-        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        let show_habitat = self.show_habitat();
         let reduce = self.reduce_motion();
-        let roam_allowed = is_fun && self.buddy_enabled && !self.habitat_has_shm_quad && !reduce;
+        let roam_allowed =
+            show_habitat && self.buddy_enabled && !self.habitat_has_shm_quad && !reduce;
         if !roam_allowed {
             let reset = self.screensaver_roam.reset_dormant();
             if reset {
@@ -5356,12 +5216,12 @@ impl BoringShell {
             &self.last_hit_rects,
             now_ms,
         );
-        let poof_ms = biome_art::biome_poof_duration_ms(&self.fun_biome_id);
+        let poof_ms = biome_art::biome_poof_duration_ms(&self.active_biome_id);
         let changed = self.screensaver_roam.sync_phase(
             phase,
             poof_ms,
             crate::screensaver_roam::RoamTickCtx {
-                is_fun,
+                show_habitat,
                 buddy_enabled: self.buddy_enabled && !self.habitat_has_shm_quad,
                 reduce_motion: reduce,
                 now_ms,
@@ -5376,11 +5236,12 @@ impl BoringShell {
     }
 
     /// Advances only Screensaver roaming & poof state at `now_ms` (zero allocations / zero
-    /// `RwLock` reads when Boring, `Reduce Motion`, or dormant and inactive).
+    /// `RwLock` reads when `!show_habitat`, `!buddy_enabled`, `Reduce Motion`, or dormant).
     pub fn tick_screensaver_roam(&mut self, now_ms: u64) -> bool {
         let viewport = self.last_viewport;
         let hit_rects = std::mem::take(&mut self.last_hit_rects);
-        let active = self.sync_and_tick_screensaver_roam(viewport, &hit_rects, now_ms, &self.fun_biome_id.clone());
+        let biome_id = self.active_biome_id.clone();
+        let active = self.sync_and_tick_screensaver_roam(viewport, &hit_rects, now_ms, &biome_id);
         self.last_hit_rects = hit_rects;
         active
     }
@@ -5392,9 +5253,10 @@ impl BoringShell {
         now_ms: u64,
         biome_id: &str,
     ) -> bool {
-        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        let show_habitat = self.show_habitat();
         let reduce = self.reduce_motion();
-        let roam_allowed = is_fun && self.buddy_enabled && !self.habitat_has_shm_quad && !reduce;
+        let roam_allowed =
+            show_habitat && self.buddy_enabled && !self.habitat_has_shm_quad && !reduce;
         if !roam_allowed {
             if self.screensaver_roam.reset_dormant() {
                 self.anim_dirty = true;
@@ -5409,7 +5271,7 @@ impl BoringShell {
         let layout = self.build_screensaver_roam_layout(viewport.0, viewport.1, hit_rects, now_ms);
         let poof_ms = biome_art::biome_poof_duration_ms(biome_id);
         let ctx = crate::screensaver_roam::RoamTickCtx {
-            is_fun,
+            show_habitat,
             buddy_enabled: true,
             reduce_motion: false,
             now_ms,
@@ -6034,42 +5896,35 @@ impl BoringShell {
         &self.pack_load_notices
     }
 
-    /// Returns `true` when at least one runtime Fun biome or buddy pack is loaded.
+    /// Returns `true` when at least one runtime pixel biome or buddy pack is loaded.
     #[must_use]
     pub fn has_fun_packs(&self) -> bool {
-        !self.palette_registry.fun_biomes().is_empty() || !self.buddy_catalog.is_empty()
+        self.palette_registry
+            .all_biomes()
+            .iter()
+            .any(|b| b.chrome_style == ChromeStyle::Pixel)
+            || !self.buddy_catalog.is_empty()
     }
 
-    /// Scans `owo_home` for custom Boring palettes (`$OWO_HOME/global/palettes/*.json`) and,
-    /// when `buddy_installed` is true, runtime Fun packs (`$OWO_HOME/packs/`,
-    /// `$OWO_HOME/buddy/global/buddies/`, `$OWO_HOME/buddy/products/mux/`).
+    /// Scans `owo_home` for custom minimal palettes (`$OWO_HOME/global/palettes/*.json`) and
+    /// runtime packs (`$OWO_HOME/packs/`, `$OWO_HOME/buddy/global/buddies/`,
+    /// `$OWO_HOME/buddy/products/mux/`).
     pub fn load_runtime_packs_from(&mut self, owo_home: &Path) -> RuntimePackLoadReport {
         let report = load_runtime_packs(
             owo_home,
-            self.buddy_installed,
             self.pack_rev,
             &mut self.palette_registry,
             &mut self.buddy_catalog,
         );
         self.pack_load_notices = report.notices.clone();
-        let fun_ids: Vec<String> = self
+        let biome_ids: Vec<String> = self
             .palette_registry
-            .fun_biomes()
+            .all_biomes()
             .into_iter()
             .map(|d| d.id.clone())
             .collect();
-        self.settings.sync_available_biomes(&fun_ids);
-        if self.buddy_installed
-            && self
-                .palette_registry
-                .get(crate::palette::PaletteKind::Fun, &self.fun_biome_id)
-                .is_none()
-        {
-            if let Some(first_biome) = fun_ids.first() {
-                self.fun_biome_id = first_biome.clone();
-                self.left_rail.set_habitat_biome(first_biome);
-            }
-        }
+        self.settings.sync_available_biomes(&biome_ids);
+        self.top_bar.sync_biomes(&self.palette_registry);
         report
     }
 
@@ -7898,12 +7753,6 @@ impl BoringShell {
             }
             HelperIntent::OrganizeSessions => self.execute_helper_organize_sessions(),
             HelperIntent::ClearAllSessions => self.execute_helper_clear_all_sessions(),
-            HelperIntent::Mode(arg) => {
-                self.execute_helper_mode(arg.as_deref(), is_slash, cmd, now_ms)
-            }
-            HelperIntent::Palette(arg) => {
-                self.execute_helper_palette(arg.as_deref(), is_slash, cmd, now_ms)
-            }
             HelperIntent::Biome(arg) => {
                 self.execute_helper_biome(arg.as_deref(), is_slash, cmd, now_ms)
             }
@@ -7919,7 +7768,7 @@ impl BoringShell {
                 self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.care -> {action}"));
             }
             HelperIntent::SlashShorthand(slug) => {
-                if self.resolve_fun_biome_id(&slug).is_some() || is_known_biome_shorthand(&slug) {
+                if self.resolve_biome_id(&slug).is_some() || is_known_biome_shorthand(&slug) {
                     self.execute_helper_biome(Some(&slug), true, cmd, now_ms);
                 } else {
                     self.execute_helper_unknown(cmd);
@@ -8213,7 +8062,7 @@ impl BoringShell {
     }
 
     fn execute_helper_status(&mut self) {
-        let mode = self.effective_display_mode().as_str();
+        let chrome = chrome_style_as_str(self.chrome_style());
         let active_theme = self.palette_id().to_owned();
         let enabled_auth = self
             .top_bar
@@ -8245,7 +8094,7 @@ impl BoringShell {
                     .map(|s| self.left_rail.effective_session_title(s))
                     .collect();
                 let line = format!(
-                    "[OK] daemons {online_cnt}/{total_daemons} online ({online_summary}) | CPU {}% RAM {}% SSD {}% | {} sessions ({}) | mode {mode} ({active_theme}) | {enabled_auth} auth",
+                    "[OK] daemons {online_cnt}/{total_daemons} online ({online_summary}) | CPU {}% RAM {}% SSD {}% | {} sessions ({}) | biome {active_theme} ({chrome}) | {enabled_auth} auth",
                     tele.cpu_pct,
                     tele.ram_pct,
                     tele.ssd_pct,
@@ -8268,7 +8117,7 @@ impl BoringShell {
         self.push_helper_line(
             HelperLogKind::Ok,
             format!(
-                "[OK] owod 0.0% idle | {enabled_auth} auth pills live | {degraded} remote link degraded | mode {mode} ({active_theme}) | {sess_count} sessions"
+                "[OK] owod 0.0% idle | {enabled_auth} auth pills live | {degraded} remote link degraded | biome {active_theme} ({chrome}) | {sess_count} sessions"
             ),
         );
     }
@@ -8328,103 +8177,6 @@ impl BoringShell {
         );
     }
 
-    fn execute_helper_mode(
-        &mut self,
-        arg: Option<&str>,
-        is_slash: bool,
-        raw_cmd: &str,
-        now_ms: u64,
-    ) {
-        let target = match arg.map(str::trim).filter(|s| !s.is_empty()) {
-            None => {
-                if self.effective_display_mode() == DisplayMode::Fun {
-                    DisplayMode::Boring
-                } else if self.buddy_installed {
-                    DisplayMode::Fun
-                } else {
-                    self.push_helper_line(
-                        HelperLogKind::Sys,
-                        "[?] Mode is boring (Fun mode requires owo-buddy installed)",
-                    );
-                    return;
-                }
-            }
-            Some("boring" | "clean" | "studio" | "corporate") => DisplayMode::Boring,
-            Some("fun" | "pixel" | "biome" | "buddy") => {
-                if !self.buddy_installed {
-                    self.push_helper_line(
-                        HelperLogKind::Sys,
-                        "[?] Fun mode requires owo-buddy installed (staying in boring mode)",
-                    );
-                    return;
-                }
-                DisplayMode::Fun
-            }
-            Some(other) => {
-                if !is_slash && self.can_route_to_helper_brain() {
-                    self.queue_helper_agent_request(raw_cmd);
-                    return;
-                }
-                self.push_helper_line(
-                    HelperLogKind::Sys,
-                    format!("[?] Unknown mode '{other}' — use /mode fun or /mode boring"),
-                );
-                return;
-            }
-        };
-        let effective = self.set_display_mode_recorded(target, now_ms);
-        let active_id = self.palette_id().to_owned();
-        self.push_helper_line(
-            HelperLogKind::Ok,
-            format!("[OK] mode -> {} ({active_id})", effective.as_str()),
-        );
-    }
-
-    fn execute_helper_palette(
-        &mut self,
-        arg: Option<&str>,
-        is_slash: bool,
-        raw_cmd: &str,
-        now_ms: u64,
-    ) {
-        let chosen = match arg.map(str::trim).filter(|s| !s.is_empty()) {
-            None => {
-                if self.effective_display_mode() != DisplayMode::Boring {
-                    let _ = self.set_display_mode_recorded(DisplayMode::Boring, now_ms);
-                }
-                self.step_palette(1)
-            }
-            Some(query) => {
-                if let Some(found) = self.resolve_boring_palette_id(query) {
-                    if self.effective_display_mode() != DisplayMode::Boring {
-                        let _ = self.set_display_mode_recorded(DisplayMode::Boring, now_ms);
-                    }
-                    let _ = self.select_boring_palette(&found);
-                    found
-                } else {
-                    if !is_slash && self.can_route_to_helper_brain() {
-                        self.queue_helper_agent_request(raw_cmd);
-                        return;
-                    }
-                    let loaded = self
-                        .palette_registry
-                        .boring_palettes()
-                        .into_iter()
-                        .map(|p| p.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    self.push_helper_line(
-                        HelperLogKind::Sys,
-                        format!("[?] Unknown palette '{query}' (available: {loaded})"),
-                    );
-                    return;
-                }
-            }
-        };
-        self.record_palette_or_biome_in_settings(now_ms);
-        self.push_helper_line(HelperLogKind::Ok, format!("[OK] palette -> {chosen}"));
-    }
-
     fn execute_helper_biome(
         &mut self,
         arg: Option<&str>,
@@ -8435,30 +8187,13 @@ impl BoringShell {
         let chosen = match arg.map(str::trim).filter(|s| !s.is_empty()) {
             None => {
                 let id = self.step_palette(1);
-                self.record_palette_or_biome_in_settings(now_ms);
-                let label = if self.effective_display_mode() == DisplayMode::Fun {
-                    "biome"
-                } else {
-                    "palette"
-                };
-                self.push_helper_line(HelperLogKind::Ok, format!("[OK] {label} -> {id}"));
+                self.record_biome_in_settings(now_ms);
+                self.push_helper_line(HelperLogKind::Ok, format!("[OK] biome -> {id}"));
                 return;
             }
             Some(query) => {
-                if !self.buddy_installed {
-                    self.push_helper_line(
-                        HelperLogKind::Sys,
-                        format!(
-                            "[?] Fun biome '{query}' requires owo-buddy installed (staying in boring mode)"
-                        ),
-                    );
-                    return;
-                }
-                if let Some(found) = self.resolve_fun_biome_id(query) {
-                    if self.effective_display_mode() != DisplayMode::Fun {
-                        let _ = self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
-                    }
-                    let _ = self.select_fun_biome(&found);
+                if let Some(found) = self.resolve_biome_id(query) {
+                    let _ = self.select_biome(&found);
                     found
                 } else {
                     if !is_slash && self.can_route_to_helper_brain() {
@@ -8467,15 +8202,11 @@ impl BoringShell {
                     }
                     let loaded_biomes: Vec<&str> = self
                         .palette_registry
-                        .fun_biomes()
+                        .all_biomes()
                         .into_iter()
                         .map(|b| b.id.as_str())
                         .collect();
-                    let detail = if loaded_biomes.is_empty() {
-                        "no Fun biome packs loaded".to_owned()
-                    } else {
-                        format!("loaded: {}", loaded_biomes.join(", "))
-                    };
+                    let detail = format!("available: {}", loaded_biomes.join(", "));
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         format!("[?] Unknown biome '{query}' ({detail})"),
@@ -8484,7 +8215,7 @@ impl BoringShell {
                 }
             }
         };
-        self.record_palette_or_biome_in_settings(now_ms);
+        self.record_biome_in_settings(now_ms);
         self.push_helper_line(HelperLogKind::Ok, format!("[OK] biome -> {chosen}"));
     }
 
@@ -8501,15 +8232,12 @@ impl BoringShell {
                 self.left_rail.habitat_click_buddy();
             }
             Some("picker" | "customize" | "customizer" | "open") => {
-                if !self.buddy_installed {
+                if !self.habitat_active() {
                     self.push_helper_line(
                         HelperLogKind::Sys,
-                        "[?] Buddy Picker requires owo-buddy installed",
+                        "[?] Buddy Picker requires an active habitat biome (select a pixel biome with buddy.enabled = true)",
                     );
                     return;
-                }
-                if self.effective_display_mode() != DisplayMode::Fun {
-                    let _ = self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
                 }
                 self.open_buddy_picker(BuddyPickerTarget::Helper, BuddyPickerTab::Buddy);
                 self.push_helper_line(HelperLogKind::Ok, "[OK] opened Buddy Picker");
@@ -8565,13 +8293,13 @@ impl BoringShell {
         self.push_helper_line(
             HelperLogKind::Sys,
             format!(
-                "[?] Unknown command '{cmd}' — try /biome space, /status, /tickets, /mode boring, /help"
+                "[?] Unknown command '{cmd}' — try /biome space, /biome slate-dark, /status, /tickets, /help"
             ),
         );
     }
 
     fn build_helper_workspace_summary(&self) -> String {
-        let mode = self.effective_display_mode().as_str();
+        let mode = chrome_style_as_str(self.chrome_style());
         let active_theme = self.palette_id();
         let cwd = self.active_session_cwd().display();
         let active_sid = self.left_rail.active_session_id();
@@ -8699,8 +8427,9 @@ impl BoringShell {
                 })
                 .collect();
             let mut workspace_context = json!({
-                "biome": self.fun_biome_id(),
-                "mode": self.effective_display_mode().as_str(),
+                "biome": self.active_biome_id(),
+                "chrome_style": chrome_style_as_str(self.chrome_style()),
+                "show_habitat": self.show_habitat(),
                 "active_buddy": self.left_rail.habitat().helper_buddy_id(),
                 "sessions": sessions,
                 "session_details": session_details,
@@ -8736,7 +8465,7 @@ impl BoringShell {
         self.anim_dirty = true;
     }
 
-    fn resolve_fun_biome_id(&self, raw_query: &str) -> Option<String> {
+    fn resolve_biome_id(&self, raw_query: &str) -> Option<String> {
         let norm_space = raw_query.trim().to_ascii_lowercase();
         if norm_space.is_empty() {
             return None;
@@ -8746,7 +8475,7 @@ impl BoringShell {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("-");
-        let biomes = self.palette_registry.fun_biomes();
+        let biomes = self.palette_registry.all_biomes();
         if biomes.is_empty() {
             return None;
         }
@@ -8756,6 +8485,14 @@ impl BoringShell {
                 || b.label.eq_ignore_ascii_case(&norm_space)
         }) {
             return Some(exact.id.clone());
+        }
+        for alias in palette_alias_candidates(&norm_slug) {
+            if let Some(found) = biomes
+                .iter()
+                .find(|b| b.id == *alias || b.id.contains(alias))
+            {
+                return Some(found.id.clone());
+            }
         }
         let query_words: Vec<&str> = norm_space
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
@@ -8786,8 +8523,7 @@ impl BoringShell {
         }) {
             return Some(found.id.clone());
         }
-        // Fuzzy typo tolerance across all 10 biome synonyms & loaded biome slug segments
-        // (e.g., "spoky" -> "spooky" -> "halloween", "pumkin" -> "pumpkin" -> "halloween").
+        // Fuzzy typo tolerance across all biome synonyms & loaded biome slug segments.
         for &word in &query_words {
             if let Some(target_slug) = fuzzy_biome_alias_match(word) {
                 if let Some(found) = biomes
@@ -8808,42 +8544,6 @@ impl BoringShell {
         None
     }
 
-    fn resolve_boring_palette_id(&self, raw_query: &str) -> Option<String> {
-        let norm_space = raw_query.trim().to_ascii_lowercase();
-        if norm_space.is_empty() {
-            return None;
-        }
-        let norm_slug = norm_space
-            .split(|c: char| c.is_ascii_whitespace() || c == '_')
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
-        let palettes = self.palette_registry.boring_palettes();
-        if let Some(exact) = palettes.iter().find(|p| {
-            p.id == norm_slug
-                || p.short_label.eq_ignore_ascii_case(&norm_space)
-                || p.label.eq_ignore_ascii_case(&norm_space)
-        }) {
-            return Some(exact.id.clone());
-        }
-        for alias in palette_alias_candidates(&norm_slug) {
-            if let Some(found) = palettes
-                .iter()
-                .find(|p| p.id == *alias || p.id.contains(alias))
-            {
-                return Some(found.id.clone());
-            }
-        }
-        palettes
-            .iter()
-            .find(|p| {
-                p.id.contains(&norm_slug)
-                    || p.short_label.to_ascii_lowercase().contains(&norm_space)
-                    || p.label.to_ascii_lowercase().contains(&norm_space)
-            })
-            .map(|p| p.id.clone())
-    }
-
     fn command_palette_items(&self) -> Vec<CommandPaletteItem> {
         let active_name = self
             .left_rail
@@ -8855,7 +8555,7 @@ impl BoringShell {
             .active_session()
             .and_then(|s| s.folder_id().map(str::to_owned))
             .or_else(|| self.left_rail.folders().first().map(|f| f.name.clone()));
-        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        let habitat_active = self.habitat_active();
         let theme = self.resolved_theme();
 
         let mut items = vec![
@@ -8898,20 +8598,6 @@ impl BoringShell {
             });
         }
 
-        if self.buddy_installed || is_fun {
-            items.push(CommandPaletteItem {
-                id: "toggle_display_mode".into(),
-                label: if is_fun {
-                    "Toggle Identity Mode (Fun -> Boring)".into()
-                } else {
-                    "Toggle Identity Mode (Boring -> Fun)".into()
-                },
-                category: "IDENTITY",
-                shortcut: "⌘⇧F",
-                icon: PxIcon::Gear,
-            });
-        }
-
         items.extend([
             CommandPaletteItem {
                 id: "open_wire".into(),
@@ -8934,22 +8620,22 @@ impl BoringShell {
                 shortcut: "⌘K x2",
                 icon: PxIcon::Helper,
             },
+            CommandPaletteItem {
+                id: "cycle_biome".into(),
+                label: format!("Cycle Biome ({})", theme.label),
+                category: "BIOME",
+                shortcut: "NEXT",
+                icon: PxIcon::for_biome(&self.active_biome_id),
+            },
         ]);
 
-        if is_fun {
+        if habitat_active {
             items.push(CommandPaletteItem {
                 id: "open_buddy_customizer".into(),
                 label: "Customize Active Buddy".into(),
                 category: "BUDDY",
                 shortcut: "AVATAR",
                 icon: PxIcon::Buddy,
-            });
-            items.push(CommandPaletteItem {
-                id: "cycle_biome".into(),
-                label: format!("Cycle Biome ({})", theme.label),
-                category: "BIOME",
-                shortcut: "NEXT",
-                icon: PxIcon::for_biome(&self.fun_biome_id),
             });
         }
 
@@ -9051,7 +8737,7 @@ impl BoringShell {
             1.0,
             theme.tokens.bg,
             theme.skin.clone(),
-            theme.mode,
+            theme.chrome_style,
         );
         let mut hit_rects = Vec::with_capacity(128);
         self.append_primary_panes(
@@ -9109,8 +8795,7 @@ impl BoringShell {
             .as_ref()
             .map(|h| (h.session_id.as_str(), now_ms.saturating_sub(h.started_ms)));
         let display_rev = self.settings.config_rev().max(self.pack_rev);
-        let lr_opts = LeftRailRenderOptions::new(theme.mode, self.buddy_installed)
-            .with_buddy_enabled(self.buddy_enabled)
+        let lr_opts = LeftRailRenderOptions::new(self.buddy_enabled)
             .with_clock(now_ms, self.reduce_motion())
             .with_pack_rev(display_rev)
             .with_cmd_held(self.left_rail.cmd_held)
@@ -9345,8 +9030,8 @@ impl BoringShell {
             self.append_session_picker_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
-        // 4. Overgrown 456px Buddy Customizer (23/23b/23c-modal-buddy-*.png, Fun mode only)
-        if self.buddy_picker_open() && theme.mode == DisplayMode::Fun {
+        // 4. Overgrown 456px Buddy Customizer (23/23b/23c-modal-buddy-*.png, active habitat only)
+        if self.buddy_picker_open() && theme.show_habitat && self.buddy_enabled {
             self.append_buddy_customizer_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
@@ -9459,7 +9144,7 @@ impl BoringShell {
         let gx = (cx - GHOST_SIZE * 0.5).clamp(0.0, (vw - GHOST_SIZE).max(0.0));
         let gy = (cy - GHOST_SIZE * 0.5).clamp(0.0, (vh - GHOST_SIZE).max(0.0));
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let z = Z_MODAL + 2;
         let drop_cyan = ColorRgba::rgb(0x38, 0xbd, 0xf8);
 
@@ -9474,7 +9159,7 @@ impl BoringShell {
                 ColorRgba::rgba(t.panel_2.r, t.panel_2.g, t.panel_2.b, 232),
             )
             .with_border(drop_cyan, 2.0)
-            .with_radius(if is_fun { 0.0 } else { 6.0 })
+            .with_radius(if is_pixel { 0.0 } else { 6.0 })
             .with_shadow(0.0, 4.0, 96)
             .with_z_layer(z),
         );
@@ -9482,7 +9167,7 @@ impl BoringShell {
         let Some(sess) = self.left_rail.sessions().iter().find(|s| s.id == drag_sid) else {
             return;
         };
-        if is_fun {
+        if is_pixel {
             let (pose, badge) = sess.buddy_pose_and_badge();
             let frame_idx = pose.col_index(now_ms, self.reduce_motion());
             let style = BuddyStyle {
@@ -9601,7 +9286,7 @@ impl BoringShell {
                     separator_before: false,
                     action: ContextMenuAction::RenameSession(sid.clone()),
                 });
-                if self.effective_display_mode() == DisplayMode::Fun {
+                if self.habitat_active() {
                     items.push(ContextMenuItem {
                         id: "ctx_menu_customize_buddy".into(),
                         label: "Customize Buddy".into(),
@@ -9770,7 +9455,7 @@ impl BoringShell {
                 format!("ctx_menu:rename_session:{sid}")
             }
             ContextMenuAction::CustomizeBuddy(sid) => {
-                if self.effective_display_mode() == DisplayMode::Fun {
+                if self.habitat_active() {
                     self.open_buddy_picker(
                         BuddyPickerTarget::Session(sid.clone()),
                         BuddyPickerTab::Buddy,
@@ -9879,7 +9564,7 @@ impl BoringShell {
             return;
         }
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let pad = 6.0;
         let row_h = 26.0;
         let sep_h = 7.0;
@@ -9900,11 +9585,11 @@ impl BoringShell {
             t.panel,
             t.border_hi,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         )
         .with_z_layer(Z_POPOVER);
         frame.kind = "popover".to_owned();
-        let frame = if is_fun {
+        let frame = if is_pixel {
             frame.with_shadow(6.0, 6.0, 184)
         } else {
             frame
@@ -9999,7 +9684,7 @@ impl BoringShell {
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let items = self.filtered_command_palette_items();
         let row_h = 34.0;
         let row_gap = 4.0;
@@ -10034,14 +9719,14 @@ impl BoringShell {
             .with_z_layer(Z_MODAL_SCRIM),
         );
 
-        let modal_border = if is_fun { t.accent } else { t.border };
+        let modal_border = if is_pixel { t.accent } else { t.border };
         let mut modal = SceneQuad::v16_modal_frame(
             "command_palette",
             modal_rect,
             t.panel,
             modal_border,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
@@ -10074,7 +9759,7 @@ impl BoringShell {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "cmd_palette_hdr_icon",
             PxIcon::Cmd,
             Rect::new(mx + 14.0, my + 15.0, 12.0, 12.0),
@@ -10113,7 +9798,7 @@ impl BoringShell {
         scene.push_quad(close);
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "cmd_palette_close_icon",
             PxIcon::Close,
             Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
@@ -10149,7 +9834,7 @@ impl BoringShell {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "cmd_palette_search_icon",
             PxIcon::Search,
             Rect::new(mx + 14.0, search_y + 12.0, 13.0, 13.0),
@@ -10250,7 +9935,7 @@ impl BoringShell {
 
                 push_px_icon_themed(
                     scene,
-                    theme.mode,
+                    theme.chrome_style,
                     &format!("{row_id}_icon"),
                     item.icon,
                     Rect::new(row_x + 11.0, row_y + 10.0, 14.0, 14.0),
@@ -10353,7 +10038,7 @@ impl BoringShell {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "cmd_palette_ftr_up",
             PxIcon::ArrowUp,
             Rect::new(mx + 14.0, footer_y + 10.0, 9.0, 9.0),
@@ -10362,7 +10047,7 @@ impl BoringShell {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "cmd_palette_ftr_down",
             PxIcon::ArrowDown,
             Rect::new(mx + 25.0, footer_y + 10.0, 9.0, 9.0),
@@ -10385,7 +10070,7 @@ impl BoringShell {
         let exec_x = mx + (modal_w * 0.5) - 34.0;
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "cmd_palette_ftr_enter",
             PxIcon::Enter,
             Rect::new(exec_x, footer_y + 9.0, 10.0, 10.0),
@@ -10419,7 +10104,7 @@ impl BoringShell {
             z_layer: Z_MODAL,
         });
 
-        if is_fun {
+        if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
                 &theme.palette_id,
@@ -10440,9 +10125,9 @@ impl BoringShell {
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let modal_w = (viewport_w * 0.92).clamp(240.0, 600.0).min(viewport_w);
-        let hallway_h = if is_fun { 88.0 } else { 0.0 };
+        let hallway_h = if is_pixel { 88.0 } else { 0.0 };
         let desired_h: f64 = 38.0 + hallway_h + 44.0 + 218.0 + 62.0;
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
         let modal_h = desired_h.min((viewport_h - my - 16.0).max(220.0));
@@ -10462,14 +10147,14 @@ impl BoringShell {
             .with_z_layer(Z_MODAL_SCRIM),
         );
 
-        let modal_border = if is_fun { t.accent } else { t.border };
+        let modal_border = if is_pixel { t.accent } else { t.border };
         let mut modal = SceneQuad::v16_modal_frame(
             "helper_modal",
             modal_rect,
             t.panel,
             modal_border,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
@@ -10503,7 +10188,7 @@ impl BoringShell {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "helper_modal_icon",
             PxIcon::Helper,
             Rect::new(mx + 20.0, my + 15.0, 12.0, 12.0),
@@ -10582,7 +10267,7 @@ impl BoringShell {
         scene.push_quad(close);
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "helper_modal_close_icon",
             PxIcon::Close,
             Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
@@ -10592,8 +10277,8 @@ impl BoringShell {
 
         let mut cursor_y = my + hdr_h + 3.0;
 
-        // Interactive 88px Biome Hallway Stage (Fun mode only)
-        if is_fun {
+        // Interactive 88px Biome Hallway Stage (pixel chrome biomes only)
+        if is_pixel {
             let hallway_rect = Rect::new(mx + 2.0, cursor_y, modal_w - 4.0, hallway_h);
             hit_rects.push(make_rect(
                 "helper_hallway_stage",
@@ -10821,7 +10506,7 @@ impl BoringShell {
             });
             chip_x += cw + 6.0;
         }
-        if is_fun {
+        if is_pixel {
             // Visual order left-to-right on right side: `celebrate` (idx 4), `coffee_sip` (idx 5).
             let right_chips = [
                 (5usize, "helper_chip_coffee_sip", "coffee_sip"),
@@ -11283,7 +10968,7 @@ impl BoringShell {
             scene,
         );
 
-        if is_fun {
+        if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
                 &theme.palette_id,
@@ -11304,7 +10989,7 @@ impl BoringShell {
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let viewport = (viewport_w as u32, viewport_h as u32);
         let modal_rect = self.session_picker_modal_rect(viewport);
         let (name_box_rect, name_text_rect) = self.session_picker_name_geometry(viewport);
@@ -11326,14 +11011,14 @@ impl BoringShell {
             .with_z_layer(Z_MODAL_SCRIM),
         );
 
-        let modal_border = if is_fun { t.accent } else { t.border };
+        let modal_border = if is_pixel { t.accent } else { t.border };
         let mut modal = SceneQuad::v16_modal_frame(
             "session_picker",
             modal_rect,
             t.panel,
             modal_border,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
@@ -11367,7 +11052,7 @@ impl BoringShell {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "session_picker_hdr_icon",
             PxIcon::Terminal,
             Rect::new(mx + 14.0, my + 15.0, 12.0, 12.0),
@@ -11484,7 +11169,7 @@ impl BoringShell {
         scene.push_quad(close);
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "session_picker_close_icon",
             PxIcon::Close,
             Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
@@ -11693,7 +11378,7 @@ impl BoringShell {
                 scene.push_quad(btn_quad);
                 push_px_icon_themed(
                     scene,
-                    theme.mode,
+                    theme.chrome_style,
                     &format!("{btn_id}_px"),
                     PxIcon::from_preset_icon_slug(Some(slug)),
                     Rect::new(bx + 6.0, by + 6.0, 12.0, 12.0),
@@ -11917,7 +11602,7 @@ impl BoringShell {
                 scene.push_quad(card);
                 push_px_icon_themed(
                     scene,
-                    theme.mode,
+                    theme.chrome_style,
                     &format!("{card_id}_icon"),
                     icon,
                     Rect::new(cx + (card_w - 16.0) * 0.5, cy + 22.0, 16.0, 16.0),
@@ -12496,7 +12181,7 @@ impl BoringShell {
 
                 push_px_icon_themed(
                     scene,
-                    theme.mode,
+                    theme.chrome_style,
                     &format!("{card_id}_icon"),
                     tpl.icon,
                     Rect::new(cx + (card_w - 20.0) * 0.5, cy + 12.0, 20.0, 20.0),
@@ -12532,7 +12217,7 @@ impl BoringShell {
             }
         }
 
-        if is_fun {
+        if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
                 &theme.palette_id,
@@ -12636,7 +12321,7 @@ impl BoringShell {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "buddy_picker_hdr_icon",
             PxIcon::Buddy,
             Rect::new(mx + 14.0, my + 15.0, 12.0, 12.0),
@@ -12673,7 +12358,7 @@ impl BoringShell {
         scene.push_quad(close);
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "buddy_picker_close_icon",
             PxIcon::Close,
             Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
@@ -13384,6 +13069,7 @@ impl BoringShell {
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         self.last_viewport = (logical_width, logical_height);
         self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
+        self.top_bar.sync_biomes(&self.palette_registry);
         let reduce = self.reduce_motion();
         let _ = self.expire_keycap_flash(now_ms);
         let _ = self.poll_active_hold_delete(now_ms);
@@ -13477,14 +13163,15 @@ impl BoringShell {
             }
         }
         let theme = self.resolved_theme();
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
+        let habitat_active = theme.show_habitat && self.buddy_enabled;
         let mut scene = RenderScene {
             logical_width,
             logical_height,
             scale,
             clear_color: theme.tokens.bg,
             skin: theme.skin.clone(),
-            display_mode: theme.mode,
+            chrome_style: theme.chrome_style,
             frame_time_ms: now_ms,
             anim_seed: self.anim_boot_seed,
             terminal_font_family: Some(self.terminal_font_family_cache.clone()),
@@ -13495,8 +13182,8 @@ impl BoringShell {
         };
         let mut hit_rects = Vec::with_capacity(128);
 
-        // Layer 0 (`Z_BACKDROP`): Living pixel biome backdrop (Fun ONLY).
-        if is_fun {
+        // Layer 0 (`Z_BACKDROP`): Living pixel biome backdrop (pixel chrome ONLY).
+        if is_pixel {
             biome_art::append_biome_backdrop(
                 &mut scene,
                 &theme.palette_id,
@@ -13517,15 +13204,15 @@ impl BoringShell {
             &mut hit_rects,
         );
 
-        // Layer 2 (`Z_CHROME_ORNAMENT`): Habitat slot + Fun-mode biome frame ornaments.
+        // Layer 2 (`Z_CHROME_ORNAMENT`): Habitat slot + pixel biome frame ornaments.
         let buddy_gear = self.mux_buddy_gear();
         let mut habitat_has_shm_quad = false;
-        if self.buddy_enabled {
-            if let Some(mut desc) = self.habitat_slot.sync_frame(now_ms, theme.mode)? {
+        if habitat_active {
+            if let Some(mut desc) = self.habitat_slot.sync_frame(now_ms, true)? {
                 let has_shm_quad = desc.quads.iter().any(|q| q.kind == "shm_quad");
                 habitat_has_shm_quad = has_shm_quad;
                 if !has_shm_quad {
-                    // Ambient Fun mode (no active SHM minigame): sync `buddy_ambient_sprite`
+                    // Ambient habitat mode (no active SHM minigame): sync `buddy_ambient_sprite`
                     // directly with `left_rail.rs`'s live roaming, hopping, flipping,
                     // 16-species `habitat_buddy_sprite` so the pet runs around & responds to
                     // clicks while keeping single-draw `buddy_ambient_sprite` parity!
@@ -13620,7 +13307,7 @@ impl BoringShell {
             }
         }
         self.habitat_has_shm_quad = habitat_has_shm_quad;
-        if is_fun {
+        if is_pixel {
             let layout =
                 compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
             let [tx, ty, tw, th] = layout.top_bar;
@@ -13642,7 +13329,8 @@ impl BoringShell {
                 now_ms,
                 reduce,
             );
-
+        }
+        if habitat_active {
             let _ = self.sync_and_tick_screensaver_roam(
                 (logical_width, logical_height),
                 &hit_rects,
@@ -13669,7 +13357,7 @@ impl BoringShell {
                 self.screensaver_roam.append_overlay_scene(
                     &mut scene,
                     &crate::screensaver_roam::RoamRenderParams {
-                        display_mode: theme.mode,
+                        show_habitat: theme.show_habitat,
                         buddy_enabled: self.buddy_enabled && !habitat_has_shm_quad,
                         reduce_motion: reduce,
                         now_ms,
@@ -13701,7 +13389,7 @@ impl BoringShell {
             scale,
             theme.tokens.bg,
             theme.skin.clone(),
-            theme.mode,
+            theme.chrome_style,
         );
         overlay_scene.frame_time_ms = now_ms;
         overlay_scene.anim_seed = self.anim_boot_seed;
@@ -13756,8 +13444,10 @@ impl BoringShell {
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
         h.u64(u64::from(logical_width));
         h.u64(u64::from(logical_height));
-        h.u64(self.effective_display_mode() as u64);
-        h.u64(u64::from(self.buddy_installed));
+        h.u64(self.chrome_style() as u64);
+        h.u64(u64::from(self.show_habitat()));
+        h.u64(u64::from(self.buddy_enabled));
+        h.bytes(self.active_biome_id.as_bytes());
         h.u64(u64::from(self.live_workspace));
         match &self.active_overlay {
             ActiveOverlay::None => h.u64(0),
@@ -16086,11 +15776,8 @@ impl BoringShell {
             }
             "cycle_biome" => {
                 let next = self.step_palette(1);
-                self.record_palette_or_biome_in_settings(now_ms);
+                self.record_biome_in_settings(now_ms);
                 format!("cmd_palette:cycle_biome:{next}")
-            }
-            "toggle_display_mode" => {
-                self.apply_key_tap("f", &["cmd".into(), "shift".into()], false, now_ms)
             }
             "screensaver_start" | "screensaver_stop" | "screensaver_status" => {
                 if action_id == "screensaver_status" {
@@ -16299,15 +15986,9 @@ impl BoringShell {
                 }
                 "f" if has_shift => {
                     self.top_bar.close_popovers();
-                    let next = match self.effective_display_mode() {
-                        DisplayMode::Boring => {
-                            self.set_display_mode_recorded(DisplayMode::Fun, now_ms)
-                        }
-                        DisplayMode::Fun => {
-                            self.set_display_mode_recorded(DisplayMode::Boring, now_ms)
-                        }
-                    };
-                    return format!("chord:cmd+shift+f->mode:{next:?}");
+                    let next = self.step_palette(1);
+                    self.record_biome_in_settings(now_ms);
+                    return format!("chord:cmd+shift+f->biome:{next}");
                 }
                 "f" => {
                     if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
@@ -17316,18 +16997,15 @@ impl BoringShell {
 
         // 3. Biome / Palette Popover
         if self.top_bar.palette_popover_open {
-            let mode = self.effective_display_mode();
-            let cur_id = match mode {
-                DisplayMode::Boring => self.boring_palette_id.clone(),
-                DisplayMode::Fun => self.fun_biome_id.clone(),
-            };
+            let cur_id = self.active_biome_id.clone();
             let step = match dir {
                 "up" => -2,
                 "down" => 2,
                 "left" => -1,
                 _ => 1,
             };
-            let idx = self.top_bar.step_palette_focus(mode, &cur_id, step);
+            self.top_bar.sync_biomes(&self.palette_registry);
+            let idx = self.top_bar.step_palette_focus(&cur_id, step);
             return Some(format!("nav:{dir}->palette_popover:{idx}"));
         }
 
@@ -17464,7 +17142,7 @@ impl BoringShell {
                 }
             }
             if has_cmd || self.helper_editor.is_empty() {
-                let count = if self.effective_display_mode() == DisplayMode::Fun {
+                let count = if self.chrome_style() == ChromeStyle::Pixel {
                     6usize
                 } else {
                     4usize
@@ -17744,17 +17422,8 @@ impl BoringShell {
             return Some("key_tap:enter->auth_noop".to_owned());
         }
         if self.top_bar.palette_popover_open {
-            let mode = self.effective_display_mode();
-            if let Some(opt_id) = self.top_bar.focused_palette_id(mode) {
-                match mode {
-                    DisplayMode::Boring => {
-                        let _ = self.select_boring_palette(&opt_id);
-                    }
-                    DisplayMode::Fun => {
-                        let _ = self.select_fun_biome(&opt_id);
-                    }
-                }
-                self.record_palette_or_biome_in_settings(now_ms);
+            if let Some(opt_id) = self.top_bar.focused_palette_id() {
+                let _ = self.select_biome_recorded(&opt_id, now_ms);
                 self.top_bar.close_popovers();
                 return Some(format!("key_tap:enter->palette_opt:{opt_id}"));
             }
@@ -18179,13 +17848,7 @@ impl BoringShell {
                 self.close_all_overlays();
                 "click:modal_scrim->close".to_owned()
             }
-            "top_bar_brand" => {
-                let next = match self.effective_display_mode() {
-                    DisplayMode::Boring => self.set_display_mode_recorded(DisplayMode::Fun, now_ms),
-                    DisplayMode::Fun => self.set_display_mode_recorded(DisplayMode::Boring, now_ms),
-                };
-                format!("click:top_bar_brand->mode:{next:?}")
-            }
+            "top_bar_brand" => "click:top_bar_brand".to_owned(),
             "top_bar_auth" => {
                 let was_open = self.top_bar.auth_popover_open;
                 self.close_all_overlays();
@@ -18216,12 +17879,12 @@ impl BoringShell {
             }
             "top_bar_palette_prev" => {
                 let next = self.step_palette(-1);
-                self.record_palette_or_biome_in_settings(now_ms);
+                self.record_biome_in_settings(now_ms);
                 format!("click:top_bar_palette_prev->{next}")
             }
             "top_bar_palette_next" => {
                 let next = self.step_palette(1);
-                self.record_palette_or_biome_in_settings(now_ms);
+                self.record_biome_in_settings(now_ms);
                 format!("click:top_bar_palette_next->{next}")
             }
             "auth_handoff_confirm" => {
@@ -18251,7 +17914,7 @@ impl BoringShell {
                 "click:auth_action_configure->settings".to_owned()
             }
             "habitat_hearts" => {
-                if self.effective_display_mode() == DisplayMode::Fun {
+                if self.habitat_active() {
                     let care = if self.left_rail.habitat().ambient().sleeping {
                         "wake"
                     } else {
@@ -18272,7 +17935,7 @@ impl BoringShell {
                     self.request_selection(SessionIntent::Select(sid.clone()));
                     return format!("click:habitat_bubble->session:{sid}");
                 }
-                if self.effective_display_mode() == DisplayMode::Fun {
+                if self.habitat_active() {
                     let care = if self.left_rail.habitat().ambient().sleeping {
                         "wake"
                     } else {
@@ -18284,7 +17947,7 @@ impl BoringShell {
                 "click:habitat_bubble".to_owned()
             }
             "habitat_buddy" => {
-                if self.effective_display_mode() == DisplayMode::Fun {
+                if self.habitat_active() {
                     self.open_buddy_picker(BuddyPickerTarget::Helper, BuddyPickerTab::Buddy);
                     return format!(
                         "click:habitat_buddy->buddy_picker:{}",
@@ -18294,7 +17957,7 @@ impl BoringShell {
                 "click:habitat_buddy".to_owned()
             }
             "habitat_prop_left" | "habitat_prop_right" => {
-                if self.effective_display_mode() == DisplayMode::Fun {
+                if self.habitat_active() {
                     let side = if target_id == "habitat_prop_left" {
                         HabitatPropSide::Left
                     } else {
@@ -18323,7 +17986,7 @@ impl BoringShell {
                 format!("click:{target_id}")
             }
             "habitat_stage" => {
-                if self.effective_display_mode() == DisplayMode::Fun {
+                if self.habitat_active() {
                     let layout =
                         compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
                     let local_x = (pt.0 - layout.habitat[0]).clamp(0.0, layout.habitat[2]);
@@ -18974,9 +18637,7 @@ impl BoringShell {
         }
 
         if let Some(sid) = other.strip_prefix("session_avatar_") {
-            if self.effective_display_mode() == DisplayMode::Fun
-                && self.left_rail.sessions().iter().any(|s| s.id == sid)
-            {
+            if self.habitat_active() && self.left_rail.sessions().iter().any(|s| s.id == sid) {
                 if self.left_rail.active_session_id() != sid {
                     let _ = self.request_selection(SessionIntent::Select(sid.to_owned()));
                     return format!("click:session_avatar:{sid}->select");
@@ -19205,15 +18866,7 @@ impl BoringShell {
             }
         }
         if let Some(opt_id) = other.strip_prefix("palette_opt_") {
-            match self.effective_display_mode() {
-                DisplayMode::Boring => {
-                    let _ = self.select_boring_palette(opt_id);
-                }
-                DisplayMode::Fun => {
-                    let _ = self.select_fun_biome(opt_id);
-                }
-            }
-            self.record_palette_or_biome_in_settings(now_ms);
+            let _ = self.select_biome_recorded(opt_id, now_ms);
             self.top_bar.palette_popover_open = false;
             return format!("click:palette_opt:{opt_id}");
         }
@@ -19223,17 +18876,6 @@ impl BoringShell {
                     let _ = self.settings.set_value(key, json!(!cur), now_ms);
                     self.sync_shell_from_settings();
                     return format!("click:settings_toggle:{key}");
-                }
-                if key == "display.mode" {
-                    let next = match self.effective_display_mode() {
-                        DisplayMode::Boring => {
-                            self.set_display_mode_recorded(DisplayMode::Fun, now_ms)
-                        }
-                        DisplayMode::Fun => {
-                            self.set_display_mode_recorded(DisplayMode::Boring, now_ms)
-                        }
-                    };
-                    return format!("click:settings_toggle:{key}->{}", next.as_str());
                 }
                 if key == "display.biome" {
                     let _ = self.settings.cycle_biome(now_ms);
@@ -19627,16 +19269,6 @@ fn normalize_canonical_rects(hit_rects: Vec<LayoutRect>) -> Vec<LayoutRect> {
         .collect()
 }
 
-fn cycle_id(ids: &[String], current: &str, delta: isize) -> Option<String> {
-    if ids.is_empty() {
-        return None;
-    }
-    let cur_idx = ids.iter().position(|id| id == current).unwrap_or(0) as isize;
-    let len = ids.len() as isize;
-    let next_idx = ((cur_idx + delta).rem_euclid(len)) as usize;
-    ids.get(next_idx).cloned()
-}
-
 /// Hit-tests topmost non-decoration layout rect so labels/swatches never swallow parent clicks.
 fn hit_test_interactive(layout_rects: &[LayoutRect], x: f64, y: f64) -> Option<&LayoutRect> {
     layout_rects.iter().rev().find(|rect| {
@@ -19881,8 +19513,6 @@ enum HelperIntent {
     LaunchComponent(String),
     OrganizeSessions,
     ClearAllSessions,
-    Mode(Option<String>),
-    Palette(Option<String>),
     Biome(Option<String>),
     Buddy(Option<String>),
     Animate(&'static str),
@@ -19920,9 +19550,7 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
             }
             "organize" | "organize-sessions" => HelperIntent::OrganizeSessions,
             "clear-sessions" | "close-all" => HelperIntent::ClearAllSessions,
-            "mode" => HelperIntent::Mode(opt_arg()),
-            "palette" | "theme" => HelperIntent::Palette(opt_arg()),
-            "biome" => HelperIntent::Biome(opt_arg()),
+            "biome" | "palette" | "theme" => HelperIntent::Biome(opt_arg()),
             "buddy" => HelperIntent::Buddy(opt_arg()),
             "celebrate" => HelperIntent::Animate("celebrate"),
             "coffee_sip" | "coffee" | "sip" => HelperIntent::Animate("coffee_sip"),
@@ -20012,24 +19640,6 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
         return HelperIntent::Unknown(cmd.to_owned());
     }
 
-    if word_refs.contains(&"mode") {
-        if word_refs
-            .iter()
-            .any(|w| matches!(*w, "boring" | "clean" | "corporate"))
-        {
-            return HelperIntent::Mode(Some("boring".to_owned()));
-        }
-        if word_refs.iter().any(|w| matches!(*w, "fun" | "pixel")) {
-            return HelperIntent::Mode(Some("fun".to_owned()));
-        }
-        if word_refs
-            .iter()
-            .any(|w| matches!(*w, "toggle" | "switch" | "next"))
-        {
-            return HelperIntent::Mode(None);
-        }
-    }
-
     if word_refs.contains(&"biome") {
         let target = extract_nl_target(&word_refs, "biome");
         return HelperIntent::Biome(target);
@@ -20042,7 +19652,7 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
             "theme"
         };
         let target = extract_nl_target(&word_refs, noun);
-        return HelperIntent::Palette(target);
+        return HelperIntent::Biome(target);
     }
 
     if word_refs.contains(&"buddy") {
@@ -20922,8 +20532,8 @@ mod helper_intent_tests {
             HelperIntent::Biome(Some("ancient temple".into()))
         );
         assert_eq!(
-            parse_helper_intent("set mode to boring"),
-            HelperIntent::Mode(Some("boring".into()))
+            parse_helper_intent("switch theme to paper-light"),
+            HelperIntent::Biome(Some("paper-light".into()))
         );
         assert_eq!(parse_helper_intent("show tickets"), HelperIntent::Tickets);
         assert_eq!(
@@ -21220,8 +20830,12 @@ mod helper_intent_tests {
     #[test]
     fn ticket_148_habitat_buddy_click_opens_picker_without_cycling_species() {
         let mut shell = BoringShell::with_v16_demo_workspace();
-        shell.set_buddy_installed(true);
-        let _ = shell.set_display_mode(DisplayMode::Fun);
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/packs/biomes/ancient-temple"),
+            shell.palette_registry_mut(),
+        );
+        assert!(shell.select_biome("ancient-temple"));
         let before_id = shell.left_rail.habitat().helper_buddy_id().to_owned();
         let expected_idx = shell
             .buddy_catalog
@@ -21259,8 +20873,12 @@ mod helper_intent_tests {
     #[test]
     fn ticket_148_habitat_prop_clicks_walk_set_quip_and_queue_prop_event() {
         let mut shell = BoringShell::with_v16_demo_workspace();
-        shell.set_buddy_installed(true);
-        let _ = shell.set_display_mode(DisplayMode::Fun);
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/packs/biomes/ancient-temple"),
+            shell.palette_registry_mut(),
+        );
+        assert!(shell.select_biome("ancient-temple"));
         let mut sessions = shell.left_rail.sessions().to_vec();
         for s in &mut sessions {
             s.status = SessionStatus::Running;
@@ -21344,8 +20962,12 @@ mod helper_intent_tests {
     #[test]
     fn ticket_148_buddy_roaming_setting_controls_tick_animations() {
         let mut shell = BoringShell::with_v16_demo_workspace();
-        shell.set_buddy_installed(true);
-        let _ = shell.set_display_mode(DisplayMode::Fun);
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/packs/biomes/ancient-temple"),
+            shell.palette_registry_mut(),
+        );
+        assert!(shell.select_biome("ancient-temple"));
         let mut sessions = shell.left_rail.sessions().to_vec();
         for s in &mut sessions {
             s.status = SessionStatus::Running;
@@ -21374,8 +20996,12 @@ mod helper_intent_tests {
         };
 
         let mut shell = BoringShell::with_v16_demo_workspace();
-        shell.set_buddy_installed(true);
-        let _ = shell.set_display_mode(DisplayMode::Fun);
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/packs/biomes/ancient-temple"),
+            shell.palette_registry_mut(),
+        );
+        assert!(shell.select_biome("ancient-temple"));
         let mut sessions = shell.left_rail.sessions().to_vec();
         for s in &mut sessions {
             s.status = SessionStatus::Running;
@@ -21399,7 +21025,7 @@ mod helper_intent_tests {
         );
 
         let demand = compute_frame_demand(
-            DisplayMode::Fun,
+            true,
             120,
             false,
             fast_motion,
@@ -21903,7 +21529,11 @@ mod helper_intent_tests {
     fn multi_select_broadcast_overlay_preserves_layout_invariance(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_demo_workspace();
-        shell.set_buddy_installed(true);
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/packs/biomes/ancient-temple"),
+            shell.palette_registry_mut(),
+        );
         let clock = owo_ctl::UptimeClock;
         let s1 = shell.left_rail().sessions()[1].id.clone();
         shell.inject_batch(
@@ -21923,10 +21553,10 @@ mod helper_intent_tests {
         )?;
         assert!(shell.left_rail().is_multi_select_active());
 
-        shell.set_display_mode(DisplayMode::Boring);
+        assert!(shell.select_biome("slate-dark"));
         let (_, boring_rects) =
             shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 4_000)?;
-        shell.set_display_mode(DisplayMode::Fun);
+        assert!(shell.select_biome("ancient-temple"));
         let (_, fun_rects) =
             shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 4_000)?;
 

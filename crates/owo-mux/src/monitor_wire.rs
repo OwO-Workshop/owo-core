@@ -28,7 +28,7 @@ use crate::wire_constellation::{
     append_constellation_section, ConstellationRenderParams, ConstellationState,
 };
 pub use crate::wire_constellation::MuxFrameStats;
-use crate::{DisplayMode, MonitorOverlay};
+use crate::MonitorOverlay;
 
 /// Maximum retained wire frames in the viewer's bounded replay ring.
 pub const MAX_WIRE_FRAMES: usize = 256;
@@ -821,7 +821,10 @@ pub fn replay_step(mut state: ReplaySummary, frame: &WireFrame) -> ReplaySummary
             || frame.method == "config.set"
         {
             if let Some(mode) = obj
-                .get("display_mode")
+                .get("display.biome")
+                .or_else(|| obj.get("biome"))
+                .or_else(|| obj.get("chrome_style"))
+                .or_else(|| obj.get("display_mode"))
                 .or_else(|| obj.get("mode"))
                 .and_then(Value::as_str)
             {
@@ -1583,7 +1586,7 @@ impl MonitorWireState {
             return;
         }
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
 
         let modal_w = (viewport_w * 0.94).min(680.0).min(viewport_w);
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
@@ -1614,14 +1617,14 @@ impl MonitorWireState {
             .with_z_layer(Z_MODAL_SCRIM),
         );
 
-        let modal_border = if is_fun { t.accent } else { t.border };
+        let modal_border = if is_pixel { t.accent } else { t.border };
         let modal_quad = SceneQuad::v16_modal_frame(
             "monitor_modal",
             modal_rect,
             t.panel,
             modal_border,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         );
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
@@ -1654,7 +1657,7 @@ impl MonitorWireState {
         );
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "monitor_modal_icon",
             PxIcon::Hardware,
             Rect::new(mx + 14.0, my + 14.0, 12.0, 12.0),
@@ -1689,7 +1692,7 @@ impl MonitorWireState {
             let pill_x = close_x - fps_pill_w - 8.0;
             let pill_y = my + 10.0;
             let pill_h = 22.0;
-            let pill_radius = if is_fun { 0.0 } else { 2.0 };
+            let pill_radius = if is_pixel { 0.0 } else { 2.0 };
             scene.push_quad(
                 SceneQuad::new(
                     "wire_mux_fps_pill",
@@ -1745,7 +1748,7 @@ impl MonitorWireState {
         scene.push_quad(close_quad);
         push_px_icon_themed(
             scene,
-            theme.mode,
+            theme.chrome_style,
             "monitor_close_icon",
             PxIcon::Close,
             Rect::new(close_x + 8.0, close_y + 8.0, 10.0, 10.0),
@@ -1780,7 +1783,7 @@ impl MonitorWireState {
             }
         }
 
-        if is_fun {
+        if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
                 &theme.palette_id,
@@ -1900,7 +1903,7 @@ impl MonitorWireState {
                     offset: scroll,
                     border: t.border,
                     thumb: t.accent,
-                    is_fun: sink.theme.mode == DisplayMode::Fun,
+                    is_pixel: sink.theme.is_pixel(),
                     z_layer: Z_MODAL,
                 },
             );
@@ -4126,7 +4129,7 @@ fn append_monitor_action_button(
     accent: bool,
 ) {
     let t = &sink.theme.tokens;
-    let is_fun = sink.theme.mode == DisplayMode::Fun;
+    let is_pixel = sink.theme.is_pixel();
     let bg = if accent { t.accent } else { pill_bg(sink.theme) };
     let border = if accent { t.accent } else { t.border };
     let fg = if accent {
@@ -4136,7 +4139,7 @@ fn append_monitor_action_button(
     };
     let quad = SceneQuad::new(id, "button", rect.x, rect.y, rect.width, rect.height, bg)
         .with_border(border, 1.0)
-        .with_radius(if is_fun { 0.0 } else { 4.0 })
+        .with_radius(if is_pixel { 0.0 } else { 4.0 })
         .with_z_layer(Z_MODAL);
     sink.hit_rects.push(quad.to_layout_rect());
     sink.scene.push_quad(quad);

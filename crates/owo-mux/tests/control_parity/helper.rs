@@ -78,7 +78,6 @@ esac
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(root.to_owned()),
         )?
         .with_owo_home(root.to_owned()),
@@ -104,7 +103,7 @@ esac
             let mut rt = mux.lock().map_err(|_| "mux lock")?;
             rt.set_helper_agent_timeout(Duration::from_secs(1));
             rt.apply_config_map(&serde_json::from_value(
-                json!({"display.mode":"fun","helper.agent":"auto"}),
+                json!({"helper.agent":"auto"}),
             )?)?;
             let open = rt.inject(&InjectBatchParams {
                 surface: Some("mux".into()),
@@ -272,7 +271,6 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
                 UptimeClock::new(),
                 MetalOffscreenTarget::new()?,
                 MockAudioBackend::new(),
-                false,
                 Some(root.to_owned()),
             )?
             .with_owo_home(root.to_owned()),
@@ -297,7 +295,7 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
                 let mut rt = mux.lock().map_err(|_| "mux lock")?;
                 rt.set_helper_agent_timeout(PI_WAIT);
                 rt.apply_config_map(&serde_json::from_value(
-                    json!({"display.mode":"fun","helper.agent":"auto"}),
+                    json!({"helper.agent":"auto"}),
                 )?)?;
                 let open = rt.inject(&InjectBatchParams {
                     surface: Some("mux".into()),

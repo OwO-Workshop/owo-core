@@ -1,7 +1,7 @@
 //! Bit-for-bit render parity & incremental rebuild verification for `take_damage()` +
 //! `CachedRowDrawList` row caching in `OwOMetalSurface` (`#463`).
 
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::raster::{SceneRasterTarget, TerminalCellMetrics};
 use owo_mux::render_target::{Rect, RenderScene};
 use owo_mux::shell::BoringShell;
@@ -11,7 +11,6 @@ use owo_mux::terminal_surface::{
     TERM_PAD_X, TERM_PAD_Y,
 };
 use owo_mux::terminal_vt::{FeedMode, GhosttyVt};
-use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -27,7 +26,7 @@ fn assert_cached_matches_full_bit_for_bit(
     let h = rect.height.ceil().max(1.0) as u32;
 
     let mut cached_scene =
-        RenderScene::new(w, h, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(w, h, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut cached_hits = Vec::new();
     surface.append_surface_scene_in_rect_with_options_cached(
         rect,
@@ -37,7 +36,7 @@ fn assert_cached_matches_full_bit_for_bit(
         &mut cached_hits,
     );
 
-    let mut full_scene = RenderScene::new(w, h, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut full_scene = RenderScene::new(w, h, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut full_hits = Vec::new();
     surface.append_surface_scene_in_rect_with_options(
         rect,
@@ -82,18 +81,8 @@ fn partial_row_cached_renders_match_full_grid_bit_for_bit_across_all_states() ->
     surface.set_grid_content_rect(rect);
 
     let registry = PaletteRegistry::new();
-    let boring_theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
-    let alt_theme = registry.resolve(
-        DisplayMode::Boring,
-        "graphite",
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let boring_theme = registry.resolve(DEFAULT_BIOME);
+    let alt_theme = registry.resolve("graphite");
     let mut raster = SceneRasterTarget::new()?;
 
     let default_opts = TerminalRenderOptions {

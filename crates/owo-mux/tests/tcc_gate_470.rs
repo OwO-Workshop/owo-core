@@ -477,7 +477,6 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(docs_repo.clone()),
     )?
     .with_owo_home(tmp.path().to_owned());

@@ -29,7 +29,7 @@ use owo_mux::shell::BoringShell;
 use owo_mux::wire_constellation::{
     PULSE_TRAVEL_MS, Z_CONSTELLATION_BASE, Z_CONSTELLATION_PULSE,
 };
-use owo_mux::{DisplayMode, MonitorOverlay};
+use owo_mux::MonitorOverlay;
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
@@ -76,7 +76,7 @@ fn feed_constellation_burst(shell: &mut BoringShell, now_ms: u64) {
         "config.set",
         88,
         240,
-        json!({ "key": "display.mode", "config_rev": 9 }),
+        json!({ "key": "display.biome", "config_rev": 9 }),
     );
     mw.record_wire_frame(
         now_ms + 10,
@@ -120,7 +120,6 @@ fn feed_constellation_burst(shell: &mut BoringShell, now_ms: u64) {
 fn wire_constellation_modal_geometry_layering_and_figma_pixel_rules() -> TestResult {
     let clock = SimClock::new(1_000);
     let mut shell = BoringShell::new();
-    shell.set_buddy_installed(true);
     common::load_shipped_packs_into_shell(&mut shell);
     let _ = shell.inject_batch_in_viewport(
         &batch(open_wire_cmd_m_double()),
@@ -140,8 +139,8 @@ fn wire_constellation_modal_geometry_layering_and_figma_pixel_rules() -> TestRes
         DEFAULT_CAPTURE_HEIGHT,
     )?;
 
-    for (mode, expected_tile_radius) in [(DisplayMode::Fun, 0.0), (DisplayMode::Boring, 2.0)] {
-        let _ = shell.set_display_mode(mode);
+    for (biome, expected_tile_radius) in [("ancient-temple", 0.0), ("slate-dark", 2.0)] {
+        let _ = shell.select_biome(biome);
         let (scene, rects) =
             shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, clock.now_ms())?;
 
@@ -354,7 +353,6 @@ fn new_live_emits_zero_synthetic_pulses_and_parks_idle_cpu() -> TestResult {
 fn wire_constellation_click_to_filter_fun_boring_and_light_modes() -> TestResult {
     let clock = SimClock::new(2_000);
     let mut shell = BoringShell::new();
-    shell.set_buddy_installed(true);
     common::load_shipped_packs_into_shell(&mut shell);
     let _ = shell.inject_batch_in_viewport(
         &batch(open_wire_cmd_m_double()),
@@ -363,13 +361,8 @@ fn wire_constellation_click_to_filter_fun_boring_and_light_modes() -> TestResult
         DEFAULT_CAPTURE_HEIGHT,
     )?;
 
-    for (mode, palette) in [
-        (DisplayMode::Fun, "slate-dark"),
-        (DisplayMode::Boring, "slate-dark"),
-        (DisplayMode::Boring, "paper-light"),
-    ] {
-        let _ = shell.set_display_mode(mode);
-        let _ = shell.select_boring_palette(palette);
+    for biome in ["ancient-temple", "slate-dark", "paper-light"] {
+        let _ = shell.select_biome(biome);
         let total_frames = shell.monitor_wire().filtered_frames().len();
         assert!(total_frames >= 6);
 
@@ -576,12 +569,11 @@ fn wire_constellation_gpu_cpu_parity_and_active_pulse_snapshots() -> TestResult 
     let mut cpu = SceneRasterTarget::new()?;
     let mut gpu = MetalSceneRenderer::new()?;
 
-    for mode in [DisplayMode::Fun, DisplayMode::Boring] {
+    for biome in ["ancient-temple", "slate-dark"] {
         let clock = SimClock::new(5_000);
         let mut shell = BoringShell::new();
-        shell.set_buddy_installed(true);
         common::load_shipped_packs_into_shell(&mut shell);
-        let _ = shell.set_display_mode(mode);
+        let _ = shell.select_biome(biome);
         let _ = shell.inject_batch_in_viewport(
             &batch(open_wire_cmd_m_double()),
             &clock,
@@ -611,15 +603,15 @@ fn wire_constellation_gpu_cpu_parity_and_active_pulse_snapshots() -> TestResult 
         let diff = mean_abs_channel_diff(&cpu_active.rgba_pixels, &gpu_active.rgba_pixels);
         assert!(
             diff < 4.5,
-            "GPU/CPU divergence too large in {mode:?}: mean_abs_diff={diff:.3}"
+            "GPU/CPU divergence too large in {biome}: mean_abs_diff={diff:.3}"
         );
 
         if let Ok(proof_dir) = std::env::var("OWO_392_PROOF_DIR") {
             let dir = Path::new(&proof_dir);
             fs::create_dir_all(dir)?;
-            let name = match mode {
-                DisplayMode::Fun => "wire-constellation-fun-active.png",
-                DisplayMode::Boring => "wire-constellation-boring-active.png",
+            let name = match biome {
+                "ancient-temple" => "wire-constellation-fun-active.png",
+                _ => "wire-constellation-boring-active.png",
             };
             let png = encode_rgba_png(gpu_active.width, gpu_active.height, &gpu_active.rgba_pixels)?;
             fs::write(dir.join(name), png)?;
@@ -636,7 +628,7 @@ fn wire_constellation_gpu_cpu_parity_and_active_pulse_snapshots() -> TestResult 
         let cpu_settled = cpu.render_frame(&settled_scene)?;
         assert!(
             count_changed_pixels(&cpu_active.rgba_pixels, &cpu_settled.rgba_pixels) > 100,
-            "active pulse snapshot must visibly differ from settled frame in {mode:?}"
+            "active pulse snapshot must visibly differ from settled frame in {biome}"
         );
     }
 
@@ -689,7 +681,6 @@ fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
             UptimeClock::new(),
             SceneRasterTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(root.clone()),
         )?
         .with_owo_home(root.clone());

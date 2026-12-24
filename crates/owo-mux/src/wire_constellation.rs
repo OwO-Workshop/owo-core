@@ -19,7 +19,7 @@ use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneText, TextAlign, Z_MODAL,
 };
 use crate::right_panel::{is_light_theme, push_px_icon_themed};
-use crate::{DisplayMode, TARGET_REFRESH_HZ};
+use crate::TARGET_REFRESH_HZ;
 
 /// Z-layer for constellation glows, PCB bus traces, hub, and product tiles (`Z_MODAL + 1 = 51`).
 pub const Z_CONSTELLATION_BASE: u8 = Z_MODAL + 1;
@@ -1079,10 +1079,10 @@ pub fn append_constellation_section(
     let section_h = constellation_section_height(params.viewport_h)?;
     let layout = compute_constellation_layout(params.bx, params.cy, params.bw, section_h);
     let t = &params.theme.tokens;
-    let is_fun = params.theme.mode == DisplayMode::Fun;
+    let is_pixel = params.theme.is_pixel();
     let light = is_light_theme(params.theme);
     let now_ms = params.state.now_ms();
-    let tile_radius = if is_fun { 0.0 } else { 2.0 };
+    let tile_radius = if is_pixel { 0.0 } else { 2.0 };
 
     // 1. Section container & stage well on Z_MODAL (strictly 0px corners).
     scene.push_quad(
@@ -1347,7 +1347,7 @@ pub fn append_constellation_section(
     );
     push_px_icon_themed(
         scene,
-        params.theme.mode,
+        params.theme.chrome_style,
         "wire_constellation_hub_icon",
         PxIcon::Engine,
         Rect::new(layout.hub_rect.x + 16.0, layout.hub_rect.y + 6.0, 10.0, 10.0),
@@ -1469,7 +1469,7 @@ pub fn append_constellation_section(
         };
         push_px_icon_themed(
             scene,
-            params.theme.mode,
+            params.theme.chrome_style,
             &format!("wire_constellation_icon_{}", node.service_id),
             node.icon,
             Rect::new(tile.x + 13.0, icon_y, 10.0, 10.0),
@@ -1644,8 +1644,8 @@ mod tests {
     #[test]
     fn verb_family_classifies_all_six_families_and_dark_light_tokens() {
         let reg = PaletteRegistry::new();
-        let dark = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
-        let light = reg.resolve(DisplayMode::Boring, "paper-light", "ancient-temple", false);
+        let dark = reg.resolve("slate-dark");
+        let light = reg.resolve("paper-light");
 
         assert_eq!(
             VerbFamily::classify("service.call", &json!({})),
@@ -1852,7 +1852,7 @@ mod tests {
     #[test]
     fn mux_frame_stats_formatting_thresholds_and_idle_parking() {
         let reg = PaletteRegistry::new();
-        let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+        let theme = reg.resolve("slate-dark");
         let t = &theme.tokens;
 
         let idle = MuxFrameStats::default();

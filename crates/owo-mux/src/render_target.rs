@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use owo_ctl::{CtlError, LayoutRect};
 
-use crate::DisplayMode;
+use crate::ChromeStyle;
 
 /// Canonical Variant `#16` logical viewport width in points.
 pub const DEFAULT_CAPTURE_WIDTH: u32 = 1_440;
@@ -161,7 +161,7 @@ pub struct PixelScrollbarParams {
     pub offset: f64,
     pub border: ColorRgba,
     pub thumb: ColorRgba,
-    pub is_fun: bool,
+    pub is_pixel: bool,
     pub z_layer: u8,
 }
 
@@ -179,7 +179,7 @@ pub fn push_pixel_scrollbar(
         offset,
         border,
         thumb: thumb_color,
-        is_fun,
+        is_pixel,
         z_layer,
     } = params;
     if !track_rect.x.is_finite()
@@ -198,7 +198,7 @@ pub fn push_pixel_scrollbar(
     }
     let width = PIXEL_SCROLLBAR_WIDTH;
     let track_x = track_rect.right() - width;
-    let radius = if is_fun { 0.0 } else { 3.0 };
+    let radius = if is_pixel { 0.0 } else { 3.0 };
     let track_bg = ColorRgba::rgba(border.r, border.g, border.b, 56);
     scene.push_quad(
         SceneQuad::new(
@@ -229,7 +229,7 @@ pub fn push_pixel_scrollbar(
     )
     .with_radius(radius)
     .with_z_layer(z_layer);
-    if is_fun {
+    if is_pixel {
         thumb = thumb.with_bevel(Some(ColorRgba::rgba(255, 255, 255, 36)), None);
     }
     scene.push_quad(thumb);
@@ -400,8 +400,8 @@ impl SceneQuad {
     }
 
     /// Builds a Variant `#16` `.v16-frame` panel quad with per-biome double-border chrome,
-    /// bevels, and rim glow in Fun mode (`prototype-16.html:433-507`), or clean `1px` border
-    /// + subtle shadow in Boring mode.
+    /// bevels, and rim glow in pixel chrome (`prototype-16.html:433-507`), or clean `1px` border
+    /// + subtle shadow in minimal chrome.
     #[must_use]
     pub fn v16_frame_for_biome(
         id: impl Into<String>,
@@ -409,10 +409,10 @@ impl SceneQuad {
         fill: ColorRgba,
         border: ColorRgba,
         biome_id: &str,
-        is_fun: bool,
+        is_pixel: bool,
     ) -> Self {
         let base = Self::new(id, "panel", rect.x, rect.y, rect.width, rect.height, fill);
-        if is_fun {
+        if is_pixel {
             let chrome = biome_frame_chrome(biome_id);
             base.with_border(border, chrome.border_width)
                 .with_outer_outline(chrome.outer_outline, 2.0)
@@ -426,21 +426,21 @@ impl SceneQuad {
         }
     }
 
-    /// Builds a Variant `#16` `.v16-frame` panel quad using the default Ancient Temple Fun chrome.
+    /// Builds a Variant `#16` `.v16-frame` panel quad using the default Ancient Temple pixel chrome.
     #[must_use]
     pub fn v16_frame(
         id: impl Into<String>,
         rect: Rect,
         fill: ColorRgba,
         border: ColorRgba,
-        is_fun: bool,
+        is_pixel: bool,
     ) -> Self {
-        Self::v16_frame_for_biome(id, rect, fill, border, "ancient-temple", is_fun)
+        Self::v16_frame_for_biome(id, rect, fill, border, "ancient-temple", is_pixel)
     }
 
     /// Builds a centered Variant `#16` modal `.v16-frame` quad with `8px` hard pixel offset shadow
-    /// (`8px 8px 0 rgba(0,0,0,0.78)`) + `3px` accent border + per-biome bevel/glow in Fun mode,
-    /// or elevated `32px` soft drop shadow in Boring mode (`prototype-16.html:2008-2021,3506-3510`).
+    /// (`8px 8px 0 rgba(0,0,0,0.78)`) + `3px` accent border + per-biome bevel/glow in pixel chrome,
+    /// or elevated `32px` soft drop shadow in minimal chrome (`prototype-16.html:2008-2021,3506-3510`).
     #[must_use]
     pub fn v16_modal_frame(
         id: impl Into<String>,
@@ -448,11 +448,11 @@ impl SceneQuad {
         fill: ColorRgba,
         border: ColorRgba,
         biome_id: &str,
-        is_fun: bool,
+        is_pixel: bool,
     ) -> Self {
-        let frame = Self::v16_frame_for_biome(id, rect, fill, border, biome_id, is_fun)
+        let frame = Self::v16_frame_for_biome(id, rect, fill, border, biome_id, is_pixel)
             .with_z_layer(Z_MODAL);
-        if is_fun {
+        if is_pixel {
             frame
                 .with_border(border, 3.0)
                 .with_outer_outline(ColorRgba::rgb(0x09, 0x0b, 0x10), 2.0)
@@ -1472,7 +1472,7 @@ pub struct RenderScene {
     pub scale: f64,
     pub clear_color: ColorRgba,
     pub skin: String,
-    pub display_mode: DisplayMode,
+    pub chrome_style: ChromeStyle,
     pub frame_time_ms: u64,
     pub anim_seed: u64,
     /// Optional configured monospace font family for terminal `CellGrid` runs (`None` => `"0xProto"`).
@@ -1493,7 +1493,7 @@ impl RenderScene {
         scale: f64,
         clear_color: ColorRgba,
         skin: impl Into<String>,
-        display_mode: DisplayMode,
+        chrome_style: ChromeStyle,
     ) -> Self {
         Self {
             logical_width,
@@ -1501,7 +1501,7 @@ impl RenderScene {
             scale,
             clear_color,
             skin: skin.into(),
-            display_mode,
+            chrome_style,
             frame_time_ms: 0,
             anim_seed: 0,
             terminal_font_family: None,
@@ -1729,7 +1729,7 @@ pub struct SlotDescriptor {
     pub slot_id: String,
     pub bounds: LayoutRect,
     pub pack_rev: u64,
-    pub display_mode: DisplayMode,
+    pub chrome_style: ChromeStyle,
     pub frame_seq: u64,
     pub quads: Vec<SceneQuad>,
     pub sprites: Vec<SceneSprite>,
@@ -1737,21 +1737,21 @@ pub struct SlotDescriptor {
 
 /// Display-only bridge seam connecting `owo-mux` slots to Wave 5/6 `SlotCanvas` / `AtlasCache`.
 ///
-/// Base `OwO Mux` ships strictly Boring (`0` Fun assets on disk) using [`BoringSlotBridge`].
+/// Base `OwO Mux` ships strictly minimal (`0` embedded pixel assets) using [`BoringSlotBridge`].
 pub trait MuxSlotBridge: Send {
     fn slot_id(&self) -> &str;
 
-    /// Returns `Ok(None)` when no extra slot layer is active (e.g. Boring mode).
+    /// Returns `Ok(None)` when no habitat slot layer is active (`!habitat_active`).
     fn sync_frame(
         &mut self,
         now_ms: u64,
-        display_mode: DisplayMode,
+        habitat_active: bool,
     ) -> Result<Option<SlotDescriptor>, RenderError>;
 
     fn on_pack_rev(&mut self, _pack_rev: u64) {}
 }
 
-/// Default 100% Boring no-op [`MuxSlotBridge`] shipping zero Fun assets.
+/// Default 100% minimal no-op [`MuxSlotBridge`] shipping zero pixel assets.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BoringSlotBridge;
 
@@ -1763,7 +1763,7 @@ impl MuxSlotBridge for BoringSlotBridge {
     fn sync_frame(
         &mut self,
         _now_ms: u64,
-        _display_mode: DisplayMode,
+        _habitat_active: bool,
     ) -> Result<Option<SlotDescriptor>, RenderError> {
         Ok(None)
     }
@@ -2978,8 +2978,8 @@ mod tests {
     fn boring_slot_bridge_returns_none_in_all_modes() -> Result<(), RenderError> {
         let mut bridge = BoringSlotBridge;
         assert_eq!(bridge.slot_id(), "status_strip");
-        assert!(bridge.sync_frame(0, DisplayMode::Boring)?.is_none());
-        assert!(bridge.sync_frame(1_000, DisplayMode::Fun)?.is_none());
+        assert!(bridge.sync_frame(0, false)?.is_none());
+        assert!(bridge.sync_frame(1_000, true)?.is_none());
         Ok(())
     }
 

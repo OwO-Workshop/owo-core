@@ -123,7 +123,6 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
             UptimeClock::new(),
             SceneRasterTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(work_dir.clone()),
         )?
         .with_owo_home(root.clone()),

@@ -11,7 +11,6 @@ use owo_mux::biome_art::{
     append_habitat_room_scene, append_helper_hallway_scene, append_modal_ornaments,
     append_primary_frame_ornaments, PrimaryFrameRects,
 };
-use owo_mux::palette::PaletteKind;
 use owo_mux::px_icon::{
     buddy_accessory_preview_sprite, buddy_accessory_sprite, buddy_hat_preview_sprite,
     buddy_hat_sprite, push_px_icon, px_icon_sprite, status_pip_sprite, BuddyAccessory, BuddyHat,
@@ -23,7 +22,7 @@ use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneGlow, SceneQuad, SceneText, TextAlign,
     Z_BACKDROP, Z_CHROME_ORNAMENT, Z_MODAL, Z_MODAL_ORNAMENT, Z_MODAL_SCRIM, Z_PANEL, Z_POPOVER,
 };
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 
 fn count_distinct_colors(rgba: &[u8]) -> usize {
     let mut set = HashSet::new();
@@ -60,7 +59,7 @@ fn z_layer_ordering_puts_scrim_over_chrome_ornament_and_modal_ornament_over_moda
         1.0,
         ColorRgba::rgb(10, 10, 10),
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
 
     // Intentionally push in scrambled order to verify z_layer sorting, not insertion order.
@@ -194,7 +193,7 @@ fn v16_frame_renders_outer_outline_border_bevels_and_radial_glow() -> Result<(),
         1.0,
         ColorRgba::rgb(20, 16, 13),
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
 
     let frame_rect = Rect::new(40.0, 40.0, 100.0, 80.0);
@@ -385,7 +384,7 @@ fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() 
         1.0,
         ColorRgba::rgb(0, 0, 0),
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     push_px_icon(
         &mut scene,
@@ -416,11 +415,11 @@ fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_mot
     let mut biome_frame_hashes = HashSet::new();
 
     for biome_id in common::SHIPPED_BIOME_IDS {
-        let theme = reg.resolve(DisplayMode::Fun, "slate-dark", biome_id, true);
+        let theme = reg.resolve(biome_id);
         let t = theme.tokens;
 
         let build = |now_ms: u64, reduce_motion: bool| {
-            let mut s = RenderScene::new(720, 500, 1.0, t.bg, "pixel-biome", DisplayMode::Fun);
+            let mut s = RenderScene::new(720, 500, 1.0, t.bg, "pixel-biome", ChromeStyle::Pixel);
             append_biome_backdrop(&mut s, biome_id, 720.0, 500.0, now_ms, reduce_motion);
             s.push_quad(SceneQuad::v16_frame(
                 "top", top_bar, t.panel, t.border, true,
@@ -521,13 +520,13 @@ fn palette_registry_matches_prototype_16_short_labels_tags_and_tokens() -> Resul
 
     for (id, short_label, full_label, tag) in expected_fun {
         let desc = reg
-            .get(PaletteKind::Fun, id)
+            .get(id)
             .ok_or_else(|| format!("missing fun biome {id}"))?;
         assert_eq!(desc.short_label, short_label, "short_label for {id}");
         assert_eq!(desc.label, full_label, "label for {id}");
         assert_eq!(desc.tag, tag, "tag for {id}");
 
-        let resolved = reg.resolve(DisplayMode::Fun, "slate-dark", id, true);
+        let resolved = reg.resolve(id);
         assert_eq!(resolved.short_label, short_label);
     }
 
@@ -540,14 +539,14 @@ fn palette_registry_matches_prototype_16_short_labels_tags_and_tokens() -> Resul
 
     for (id, label, tag) in expected_boring {
         let desc = reg
-            .get(PaletteKind::Boring, id)
+            .get(id)
             .ok_or_else(|| format!("missing boring palette {id}"))?;
         assert_eq!(desc.label, label, "label for {id}");
         assert_eq!(desc.tag, tag, "tag for {id}");
     }
 
     let paper = reg
-        .get(PaletteKind::Boring, "paper-light")
+        .get("paper-light")
         .ok_or("missing paper-light")?;
     assert_eq!(paper.tokens.bg, ColorRgba::rgb(0xf3, 0xf4, 0xf6));
     assert_eq!(paper.tokens.panel, ColorRgba::rgb(0xff, 0xff, 0xff));
@@ -620,7 +619,7 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
         1.0,
         ColorRgba::rgb(20, 16, 13),
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     catalog.push_buddy_composite(
         &mut scene,
@@ -718,7 +717,7 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
         1.0,
         ColorRgba::rgb(10, 10, 10),
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let hallway_rect = Rect::new(10.0, 10.0, 300.0, 44.0);
     append_helper_hallway_scene(&mut hallway_scene, "ancient-temple", hallway_rect, 0, true);
@@ -741,7 +740,7 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
         1.0,
         ColorRgba::rgb(0, 0, 0),
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     extreme.push_quad(
         SceneQuad::new(
@@ -791,7 +790,7 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         append_biome_frame_texture(&mut s, biome_id, Rect::new(0.0, 0.0, 100.0, 100.0), Z_PANEL);
         assert!(

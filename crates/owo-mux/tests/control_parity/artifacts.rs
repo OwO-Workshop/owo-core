@@ -134,7 +134,6 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(cwd.to_owned()),
     )?
     .with_owo_home(root.to_owned());
@@ -389,7 +388,6 @@ fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(dir_a.clone()),
     )?
     .with_owo_home(root.to_owned());
@@ -567,7 +565,6 @@ pub(super) fn artifact_list_retries_after_ptyd_reconnect() -> Result {
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(root.clone()),
         )?
         .with_owo_home(root.clone()),

@@ -219,7 +219,6 @@ fn exercise_service_entry(entry: Entry, root: &Path) -> Result<(Value, Option<(V
                     MuxUptimeClock::new(),
                     MetalOffscreenTarget::new()?,
                     MockAudioBackend::new(),
-                    false,
                     Some(root.to_owned()),
                 )?
                 .with_owo_home(root.to_owned()),
@@ -526,7 +525,6 @@ pub(super) fn buddy_ask_parity() -> Result {
                     MuxUptimeClock::new(),
                     MetalOffscreenTarget::new()?,
                     MockAudioBackend::new(),
-                    true,
                     Some(root.to_owned()),
                 )?
                 .with_owo_home(root.to_owned()),
@@ -551,7 +549,6 @@ pub(super) fn buddy_ask_parity() -> Result {
                 {
                     let mut rt = mux.lock().map_err(|_| "mux lock")?;
                     rt.apply_config_map(&serde_json::from_value(json!({
-                        "display.mode": "fun",
                         "buddy.enabled": true,
                         "helper.agent": "buddy"
                     }))?)?;
@@ -627,7 +624,6 @@ fn exercise_double_k_tile_entry(entry: Entry, root: &Path) -> Result<Value> {
                         MuxUptimeClock::new(),
                         MetalOffscreenTarget::new()?,
                         MockAudioBackend::new(),
-                        true,
                         Some(root.to_owned()),
                     )?
                     .with_owo_home(root.to_owned()),
@@ -643,7 +639,6 @@ fn exercise_double_k_tile_entry(entry: Entry, root: &Path) -> Result<Value> {
                     {
                         let mut rt = mux.lock().map_err(|_| "mux lock")?;
                         rt.apply_config_map(&serde_json::from_value(json!({
-                            "display.mode": "fun",
                             "buddy.enabled": true,
                             "helper.agent": "buddy"
                         }))?)?;

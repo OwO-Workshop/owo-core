@@ -20,7 +20,7 @@ use owo_mux::render_target::{
     Z_PANEL,
 };
 use owo_mux::shell::BoringShell;
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use serde_json::{Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -29,8 +29,7 @@ fn build_fun_ancient_temple_2880x1800_scene(
     now_ms: u64,
 ) -> Result<RenderScene, Box<dyn std::error::Error>> {
     let mut shell = BoringShell::new();
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let cap_state = HeadlessCaptureState {
         biome: Some("ancient-temple".into()),
         ..Default::default()
@@ -51,8 +50,7 @@ fn build_fun_ancient_temple_2880x1800_scene(
 
 fn build_boring_2880x1800_scene(now_ms: u64) -> Result<RenderScene, Box<dyn std::error::Error>> {
     let mut shell = BoringShell::new();
-    shell.set_buddy_installed(false);
-    shell.set_display_mode(DisplayMode::Boring);
+    let _ = shell.select_biome("slate-dark");
     let (scene, _rects) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, now_ms)?;
     Ok(scene)
@@ -82,7 +80,7 @@ fn color_close(a: ColorRgba, b: ColorRgba, tol: u8) -> bool {
 fn metal_renderer_renders_all_four_primitives_with_crisp_fidelity() -> TestResult {
     let mut gpu = MetalSceneRenderer::new()?;
     let bg = ColorRgba::rgb(14, 16, 22);
-    let mut scene = RenderScene::new(360, 220, 1.0, bg, "ancient-temple", DisplayMode::Fun);
+    let mut scene = RenderScene::new(360, 220, 1.0, bg, "ancient-temple", ChromeStyle::Pixel);
 
     // 1. Analytical radial glow at Z_BACKDROP
     scene.push_glow(SceneGlow::new(
@@ -460,7 +458,7 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
             scale,
             ColorRgba::rgb(18, 20, 26),
             "ancient-temple",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         scene.push_quad(SceneQuad::v16_frame(
             "panel",
@@ -489,7 +487,7 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
             1.0,
             ColorRgba::rgb(10, 12, 16),
             "slate-dark",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         for row in 0..100u32 {
             let id = batch * 100 + row;
@@ -528,7 +526,7 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
             1.0,
             ColorRgba::rgb(10, 12, 16),
             "slate-dark",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         scene.push_text(SceneText::new(
             format!("sz{size_step}"),
@@ -564,7 +562,7 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
         1.0,
         ColorRgba::rgb(10, 12, 16),
         "slate-dark",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let wide_w = 520u32;
     let wide_h = 4u32;
@@ -698,7 +696,7 @@ fn metal_renderer_dynamic_ui_readouts_reuse_glyphs_with_zero_resets_and_aligned_
 
     // Warm up with one dynamic HUD frame covering Left, Center, and Right alignment.
     let build_hud_scene = |tick: u32| {
-        let mut scene = RenderScene::new(360, 120, 2.0, bg, "slate-dark", DisplayMode::Boring);
+        let mut scene = RenderScene::new(360, 120, 2.0, bg, "slate-dark", ChromeStyle::Minimal);
         scene.push_text(SceneText::new(
             "left-fps",
             Rect::new(12.0, 12.0, 140.0, 20.0),
@@ -913,7 +911,7 @@ fn metal_renderer_zero_stalls_over_2500_unicode_cjk_emoji_and_ring_buffers() -> 
         .filter_map(char::from_u32)
         .collect();
     for frame_idx in 0..33usize {
-        let mut scene = RenderScene::new(1400, 96, 2.0, bg, "clean-studio", DisplayMode::Boring);
+        let mut scene = RenderScene::new(1400, 96, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
         let mut cjk_line = String::with_capacity(80 * 3);
         for _ in 0..80 {
             if let Some(ch) = char::from_u32(cjk_cp) {
@@ -988,7 +986,7 @@ fn metal_renderer_zero_stalls_over_2500_unicode_cjk_emoji_and_ring_buffers() -> 
     );
 
     // 3. Final mixed verification scene after heavy eviction: ASCII + CJK + Emoji + Curly underline.
-    let mut final_scene = RenderScene::new(420, 80, 2.0, bg, "clean-studio", DisplayMode::Boring);
+    let mut final_scene = RenderScene::new(420, 80, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
     final_scene.push_text(SceneText::cell_grid(
         "post_stress",
         Rect::new(12.0, 16.0, 396.0, 22.0),
@@ -1041,7 +1039,7 @@ fn gamma_corrected_text_blending_boosts_dark_mode_and_preserves_metal_cpu_parity
         ("dark", ColorRgba::rgb(13, 17, 23), ColorRgba::rgb(230, 237, 243)),
         ("light", ColorRgba::rgb(248, 250, 252), ColorRgba::rgb(15, 23, 42)),
     ] {
-        let mut scene = RenderScene::new(360, 72, 2.0, bg, "clean-studio", DisplayMode::Boring);
+        let mut scene = RenderScene::new(360, 72, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
         scene.push_text(SceneText::cell_grid(
             "gamma_sample",
             Rect::new(16.0, 16.0, 328.0, 21.0),
@@ -1067,8 +1065,7 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
     use owo_mux::render_target::wcag_contrast_ratio;
 
     let mut shell = BoringShell::new();
-    shell.set_buddy_installed(false);
-    shell.set_display_mode(DisplayMode::Boring);
+    let _ = shell.select_biome("slate-dark");
     // Focus terminal viewport and enable DEC ?12h blinking cursor.
     shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?12hhello world");
     assert!(
@@ -1262,7 +1259,7 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
     use owo_mux::render_target::{RenderedFrame, Z_CHROME_ORNAMENT, Z_MODAL_SCRIM};
     use owo_mux::terminal_pane::PtyStreamTerminal;
 
-    let theme = PaletteRegistry::new().resolve(DisplayMode::Boring, "slate-dark", "", false);
+    let theme = PaletteRegistry::new().resolve("slate-dark");
     let pane_rect = Rect::new(0.0, 0.0, 640.0, 320.0);
     let mut term = PtyStreamTerminal::new("kitty-354", 64, 12)?;
     term.screen_mut().feed_bytes(b"\x1b[2J\x1b[H\x1b[?25l");
@@ -1359,7 +1356,7 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
             2.0,
             theme.tokens.bg,
             "clean-studio",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         let mut hits = Vec::new();
         t.append_terminal_scene_with_focus(pane_rect, &theme, true, &mut scene, &mut hits);
@@ -1739,7 +1736,7 @@ fn kitty_graphics_lru_eviction_enforces_64mib_budget_and_reclaims_cleanly() -> T
             chunk[2] = ((i >> 8) & 0xff) as u8;
             chunk[3] = 255;
         }
-        let mut scene = RenderScene::new(256, 256, 1.0, bg, "clean-studio", DisplayMode::Boring);
+        let mut scene = RenderScene::new(256, 256, 1.0, bg, "clean-studio", ChromeStyle::Minimal);
         scene.push_sprite(
             SceneSprite::new(
                 format!("big_kitty_{idx}"),

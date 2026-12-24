@@ -15,12 +15,12 @@ use owo_mux::headless::{
     DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use owo_mux::mux_skin::MuxSkin;
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::render_target::{ColorRgba, RenderScene, SceneQuad};
 use owo_mux::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SpriteDrawCall,
 };
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 
 fn build_test_sheet(
     key: &str,
@@ -130,7 +130,7 @@ fn run_bench(iterations: usize) -> Result<(), String> {
         let decoded = ShmSlotFrame::decode_shm_bytes(&encoded_shm).map_err(|e| e.to_string())?;
         rendered_quads = rendered_quads.wrapping_add(decoded.quads.len());
         if let Some(desc) = canvas
-            .render(i as u64, DisplayMode::Fun)
+            .render(i as u64, true)
             .map_err(|e| e.to_string())?
         {
             rendered_quads = rendered_quads.wrapping_add(desc.quads.len());
@@ -143,20 +143,14 @@ fn run_bench(iterations: usize) -> Result<(), String> {
 
     // 3. MuxSkin token application throughput
     let reg = PaletteRegistry::new();
-    let skin = MuxSkin::from_registry(
-        &reg,
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        "ancient-temple",
-        true,
-    );
+    let skin = MuxSkin::from_registry(&reg, DEFAULT_BIOME);
     let mut scene = RenderScene {
         logical_width: 1440,
         logical_height: 900,
         scale: 2.0,
         clear_color: ColorRgba::rgb(0, 0, 0),
         skin: DEFAULT_BORING_SKIN.into(),
-        display_mode: DisplayMode::Boring,
+        chrome_style: ChromeStyle::Minimal,
         frame_time_ms: 0,
         anim_seed: 0,
         terminal_font_family: None,

@@ -70,7 +70,6 @@ fn mux_auth_popover_clicks_enqueue_real_auth_rpcs_and_apply_authd_responses(
         ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
     )?;
 
     // Seed live `auth.list` response from `owo-authd`.
@@ -444,7 +443,6 @@ fn live_owod_mux_loop_dispatches_auth_switch_and_confirm_and_hydrates_topbar(
         ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(dir.0.clone()),
     )?));
     let mux_stop = Arc::new(AtomicBool::new(false));

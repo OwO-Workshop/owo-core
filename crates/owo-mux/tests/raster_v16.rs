@@ -12,14 +12,14 @@ use std::time::Instant;
 use owo_ctl::LayoutRect;
 use owo_mux::atlas_cache::{decode_png_rgba, AtlasError, AtlasSpriteSheet};
 use owo_mux::mux_skin::MuxSkin;
-use owo_mux::palette::{PaletteKind, PaletteRegistry};
+use owo_mux::palette::{PaletteRegistry};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign,
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::slot_canvas::{AmbientSlotDescriptor, SlotCanvas, SpriteDrawCall};
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -29,7 +29,7 @@ fn raster_coretext_renders_non_blank_clipped_0xproto_glyphs_and_alignment() -> T
     let bg = ColorRgba::rgb(12, 14, 19);
     let fg = ColorRgba::rgb(246, 238, 220);
 
-    let mut scene = RenderScene::new(240, 80, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    let mut scene = RenderScene::new(240, 80, 1.0, bg, "pixel-biome", ChromeStyle::Pixel);
     scene.push_text(SceneText {
         id: "left_title".into(),
         x: 10.0,
@@ -155,7 +155,7 @@ fn raster_sprite_nearest_neighbor_and_flip_x() -> TestResult {
         transparent.a,
     ]);
 
-    let mut scene = RenderScene::new(32, 16, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    let mut scene = RenderScene::new(32, 16, 1.0, bg, "pixel-biome", ChromeStyle::Pixel);
     scene.push_sprite(SceneSprite {
         id: "normal".into(),
         x: 2.0,
@@ -207,7 +207,7 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
     let fill = ColorRgba::rgb(40, 80, 120);
     let border = ColorRgba::rgb(255, 200, 0);
 
-    let mut scene = RenderScene::new(64, 64, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    let mut scene = RenderScene::new(64, 64, 1.0, bg, "pixel-biome", ChromeStyle::Pixel);
     scene.push_quad(
         SceneQuad::new("card", "panel", 10.0, 10.0, 20.0, 20.0, fill)
             .with_border(border, 2.0)
@@ -231,7 +231,7 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
     // Outside shadow (35, 35) remains bg.
     assert_eq!(frame.pixel_at(35, 35), Some(bg));
 
-    let mut glow_scene = RenderScene::new(32, 32, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    let mut glow_scene = RenderScene::new(32, 32, 1.0, bg, "pixel-biome", ChromeStyle::Pixel);
     glow_scene.push_quad(
         SceneQuad::new(
             "glow",
@@ -251,7 +251,7 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
     assert!(blended.g > bg.g && blended.g < 160);
 
     // Extreme finite coordinates fail closed without integer or float overflow.
-    let mut extreme_scene = RenderScene::new(32, 32, 2.0, bg, "pixel-biome", DisplayMode::Fun);
+    let mut extreme_scene = RenderScene::new(32, 32, 2.0, bg, "pixel-biome", ChromeStyle::Pixel);
     extreme_scene.push_sprite(SceneSprite {
         id: "extreme_sprite".into(),
         x: -1e19,
@@ -281,9 +281,9 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
     let _ = target.render_frame(&extreme_scene)?;
 
     // MuxSkin recolors semantic "glow" quads.
-    let reg = PaletteRegistry::new();
-    let skin = MuxSkin::from_registry(&reg, DisplayMode::Fun, "slate-dark", "cyber-arcade", true);
-    let mut skin_scene = RenderScene::new(32, 32, 1.0, bg, "clean-studio", DisplayMode::Boring);
+    let reg = common::registry_with_shipped_biomes();
+    let skin = MuxSkin::from_registry(&reg, "cyber-arcade");
+    let mut skin_scene = RenderScene::new(32, 32, 1.0, bg, "clean-studio", ChromeStyle::Minimal);
     skin_scene.push_quad(SceneQuad::new(
         "glow_strip",
         "glow",
@@ -303,7 +303,7 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
 fn raster_full_1440x900_2x_frame_renders_under_50ms_debug() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "cyber-arcade", true);
+    let theme = reg.resolve("cyber-arcade");
     let t = theme.tokens;
 
     let mut scene = RenderScene::new(
@@ -312,7 +312,7 @@ fn raster_full_1440x900_2x_frame_renders_under_50ms_debug() -> TestResult {
         2.0,
         t.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     scene.push_quad(
         SceneQuad::new("top_bar", "chrome", 0.0, 0.0, 1440.0, 40.0, t.panel)
@@ -454,7 +454,7 @@ fn palette_tokens_match_exact_variant_16_biomes_and_chrome() -> TestResult {
 
     for (id, ok, warn, idle, border_px) in fun_checks {
         let desc = reg
-            .get(PaletteKind::Fun, id)
+            .get(id)
             .ok_or_else(|| format!("missing Fun biome {id}"))?;
         assert_eq!(desc.tokens.ok, ok, "{id}.ok");
         assert_eq!(desc.tokens.warn, warn, "{id}.warn");
@@ -468,7 +468,7 @@ fn palette_tokens_match_exact_variant_16_biomes_and_chrome() -> TestResult {
 
     for id in ["slate-dark", "graphite", "paper-light", "nord-clean"] {
         let desc = reg
-            .get(PaletteKind::Boring, id)
+            .get(id)
             .ok_or_else(|| format!("missing Boring palette {id}"))?;
         assert_eq!(desc.tokens.border_px, 1.0, "{id}.border_px");
         assert_eq!(desc.tokens.shadow_dx, 0.0, "{id}.shadow_dx");
@@ -703,7 +703,7 @@ fn slot_canvas_emits_scene_sprite_when_atlas_exists_and_fallback_when_missing() 
     })?;
 
     let desc = canvas
-        .render(100, DisplayMode::Fun)?
+        .render(100, true)?
         .ok_or("expected Fun SlotDescriptor")?;
     assert_eq!(desc.sprites.len(), 1);
     assert_eq!(desc.sprites[0].id, "present");
@@ -722,8 +722,7 @@ fn build_fun_ancient_temple_2880x1800_scene(
 ) -> Result<RenderScene, Box<dyn std::error::Error>> {
     let mut shell = owo_mux::shell::BoringShell::new();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let cap_state = owo_mux::headless::HeadlessCaptureState {
         biome: Some("ancient-temple".into()),
         ..Default::default()
@@ -797,7 +796,7 @@ fn raster_caches_enforce_hard_lru_entry_and_byte_bounds() -> TestResult {
     let fg = ColorRgba::rgb(240, 230, 210);
 
     // Push > 1024 distinct text strings to prove LRU eviction enforces hard caps.
-    let mut scene = RenderScene::new(320, 64, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    let mut scene = RenderScene::new(320, 64, 1.0, bg, "pixel-biome", ChromeStyle::Pixel);
     for i in 0..1_100u32 {
         scene.texts.clear();
         scene.push_text(SceneText {

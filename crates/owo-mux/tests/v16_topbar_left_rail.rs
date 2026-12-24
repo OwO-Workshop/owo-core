@@ -16,7 +16,7 @@ use owo_mux::render_target::{
 };
 use owo_mux::shell::BoringShell;
 use owo_mux::top_bar::{AuthFocusItem, AuthProviderStatus, AuthProviderSummary, TopBarState};
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use serde_json::{json, Map};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -72,16 +72,17 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
     let mut top_bar = TopBarState::default_boring();
+    top_bar.sync_biomes(&reg);
 
     // Test Fun mode (ancient-temple): 46px height, 2px border, 4x4 pixel shadow.
-    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let fun_theme = reg.resolve("ancient-temple");
     let mut fun_scene = RenderScene::new(
         1024,
         80,
         2.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut fun_hits = Vec::new();
     top_bar.append_top_bar_scene(
@@ -171,7 +172,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     assert!(fun_scene.texts.iter().any(|t| t.text == "Auth"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "5/6"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "!"));
-    assert!(fun_scene.texts.iter().any(|t| t.text == "Temple (1/10)"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "Temple (5/14)"));
 
     let fun_frame = target.render_frame(&fun_scene)?;
     let _ = save_and_roundtrip_png("topbar_fun", &fun_frame)?;
@@ -211,14 +212,14 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
         AuthProviderStatus::NeedsLogin
     );
 
-    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", true);
+    let boring_theme = reg.resolve("slate-dark");
     let mut boring_scene = RenderScene::new(
         1024,
         80,
         2.0,
         boring_theme.tokens.bg,
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut boring_hits = Vec::new();
     top_bar.append_top_bar_scene(
@@ -239,7 +240,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     assert!(boring_bar.outer_outline_color.is_none());
     assert!(boring_scene.texts.iter().any(|t| t.text == "×"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "5/6"));
-    assert!(boring_scene.texts.iter().any(|t| t.text == "Slate Dark"));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "Slate Dark (1/14)"));
     assert!(boring_scene
         .quads
         .iter()
@@ -273,7 +274,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
         1.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut narrow_hits = Vec::new();
     top_bar.append_top_bar_scene(
@@ -307,7 +308,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
 fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
-    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "cyber-arcade", true);
+    let fun_theme = reg.resolve("cyber-arcade");
 
     let mut top_bar = TopBarState::default_boring();
     // Default seeded fleet: 6 enabled providers (GH, AWS expiring 14m, TS, AGY, Claude, Codex).
@@ -320,14 +321,14 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     );
 
     // Render default 6-provider Fleet Auth popover matching 15-popover-auth.png on Z_POPOVER.
-    let temple_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let temple_theme = reg.resolve("ancient-temple");
     let mut default_auth_scene = RenderScene::new(
         900,
         600,
         2.0,
         temple_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut default_auth_hits = Vec::new();
     top_bar.append_popover_scene(
@@ -431,7 +432,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         2.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut auth_hits = Vec::new();
     top_bar.append_popover_scene(
@@ -509,7 +510,8 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         "auth popover must render crisp 0xProto text"
     );
 
-    // Now test Biome popover (374px wide, 2-col x 5-row grid, LIVING PIXEL BIOMES / 10 SKINS, PxIcon::Biome*).
+    // Now test unified Biome popover (374px wide, 2-col x 7-row grid, 4 MINIMAL + 10 PIXEL).
+    top_bar.sync_biomes(&reg);
     top_bar.toggle_palette_popover();
     let mut biome_scene = RenderScene::new(
         900,
@@ -517,7 +519,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         2.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut biome_hits = Vec::new();
     top_bar.append_popover_scene(
@@ -542,19 +544,34 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     assert!(biome_scene.quads.iter().all(|q| q.z_layer == Z_POPOVER));
     assert!(biome_scene.texts.iter().all(|t| t.z_layer == Z_POPOVER));
     assert!(biome_scene.sprites.iter().all(|s| s.z_layer == Z_POPOVER));
+    assert!(biome_scene.texts.iter().any(|t| t.text == "BIOMES"));
     assert!(biome_scene
         .texts
         .iter()
-        .any(|t| t.text == "LIVING PIXEL BIOMES"));
-    assert!(biome_scene.texts.iter().any(|t| t.text == "10 SKINS"));
+        .any(|t| t.text == "4 MINIMAL · 10 PIXEL"));
     let biome_opts: Vec<&LayoutRect> = biome_hits
         .iter()
         .filter(|r| r.id.starts_with("palette_opt_"))
         .collect();
-    assert_eq!(biome_opts.len(), 10);
-    // 2 columns x 5 rows: card 0 and card 1 share y, card 2 is on next row.
+    assert_eq!(biome_opts.len(), 14);
+    // 2 columns x 7 rows: card 0 and card 1 share y, card 2 is on next row.
     assert!((biome_opts[0].y - biome_opts[1].y).abs() < f64::EPSILON);
     assert!(biome_opts[2].y > biome_opts[0].y);
+    for (id, full) in [
+        ("slate-dark", "Slate Dark"),
+        ("graphite", "Graphite"),
+        ("paper-light", "Paper Light"),
+        ("nord-clean", "Nord Clean"),
+    ] {
+        assert!(
+            biome_opts.iter().any(|r| r.id == format!("palette_opt_{id}")),
+            "missing minimal biome card {id}"
+        );
+        assert!(
+            biome_scene.texts.iter().any(|t| t.text == full),
+            "missing minimal biome label {full}"
+        );
+    }
     // Every biome card emits its real 12x12 PxIcon::Biome* sprite + full label + exact tag.
     for (id, full, tag) in [
         ("ancient-temple", "Ancient Temple", "TORCH + MOSS"),
@@ -581,26 +598,31 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
             "missing full biome name {full}"
         );
         assert!(
-            biome_scene.texts.iter().any(|t| t.text == tag),
-            "missing uppercase biome tag {tag}"
+            biome_scene
+                .texts
+                .iter()
+                .any(|t| t.text == format!("PIXEL · {tag}")),
+            "missing uppercase biome tag PIXEL · {tag}"
         );
     }
 
     let biome_frame = target.render_frame(&biome_scene)?;
     let _ = save_and_roundtrip_png("biome_popover", &biome_frame)?;
 
-    // Boring palette popover ("CORPORATE PALETTES" / "CLEAN-STUDIO", 2x2 grid of 4 palettes with swatches).
-    let boring_theme = reg.resolve(DisplayMode::Boring, "nord-clean", "cyber-arcade", true);
+    // Minimal-only TopBar popover (without pixel packs loaded): 2x2 grid of 4 minimal biomes with swatches.
+    let mut minimal_top_bar = TopBarState::default_boring();
+    minimal_top_bar.toggle_palette_popover();
+    let boring_theme = reg.resolve("nord-clean");
     let mut boring_pop_scene = RenderScene::new(
         900,
         600,
         2.0,
         boring_theme.tokens.bg,
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut boring_pop_hits = Vec::new();
-    top_bar.append_popover_scene(
+    minimal_top_bar.append_popover_scene(
         0.0,
         46.0,
         900.0,
@@ -609,18 +631,15 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         &mut boring_pop_scene,
         &mut boring_pop_hits,
     );
+    assert!(boring_pop_scene.texts.iter().any(|t| t.text == "BIOMES"));
     assert!(boring_pop_scene
         .texts
         .iter()
-        .any(|t| t.text == "CORPORATE PALETTES"));
+        .any(|t| t.text == "4 MINIMAL · 0 PIXEL"));
     assert!(boring_pop_scene
         .texts
         .iter()
-        .any(|t| t.text == "CLEAN-STUDIO"));
-    assert!(boring_pop_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "NEUTRAL MONO"));
+        .any(|t| t.text == "MINIMAL · NEUTRAL MONO"));
     assert!(boring_pop_scene.sprites.is_empty());
     let boring_opts: Vec<&LayoutRect> = boring_pop_hits
         .iter()
@@ -646,7 +665,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         1.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut tight_pop_hits = Vec::new();
     top_bar.append_popover_scene(
@@ -685,8 +704,8 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
 #[test]
 fn ticket_139_empty_auth_pill_is_neutral_not_green_ok() -> TestResult {
     let reg = common::registry_with_shipped_biomes();
-    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", true);
-    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let boring_theme = reg.resolve("slate-dark");
+    let fun_theme = reg.resolve("ancient-temple");
 
     let mut disabled_demo = TopBarState::default_boring();
     for prov in &mut disabled_demo.auth_providers {
@@ -713,7 +732,7 @@ fn ticket_139_empty_auth_pill_is_neutral_not_green_ok() -> TestResult {
             );
 
             let mut scene =
-                RenderScene::new(1024, 80, 2.0, theme.tokens.bg, "clean-studio", theme.mode);
+                RenderScene::new(1024, 80, 2.0, theme.tokens.bg, "clean-studio", theme.chrome_style);
             let mut hits = Vec::new();
             top_bar.append_top_bar_scene(0.0, 0.0, 1024.0, 46.0, theme, &mut scene, &mut hits);
 

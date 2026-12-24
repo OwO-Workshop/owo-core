@@ -16,7 +16,7 @@ use std::sync::Arc;
 use owo_ctl::{CtlError, LayoutRect, MAX_STATE_PAYLOAD_BYTES, ShmRegion};
 use serde::{Deserialize, Serialize};
 
-use crate::DisplayMode;
+use crate::ChromeStyle;
 use crate::atlas_cache::{AtlasCache, PackRevSyncReport};
 use crate::mux_skin::ORNAMENT_PASSTHROUGH_KIND;
 use crate::render_target::{
@@ -500,13 +500,13 @@ impl SlotCanvas {
     /// Builds a [`SlotDescriptor`] clamped strictly inside `self.bounds`, emitting [`SceneSprite`]
     /// frames when cached in [`AtlasCache`] or falling back to [`SceneQuad`] tints when absent.
     ///
-    /// Returns `Ok(None)` immediately in [`DisplayMode::Boring`] (zero Fun rendering).
+    /// Returns `Ok(None)` immediately when `!habitat_active` (zero habitat SHM rendering).
     pub fn render(
         &mut self,
         _now_ms: u64,
-        display_mode: DisplayMode,
+        habitat_active: bool,
     ) -> Result<Option<SlotDescriptor>, SlotCanvasError> {
-        if display_mode == DisplayMode::Boring {
+        if !habitat_active {
             return Ok(None);
         }
         let _ = self.poll_shm()?;
@@ -596,7 +596,7 @@ impl SlotCanvas {
             slot_id: slot_id.clone(),
             bounds: bounds.clone(),
             pack_rev,
-            display_mode,
+            chrome_style: ChromeStyle::Pixel,
             frame_seq,
             quads: scene_quads,
             sprites: scene_sprites,
@@ -612,9 +612,9 @@ impl MuxSlotBridge for SlotCanvas {
     fn sync_frame(
         &mut self,
         now_ms: u64,
-        display_mode: DisplayMode,
+        habitat_active: bool,
     ) -> Result<Option<SlotDescriptor>, RenderError> {
-        self.render(now_ms, display_mode)
+        self.render(now_ms, habitat_active)
             .map_err(|err| RenderError::CommandExecution(err.to_string()))
     }
 

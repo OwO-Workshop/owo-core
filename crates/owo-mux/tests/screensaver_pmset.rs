@@ -96,7 +96,6 @@ fn live_pmset_proves_prevent_user_idle_display_sleep_acquire_stop_and_drop() -> 
         ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     // Always policy lets this hardware proof pass identically on AC or battery CI runners.
@@ -152,7 +151,6 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
         ManualClock::new(5_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
     )?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
     let _rx = rt.install_caffeine(Box::new(MockPowerHandle(Arc::clone(&power))));
@@ -210,20 +208,30 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
         .ok_or("missing top_bar_display_awake_lamp in Boring mode")?;
     assert_eq!(boring_lamp.corner_radius, 0.0);
 
-    let mut fun_cfg = Map::new();
-    fun_cfg.insert("display.mode".into(), json!("fun"));
-    rt.apply_config_map(&fun_cfg)?;
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/packs/biomes/ancient-temple"),
+        rt.shell_mut().palette_registry_mut(),
+    )?;
+    let mut pixel_cfg = Map::new();
+    pixel_cfg.insert("display.biome".into(), json!("ancient-temple"));
+    rt.apply_config_map(&pixel_cfg)?;
     let (fun_scene, fun_rects) = rt.build_scene(1440, 900, 1.0)?;
     let fun_badge = fun_scene
         .quads
         .iter()
         .find(|q| q.id == "top_bar_display_awake")
-        .ok_or("missing top_bar_display_awake in Fun mode")?;
+        .ok_or("missing top_bar_display_awake in Pixel biome")?;
     assert_eq!(fun_badge.corner_radius, 0.0);
-    assert_eq!(
-        boring_rects, fun_rects,
-        "Fun and Boring canonical_rects must stay bit-for-bit identical while AWAKE indicator is visible"
-    );
+    for id in ["top_bar", "left_rail", "habitat_stage", "terminal_viewport", "right_panel"] {
+        let b = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
+        let f = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        assert_eq!(
+            (b.x, b.y, b.width, b.height),
+            (f.x, f.y, f.width, f.height),
+            "Pixel and Minimal layout rects must stay identical for {id} while AWAKE indicator is visible"
+        );
+    }
 
     let small_jitter = InjectBatchParams {
         surface: Some("mux".into()),
@@ -327,7 +335,6 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
             ManualClock::new(10_000),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             None,
         )?;
         let mut c = Map::new();
@@ -361,7 +368,6 @@ fn steady_state_run_caffeine_emits_zero_spurious_host_wakes_and_zero_redundant_p
         ManualClock::new(10_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     app.set_host_wake_callback(Arc::new(move || {

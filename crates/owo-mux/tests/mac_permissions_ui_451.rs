@@ -361,7 +361,6 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
         ManualClock::new(10_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::default(),
-        false,
     )?;
     rt.apply_state_delta(Some("hw"), "permissions", false, hw_payload.as_object());
     rt.apply_state_delta(Some("speak"), "permissions", false, speak_payload.as_object());
@@ -545,7 +544,6 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
             ManualClock::new(20_000),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::default(),
-            false,
             Some(root.clone()),
         )?;
         rt.set_permission_url_opener(Arc::new(move |url| {
@@ -732,7 +730,6 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
             ManualClock::new(30_000),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::default(),
-            false,
             Some(root.clone()),
         )?;
         rt.set_permission_url_opener(Arc::new(move |url| {

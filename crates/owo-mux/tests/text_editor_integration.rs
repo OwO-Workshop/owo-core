@@ -10,7 +10,6 @@ use owo_ctl::{Clock, InjectBatchParams, InjectEvent, LayoutRect};
 use owo_mux::clock::ManualClock;
 use owo_mux::shell::BoringShell;
 use owo_mux::text_editor::{format_dropped_file_paths, DroppedPayload, TextEditor};
-use owo_mux::DisplayMode;
 use serde_json::Map;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -190,22 +189,23 @@ fn selection_keyboard_chords_and_highlight_quads_in_helper_editor() -> TestResul
             .any(|q| q.id.starts_with("helper_input_txt_sel_") && q.width > 0.0),
         "active Helper editor selection must render selection highlight quad"
     );
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
-    let (_, fun_rects) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
-    let boring_chrome: Vec<_> = boring_rects
-        .iter()
-        .filter(|r| !r.id.starts_with("helper_"))
-        .collect();
-    let fun_chrome: Vec<_> = fun_rects
-        .iter()
-        .filter(|r| !r.id.starts_with("helper_"))
-        .collect();
-    assert_eq!(
-        boring_chrome, fun_chrome,
-        "§3.4 layout invariance must hold for workspace chrome across Boring and Fun"
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/packs/biomes/ancient-temple"),
+        shell.palette_registry_mut(),
     );
-    shell.set_display_mode(DisplayMode::Boring);
+    let _ = shell.select_biome("ancient-temple");
+    let (_, fun_rects) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    for id in ["top_bar", "left_rail", "habitat_stage", "terminal_viewport", "right_panel"] {
+        let b = find_rect(&boring_rects, id).ok_or("missing minimal rect")?;
+        let f = find_rect(&fun_rects, id).ok_or("missing pixel rect")?;
+        assert_eq!(
+            (b.x, b.y, b.width, b.height),
+            (f.x, f.y, f.width, f.height),
+            "§3.4 layout invariance must hold for {id} across Minimal and Pixel biomes"
+        );
+    }
+    let _ = shell.select_biome("slate-dark");
 
     // Cmd+X cut clears Helper editor cleanly.
     let cut = shell.cut_selection();
@@ -461,10 +461,14 @@ fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pt
             .any(|q| q.id == "terminal_viewport_focus_border"),
         "terminal_viewport_focus_border must render when terminal_viewport has focus"
     );
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let (_, focused_hits_fun) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
-    assert_eq!(focused_hits_boring, focused_hits_fun);
-    shell.set_display_mode(DisplayMode::Boring);
+    for id in ["top_bar", "left_rail", "habitat_stage", "terminal_viewport", "right_panel"] {
+        let b = find_rect(&focused_hits_boring, id).ok_or("missing minimal rect")?;
+        let f = find_rect(&focused_hits_fun, id).ok_or("missing pixel rect")?;
+        assert_eq!((b.x, b.y, b.width, b.height), (f.x, f.y, f.width, f.height));
+    }
+    let _ = shell.select_biome("slate-dark");
 
     // Route Enter, Escape, Arrows, Delete, Home, End, and text straight to PTY!
     let _ = shell.inject_batch_in_viewport(

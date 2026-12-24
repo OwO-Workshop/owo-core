@@ -40,7 +40,7 @@ use owo_mux::terminal_pane::{
     ProgramStatusKind, ProgramStatusState, ProgressState, Vt100Screen,
 };
 use owo_mux::terminal_vt::{FeedMode, GhosttyVt, VtEvent};
-use owo_mux::{DisplayMode, MonitorOverlay};
+use owo_mux::MonitorOverlay;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
@@ -159,7 +159,6 @@ fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() ->
         clock.clone(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
     )?;
     rt.set_pty_prompt_settle_ms(5_000);
     let sid = rt.shell().left_rail().active_session_id().to_owned();
@@ -283,10 +282,8 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
         clock.clone(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        true,
         Some(root.clone()),
     )?;
-    rt.shell_mut().set_display_mode(DisplayMode::Boring);
 
     // Hydrate one local `generic_shell` (running `pi`) and one remote `generic_shell`.
     let ptyd_sessions = json!({
@@ -691,7 +688,6 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
         clock,
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        true,
         Some(root.clone()),
     )?;
     let ptyd_sessions = json!({
@@ -938,7 +934,6 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 UptimeClock::new(),
                 SceneRasterTarget::new()?,
                 MockAudioBackend::new(),
-                true,
                 Some(root.clone()),
             )?
             .with_owo_home(root.clone()),
