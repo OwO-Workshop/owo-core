@@ -184,6 +184,7 @@ pub struct LivePtySessionMeta {
     pub child_pid: Option<u32>,
     pub command: Option<String>,
     pub agent_profile: Option<String>,
+    pub title_pinned: bool,
 }
 
 /// Projection of one `owo-ptyd` folder returned by `folder_list`.
@@ -4172,6 +4173,10 @@ pub fn map_ptyd_sessions(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let title_pinned = obj
+            .get("title_pinned")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         out.push(LivePtySessionMeta {
             session_id: session_id.to_owned(),
             title,
@@ -4185,6 +4190,7 @@ pub fn map_ptyd_sessions(
             child_pid,
             command,
             agent_profile,
+            title_pinned,
         });
     }
     out

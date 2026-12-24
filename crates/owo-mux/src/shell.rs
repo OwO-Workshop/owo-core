@@ -71,6 +71,10 @@ use crate::right_panel::{
     contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed, RightPanelState,
     RightPanelTab,
 };
+use crate::session_ledger::{
+    is_valid_session_id, CwdUpdate, ExplicitUsageOutcome, LayerBOutcome, LayerBProbe,
+    SessionLedger, TelemetryRejectReason,
+};
 pub use crate::session_presets::{
     CustomSessionPreset, SessionPresetError, SessionWorkspaceMode,
 };
@@ -1682,11 +1686,8 @@ pub struct BoringShell {
     local_hostname: String,
     home_dir: Option<PathBuf>,
     env_username: Option<String>,
-    pending_ptyd_pinned_ids: HashSet<String>,
     workspace_root_cwd: PathBuf,
-    session_cwds: HashMap<String, PathBuf>,
-    session_telemetry: HashMap<String, SessionTelemetry>,
-    session_vt_telemetry: HashMap<String, SessionVtTelemetry>,
+    session_ledger: SessionLedger,
     provider_quotas: HashMap<String, ProviderQuotaReading>,
     authoritative_quota_providers: HashSet<String>,
     last_tap: Option<(String, Vec<String>, u64)>,
@@ -1774,8 +1775,9 @@ impl BoringShell {
             ssd_pct: 0,
             link_offline: false,
         });
-        let mut session_cwds = HashMap::new();
-        session_cwds.insert(active_id.clone(), root_cwd.clone());
+        let mut session_ledger = SessionLedger::new();
+        let _ = session_ledger.mark_tracked(&active_id);
+        let _ = session_ledger.seed_cwd(&active_id, root_cwd.clone());
         let mut monitor_wire = MonitorWireState::new_live();
         monitor_wire.set_live_scm_info(Some(active_id), None, false);
 
@@ -1881,11 +1883,8 @@ impl BoringShell {
             local_hostname: host,
             home_dir,
             env_username: env_user,
-            pending_ptyd_pinned_ids: HashSet::new(),
             workspace_root_cwd: root_cwd,
-            session_cwds,
-            session_telemetry: HashMap::new(),
-            session_vt_telemetry: HashMap::new(),
+            session_ledger,
             provider_quotas: HashMap::new(),
             authoritative_quota_providers: HashSet::new(),
             last_tap: None,
@@ -1941,6 +1940,10 @@ impl BoringShell {
                 ssd_pct: 62,
                 link_offline: false,
             });
+        }
+        let mut session_ledger = SessionLedger::new();
+        for sess in left_rail.sessions() {
+            let _ = session_ledger.mark_tracked(&sess.id);
         }
         Self {
             palette_registry: PaletteRegistry::new(),
@@ -2044,11 +2047,8 @@ impl BoringShell {
             local_hostname: "mbp".to_owned(),
             home_dir: user_home_dir(),
             env_username: current_env_username(),
-            pending_ptyd_pinned_ids: HashSet::new(),
             workspace_root_cwd: PathBuf::from("."),
-            session_cwds: HashMap::new(),
-            session_telemetry: HashMap::new(),
-            session_vt_telemetry: HashMap::new(),
+            session_ledger,
             provider_quotas: HashMap::new(),
             authoritative_quota_providers: HashSet::new(),
             last_tap: None,
@@ -2081,21 +2081,63 @@ impl BoringShell {
         }
     }
 
+    /// Returns a read-only reference to the contested session CWD/telemetry [`SessionLedger`].
+    #[must_use]
+    pub const fn session_ledger(&self) -> &SessionLedger {
+        &self.session_ledger
+    }
+
+    pub(crate) fn session_ledger_mut(&mut self) -> &mut SessionLedger {
+        &mut self.session_ledger
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synced_pty_dims_for(&self, sid: &str) -> Option<(u16, u16)> {
+        self.synced_pty_dims.get(sid).copied()
+    }
+
+    pub(crate) fn ensure_ledger_tracked(&mut self, session_id: &str) {
+        if self.left_rail.sessions().iter().any(|s| s.id == session_id) {
+            let _ = self.session_ledger.mark_tracked(session_id);
+        }
+    }
+
+    fn cleanup_removed_session_state(&mut self, sid: &str) {
+        self.session_terminals.remove(sid);
+        self.synced_pty_dims.remove(sid);
+        self.session_ledger.remove(sid);
+    }
+
+    /// Rolls back an optimistic local session whose deferred preset creation failed, cleaning up
+    /// `left_rail`, `SessionLedger`, `synced_pty_dims`, and `session_terminals` atomically.
+    pub(crate) fn rollback_optimistic_session(&mut self, sid: &str) {
+        let was_active = self.left_rail.active_session_id() == sid;
+        if self.left_rail.delete_session(sid) {
+            self.cleanup_removed_session_state(sid);
+            if was_active {
+                self.terminal.detach_stream();
+            }
+            self.sync_terminal_session();
+            self.anim_dirty = true;
+        }
+    }
+
     /// Re-keys an optimistic local session ID to the authoritative `owo-ptyd` ID while
-    /// preserving active focus, cached terminal, and working directory.
+    /// preserving active focus, cached terminal, synced PTY dimensions, queued PTY actions,
+    /// and ledger CWD/telemetry (projecting any merged early explicit/VT telemetry immediately).
     pub fn rekey_session_id(&mut self, old_id: &str, new_id: &str) -> bool {
+        if !is_valid_session_id(old_id)
+            || !is_valid_session_id(new_id)
+            || old_id == new_id
+            || self.session_ledger.is_tracked(new_id)
+        {
+            return false;
+        }
         if !self.left_rail.rekey_session_id(old_id, new_id) {
             return false;
         }
-        if let Some(cwd) = self.session_cwds.remove(old_id) {
-            self.session_cwds.insert(new_id.to_owned(), cwd);
-        }
-        if let Some(tele) = self.session_telemetry.remove(old_id) {
-            self.session_telemetry.insert(new_id.to_owned(), tele);
-        }
-        if let Some(vt_tele) = self.session_vt_telemetry.remove(old_id) {
-            self.session_vt_telemetry.insert(new_id.to_owned(), vt_tele);
-        }
+        let _ = self.session_ledger.mark_tracked(old_id);
+        let _ = self.session_ledger.rekey(old_id, new_id);
         if let Some(mut term) = self.session_terminals.remove(old_id) {
             term.set_session_id(new_id);
             self.session_terminals.insert(new_id.to_owned(), term);
@@ -2105,6 +2147,31 @@ impl BoringShell {
         }
         if self.terminal.session_id() == old_id {
             self.terminal.set_session_id(new_id);
+        }
+        for action in &mut self.pending_pty_actions {
+            match action {
+                PtyShellAction::CreateSession { session_id, .. }
+                | PtyShellAction::RenameSession { session_id, .. }
+                | PtyShellAction::MoveSession { session_id, .. }
+                | PtyShellAction::SetSessionCwd { session_id, .. }
+                | PtyShellAction::ResizeSession { session_id, .. }
+                | PtyShellAction::ReconnectActive { session_id }
+                | PtyShellAction::CloseSession { session_id }
+                | PtyShellAction::SendInput { session_id, .. }
+                | PtyShellAction::FilePush { session_id, .. }
+                    if session_id == old_id =>
+                {
+                    *session_id = new_id.to_owned();
+                }
+                _ => {}
+            }
+        }
+        if self.session_ledger.has_explicit_telemetry(new_id) {
+            let _ = self.project_explicit_telemetry(new_id);
+        } else if self.session_ledger.vt_telemetry(new_id).is_some()
+            && self.left_rail.active_session_id() == new_id
+        {
+            self.sync_active_agent_telemetry();
         }
         true
     }
@@ -3858,10 +3925,7 @@ impl BoringShell {
         if self.left_rail.delete_session(sid) {
             self.hold_delete_triggered = true;
             self.anim_dirty = true;
-            self.session_terminals.remove(sid);
-            self.session_cwds.remove(sid);
-            self.session_telemetry.remove(sid);
-            self.session_vt_telemetry.remove(sid);
+            self.cleanup_removed_session_state(sid);
             if was_active {
                 self.terminal.detach_stream();
             }
@@ -5516,11 +5580,30 @@ impl BoringShell {
 
     /// Updates a session's live observed `ctx_pct` (`0..=100`) on both its terminal telemetry
     /// strip and its left-rail metadata, and synchronizes the active session's Monitor projection.
+    /// Ignored while explicit telemetry (`ptyd.telemetry`/`ptyd.usage`) owns `session_id`.
     pub fn set_session_ctx_pct(&mut self, session_id: &str, ctx_pct: u8) -> bool {
+        if self.session_ledger.has_explicit_telemetry(session_id) {
+            return false;
+        }
         let clamped = ctx_pct.min(100);
-        let mut changed = self
-            .left_rail
-            .set_session_ctx_pct(session_id, Some(clamped));
+        self.ensure_ledger_tracked(session_id);
+        let _ = self.session_ledger.set_fallback_ctx_pct(session_id, clamped);
+        self.project_session_ctx_pct(session_id, Some(clamped))
+    }
+
+    /// Clears a session's `ctx_pct` back to `None` (e.g. when returning to a plain shell).
+    /// Ignored while explicit telemetry (`ptyd.telemetry`/`ptyd.usage`) owns `session_id`.
+    pub fn clear_session_ctx_pct(&mut self, session_id: &str) -> bool {
+        if self.session_ledger.has_explicit_telemetry(session_id) {
+            return false;
+        }
+        let _ = self.session_ledger.clear_fallback_ctx_pct(session_id);
+        self.project_session_ctx_pct(session_id, None)
+    }
+
+    fn project_session_ctx_pct(&mut self, session_id: &str, ctx_pct: Option<u8>) -> bool {
+        let clamped = ctx_pct.map(|p| p.min(100));
+        let mut changed = self.left_rail.set_session_ctx_pct(session_id, clamped);
         let term = if self.terminal.session_id() == session_id {
             Some(&mut self.terminal)
         } else {
@@ -5528,8 +5611,8 @@ impl BoringShell {
         };
         if let Some(term) = term {
             let mut tele = *term.telemetry();
-            if tele.ctx_pct != Some(clamped) {
-                tele.ctx_pct = Some(clamped);
+            if tele.ctx_pct != clamped {
+                tele.ctx_pct = clamped;
                 term.set_telemetry(tele);
                 changed = true;
             }
@@ -5540,26 +5623,51 @@ impl BoringShell {
         changed
     }
 
-    /// Clears a session's `ctx_pct` back to `None` (e.g. when returning to a plain shell).
-    pub fn clear_session_ctx_pct(&mut self, session_id: &str) -> bool {
-        let mut changed = self.left_rail.set_session_ctx_pct(session_id, None);
-        let term = if self.terminal.session_id() == session_id {
-            Some(&mut self.terminal)
+    /// Records a Layer-A VT footer/OSC `ctx_pct` reading stamped at `now_ms`, updating
+    /// [`SessionLedger`] and projecting onto left-rail/terminal telemetry unless explicit
+    /// telemetry owns `session_id`.
+    pub(crate) fn record_layer_a_ctx(&mut self, session_id: &str, ctx_pct: u8, now_ms: u64) -> bool {
+        if self.session_ledger.has_explicit_telemetry(session_id) {
+            return false;
+        }
+        self.ensure_ledger_tracked(session_id);
+        let clamped = ctx_pct.min(100);
+        let _ = self.session_ledger.record_layer_a_ctx(session_id, clamped, now_ms);
+        self.project_session_ctx_pct(session_id, Some(clamped))
+    }
+
+    /// Reconciles a Layer-B (`LiveDataPoller`) telemetry tick through [`SessionLedger`] while
+    /// split-borrowing the live terminal for lazy stale-TTL footer fallback inspection.
+    pub(crate) fn apply_layer_b_probe<F>(
+        &mut self,
+        session_id: &str,
+        probe: LayerBProbe<'_>,
+        live_footer_ctx: F,
+    ) -> LayerBOutcome
+    where
+        F: FnOnce(&PtyStreamTerminal, &str) -> Option<u8>,
+    {
+        self.ensure_ledger_tracked(session_id);
+        let term_ref = if self.terminal.session_id() == session_id {
+            Some(&self.terminal)
         } else {
-            self.session_terminals.get_mut(session_id)
+            self.session_terminals.get(session_id)
         };
-        if let Some(term) = term {
-            let mut tele = *term.telemetry();
-            if tele.ctx_pct.is_some() {
-                tele.ctx_pct = None;
-                term.set_telemetry(tele);
-                changed = true;
-            }
+        let outcome = self.session_ledger.apply_layer_b_probe(session_id, probe, |canonical| {
+            term_ref.and_then(|t| live_footer_ctx(t, canonical))
+        });
+        if let LayerBOutcome::Applied {
+            ref effective_agent,
+            effective_ctx_pct,
+            ..
+        } = outcome
+        {
+            let _ = self
+                .left_rail
+                .set_session_agent_profile(session_id, effective_agent);
+            let _ = self.project_session_ctx_pct(session_id, effective_ctx_pct);
         }
-        if self.left_rail.active_session_id() == session_id {
-            self.sync_active_agent_telemetry();
-        }
-        changed
+        outcome
     }
 
     /// Updates a session's detected open/canonical agent profile (`agy`/`claude`/`codex`/`gemini`/
@@ -5625,19 +5733,19 @@ impl BoringShell {
     /// Returns explicit [`SessionTelemetry`] stored for `session_id`, if active.
     #[must_use]
     pub fn session_telemetry(&self, session_id: &str) -> Option<&SessionTelemetry> {
-        self.session_telemetry.get(session_id)
+        self.session_ledger.explicit_telemetry(session_id)
     }
 
     /// Returns `true` while explicit `ptyd.telemetry`/`ptyd.usage` owns `session_id`.
     #[must_use]
     pub fn has_explicit_session_telemetry(&self, session_id: &str) -> bool {
-        self.session_telemetry.contains_key(session_id)
+        self.session_ledger.has_explicit_telemetry(session_id)
     }
 
     /// Returns all session IDs currently holding explicit telemetry records.
     #[must_use]
     pub fn explicit_telemetry_session_ids(&self) -> Vec<String> {
-        self.session_telemetry.keys().cloned().collect()
+        self.session_ledger.explicit_telemetry_session_ids()
     }
 
     /// Clears all explicit telemetry records (e.g. when `ptyd.telemetry` is removed).
@@ -5653,7 +5761,7 @@ impl BoringShell {
     /// Returns in-band VT OSC metadata (`OSC 7501`/`9;4`/`7577`) stored for `session_id`.
     #[must_use]
     pub fn session_vt_telemetry(&self, session_id: &str) -> Option<&SessionVtTelemetry> {
-        self.session_vt_telemetry.get(session_id)
+        self.session_ledger.vt_telemetry(session_id)
     }
 
     /// Stores validated explicit [`SessionTelemetry`] for `session_id`, atomically updating
@@ -5663,25 +5771,60 @@ impl BoringShell {
         session_id: &str,
         telemetry: SessionTelemetry,
     ) -> bool {
-        let mut changed = self.session_telemetry.get(session_id) != Some(&telemetry);
-        let eff_ctx = telemetry.effective_ctx_pct();
-        let explicit_agent = telemetry
-            .agent
-            .as_deref()
+        self.set_session_explicit_telemetry_with_null(session_id, telemetry, false)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn set_session_explicit_telemetry_with_null(
+        &mut self,
+        session_id: &str,
+        telemetry: SessionTelemetry,
+        explicit_ctx_null: bool,
+    ) -> Result<bool, TelemetryRejectReason> {
+        self.ensure_ledger_tracked(session_id);
+        let mut changed = self.session_ledger.set_explicit_telemetry(
+            session_id,
+            telemetry,
+            explicit_ctx_null,
+        )?;
+        changed |= self.project_explicit_telemetry(session_id);
+        Ok(changed)
+    }
+
+    pub(crate) fn apply_session_explicit_usage(
+        &mut self,
+        session_id: &str,
+        telemetry: SessionTelemetry,
+        explicit_ctx_null: bool,
+    ) -> Result<ExplicitUsageOutcome, TelemetryRejectReason> {
+        self.ensure_ledger_tracked(session_id);
+        match self
+            .session_ledger
+            .apply_explicit_usage(session_id, telemetry, explicit_ctx_null)?
+        {
+            ExplicitUsageOutcome::IgnoredStale => Ok(ExplicitUsageOutcome::IgnoredStale),
+            ExplicitUsageOutcome::Applied { mut changed } => {
+                changed |= self.project_explicit_telemetry(session_id);
+                Ok(ExplicitUsageOutcome::Applied { changed })
+            }
+        }
+    }
+
+    fn project_explicit_telemetry(&mut self, session_id: &str) -> bool {
+        let mut changed = false;
+        let explicit_agent = self
+            .session_ledger
+            .explicit_telemetry(session_id)
+            .and_then(|t| t.agent.as_deref())
             .map(normalize_agent_slug)
             .filter(|s| s != "shell" && s != "print");
-        self.session_telemetry
-            .insert(session_id.to_owned(), telemetry);
+        let eff_ctx = self.session_ledger.effective_ctx_pct(session_id);
         if let Some(ref agent) = explicit_agent {
             changed |= self
                 .left_rail
                 .set_session_agent_profile(session_id, agent);
         }
-        if let Some(pct) = eff_ctx {
-            changed |= self.set_session_ctx_pct(session_id, pct);
-        } else {
-            changed |= self.clear_session_ctx_pct(session_id);
-        }
+        changed |= self.project_session_ctx_pct(session_id, eff_ctx);
         if self.left_rail.active_session_id() == session_id {
             self.sync_active_agent_telemetry();
         }
@@ -5691,7 +5834,7 @@ impl BoringShell {
     /// Clears explicit [`SessionTelemetry`] for `session_id` (e.g. on `clear: true`), resetting
     /// `ctx_pct` and active Monitor projections so legacy fallback can resume cleanly.
     pub fn clear_session_explicit_telemetry(&mut self, session_id: &str) -> bool {
-        let removed = self.session_telemetry.remove(session_id).is_some();
+        let removed = self.session_ledger.clear_explicit_telemetry(session_id);
         let ctx_cleared = self.clear_session_ctx_pct(session_id);
         if self.left_rail.active_session_id() == session_id {
             if !self.live_workspace {
@@ -5709,14 +5852,8 @@ impl BoringShell {
         session_id: &str,
         meta: SessionVtTelemetry,
     ) -> bool {
-        let changed = if meta.is_empty() {
-            self.session_vt_telemetry.remove(session_id).is_some()
-        } else if self.session_vt_telemetry.get(session_id) != Some(&meta) {
-            self.session_vt_telemetry.insert(session_id.to_owned(), meta);
-            true
-        } else {
-            false
-        };
+        self.ensure_ledger_tracked(session_id);
+        let changed = self.session_ledger.set_vt_telemetry(session_id, meta);
         if changed && self.left_rail.active_session_id() == session_id {
             if !self.live_workspace {
                 self.clear_monitor_explicit_detail_fields();
@@ -5743,8 +5880,7 @@ impl BoringShell {
     pub fn sync_active_agent_telemetry(&mut self) {
         if !self.live_workspace
             && self.provider_quotas.is_empty()
-            && self.session_telemetry.is_empty()
-            && self.session_vt_telemetry.is_empty()
+            && !self.session_ledger.has_any_telemetry()
         {
             return;
         }
@@ -5766,8 +5902,8 @@ impl BoringShell {
             snap.attention_message = None;
             return;
         };
-        let explicit = self.session_telemetry.get(&active.id);
-        let vt_meta = self.session_vt_telemetry.get(&active.id);
+        let explicit = self.session_ledger.explicit_telemetry(&active.id);
+        let vt_meta = self.session_ledger.vt_telemetry(&active.id);
         let slug = explicit
             .and_then(|t| t.agent.as_deref())
             .map(normalize_agent_slug)
@@ -5806,9 +5942,10 @@ impl BoringShell {
         let quota = explicit
             .and_then(|t| t.quota.as_ref())
             .or_else(|| self.provider_quotas.get(&slug));
-        let ctx_pct = match explicit {
-            Some(t) => t.effective_ctx_pct(),
-            None => active.ctx_pct,
+        let ctx_pct = if explicit.is_some() {
+            self.session_ledger.effective_ctx_pct(&active.id)
+        } else {
+            active.ctx_pct
         };
         tele.ctx_pct = ctx_pct;
         tele.five_h_pct = quota.and_then(|q| q.five_h_pct);
@@ -6025,8 +6162,7 @@ impl BoringShell {
     pub(crate) fn remove_print_device(&mut self, device_id: &str) -> bool {
         self.print_views.remove(device_id);
         let sid = format!("{}{device_id}", crate::print_view::PRINT_SESSION_ID_PREFIX);
-        self.session_terminals.remove(&sid);
-        self.session_cwds.remove(&sid);
+        self.cleanup_removed_session_state(&sid);
         let was_active = self.left_rail.active_session_id() == sid;
         if self.left_rail.delete_session(&sid) && was_active {
             self.sync_terminal_session();
@@ -6046,10 +6182,7 @@ impl BoringShell {
             .map(|s| s.id.clone())
             .collect();
         for sid in &print_ids {
-            self.session_terminals.remove(sid);
-            self.session_cwds.remove(sid);
-            self.session_telemetry.remove(sid);
-            self.session_vt_telemetry.remove(sid);
+            self.cleanup_removed_session_state(sid);
         }
         let was_active_print = self.is_active_session_print();
         self.left_rail.remove_print_sessions();
@@ -6333,11 +6466,14 @@ impl BoringShell {
 
     pub(crate) fn apply_session_cwd(&mut self, id: &str, cwd: &str) {
         if !id.trim().is_empty() && !cwd.trim().is_empty() {
-            self.session_cwds.insert(id.to_owned(), PathBuf::from(cwd));
+            self.ensure_ledger_tracked(id);
+            let _ = self
+                .session_ledger
+                .record_explicit_ptyd_cwd(id, PathBuf::from(cwd), None);
         }
     }
 
-    fn is_local_session_host(&self, host: &str) -> bool {
+    pub(crate) fn is_local_session_host(&self, host: &str) -> bool {
         let trimmed = host.trim();
         trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("local")
@@ -6376,19 +6512,23 @@ impl BoringShell {
         let Some(validated) = validate_local_osc7_cwd(raw_path) else {
             return false;
         };
-        if self.session_cwds.get(session_id) == Some(&validated) {
+        let old_cwd = self.session_ledger.cwd(session_id).map(Path::to_path_buf);
+        let _ = self.session_ledger.mark_tracked(session_id);
+        let CwdUpdate::Changed { .. } = self.session_ledger.record_osc7_cwd(session_id, &validated)
+        else {
             return false;
-        }
+        };
         let cwd_str = validated.to_string_lossy().into_owned();
         let home_dir = self.home_dir.as_deref();
         let env_user = self.env_username.as_deref();
         let next_ws = session_workspace_label_for_cwd(&validated, home_dir);
-        let next_fallback = if !self.left_rail.is_session_title_pinned(session_id) {
+        let next_fallback = if !session.title_pinned {
             let current_name = session.name.clone();
             let current_agent = session.agent_type.clone();
-            let old_cwd = self.session_cwds.get(session_id).map(PathBuf::as_path);
-            let old_ws = old_cwd.map(|p| session_workspace_label_for_cwd(p, home_dir));
-            let old_fallback = old_cwd.map(|p| {
+            let old_ws = old_cwd
+                .as_deref()
+                .map(|p| session_workspace_label_for_cwd(p, home_dir));
+            let old_fallback = old_cwd.as_deref().map(|p| {
                 fallback_session_label_for_cwd(Some(p), &current_agent, home_dir, env_user)
             });
             let base_current_name = strip_numeric_disambiguator(&current_name);
@@ -6409,7 +6549,6 @@ impl BoringShell {
         } else {
             None
         };
-        self.session_cwds.insert(session_id.to_owned(), validated);
         let _ = self.left_rail.update_session_fallback_identity(
             session_id,
             Some(&next_ws),
@@ -6425,7 +6564,7 @@ impl BoringShell {
     }
 
     /// Drains any pending OSC 7 CWD notifications from active and background terminals,
-    /// updating `session_cwds` and queuing `ptyd.session_set_cwd` for changed local sessions.
+    /// updating [`SessionLedger`] and queuing `ptyd.session_set_cwd` for changed local sessions.
     pub(crate) fn sync_terminal_cwds(&mut self) -> bool {
         let mut changed = false;
         if let Some((path, host)) = self.terminal.take_pending_cwd_change() {
@@ -6509,12 +6648,6 @@ impl BoringShell {
         changed
     }
 
-    /// Seeds `ptyd`-reported pinned session IDs immediately before [`Self::hydrate_live_pty_sessions`]
-    /// so externally pinned sessions are never rewritten by `$HOME` fallback filtering.
-    pub fn set_pending_ptyd_pinned_ids(&mut self, pinned_ids: HashSet<String>) {
-        self.pending_ptyd_pinned_ids = pinned_ids;
-    }
-
     /// Applies `owo-ptyd` dynamic title / active command / pinned metadata onto `left_rail`
     /// without clobbering explicitly user-pinned session names or truncating live attached VT titles.
     pub fn apply_ptyd_session_title_metadata(
@@ -6594,17 +6727,16 @@ impl BoringShell {
 
     /// Returns the working directory associated with a specific session, if known.
     #[must_use]
-    pub(crate) fn session_cwd(&self, id: &str) -> Option<&Path> {
-        self.session_cwds.get(id).map(PathBuf::as_path)
+    pub fn session_cwd(&self, id: &str) -> Option<&Path> {
+        self.session_ledger.cwd(id)
     }
 
     /// Returns the working directory associated with the currently active session.
     #[must_use]
     pub fn active_session_cwd(&self) -> &Path {
         let active_id = self.left_rail.active_session_id();
-        self.session_cwds
-            .get(active_id)
-            .map(PathBuf::as_path)
+        self.session_ledger
+            .cwd(active_id)
             .unwrap_or(self.workspace_root_cwd.as_path())
     }
 
@@ -6632,11 +6764,11 @@ impl BoringShell {
             .map(|s| PersistedSessionMeta {
                 session_id: s.id.clone(),
                 name: s.name.clone(),
-                title_pinned: self.left_rail.is_session_title_pinned(&s.id),
+                title_pinned: s.title_pinned,
                 folder: s.folder_id().map(ToOwned::to_owned),
                 cwd: self
-                    .session_cwds
-                    .get(&s.id)
+                    .session_ledger
+                    .cwd(&s.id)
                     .map(|p| p.to_string_lossy().into_owned()),
                 host: (!s.host.trim().is_empty()).then(|| s.host.clone()),
                 workspace: (!s.workspace.trim().is_empty()).then(|| s.workspace.clone()),
@@ -6838,13 +6970,22 @@ impl BoringShell {
             })
             .unwrap_or_default();
 
+        let print_ids: Vec<String> = self
+            .left_rail
+            .sessions()
+            .iter()
+            .filter(|s| s.kind == SessionKind::Print)
+            .map(|s| s.id.clone())
+            .collect();
+        let _ = self.session_ledger.retain_live(
+            sessions.iter().map(|s| s.session_id.as_str()),
+            print_ids.iter().map(String::as_str),
+        );
+
         let home_dir = self.home_dir.clone();
         let env_user = self.env_username.clone();
-        let ptyd_pinned = std::mem::take(&mut self.pending_ptyd_pinned_ids);
         let mut indexed_items: Vec<(usize, usize, SessionItem)> =
             Vec::with_capacity(sessions.len());
-        let mut restored_pinned_ids: Vec<String> = Vec::new();
-        let mut cwds: HashMap<String, PathBuf> = HashMap::new();
         for (idx, meta) in sessions.iter().enumerate() {
             let prev = existing_sessions.get(&meta.session_id);
             let persisted = restored_by_id.get(meta.session_id.as_str()).copied();
@@ -6871,11 +7012,9 @@ impl BoringShell {
             }
 
             let is_pinned = persisted_meta.is_some_and(|p| p.title_pinned)
-                || ptyd_pinned.contains(&meta.session_id)
-                || self.left_rail.is_session_title_pinned(&meta.session_id);
-            if is_pinned {
-                restored_pinned_ids.push(meta.session_id.clone());
-            }
+                || meta.title_pinned
+                || prev.is_some_and(|p| p.title_pinned);
+            let dynamic_title = prev.and_then(|p| p.dynamic_title.clone());
 
             let pending_cwd = self.pending_pty_actions.iter().rev().find_map(|a| match a {
                 PtyShellAction::SetSessionCwd { session_id, cwd }
@@ -6885,7 +7024,8 @@ impl BoringShell {
                 }
                 _ => None,
             });
-            let dir = pending_cwd
+            let fallback_dir = pending_cwd
+                .clone()
                 .or_else(|| meta.cwd.clone())
                 .or_else(|| {
                     persisted_meta
@@ -6894,6 +7034,20 @@ impl BoringShell {
                         .map(PathBuf::from)
                 })
                 .unwrap_or_else(|| self.workspace_root_cwd.clone());
+            if let Some(pending) = pending_cwd {
+                let _ = self
+                    .session_ledger
+                    .record_explicit_ptyd_cwd(&meta.session_id, pending, None);
+            } else {
+                let _ = self
+                    .session_ledger
+                    .seed_cwd(&meta.session_id, fallback_dir.clone());
+            }
+            let dir = self
+                .session_ledger
+                .cwd(&meta.session_id)
+                .map(Path::to_path_buf)
+                .unwrap_or(fallback_dir);
             let workspace_label = if is_home_dir_path(&dir, home_dir.as_deref())
                 && is_home_username_noise(&meta.workspace, home_dir.as_deref(), env_user.as_deref())
             {
@@ -6964,7 +7118,7 @@ impl BoringShell {
                 })
                 .unwrap_or_else(|| "shell".into());
 
-            let explicit_tele = self.session_telemetry.get(&meta.session_id);
+            let explicit_tele = self.session_ledger.explicit_telemetry(&meta.session_id);
             let mut normalized_agent = normalize_agent_slug(&agent_type);
             if let Some(exp_agent) = explicit_tele
                 .and_then(|t| t.agent.as_deref())
@@ -6995,14 +7149,14 @@ impl BoringShell {
             };
 
             let sort_order = persisted.map_or(usize::MAX, |(order, _)| order);
-            let carried_ctx_pct = match explicit_tele {
-                Some(t) => t.effective_ctx_pct(),
-                None => prev
-                    .filter(|p| {
-                        normalized_agent != "shell"
-                            && normalize_agent_slug(&p.agent_type) == normalized_agent
-                    })
-                    .and_then(|p| p.ctx_pct),
+            let carried_ctx_pct = if explicit_tele.is_some() {
+                self.session_ledger.effective_ctx_pct(&meta.session_id)
+            } else {
+                prev.filter(|p| {
+                    normalized_agent != "shell"
+                        && normalize_agent_slug(&p.agent_type) == normalized_agent
+                })
+                .and_then(|p| p.ctx_pct)
             };
             let initial_status = explicit_tele
                 .and_then(|t| t.status)
@@ -7038,9 +7192,10 @@ impl BoringShell {
                     buddy_id,
                     hat,
                     accessory,
+                    dynamic_title,
+                    title_pinned: is_pinned,
                 },
             ));
-            cwds.insert(meta.session_id.clone(), dir);
         }
 
         indexed_items.sort_by_key(|(order, idx, _)| (*order, *idx));
@@ -7078,15 +7233,11 @@ impl BoringShell {
                 false
             }
         });
-        self.session_vt_telemetry
+        self.synced_pty_dims
             .retain(|id, _| live_ids.contains(id.as_str()));
         self.session_selection_initialized |= !items.is_empty() || restored_active.is_some();
-        self.session_cwds = cwds;
         self.left_rail
             .replace_sessions(folders, items, active_id.as_deref());
-        for pinned_id in restored_pinned_ids {
-            let _ = self.left_rail.set_session_title_pinned(&pinned_id, true);
-        }
         self.sync_terminal_session();
     }
 
@@ -7813,11 +7964,11 @@ impl BoringShell {
                 workspace: s.workspace.clone(),
                 agent_type: s.agent_type.clone(),
                 cwd: self
-                    .session_cwds
-                    .get(&s.id)
+                    .session_ledger
+                    .cwd(&s.id)
                     .map(|p| p.to_string_lossy().into_owned()),
-                has_dynamic_title: self.left_rail.session_dynamic_title(&s.id).is_some(),
-                pinned: self.left_rail.is_session_title_pinned(&s.id),
+                has_dynamic_title: s.dynamic_title.is_some(),
+                pinned: s.title_pinned,
             })
             .collect();
 
@@ -7993,10 +8144,7 @@ impl BoringShell {
         let mut closed = 0usize;
         for sid in session_ids {
             if self.left_rail.delete_session(&sid) {
-                self.session_terminals.remove(&sid);
-                self.session_cwds.remove(&sid);
-                self.session_telemetry.remove(&sid);
-                self.session_vt_telemetry.remove(&sid);
+                self.cleanup_removed_session_state(&sid);
                 self.pending_pty_actions.push(PtyShellAction::CloseSession {
                     session_id: sid,
                 });
@@ -8436,16 +8584,12 @@ impl BoringShell {
                 let star = if s.id == active_sid { "*" } else { "" };
                 let title = self.left_rail.effective_session_title(s);
                 let cwd_str = self
-                    .session_cwds
-                    .get(&s.id)
+                    .session_ledger
+                    .cwd(&s.id)
                     .map(|p| p.display().to_string())
                     .filter(|p| !p.trim().is_empty())
                     .unwrap_or_else(|| s.workspace.clone());
-                let pinned_tag = if self.left_rail.is_session_title_pinned(&s.id) {
-                    " [pinned]"
-                } else {
-                    ""
-                };
+                let pinned_tag = if s.title_pinned { " [pinned]" } else { "" };
                 format!("{}{star}={title} cwd={cwd_str}{pinned_tag}", s.id)
             })
             .collect();
@@ -8514,15 +8658,15 @@ impl BoringShell {
                 .take(16)
                 .map(|s| {
                     let cwd_val = self
-                        .session_cwds
-                        .get(&s.id)
+                        .session_ledger
+                        .cwd(&s.id)
                         .map(|p| p.display().to_string());
                     json!({
                         "session_id": s.id,
                         "title": self.left_rail.effective_session_title(s),
                         "cwd": cwd_val,
-                        "dynamic_title": self.left_rail.session_dynamic_title(&s.id),
-                        "title_pinned": self.left_rail.is_session_title_pinned(&s.id),
+                        "dynamic_title": s.dynamic_title.as_deref(),
+                        "title_pinned": s.title_pinned,
                         "active": s.id == active_sid,
                     })
                 })
@@ -9248,8 +9392,8 @@ impl BoringShell {
         };
         let lines = format_session_telemetry_tooltip_lines(
             sess,
-            self.session_telemetry.get(sid),
-            self.session_vt_telemetry.get(sid),
+            self.session_ledger.explicit_telemetry(sid),
+            self.session_ledger.vt_telemetry(sid),
         );
         if lines.is_empty() {
             return;
@@ -15421,7 +15565,8 @@ impl BoringShell {
             .find(|s| s.id == id)
             .and_then(|s| s.folder_id().map(ToOwned::to_owned));
         let cwd_str = dir.to_string_lossy().into_owned();
-        self.session_cwds.insert(id.clone(), dir);
+        let _ = self.session_ledger.mark_tracked(&id);
+        let _ = self.session_ledger.seed_cwd(&id, dir);
         self.sync_terminal_session_inner(false);
         let program = if agent_slug == "shell" {
             None
@@ -15481,6 +15626,7 @@ impl BoringShell {
             self.left_rail
                 .replace_sessions(folders, sessions, Some(&id));
         }
+        let _ = self.session_ledger.mark_tracked(&id);
         self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
@@ -15548,7 +15694,8 @@ impl BoringShell {
             .find(|s| s.id == id)
             .and_then(|s| s.folder_id().map(ToOwned::to_owned));
         let cwd_str = dir.to_string_lossy().into_owned();
-        self.session_cwds.insert(id.clone(), dir);
+        let _ = self.session_ledger.mark_tracked(&id);
+        let _ = self.session_ledger.seed_cwd(&id, dir);
         self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
@@ -15830,7 +15977,10 @@ impl BoringShell {
             buddy_id: tpl.buddy_id.to_owned(),
             hat: BuddyHat::None,
             accessory: BuddyAccessory::None,
+            dynamic_title: None,
+            title_pinned: false,
         });
+        let _ = self.session_ledger.mark_tracked(&next_id);
         self.left_rail
             .replace_sessions(folders, sessions, Some(&next_id));
         self.sync_terminal_session_inner(false);
@@ -20965,12 +21115,8 @@ mod helper_intent_tests {
         let _ = shell
             .left_rail
             .update_session_fallback_identity(&s2, None, Some("shell 2"));
-        shell
-            .session_cwds
-            .insert(s1.clone(), std::path::PathBuf::from("/workspace/alpha-api"));
-        shell
-            .session_cwds
-            .insert(s2.clone(), std::path::PathBuf::from("/workspace/alpha-api"));
+        shell.apply_session_cwd(&s1, "/workspace/alpha-api");
+        shell.apply_session_cwd(&s2, "/workspace/alpha-api");
 
         shell.run_helper_command("/organize", 1_000);
 
@@ -21444,7 +21590,7 @@ mod helper_intent_tests {
 
         // apply_session_cwd must insert even when session_id was absent.
         shell.apply_session_cwd("new-session", &dir_a.to_string_lossy());
-        assert_eq!(shell.session_cwds.get("new-session"), Some(&dir_a));
+        assert_eq!(shell.session_cwd("new-session"), Some(dir_a.as_path()));
 
         // Foreign OSC 7 host is ignored.
         let foreign = format!("\x1b]7;file://prod-box.example{}\x07", dir_b.display());
@@ -21453,7 +21599,7 @@ mod helper_intent_tests {
         assert_eq!(shell.active_session_cwd(), dir_a.as_path());
         assert!(shell.take_pty_actions().is_empty());
 
-        // Local host with mixed-case `.Local` suffix updates session_cwds and queues SetSessionCwd,
+        // Local host with mixed-case `.Local` suffix updates SessionLedger and queues SetSessionCwd,
         // and consecutive CWD changes coalesce into a single pending SetSessionCwd action.
         let dir_c = root.join("repo-c");
         std::fs::create_dir_all(&dir_c)?;
@@ -21479,7 +21625,7 @@ mod helper_intent_tests {
             }]
         );
 
-        // Traversal (`..`) and non-existent paths are rejected without mutating session_cwds.
+        // Traversal (`..`) and non-existent paths are rejected without mutating SessionLedger.
         let bad_traversal = format!("\x1b]7;file://localhost{}/../repo-a\x07", dir_b.display());
         shell
             .terminal_mut()
@@ -22017,6 +22163,7 @@ mod helper_intent_tests {
             live: true,
             disconnected: false,
             link_state: crate::left_rail::SessionLinkState::Connected,
+            title_pinned: false,
         };
 
         // 1. Non-empty ptyd.session_list hydration preserves all print tiles and retains print focus.
@@ -22649,6 +22796,7 @@ mod helper_intent_tests {
             child_pid: None,
             command: None,
             agent_profile: Some("shell".into()),
+            title_pinned: false,
         }]);
         assert!(restored_shell.left_rail().is_session_title_pinned(&s1));
         assert!(!restored_shell
@@ -22718,6 +22866,205 @@ mod helper_intent_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_531_delete_session_cleans_synced_pty_dims_and_session_ledger(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_live_workspace(
+            Some(std::path::PathBuf::from("/tmp/owo-531-delete-root")),
+            Some("dev-mac".into()),
+        );
+        let s1 = shell.left_rail().active_session_id().to_owned();
+        let s2 = shell.spawn_live_local_session(
+            std::path::PathBuf::from("/tmp/owo-531-delete-s2"),
+            "claude",
+            Some("To Close"),
+        );
+
+        shell.synced_pty_dims.insert(s1.clone(), (120, 40));
+        shell.synced_pty_dims.insert(s2.clone(), (100, 32));
+        let _ = shell
+            .session_ledger_mut()
+            .record_osc7_cwd(&s2, "/tmp/owo-531-delete-s2");
+        assert!(shell.set_session_explicit_telemetry(
+            &s2,
+            SessionTelemetry {
+                source: owo_ctl::agent_profile::TelemetrySource::Explicit,
+                agent: Some("claude".into()),
+                ctx_pct: Some(55),
+                ..SessionTelemetry::default()
+            },
+        ));
+        assert!(shell.set_session_vt_telemetry(
+            &s2,
+            SessionVtTelemetry {
+                progress: Some(42),
+                ..SessionVtTelemetry::default()
+            },
+        ));
+
+        assert!(shell.delete_session_and_sync(&s2));
+        assert!(
+            !shell.synced_pty_dims.contains_key(&s2),
+            "delete_session_and_sync must clean up synced_pty_dims for closed session"
+        );
+        assert!(shell.synced_pty_dims.contains_key(&s1));
+        assert!(shell.session_ledger().cwd_slot(&s2).is_none());
+        assert!(shell.session_ledger().telemetry_slot(&s2).is_none());
+        assert!(shell.session_telemetry(&s2).is_none());
+        assert!(shell.session_vt_telemetry(&s2).is_none());
+        assert!(shell.session_cwd(&s2).is_none());
+        assert!(shell.session_ledger().is_tracked(&s1));
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_531_hydrate_live_pty_sessions_prunes_dead_telemetry_and_preserves_print_and_pinned(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_live_workspace(
+            Some(std::path::PathBuf::from("/tmp/owo-531-hydrate-root")),
+            Some("dev-mac".into()),
+        );
+        let live_id = "s-live";
+        let dead_id = "s-dead";
+        let print_id = "print:x1c-531";
+
+        shell
+            .left_rail_mut()
+            .upsert_print_session(print_id, "X1C 531", "printing");
+        let _ = shell.session_ledger_mut().mark_tracked(print_id);
+        assert!(shell.set_session_vt_telemetry(
+            print_id,
+            SessionVtTelemetry {
+                progress: Some(66),
+                ..SessionVtTelemetry::default()
+            },
+        ));
+
+        for sid in [live_id, dead_id] {
+            let _ = shell.session_ledger_mut().mark_tracked(sid);
+            assert!(shell.set_session_explicit_telemetry(
+                sid,
+                SessionTelemetry {
+                    source: owo_ctl::agent_profile::TelemetrySource::Explicit,
+                    agent: Some("pi".into()),
+                    ctx_pct: Some(71),
+                    ..SessionTelemetry::default()
+                },
+            ));
+            assert!(shell.set_session_vt_telemetry(
+                sid,
+                SessionVtTelemetry {
+                    progress: Some(80),
+                    ..SessionVtTelemetry::default()
+                },
+            ));
+            shell.synced_pty_dims.insert(sid.to_owned(), (90, 30));
+        }
+
+        shell.hydrate_live_pty_sessions(&[crate::live_data::LivePtySessionMeta {
+            session_id: live_id.to_owned(),
+            title: "Pinned Live".to_owned(),
+            folder_id: None,
+            host: "dev-mac".to_owned(),
+            workspace: "owo-core".to_owned(),
+            cwd: Some(std::path::PathBuf::from("/tmp/owo-531-live")),
+            live: true,
+            disconnected: false,
+            link_state: SessionLinkState::Connected,
+            child_pid: None,
+            command: None,
+            agent_profile: Some("pi".to_owned()),
+            title_pinned: true,
+        }]);
+
+        // Dead session telemetry, VT metadata, CWD, and synced_pty_dims are pruned.
+        assert!(!shell.has_explicit_session_telemetry(dead_id));
+        assert!(shell.session_vt_telemetry(dead_id).is_none());
+        assert!(shell.session_cwd(dead_id).is_none());
+        assert!(!shell.synced_pty_dims.contains_key(dead_id));
+
+        // Live session explicit telemetry, title_pinned (folded onto SessionItem), and dims survive.
+        assert!(shell.has_explicit_session_telemetry(live_id));
+        assert_eq!(shell.session_ledger().effective_ctx_pct(live_id), Some(71));
+        assert_eq!(shell.synced_pty_dims.get(live_id), Some(&(90, 30)));
+        let live_item = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == live_id)
+            .ok_or("missing live session")?;
+        assert!(live_item.title_pinned);
+        assert!(shell.left_rail().is_session_title_pinned(live_id));
+
+        // Print session survives both LeftRailState and SessionLedger retention.
+        assert!(shell.left_rail().sessions().iter().any(|s| s.id == print_id));
+        assert!(shell.session_ledger().is_tracked(print_id));
+        assert_eq!(
+            shell
+                .session_vt_telemetry(print_id)
+                .and_then(|v| v.progress),
+            Some(66)
+        );
+
+        // PersistedMuxWorkspace serde schema stays backward-compatible.
+        let persisted = shell.persisted_workspace_state();
+        let encoded = serde_json::to_string(&persisted)?;
+        let decoded: PersistedMuxWorkspace = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, persisted);
+        assert!(decoded
+            .sessions
+            .iter()
+            .any(|s| s.session_id == live_id && s.title_pinned));
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_531_fallback_ctx_setters_cannot_desync_left_rail_while_explicit_owns_session(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_live_workspace(
+            Some(std::path::PathBuf::from("/tmp/owo-531-explicit-guard")),
+            Some("dev-mac".into()),
+        );
+        let sid = shell.left_rail().active_session_id().to_owned();
+
+        // Explicit Some(61): set_session_ctx_pct, clear_session_ctx_pct, and set_session_agent_profile
+        // must never desync left_rail.ctx_pct or terminal telemetry from SessionLedger.
+        assert!(shell.set_session_explicit_telemetry(
+            &sid,
+            SessionTelemetry {
+                source: owo_ctl::agent_profile::TelemetrySource::Explicit,
+                agent: Some("claude".into()),
+                ctx_pct: Some(61),
+                ..SessionTelemetry::default()
+            },
+        ));
+        assert!(!shell.set_session_ctx_pct(&sid, 12));
+        assert!(!shell.clear_session_ctx_pct(&sid));
+        let _ = shell.set_session_agent_profile(&sid, "codex");
+        assert_eq!(shell.session_ledger().effective_ctx_pct(&sid), Some(61));
+        assert_eq!(shell.left_rail().active_session().and_then(|s| s.ctx_pct), Some(61));
+        assert_eq!(shell.telemetry().ctx_pct, Some(61));
+
+        // Explicit ctx_pct: null: fallback set_session_ctx_pct must never resurrect ctx_pct.
+        assert!(shell
+            .set_session_explicit_telemetry_with_null(
+                &sid,
+                SessionTelemetry {
+                    source: owo_ctl::agent_profile::TelemetrySource::Explicit,
+                    agent: Some("claude".into()),
+                    ctx_pct: None,
+                    ..SessionTelemetry::default()
+                },
+                true,
+            )
+            .is_ok());
+        assert!(!shell.set_session_ctx_pct(&sid, 88));
+        assert_eq!(shell.session_ledger().effective_ctx_pct(&sid), None);
+        assert_eq!(shell.left_rail().active_session().and_then(|s| s.ctx_pct), None);
+        assert_eq!(shell.telemetry().ctx_pct, None);
         Ok(())
     }
 }

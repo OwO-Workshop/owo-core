@@ -2,7 +2,6 @@
 //! inline session/folder rename, `Cmd+Shift+N` new folder, safe-ungroup folder delete,
 //! and consolidated `4x2` keybar with twin `3x2` pixel pips (`OwO-Workshop/owo-core-v2#10`).
 
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use owo_ctl::agent_registry::AgentRegistry;
@@ -745,6 +744,8 @@ pub struct SessionItem {
     pub buddy_id: String,
     pub hat: BuddyHat,
     pub accessory: BuddyAccessory,
+    pub dynamic_title: Option<String>,
+    pub title_pinned: bool,
 }
 
 impl SessionItem {
@@ -1256,8 +1257,6 @@ pub struct LeftRailState {
     next_folder_seq: u64,
     dissolved_folder_ids: Vec<String>,
     selected_session_ids: Vec<String>,
-    dynamic_titles: HashMap<String, String>,
-    pinned_session_ids: HashSet<String>,
     title_revision: u64,
 }
 
@@ -1280,8 +1279,6 @@ impl Default for LeftRailState {
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
             selected_session_ids: Vec::new(),
-            dynamic_titles: HashMap::new(),
-            pinned_session_ids: HashSet::new(),
             title_revision: 0,
         }
     }
@@ -1321,6 +1318,8 @@ impl LeftRailState {
                     buddy_id: "neko".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
                 SessionItem {
                     id: "spec-ci".into(),
@@ -1337,6 +1336,8 @@ impl LeftRailState {
                     buddy_id: "spark".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
                 SessionItem {
                     id: "hw-lab".into(),
@@ -1353,6 +1354,8 @@ impl LeftRailState {
                     buddy_id: "owo_bot".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
             ],
             active_session_id: "mux-dev".into(),
@@ -1373,8 +1376,6 @@ impl LeftRailState {
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
             selected_session_ids: Vec::new(),
-            dynamic_titles: HashMap::new(),
-            pinned_session_ids: HashSet::new(),
             title_revision: 0,
         }
     }
@@ -1412,6 +1413,8 @@ impl LeftRailState {
                     buddy_id: "neko".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
                 SessionItem {
                     id: "mini-shell".into(),
@@ -1428,6 +1431,8 @@ impl LeftRailState {
                     buddy_id: "pip".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
                 SessionItem {
                     id: "hw-lab".into(),
@@ -1444,6 +1449,8 @@ impl LeftRailState {
                     buddy_id: "owo_bot".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
                 SessionItem {
                     id: "owo-speak".into(),
@@ -1460,6 +1467,8 @@ impl LeftRailState {
                     buddy_id: "moth".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
                 SessionItem {
                     id: "owo-macros".into(),
@@ -1476,6 +1485,8 @@ impl LeftRailState {
                     buddy_id: "wisp".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
                 SessionItem {
                     id: "prod-api".into(),
@@ -1492,6 +1503,8 @@ impl LeftRailState {
                     buddy_id: "spark".into(),
                     hat: BuddyHat::None,
                     accessory: BuddyAccessory::None,
+                    dynamic_title: None,
+                    title_pinned: false,
                 },
             ],
             active_session_id: "mux-dev".into(),
@@ -1512,8 +1525,6 @@ impl LeftRailState {
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
             selected_session_ids: Vec::new(),
-            dynamic_titles: HashMap::new(),
-            pinned_session_ids: HashSet::new(),
             title_revision: 0,
         }
     }
@@ -1556,6 +1567,8 @@ impl LeftRailState {
                 buddy_id: "owo_bot".into(),
                 hat: BuddyHat::None,
                 accessory: BuddyAccessory::None,
+                dynamic_title: None,
+                title_pinned: false,
             }],
             active_session_id: session_id,
             inline_edit: None,
@@ -1571,8 +1584,6 @@ impl LeftRailState {
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
             selected_session_ids: Vec::new(),
-            dynamic_titles: HashMap::new(),
-            pinned_session_ids: HashSet::new(),
             title_revision: 0,
         }
     }
@@ -1777,6 +1788,8 @@ impl LeftRailState {
             buddy_id,
             hat: BuddyHat::None,
             accessory: BuddyAccessory::None,
+            dynamic_title: None,
+            title_pinned: false,
         };
         self.sessions.push(item);
         self.active_session_id = id.clone();
@@ -2555,10 +2568,6 @@ impl LeftRailState {
         self.inline_edit = None;
         self.dragged_session_id = None;
         self.drop_target = None;
-        let live_ids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
-        self.dynamic_titles.retain(|id, _| live_ids.contains(id.as_str()));
-        self.pinned_session_ids
-            .retain(|id| live_ids.contains(id.as_str()));
         self.title_revision = self.title_revision.wrapping_add(1);
         self.active_session_id = active_id
             .filter(|id| self.sessions.iter().any(|s| s.id == *id))
@@ -2669,6 +2678,8 @@ impl LeftRailState {
             buddy_id,
             hat: BuddyHat::None,
             accessory: BuddyAccessory::None,
+            dynamic_title: None,
+            title_pinned: false,
         };
         self.sessions.push(item);
         self.active_session_id = id.clone();
@@ -2711,11 +2722,10 @@ impl LeftRailState {
                 *edit_id = new_id.to_owned();
             }
         }
-        if let Some(dyn_title) = self.dynamic_titles.remove(old_id) {
-            self.dynamic_titles.insert(new_id.to_owned(), dyn_title);
-        }
-        if self.pinned_session_ids.remove(old_id) {
-            self.pinned_session_ids.insert(new_id.to_owned());
+        for sel_id in &mut self.selected_session_ids {
+            if sel_id == old_id {
+                *sel_id = new_id.to_owned();
+            }
         }
         self.bump_next_session_seq_past([new_id]);
         true
@@ -2764,6 +2774,8 @@ impl LeftRailState {
             buddy_id: String::new(),
             hat: BuddyHat::None,
             accessory: BuddyAccessory::None,
+            dynamic_title: None,
+            title_pinned: false,
         });
     }
 
@@ -2815,8 +2827,6 @@ impl LeftRailState {
         if self.selected_session_ids.len() <= 1 {
             self.selected_session_ids.clear();
         }
-        self.dynamic_titles.remove(id);
-        self.pinned_session_ids.remove(id);
         self.title_revision = self.title_revision.wrapping_add(1);
         self.dissolve_folder_if_empty(&prev_folder);
         true
@@ -2950,17 +2960,32 @@ impl LeftRailState {
         self.title_revision
     }
 
+    /// Updates a session's host label directly on its [`SessionItem`].
+    pub fn set_session_host(&mut self, session_id: &str, host: &str) -> bool {
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return false;
+        };
+        if sess.host == trimmed {
+            return false;
+        }
+        sess.host = trimmed.to_owned();
+        true
+    }
+
     /// Returns the effective displayed title for `sess`: explicit user-pinned `sess.name`
     /// always wins; otherwise displays the latest passive dynamic OSC/activity title if present,
     /// falling back to `sess.name`.
     #[must_use]
     pub fn effective_session_title<'a>(&'a self, sess: &'a SessionItem) -> &'a str {
-        if self.pinned_session_ids.contains(&sess.id) {
+        if sess.title_pinned {
             return sess.name.as_str();
         }
-        self.dynamic_titles
-            .get(&sess.id)
-            .map(String::as_str)
+        sess.dynamic_title
+            .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(sess.name.as_str())
     }
@@ -2977,30 +3002,33 @@ impl LeftRailState {
     /// Returns the latest passive dynamic title recorded for `session_id`, if any.
     #[must_use]
     pub fn session_dynamic_title(&self, session_id: &str) -> Option<&str> {
-        self.dynamic_titles.get(session_id).map(String::as_str)
+        self.sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.dynamic_title.as_deref())
     }
 
     /// Returns `true` when `session_id` has an explicitly user-pinned name.
     #[must_use]
     pub fn is_session_title_pinned(&self, session_id: &str) -> bool {
-        self.pinned_session_ids.contains(session_id)
+        self.sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .is_some_and(|s| s.title_pinned)
     }
 
     /// Marks or clears explicit title pinning for `session_id`.
     /// Returns `true` when the pinned flag changed.
     pub fn set_session_title_pinned(&mut self, session_id: &str, pinned: bool) -> bool {
-        if !self.sessions.iter().any(|s| s.id == session_id) {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return false;
+        };
+        if sess.title_pinned == pinned {
             return false;
         }
-        let changed = if pinned {
-            self.pinned_session_ids.insert(session_id.to_owned())
-        } else {
-            self.pinned_session_ids.remove(session_id)
-        };
-        if changed {
-            self.title_revision = self.title_revision.wrapping_add(1);
-        }
-        changed
+        sess.title_pinned = pinned;
+        self.title_revision = self.title_revision.wrapping_add(1);
+        true
     }
 
     /// Updates a session's passive dynamic OSC/activity title without mutating `sess.name` or
@@ -3011,30 +3039,20 @@ impl LeftRailState {
         session_id: &str,
         title: Option<&str>,
     ) -> bool {
-        let Some(sess_idx) = self.sessions.iter().position(|s| s.id == session_id) else {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
             return false;
         };
         let normalized = title.map(str::trim).filter(|s| !s.is_empty());
-        let prev_dyn = self.dynamic_titles.get(session_id).map(String::as_str);
-        if prev_dyn == normalized {
+        if sess.dynamic_title.as_deref() == normalized {
             return false;
         }
-        let pinned = self.pinned_session_ids.contains(session_id);
-        let effective_changed = if pinned {
+        let effective_changed = if sess.title_pinned {
             false
         } else {
-            let base = self.sessions[sess_idx].name.as_str();
-            prev_dyn.unwrap_or(base) != normalized.unwrap_or(base)
+            let base = sess.name.as_str();
+            sess.dynamic_title.as_deref().unwrap_or(base) != normalized.unwrap_or(base)
         };
-        match normalized {
-            Some(next) => {
-                self.dynamic_titles
-                    .insert(session_id.to_owned(), next.to_owned());
-            }
-            None => {
-                self.dynamic_titles.remove(session_id);
-            }
-        }
+        sess.dynamic_title = normalized.map(ToOwned::to_owned);
         if effective_changed {
             self.title_revision = self.title_revision.wrapping_add(1);
         }
@@ -3049,7 +3067,6 @@ impl LeftRailState {
         workspace: Option<&str>,
         fallback_name: Option<&str>,
     ) -> bool {
-        let pinned = self.pinned_session_ids.contains(session_id);
         let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
             return false;
         };
@@ -3061,7 +3078,7 @@ impl LeftRailState {
                 changed = true;
             }
         }
-        if !pinned {
+        if !sess.title_pinned {
             if let Some(name) = fallback_name.map(str::trim).filter(|s| !s.is_empty()) {
                 if sess.name != name {
                     sess.name = name.to_owned();
@@ -3092,7 +3109,8 @@ impl LeftRailState {
             sess.name = trimmed.to_owned();
             true
         };
-        let newly_pinned = self.pinned_session_ids.insert(sess.id.clone());
+        let newly_pinned = !sess.title_pinned;
+        sess.title_pinned = true;
         if name_changed || newly_pinned {
             self.title_revision = self.title_revision.wrapping_add(1);
             true
@@ -3581,7 +3599,8 @@ impl LeftRailState {
         match edit.target {
             InlineEditTarget::Session { id } => {
                 let sess = self.sessions.iter_mut().find(|s| s.id == id)?;
-                let newly_pinned = self.pinned_session_ids.insert(id.clone());
+                let newly_pinned = !sess.title_pinned;
+                sess.title_pinned = true;
                 if sess.name == next && !newly_pinned {
                     return None;
                 }
@@ -5972,6 +5991,8 @@ mod v16_session_card_layout_tests {
             buddy_id: "owo_bot".into(),
             hat: BuddyHat::None,
             accessory: BuddyAccessory::None,
+            dynamic_title: None,
+            title_pinned: false,
         };
 
         rail.replace_sessions(
@@ -6044,6 +6065,8 @@ mod v16_session_card_layout_tests {
             buddy_id: "owo_bot".into(),
             hat: BuddyHat::None,
             accessory: BuddyAccessory::None,
+            dynamic_title: None,
+            title_pinned: false,
         };
 
         // Live ptyd refresh passes only PTY sessions; Print tile and its focus must survive.
@@ -6151,7 +6174,7 @@ mod v16_session_card_layout_tests {
         assert_eq!(rail.effective_title_for_id(&sid), Some("Pinned Production"));
         assert_eq!(rail.session_dynamic_title(&sid), Some("Noisy OSC Title"));
 
-        // rekey_session_id migrates both pinned_session_ids and dynamic_titles.
+        // rekey_session_id migrates both SessionItem.title_pinned and SessionItem.dynamic_title.
         assert!(rail.rekey_session_id(&sid, "pty-rekeyed-450"));
         assert!(rail.is_session_title_pinned("pty-rekeyed-450"));
         assert!(!rail.is_session_title_pinned(&sid));
