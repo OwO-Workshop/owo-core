@@ -16,12 +16,13 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use owo_ctl::agent_profile::{
-    canonical_profile_id, normalize_agent_slug, OscProgramStatusState, SessionTelemetry,
-    SessionTelemetryError, TelemetrySource, MAX_TELEMETRY_SHORT_FIELD_BYTES,
+    canonical_profile_id, normalize_agent_slug, profile_by_id, OscProgramStatusState,
+    SessionTelemetry, SessionTelemetryError, TelemetrySource, MAX_TELEMETRY_SHORT_FIELD_BYTES,
 };
 
 use crate::clock::is_within_window;
 use crate::left_rail::SessionStatus;
+use crate::live_data::is_placeholder_cwd;
 use crate::shell::{explicit_status_to_session_status, SessionVtTelemetry};
 
 /// Maximum number of untracked/orphan sessions allowed in [`SessionLedger`] at once so
@@ -34,8 +35,6 @@ pub const LAYER_A_CTX_TTL_MS: u64 = 15_000;
 /// Maximum UTF-8 byte length accepted for a session CWD path or workspace URI.
 pub const MAX_CWD_BYTES: usize = 4_096;
 
-/// Returns `true` when `ch` is an ASCII/Unicode control char, line/paragraph separator,
-/// or Unicode bidirectional override/isolate/mark character.
 #[must_use]
 const fn is_control_or_bidi_char(ch: char) -> bool {
     ch.is_control()
@@ -74,12 +73,6 @@ pub fn is_valid_session_id(session_id: &str) -> bool {
 pub fn is_workspace_uri(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|raw| raw.contains(':') && !raw.starts_with('/'))
-}
-
-/// Returns `true` when `path` is empty or the root placeholder `"/"`.
-#[must_use]
-pub fn is_placeholder_cwd(path: &Path) -> bool {
-    path.as_os_str().is_empty() || path == Path::new("/")
 }
 
 /// Pure, zero-I/O lexical path equality (ignores trailing slashes and `.` segments, while
@@ -146,6 +139,16 @@ pub enum CwdUpdate {
     Changed { cwd: PathBuf, should_sync_ptyd: bool },
 }
 
+/// Input snapshot for reconciling one `owo-ptyd` `session_list` CWD record against [`CwdSlot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtydCwdSync<'a> {
+    pub raw_ptyd_cwd: Option<&'a Path>,
+    pub child_pid: Option<u32>,
+    pub live: bool,
+    pub is_local_connected: bool,
+    pub probed_cwd: Option<&'a Path>,
+}
+
 /// Contested per-session CWD precedence state unifying `session_cwds`, `live_probed_cwds`,
 /// `osc7_cwds`, `ptyd_reported_cwds`, and `explicit_ptyd_cwd_baselines`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -154,14 +157,17 @@ pub struct CwdSlot {
     source: Option<CwdSource>,
     ptyd_reported: Option<PathBuf>,
     live_probed: Option<PathBuf>,
+    /// True only when `live_probed` came from a live descendant/poller probe rather than a
+    /// `reconcile_ptyd_session_cwd` `raw == probed` `child_pid` echo, preventing a subsequent
+    /// real `cd` from being misclassified as an authoritative `ptyd` divergence.
+    live_probed_from_live_update: bool,
     explicit_ptyd_baseline: Option<PathBuf>,
     child_pid: Option<u32>,
 }
 
 impl CwdSlot {
-    /// Returns `true` when every field in this slot is empty.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.effective.is_none()
             && self.source.is_none()
             && self.ptyd_reported.is_none()
@@ -188,12 +194,6 @@ impl CwdSlot {
         matches!(self.source, Some(CwdSource::LocalOsc7))
     }
 
-    /// Returns the last raw CWD reported by `owo-ptyd`, if any.
-    #[must_use]
-    pub fn ptyd_reported(&self) -> Option<&Path> {
-        self.ptyd_reported.as_deref()
-    }
-
     /// Returns the cached live-probed OS CWD (`PROC_PIDVNODEPATHINFO`), if any.
     #[must_use]
     pub fn live_probed(&self) -> Option<&Path> {
@@ -206,51 +206,32 @@ impl CwdSlot {
         self.explicit_ptyd_baseline.as_deref()
     }
 
-    /// Returns the last observed PTY child PID for respawn detection.
-    #[must_use]
-    pub const fn child_pid(&self) -> Option<u32> {
-        self.child_pid
-    }
-
     fn has_workspace_uri(&self) -> bool {
         self.effective.as_deref().is_some_and(is_workspace_uri)
             || self.ptyd_reported.as_deref().is_some_and(is_workspace_uri)
     }
 
-    fn can_apply_live_probe(&self) -> bool {
-        if self.is_osc7_owned() || self.has_workspace_uri() {
-            return false;
-        }
-        let Some(current) = self.effective.as_deref() else {
-            return true;
-        };
-        if is_placeholder_cwd(current) {
-            return true;
-        }
-        if matches!(
-            self.source,
-            Some(CwdSource::LiveProbe | CwdSource::PtydReported | CwdSource::ExplicitPtydBaseline)
-        ) {
-            return true;
-        }
-        if let Some(prev_probed) = self.live_probed.as_deref() {
-            return lexical_paths_equal(current, prev_probed);
-        }
-        if let Some(ptyd_cwd) = self.ptyd_reported.as_deref() {
-            return lexical_paths_equal(current, ptyd_cwd);
-        }
-        false
-    }
-
-    /// Clears stale OSC 7 ownership, probe caches, and baselines when a PTY respawns or exits.
-    fn reset_tracking_for_respawn(&mut self) {
+    /// Clears stale OSC 7 ownership, probe caches, and baselines when a PTY respawns or exits,
+    /// preserving the invariant `effective.is_some() == source.is_some()`.
+    fn reset_tracking_for_respawn(&mut self, same_dir: &impl Fn(&Path, &Path) -> bool) {
         if matches!(
             self.source,
             Some(CwdSource::LocalOsc7 | CwdSource::LiveProbe | CwdSource::ExplicitPtydBaseline)
         ) {
-            self.source = self.ptyd_reported.as_ref().map(|_| CwdSource::PtydReported);
+            self.source = self.effective.as_ref().map(|eff| {
+                if self
+                    .ptyd_reported
+                    .as_deref()
+                    .is_some_and(|p| same_dir(p, eff))
+                {
+                    CwdSource::PtydReported
+                } else {
+                    CwdSource::Seeded
+                }
+            });
         }
         self.live_probed = None;
+        self.live_probed_from_live_update = false;
         self.explicit_ptyd_baseline = None;
     }
 }
@@ -287,14 +268,13 @@ impl std::error::Error for TelemetryRejectReason {
     }
 }
 
-/// Input snapshot for reconciling one `owo-ptyd` `session_list` CWD record against [`CwdSlot`].
+/// Outcome of reconciling an incremental `ptyd.usage` summary against [`TelemetrySlot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PtydCwdSync<'a> {
-    pub raw_ptyd_cwd: Option<&'a Path>,
-    pub child_pid: Option<u32>,
-    pub live: bool,
-    pub is_local_connected: bool,
-    pub probed_cwd: Option<&'a Path>,
+pub enum ExplicitUsageOutcome {
+    /// Fresh usage projection applied (`changed == true` when stored state changed).
+    Applied { changed: bool },
+    /// Packet had an older/equal non-zero `updated_unix_ms` and was ignored without side effects.
+    IgnoredStale,
 }
 
 /// Input snapshot for reconciling a Layer B (`LiveDataPoller`) telemetry tick against
@@ -304,8 +284,6 @@ pub struct LayerBProbe<'a> {
     pub current_agent_slug: &'a str,
     pub probed_agent_profile: &'a str,
     pub probed_ctx_pct: Option<u8>,
-    pub supports_ctx: bool,
-    pub live_footer_ctx: Option<u8>,
     pub now_ms: u64,
 }
 
@@ -342,9 +320,8 @@ pub struct TelemetrySlot {
 }
 
 impl TelemetrySlot {
-    /// Returns `true` when no telemetry or status precedence state is populated.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.explicit.is_none()
             && !self.explicit_ctx_cleared
             && self.vt.is_none()
@@ -356,6 +333,10 @@ impl TelemetrySlot {
     }
 
     /// Returns active explicit [`SessionTelemetry`], if present.
+    ///
+    /// Prefer [`Self::effective_ctx_pct`] (or [`SessionLedger::effective_ctx_pct`]) for reading
+    /// context usage; `explicit_ctx_null` also strips `context_used`/`context_window` so direct
+    /// reads never resurrect a cleared `ctx_pct`.
     #[must_use]
     pub const fn explicit(&self) -> Option<&SessionTelemetry> {
         self.explicit.as_ref()
@@ -392,12 +373,6 @@ impl TelemetrySlot {
         } else {
             self.fallback_ctx_pct
         }
-    }
-
-    /// Returns the last Layer-A VT CTX observation timestamp in monotonic milliseconds.
-    #[must_use]
-    pub const fn layer_a_ctx_ms(&self) -> Option<u64> {
-        self.layer_a_ctx_ms
     }
 
     /// Returns `true` when a Layer-A VT CTX reading is within [`LAYER_A_CTX_TTL_MS`] of `now_ms`.
@@ -474,12 +449,6 @@ impl SessionLedger {
         Self::default()
     }
 
-    /// Returns the number of session entries currently stored in the ledger.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// Returns `true` when the ledger contains no session entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -505,8 +474,7 @@ impl SessionLedger {
         if !is_valid_session_id(session_id) {
             return false;
         }
-        let entry = self.entries.entry(session_id.to_owned()).or_default();
-        entry.tracked = true;
+        self.entries.entry(session_id.to_owned()).or_default().tracked = true;
         true
     }
 
@@ -527,8 +495,44 @@ impl SessionLedger {
         }
     }
 
+    fn set_telemetry_field<T: PartialEq>(
+        &mut self,
+        session_id: &str,
+        next: T,
+        is_cleared: bool,
+        field: fn(&mut TelemetrySlot) -> &mut T,
+    ) -> bool {
+        if is_cleared {
+            let Some(entry) = self.entries.get_mut(session_id) else {
+                return false;
+            };
+            let target = field(&mut entry.telemetry);
+            if *target == next {
+                return false;
+            }
+            *target = next;
+            self.prune_if_empty_untracked(session_id);
+            return true;
+        }
+        if !self.can_mutate_session(session_id) {
+            return false;
+        }
+        let target = field(
+            &mut self
+                .entries
+                .entry(session_id.to_owned())
+                .or_default()
+                .telemetry,
+        );
+        if *target == next {
+            return false;
+        }
+        *target = next;
+        true
+    }
+
     // -------------------------------------------------------------------------
-    // Read-only slot & domain getters
+    // Read-only slot & hot facade getters
     // -------------------------------------------------------------------------
 
     /// Returns the [`CwdSlot`] for `session_id`, if present.
@@ -546,26 +550,12 @@ impl SessionLedger {
     /// Returns the resolved effective CWD for `session_id`, if known.
     #[must_use]
     pub fn cwd(&self, session_id: &str) -> Option<&Path> {
-        self.entries
-            .get(session_id)
-            .and_then(|e| e.cwd.effective())
-    }
-
-    /// Returns the authoritative [`CwdSource`] for `session_id`, if known.
-    #[must_use]
-    pub fn cwd_source(&self, session_id: &str) -> Option<CwdSource> {
-        self.entries.get(session_id).and_then(|e| e.cwd.source())
-    }
-
-    /// Returns `true` while local terminal `OSC 7` owns `session_id`'s CWD.
-    #[must_use]
-    pub fn is_osc7_cwd_owned(&self, session_id: &str) -> bool {
-        self.entries
-            .get(session_id)
-            .is_some_and(|e| e.cwd.is_osc7_owned())
+        self.entries.get(session_id).and_then(|e| e.cwd.effective())
     }
 
     /// Returns active explicit [`SessionTelemetry`] for `session_id`, if present.
+    ///
+    /// Prefer [`Self::effective_ctx_pct`] when reading context percentage.
     #[must_use]
     pub fn explicit_telemetry(&self, session_id: &str) -> Option<&SessionTelemetry> {
         self.entries
@@ -602,9 +592,7 @@ impl SessionLedger {
     /// Returns orthogonal in-band VT OSC metadata for `session_id`, if present.
     #[must_use]
     pub fn vt_telemetry(&self, session_id: &str) -> Option<&SessionVtTelemetry> {
-        self.entries
-            .get(session_id)
-            .and_then(|e| e.telemetry.vt())
+        self.entries.get(session_id).and_then(|e| e.telemetry.vt())
     }
 
     /// Returns resolved `ctx_pct` for `session_id` respecting explicit ownership and
@@ -616,39 +604,13 @@ impl SessionLedger {
             .and_then(|e| e.telemetry.effective_ctx_pct())
     }
 
-    /// Returns `true` when `session_id` has a Layer-A VT CTX reading within
-    /// [`LAYER_A_CTX_TTL_MS`] of `now_ms`.
-    #[must_use]
-    pub fn is_layer_a_ctx_fresh(&self, session_id: &str, now_ms: u64) -> bool {
-        self.entries
-            .get(session_id)
-            .is_some_and(|e| e.telemetry.is_layer_a_ctx_fresh(now_ms))
-    }
-
-    /// Resolves explicit status precedence (`OSC 7501` VT status > `ptyd.telemetry` status).
-    #[must_use]
-    pub fn effective_explicit_status(&self, session_id: &str) -> Option<SessionStatus> {
-        self.entries
-            .get(session_id)
-            .and_then(|e| e.telemetry.effective_explicit_status())
-    }
-
-    /// Resolves effective normalized agent slug without downgrading custom agents (`#479`).
-    #[must_use]
-    pub fn effective_agent_slug(&self, session_id: &str, session_agent_type: &str) -> String {
-        self.entries.get(session_id).map_or_else(
-            || normalize_agent_slug(session_agent_type),
-            |e| e.telemetry.effective_agent_slug(session_agent_type),
-        )
-    }
-
     // -------------------------------------------------------------------------
     // CWD precedence operations
     // -------------------------------------------------------------------------
 
     /// Seeds an initial or persisted CWD (or logical workspace URI such as `local:scratch`)
-    /// without overriding any higher-precedence live source (`LocalOsc7`,
-    /// `ExplicitPtydBaseline`, or `LiveProbe`).
+    /// without overriding any higher-precedence source (`LocalOsc7`, `ExplicitPtydBaseline`,
+    /// `LiveProbe`, or `PtydReported`).
     pub fn seed_cwd(&mut self, session_id: &str, cwd: impl Into<PathBuf>) -> CwdUpdate {
         let path = cwd.into();
         if !self.can_mutate_session(session_id) || !is_valid_cwd_path(&path, true) {
@@ -657,24 +619,19 @@ impl SessionLedger {
         let slot = &mut self.entries.entry(session_id.to_owned()).or_default().cwd;
         if matches!(
             slot.source,
-            Some(CwdSource::LocalOsc7 | CwdSource::ExplicitPtydBaseline | CwdSource::LiveProbe)
+            Some(
+                CwdSource::LocalOsc7
+                    | CwdSource::ExplicitPtydBaseline
+                    | CwdSource::LiveProbe
+                    | CwdSource::PtydReported
+            )
         ) {
             return CwdUpdate::Ignored;
         }
-        let unchanged = slot
-            .effective
-            .as_deref()
-            .is_some_and(|cur| lexical_paths_equal(cur, &path));
+        let prev_effective = slot.effective.clone();
         slot.effective = Some(path.clone());
         slot.source = Some(CwdSource::Seeded);
-        if unchanged {
-            CwdUpdate::Unchanged
-        } else {
-            CwdUpdate::Changed {
-                cwd: path,
-                should_sync_ptyd: false,
-            }
-        }
+        Self::finish_cwd_update(prev_effective.as_deref(), path, false, &lexical_paths_equal)
     }
 
     /// Records an authoritative local terminal `OSC 7` CWD update (highest precedence).
@@ -687,38 +644,22 @@ impl SessionLedger {
             return CwdUpdate::Ignored;
         }
         let slot = &mut self.entries.entry(session_id.to_owned()).or_default().cwd;
-        let already_same_osc7 = slot.is_osc7_owned()
-            && slot
-                .effective
-                .as_deref()
-                .is_some_and(|cur| lexical_paths_equal(cur, path));
-        slot.live_probed = None;
-        slot.explicit_ptyd_baseline = None;
-        if already_same_osc7 {
-            return CwdUpdate::Unchanged;
-        }
+        let prev_effective = slot.effective.clone();
         let owned = path.to_path_buf();
-        let path_changed = !slot
-            .effective
-            .as_deref()
-            .is_some_and(|cur| lexical_paths_equal(cur, &owned));
+        slot.live_probed = None;
+        slot.live_probed_from_live_update = false;
+        slot.explicit_ptyd_baseline = None;
         slot.effective = Some(owned.clone());
         slot.source = Some(CwdSource::LocalOsc7);
-        if path_changed {
-            CwdUpdate::Changed {
-                cwd: owned,
-                should_sync_ptyd: true,
-            }
-        } else {
-            CwdUpdate::Unchanged
-        }
+        Self::finish_cwd_update(prev_effective.as_deref(), owned, true, &lexical_paths_equal)
     }
 
-    /// Records an explicit `ptyd.session_set_cwd` CWD with an optional `child_pid` probe baseline.
+    /// Records an explicit `ptyd.session_set_cwd` (or in-flight CWD replay) with an optional
+    /// `child_pid` probe baseline.
     ///
     /// Preserves local `OSC 7` ownership (higher precedence) and `local:*` workspace URIs.
-    /// While `explicit_ptyd_baseline` matches subsequent probes, stale `PROC_PIDVNODEPATHINFO`
-    /// ticks cannot clobber `cwd` until the shell genuinely `cd`s away.
+    /// While `explicit_ptyd_baseline` matches subsequent probes (including `"/"`), stale
+    /// `PROC_PIDVNODEPATHINFO` ticks cannot clobber `cwd` until the shell genuinely `cd`s away.
     pub fn record_explicit_ptyd_cwd(
         &mut self,
         session_id: &str,
@@ -736,44 +677,52 @@ impl SessionLedger {
         let prev_effective = slot.effective.clone();
         slot.ptyd_reported = Some(path.clone());
         slot.live_probed = None;
+        slot.live_probed_from_live_update = false;
         if is_workspace_uri(&path) {
             slot.explicit_ptyd_baseline = None;
             slot.source = Some(CwdSource::PtydReported);
         } else {
-            slot.explicit_ptyd_baseline = probe_baseline.filter(|base| {
-                is_valid_cwd_path(base, false)
-                    && !is_placeholder_cwd(base)
-                    && !lexical_paths_equal(base, &path)
+            slot.explicit_ptyd_baseline = probe_baseline
+                .filter(|base| is_valid_cwd_path(base, false) && !lexical_paths_equal(base, &path));
+            slot.source = Some(if slot.explicit_ptyd_baseline.is_some() {
+                CwdSource::ExplicitPtydBaseline
+            } else {
+                CwdSource::PtydReported
             });
-            slot.source = Some(CwdSource::ExplicitPtydBaseline);
         }
         slot.effective = Some(path.clone());
-        if prev_effective
-            .as_deref()
-            .is_some_and(|cur| lexical_paths_equal(cur, &path))
-        {
-            CwdUpdate::Unchanged
-        } else {
-            CwdUpdate::Changed {
-                cwd: path,
-                should_sync_ptyd: false,
-            }
-        }
+        Self::finish_cwd_update(prev_effective.as_deref(), path, false, &lexical_paths_equal)
     }
 
-    /// Records a live OS `PROC_PIDVNODEPATHINFO` / `LiveDataPoller` CWD probe.
-    ///
-    /// Respects full precedence:
-    /// - Ignored for non-local/disconnected sessions, `LocalOsc7`-owned sessions, and `local:*`
-    ///   workspace URIs.
-    /// - Ignored while matching `explicit_ptyd_baseline`; any real `cd` away clears the baseline.
-    /// - Handles explicit `cd /` (`probed_path == "/"`) cleanly without bricking future probes.
+    /// Records a live OS `PROC_PIDVNODEPATHINFO` / `LiveDataPoller` CWD probe using pure
+    /// lexical path comparison.
     pub fn record_live_probe_cwd(
         &mut self,
         session_id: &str,
         probed_path: impl AsRef<Path>,
         is_local_connected: bool,
     ) -> CwdUpdate {
+        self.record_live_probe_cwd_with(
+            session_id,
+            probed_path,
+            is_local_connected,
+            lexical_paths_equal,
+        )
+    }
+
+    /// Like [`Self::record_live_probe_cwd`] with an injected path-equivalence predicate (so
+    /// callers at the I/O edge can compare macOS `/var` <-> `/private/var` symlinks without
+    /// mutating display paths or adding filesystem I/O inside [`SessionLedger`]).
+    pub fn record_live_probe_cwd_with<F>(
+        &mut self,
+        session_id: &str,
+        probed_path: impl AsRef<Path>,
+        is_local_connected: bool,
+        same_dir: F,
+    ) -> CwdUpdate
+    where
+        F: Fn(&Path, &Path) -> bool,
+    {
         let probed = probed_path.as_ref();
         if !is_local_connected
             || !self.can_mutate_session(session_id)
@@ -785,14 +734,21 @@ impl SessionLedger {
         if slot.is_osc7_owned() || slot.has_workspace_uri() {
             return CwdUpdate::Ignored;
         }
+        // Check `explicit_ptyd_baseline` BEFORE `is_placeholder_cwd` so an explicit ptyd CWD
+        // baselined against a shell sitting at `"/"` is not clobbered by stale `"/"` probes.
+        if slot
+            .explicit_ptyd_baseline
+            .as_deref()
+            .is_some_and(|base| same_dir(base, probed))
+        {
+            return CwdUpdate::Ignored;
+        }
+        slot.explicit_ptyd_baseline = None;
+
         if is_placeholder_cwd(probed) {
-            if !slot.can_apply_live_probe() {
-                slot.live_probed = None;
-                return CwdUpdate::Ignored;
-            }
             let was_placeholder = slot.effective.as_deref().is_some_and(is_placeholder_cwd);
             slot.live_probed = None;
-            slot.explicit_ptyd_baseline = None;
+            slot.live_probed_from_live_update = false;
             let root = PathBuf::from("/");
             slot.effective = Some(root.clone());
             slot.source = Some(CwdSource::LiveProbe);
@@ -806,30 +762,20 @@ impl SessionLedger {
             };
         }
 
-        if slot
-            .explicit_ptyd_baseline
-            .as_deref()
-            .is_some_and(|base| lexical_paths_equal(base, probed))
-        {
-            return CwdUpdate::Ignored;
-        }
-        slot.explicit_ptyd_baseline = None;
-        if !slot.can_apply_live_probe() {
-            slot.live_probed = None;
-            return CwdUpdate::Ignored;
-        }
         if let Some(cur) = slot
             .effective
             .as_ref()
-            .filter(|c| !is_placeholder_cwd(c) && lexical_paths_equal(c, probed))
+            .filter(|c| !is_placeholder_cwd(c) && same_dir(c, probed))
             .cloned()
         {
             slot.live_probed = Some(cur);
+            slot.live_probed_from_live_update = true;
             slot.source = Some(CwdSource::LiveProbe);
             return CwdUpdate::Unchanged;
         }
         let owned = probed.to_path_buf();
         slot.live_probed = Some(owned.clone());
+        slot.live_probed_from_live_update = true;
         slot.effective = Some(owned.clone());
         slot.source = Some(CwdSource::LiveProbe);
         CwdUpdate::Changed {
@@ -838,31 +784,62 @@ impl SessionLedger {
         }
     }
 
-    /// Resets stale OSC 7 / live-probe / baseline tracking when a PTY process respawns under the
-    /// same `session_id` with a new `child_pid` (or exits with `None`).
-    pub fn reset_cwd_on_respawn(&mut self, session_id: &str, new_child_pid: Option<u32>) -> bool {
-        let Some(entry) = self.entries.get_mut(session_id) else {
-            return false;
-        };
-        let respawned = entry.cwd.child_pid.is_some_and(|prev| Some(prev) != new_child_pid)
-            || new_child_pid.is_none();
-        entry.cwd.child_pid = new_child_pid;
-        if respawned {
-            entry.cwd.reset_tracking_for_respawn();
-        }
-        respawned
+    /// Reconciles one `owo-ptyd` `session_list` hydration record against [`CwdSlot`] using
+    /// injected `probed_cwd` and pure lexical path comparison.
+    pub fn reconcile_ptyd_session_cwd(
+        &mut self,
+        session_id: &str,
+        sync: PtydCwdSync<'_>,
+    ) -> CwdUpdate {
+        self.reconcile_ptyd_session_cwd_with(session_id, sync, lexical_paths_equal)
     }
 
-    /// Reconciles one `owo-ptyd` `session_list` hydration record against [`CwdSlot`] using
-    /// injected `probed_cwd` (zero I/O), enforcing PID-respawn reset, `LocalOsc7` precedence,
-    /// `local:*` URI preservation, `ExplicitPtydBaseline` cold-start/external protection, and `cd /`.
-    pub fn reconcile_ptyd_session_cwd(&mut self, session_id: &str, sync: PtydCwdSync<'_>) -> CwdUpdate {
+    /// Like [`Self::reconcile_ptyd_session_cwd`] with an injected path-equivalence predicate.
+    pub fn reconcile_ptyd_session_cwd_with<F>(
+        &mut self,
+        session_id: &str,
+        sync: PtydCwdSync<'_>,
+        same_dir: F,
+    ) -> CwdUpdate
+    where
+        F: Fn(&Path, &Path) -> bool,
+    {
         if !self.can_mutate_session(session_id) {
             return CwdUpdate::Ignored;
         }
         let valid_ptyd = sync.raw_ptyd_cwd.filter(|p| is_valid_cwd_path(p, true));
         let valid_probe = sync.probed_cwd.filter(|p| is_valid_cwd_path(p, false));
 
+        if !self.entries.contains_key(session_id)
+            && valid_ptyd.is_none()
+            && valid_probe.is_none()
+            && (!sync.live || sync.child_pid.is_none())
+        {
+            return CwdUpdate::Ignored;
+        }
+
+        let update = self.reconcile_ptyd_cwd_inner(
+            session_id,
+            valid_ptyd,
+            valid_probe,
+            sync,
+            &same_dir,
+        );
+        self.prune_if_empty_untracked(session_id);
+        update
+    }
+
+    fn reconcile_ptyd_cwd_inner<F>(
+        &mut self,
+        session_id: &str,
+        valid_ptyd: Option<&Path>,
+        valid_probe: Option<&Path>,
+        sync: PtydCwdSync<'_>,
+        same_dir: &F,
+    ) -> CwdUpdate
+    where
+        F: Fn(&Path, &Path) -> bool,
+    {
         let slot = &mut self.entries.entry(session_id.to_owned()).or_default().cwd;
         let prev_effective = slot.effective.clone();
 
@@ -871,7 +848,7 @@ impl SessionLedger {
             .child_pid
             .is_some_and(|prev| Some(prev) != sync.child_pid);
         if !sync.live || pid_changed {
-            slot.reset_tracking_for_respawn();
+            slot.reset_tracking_for_respawn(same_dir);
         }
         slot.child_pid = if sync.live { sync.child_pid } else { None };
 
@@ -885,10 +862,14 @@ impl SessionLedger {
         if let Some(uri) = valid_ptyd.filter(|p| is_workspace_uri(p)) {
             let owned = uri.to_path_buf();
             slot.live_probed = None;
+            slot.live_probed_from_live_update = false;
             slot.explicit_ptyd_baseline = None;
             slot.effective = Some(owned.clone());
             slot.source = Some(CwdSource::PtydReported);
-            return Self::finish_cwd_update(prev_effective.as_deref(), owned, false);
+            return Self::finish_cwd_update(prev_effective.as_deref(), owned, false, same_dir);
+        }
+        if valid_ptyd.is_none() && slot.effective.as_deref().is_some_and(is_workspace_uri) {
+            return CwdUpdate::Unchanged;
         }
 
         if !sync.live || !sync.is_local_connected {
@@ -896,93 +877,142 @@ impl SessionLedger {
                 let owned = raw.to_path_buf();
                 slot.effective = Some(owned.clone());
                 slot.source = Some(CwdSource::PtydReported);
-                return Self::finish_cwd_update(prev_effective.as_deref(), owned, false);
+                return Self::finish_cwd_update(prev_effective.as_deref(), owned, false, same_dir);
             }
             return CwdUpdate::Unchanged;
         }
 
         match valid_probe {
-            Some(probed) if !is_placeholder_cwd(probed) => {
+            Some(probed) => {
                 if slot
                     .explicit_ptyd_baseline
                     .as_deref()
-                    .is_some_and(|base| lexical_paths_equal(base, probed))
+                    .is_some_and(|base| same_dir(base, probed))
                 {
-                    if let Some(raw) = valid_ptyd {
-                        slot.effective = Some(raw.to_path_buf());
+                    if let Some(raw) = valid_ptyd.filter(|r| !is_placeholder_cwd(r)) {
+                        let owned = raw.to_path_buf();
+                        if same_dir(raw, probed) {
+                            slot.explicit_ptyd_baseline = None;
+                            slot.live_probed = Some(owned.clone());
+                            slot.live_probed_from_live_update = false;
+                            slot.source = Some(CwdSource::LiveProbe);
+                        } else {
+                            slot.source = Some(CwdSource::ExplicitPtydBaseline);
+                        }
+                        slot.effective = Some(owned.clone());
+                        return Self::finish_cwd_update(
+                            prev_effective.as_deref(),
+                            owned,
+                            false,
+                            same_dir,
+                        );
                     }
                     return CwdUpdate::Unchanged;
                 }
+
                 if let Some(raw) = valid_ptyd.filter(|r| !is_placeholder_cwd(r)) {
-                    if lexical_paths_equal(raw, probed) {
+                    if same_dir(raw, probed) {
                         let owned = raw.to_path_buf();
                         slot.explicit_ptyd_baseline = None;
                         slot.live_probed = Some(owned.clone());
+                        slot.live_probed_from_live_update = false;
                         slot.effective = Some(owned.clone());
                         slot.source = Some(CwdSource::LiveProbe);
-                        return Self::finish_cwd_update(prev_effective.as_deref(), owned, false);
+                        return Self::finish_cwd_update(
+                            prev_effective.as_deref(),
+                            owned,
+                            false,
+                            same_dir,
+                        );
                     }
                     let ptyd_authoritative = prev_ptyd_cwd
                         .as_deref()
-                        .is_none_or(|prev| !lexical_paths_equal(prev, raw))
-                        || slot
-                            .live_probed
-                            .as_deref()
-                            .is_some_and(|p| lexical_paths_equal(p, raw));
+                        .is_none_or(|prev| !same_dir(prev, raw))
+                        || (slot.live_probed_from_live_update
+                            && slot.live_probed.as_deref().is_some_and(|p| same_dir(p, raw)));
                     if ptyd_authoritative {
                         let owned = raw.to_path_buf();
                         slot.explicit_ptyd_baseline = Some(probed.to_path_buf());
                         slot.live_probed = None;
+                        slot.live_probed_from_live_update = false;
                         slot.effective = Some(owned.clone());
                         slot.source = Some(CwdSource::ExplicitPtydBaseline);
-                        return Self::finish_cwd_update(prev_effective.as_deref(), owned, false);
+                        return Self::finish_cwd_update(
+                            prev_effective.as_deref(),
+                            owned,
+                            false,
+                            same_dir,
+                        );
                     }
                 }
-                let owned = probed.to_path_buf();
+
+                // Real `cd` (including explicit `cd /`) or placeholder `raw_ptyd_cwd`: probe wins.
                 slot.explicit_ptyd_baseline = None;
-                slot.live_probed = Some(owned.clone());
+                let (owned, should_sync) = if is_placeholder_cwd(probed) {
+                    slot.live_probed = None;
+                    slot.live_probed_from_live_update = false;
+                    let sync_needed = valid_ptyd.is_some_and(|r| !is_placeholder_cwd(r));
+                    (PathBuf::from("/"), sync_needed)
+                } else {
+                    let next = probed.to_path_buf();
+                    slot.live_probed = Some(next.clone());
+                    slot.live_probed_from_live_update = false;
+                    (next, true)
+                };
                 slot.effective = Some(owned.clone());
                 slot.source = Some(CwdSource::LiveProbe);
-                Self::finish_cwd_update(prev_effective.as_deref(), owned, true)
-            }
-            Some(_) => {
-                // Process moved to `"/"`; clear stale probe cache and baseline.
-                slot.live_probed = None;
-                slot.explicit_ptyd_baseline = None;
-                let next = valid_ptyd.map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-                slot.source = Some(if valid_ptyd.is_some() {
-                    CwdSource::PtydReported
-                } else {
-                    CwdSource::LiveProbe
-                });
-                slot.effective = Some(next.clone());
-                Self::finish_cwd_update(prev_effective.as_deref(), next, false)
+                Self::finish_cwd_update(prev_effective.as_deref(), owned, should_sync, same_dir)
             }
             None => {
                 if valid_ptyd.is_none_or(is_placeholder_cwd) {
                     if let Some(cached) = slot.live_probed.clone() {
                         slot.effective = Some(cached.clone());
                         slot.source = Some(CwdSource::LiveProbe);
-                        return Self::finish_cwd_update(prev_effective.as_deref(), cached, false);
+                        return Self::finish_cwd_update(
+                            prev_effective.as_deref(),
+                            cached,
+                            false,
+                            same_dir,
+                        );
                     }
                 }
                 if let Some(raw) = valid_ptyd {
                     let owned = raw.to_path_buf();
+                    if slot
+                        .explicit_ptyd_baseline
+                        .as_deref()
+                        .is_some_and(|base| same_dir(base, raw))
+                    {
+                        slot.explicit_ptyd_baseline = None;
+                    }
+                    slot.source = Some(if slot.explicit_ptyd_baseline.is_some() {
+                        CwdSource::ExplicitPtydBaseline
+                    } else {
+                        CwdSource::PtydReported
+                    });
                     slot.effective = Some(owned.clone());
-                    slot.source = Some(CwdSource::PtydReported);
-                    return Self::finish_cwd_update(prev_effective.as_deref(), owned, false);
+                    return Self::finish_cwd_update(
+                        prev_effective.as_deref(),
+                        owned,
+                        false,
+                        same_dir,
+                    );
                 }
                 CwdUpdate::Unchanged
             }
         }
     }
 
-    fn finish_cwd_update(
+    fn finish_cwd_update<F>(
         prev_effective: Option<&Path>,
         next: PathBuf,
         should_sync_ptyd: bool,
-    ) -> CwdUpdate {
-        if prev_effective.is_some_and(|cur| lexical_paths_equal(cur, &next)) {
+        same_dir: &F,
+    ) -> CwdUpdate
+    where
+        F: Fn(&Path, &Path) -> bool,
+    {
+        if prev_effective.is_some_and(|cur| same_dir(cur, &next)) {
             CwdUpdate::Unchanged
         } else {
             CwdUpdate::Changed {
@@ -1000,8 +1030,9 @@ impl SessionLedger {
     /// closed on invalid `session_id`, untracked cap overflow, or invalid payload without
     /// mutating prior valid state.
     ///
-    /// When `explicit_ctx_null` is `true`, marks `ctx_pct` explicitly cleared so neither stale
-    /// `tokens` counters nor Layer A/B probes can resurrect it (`#480`).
+    /// When `explicit_ctx_null` is `true`, clears `ctx_pct` and strips `tokens.context_used` /
+    /// `tokens.context_window` (preserving input/output/cache counts) so neither stale token
+    /// derivation nor Layer A/B probes can ever resurrect a cleared context percentage (`#480`).
     pub fn set_explicit_telemetry(
         &mut self,
         session_id: &str,
@@ -1022,6 +1053,10 @@ impl SessionLedger {
             .map_err(TelemetryRejectReason::InvalidTelemetry)?;
         if explicit_ctx_null {
             valid.ctx_pct = None;
+            if let Some(ref mut tokens) = valid.tokens {
+                tokens.context_used = None;
+                tokens.context_window = None;
+            }
         }
         let slot = &mut self
             .entries
@@ -1041,31 +1076,22 @@ impl SessionLedger {
     }
 
     /// Reconciles an incremental `ptyd.usage` summary against any prior `ptyd.telemetry` record:
-    /// - Rejects stale `updated_unix_ms` timestamps (`existing >= incoming` when both `> 0`).
+    /// - Returns [`ExplicitUsageOutcome::IgnoredStale`] on stale `updated_unix_ms`.
     /// - Preserves non-usage fields (`attention_kind`, `attention_message`, `progress`,
-    ///   `resume_id`) when omitted on `incoming`, while usage fields (`ctx_pct`, `tokens`,
-    ///   `cost_usd`, `status`, `quota`) follow the fresh projection.
+    ///   `resume_id`) and omitted `quota` pace/reset metadata from any prior explicit record.
     /// - Enforces `ctx_pct: null` non-resurrection (`#480`).
     pub fn apply_explicit_usage(
         &mut self,
         session_id: &str,
         mut incoming: SessionTelemetry,
         explicit_ctx_null: bool,
-    ) -> Result<bool, TelemetryRejectReason> {
-        if !is_valid_session_id(session_id) {
-            return Err(TelemetryRejectReason::InvalidSessionId);
-        }
-        if !self.entries.contains_key(session_id)
-            && self.untracked_count() >= MAX_UNTRACKED_SESSIONS
-        {
-            return Err(TelemetryRejectReason::UntrackedCapacityExceeded);
-        }
+    ) -> Result<ExplicitUsageOutcome, TelemetryRejectReason> {
         if let Some(existing) = self.explicit_telemetry(session_id) {
             if existing.updated_unix_ms > 0
                 && incoming.updated_unix_ms > 0
                 && existing.updated_unix_ms >= incoming.updated_unix_ms
             {
-                return Ok(false);
+                return Ok(ExplicitUsageOutcome::IgnoredStale);
             }
             if incoming.attention_kind.is_none() {
                 incoming.attention_kind = existing.attention_kind;
@@ -1079,8 +1105,27 @@ impl SessionLedger {
             if incoming.resume_id.is_none() {
                 incoming.resume_id = existing.resume_id.clone();
             }
+            if let (Some(ref mut next_q), Some(ref prev_q)) = (&mut incoming.quota, &existing.quota)
+            {
+                if next_q.pace_delta_pct.is_none() {
+                    next_q.pace_delta_pct = prev_q.pace_delta_pct;
+                }
+                if next_q.five_h_resets_at_unix_ms.is_none() {
+                    next_q.five_h_resets_at_unix_ms = prev_q.five_h_resets_at_unix_ms;
+                }
+                if next_q.seven_d_resets_at_unix_ms.is_none() {
+                    next_q.seven_d_resets_at_unix_ms = prev_q.seven_d_resets_at_unix_ms;
+                }
+                if next_q.five_h_reset_label.is_none() {
+                    next_q.five_h_reset_label = prev_q.five_h_reset_label.clone();
+                }
+                if next_q.seven_d_reset_label.is_none() {
+                    next_q.seven_d_reset_label = prev_q.seven_d_reset_label.clone();
+                }
+            }
         }
-        self.set_explicit_telemetry(session_id, incoming, explicit_ctx_null)
+        let changed = self.set_explicit_telemetry(session_id, incoming, explicit_ctx_null)?;
+        Ok(ExplicitUsageOutcome::Applied { changed })
     }
 
     /// Clears explicit telemetry for `session_id`, resetting fallback CTX/TTL so legacy probes
@@ -1115,27 +1160,13 @@ impl SessionLedger {
     /// Updates orthogonal in-band VT OSC metadata (`OSC 7501`/`9;4`/`7577`) without disabling
     /// legacy Layer A/B fallback.
     pub fn set_vt_telemetry(&mut self, session_id: &str, meta: SessionVtTelemetry) -> bool {
-        if meta.is_empty() {
-            let Some(entry) = self.entries.get_mut(session_id) else {
-                return false;
-            };
-            let removed = entry.telemetry.vt.take().is_some();
-            self.prune_if_empty_untracked(session_id);
-            return removed;
-        }
-        if !self.can_mutate_session(session_id) {
-            return false;
-        }
-        let slot = &mut self
-            .entries
-            .entry(session_id.to_owned())
-            .or_default()
-            .telemetry;
-        if slot.vt.as_ref() == Some(&meta) {
-            return false;
-        }
-        slot.vt = Some(meta);
-        true
+        let is_empty = meta.is_empty();
+        self.set_telemetry_field(
+            session_id,
+            (!is_empty).then_some(meta),
+            is_empty,
+            |s| &mut s.vt,
+        )
     }
 
     /// Records a Layer-A VT footer/OSC `ctx_pct` reading stamped at `now_ms`.
@@ -1159,6 +1190,38 @@ impl SessionLedger {
         changed
     }
 
+    /// Sets fallback `ctx_pct` (e.g. from `ptyd.overview` or remote telemetry) without stamping
+    /// `layer_a_ctx_ms`. Ignored while explicit telemetry owns `session_id`.
+    pub fn set_fallback_ctx_pct(&mut self, session_id: &str, ctx_pct: u8) -> bool {
+        if !self.can_mutate_session(session_id) {
+            return false;
+        }
+        let slot = &mut self
+            .entries
+            .entry(session_id.to_owned())
+            .or_default()
+            .telemetry;
+        if slot.has_explicit() {
+            return false;
+        }
+        let clamped = ctx_pct.min(100);
+        if slot.fallback_ctx_pct == Some(clamped) {
+            return false;
+        }
+        slot.fallback_ctx_pct = Some(clamped);
+        true
+    }
+
+    /// Clears fallback `ctx_pct` without disturbing explicit telemetry.
+    pub fn clear_fallback_ctx_pct(&mut self, session_id: &str) -> bool {
+        let Some(entry) = self.entries.get_mut(session_id) else {
+            return false;
+        };
+        let changed = entry.telemetry.fallback_ctx_pct.take().is_some();
+        self.prune_if_empty_untracked(session_id);
+        changed
+    }
+
     /// Clears the Layer-A freshness timestamp for `session_id` (e.g. on agent profile change).
     pub fn clear_layer_a_ctx(&mut self, session_id: &str) -> bool {
         let Some(entry) = self.entries.get_mut(session_id) else {
@@ -1174,12 +1237,17 @@ impl SessionLedger {
     ///    clearing `ctx_pct` or downgrading `agent_type` (`#480`).
     /// 2. Custom agent non-downgrade: never downgrades a custom registered agent (such as `"pi"`)
     ///    to `"shell"` / `"generic_shell"` (`#479`).
-    /// 3. Layer-A 15s TTL enforcement using injected `now_ms` (`#400`).
-    pub fn apply_layer_b_probe(
+    /// 3. Layer-A 15s TTL enforcement using injected `now_ms`, invoking `live_footer_ctx` lazily
+    ///    only when a stale-TTL `None` probe needs a footer re-check (`#400`).
+    pub fn apply_layer_b_probe<F>(
         &mut self,
         session_id: &str,
         probe: LayerBProbe<'_>,
-    ) -> LayerBOutcome {
+        live_footer_ctx: F,
+    ) -> LayerBOutcome
+    where
+        F: FnOnce(&str) -> Option<u8>,
+    {
         if !self.can_mutate_session(session_id) {
             return LayerBOutcome::Rejected;
         }
@@ -1199,32 +1267,40 @@ impl SessionLedger {
             next_slug
         };
         let agent_changed = effective_agent != prev_slug;
+        let next_canonical = canonical_profile_id(&effective_agent);
+        let supports_ctx =
+            profile_by_id(next_canonical).is_some_and(|p| p.capabilities().supports_ctx);
 
         let slot = &mut self
             .entries
             .entry(session_id.to_owned())
             .or_default()
             .telemetry;
-        if effective_agent == "shell" || agent_changed {
-            slot.layer_a_ctx_ms = None;
-        }
-        let layer_a_fresh = slot.is_layer_a_ctx_fresh(probe.now_ms);
         let prev_ctx = slot.fallback_ctx_pct;
 
-        if let Some(pct) = probe.probed_ctx_pct {
-            if !layer_a_fresh && probe.supports_ctx {
-                slot.fallback_ctx_pct = Some(pct.min(100));
-            }
-        } else if !layer_a_fresh {
-            if let Some(footer_pct) = probe
-                .live_footer_ctx
-                .filter(|_| probe.supports_ctx && !agent_changed)
-            {
-                slot.layer_a_ctx_ms = Some(probe.now_ms);
-                slot.fallback_ctx_pct = Some(footer_pct.min(100));
-            } else {
-                slot.fallback_ctx_pct = None;
-                slot.layer_a_ctx_ms = None;
+        if effective_agent == "shell" || effective_agent == "print" || agent_changed || !supports_ctx
+        {
+            slot.layer_a_ctx_ms = None;
+            slot.fallback_ctx_pct = None;
+        }
+
+        let layer_a_fresh = slot.is_layer_a_ctx_fresh(probe.now_ms);
+        if supports_ctx {
+            if let Some(pct) = probe.probed_ctx_pct {
+                if !layer_a_fresh {
+                    slot.fallback_ctx_pct = Some(pct.min(100));
+                }
+            } else if !layer_a_fresh {
+                if let Some(footer_pct) = (!agent_changed)
+                    .then(|| live_footer_ctx(next_canonical))
+                    .flatten()
+                {
+                    slot.layer_a_ctx_ms = Some(probe.now_ms);
+                    slot.fallback_ctx_pct = Some(footer_pct.min(100));
+                } else {
+                    slot.fallback_ctx_pct = None;
+                    slot.layer_a_ctx_ms = None;
+                }
             }
         }
 
@@ -1272,69 +1348,16 @@ impl SessionLedger {
         status: Option<OscProgramStatusState>,
     ) -> bool {
         let filtered = status.filter(|s| *s != OscProgramStatusState::Clear);
-        if filtered.is_none() {
-            let Some(entry) = self.entries.get_mut(session_id) else {
-                return false;
-            };
-            let changed = entry.telemetry.explicit_vt_status.take().is_some();
-            self.prune_if_empty_untracked(session_id);
-            return changed;
-        }
-        if !self.can_mutate_session(session_id) {
-            return false;
-        }
-        let slot = &mut self
-            .entries
-            .entry(session_id.to_owned())
-            .or_default()
-            .telemetry;
-        if slot.explicit_vt_status == filtered {
-            return false;
-        }
-        slot.explicit_vt_status = filtered;
-        true
-    }
-
-    /// Returns the in-band VT explicit program status for `session_id`, if any.
-    #[must_use]
-    pub fn explicit_vt_status(&self, session_id: &str) -> Option<OscProgramStatusState> {
-        self.entries
-            .get(session_id)
-            .and_then(|e| e.telemetry.explicit_vt_status())
+        self.set_telemetry_field(session_id, filtered, filtered.is_none(), |s| {
+            &mut s.explicit_vt_status
+        })
     }
 
     /// Updates the `needs_attention` flag for `session_id`.
     pub fn set_needs_attention(&mut self, session_id: &str, needs_attention: bool) -> bool {
-        if !needs_attention {
-            let Some(entry) = self.entries.get_mut(session_id) else {
-                return false;
-            };
-            let changed = entry.telemetry.needs_attention;
-            entry.telemetry.needs_attention = false;
-            self.prune_if_empty_untracked(session_id);
-            return changed;
-        }
-        if !self.can_mutate_session(session_id) {
-            return false;
-        }
-        let slot = &mut self
-            .entries
-            .entry(session_id.to_owned())
-            .or_default()
-            .telemetry;
-        if slot.needs_attention {
-            return false;
-        }
-        slot.needs_attention = true;
-        true
-    }
-
-    /// Returns whether `session_id` currently needs attention.
-    #[must_use]
-    pub fn needs_attention(&self, session_id: &str) -> bool {
-        self.entries
-            .get(session_id)
-            .is_some_and(|e| e.telemetry.needs_attention())
+        self.set_telemetry_field(session_id, needs_attention, !needs_attention, |s| {
+            &mut s.needs_attention
+        })
     }
 
     /// Updates `last_emitted_status` for `session_id`.
@@ -1343,35 +1366,9 @@ impl SessionLedger {
         session_id: &str,
         status: Option<SessionStatus>,
     ) -> bool {
-        if status.is_none() {
-            let Some(entry) = self.entries.get_mut(session_id) else {
-                return false;
-            };
-            let changed = entry.telemetry.last_emitted_status.take().is_some();
-            self.prune_if_empty_untracked(session_id);
-            return changed;
-        }
-        if !self.can_mutate_session(session_id) {
-            return false;
-        }
-        let slot = &mut self
-            .entries
-            .entry(session_id.to_owned())
-            .or_default()
-            .telemetry;
-        if slot.last_emitted_status == status {
-            return false;
-        }
-        slot.last_emitted_status = status;
-        true
-    }
-
-    /// Returns `last_emitted_status` for `session_id`, if any.
-    #[must_use]
-    pub fn last_emitted_status(&self, session_id: &str) -> Option<SessionStatus> {
-        self.entries
-            .get(session_id)
-            .and_then(|e| e.telemetry.last_emitted_status())
+        self.set_telemetry_field(session_id, status, status.is_none(), |s| {
+            &mut s.last_emitted_status
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -1379,19 +1376,42 @@ impl SessionLedger {
     // -------------------------------------------------------------------------
 
     /// Atomically moves all [`CwdSlot`] + [`TelemetrySlot`] + tracked state from `old_id` to
-    /// `new_id`, validating `new_id` fail-closed and refusing collisions with existing `new_id`.
+    /// `new_id`, validating `new_id` fail-closed.
+    ///
+    /// Refuses collisions when `new_id` is already tracked (or when `old_id` is untracked).
+    /// When `old_id` is a tracked optimistic UI session and an early untracked telemetry/CWD
+    /// packet already arrived at `new_id`, merges cleanly so neither `old_id`'s CWD nor
+    /// `new_id`'s early explicit telemetry is dropped (`#531`).
     pub fn rekey(&mut self, old_id: &str, new_id: &str) -> bool {
-        if !is_valid_session_id(old_id)
-            || !is_valid_session_id(new_id)
-            || old_id == new_id
-            || self.entries.contains_key(new_id)
-        {
+        if !is_valid_session_id(old_id) || !is_valid_session_id(new_id) || old_id == new_id {
             return false;
         }
-        let Some(entry) = self.entries.remove(old_id) else {
+        let Some(old_tracked) = self.entries.get(old_id).map(|e| e.tracked) else {
             return false;
         };
-        self.entries.insert(new_id.to_owned(), entry);
+        if let Some(existing_new) = self.entries.get(new_id) {
+            if existing_new.tracked || !old_tracked {
+                return false;
+            }
+        }
+        let Some(mut old_entry) = self.entries.remove(old_id) else {
+            return false;
+        };
+        if let Some(early_new) = self.entries.remove(new_id) {
+            if early_new.cwd.effective.is_some() && old_entry.cwd.effective.is_none() {
+                old_entry.cwd = early_new.cwd;
+            }
+            if early_new.telemetry.has_explicit() && !old_entry.telemetry.has_explicit() {
+                old_entry.telemetry.explicit = early_new.telemetry.explicit;
+                old_entry.telemetry.explicit_ctx_cleared = early_new.telemetry.explicit_ctx_cleared;
+                old_entry.telemetry.fallback_ctx_pct = None;
+                old_entry.telemetry.layer_a_ctx_ms = None;
+            }
+            if old_entry.telemetry.vt.is_none() {
+                old_entry.telemetry.vt = early_new.telemetry.vt;
+            }
+        }
+        self.entries.insert(new_id.to_owned(), old_entry);
         true
     }
 
@@ -1438,9 +1458,13 @@ impl SessionLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use owo_ctl::agent_profile::{OscProgramStatusKind, TokenUsage};
+    use owo_ctl::agent_profile::{OscProgramStatusKind, ProviderQuotaReading, TokenUsage};
 
-    fn explicit_telemetry(agent: &str, ctx_pct: Option<u8>, updated_unix_ms: u64) -> SessionTelemetry {
+    fn explicit_telemetry(
+        agent: &str,
+        ctx_pct: Option<u8>,
+        updated_unix_ms: u64,
+    ) -> SessionTelemetry {
         SessionTelemetry {
             source: TelemetrySource::Explicit,
             agent: Some(agent.to_owned()),
@@ -1450,8 +1474,18 @@ mod tests {
         }
     }
 
+    fn assert_cwd_invariant(ledger: &SessionLedger, sid: &str) {
+        if let Some(slot) = ledger.cwd_slot(sid) {
+            assert_eq!(
+                slot.effective().is_some(),
+                slot.source().is_some(),
+                "CwdSlot effective/source invariant broken for {sid}: {slot:?}"
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Fail-closed validation & Clone/purity invariants
+    // Fail-closed validation, purity & Clone isolation
     // -------------------------------------------------------------------------
 
     #[test]
@@ -1514,6 +1548,7 @@ mod tests {
                 Err(TelemetryRejectReason::InvalidSessionId)
             );
             assert!(!ledger.record_layer_a_ctx(bad, 40, 1_000));
+            assert!(!ledger.set_fallback_ctx_pct(bad, 40));
             assert_eq!(
                 ledger.apply_layer_b_probe(
                     bad,
@@ -1521,10 +1556,9 @@ mod tests {
                         current_agent_slug: "claude",
                         probed_agent_profile: "claude",
                         probed_ctx_pct: Some(40),
-                        supports_ctx: true,
-                        live_footer_ctx: None,
                         now_ms: 1_000,
                     },
+                    |_| None,
                 ),
                 LayerBOutcome::Rejected
             );
@@ -1564,13 +1598,32 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Bounded untracked cardinality cap (128)
+    // Bounded untracked cardinality cap (128) & zero empty-slot leak
     // -------------------------------------------------------------------------
 
     #[test]
     fn bounded_untracked_cardinality_cap_at_128_and_tracked_exempt()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut ledger = SessionLedger::new();
+
+        // Empty/invalid reconcile_ptyd_session_cwd calls must NEVER consume orphan cap slots.
+        for i in 0..MAX_UNTRACKED_SESSIONS {
+            assert_eq!(
+                ledger.reconcile_ptyd_session_cwd(
+                    &format!("ghost-{i}"),
+                    PtydCwdSync {
+                        raw_ptyd_cwd: Some(Path::new("/bad\x00path")),
+                        child_pid: None,
+                        live: false,
+                        is_local_connected: false,
+                        probed_cwd: None,
+                    },
+                ),
+                CwdUpdate::Ignored
+            );
+        }
+        assert_eq!(ledger.untracked_count(), 0);
+
         for i in 0..MAX_UNTRACKED_SESSIONS {
             let sid = format!("orphan-{i}");
             if i % 2 == 0 {
@@ -1583,7 +1636,11 @@ mod tests {
                 );
             } else {
                 assert_eq!(
-                    ledger.set_explicit_telemetry(&sid, explicit_telemetry("pi", Some(25), 1), false),
+                    ledger.set_explicit_telemetry(
+                        &sid,
+                        explicit_telemetry("pi", Some(25), 1),
+                        false
+                    ),
                     Ok(true)
                 );
             }
@@ -1646,21 +1703,44 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // #453 CWD precedence, PID respawn, local:* URI, and explicit `cd /`
+    // #453 CWD precedence, PID respawn, local:* URI, explicit `cd /`, symlinks
     // -------------------------------------------------------------------------
 
     #[test]
-    fn ticket_453_cwd_source_precedence_osc7_beats_explicit_ptyd_beats_probe() {
+    fn ticket_453_cwd_source_precedence_matrix_and_baselines() {
         let mut ledger = SessionLedger::new();
         ledger.mark_tracked("sess-1");
 
-        // 1. Cold start: ptyd holds explicit `/workspace/explicit` while child_pid probes `/home/dev`.
-        //    Explicit ptyd baseline suppresses stale child_pid probe with zero clobbering sync.
+        // 0. Seeded -> LiveProbe upgrades cleanly (Seeded never blocks LiveProbe).
+        assert_eq!(
+            ledger.seed_cwd("sess-1", "/workspace/seeded"),
+            CwdUpdate::Changed {
+                cwd: PathBuf::from("/workspace/seeded"),
+                should_sync_ptyd: false,
+            }
+        );
+        assert_eq!(
+            ledger.cwd_slot("sess-1").and_then(CwdSlot::source),
+            Some(CwdSource::Seeded)
+        );
+        assert_eq!(
+            ledger.record_live_probe_cwd("sess-1", "/workspace/probed-1", true),
+            CwdUpdate::Changed {
+                cwd: PathBuf::from("/workspace/probed-1"),
+                should_sync_ptyd: true,
+            }
+        );
+        assert_eq!(
+            ledger.cwd_slot("sess-1").and_then(CwdSlot::source),
+            Some(CwdSource::LiveProbe)
+        );
+
+        // 1. Cold/authoritative explicit ptyd CWD while child_pid sits at `/home/dev`.
         assert_eq!(
             ledger.reconcile_ptyd_session_cwd(
                 "sess-1",
                 PtydCwdSync {
-                    raw_ptyd_cwd: Some(Path::new("/workspace/explicit")),
+                    raw_ptyd_cwd: Some(Path::new("/workspace/explicit-a")),
                     child_pid: Some(7001),
                     live: true,
                     is_local_connected: true,
@@ -1668,14 +1748,25 @@ mod tests {
                 },
             ),
             CwdUpdate::Changed {
-                cwd: PathBuf::from("/workspace/explicit"),
+                cwd: PathBuf::from("/workspace/explicit-a"),
                 should_sync_ptyd: false,
             }
         );
-        assert_eq!(ledger.cwd_source("sess-1"), Some(CwdSource::ExplicitPtydBaseline));
         assert_eq!(
-            ledger.cwd_slot("sess-1").and_then(CwdSlot::explicit_ptyd_baseline),
+            ledger.cwd_slot("sess-1").and_then(CwdSlot::source),
+            Some(CwdSource::ExplicitPtydBaseline)
+        );
+        assert_eq!(
+            ledger
+                .cwd_slot("sess-1")
+                .and_then(CwdSlot::explicit_ptyd_baseline),
             Some(Path::new("/home/dev"))
+        );
+
+        // Seeded cannot downgrade PtydReported / ExplicitPtydBaseline / LiveProbe / LocalOsc7.
+        assert_eq!(
+            ledger.seed_cwd("sess-1", "/workspace/stale-seed"),
+            CwdUpdate::Ignored
         );
 
         // Interleaved probe still reporting baseline `/home/dev` is ignored (no ping-pong).
@@ -1683,7 +1774,48 @@ mod tests {
             ledger.record_live_probe_cwd("sess-1", "/home/dev", true),
             CwdUpdate::Ignored
         );
-        assert_eq!(ledger.cwd("sess-1"), Some(Path::new("/workspace/explicit")));
+        assert_eq!(
+            ledger.cwd("sess-1"),
+            Some(Path::new("/workspace/explicit-a"))
+        );
+
+        // Second external `ptyd.session_set_cwd` while baseline still matches `/home/dev` MUST
+        // return `CwdUpdate::Changed` (never silently mutate with `Unchanged`).
+        assert_eq!(
+            ledger.reconcile_ptyd_session_cwd(
+                "sess-1",
+                PtydCwdSync {
+                    raw_ptyd_cwd: Some(Path::new("/workspace/explicit-b")),
+                    child_pid: Some(7001),
+                    live: true,
+                    is_local_connected: true,
+                    probed_cwd: Some(Path::new("/home/dev")),
+                },
+            ),
+            CwdUpdate::Changed {
+                cwd: PathBuf::from("/workspace/explicit-b"),
+                should_sync_ptyd: false,
+            }
+        );
+
+        // Transient `probed_cwd: None` preserves `ExplicitPtydBaseline` source.
+        assert_eq!(
+            ledger.reconcile_ptyd_session_cwd(
+                "sess-1",
+                PtydCwdSync {
+                    raw_ptyd_cwd: Some(Path::new("/workspace/explicit-b")),
+                    child_pid: Some(7001),
+                    live: true,
+                    is_local_connected: true,
+                    probed_cwd: None,
+                },
+            ),
+            CwdUpdate::Unchanged
+        );
+        assert_eq!(
+            ledger.cwd_slot("sess-1").and_then(CwdSlot::source),
+            Some(CwdSource::ExplicitPtydBaseline)
+        );
 
         // 2. Real `cd /workspace/next` breaks the baseline and updates via live probe.
         assert_eq!(
@@ -1693,9 +1825,14 @@ mod tests {
                 should_sync_ptyd: true,
             }
         );
-        assert_eq!(ledger.cwd_source("sess-1"), Some(CwdSource::LiveProbe));
         assert_eq!(
-            ledger.cwd_slot("sess-1").and_then(CwdSlot::explicit_ptyd_baseline),
+            ledger.cwd_slot("sess-1").and_then(CwdSlot::source),
+            Some(CwdSource::LiveProbe)
+        );
+        assert_eq!(
+            ledger
+                .cwd_slot("sess-1")
+                .and_then(CwdSlot::explicit_ptyd_baseline),
             None
         );
 
@@ -1707,7 +1844,7 @@ mod tests {
                 should_sync_ptyd: true,
             }
         );
-        assert!(ledger.is_osc7_cwd_owned("sess-1"));
+        assert!(ledger.cwd_slot("sess-1").is_some_and(CwdSlot::is_osc7_owned));
 
         // Neither live probe nor explicit ptyd set_cwd can clobber active local OSC 7.
         assert_eq!(
@@ -1729,22 +1866,106 @@ mod tests {
             ledger.record_osc7_cwd("sess-1", "/workspace/osc7/"),
             CwdUpdate::Unchanged
         );
+        assert_cwd_invariant(&ledger, "sess-1");
     }
 
     #[test]
-    fn ticket_453_pid_respawn_resets_osc7_and_probe_baselines() {
+    fn ticket_453_real_cd_after_matching_reconcile_is_not_falsely_baselined() {
+        let mut ledger = SessionLedger::new();
+        ledger.mark_tracked("sess-cd");
+
+        // Tick 1: raw ptyd CWD and child_pid probe both agree on `/home/dev`.
+        assert_eq!(
+            ledger.reconcile_ptyd_session_cwd(
+                "sess-cd",
+                PtydCwdSync {
+                    raw_ptyd_cwd: Some(Path::new("/home/dev")),
+                    child_pid: Some(100),
+                    live: true,
+                    is_local_connected: true,
+                    probed_cwd: Some(Path::new("/home/dev")),
+                },
+            ),
+            CwdUpdate::Changed {
+                cwd: PathBuf::from("/home/dev"),
+                should_sync_ptyd: false,
+            }
+        );
+
+        // Tick 2: user runs `cd /workspace/next`; reconcile sees stale raw `/home/dev` + live
+        // probe `/workspace/next`. Must advance to `/workspace/next` (NOT baseline it!).
+        assert_eq!(
+            ledger.reconcile_ptyd_session_cwd(
+                "sess-cd",
+                PtydCwdSync {
+                    raw_ptyd_cwd: Some(Path::new("/home/dev")),
+                    child_pid: Some(100),
+                    live: true,
+                    is_local_connected: true,
+                    probed_cwd: Some(Path::new("/workspace/next")),
+                },
+            ),
+            CwdUpdate::Changed {
+                cwd: PathBuf::from("/workspace/next"),
+                should_sync_ptyd: true,
+            }
+        );
+        assert_eq!(
+            ledger
+                .cwd_slot("sess-cd")
+                .and_then(CwdSlot::explicit_ptyd_baseline),
+            None
+        );
+
+        // Tick 3: user runs `cd /`; reconcile sees stale raw `/workspace/next` + live probe `/`.
+        // Must advance to `/` with `should_sync_ptyd: true` instead of reverting to `/workspace/next`.
+        assert_eq!(
+            ledger.reconcile_ptyd_session_cwd(
+                "sess-cd",
+                PtydCwdSync {
+                    raw_ptyd_cwd: Some(Path::new("/workspace/next")),
+                    child_pid: Some(100),
+                    live: true,
+                    is_local_connected: true,
+                    probed_cwd: Some(Path::new("/workspace/next")),
+                },
+            ),
+            CwdUpdate::Unchanged
+        );
+        assert_eq!(
+            ledger.reconcile_ptyd_session_cwd(
+                "sess-cd",
+                PtydCwdSync {
+                    raw_ptyd_cwd: Some(Path::new("/workspace/next")),
+                    child_pid: Some(100),
+                    live: true,
+                    is_local_connected: true,
+                    probed_cwd: Some(Path::new("/")),
+                },
+            ),
+            CwdUpdate::Changed {
+                cwd: PathBuf::from("/"),
+                should_sync_ptyd: true,
+            }
+        );
+        assert_eq!(ledger.cwd("sess-cd"), Some(Path::new("/")));
+        assert_cwd_invariant(&ledger, "sess-cd");
+    }
+
+    #[test]
+    fn ticket_453_pid_respawn_resets_osc7_even_without_ptyd_reported_cwd() {
         let mut ledger = SessionLedger::new();
         ledger.mark_tracked("sess-a");
 
-        // Initial hydration at PID 5001, then OSC 7 takes ownership.
+        // Initial hydration at PID 5001 with `raw_ptyd_cwd: None`, then OSC 7 takes ownership.
         let _ = ledger.reconcile_ptyd_session_cwd(
             "sess-a",
             PtydCwdSync {
-                raw_ptyd_cwd: Some(Path::new("/home/dev")),
+                raw_ptyd_cwd: None,
                 child_pid: Some(5001),
                 live: true,
                 is_local_connected: true,
-                probed_cwd: Some(Path::new("/home/dev")),
+                probed_cwd: None,
             },
         );
         assert_eq!(
@@ -1754,7 +1975,7 @@ mod tests {
                 should_sync_ptyd: true,
             }
         );
-        assert!(ledger.is_osc7_cwd_owned("sess-a"));
+        assert!(ledger.cwd_slot("sess-a").is_some_and(CwdSlot::is_osc7_owned));
 
         // Same PID 5001 hydration keeps OSC 7 authoritative.
         assert_eq!(
@@ -1770,21 +1991,22 @@ mod tests {
             ),
             CwdUpdate::Unchanged
         );
-        assert!(ledger.is_osc7_cwd_owned("sess-a"));
+        assert!(ledger.cwd_slot("sess-a").is_some_and(CwdSlot::is_osc7_owned));
 
-        // Respawn under same session_id with new PID 6001 clears OSC 7 ownership and resumes probing.
+        // Respawn under same session_id with new PID 6001 and `raw_ptyd_cwd: None` preserves the
+        // effective/source invariant and re-enables live probing cleanly.
         let _ = ledger.reconcile_ptyd_session_cwd(
             "sess-a",
             PtydCwdSync {
-                raw_ptyd_cwd: Some(Path::new("/home/dev")),
+                raw_ptyd_cwd: None,
                 child_pid: Some(6001),
                 live: true,
                 is_local_connected: true,
-                probed_cwd: Some(Path::new("/home/dev")),
+                probed_cwd: None,
             },
         );
-        assert!(!ledger.is_osc7_cwd_owned("sess-a"));
-        assert_eq!(ledger.cwd("sess-a"), Some(Path::new("/home/dev")));
+        assert!(!ledger.cwd_slot("sess-a").is_some_and(CwdSlot::is_osc7_owned));
+        assert_cwd_invariant(&ledger, "sess-a");
         assert_eq!(
             ledger.record_live_probe_cwd("sess-a", "/workspace/repo-b", true),
             CwdUpdate::Changed {
@@ -1796,7 +2018,7 @@ mod tests {
     }
 
     #[test]
-    fn ticket_453_workspace_uri_local_preserved_against_probes() {
+    fn ticket_453_workspace_uri_local_preserved_against_probes_and_seeds() {
         let mut ledger = SessionLedger::new();
         ledger.mark_tracked("sess-uri");
 
@@ -1817,22 +2039,39 @@ mod tests {
             }
         );
         assert_eq!(ledger.cwd("sess-uri"), Some(Path::new("local:scratch")));
-        assert!(!ledger.is_osc7_cwd_owned("sess-uri"));
 
-        // Live probe must never overwrite a `local:*` workspace URI.
+        // Neither live probes, stale seeds, nor `raw_ptyd_cwd: None` reconciles clobber `local:*`.
         assert_eq!(
             ledger.record_live_probe_cwd("sess-uri", "/workspace/repo-a", true),
             CwdUpdate::Ignored
         );
+        assert_eq!(
+            ledger.seed_cwd("sess-uri", "/workspace/stale"),
+            CwdUpdate::Ignored
+        );
+        assert_eq!(
+            ledger.reconcile_ptyd_session_cwd(
+                "sess-uri",
+                PtydCwdSync {
+                    raw_ptyd_cwd: None,
+                    child_pid: Some(5003),
+                    live: true,
+                    is_local_connected: true,
+                    probed_cwd: Some(Path::new("/workspace/repo-a")),
+                },
+            ),
+            CwdUpdate::Unchanged
+        );
         assert_eq!(ledger.cwd("sess-uri"), Some(Path::new("local:scratch")));
-        assert!(!ledger.is_osc7_cwd_owned("sess-uri"));
+        assert!(!ledger.cwd_slot("sess-uri").is_some_and(CwdSlot::is_osc7_owned));
     }
 
     #[test]
-    fn ticket_453_explicit_cd_root_handled_cleanly_for_both_osc7_and_probe() {
+    fn ticket_453_explicit_cd_root_and_root_baseline_and_custom_comparator() {
         let mut ledger = SessionLedger::new();
         ledger.mark_tracked("sess-probe");
         ledger.mark_tracked("sess-osc7");
+        ledger.mark_tracked("sess-root-base");
 
         // Probe path: `/workspace/repo-a` -> `cd /` -> `cd /workspace/repo-b` without bricking.
         let _ = ledger.record_live_probe_cwd("sess-probe", "/workspace/repo-a", true);
@@ -1844,7 +2083,6 @@ mod tests {
             }
         );
         assert_eq!(ledger.cwd("sess-probe"), Some(Path::new("/")));
-        assert!(!ledger.is_osc7_cwd_owned("sess-probe"));
         assert_eq!(
             ledger.cwd_slot("sess-probe").and_then(CwdSlot::live_probed),
             None
@@ -1857,6 +2095,27 @@ mod tests {
             }
         );
 
+        // Explicit `ptyd.session_set_cwd` while shell sits at `"/"` resists stale `"/"` probes.
+        assert_eq!(
+            ledger.record_explicit_ptyd_cwd(
+                "sess-root-base",
+                "/workspace/app",
+                Some(PathBuf::from("/"))
+            ),
+            CwdUpdate::Changed {
+                cwd: PathBuf::from("/workspace/app"),
+                should_sync_ptyd: false,
+            }
+        );
+        assert_eq!(
+            ledger.record_live_probe_cwd("sess-root-base", "/", true),
+            CwdUpdate::Ignored
+        );
+        assert_eq!(
+            ledger.cwd("sess-root-base"),
+            Some(Path::new("/workspace/app"))
+        );
+
         // OSC 7 path: `/workspace/osc7` -> OSC 7 `cd /` stays at `/` even if probe reports stale dir.
         let _ = ledger.record_osc7_cwd("sess-osc7", "/workspace/osc7");
         assert_eq!(
@@ -1867,19 +2126,50 @@ mod tests {
             }
         );
         assert_eq!(ledger.cwd("sess-osc7"), Some(Path::new("/")));
-        assert!(ledger.is_osc7_cwd_owned("sess-osc7"));
         assert_eq!(
             ledger.record_live_probe_cwd("sess-osc7", "/workspace/osc7", true),
             CwdUpdate::Ignored
         );
-        assert_eq!(ledger.cwd("sess-osc7"), Some(Path::new("/")));
-
-        // Path traversal `..` is rejected fail-closed.
         assert_eq!(
             ledger.record_osc7_cwd("sess-osc7", "/workspace/../etc"),
             CwdUpdate::Ignored
         );
-        assert_eq!(ledger.cwd("sess-osc7"), Some(Path::new("/")));
+
+        // Injected symlink-equivalent comparator preserves display path without false divergence.
+        fn strip_private(p: &Path) -> &Path {
+            p.to_str()
+                .and_then(|s| s.strip_prefix("/private"))
+                .filter(|s| s.starts_with('/'))
+                .map_or(p, Path::new)
+        }
+        let symlink_eq = |a: &Path, b: &Path| lexical_paths_equal(strip_private(a), strip_private(b));
+        ledger.mark_tracked("sess-sym");
+        assert_eq!(
+            ledger.reconcile_ptyd_session_cwd_with(
+                "sess-sym",
+                PtydCwdSync {
+                    raw_ptyd_cwd: Some(Path::new("/var/work")),
+                    child_pid: Some(9001),
+                    live: true,
+                    is_local_connected: true,
+                    probed_cwd: Some(Path::new("/private/var/work")),
+                },
+                symlink_eq,
+            ),
+            CwdUpdate::Changed {
+                cwd: PathBuf::from("/var/work"),
+                should_sync_ptyd: false,
+            }
+        );
+        assert_eq!(
+            ledger.cwd_slot("sess-sym").and_then(CwdSlot::source),
+            Some(CwdSource::LiveProbe)
+        );
+        assert_eq!(
+            ledger.record_live_probe_cwd_with("sess-sym", "/private/var/work", true, symlink_eq),
+            CwdUpdate::Unchanged
+        );
+        assert_eq!(ledger.cwd("sess-sym"), Some(Path::new("/var/work")));
     }
 
     // -------------------------------------------------------------------------
@@ -1896,13 +2186,27 @@ mod tests {
         assert!(ledger.record_layer_a_ctx("sess-pi", 72, 10_000));
         assert_eq!(ledger.effective_ctx_pct("sess-pi"), Some(72));
 
-        // Set explicit telemetry for custom agent `"pi"` at 61%.
-        assert_eq!(
-            ledger.set_explicit_telemetry("sess-pi", explicit_telemetry("pi", Some(61), 100), false),
-            Ok(true)
-        );
+        // Set explicit telemetry for custom agent `"pi"` at 61% with quota reset metadata.
+        let mut initial = explicit_telemetry("pi", Some(61), 100);
+        initial.quota = Some(ProviderQuotaReading {
+            provider: "pi".to_owned(),
+            five_h_pct: Some(20),
+            seven_d_pct: Some(10),
+            pace_delta_pct: Some(-4),
+            five_h_resets_at_unix_ms: Some(999_000),
+            seven_d_resets_at_unix_ms: Some(1_999_000),
+            five_h_reset_label: Some("in 2h".to_owned()),
+            seven_d_reset_label: Some("in 3d".to_owned()),
+            updated_unix_ms: 100,
+        });
+        assert_eq!(ledger.set_explicit_telemetry("sess-pi", initial, false), Ok(true));
         assert_eq!(ledger.effective_ctx_pct("sess-pi"), Some(61));
-        assert_eq!(ledger.effective_agent_slug("sess-pi", "shell"), "pi");
+        assert_eq!(
+            ledger
+                .telemetry_slot("sess-pi")
+                .map(|s| s.effective_agent_slug("shell")),
+            Some("pi".to_owned())
+        );
 
         // LiveDataPoller (Layer B) probe returning generic_shell + ctx_pct: None must NOT wipe.
         assert_eq!(
@@ -1912,35 +2216,75 @@ mod tests {
                     current_agent_slug: "pi",
                     probed_agent_profile: "generic_shell",
                     probed_ctx_pct: None,
-                    supports_ctx: false,
-                    live_footer_ctx: None,
                     now_ms: 12_000,
                 },
+                |_| None,
             ),
             LayerBOutcome::IgnoredExplicitActive
         );
         assert_eq!(ledger.effective_ctx_pct("sess-pi"), Some(61));
-        assert_eq!(ledger.effective_agent_slug("sess-pi", "pi"), "pi");
 
-        // Explicit `ptyd.usage` with `ctx_pct: null` AND stale token counters must NOT resurrect
-        // `ctx_pct` from either tokens or old Layer A/B values.
+        // Explicit `ptyd.usage` with `ctx_pct: null`, stale token counters, and partial quota
+        // preserves prior quota pace/reset metadata AND never resurrects `ctx_pct` (not even via
+        // direct `SessionTelemetry::effective_ctx_pct()`).
         let mut null_usage = explicit_telemetry("pi", None, 200);
         null_usage.tokens = Some(TokenUsage {
+            input: Some(1_200),
             context_used: Some(50_000),
             context_window: Some(100_000),
             ..TokenUsage::default()
         });
+        null_usage.quota = Some(ProviderQuotaReading {
+            provider: "pi".to_owned(),
+            five_h_pct: Some(35),
+            seven_d_pct: Some(15),
+            pace_delta_pct: None,
+            five_h_resets_at_unix_ms: None,
+            seven_d_resets_at_unix_ms: None,
+            five_h_reset_label: None,
+            seven_d_reset_label: None,
+            updated_unix_ms: 200,
+        });
         assert_eq!(
             ledger.apply_explicit_usage("sess-pi", null_usage, true),
-            Ok(true)
+            Ok(ExplicitUsageOutcome::Applied { changed: true })
         );
         assert_eq!(ledger.effective_ctx_pct("sess-pi"), None);
+        assert_eq!(
+            ledger
+                .explicit_telemetry("sess-pi")
+                .and_then(SessionTelemetry::effective_ctx_pct),
+            None,
+            "direct SessionTelemetry::effective_ctx_pct must also not resurrect ctx_pct: null"
+        );
+        assert_eq!(
+            ledger
+                .explicit_telemetry("sess-pi")
+                .and_then(|t| t.tokens)
+                .and_then(|tok| tok.input),
+            Some(1_200)
+        );
+        assert_eq!(
+            ledger
+                .explicit_telemetry("sess-pi")
+                .and_then(|t| t.quota.as_ref())
+                .and_then(|q| q.five_h_reset_label.as_deref()),
+            Some("in 2h")
+        );
+        assert_eq!(
+            ledger
+                .explicit_telemetry("sess-pi")
+                .and_then(|t| t.quota.as_ref())
+                .and_then(|q| q.pace_delta_pct),
+            Some(-4)
+        );
         assert!(ledger
             .telemetry_slot("sess-pi")
             .is_some_and(TelemetrySlot::is_explicit_ctx_cleared));
 
-        // Layer A and Layer B ticks arriving while explicit is active cannot resurrect `ctx_pct`.
+        // Layer A, fallback setter, and Layer B ticks cannot resurrect `ctx_pct`.
         assert!(!ledger.record_layer_a_ctx("sess-pi", 88, 13_000));
+        assert!(!ledger.set_fallback_ctx_pct("sess-pi", 88));
         assert_eq!(
             ledger.apply_layer_b_probe(
                 "sess-pi",
@@ -1948,19 +2292,18 @@ mod tests {
                     current_agent_slug: "pi",
                     probed_agent_profile: "claude",
                     probed_ctx_pct: Some(88),
-                    supports_ctx: true,
-                    live_footer_ctx: Some(88),
                     now_ms: 14_000,
                 },
+                |_| Some(88),
             ),
             LayerBOutcome::IgnoredExplicitActive
         );
         assert_eq!(ledger.effective_ctx_pct("sess-pi"), None);
 
-        // Stale `updated_unix_ms` (<= 200) is ignored cleanly.
+        // Stale `updated_unix_ms` (<= 200) returns `IgnoredStale` cleanly.
         assert_eq!(
             ledger.apply_explicit_usage("sess-pi", explicit_telemetry("pi", Some(95), 150), false),
-            Ok(false)
+            Ok(ExplicitUsageOutcome::IgnoredStale)
         );
         assert_eq!(ledger.effective_ctx_pct("sess-pi"), None);
 
@@ -1980,7 +2323,8 @@ mod tests {
     }
 
     #[test]
-    fn ticket_479_custom_agent_pi_never_downgraded_to_shell() {
+    fn ticket_479_custom_agent_pi_never_downgraded_to_shell()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut ledger = SessionLedger::new();
         ledger.mark_tracked("sess-pi");
 
@@ -1992,10 +2336,9 @@ mod tests {
                     current_agent_slug: "pi",
                     probed_agent_profile: "generic_shell",
                     probed_ctx_pct: None,
-                    supports_ctx: false,
-                    live_footer_ctx: None,
                     now_ms: 1_000,
                 },
+                |_| None,
             ),
             LayerBOutcome::Applied {
                 effective_agent: "pi".to_owned(),
@@ -2020,16 +2363,26 @@ mod tests {
         );
 
         // While explicit telemetry is active, explicit `agent: "shell"` never downgrades `pi`.
-        let _ = ledger.set_explicit_telemetry("sess-pi", explicit_telemetry("shell", Some(20), 1), false);
-        assert_eq!(ledger.effective_agent_slug("sess-pi", "pi"), "pi");
+        assert!(ledger.set_explicit_telemetry(
+            "sess-pi",
+            explicit_telemetry("shell", Some(20), 1),
+            false
+        )?);
+        assert_eq!(
+            ledger
+                .telemetry_slot("sess-pi")
+                .map(|s| s.effective_agent_slug("pi")),
+            Some("pi".to_owned())
+        );
         assert_eq!(
             ledger.resolve_overview_agent_profile("sess-pi", "shell", "shell"),
             None
         );
+        Ok(())
     }
 
     #[test]
-    fn ticket_400_layer_a_ttl_deterministic_and_per_session_isolated() {
+    fn ticket_400_layer_a_ttl_deterministic_and_clears_ctx_on_shell_transition() {
         let mut ledger = SessionLedger::new();
         ledger.mark_tracked("sess-a");
         ledger.mark_tracked("sess-b");
@@ -2039,7 +2392,10 @@ mod tests {
         assert_eq!(ledger.effective_ctx_pct("sess-b"), None);
 
         // At exact boundary `10_000 + 15_000 = 25_000`, Layer A is still fresh and blocks Layer B.
-        assert!(ledger.is_layer_a_ctx_fresh("sess-a", 25_000));
+        assert!(ledger
+            .telemetry_slot("sess-a")
+            .is_some_and(|s| s.is_layer_a_ctx_fresh(25_000)));
+        let mut footer_scans = 0usize;
         assert_eq!(
             ledger.apply_layer_b_probe(
                 "sess-a",
@@ -2047,9 +2403,11 @@ mod tests {
                     current_agent_slug: "claude",
                     probed_agent_profile: "claude",
                     probed_ctx_pct: Some(11),
-                    supports_ctx: true,
-                    live_footer_ctx: None,
                     now_ms: 25_000,
+                },
+                |_| {
+                    footer_scans += 1;
+                    Some(99)
                 },
             ),
             LayerBOutcome::Applied {
@@ -2059,12 +2417,14 @@ mod tests {
                 ctx_changed: false,
             }
         );
+        assert_eq!(footer_scans, 0, "fresh Layer A must not trigger footer scan");
 
         // Reverse timestamp (`now_ms < recorded_ms`) is NOT considered fresh.
-        assert!(!ledger.is_layer_a_ctx_fresh("sess-a", 9_999));
+        assert!(!ledger
+            .telemetry_slot("sess-a")
+            .is_some_and(|s| s.is_layer_a_ctx_fresh(9_999)));
 
         // At `25_001` (1ms past 15s TTL), Layer A expires and Layer B applies cleanly.
-        assert!(!ledger.is_layer_a_ctx_fresh("sess-a", 25_001));
         assert_eq!(
             ledger.apply_layer_b_probe(
                 "sess-a",
@@ -2072,10 +2432,9 @@ mod tests {
                     current_agent_slug: "claude",
                     probed_agent_profile: "claude",
                     probed_ctx_pct: Some(19),
-                    supports_ctx: true,
-                    live_footer_ctx: None,
                     now_ms: 25_001,
                 },
+                |_| None,
             ),
             LayerBOutcome::Applied {
                 effective_agent: "claude".to_owned(),
@@ -2086,7 +2445,7 @@ mod tests {
         );
         assert_eq!(ledger.effective_ctx_pct("sess-a"), Some(19));
 
-        // When Layer B reports `None` after TTL expiry, a live footer reading refreshes Layer A.
+        // When Layer B reports `None` after TTL expiry, lazy live footer scan refreshes Layer A.
         assert_eq!(
             ledger.apply_layer_b_probe(
                 "sess-a",
@@ -2094,9 +2453,12 @@ mod tests {
                     current_agent_slug: "claude",
                     probed_agent_profile: "claude",
                     probed_ctx_pct: None,
-                    supports_ctx: true,
-                    live_footer_ctx: Some(37),
                     now_ms: 50_000,
+                },
+                |canonical| {
+                    assert_eq!(canonical, "claude");
+                    footer_scans += 1;
+                    Some(37)
                 },
             ),
             LayerBOutcome::Applied {
@@ -2106,20 +2468,23 @@ mod tests {
                 ctx_changed: true,
             }
         );
-        assert!(ledger.is_layer_a_ctx_fresh("sess-a", 60_000));
+        assert_eq!(footer_scans, 1);
+        assert!(ledger
+            .telemetry_slot("sess-a")
+            .is_some_and(|s| s.is_layer_a_ctx_fresh(60_000)));
 
-        // Returning to `"shell"` clears Layer A immediately without bleeding into `sess-b`.
+        // Transitioning `"claude"` -> `"shell"` clears `fallback_ctx_pct` even if a stale
+        // `probed_ctx_pct: Some(37)` arrived alongside it!
         assert_eq!(
             ledger.apply_layer_b_probe(
                 "sess-a",
                 LayerBProbe {
                     current_agent_slug: "claude",
                     probed_agent_profile: "shell",
-                    probed_ctx_pct: None,
-                    supports_ctx: false,
-                    live_footer_ctx: None,
+                    probed_ctx_pct: Some(37),
                     now_ms: 60_500,
                 },
+                |_| Some(37),
             ),
             LayerBOutcome::Applied {
                 effective_agent: "shell".to_owned(),
@@ -2128,80 +2493,103 @@ mod tests {
                 ctx_changed: true,
             }
         );
-        assert!(!ledger.is_layer_a_ctx_fresh("sess-a", 60_500));
+        assert_eq!(ledger.effective_ctx_pct("sess-a"), None);
         assert_eq!(ledger.effective_ctx_pct("sess-b"), None);
     }
 
     #[test]
-    fn ticket_480_vt_telemetry_orthogonal_and_status_precedence()
+    fn ticket_480_vt_telemetry_orthogonal_and_bulk_clear_and_fallback_helpers()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut ledger = SessionLedger::new();
         ledger.mark_tracked("sess-vt");
 
-        // In-band VT telemetry does NOT disable Layer B fallback.
+        // In-band VT telemetry does NOT disable Layer B fallback and counts toward has_any_telemetry.
         let vt = SessionVtTelemetry {
             attention_kind: Some(OscProgramStatusKind::Permission),
             attention_message: Some("Approve command".to_owned()),
             progress: Some(45),
             resume_id: Some("res-480".to_owned()),
         };
+        assert!(!ledger.has_any_telemetry());
         assert!(ledger.set_vt_telemetry("sess-vt", vt.clone()));
+        assert!(ledger.has_any_telemetry());
         assert_eq!(ledger.vt_telemetry("sess-vt"), Some(&vt));
         assert!(!ledger.has_explicit_telemetry("sess-vt"));
-        assert_eq!(
-            ledger.apply_layer_b_probe(
-                "sess-vt",
-                LayerBProbe {
-                    current_agent_slug: "claude",
-                    probed_agent_profile: "claude",
-                    probed_ctx_pct: Some(33),
-                    supports_ctx: true,
-                    live_footer_ctx: None,
-                    now_ms: 5_000,
-                },
-            ),
-            LayerBOutcome::Applied {
-                effective_agent: "claude".to_owned(),
-                agent_changed: false,
-                effective_ctx_pct: Some(33),
-                ctx_changed: true,
-            }
-        );
+
+        // Direct fallback ctx_pct setter/clearer does not stamp layer_a_ctx_ms.
+        assert!(ledger.set_fallback_ctx_pct("sess-vt", 28));
+        assert_eq!(ledger.effective_ctx_pct("sess-vt"), Some(28));
+        assert!(!ledger
+            .telemetry_slot("sess-vt")
+            .is_some_and(|s| s.is_layer_a_ctx_fresh(1_000)));
+        assert!(ledger.clear_fallback_ctx_pct("sess-vt"));
+        assert_eq!(ledger.effective_ctx_pct("sess-vt"), None);
+
+        // `clear_layer_a_ctx` expires freshness without touching explicit telemetry.
+        assert!(ledger.record_layer_a_ctx("sess-vt", 33, 5_000));
+        assert!(ledger.clear_layer_a_ctx("sess-vt"));
+        assert!(!ledger
+            .telemetry_slot("sess-vt")
+            .is_some_and(|s| s.is_layer_a_ctx_fresh(5_000)));
 
         // Status precedence: explicit VT OSC 7501 status > explicit ptyd.telemetry status.
         let mut tele = explicit_telemetry("claude", Some(50), 10);
         tele.status = Some(OscProgramStatusState::Working);
-        let _ = ledger.set_explicit_telemetry("sess-vt", tele, false)?;
+        assert!(ledger.set_explicit_telemetry("sess-vt", tele, false)?);
         assert_eq!(
-            ledger.effective_explicit_status("sess-vt"),
+            ledger
+                .telemetry_slot("sess-vt")
+                .and_then(TelemetrySlot::effective_explicit_status),
             Some(SessionStatus::Running)
         );
         assert!(ledger.set_explicit_vt_status("sess-vt", Some(OscProgramStatusState::Blocked)));
         assert_eq!(
-            ledger.effective_explicit_status("sess-vt"),
+            ledger
+                .telemetry_slot("sess-vt")
+                .and_then(TelemetrySlot::effective_explicit_status),
             Some(SessionStatus::NeedsAttention)
         );
         assert!(ledger.set_explicit_vt_status("sess-vt", Some(OscProgramStatusState::Clear)));
         assert_eq!(
-            ledger.effective_explicit_status("sess-vt"),
+            ledger
+                .telemetry_slot("sess-vt")
+                .and_then(TelemetrySlot::effective_explicit_status),
             Some(SessionStatus::Running)
         );
+
+        // Bulk clear frees untracked explicit telemetry entries while preserving VT-only telemetry.
+        assert!(ledger.set_explicit_telemetry(
+            "orphan-exp",
+            explicit_telemetry("pi", Some(40), 20),
+            false
+        )?);
+        assert_eq!(ledger.untracked_count(), 1);
+        let mut ids = ledger.explicit_telemetry_session_ids();
+        ids.sort();
+        assert_eq!(ids, vec!["orphan-exp".to_owned(), "sess-vt".to_owned()]);
+        let mut cleared = ledger.clear_all_explicit_telemetry();
+        cleared.sort();
+        assert_eq!(cleared, vec!["orphan-exp".to_owned(), "sess-vt".to_owned()]);
+        assert_eq!(ledger.untracked_count(), 0);
+        assert!(ledger.has_any_telemetry(), "VT telemetry still present");
+        assert!(ledger.set_vt_telemetry("sess-vt", SessionVtTelemetry::default()));
+        assert!(!ledger.has_any_telemetry());
         Ok(())
     }
 
     // -------------------------------------------------------------------------
-    // #450, #455 Atomic rekey, remove, and retain_live(live_ids, print_ids)
+    // #450, #455 Atomic rekey (including early-telemetry merge), remove, retain_live
     // -------------------------------------------------------------------------
 
     #[test]
-    fn ticket_450_atomic_rekey_migrates_all_cwd_and_telemetry_state()
+    fn ticket_450_atomic_rekey_migrates_all_state_and_merges_early_untracked_telemetry()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut ledger = SessionLedger::new();
         ledger.mark_tracked("ui-temp-1");
         let _ = ledger.record_osc7_cwd("ui-temp-1", "/workspace/project");
         let mut tele = explicit_telemetry("pi", Some(64), 400);
         tele.status = Some(OscProgramStatusState::Working);
-        let _ = ledger.set_explicit_telemetry("ui-temp-1", tele.clone(), false)?;
+        assert!(ledger.set_explicit_telemetry("ui-temp-1", tele, false)?);
         let vt = SessionVtTelemetry {
             progress: Some(80),
             resume_id: Some("tok-450".to_owned()),
@@ -2216,9 +2604,9 @@ mod tests {
         assert!(!ledger.rekey("ui-temp-1", "pty\u{202E}bad"));
         assert!(!ledger.rekey("ui-temp-1", "pty\x00bad"));
         assert!(!ledger.rekey("ui-temp-1", "ui-temp-1"));
-        assert!(ledger.is_osc7_cwd_owned("ui-temp-1"));
+        assert!(ledger.cwd_slot("ui-temp-1").is_some_and(CwdSlot::is_osc7_owned));
 
-        // Fail-closed: colliding target ID leaves both entries untouched.
+        // Fail-closed: colliding tracked target ID leaves both entries untouched.
         ledger.mark_tracked("existing-pty");
         let _ = ledger.record_osc7_cwd("existing-pty", "/workspace/other");
         assert!(!ledger.rekey("ui-temp-1", "existing-pty"));
@@ -2230,19 +2618,39 @@ mod tests {
         assert!(ledger.cwd_slot("ui-temp-1").is_none());
         assert!(ledger.telemetry_slot("ui-temp-1").is_none());
         assert!(ledger.is_tracked("pty-real-450"));
-        assert!(ledger.is_osc7_cwd_owned("pty-real-450"));
-        assert_eq!(ledger.cwd("pty-real-450"), Some(Path::new("/workspace/project")));
+        assert!(ledger
+            .cwd_slot("pty-real-450")
+            .is_some_and(CwdSlot::is_osc7_owned));
+        assert_eq!(
+            ledger.cwd("pty-real-450"),
+            Some(Path::new("/workspace/project"))
+        );
         assert_eq!(ledger.effective_ctx_pct("pty-real-450"), Some(64));
         assert_eq!(ledger.vt_telemetry("pty-real-450"), Some(&vt));
+        let slot = ledger
+            .telemetry_slot("pty-real-450")
+            .ok_or("missing rekeyed telemetry slot")?;
+        assert_eq!(slot.explicit_vt_status(), Some(OscProgramStatusState::Blocked));
+        assert!(slot.needs_attention());
+        assert_eq!(slot.last_emitted_status(), Some(SessionStatus::Running));
+
+        // Optimistic tracked session rekeying onto a target with early-arriving untracked
+        // explicit telemetry merges cleanly without losing CWD or early telemetry (#531).
+        ledger.mark_tracked("ui-opt-2");
+        let _ = ledger.seed_cwd("ui-opt-2", "/workspace/new-sess");
+        assert!(ledger.set_explicit_telemetry(
+            "pty-early-2",
+            explicit_telemetry("pi", Some(22), 500),
+            false
+        )?);
+        assert!(!ledger.is_tracked("pty-early-2"));
+        assert!(ledger.rekey("ui-opt-2", "pty-early-2"));
+        assert!(ledger.is_tracked("pty-early-2"));
         assert_eq!(
-            ledger.explicit_vt_status("pty-real-450"),
-            Some(OscProgramStatusState::Blocked)
+            ledger.cwd("pty-early-2"),
+            Some(Path::new("/workspace/new-sess"))
         );
-        assert!(ledger.needs_attention("pty-real-450"));
-        assert_eq!(
-            ledger.last_emitted_status("pty-real-450"),
-            Some(SessionStatus::Running)
-        );
+        assert_eq!(ledger.effective_ctx_pct("pty-early-2"), Some(22));
 
         // Atomic remove clears everything for the rekeyed ID.
         assert!(ledger.remove("pty-real-450"));
@@ -2261,12 +2669,24 @@ mod tests {
         ledger.mark_tracked("print:bambu-a1");
 
         let _ = ledger.record_osc7_cwd("live-1", "/workspace/live");
-        let _ = ledger.set_explicit_telemetry("live-1", explicit_telemetry("claude", Some(45), 1), false)?;
+        assert!(ledger.set_explicit_telemetry(
+            "live-1",
+            explicit_telemetry("claude", Some(45), 1),
+            false
+        )?);
         let _ = ledger.record_osc7_cwd("dead-1", "/workspace/dead");
-        let _ = ledger.set_explicit_telemetry("dead-1", explicit_telemetry("pi", Some(88), 2), false)?;
+        assert!(ledger.set_explicit_telemetry(
+            "dead-1",
+            explicit_telemetry("pi", Some(88), 2),
+            false
+        )?);
         let _ = ledger.seed_cwd("print:bambu-a1", "local:print");
         assert!(ledger.set_last_emitted_status("print:bambu-a1", Some(SessionStatus::Running)));
-        let _ = ledger.set_explicit_telemetry("orphan-dead", explicit_telemetry("codex", Some(12), 3), false)?;
+        assert!(ledger.set_explicit_telemetry(
+            "orphan-dead",
+            explicit_telemetry("codex", Some(12), 3),
+            false
+        )?);
 
         // Refresh reports only `live-1` (plus an invalid ID that must be ignored) while
         // `print:bambu-a1` is passed in `print_ids`.
@@ -2282,7 +2702,9 @@ mod tests {
         assert_eq!(ledger.effective_ctx_pct("live-1"), Some(45));
         assert_eq!(ledger.cwd("print:bambu-a1"), Some(Path::new("local:print")));
         assert_eq!(
-            ledger.last_emitted_status("print:bambu-a1"),
+            ledger
+                .telemetry_slot("print:bambu-a1")
+                .and_then(TelemetrySlot::last_emitted_status),
             Some(SessionStatus::Running)
         );
         assert!(ledger.is_tracked("print:bambu-a1"));
