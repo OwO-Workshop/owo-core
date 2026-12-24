@@ -1,5 +1,5 @@
 //! OwO Mux control-plane wire codec, `owod` request builders, `SCM_RIGHTS` stream-open draining,
-//! and pending-request timeout tracker extracted from `runtime_bridge.rs` (`#528`).
+//! and pending-request timeout tracker.
 
 use std::collections::HashMap;
 use std::io;
@@ -1444,6 +1444,7 @@ mod tests {
 
     use std::io::Cursor;
     use std::os::fd::AsFd;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use owo_ctl::{
         read_frame, send_stream_fd, BackoffConfig, InjectBatchParams, InjectEvent, ShmRegion,
@@ -1456,10 +1457,34 @@ mod tests {
         HelperPendingApproval,
     };
 
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     type DecodedReq = (u64, String, Map<String, Value>);
     type DecodedNotify = (String, Map<String, Value>);
 
-    fn decode_req(buf: &[u8]) -> Result<DecodedReq, Box<dyn std::error::Error>> {
+    static SHM_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct ShmTestDir(PathBuf);
+
+    impl ShmTestDir {
+        fn new(prefix: &str) -> TestResult<Self> {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let seq = SHM_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+            std::fs::create_dir(&dir)?;
+            let guard = Self(dir);
+            std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o700))?;
+            Ok(guard)
+        }
+    }
+
+    impl Drop for ShmTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn decode_req(buf: &[u8]) -> TestResult<DecodedReq> {
         let mut cursor = Cursor::new(buf);
         match read_frame(&mut cursor, MAX_FRAME_BYTES)? {
             Envelope::Req { id, method, params } => Ok((id, method, params)),
@@ -1467,7 +1492,7 @@ mod tests {
         }
     }
 
-    fn decode_notify(buf: &[u8]) -> Result<DecodedNotify, Box<dyn std::error::Error>> {
+    fn decode_notify(buf: &[u8]) -> TestResult<DecodedNotify> {
         let mut cursor = Cursor::new(buf);
         match read_frame(&mut cursor, MAX_FRAME_BYTES)? {
             Envelope::Notify { method, params, .. } => Ok((method, params)),
@@ -1475,127 +1500,88 @@ mod tests {
         }
     }
 
+    fn in_flight(kind: PendingMuxReq, sent_at: Instant) -> InFlightMuxReq {
+        InFlightMuxReq {
+            kind,
+            method: "service.call".into(),
+            dst: "ptyd".into(),
+            sent_at,
+            req_bytes: 32,
+        }
+    }
+
+    struct WireHarness {
+        buf: Vec<u8>,
+        next_id: u64,
+        pending: HashMap<u64, InFlightMuxReq>,
+    }
+
+    impl WireHarness {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                next_id: 1,
+                pending: HashMap::new(),
+            }
+        }
+
+        fn send_and_decode<F>(&mut self, f: F) -> TestResult<DecodedReq>
+        where
+            F: FnOnce(&mut Vec<u8>, &mut u64, &mut HashMap<u64, InFlightMuxReq>) -> Result<(), CtlError>,
+        {
+            self.buf.clear();
+            f(&mut self.buf, &mut self.next_id, &mut self.pending)?;
+            decode_req(&self.buf)
+        }
+
+        fn assert_ptyd_call<F>(&mut self, expected_action: &str, f: F) -> TestResult<(u64, Map<String, Value>)>
+        where
+            F: FnOnce(&mut Vec<u8>, &mut u64, &mut HashMap<u64, InFlightMuxReq>) -> Result<(), CtlError>,
+        {
+            let (id, method, params) = self.send_and_decode(f)?;
+            assert_eq!(method, "service.call");
+            assert_eq!(params.get("service_id"), Some(&json!("ptyd")));
+            assert_eq!(params.get("action"), Some(&json!(expected_action)));
+            let args = params
+                .get("arguments")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or("missing service.call arguments")?;
+            Ok((id, args))
+        }
+    }
+
     #[test]
-    fn sweep_expired_pending_reqs_handles_timeouts_retry_after_and_shm_backoff(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let now = Instant::now();
-        let stale = now - Duration::from_secs(20);
-        let fresh = now - Duration::from_secs(2);
+    fn sweep_expired_pending_reqs_handles_timeouts_retry_after_and_shm_backoff() -> TestResult {
+        // Anchor forward from `base` so Instant arithmetic never underflows on fresh VMs.
+        let base = Instant::now();
+        let stale = base;
+        let fresh = base + Duration::from_secs(18);
+        let now = base + Duration::from_secs(20);
 
         let mut pending = HashMap::new();
         let entries = [
-            (1, PendingMuxReq::LogSubscribe, "log.subscribe", "owod", stale),
-            (3, PendingMuxReq::StreamOpenBuddyShm, "stream.open", "buddy", stale),
-            (
-                5,
-                PendingMuxReq::StreamOpenPrintShm {
-                    device_id: "x1c-01".into(),
-                },
-                "stream.open",
-                "print",
-                stale,
-            ),
-            (7, PendingMuxReq::ServiceHealth, "service.health", "owod", stale),
-            (
-                9,
-                PendingMuxReq::Workspace {
-                    sid: "s1".into(),
-                    cwd: "/tmp/ws".into(),
-                    is_refresh: false,
-                },
-                "service.call",
-                "ptyd",
-                stale,
-            ),
-            (
-                11,
-                PendingMuxReq::ArtifactList {
-                    session: "s1".into(),
-                    pty: "p1".into(),
-                    cwd: "/tmp/ws".into(),
-                },
-                "service.call",
-                "ptyd",
-                stale,
-            ),
-            (
-                13,
-                PendingMuxReq::PtySessionSetCwd {
-                    session: "s1".into(),
-                    cwd: "/tmp/old".into(),
-                },
-                "service.call",
-                "ptyd",
-                stale,
-            ),
-            (
-                15,
-                PendingMuxReq::PtySessionSetCwd {
-                    session: "s2".into(),
-                    cwd: "/tmp/stale".into(),
-                },
-                "service.call",
-                "ptyd",
-                stale,
-            ),
-            (17, PendingMuxReq::AuthList, "service.call", "auth", stale),
-            (19, PendingMuxReq::SpeakDictationList, "service.call", "speak", stale),
-            (21, PendingMuxReq::PtyFolderList, "service.call", "ptyd", stale),
-            (
-                23,
-                PendingMuxReq::PtySessionList {
-                    requested_active: "s1".into(),
-                },
-                "service.call",
-                "ptyd",
-                stale,
-            ),
-            (25, PendingMuxReq::PtyBoxStatus, "service.call", "ptyd", stale),
-            (
-                27,
-                PendingMuxReq::BuddyAsk { request_id: 9001 },
-                "service.call",
-                "buddy",
-                stale,
-            ),
-            (
-                29,
-                PendingMuxReq::PtyPresetSync { is_edit: true },
-                "service.call",
-                "ptyd",
-                stale,
-            ),
-            (31, PendingMuxReq::PtyAgentSync, "service.call", "ptyd", stale),
-            (
-                33,
-                PendingMuxReq::ServiceStart {
-                    service_id: "buddy".into(),
-                },
-                "service.start",
-                "owod",
-                stale,
-            ),
-            (
-                35,
-                PendingMuxReq::ServiceStart {
-                    service_id: "ptyd".into(),
-                },
-                "service.start",
-                "owod",
-                fresh,
-            ),
+            (1, PendingMuxReq::LogSubscribe, stale),
+            (3, PendingMuxReq::StreamOpenBuddyShm, stale),
+            (5, PendingMuxReq::StreamOpenPrintShm { device_id: "x1c-01".into() }, stale),
+            (7, PendingMuxReq::ServiceHealth, stale),
+            (9, PendingMuxReq::Workspace { sid: "s1".into(), cwd: "/tmp/ws".into(), is_refresh: false }, stale),
+            (11, PendingMuxReq::ArtifactList { session: "s1".into(), pty: "p1".into(), cwd: "/tmp/ws".into() }, stale),
+            (13, PendingMuxReq::PtySessionSetCwd { session: "s1".into(), cwd: "/tmp/old".into() }, stale),
+            (15, PendingMuxReq::PtySessionSetCwd { session: "s2".into(), cwd: "/tmp/stale".into() }, stale),
+            (17, PendingMuxReq::AuthList, stale),
+            (19, PendingMuxReq::SpeakDictationList, stale),
+            (21, PendingMuxReq::PtyFolderList, stale),
+            (23, PendingMuxReq::PtySessionList { requested_active: "s1".into() }, stale),
+            (25, PendingMuxReq::PtyBoxStatus, stale),
+            (27, PendingMuxReq::BuddyAsk { request_id: 9001 }, stale),
+            (29, PendingMuxReq::PtyPresetSync { is_edit: true }, stale),
+            (31, PendingMuxReq::PtyAgentSync, stale),
+            (33, PendingMuxReq::ServiceStart { service_id: "buddy".into() }, stale),
+            (35, PendingMuxReq::ServiceStart { service_id: "ptyd".into() }, fresh),
         ];
-        for (id, kind, method, dst, sent_at) in entries {
-            pending.insert(
-                id,
-                InFlightMuxReq {
-                    kind,
-                    method: method.into(),
-                    dst: dst.into(),
-                    sent_at,
-                    req_bytes: 32,
-                },
-            );
+        for (id, kind, sent_at) in entries {
+            pending.insert(id, in_flight(kind, sent_at));
         }
 
         let mut flags = BridgePendingFlags {
@@ -1617,12 +1603,8 @@ mod tests {
             buddy_start_in_flight: true,
             ..BridgePendingFlags::default()
         };
-        flags
-            .in_flight_set_cwds
-            .insert("s1".into(), "/tmp/old".into());
-        flags
-            .in_flight_set_cwds
-            .insert("s2".into(), "/tmp/newer".into());
+        flags.in_flight_set_cwds.insert("s1".into(), "/tmp/old".into());
+        flags.in_flight_set_cwds.insert("s2".into(), "/tmp/newer".into());
 
         let mut shm_backoff = ReconnectMachine::new(BackoffConfig::default(), 42);
         let sweep = sweep_expired_pending_reqs(
@@ -1640,7 +1622,6 @@ mod tests {
         assert!(first_retry > now);
         assert_eq!(shm_backoff.attempt(), 1);
         assert!(sweep.shm_timeout_err.is_some());
-
         assert!(!flags.print_shm_pending);
         assert_eq!(
             sweep.print_shm_timeout.as_ref().map(|(d, _)| d.as_str()),
@@ -1649,10 +1630,7 @@ mod tests {
         assert!(!flags.health_pending);
         assert!(!flags.workspace_pending);
         assert!(!flags.artifact_list_pending);
-        assert_eq!(
-            flags.artifact_list_retry_after,
-            Some(now + Duration::from_secs(2))
-        );
+        assert_eq!(flags.artifact_list_retry_after, Some(now + Duration::from_secs(2)));
         assert!(!flags.in_flight_set_cwds.contains_key("s1"));
         assert_eq!(
             flags.in_flight_set_cwds.get("s2").map(String::as_str),
@@ -1672,10 +1650,7 @@ mod tests {
         assert!(!flags.preset_edit_in_flight);
         assert_eq!(sweep.preset_sync, Some(true));
         assert!(!flags.agent_sync_pending);
-        assert_eq!(
-            flags.agent_sync_retry_after,
-            Some(now + Duration::from_secs(5))
-        );
+        assert_eq!(flags.agent_sync_retry_after, Some(now + Duration::from_secs(5)));
         assert!(!flags.buddy_start_in_flight);
         assert_eq!(pending.len(), 1, "fresh entry must remain pending");
         assert!(pending.contains_key(&35));
@@ -1684,13 +1659,7 @@ mod tests {
         let now2 = now + Duration::from_secs(30);
         pending.insert(
             37,
-            InFlightMuxReq {
-                kind: PendingMuxReq::StreamOpenBuddyShm,
-                method: "stream.open".into(),
-                dst: "buddy".into(),
-                sent_at: now2 - Duration::from_secs(20),
-                req_bytes: 24,
-            },
+            in_flight(PendingMuxReq::StreamOpenBuddyShm, base + Duration::from_secs(30)),
         );
         flags.shm_pending = true;
         let sweep2 = sweep_expired_pending_reqs(
@@ -1706,57 +1675,46 @@ mod tests {
         let second_retry = flags.shm_retry_after.ok_or("missing second shm_retry_after")?;
         assert!(second_retry > now2);
 
-        // Cover remaining sweep branches: LogUnsubscribe, PtySessionCreate, PtyStreamOpen,
-        // PtyReconnect, PtyPresetSync { is_edit: false }, and non-buddy ServiceStart.
-        for (id, kind) in [
-            (41, PendingMuxReq::LogUnsubscribe),
-            (
-                43,
-                PendingMuxReq::PtySessionCreate {
-                    ui_session_id: "u1".into(),
-                    is_auto_bootstrap: false,
-                    retry_args: None,
-                },
-            ),
-            (
-                45,
-                PendingMuxReq::PtyStreamOpen {
-                    ui_session_id: "u1".into(),
-                    pty_session_id: "p1".into(),
-                    framed: true,
-                },
-            ),
-            (
-                47,
-                PendingMuxReq::PtyReconnect {
-                    ui_session_id: "u1".into(),
-                    pty_session_id: None,
-                    host_id: "box-1".into(),
-                },
-            ),
-            (49, PendingMuxReq::PtyPresetSync { is_edit: false }),
-            (
-                51,
-                PendingMuxReq::ServiceStart {
-                    service_id: "ptyd".into(),
-                },
-            ),
-        ] {
-            pending.insert(
-                id,
-                InFlightMuxReq {
-                    kind,
-                    method: "service.call".into(),
-                    dst: "ptyd".into(),
-                    sent_at: now2 - Duration::from_secs(20),
-                    req_bytes: 16,
-                },
+        // Sweep each PTY bootstrap variant individually so none can mask another.
+        let pty_bootstrap_variants = [
+            PendingMuxReq::PtySessionCreate {
+                ui_session_id: "u1".into(),
+                is_auto_bootstrap: false,
+                retry_args: None,
+            },
+            PendingMuxReq::PtyStreamOpen {
+                ui_session_id: "u1".into(),
+                pty_session_id: "p1".into(),
+                framed: true,
+            },
+            PendingMuxReq::PtyReconnect {
+                ui_session_id: "u1".into(),
+                pty_session_id: None,
+                host_id: "box-1".into(),
+            },
+        ];
+        for (idx, kind) in pty_bootstrap_variants.into_iter().enumerate() {
+            let req_id = 41 + (idx as u64) * 2;
+            pending.insert(req_id, in_flight(kind, base));
+            flags.pty_bootstrap_pending = true;
+            flags.pty_retry_after = None;
+            let _ = sweep_expired_pending_reqs(
+                &mut pending,
+                &mut flags,
+                &mut shm_backoff,
+                now2,
+                PENDING_RPC_TIMEOUT,
             );
+            assert!(!flags.pty_bootstrap_pending);
+            assert_eq!(flags.pty_retry_after, Some(now2 + Duration::from_secs(2)));
         }
+
+        // Remaining distinct branches: LogUnsubscribe, non-edit PtyPresetSync, non-buddy ServiceStart.
+        pending.insert(51, in_flight(PendingMuxReq::LogUnsubscribe, base));
+        pending.insert(53, in_flight(PendingMuxReq::PtyPresetSync { is_edit: false }, base));
+        pending.insert(55, in_flight(PendingMuxReq::ServiceStart { service_id: "ptyd".into() }, base));
         flags.log_sub_pending = true;
         flags.log_sub_retry_after = None;
-        flags.pty_bootstrap_pending = true;
-        flags.pty_retry_after = None;
         flags.preset_sync_pending = true;
         flags.preset_edit_in_flight = true;
         flags.buddy_start_in_flight = true;
@@ -1769,8 +1727,6 @@ mod tests {
         );
         assert!(!flags.log_sub_pending);
         assert_eq!(flags.log_sub_retry_after, Some(now2 + Duration::from_secs(2)));
-        assert!(!flags.pty_bootstrap_pending);
-        assert_eq!(flags.pty_retry_after, Some(now2 + Duration::from_secs(2)));
         assert!(!flags.preset_sync_pending);
         assert!(!flags.preset_edit_in_flight);
         assert_eq!(sweep3.preset_sync, Some(false));
@@ -1782,13 +1738,12 @@ mod tests {
     }
 
     #[test]
-    fn pillar5_helper_approve_timeout_sweep_unlocks_retry_without_clearing_card(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn pillar5_helper_approve_timeout_sweep_unlocks_retry_without_clearing_card() -> TestResult {
         let approval_id = "apr_0123456789abcdef0123456789abcdef";
         let fresh_id = "apr_fedcba9876543210fedcba9876543210";
-        let now = Instant::now();
+        let base = Instant::now();
+        let now = base + Duration::from_secs(16);
 
-        // Set up an inline Pillar 5 approval card and click Allow so the submitting gate locks.
         let clock = ManualClock::new(1_000);
         let mut shell = BoringShell::new();
         let open_modal = InjectBatchParams {
@@ -1799,8 +1754,7 @@ mod tests {
             }],
             ..InjectBatchParams::default()
         };
-        let open_out = shell.inject_batch(&open_modal, &clock)?;
-        assert!(open_out.helper_modal_open);
+        assert!(shell.inject_batch(&open_modal, &clock)?.helper_modal_open);
         shell.set_helper_pending_approval(Some(HelperPendingApproval {
             turn_id: 7,
             approval_id: approval_id.into(),
@@ -1834,39 +1788,30 @@ mod tests {
                 value: None,
             }]
         );
-        // Duplicate submission while in-flight must be suppressed by the pending gate.
+        // Duplicate click while in-flight must be suppressed by the pending gate.
         let _ = shell.inject_batch(&allow_click, &clock)?;
-        assert!(
-            shell.take_helper_approval_actions().is_empty(),
-            "in-flight submitting gate must block duplicate approval clicks"
-        );
+        assert!(shell.take_helper_approval_actions().is_empty());
 
         let mut pending = HashMap::new();
         pending.insert(
             101,
-            InFlightMuxReq {
-                kind: PendingMuxReq::HelperApprove {
+            in_flight(
+                PendingMuxReq::HelperApprove {
                     approval_id: approval_id.into(),
                     decision: "allow".into(),
                 },
-                method: "service.call".into(),
-                dst: "ptyd".into(),
-                sent_at: now - Duration::from_secs(16),
-                req_bytes: 48,
-            },
+                base,
+            ),
         );
         pending.insert(
             103,
-            InFlightMuxReq {
-                kind: PendingMuxReq::HelperApprove {
+            in_flight(
+                PendingMuxReq::HelperApprove {
                     approval_id: fresh_id.into(),
                     decision: "deny".into(),
                 },
-                method: "service.call".into(),
-                dst: "ptyd".into(),
-                sent_at: now - Duration::from_secs(3),
-                req_bytes: 48,
-            },
+                base + Duration::from_secs(13),
+            ),
         );
 
         let mut flags = BridgePendingFlags::default();
@@ -1882,7 +1827,6 @@ mod tests {
         assert!(!pending.contains_key(&101));
         assert!(pending.contains_key(&103));
 
-        // Applying the swept timeout error unlocks the pending retry gate without clearing the card.
         for expired_id in &sweep.helper_approvals {
             shell.apply_helper_approval_result(expired_id, Err("approval request timed out"));
         }
@@ -1891,7 +1835,6 @@ mod tests {
             .ok_or("Pillar 5 approval card must remain visible after timeout sweep")?;
         assert_eq!(card.approval_id, approval_id);
 
-        // User can now retry the approval action cleanly.
         let _ = shell.inject_batch(&allow_click, &clock)?;
         assert_eq!(
             shell.take_helper_approval_actions(),
@@ -1906,79 +1849,60 @@ mod tests {
     }
 
     #[test]
-    fn wire_round_trip_send_req_config_service_shm_perm_and_plugin(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut next_id = 1u64;
-        let mut pending = HashMap::new();
+    fn wire_round_trip_send_req_config_service_shm_perm_and_plugin() -> TestResult {
+        let mut h = WireHarness::new();
 
-        // send_req -> non-service.call sets dst = "owod" and increments next_req_id by 2.
-        let mut buf = Vec::new();
-        send_config_get(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES)?;
-        assert_eq!(next_id, 3);
-        let (id, method, params) = decode_req(&buf)?;
-        assert_eq!(id, 1);
-        assert_eq!(method, "config.get");
+        let (id, method, params) =
+            h.send_and_decode(|b, n, p| send_config_get(b, n, p, MAX_FRAME_BYTES))?;
+        assert_eq!((id, h.next_id, method.as_str()), (1, 3, "config.get"));
         assert!(params.is_empty());
-        let entry = pending.get(&1).ok_or("missing pending id 1")?;
+        let entry = h.pending.get(&1).ok_or("missing pending id 1")?;
         assert_eq!(entry.dst, "owod");
         assert!(entry.req_bytes > 0);
+        assert!(matches!(entry.kind, PendingMuxReq::ConfigGet { reset_omitted: false }));
+
+        let (id, method, _) =
+            h.send_and_decode(|b, n, p| send_config_get_with_reset(b, n, p, MAX_FRAME_BYTES, true))?;
+        assert_eq!((id, method.as_str()), (3, "config.get"));
         assert!(matches!(
-            entry.kind,
-            PendingMuxReq::ConfigGet {
-                reset_omitted: false
-            }
+            h.pending.get(&3).map(|r| &r.kind),
+            Some(PendingMuxReq::ConfigGet { reset_omitted: true })
         ));
 
-        buf.clear();
-        send_config_get_with_reset(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, true)?;
-        let (id, method, _) = decode_req(&buf)?;
-        assert_eq!(id, 3);
-        assert_eq!(method, "config.get");
-        assert!(matches!(
-            pending.get(&3).map(|r| &r.kind),
-            Some(PendingMuxReq::ConfigGet {
-                reset_omitted: true
-            })
-        ));
-
-        buf.clear();
-        send_service_start(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "buddy")?;
-        let (id, method, params) = decode_req(&buf)?;
-        assert_eq!(id, 5);
-        assert_eq!(method, "service.start");
+        let (id, method, params) =
+            h.send_and_decode(|b, n, p| send_service_start(b, n, p, MAX_FRAME_BYTES, "buddy"))?;
+        assert_eq!((id, method.as_str()), (5, "service.start"));
         assert_eq!(params.get("service_id"), Some(&json!("buddy")));
 
-        // send_stream_close writes Notify frame.
-        buf.clear();
-        send_stream_close(&mut buf, MAX_FRAME_BYTES, 42, "late_timeout");
-        let (method, params) = decode_notify(&buf)?;
+        h.buf.clear();
+        send_stream_close(&mut h.buf, MAX_FRAME_BYTES, 42, "late_timeout");
+        let (method, params) = decode_notify(&h.buf)?;
         assert_eq!(method, METHOD_STREAM_CLOSE);
         assert_eq!(params.get("stream_id"), Some(&json!(42)));
         assert_eq!(params.get("reason"), Some(&json!("late_timeout")));
 
-        // request_shm_stream sets pending_flag and encodes StreamOpenParams.
-        buf.clear();
         let mut shm_flag = false;
         let mut extra = Map::new();
         extra.insert("device_id".into(), json!("p1s-desk"));
-        request_shm_stream(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            ShmStreamSpec {
-                service_id: "print",
-                purpose: "print_camera",
-                max_bytes: 65_536,
-                extra,
-                kind: PendingMuxReq::StreamOpenPrintShm {
-                    device_id: "p1s-desk".into(),
+        let (_, method, params) = h.send_and_decode(|b, n, p| {
+            request_shm_stream(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                ShmStreamSpec {
+                    service_id: "print",
+                    purpose: "print_camera",
+                    max_bytes: 65_536,
+                    extra,
+                    kind: PendingMuxReq::StreamOpenPrintShm {
+                        device_id: "p1s-desk".into(),
+                    },
                 },
-            },
-            &mut shm_flag,
-        )?;
+                &mut shm_flag,
+            )
+        })?;
         assert!(shm_flag);
-        let (_, method, params) = decode_req(&buf)?;
         assert_eq!(method, "stream.open");
         assert_eq!(params.get("service_id"), Some(&json!("print")));
         assert_eq!(params.get("purpose"), Some(&json!("print_camera")));
@@ -1987,39 +1911,35 @@ mod tests {
         assert_eq!(params.get("max_bytes"), Some(&json!(65_536)));
         assert_eq!(params.get("device_id"), Some(&json!("p1s-desk")));
 
-        // send_auth_perm_call timeout_ms differs for perm_audit vs other actions.
-        buf.clear();
-        send_auth_perm_call(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            "perm_audit",
-            json!({"host_id": "local"}),
-            PendingMuxReq::AuthPermAudit,
-        )?;
-        let (audit_id, method, params) = decode_req(&buf)?;
+        let (audit_id, method, params) = h.send_and_decode(|b, n, p| {
+            send_auth_perm_call(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                "perm_audit",
+                json!({"host_id": "local"}),
+                PendingMuxReq::AuthPermAudit,
+            )
+        })?;
         assert_eq!(method, "service.call");
         assert_eq!(params.get("service_id"), Some(&json!("auth")));
         assert_eq!(params.get("action"), Some(&json!("perm_audit")));
         assert_eq!(params.get("timeout_ms"), Some(&json!(15_000)));
-        assert_eq!(
-            pending.get(&audit_id).map(|r| r.dst.as_str()),
-            Some("auth")
-        );
+        assert_eq!(h.pending.get(&audit_id).map(|r| r.dst.as_str()), Some("auth"));
 
-        buf.clear();
-        send_mux_perm_report(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            vec![MuxTccProbeEntry {
-                permission: "desktop".into(),
-                status: "granted".into(),
-            }],
-        )?;
-        let (_, _, params) = decode_req(&buf)?;
+        let (_, _, params) = h.send_and_decode(|b, n, p| {
+            send_mux_perm_report(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                vec![MuxTccProbeEntry {
+                    permission: "desktop".into(),
+                    status: "granted".into(),
+                }],
+            )
+        })?;
         assert_eq!(params.get("action"), Some(&json!("perm_report")));
         assert_eq!(params.get("timeout_ms"), Some(&json!(10_000)));
         let args = params
@@ -2032,59 +1952,38 @@ mod tests {
             Some(&json!([{"permission": "desktop", "status": "granted"}]))
         );
 
-        // request_plugin_launch: with action -> service.call; without -> service.start.
-        buf.clear();
-        request_plugin_launch(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            "print",
-            Some("open_window"),
-        )?;
-        let (_, method, params) = decode_req(&buf)?;
+        let (_, method, params) = h.send_and_decode(|b, n, p| {
+            request_plugin_launch(b, n, p, MAX_FRAME_BYTES, "print", Some("open_window"))
+        })?;
         assert_eq!(method, "service.call");
         assert_eq!(params.get("service_id"), Some(&json!("print")));
         assert_eq!(params.get("action"), Some(&json!("open_window")));
 
-        buf.clear();
-        request_plugin_launch(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            "print",
-            Some("   "),
-        )?;
-        let (_, method, params) = decode_req(&buf)?;
+        let (_, method, params) = h.send_and_decode(|b, n, p| {
+            request_plugin_launch(b, n, p, MAX_FRAME_BYTES, "print", Some("   "))
+        })?;
         assert_eq!(method, "service.start");
         assert_eq!(params.get("service_id"), Some(&json!("print")));
 
-        buf.clear();
-        request_service_call_empty(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            "ptyd",
-            "box_wake",
-            PendingMuxReq::PtyBoxWake,
-        )?;
-        let (_, method, params) = decode_req(&buf)?;
-        assert_eq!(method, "service.call");
-        assert_eq!(params.get("service_id"), Some(&json!("ptyd")));
-        assert_eq!(params.get("action"), Some(&json!("box_wake")));
-        assert_eq!(params.get("arguments"), Some(&json!({})));
+        let (_, args) = h.assert_ptyd_call("box_wake", |b, n, p| {
+            request_service_call_empty(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                "ptyd",
+                "box_wake",
+                PendingMuxReq::PtyBoxWake,
+            )
+        })?;
+        assert!(args.is_empty());
         Ok(())
     }
 
     #[test]
-    fn wire_round_trip_auth_buddy_and_mux_events() -> Result<(), Box<dyn std::error::Error>> {
-        let mut next_id = 1u64;
-        let mut pending = HashMap::new();
-        let mut buf = Vec::new();
+    fn wire_round_trip_auth_buddy_and_mux_events() -> TestResult {
+        let mut h = WireHarness::new();
 
-        // Auth actions round-trip.
         let auth_cases = [
             (
                 AuthShellAction::Switch {
@@ -2124,240 +2023,339 @@ mod tests {
             ),
         ];
         for (action, expected_name) in auth_cases {
-            buf.clear();
             let (enc_name, enc_args) = encode_auth_shell_action(&action);
             assert_eq!(enc_name, expected_name);
-            request_auth_shell_action(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, &action)?;
-            let (_, method, params) = decode_req(&buf)?;
+            let (_, method, params) = h.send_and_decode(|b, n, p| {
+                request_auth_shell_action(b, n, p, MAX_FRAME_BYTES, &action)
+            })?;
             assert_eq!(method, "service.call");
             assert_eq!(params.get("service_id"), Some(&json!("auth")));
             assert_eq!(params.get("action"), Some(&json!(expected_name)));
             assert_eq!(params.get("arguments"), Some(&Value::Object(enc_args)));
         }
 
-        // Buddy actions round-trip (including Ask -> PendingMuxReq::BuddyAsk).
-        let ask_action = BuddyShellAction::Ask {
-            request_id: 77,
-            prompt: "check build".into(),
-            workspace_context: json!({"cwd": "/tmp/repo"}),
-        };
-        buf.clear();
-        request_buddy_shell_action(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, &ask_action)?;
-        let (ask_id, method, params) = decode_req(&buf)?;
-        assert_eq!(method, "service.call");
-        assert_eq!(params.get("service_id"), Some(&json!("buddy")));
-        assert_eq!(params.get("action"), Some(&json!("ask")));
-        assert!(matches!(
-            pending.get(&ask_id).map(|r| &r.kind),
-            Some(PendingMuxReq::BuddyAsk { request_id: 77 })
-        ));
+        let buddy_cases = [
+            (
+                BuddyShellAction::PropEvent {
+                    prop_id: "lamp".into(),
+                    event: "tap".into(),
+                },
+                "prop_event",
+                json!({"prop_id": "lamp", "event": "tap"}),
+            ),
+            (
+                BuddyShellAction::Select {
+                    buddy_id: "owl".into(),
+                },
+                "select",
+                json!({"buddy_id": "owl"}),
+            ),
+            (
+                BuddyShellAction::Equip {
+                    buddy_id: "owl".into(),
+                    slot: "hat".into(),
+                    gear_id: Some("crown".into()),
+                },
+                "equip",
+                json!({"buddy_id": "owl", "slot": "hat", "gear_id": "crown"}),
+            ),
+            (
+                BuddyShellAction::Equip {
+                    buddy_id: "owl".into(),
+                    slot: "hat".into(),
+                    gear_id: None,
+                },
+                "equip",
+                json!({"buddy_id": "owl", "slot": "hat", "gear_id": null}),
+            ),
+            (
+                BuddyShellAction::Care {
+                    action: "pet".into(),
+                },
+                "care",
+                json!({"action": "pet"}),
+            ),
+            (
+                BuddyShellAction::Animate {
+                    animation: "wave".into(),
+                },
+                "animate",
+                json!({"animation": "wave"}),
+            ),
+            (
+                BuddyShellAction::Ask {
+                    request_id: 77,
+                    prompt: "check build".into(),
+                    workspace_context: json!({"cwd": "/tmp/repo"}),
+                },
+                "ask",
+                json!({"prompt": "check build", "workspace_context": {"cwd": "/tmp/repo"}}),
+            ),
+        ];
+        for (action, expected_name, expected_args) in buddy_cases {
+            let (enc_name, enc_args) = encode_buddy_shell_action(&action);
+            assert_eq!(enc_name, expected_name);
+            assert_eq!(Value::Object(enc_args), expected_args);
+            let (req_id, method, params) = h.send_and_decode(|b, n, p| {
+                request_buddy_shell_action(b, n, p, MAX_FRAME_BYTES, &action)
+            })?;
+            assert_eq!(method, "service.call");
+            assert_eq!(params.get("service_id"), Some(&json!("buddy")));
+            assert_eq!(params.get("action"), Some(&json!(expected_name)));
+            assert_eq!(params.get("arguments"), Some(&expected_args));
+            if matches!(action, BuddyShellAction::Ask { .. }) {
+                assert!(matches!(
+                    h.pending.get(&req_id).map(|r| &r.kind),
+                    Some(PendingMuxReq::BuddyAsk { request_id: 77 })
+                ));
+            } else {
+                assert!(matches!(
+                    h.pending.get(&req_id).map(|r| &r.kind),
+                    Some(PendingMuxReq::BuddyAction)
+                ));
+            }
+        }
 
-        let equip_none = BuddyShellAction::Equip {
-            buddy_id: "owl".into(),
-            slot: "hat".into(),
-            gear_id: None,
-        };
-        let (eq_name, eq_args) = encode_buddy_shell_action(&equip_none);
-        assert_eq!(eq_name, "equip");
-        assert_eq!(eq_args.get("gear_id"), Some(&Value::Null));
-
-        // MuxBuddyEvent round-trip via emit_mux_buddy_event.
         let ev = MuxBuddyEvent {
             topic: "mux.output_ok".into(),
             summary: "tests passed".into(),
             biome: Some("cozy-studio".into()),
             session_id: Some("s1".into()),
         };
-        buf.clear();
-        emit_mux_buddy_event(&mut buf, MAX_FRAME_BYTES, &ev)?;
-        let (method, params) = decode_notify(&buf)?;
+        h.buf.clear();
+        emit_mux_buddy_event(&mut h.buf, MAX_FRAME_BYTES, &ev)?;
+        let (method, params) = decode_notify(&h.buf)?;
         assert_eq!(method, "events.emit");
         assert_eq!(params.get("topic"), Some(&json!("mux.output_ok")));
         assert_eq!(params.get("source_service"), Some(&json!(MUX_SERVICE_ID)));
-        let payload = params
-            .get("payload")
-            .and_then(Value::as_object)
-            .ok_or("missing event payload")?;
-        assert_eq!(payload.get("summary"), Some(&json!("tests passed")));
-        assert_eq!(payload.get("biome"), Some(&json!("cozy-studio")));
-        assert_eq!(payload.get("session_id"), Some(&json!("s1")));
+        assert_eq!(
+            params.get("payload"),
+            Some(&json!({"summary": "tests passed", "biome": "cozy-studio", "session_id": "s1"}))
+        );
         Ok(())
     }
 
     #[test]
-    fn wire_round_trip_pty_requests() -> Result<(), Box<dyn std::error::Error>> {
-        let mut next_id = 1u64;
-        let mut pending = HashMap::new();
-        let mut buf = Vec::new();
+    fn wire_round_trip_pty_requests() -> TestResult {
+        let mut h = WireHarness::new();
 
-        // request_pty_session_create: clamps cols/rows and populates retry_args when explicit session_id given.
+        // Local create: clamps cols/rows and populates retry_args when explicit session_id is set.
         let cli_args = vec!["-l".to_owned()];
-        request_pty_session_create(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            PtyCreateSpec {
-                preset_id: None,
-                ui_session_id: "ui-1",
-                session_id: Some("pty-1"),
-                is_auto_bootstrap: true,
-                title: "Main",
-                folder_id: Some("f-1"),
-                cols: 10,
-                rows: 2,
-                cwd: Some("/tmp/ws"),
-                host_id: None,
-                transport: None,
-                ssh_target: None,
-                agent: Some("claude"),
-                program: Some("/bin/zsh"),
-                args: &cli_args,
-            },
-        )?;
-        let (create_id, method, params) = decode_req(&buf)?;
-        assert_eq!(method, "service.call");
-        assert_eq!(params.get("service_id"), Some(&json!("ptyd")));
-        assert_eq!(params.get("action"), Some(&json!("session_create")));
-        let args = params
-            .get("arguments")
-            .and_then(Value::as_object)
-            .ok_or("session_create args")?;
+        let (create_id, args) = h.assert_ptyd_call("session_create", |b, n, p| {
+            request_pty_session_create(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                PtyCreateSpec {
+                    preset_id: None,
+                    ui_session_id: "ui-1",
+                    session_id: Some("pty-1"),
+                    is_auto_bootstrap: true,
+                    title: "Main",
+                    folder_id: Some("f-1"),
+                    cols: 10,
+                    rows: 2,
+                    cwd: Some("/tmp/ws"),
+                    host_id: None,
+                    transport: None,
+                    ssh_target: None,
+                    agent: Some("claude"),
+                    program: Some("/bin/zsh"),
+                    args: &cli_args,
+                },
+            )
+        })?;
         assert_eq!(args.get("cols"), Some(&json!(20)));
         assert_eq!(args.get("rows"), Some(&json!(6)));
         assert_eq!(args.get("session_id"), Some(&json!("pty-1")));
         assert_eq!(args.get("provider"), Some(&json!("claude")));
         assert_eq!(args.get("program"), Some(&json!("/bin/zsh")));
+        assert_eq!(args.get("args"), Some(&json!(["-l"])));
         let Some(PendingMuxReq::PtySessionCreate {
             ui_session_id,
             is_auto_bootstrap,
             retry_args,
-        }) = pending.get(&create_id).map(|r| &r.kind)
+        }) = h.pending.get(&create_id).map(|r| &r.kind)
         else {
             return Err("expected PtySessionCreate pending kind".into());
         };
         assert_eq!(ui_session_id, "ui-1");
         assert!(*is_auto_bootstrap);
-        let retry = retry_args.as_ref().ok_or("expected retry_args")?;
-        assert!(!retry.contains_key("session_id"));
+        assert!(!retry_args.as_ref().ok_or("expected retry_args")?.contains_key("session_id"));
 
-        // Framed vs unframed PTY stream open.
-        buf.clear();
-        request_pty_stream_open(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "ui-1", "pty-1")?;
-        let (_, method, params) = decode_req(&buf)?;
+        // Preset create omits program/args and retry_args.
+        let (preset_id, preset_args) = h.assert_ptyd_call("session_create", |b, n, p| {
+            request_pty_session_create(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                PtyCreateSpec {
+                    preset_id: Some("dev-claude"),
+                    ui_session_id: "ui-2",
+                    session_id: Some("pty-2"),
+                    is_auto_bootstrap: false,
+                    title: "Preset",
+                    folder_id: None,
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    host_id: None,
+                    transport: None,
+                    ssh_target: None,
+                    agent: Some("shell"),
+                    program: Some("/bin/zsh"),
+                    args: &cli_args,
+                },
+            )
+        })?;
+        assert_eq!(preset_args.get("preset_id"), Some(&json!("dev-claude")));
+        assert!(!preset_args.contains_key("program"));
+        assert!(!preset_args.contains_key("provider"));
+        assert!(matches!(
+            h.pending.get(&preset_id).map(|r| &r.kind),
+            Some(PendingMuxReq::PtySessionCreate { retry_args: None, .. })
+        ));
+
+        // Remote SSH create omits local program/args and forwards host_id/transport/ssh_target.
+        let (_, ssh_args) = h.assert_ptyd_call("session_create", |b, n, p| {
+            request_pty_session_create(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                PtyCreateSpec {
+                    preset_id: None,
+                    ui_session_id: "ui-3",
+                    session_id: None,
+                    is_auto_bootstrap: false,
+                    title: "Box",
+                    folder_id: None,
+                    cols: 100,
+                    rows: 30,
+                    cwd: None,
+                    host_id: Some("box-1"),
+                    transport: Some("ssh"),
+                    ssh_target: Some("dev@box"),
+                    agent: None,
+                    program: Some("/bin/zsh"),
+                    args: &cli_args,
+                },
+            )
+        })?;
+        assert_eq!(ssh_args.get("host_id"), Some(&json!("box-1")));
+        assert_eq!(ssh_args.get("transport"), Some(&json!("ssh")));
+        assert_eq!(ssh_args.get("ssh_target"), Some(&json!("dev@box")));
+        assert!(!ssh_args.contains_key("program"));
+
+        let (_, method, params) = h.send_and_decode(|b, n, p| {
+            request_pty_stream_open(b, n, p, MAX_FRAME_BYTES, "ui-1", "pty-1")
+        })?;
         assert_eq!(method, "stream.open");
         assert_eq!(params.get("purpose"), Some(&json!("pty-framed.pty-1")));
         assert_eq!(params.get("transports"), Some(&json!(["fd"])));
         assert_eq!(params.get("fd_kind"), Some(&json!("socket")));
 
-        buf.clear();
-        request_pty_stream_open_with_framing(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            "ui-1",
-            "pty-1",
-            false,
-        )?;
-        let (_, _, params) = decode_req(&buf)?;
+        let (_, _, params) = h.send_and_decode(|b, n, p| {
+            request_pty_stream_open_with_framing(b, n, p, MAX_FRAME_BYTES, "ui-1", "pty-1", false)
+        })?;
         assert_eq!(params.get("purpose"), Some(&json!("pty.pty-1")));
 
-        // Resize, close, send, rename, set_cwd, move.
-        buf.clear();
-        request_pty_session_resize(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            "pty-1",
-            (12, 4),
-            TerminalCellMetrics::default(),
-        )?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("session_resize")));
-        let rargs = params.get("arguments").and_then(Value::as_object).ok_or("resize args")?;
+        let (_, rargs) = h.assert_ptyd_call("session_resize", |b, n, p| {
+            request_pty_session_resize(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                "pty-1",
+                (12, 4),
+                TerminalCellMetrics::default(),
+            )
+        })?;
+        assert_eq!(rargs.get("session_id"), Some(&json!("pty-1")));
         assert_eq!(rargs.get("cols"), Some(&json!(20)));
         assert_eq!(rargs.get("rows"), Some(&json!(6)));
+        assert!(rargs.get("xpixel").and_then(Value::as_u64).unwrap_or(0) > 0);
+        assert!(rargs.get("ypixel").and_then(Value::as_u64).unwrap_or(0) > 0);
 
-        buf.clear();
-        request_pty_session_close(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "pty-1")?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("session_close")));
+        let (_, args) = h.assert_ptyd_call("session_close", |b, n, p| {
+            request_pty_session_close(b, n, p, MAX_FRAME_BYTES, "pty-1")
+        })?;
+        assert_eq!(Value::Object(args), json!({"session_id": "pty-1"}));
 
-        buf.clear();
-        request_pty_session_send(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "pty-1", "ls\n")?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("session_send")));
+        let (_, args) = h.assert_ptyd_call("session_send", |b, n, p| {
+            request_pty_session_send(b, n, p, MAX_FRAME_BYTES, "pty-1", "ls\n")
+        })?;
+        assert_eq!(Value::Object(args), json!({"session_id": "pty-1", "data": "ls\n"}));
 
-        buf.clear();
-        request_pty_session_rename(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "pty-1", "Renamed")?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("session_rename")));
+        let (_, args) = h.assert_ptyd_call("session_rename", |b, n, p| {
+            request_pty_session_rename(b, n, p, MAX_FRAME_BYTES, "pty-1", "Renamed")
+        })?;
+        assert_eq!(Value::Object(args), json!({"session_id": "pty-1", "title": "Renamed"}));
 
-        buf.clear();
-        request_pty_session_set_cwd(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "ui-1", "pty-1", "/tmp")?;
-        let (cwd_id, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("session_set_cwd")));
+        let (cwd_id, args) = h.assert_ptyd_call("session_set_cwd", |b, n, p| {
+            request_pty_session_set_cwd(b, n, p, MAX_FRAME_BYTES, "ui-1", "pty-1", "/tmp")
+        })?;
+        assert_eq!(Value::Object(args), json!({"session_id": "pty-1", "cwd": "/tmp"}));
         assert!(matches!(
-            pending.get(&cwd_id).map(|r| &r.kind),
+            h.pending.get(&cwd_id).map(|r| &r.kind),
             Some(PendingMuxReq::PtySessionSetCwd { session, cwd }) if session == "ui-1" && cwd == "/tmp"
         ));
 
-        buf.clear();
-        request_pty_session_move(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "pty-1", Some("  "))?;
-        let (_, _, params) = decode_req(&buf)?;
+        let (_, args) = h.assert_ptyd_call("session_move", |b, n, p| {
+            request_pty_session_move(b, n, p, MAX_FRAME_BYTES, "pty-1", Some("  "))
+        })?;
+        assert_eq!(Value::Object(args), json!({"session_id": "pty-1", "folder_id": null}));
+
+        let (_, args) = h.assert_ptyd_call("folder_create", |b, n, p| {
+            request_pty_folder_create(b, n, p, MAX_FRAME_BYTES, "f1", "Work", 1)
+        })?;
+        assert_eq!(Value::Object(args), json!({"folder_id": "f1", "name": "Work", "sort_order": 1}));
+
+        let (_, args) = h.assert_ptyd_call("folder_rename", |b, n, p| {
+            request_pty_folder_rename(b, n, p, MAX_FRAME_BYTES, "f1", "Core")
+        })?;
+        assert_eq!(Value::Object(args), json!({"folder_id": "f1", "name": "Core"}));
+
+        let (_, args) = h.assert_ptyd_call("folder_delete", |b, n, p| {
+            request_pty_folder_delete(b, n, p, MAX_FRAME_BYTES, "f1")
+        })?;
+        assert_eq!(Value::Object(args), json!({"folder_id": "f1"}));
+
+        let (rec_id, args) = h.assert_ptyd_call("reconnect", |b, n, p| {
+            request_pty_reconnect(b, n, p, MAX_FRAME_BYTES, "ui-1", Some("pty-1".into()), "box-1")
+        })?;
+        assert_eq!(Value::Object(args), json!({"host_id": "box-1"}));
+        assert!(matches!(
+            h.pending.get(&rec_id).map(|r| &r.kind),
+            Some(PendingMuxReq::PtyReconnect { ui_session_id, pty_session_id, host_id })
+                if ui_session_id == "ui-1" && pty_session_id.as_deref() == Some("pty-1") && host_id == "box-1"
+        ));
+
+        let (push_id, args) = h.assert_ptyd_call("file_push", |b, n, p| {
+            request_pty_file_push(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                PtyFilePushSpec {
+                    ui_session_id: "ui-1",
+                    host_id: "box-1",
+                    ssh_target: Some("dev@box"),
+                    local_path: "/tmp/file.txt",
+                },
+            )
+        })?;
         assert_eq!(
-            params.get("arguments").and_then(|v| v.get("folder_id")),
-            Some(&Value::Null)
+            Value::Object(args),
+            json!({"host_id": "box-1", "local_path": "/tmp/file.txt", "ssh_target": "dev@box"})
         );
+        assert!(matches!(
+            h.pending.get(&push_id).map(|r| &r.kind),
+            Some(PendingMuxReq::PtyFilePush { ui_session_id }) if ui_session_id == "ui-1"
+        ));
 
-        // Folder CRUD + reconnect + file_push + artifact_pull.
-        buf.clear();
-        request_pty_folder_create(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "f1", "Work", 1)?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("folder_create")));
-
-        buf.clear();
-        request_pty_folder_rename(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "f1", "Core")?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("folder_rename")));
-
-        buf.clear();
-        request_pty_folder_delete(&mut buf, &mut next_id, &mut pending, MAX_FRAME_BYTES, "f1")?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("folder_delete")));
-
-        buf.clear();
-        request_pty_reconnect(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            "ui-1",
-            Some("pty-1".into()),
-            "box-1",
-        )?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("reconnect")));
-
-        buf.clear();
-        request_pty_file_push(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            PtyFilePushSpec {
-                ui_session_id: "ui-1",
-                host_id: "box-1",
-                ssh_target: Some("dev@box"),
-                local_path: "/tmp/file.txt",
-            },
-        )?;
-        let (_, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("file_push")));
-
-        buf.clear();
         let artifact = ArtifactRef {
             artifact_id: "art-1".into(),
             path: "/tmp/plot.png".into(),
@@ -2369,98 +2367,162 @@ mod tests {
             kind: None,
             extra: Map::new(),
         };
-        request_pty_artifact_pull(
-            &mut buf,
-            &mut next_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-            &artifact,
-            Some("dev@box"),
-        )?;
-        let (pull_id, _, params) = decode_req(&buf)?;
-        assert_eq!(params.get("action"), Some(&json!("artifact_pull")));
+        let (pull_id, args) = h.assert_ptyd_call("artifact_pull", |b, n, p| {
+            request_pty_artifact_pull(b, n, p, MAX_FRAME_BYTES, &artifact, Some("dev@box"))
+        })?;
+        assert_eq!(args.get("ssh_target"), Some(&json!("dev@box")));
+        assert_eq!(
+            args.get("artifact").and_then(|v| v.get("artifact_id")),
+            Some(&json!("art-1"))
+        );
         assert!(matches!(
-            pending.get(&pull_id).map(|r| &r.kind),
+            h.pending.get(&pull_id).map(|r| &r.kind),
             Some(PendingMuxReq::PtyArtifactPull { artifact_id }) if artifact_id == "art-1"
         ));
         Ok(())
     }
 
     #[test]
-    fn drain_late_stream_open_reply_drains_fd_and_emits_stream_close(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn drain_late_stream_open_reply_drains_fd_and_preserves_framing_sync() -> TestResult {
+        let dir = ShmTestDir::new("owo-mux-proto-late")?;
         let (mut rx_sock, mut tx_sock) = UnixStream::pair()?;
+
+        // 1. Late `transport == "fd"` reply: drains FD + 4-byte tag so follow-up frame stays aligned.
         let (fd_a, _fd_b) = UnixStream::pair()?;
         let owned: OwnedFd = fd_a.into();
         send_stream_fd(tx_sock.as_raw_fd(), &55u32.to_be_bytes(), owned.as_fd())?;
         drop(owned);
+        write_frame(
+            &mut tx_sock,
+            &Envelope::Notify {
+                method: "sentinel.after_fd".into(),
+                params: Map::new(),
+                seq: None,
+                ts_ms: None,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        let fd_res = json!({"transport": "fd", "stream_id": 55, "fd_kind": "socket"});
+        drain_late_stream_open_reply(&mut rx_sock, MAX_FRAME_BYTES, fd_res.as_object().ok_or("obj")?);
 
-        let result_val = json!({
-            "transport": "fd",
-            "stream_id": 55,
-            "fd_kind": "socket"
-        });
-        let result = result_val.as_object().ok_or("result obj")?;
-        drain_late_stream_open_reply(&mut rx_sock, MAX_FRAME_BYTES, result);
+        let Envelope::Notify { method: sentinel_m, .. } = read_frame(&mut rx_sock, MAX_FRAME_BYTES)?
+        else {
+            return Err("expected sentinel Notify after fd drain".into());
+        };
+        assert_eq!(sentinel_m, "sentinel.after_fd");
 
-        // Peer must receive the late_timeout stream.close Notify frame cleanly.
-        let frame = read_frame(&mut tx_sock, MAX_FRAME_BYTES)?;
-        let Envelope::Notify { method, params, .. } = frame else {
-            return Err(format!("expected Notify frame, got {frame:?}").into());
+        let Envelope::Notify { method, params, .. } = read_frame(&mut tx_sock, MAX_FRAME_BYTES)?
+        else {
+            return Err("expected stream.close Notify".into());
         };
         assert_eq!(method, METHOD_STREAM_CLOSE);
         assert_eq!(params.get("stream_id"), Some(&json!(55)));
         assert_eq!(params.get("reason"), Some(&json!("late_timeout")));
+
+        // 2. Late `transport == "shm"` reply: drains SHM FD and emits stream.close.
+        let (_writer, shm_fd) = ShmRegion::create_unlinked(&dir.0, 4_096)?;
+        send_stream_fd(tx_sock.as_raw_fd(), &56u32.to_be_bytes(), shm_fd.as_fd())?;
+        drop(shm_fd);
+        write_frame(
+            &mut tx_sock,
+            &Envelope::Notify {
+                method: "sentinel.after_shm".into(),
+                params: Map::new(),
+                seq: None,
+                ts_ms: None,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        let shm_res = json!({"transport": "shm", "stream_id": 56, "fd_kind": "shm"});
+        drain_late_stream_open_reply(&mut rx_sock, MAX_FRAME_BYTES, shm_res.as_object().ok_or("obj")?);
+        let Envelope::Notify { method: sentinel_shm, .. } = read_frame(&mut rx_sock, MAX_FRAME_BYTES)?
+        else {
+            return Err("expected sentinel Notify after shm drain".into());
+        };
+        assert_eq!(sentinel_shm, "sentinel.after_shm");
+        let Envelope::Notify { method, params, .. } = read_frame(&mut tx_sock, MAX_FRAME_BYTES)?
+        else {
+            return Err("expected stream.close Notify for shm".into());
+        };
+        assert_eq!(method, METHOD_STREAM_CLOSE);
+        assert_eq!(params.get("stream_id"), Some(&json!(56)));
+
+        // 3. Non-stream ResOk is a strict no-op (writes nothing to peer).
+        let empty = Map::new();
+        drain_late_stream_open_reply(&mut rx_sock, MAX_FRAME_BYTES, &empty);
+        tx_sock.set_nonblocking(true)?;
+        let mut probe = [0u8; 1];
+        let err = std::io::Read::read(&mut tx_sock, &mut probe)
+            .err()
+            .ok_or("non-stream ResOk must not write stream.close")?;
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         Ok(())
     }
 
     #[test]
-    fn recv_shm_stream_open_fd_validates_tag_and_drains_on_mismatch(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn recv_shm_stream_open_fd_validates_tag_and_drains_on_mismatch() -> TestResult {
+        let dir = ShmTestDir::new("owo-mux-proto-shm")?;
+        let (mut rx_sock, mut tx_sock) = UnixStream::pair()?;
 
-        struct DirCleanup(PathBuf);
-        impl Drop for DirCleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!(
-            "owo-mux-proto-shm-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
-        let _cleanup = DirCleanup(dir.clone());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        let (rx_sock, tx_sock) = UnixStream::pair()?;
-
-        // Happy path: matching 4-byte BE stream_id tag + shm transport/fd_kind.
-        let (_writer, shm_fd) = ShmRegion::create_unlinked(&dir, 4_096)?;
-        send_stream_fd(tx_sock.as_raw_fd(), &12u32.to_be_bytes(), shm_fd.as_fd())?;
-        drop(shm_fd);
-        let ok_res = json!({ "stream_id": 12, "transport": "shm", "fd_kind": "shm" });
-        let (sid, got_fd) = recv_shm_stream_open_fd(
-            rx_sock.as_raw_fd(),
-            ok_res.as_object().ok_or("ok obj")?,
-        )
-        .map_err(|(_, msg)| msg)?;
+        // Happy path: explicit fd_kind = "shm".
+        let (_w1, fd1) = ShmRegion::create_unlinked(&dir.0, 4_096)?;
+        send_stream_fd(tx_sock.as_raw_fd(), &12u32.to_be_bytes(), fd1.as_fd())?;
+        drop(fd1);
+        let ok_res = json!({"stream_id": 12, "transport": "shm", "fd_kind": "shm"});
+        let (sid, got_fd) =
+            recv_shm_stream_open_fd(rx_sock.as_raw_fd(), ok_res.as_object().ok_or("obj")?)
+                .map_err(|(_, msg)| msg)?;
         assert_eq!(sid, 12);
         drop(got_fd);
 
-        // Tag mismatch drains FD and returns close_sid = Some(13).
-        let (_writer2, shm_fd2) = ShmRegion::create_unlinked(&dir, 4_096)?;
-        send_stream_fd(tx_sock.as_raw_fd(), &99u32.to_be_bytes(), shm_fd2.as_fd())?;
-        drop(shm_fd2);
-        let bad_tag_res = json!({ "stream_id": 13, "transport": "shm", "fd_kind": "shm" });
-        let (close_sid, err_msg) = recv_shm_stream_open_fd(
-            rx_sock.as_raw_fd(),
-            bad_tag_res.as_object().ok_or("bad tag obj")?,
-        )
-        .err()
-        .ok_or("tag mismatch must fail")?;
-        assert_eq!(close_sid, Some(13));
+        // Happy path: absent fd_kind is allowed per protocol contract.
+        let (_w2, fd2) = ShmRegion::create_unlinked(&dir.0, 4_096)?;
+        send_stream_fd(tx_sock.as_raw_fd(), &13u32.to_be_bytes(), fd2.as_fd())?;
+        drop(fd2);
+        let omitted_kind = json!({"stream_id": 13, "transport": "shm"});
+        let (sid2, got_fd2) =
+            recv_shm_stream_open_fd(rx_sock.as_raw_fd(), omitted_kind.as_object().ok_or("obj")?)
+                .map_err(|(_, msg)| msg)?;
+        assert_eq!(sid2, 13);
+        drop(got_fd2);
+
+        // Tag mismatch drains FD, returns close_sid = Some(14), and preserves framing sync.
+        let (_w3, fd3) = ShmRegion::create_unlinked(&dir.0, 4_096)?;
+        send_stream_fd(tx_sock.as_raw_fd(), &99u32.to_be_bytes(), fd3.as_fd())?;
+        drop(fd3);
+        let bad_tag_res = json!({"stream_id": 14, "transport": "shm", "fd_kind": "shm"});
+        let (close_sid, err_msg) =
+            recv_shm_stream_open_fd(rx_sock.as_raw_fd(), bad_tag_res.as_object().ok_or("obj")?)
+                .err()
+                .ok_or("tag mismatch must fail")?;
+        assert_eq!(close_sid, Some(14));
         assert!(err_msg.contains("tag mismatch"));
+
+        // Unexpected transport == "fd" drains socket FD so follow-up frame decodes cleanly.
+        let (sock_a, _sock_b) = UnixStream::pair()?;
+        let sock_fd: OwnedFd = sock_a.into();
+        send_stream_fd(tx_sock.as_raw_fd(), &15u32.to_be_bytes(), sock_fd.as_fd())?;
+        drop(sock_fd);
+        write_frame(
+            &mut tx_sock,
+            &Envelope::Notify {
+                method: "sentinel.after_mismatch".into(),
+                params: Map::new(),
+                seq: None,
+                ts_ms: None,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        let wrong_transport = json!({"stream_id": 15, "transport": "fd", "fd_kind": "socket"});
+        let (close_sid_fd, _) =
+            recv_shm_stream_open_fd(rx_sock.as_raw_fd(), wrong_transport.as_object().ok_or("obj")?)
+                .err()
+                .ok_or("transport == fd must fail")?;
+        assert_eq!(close_sid_fd, Some(15));
+        let Envelope::Notify { method, .. } = read_frame(&mut rx_sock, MAX_FRAME_BYTES)? else {
+            return Err("expected sentinel Notify after drained errors".into());
+        };
+        assert_eq!(method, "sentinel.after_mismatch");
         Ok(())
     }
 }
