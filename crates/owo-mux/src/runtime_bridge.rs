@@ -7996,14 +7996,18 @@ struct ConfigWriterWorker {
 
 impl ConfigWriterWorker {
     #[cfg(test)]
-    fn disabled() -> Self {
+    fn in_memory() -> (Self, mpsc::Receiver<ConfigWriteJob>) {
+        let (job_tx, job_rx) = mpsc::channel::<ConfigWriteJob>();
         let (_res_tx, res_rx) = mpsc::channel();
-        Self {
-            tx: None,
-            rx: res_rx,
-            handle: None,
-            in_flight: false,
-        }
+        (
+            Self {
+                tx: Some(job_tx),
+                rx: res_rx,
+                handle: None,
+                in_flight: false,
+            },
+            job_rx,
+        )
     }
 
     fn spawn(socket_path: PathBuf, origin_client_id: String) -> io::Result<Self> {
@@ -8517,7 +8521,7 @@ struct TickSnapshot {
 struct ConnectedSessionState {
     socket_path: PathBuf,
     max_frame_bytes: usize,
-    startup_cfg: Option<Map<String, Value>>,
+    startup_default_preset: Option<String>,
     config_sync: ConfigSyncState,
     config_writer: ConfigWriterWorker,
     buffered_envelopes: VecDeque<Envelope>,
@@ -8562,10 +8566,11 @@ struct ConnectedSessionState {
     last_want_print_device: Option<String>,
 }
 
+// Field order matches intended drop order (`control_guard` before `stream` before `state`).
 struct ConnectedSessionHandshake<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
-    state: ConnectedSessionState,
-    stream: UnixStream,
     control_guard: SessionControlGuard<T, C, B>,
+    stream: UnixStream,
+    state: ConnectedSessionState,
 }
 
 struct PtyDispatchContext<'a> {
@@ -8581,14 +8586,19 @@ struct PtyDispatchContext<'a> {
 }
 
 impl ConnectedSessionState {
-    #[cfg(test)]
-    fn new_for_test(socket_path: PathBuf, max_frame_bytes: usize) -> Self {
+    fn new_with_writer(
+        socket_path: PathBuf,
+        max_frame_bytes: usize,
+        pid: u32,
+        config_sync: ConfigSyncState,
+        config_writer: ConfigWriterWorker,
+    ) -> Self {
         Self {
             socket_path,
             max_frame_bytes,
-            startup_cfg: None,
-            config_sync: ConfigSyncState::new(),
-            config_writer: ConfigWriterWorker::disabled(),
+            startup_default_preset: None,
+            config_sync,
+            config_writer,
             buffered_envelopes: VecDeque::new(),
             next_req_id: 101,
             pending: HashMap::new(),
@@ -8601,7 +8611,7 @@ impl ConnectedSessionState {
                     max_ms: 10_000,
                     jitter_pct: 25,
                 },
-                0xB0DD_5401,
+                u64::from(pid) ^ 0xB0DD_5400,
             ),
             pty_backoff: ReconnectMachine::new(
                 BackoffConfig {
@@ -8609,7 +8619,7 @@ impl ConnectedSessionState {
                     max_ms: 10_000,
                     jitter_pct: 25,
                 },
-                0x5054_5943,
+                u64::from(pid) ^ 0x5054_5942,
             ),
             pty_attached_since: None,
             buddy_start_backoff: ReconnectMachine::new(
@@ -8618,7 +8628,7 @@ impl ConnectedSessionState {
                     max_ms: 30_000,
                     jitter_pct: 25,
                 },
-                0xB0DD_57A1,
+                u64::from(pid) ^ 0xB0DD_57A0,
             ),
             buddy_seen: false,
             buddy_online: false,
@@ -8651,6 +8661,24 @@ impl ConnectedSessionState {
             last_speak_at: None,
             last_want_print_device: None,
         }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        socket_path: PathBuf,
+        max_frame_bytes: usize,
+    ) -> (Self, mpsc::Receiver<ConfigWriteJob>) {
+        let (config_writer, job_rx) = ConfigWriterWorker::in_memory();
+        (
+            Self::new_with_writer(
+                socket_path,
+                max_frame_bytes,
+                1,
+                ConfigSyncState::new(),
+                config_writer,
+            ),
+            job_rx,
+        )
     }
 
     fn handshake<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
@@ -8839,78 +8867,29 @@ impl ConnectedSessionState {
             .lock()
             .ok()
             .map_or(DisplayMode::Boring, |g| g.display_mode());
-        let state = Self {
-            socket_path: socket_path.to_owned(),
+        let mut state = Self::new_with_writer(
+            socket_path.to_owned(),
             max_frame_bytes,
-            startup_cfg,
+            pid,
             config_sync,
             config_writer,
-            buffered_envelopes,
-            next_req_id: 101,
-            pending: HashMap::new(),
-            flags: BridgePendingFlags::default(),
-            log_subscribed: false,
-            shm_stream_id: None,
-            shm_backoff: ReconnectMachine::new(
-                BackoffConfig {
-                    initial_ms: 500,
-                    max_ms: 10_000,
-                    jitter_pct: 25,
-                },
-                u64::from(pid) ^ 0xB0DD_5400,
-            ),
-            pty_backoff: ReconnectMachine::new(
-                BackoffConfig {
-                    initial_ms: 500,
-                    max_ms: 10_000,
-                    jitter_pct: 25,
-                },
-                u64::from(pid) ^ 0x5054_5942,
-            ),
-            pty_attached_since: None,
-            buddy_start_backoff: ReconnectMachine::new(
-                BackoffConfig {
-                    initial_ms: 1_000,
-                    max_ms: 30_000,
-                    jitter_pct: 25,
-                },
-                u64::from(pid) ^ 0xB0DD_57A0,
-            ),
-            buddy_seen,
-            buddy_online: buddy_seen,
-            mux_perms_bootstrapped: false,
-            prev_display_mode,
-            buddy_start_retry_after: None,
-            pending_undo_queue: VecDeque::new(),
-            pty_stream_ids: HashMap::new(),
-            bootstrapped_initial_pty: false,
-            pty_list_checked: false,
-            pty_refresh_queued: false,
-            preset_sync: PresetSyncState::default(),
-            agents_loaded: false,
-            last_parked_status_sync: Instant::now(),
-            listed_session: None,
-            box_status_checked: false,
-            last_health_at: None,
-            auth_online: false,
-            ptyd_seen,
-            ptyd_online: ptyd_seen,
-            print_online,
-            workspace_last: None,
-            workspace_target: None,
-            workspace_delay: crate::live_data::GITHUB_ISSUES_INTERVAL,
-            workspace_auto_prime: None,
-            workspace_auto_primed: HashMap::new(),
-            workspace_tcc_paused_key: None,
-            last_auth_at: None,
-            speak_online: false,
-            last_speak_at: None,
-            last_want_print_device: None,
-        };
+        );
+        state.startup_default_preset = startup_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.get("mux.default_session_preset"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        state.buffered_envelopes = buffered_envelopes;
+        state.buddy_seen = buddy_seen;
+        state.buddy_online = buddy_seen;
+        state.prev_display_mode = prev_display_mode;
+        state.ptyd_seen = ptyd_seen;
+        state.ptyd_online = ptyd_seen;
+        state.print_online = print_online;
         Ok(ConnectedSessionHandshake {
-            state,
-            stream,
             control_guard: session_control_guard,
+            stream,
+            state,
         })
     }
 
@@ -10077,7 +10056,6 @@ impl ConnectedSessionState {
             }
         }
 
-
         // 3b. Forward queued UI Fleet Auth actions (`auth.switch`, `auth.switch_confirm`, `auth.login`, `auth.logout`, `auth.probe`).
         for auth_action in auth_actions {
             if let Err(err) = request_auth_shell_action(
@@ -10110,7 +10088,6 @@ impl ConnectedSessionState {
                 eprintln!("owo-mux events.emit dispatch failed: {err}");
             }
         }
-
 
         self.dispatch_pty_actions(
             stream,
@@ -12221,11 +12198,15 @@ impl ConnectedSessionState {
                 if transport != Some("fd") {
                     if transport == Some("shm") && stream_id.is_some() {
                         let mut drain_tag = [0u8; 4];
-                        let _ = recv_stream_fd(
+                        if let Err(err) = recv_stream_fd(
                             stream.as_raw_fd(),
                             &mut drain_tag,
                             StreamFdKind::Shm,
-                        );
+                        ) {
+                            eprintln!(
+                                "owo-mux pty unexpected shm drain failed (stream_id={stream_id:?}): {err}"
+                            );
+                        }
                     }
                     let msg = format!("unexpected stream transport {transport:?}");
                     eprintln!("owo-mux pty stream.open failed: {msg}");
@@ -12239,7 +12220,12 @@ impl ConnectedSessionState {
                     ) {
                         Ok((n, fd)) => {
                             let got_tag = u32::from_be_bytes(tag);
-                            if n == 4 && got_tag == sid {
+                            if sid == 0 {
+                                drop(fd);
+                                let msg = "pty stream.open stream_id must be >= 1".to_owned();
+                                eprintln!("owo-mux {msg}");
+                                attach_err = Some(msg);
+                            } else if n == 4 && got_tag == sid {
                                 let mut unix_stream = UnixStream::from(fd);
                                 // Drain initial header/scrollback bytes off-lock so replay
                                 // feeds through `FeedMode::Replay` with zero lock stall.
@@ -12334,7 +12320,7 @@ impl ConnectedSessionState {
                             guard.set_last_ptyd_error(Some(err_msg));
                         }
                     }
-                    if let Some(sid) = stream_id {
+                    if let Some(sid) = stream_id.filter(|&id| id > 0) {
                         send_stream_close(
                             stream,
                             self.max_frame_bytes,
@@ -12369,12 +12355,8 @@ impl ConnectedSessionState {
                                         .shell_mut()
                                         .set_custom_session_presets(entries, now);
                                     if !self.preset_sync.loaded && !is_edit {
-                                        if let Some(default) = self.startup_cfg
-                                            .as_ref()
-                                            .and_then(|cfg| {
-                                                cfg.get("mux.default_session_preset")
-                                            })
-                                            .and_then(Value::as_str)
+                                        if let Some(default) =
+                                            self.startup_default_preset.as_deref()
                                         {
                                             guard
                                                 .shell_mut()
@@ -12431,11 +12413,7 @@ impl ConnectedSessionState {
                                 && self.config_sync.last_presets.as_ref() == Some(&current)
                                 && guard.shell().default_session_preset().is_none()
                             {
-                                if let Some(default) = self.startup_cfg
-                                    .as_ref()
-                                    .and_then(|cfg| cfg.get("mux.default_session_preset"))
-                                    .and_then(Value::as_str)
-                                {
+                                if let Some(default) = self.startup_default_preset.as_deref() {
                                     if guard
                                         .shell_mut()
                                         .set_default_session_preset(Some(default), now)
@@ -13217,6 +13195,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
     shutdown: Arc<AtomicBool>,
     sync_cursor_out: &mut SyncCursor,
 ) -> Result<ConnectedMuxExit, RenderError> {
+    // Bind `session_control_guard` last so it drops first (before `stream` and `state`).
     let ConnectedSessionHandshake {
         mut state,
         mut stream,
@@ -18965,7 +18944,7 @@ mod tests {
         )?));
         let (mut mux_stream, mut hub_stream) = UnixStream::pair()?;
         mux_stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-        let mut state = ConnectedSessionState::new_for_test(
+        let (mut state, config_job_rx) = ConnectedSessionState::new_for_test(
             PathBuf::from("/tmp/owo-532-nonexistent.sock"),
             MAX_FRAME_BYTES,
         );
@@ -19041,8 +19020,9 @@ mod tests {
         assert!(service_actions.contains(&("ptyd", "session_rename")));
         assert!(service_actions.contains(&("ptyd", "session_set_cwd")));
 
-        // 2. While a preset edit is in flight, `mux.default_session_preset` is held back and
-        //    preset `CreateSession` is deferred; on `ResErr` for the edit, both roll back cleanly.
+        // 2. While a preset edit is in flight, `dispatch_outbound` holds `mux.default_session_preset`
+        //    back (flushing other due config keys normally) and defers preset `CreateSession`;
+        //    on `ResErr` for the edit, both roll back cleanly and report the preset error.
         state.flags.preset_sync_pending = true;
         state.flags.preset_edit_in_flight = true;
         state.pending.insert(
@@ -19055,26 +19035,26 @@ mod tests {
                 req_bytes: 32,
             },
         );
+        let past_debounce = Instant::now() - Duration::from_secs(5);
+        state.config_sync.first_dirty_at = Some(past_debounce);
+        state.config_sync.last_dirty_at = Some(past_debounce);
         state
             .config_sync
             .pending_entries
             .insert("mux.default_session_preset".to_owned(), json!("custom-1"));
-        assert!(
-            state
-                .config_sync
-                .take_entries_now(Instant::now(), true)
-                .is_none(),
-            "mux.default_session_preset must be held while preset_edit_pending=true"
-        );
-        assert!(state
+        state
             .config_sync
             .pending_entries
-            .contains_key("mux.default_session_preset"));
+            .insert("display.fps_overlay".to_owned(), json!(true));
+        let opt_sid = {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.shell_mut().left_rail_mut().create_quick_session(None)
+        };
 
         let mut snap2 = state.drain_tick_snapshot(&rt)?;
         snap2.actions.push(PtyShellAction::CreateSession {
             preset_id: Some("custom-1".to_owned()),
-            session_id: "s-optimistic".to_owned(),
+            session_id: opt_sid.clone(),
             title: "Custom".to_owned(),
             folder_id: None,
             cols: 80,
@@ -19088,6 +19068,23 @@ mod tests {
             args: Vec::new(),
         });
         state.dispatch_outbound(&mut mux_stream, &rt, snap2)?;
+        match config_job_rx.try_recv()? {
+            ConfigWriteJob::SetBatch(batch) => {
+                assert!(
+                    batch.iter().any(|(k, _)| k == "display.fps_overlay"),
+                    "non-preset due config entry must flush through dispatch_outbound"
+                );
+                assert!(
+                    !batch.iter().any(|(k, _)| k == "mux.default_session_preset"),
+                    "dispatch_outbound must hold mux.default_session_preset while preset edit is in flight"
+                );
+            }
+            ConfigWriteJob::UndoLast => return Err("expected SetBatch config job".into()),
+        }
+        assert!(state
+            .config_sync
+            .pending_entries
+            .contains_key("mux.default_session_preset"));
         assert_eq!(state.preset_sync.deferred_creates.len(), 1);
         assert!(
             drain_envelopes_from_stream(&mut hub_stream)?.is_empty(),
@@ -19116,6 +19113,18 @@ mod tests {
             "failed preset edit must drop held mux.default_session_preset"
         );
         assert!(state.pty_refresh_queued);
+        {
+            let guard = rt.lock().map_err(|_| "lock")?;
+            assert!(
+                !guard
+                    .shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .any(|s| s.id == opt_sid),
+                "failed preset edit must roll back optimistic session from left rail"
+            );
+        }
         Ok(())
     }
 
@@ -19142,7 +19151,7 @@ mod tests {
         hub_stream.set_read_timeout(Some(Duration::from_secs(1)))?;
         hub_stream.set_write_timeout(Some(Duration::from_secs(1)))?;
 
-        let mut state = ConnectedSessionState::new_for_test(
+        let (mut state, _cfg_rx) = ConnectedSessionState::new_for_test(
             root.join("owod.sock"),
             MAX_FRAME_BYTES,
         );
@@ -19193,6 +19202,74 @@ mod tests {
                     && params.get("reason") == Some(&json!("pty_attach_failed"))
         )));
         assert!(sent.iter().any(|e| matches!(e, Envelope::Pong { ts_ms: 4242 })));
+
+        // 1b. PtyStreamOpen with `stream_id == 0` (for both `shm` and `fd`) drains any FD,
+        //     rejects attach, keeps framing in sync, and emits NO `stream.close(0)`.
+        for (req_id, transport, ping_ts) in [(205u64, "shm", 8181u64), (206, "fd", 8282)] {
+            state.pending.insert(
+                req_id,
+                InFlightMuxReq {
+                    kind: PendingMuxReq::PtyStreamOpen {
+                        ui_session_id: "s1".to_owned(),
+                        pty_session_id: "s1".to_owned(),
+                        framed: true,
+                    },
+                    method: "stream.open".to_owned(),
+                    dst: "owod".to_owned(),
+                    sent_at: Instant::now(),
+                    req_bytes: 32,
+                },
+            );
+            if transport == "shm" {
+                let (_shm0, shm_fd0) = ShmRegion::create_unlinked(&root, 4_096)?;
+                owo_ctl::send_stream_fd(
+                    hub_stream.as_raw_fd(),
+                    &0u32.to_be_bytes(),
+                    shm_fd0.as_fd(),
+                )?;
+                drop(shm_fd0);
+            } else {
+                let (sock_a, _sock_b) = UnixStream::pair()?;
+                let sock_fd0: OwnedFd = sock_a.into();
+                owo_ctl::send_stream_fd(
+                    hub_stream.as_raw_fd(),
+                    &0u32.to_be_bytes(),
+                    sock_fd0.as_fd(),
+                )?;
+                drop(sock_fd0);
+            }
+            write_frame(
+                &mut hub_stream,
+                &Envelope::Ping { ts_ms: ping_ts },
+                MAX_FRAME_BYTES,
+            )?;
+            let zero_res = json!({ "transport": transport, "stream_id": 0 });
+            let _ = state.handle_inbound_envelope(
+                &mut mux_stream,
+                &rt,
+                &mut cursor,
+                Envelope::ResOk {
+                    id: req_id,
+                    result: zero_res.as_object().ok_or("obj")?.clone(),
+                },
+            )?;
+            assert!(matches!(
+                owo_ctl::read_frame(&mut mux_stream, MAX_FRAME_BYTES)?,
+                Envelope::Ping { ts_ms } if ts_ms == ping_ts
+            ));
+            let sent_zero = drain_envelopes_from_stream(&mut hub_stream)?;
+            assert!(
+                !sent_zero.iter().any(|e| matches!(
+                    e,
+                    Envelope::Notify { method, .. } if method == "stream.close"
+                )),
+                "PtyStreamOpen stream_id==0 ({transport}) must never emit stream.close(0)"
+            );
+            assert!(
+                !state.pty_stream_ids.values().any(|&sid| sid == 0),
+                "stream_id==0 must never be stored in pty_stream_ids"
+            );
+        }
 
         // 2. Late/untracked stream.open ResOk drains socket FD, closes with `late_timeout`,
         //    and preserves subsequent frame sync.
@@ -19331,15 +19408,12 @@ mod tests {
     #[test]
     fn connected_session_shutdown_flush_closes_all_streams_and_drains_final_pty_actions(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let root = unique_test_dir_458("owo-532-shutdown")?;
-        std::fs::create_dir_all(&root)?;
-        let _tmp_guard = TempDirGuard458(root.clone());
         let rt = Arc::new(Mutex::new(MuxRuntime::new_live(
             ManualClock::new(30_000),
             crate::raster::SceneRasterTarget::new()?,
             MockAudioBackend::new(),
             false,
-            Some(root.clone()),
+            Some(PathBuf::from("/tmp/owo-532-shutdown")),
         )?));
         {
             let mut guard = rt.lock().map_err(|_| "lock")?;
@@ -19350,8 +19424,8 @@ mod tests {
         }
         let (mut mux_stream, mut hub_stream) = UnixStream::pair()?;
         mux_stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-        let mut state = ConnectedSessionState::new_for_test(
-            root.join("nonexistent-shutdown.sock"),
+        let (mut state, _cfg_rx) = ConnectedSessionState::new_for_test(
+            PathBuf::from("/tmp/owo-532-nonexistent-shutdown.sock"),
             MAX_FRAME_BYTES,
         );
         state.shm_stream_id = Some(11);
@@ -19478,7 +19552,9 @@ mod tests {
         )?));
         let shutdown2 = Arc::new(AtomicBool::new(false));
         let exit2 = run_owod_mux_reconnecting_loop(&sock_path, Arc::clone(&rt2), shutdown2);
-        let _ = server.join();
+        server
+            .join()
+            .map_err(|_| "mock hub server thread panicked")??;
         assert_eq!(exit2, RunnerExit::SecurityHalted);
         assert_eq!(
             rt2.lock().map_err(|_| "lock")?.hub_connection_state,
