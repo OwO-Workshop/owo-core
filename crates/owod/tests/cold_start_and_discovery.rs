@@ -1162,17 +1162,39 @@ fn resolved_executable_with_handles_shadowed_bundle_and_releases_current_fail_cl
     let releases_dir = tmp.path().join("global/releases");
     let rev_dir = releases_dir.join("rev-1");
     fs::create_dir_all(rev_dir.join("libexec"))?;
+    let ptyd_bin = rev_dir.join("libexec/owo-ptyd");
+    fs::write(&ptyd_bin, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&ptyd_bin, fs::Permissions::from_mode(0o755))?;
+    write_json_0600(
+        &flat_comp_dir.join("ptyd.json"),
+        &json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.ptyd",
+                "bin_rel": "libexec/owo-ptyd"
+            }
+        }),
+    )?;
     let current_link = releases_dir.join("current");
     symlink("rev-1", &current_link)?;
 
     let discovered = ServiceRegistry::scan_component_roots(&[ComponentScanRoot::components_dir(
         flat_comp_dir,
-        current_link,
+        current_link.clone(),
     )])?;
     let print_spec = discovered
         .get("print")
         .and_then(|d| d.launch.as_ref())
         .ok_or("missing print launch spec")?;
+    let ptyd_spec = discovered
+        .get("ptyd")
+        .and_then(|d| d.launch.as_ref())
+        .ok_or("missing ptyd launch spec")?;
+
+    // Prefix-relative `releases/current` binary resolves cleanly into `rev-1/libexec/owo-ptyd`.
+    assert_eq!(ptyd_spec.resolved_executable_with(&[])?, Some(ptyd_bin));
 
     // Shadowed flat manifest resolves `Contents/MacOS/owo-printd` into `OwO Print.app`.
     assert_eq!(
@@ -1197,6 +1219,16 @@ fn resolved_executable_with_handles_shadowed_bundle_and_releases_current_fail_cl
     assert!(matches!(
         print_spec.resolved_executable_with(&[apps_dir]),
         Err(CtlError::SymlinkRefused(_))
+    ));
+
+    // Escaping `releases/current` symlink outside `releases/` fails closed (`InvalidParams`).
+    let escape_dir = tmp.path().join("outside-release");
+    fs::create_dir_all(&escape_dir)?;
+    fs::remove_file(&current_link)?;
+    symlink(&escape_dir, &current_link)?;
+    assert!(matches!(
+        ptyd_spec.resolved_executable_with(&[]),
+        Err(CtlError::InvalidParams(_))
     ));
 
     Ok(())

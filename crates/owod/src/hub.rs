@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -18,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use owo_ctl::manifest::{is_system_applications_bundle, is_trusted_bundle_owner_and_mode};
 use owo_ctl::{
     decode_borrowed_raw_payload, encode_borrowed_raw_frame, encode_frame, encode_inband_frame,
     is_legacy_secret_key, is_valid_service_id, parse_wire_header, recv_stream_fd, redact_fields,
@@ -49,10 +49,9 @@ use crate::log_store::{
 use crate::reactor::{Reactor, ReactorEvent, ReactorWaker, TOKEN_PEER_BASE};
 use crate::registry::{
     default_app_bundle_dirs, derive_install_prefix, infer_owning_root_for_component_dir,
-    is_system_applications_bundle, is_trusted_bundle_owner_and_mode, unavailable_service_error,
-    ComponentLaunchSpec, ComponentScanRoot, DiscoveredComponent, EvictedService, EvictionReason,
-    OwnerIdentity, ProcExitWatcher, ServiceHealthRecord, ServiceRegistry, ValidatedCall,
-    DEFAULT_BOOT_RECONCILE_WINDOW_MS, DEFAULT_HUNG_EVICTION_MS,
+    unavailable_service_error, ComponentLaunchSpec, ComponentScanRoot, DiscoveredComponent,
+    EvictedService, EvictionReason, OwnerIdentity, ProcExitWatcher, ServiceHealthRecord,
+    ServiceRegistry, ValidatedCall, DEFAULT_BOOT_RECONCILE_WINDOW_MS, DEFAULT_HUNG_EVICTION_MS,
 };
 use crate::state_bus::{
     next_monotonic_seq, CleanupSummary, EventBus, EventDelivery, EventSubscribeOutcome,
@@ -293,15 +292,19 @@ impl SystemComponentLauncher {
         socket_path: Option<&Path>,
         launchctl_env: Option<&OsStr>,
     ) -> Result<LaunchOutcome, LaunchFailure> {
-        if spec.app_bundle_path.is_some() || spec.bundle_name.is_some() {
+        let needs_bundle_dirs = spec.app_bundle_path.is_some() || spec.bundle_name.is_some();
+        if needs_bundle_dirs {
             check_launchctl_env(launchctl_env)?;
         }
-        let app_bundle_dirs =
+        let app_bundle_dirs = if needs_bundle_dirs {
             owo_ctl::manifest::default_app_bundle_dirs().map_err(|err| LaunchFailure {
-                message: format!("invalid OWO_APP_BUNDLE_DIRS: {err}"),
+                message: format!("invalid OWO_APP_BUNDLE_DIRS/HOME: {err}"),
                 stderr_tail: None,
                 recovery_cmd: "owo doctor".to_owned(),
-            })?;
+            })?
+        } else {
+            Vec::new()
+        };
         if let Some(bundle_path) =
             spec.resolved_bundle_path_with(&app_bundle_dirs)
                 .map_err(|err| LaunchFailure {
@@ -344,6 +347,15 @@ impl SystemComponentLauncher {
                 ),
                 stderr_tail: tail_utf8(&out.stderr),
                 recovery_cmd: format!("open -a '{}'", bundle_path.display()),
+            });
+        } else if let Some(ref missing_bundle) = spec.app_bundle_path {
+            return Err(LaunchFailure {
+                message: format!(
+                    "app bundle '{}' for component '{service_id}' no longer exists",
+                    missing_bundle.display()
+                ),
+                stderr_tail: None,
+                recovery_cmd: "owo doctor".to_owned(),
             });
         }
 
@@ -523,21 +535,25 @@ fn tail_utf8(bytes: &[u8]) -> Option<String> {
 }
 
 fn verify_launch_binary(path: &Path) -> Result<(), String> {
+    owo_ctl::manifest::reject_path_traversal(path, "component binary")
+        .map_err(|err| format!("component binary '{}': {err}", path.display()))?;
     let file = owo_ctl::manifest::open_regular_nofollow(path)
         .map_err(|err| format!("component binary '{}': {err}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|err| format!("fstat component binary '{}': {err}", path.display()))?;
-    // SAFETY: `geteuid()` is thread-safe and infallible.
-    let expected_uid = unsafe { libc::geteuid() };
+    let expected_uid = owo_ctl::transport::current_euid();
     let mode = meta.mode() & 0o7777;
     let allow_root = path
         .strip_prefix(Path::new("/Applications"))
         .ok()
-        .and_then(|rel| rel.components().next())
-        .and_then(|comp| match comp {
-            std::path::Component::Normal(name) => Some(Path::new("/Applications").join(name)),
-            _ => None,
+        .and_then(|rel| {
+            let mut comps = rel.components();
+            let first = match comps.next()? {
+                std::path::Component::Normal(name) => Path::new("/Applications").join(name),
+                _ => return None,
+            };
+            comps.next().is_some().then_some(first)
         })
         .is_some_and(|bundle| is_system_owo_app_bundle(&bundle));
     if !is_trusted_bundle_owner_and_mode(meta.uid(), mode, expected_uid, allow_root) {
@@ -609,22 +625,16 @@ fn check_launch_bundle_owner_and_mode(
 }
 
 fn verify_launch_bundle(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("stat app bundle '{}': {err}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "refusing symlinked app bundle '{}'",
-            path.display()
-        ));
-    }
+    let meta = owo_ctl::manifest::check_not_symlink(path)
+        .map_err(|err| format!("app bundle '{}': {err}", path.display()))?
+        .ok_or_else(|| format!("app bundle '{}' does not exist", path.display()))?;
     if !meta.is_dir() {
         return Err(format!(
             "app bundle '{}' is not a directory",
             path.display()
         ));
     }
-    // SAFETY: `geteuid()` is thread-safe and infallible.
-    let expected_uid = unsafe { libc::geteuid() };
+    let expected_uid = owo_ctl::transport::current_euid();
     let mode = meta.mode() & 0o7777;
     check_launch_bundle_owner_and_mode(path, meta.uid(), mode, expected_uid)
 }
@@ -6726,6 +6736,7 @@ fn generate_hub_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use owo_ctl::{
         read_frame, AbilityManifest, ClientIdentity, CtlClient, HelloParams, FEATURE_RPC_CANCEL,
         FEATURE_SCM_RIGHTS, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
@@ -7145,7 +7156,7 @@ mod tests {
             ["kickstart", "-k", "gui/501/dev.owo.ptyd"]
         );
 
-        // 2. verify_launch_bundle owner/mode policy aligns with registry.rs for `/Applications/OwO *.app`.
+        // 2. verify_launch_bundle owner/mode policy aligns with owo_ctl::manifest for `/Applications/OwO *.app`.
         let sys_owo = Path::new("/Applications/OwO Buddy.app");
         let sys_other = Path::new("/Applications/Other.app");
         let tmp_owo = Path::new("/tmp/OwO Buddy.app");

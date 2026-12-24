@@ -1242,10 +1242,6 @@ pub fn resolve_canonical_owo_bin(owo_home: &Path) -> PathBuf {
     canonical
 }
 
-fn is_trusted_helper_entry(allow_root: bool, expected_uid: u32, uid: u32, mode: u32) -> bool {
-    owo_ctl::manifest::is_trusted_bundle_owner_and_mode(uid, mode, expected_uid, allow_root)
-}
-
 fn apply_updater_env_overrides(
     env: &DaemonEnv,
     env_vars: &mut BTreeMap<String, String>,
@@ -1319,11 +1315,11 @@ pub fn resolve_ptyd_helper_bundle_bin(roots: &ManifestDiscoveryRoots) -> Option<
             fs::symlink_metadata(dir).ok().is_some_and(|meta| {
                 !meta.file_type().is_symlink()
                     && meta.is_dir()
-                    && is_trusted_helper_entry(
-                        allow_root,
-                        expected_uid,
+                    && owo_ctl::manifest::is_trusted_bundle_owner_and_mode(
                         meta.uid(),
                         meta.permissions().mode() & 0o7777,
+                        expected_uid,
+                        allow_root,
                     )
             })
         });
@@ -1342,7 +1338,12 @@ pub fn resolve_ptyd_helper_bundle_bin(roots: &ManifestDiscoveryRoots) -> Option<
         if !exec_meta.is_file()
             || (exec_mode & 0o6000) != 0
             || (exec_mode & required_exec_bit) == 0
-            || !is_trusted_helper_entry(allow_root, expected_uid, exec_uid, exec_mode)
+            || !owo_ctl::manifest::is_trusted_bundle_owner_and_mode(
+                exec_uid,
+                exec_mode,
+                expected_uid,
+                allow_root,
+            )
         {
             continue;
         }
@@ -1352,11 +1353,11 @@ pub fn resolve_ptyd_helper_bundle_bin(roots: &ManifestDiscoveryRoots) -> Option<
         let Ok(plist_meta) = plist_file.metadata() else {
             continue;
         };
-        if !is_trusted_helper_entry(
-            allow_root,
-            expected_uid,
+        if !owo_ctl::manifest::is_trusted_bundle_owner_and_mode(
             plist_meta.uid(),
             plist_meta.permissions().mode() & 0o7777,
+            expected_uid,
+            allow_root,
         ) {
             continue;
         }
@@ -2321,19 +2322,7 @@ fn extract_plist_label(xml: &str) -> Option<String> {
 /// Derives `<install_prefix>` from a binary path under `bin/`, `libexec/`, or `releases/<rev>/`.
 #[must_use]
 pub fn derive_prefix_from_bin(bin_path: &Path) -> Option<PathBuf> {
-    let parent = bin_path.parent()?;
-    let name = parent.file_name().and_then(|n| n.to_str())?;
-    if matches!(name, "bin" | "libexec") {
-        return parent.parent().map(Path::to_path_buf);
-    }
-    let grandparent_name = parent
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str());
-    if grandparent_name == Some("releases") {
-        return Some(parent.to_path_buf());
-    }
-    None
+    owo_ctl::manifest::derive_install_prefix_from_exe(bin_path)
 }
 
 /// CLI entrypoint for `owo daemon <install|start|stop|restart|status>`.

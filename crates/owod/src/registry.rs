@@ -3,7 +3,7 @@
 //! `2s` on-demand hung-daemon eviction, prefix-relative `owo-component.json` rescan,
 //! and macOS `kqueue` `EVFILT_PROC` `NOTE_EXIT` process watcher (`CHARTER.md` §§3, 10.5).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -13,9 +13,6 @@ use std::time::Duration;
 pub use owo_ctl::manifest::{
     derive_install_prefix_from_exe, infer_owning_root_for_component_dir, ComponentLaunchSpec,
     ComponentScanRoot, KeepAlivePolicy, ProcessType, ENV_APP_BUNDLE_DIRS,
-};
-pub(crate) use owo_ctl::manifest::{
-    is_system_applications_bundle, is_trusted_bundle_owner_and_mode,
 };
 use owo_ctl::{
     enforce_call_deadline, is_circuit_breaker_fault, is_valid_approval_id, is_valid_host_id,
@@ -252,17 +249,18 @@ pub fn derive_install_prefix() -> Option<PathBuf> {
     owo_ctl::manifest::derive_install_prefix().ok().flatten()
 }
 
-/// Pure resolver backing [`default_app_bundle_dirs`].
+/// Compatibility helper parsing `.app` bundle directories with per-segment filtering when an
+/// override list contains a bad entry (delegating validation to `owo_ctl::manifest::parse_app_bundle_dirs`).
 ///
-/// - `env_override = Some("")` -> empty list (disables `.app` scanning completely).
-/// - `env_override = Some(dirs)` -> colon-separated paths, skipping empty segments and rejecting `..`.
-/// - `env_override = None` -> `/Applications` plus `$HOME/Applications` (when `home` is non-empty and safe).
+/// Production callers use [`default_app_bundle_dirs`], which fails closed on malformed
+/// `OWO_APP_BUNDLE_DIRS`.
 #[must_use]
 pub fn app_bundle_dirs_from(env_override: Option<&OsStr>, home: Option<&OsStr>) -> Vec<PathBuf> {
     if let Ok(dirs) = owo_ctl::manifest::parse_app_bundle_dirs(env_override, home) {
         return dirs;
     }
     if let Some(raw) = env_override {
+        let mut seen = BTreeSet::new();
         return std::env::split_paths(raw)
             .filter_map(|p| {
                 if p.as_os_str().is_empty() {
@@ -272,16 +270,28 @@ pub fn app_bundle_dirs_from(env_override: Option<&OsStr>, home: Option<&OsStr>) 
                     .ok()
                     .and_then(|mut v| v.pop())
             })
+            .filter(|p| seen.insert(p.clone()))
             .collect();
     }
     owo_ctl::manifest::parse_app_bundle_dirs(None, None).unwrap_or_default()
 }
 
-/// Returns the `.app` scan directories in priority order, honoring `OWO_APP_BUNDLE_DIRS` when set
-/// or defaulting to `/Applications` and `~/Applications`.
+/// Returns the `.app` scan directories in priority order, honoring `OWO_APP_BUNDLE_DIRS`
+/// fail-closed when set (returning empty if invalid) or defaulting to `/Applications` and
+/// `~/Applications` (preserving `/Applications` if `HOME` is unset or invalid).
 #[must_use]
 pub fn default_app_bundle_dirs() -> Vec<PathBuf> {
-    owo_ctl::manifest::default_app_bundle_dirs().unwrap_or_default()
+    let env_override = std::env::var_os(ENV_APP_BUNDLE_DIRS);
+    if env_override.is_some() {
+        // Explicit `OWO_APP_BUNDLE_DIRS` fails closed to no app dirs when malformed.
+        return owo_ctl::manifest::parse_app_bundle_dirs(env_override.as_deref(), None)
+            .unwrap_or_default();
+    }
+    let home = std::env::var_os("HOME");
+    match owo_ctl::manifest::parse_app_bundle_dirs(None, home.as_deref()) {
+        Ok(dirs) => dirs,
+        Err(_) => vec![PathBuf::from("/Applications")],
+    }
 }
 
 /// Authoritative in-memory registry for `service.*` discovery, call routing, cycle checks,

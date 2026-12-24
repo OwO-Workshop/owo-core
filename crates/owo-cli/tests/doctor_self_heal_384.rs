@@ -2673,6 +2673,27 @@ fn doctor_command_probe_resolves_shadowed_owo_print_app_bundle_fail_closed() -> 
         sym_check.status, "failed",
         "symlinked binary must fail closed (O_NOFOLLOW): {sym_check:?}"
     );
+    assert_eq!(
+        sym_check.target.as_deref(),
+        Some(printd_bin.to_string_lossy().as_ref()),
+        "error target should identify the offending symlinked bundle binary"
+    );
+
+    // 5. Fail-closed on symlinked Contents/MacOS bundle ancestor directory.
+    let real_macos = tmp.path().join("real-macos");
+    fs::create_dir_all(&real_macos)?;
+    fs::set_permissions(&real_macos, fs::Permissions::from_mode(0o755))?;
+    write_exec_script(&real_macos.join("owo-printd"), "#!/bin/sh\nexit 0\n")?;
+    fs::remove_dir_all(&macos_dir)?;
+    symlink(&real_macos, &macos_dir)?;
+    let rep_sym_dir = run_doctor_with_roots(&roots, &sock, false, false)?;
+    let sym_dir_check =
+        find_check(&rep_sym_dir.checks, "component.print.probe.print-doctor-command")
+            .ok_or("missing print-doctor-command on symlinked Contents/MacOS")?;
+    assert_eq!(
+        sym_dir_check.status, "failed",
+        "symlinked Contents/MacOS dir must fail closed: {sym_dir_check:?}"
+    );
 
     Ok(())
 }
