@@ -14,6 +14,7 @@ pub mod left_rail;
 pub mod live_data;
 pub mod metal_renderer;
 pub mod monitor_wire;
+pub(crate) mod mux_control_protocol;
 pub mod mux_skin;
 pub mod pack_loader;
 pub mod palette;
