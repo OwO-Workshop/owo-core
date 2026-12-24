@@ -696,7 +696,7 @@ fn buddy_final_response_survives_a_failed_concurrent_hub_write() -> TestResult {
                 id: 101,
                 method: "service.call".into(),
                 params: to_map(json!({"service_id":"buddy","action":"config_sync",
-                "arguments":{"display.mode":"boring"},"timeout_ms":2000}))?,
+                "arguments":{"display.biome":"slate-dark","buddy.enabled":false},"timeout_ms":2000}))?,
             },
             MAX_FRAME_BYTES,
         )?;

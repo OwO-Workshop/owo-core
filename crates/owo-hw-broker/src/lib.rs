@@ -1,5 +1,5 @@
 //! `owo-hw-broker` (`service_id = "hw"`): Zone B1, zero-network, buddy-blind and
-//! `display.mode`-blind hardware broker with independent `OwO Pad` (`VID 0x1209`) and
+//! biome-blind hardware broker with independent `OwO Pad` (`VID 0x1209`) and
 //! `OwO Terminal` (`VID 0x303A`) USB actors, a 4-tier priority surface lease stack with
 //! 0-RTT shadow-buffer resume and `EVFILT_PROC` cleanup, and 3 interchangeable adapters
 //! (Real USB, Headless Virtual `hw.inject`/`hw.capture`, and Live Simulator `owo hw sim`).

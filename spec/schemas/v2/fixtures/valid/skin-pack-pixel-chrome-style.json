@@ -1,0 +1,24 @@
+{
+  "schema": "owo.skin-pack.v1",
+  "id": "pixel-chrome-style",
+  "label": "Pixel Chrome Style",
+  "chrome_style": "pixel",
+  "palette_id": "ancient-temple",
+  "chrome": {
+    "border_px": 2,
+    "corner_radius_px": 0,
+    "shadow_alpha": 160
+  },
+  "ornaments": [
+    {
+      "id": "corner_tl",
+      "x": 4.0,
+      "y": 40.0,
+      "width": 16.0,
+      "height": 12.0,
+      "color": "#84cc16",
+      "z_index": 25,
+      "pointer_events": false
+    }
+  ]
+}

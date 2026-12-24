@@ -735,7 +735,7 @@ fn hub_epoch_monotonic_seq_stamping_and_idempotent_rpc_cancel() -> TestResult {
         cfg_ev.insert("file".into(), json!("owo.toml"));
         cfg_ev.insert("generation".into(), json!(2));
         cfg_ev.insert("blake3".into(), json!("a".repeat(64)));
-        cfg_ev.insert("changed_keys".into(), json!(["display.mode"]));
+        cfg_ev.insert("changed_keys".into(), json!(["display.biome"]));
         let s1 = srv
             .send_stamped_notify("config.changed", Some(1_000), cfg_ev)
             .map_err(|e| e.to_string())?;
@@ -1265,7 +1265,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         "file": "owo.toml",
         "generation": 2,
         "blake3": "a".repeat(64),
-        "changed_keys": ["display.mode"],
+        "changed_keys": ["display.biome"],
         "origin_client_id": "cli_abc",
         "origin_host": "local",
         "hop_count": 0,
@@ -1387,7 +1387,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     )?;
     for (caller, target, cfg_key) in [
         (Some("synth-pro"), Some("buddy"), None),
-        (Some("synth-pro"), Some("synth-pro"), Some("display.mode")),
+        (Some("synth-pro"), Some("synth-pro"), Some("display.biome")),
         (Some("synth-pro"), Some("synth-pro"), Some("mcp-policy.allow")),
         (Some("synth-pro"), None, Some("buddy.gain")),
         (None, Some("synth-pro"), None),
@@ -1399,7 +1399,7 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
             Some(ErrorCode::Forbidden)
         );
     }
-    validate_product_write_scope(PeerRole::Client, None, None, Some("display.mode"))?;
+    validate_product_write_scope(PeerRole::Client, None, None, Some("display.biome"))?;
 
     validate_service_quotas(MAX_CONNS_PER_SERVICE, MAX_STATE_KEYS_PER_SERVICE)?;
     assert_eq!(

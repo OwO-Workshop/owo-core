@@ -465,12 +465,12 @@ fn wire_replay_journal_records_mutating_rpcs_with_redacted_secrets_and_checkpoin
 
     let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-replay", None, false)?;
 
-    // 1. `config.set` (normal display.mode change)
+    // 1. `config.set` (normal display.biome change)
     clock.advance(50);
     let _ = cli.call(
         "config.set",
         to_map(json!({
-            "entries": [{ "key": "display.mode", "value": "fun" }]
+            "entries": [{ "key": "display.biome", "value": "ancient-temple" }]
         }))?,
     )?;
 
@@ -596,12 +596,16 @@ fn wire_replay_journal_records_mutating_rpcs_with_redacted_secrets_and_checkpoin
             protocol_compat: None,
         };
         for idx in 0..64 {
-            let mode = if idx % 2 == 0 { "boring" } else { "fun" };
+            let biome = if idx % 2 == 0 {
+                "slate-dark"
+            } else {
+                "ancient-temple"
+            };
             let _ = guard.dispatch_request(
                 &mut ctx,
                 "config.set",
                 to_map(json!({
-                    "entries": [{ "key": "display.mode", "value": mode }]
+                    "entries": [{ "key": "display.biome", "value": biome }]
                 }))?,
             )?;
         }

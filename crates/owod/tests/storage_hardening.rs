@@ -13,9 +13,8 @@ use owo_ctl::{Clock, ConfigSetEntry, ErrorCode, LogLevel, REDACTED};
 use serde_json::{Value, json};
 
 use owod::config_store::{
-    BUILTIN_MINIMAL_BIOME_IDS, ConfigHistoryFilter, ConfigSchemaField, ConfigSchemaRegistry,
-    ConfigStore, ConfigStoreError, ConfigValueType, ConfigWriteRequest, DEFAULT_BIOME_ID,
-    DEFAULT_PIXEL_BIOME_ID, derive_display_mode_for_biome, is_minimal_biome_id,
+    ConfigHistoryFilter, ConfigSchemaField, ConfigSchemaRegistry, ConfigStore, ConfigStoreError,
+    ConfigValueType, ConfigWriteRequest, DEFAULT_BIOME_ID,
 };
 use owod::db_migrations::{
     DB_VERSIONS_FILENAME, DbError, DbOpenOptions, Migration, OWO_DB_SCHEMA_VERSION,
@@ -177,12 +176,12 @@ fn pre_migration_vacuum_backup_versions_json_and_lkg_recovery_work()
     // Initialize at current schema version and write a row so we can prove data survives backup & recovery.
     let mut store = ConfigStore::open(&db_path)?;
     store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.mode", json!("fun"))],
+        entries: vec![entry("display.biome", json!("ancient-temple"))],
         actor_id: "user".to_owned(),
         origin_client_id: Some("mux-1".to_owned()),
         expected_rev: Some(0),
         batch_id: Some("batch-init-1".to_owned()),
-        tag: Some("genesis-fun".to_owned()),
+        tag: Some("genesis-biome".to_owned()),
         dry_run: false,
     })?;
     let lkg = store.write_lkg()?;
@@ -268,10 +267,10 @@ fn pre_migration_vacuum_backup_versions_json_and_lkg_recovery_work()
     );
 
     let restored_store = ConfigStore::open(&db_path)?;
-    let mode_val = restored_store.get("display.mode")?;
+    let biome_val = restored_store.get("display.biome")?;
     assert_eq!(
-        mode_val.map(|s| s.value),
-        Some(json!("fun")),
+        biome_val.map(|s| s.value),
+        Some(json!("ancient-temple")),
         "recovered DB must preserve pre-corruption config_kv state"
     );
 
@@ -290,7 +289,7 @@ fn a5_2_pre_migration_rollback_refreshes_lkg_preventing_version_drift()
     // 1. Create current-version DB with config row.
     let mut store = ConfigStore::open(&db_path)?;
     store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.mode", json!("fun"))],
+        entries: vec![entry("display.biome", json!("ancient-temple"))],
         actor_id: "user".to_owned(),
         origin_client_id: None,
         expected_rev: Some(0),
@@ -339,8 +338,8 @@ fn a5_2_pre_migration_rollback_refreshes_lkg_preventing_version_drift()
 
     let reopened = ConfigStore::open(&db_path)?;
     assert_eq!(
-        reopened.get("display.mode")?.map(|s| s.value),
-        Some(json!("fun"))
+        reopened.get("display.biome")?.map(|s| s.value),
+        Some(json!("ancient-temple"))
     );
     Ok(())
 }
@@ -354,7 +353,7 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
 
     // dry_run validates and previews changed_keys without bumping rev or persisting.
     let dry = store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.mode", json!("fun"))],
+        entries: vec![entry("display.biome", json!("ancient-temple"))],
         actor_id: "mux-ui".to_owned(),
         origin_client_id: Some("client-alpha".to_owned()),
         expected_rev: Some(0),
@@ -364,14 +363,14 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
     })?;
     assert!(dry.dry_run);
     assert_eq!(dry.config_rev, 0);
-    assert_eq!(dry.changed_keys, vec!["display.mode"]);
+    assert_eq!(dry.changed_keys, vec!["display.biome"]);
     assert!(dry.notification.is_none());
-    assert!(store.get("display.mode")?.is_none());
+    assert!(store.get("display.biome")?.is_none());
 
     // Multi-key atomic set succeeds and bumps config_rev once.
     let res1 = store.set_batch(ConfigWriteRequest {
         entries: vec![
-            entry("display.mode", json!("fun")),
+            entry("display.biome", json!("ancient-temple")),
             entry("display.audio", json!(true)),
             entry("buddy.enabled", json!(true)),
         ],
@@ -403,7 +402,7 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
     // Reusing an existing batch_id fails closed with ErrorCode::Conflict.
     let dup_batch_err = store
         .set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.palette", json!("cobalt"))],
+            entries: vec![entry("display.biome", json!("nord-clean"))],
             actor_id: "mux-ui".to_owned(),
             origin_client_id: None,
             expected_rev: Some(1),
@@ -417,7 +416,7 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
 
     // Canonical no-op write does NOT bump config_rev or emit a notification.
     let noop = store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.mode", json!("fun"))],
+        entries: vec![entry("display.biome", json!("ancient-temple"))],
         actor_id: "mux-ui".to_owned(),
         origin_client_id: Some("client-alpha".to_owned()),
         expected_rev: Some(1),
@@ -433,7 +432,7 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
     // Stale expected_rev fails closed with ErrorCode::Conflict.
     let stale_err = store
         .set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.mode", json!("boring"))],
+            entries: vec![entry("display.biome", json!("slate-dark"))],
             actor_id: "cli".to_owned(),
             origin_client_id: None,
             expected_rev: Some(0),
@@ -449,7 +448,7 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
     let invalid_batch_err = store
         .import_batch(
             vec![
-                entry("display.mode", json!("boring")),
+                entry("display.biome", json!("slate-dark")),
                 entry("buddy.brain", json!("invalid-brain-mode")),
             ],
             "importer",
@@ -463,9 +462,9 @@ fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppressio
     assert_eq!(invalid_batch_err.error_code(), ErrorCode::InvalidParams);
     assert_eq!(store.current_rev()?, 1);
     assert_eq!(
-        store.get("display.mode")?.map(|e| e.value),
-        Some(json!("fun")),
-        "failed batch must not partially commit display.mode"
+        store.get("display.biome")?.map(|e| e.value),
+        Some(json!("ancient-temple")),
+        "failed batch must not partially commit display.biome"
     );
 
     Ok(())
@@ -477,11 +476,11 @@ fn config_store_conflict_safe_undo_and_genesis_rollback() -> Result<(), Box<dyn 
     let db_path = dir.path().join("owo.db");
     let mut store = ConfigStore::open(&db_path)?;
 
-    // Rev 1: set display.mode & display.palette
+    // Rev 1: set display.biome & display.audio
     store.set_batch(ConfigWriteRequest {
         entries: vec![
-            entry("display.mode", json!("fun")),
-            entry("display.palette", json!("cobalt")),
+            entry("display.biome", json!("ancient-temple")),
+            entry("display.audio", json!(true)),
         ],
         actor_id: "agent-a".to_owned(),
         origin_client_id: Some("agent-client-a".to_owned()),
@@ -503,9 +502,9 @@ fn config_store_conflict_safe_undo_and_genesis_rollback() -> Result<(), Box<dyn 
         dry_run: false,
     })?;
 
-    // Rev 3: supersede display.mode -> "boring"
+    // Rev 3: supersede display.biome -> "slate-dark"
     store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.mode", json!("boring"))],
+        entries: vec![entry("display.biome", json!("slate-dark"))],
         actor_id: "human".to_owned(),
         origin_client_id: Some("cli-1".to_owned()),
         expected_rev: Some(2),
@@ -514,7 +513,7 @@ fn config_store_conflict_safe_undo_and_genesis_rollback() -> Result<(), Box<dyn 
         dry_run: false,
     })?;
 
-    // Undoing batch-rev-1 MUST return ErrorCode::Conflict naming conflicting key "display.mode".
+    // Undoing batch-rev-1 MUST return ErrorCode::Conflict naming conflicting key "display.biome".
     let undo_conflict = store
         .undo_batch("batch-rev-1", "human", Some("cli-1".to_owned()))
         .err()
@@ -523,7 +522,7 @@ fn config_store_conflict_safe_undo_and_genesis_rollback() -> Result<(), Box<dyn 
     match undo_conflict {
         ConfigStoreError::Conflict {
             conflicting_keys, ..
-        } => assert_eq!(conflicting_keys, vec!["display.mode"]),
+        } => assert_eq!(conflicting_keys, vec!["display.biome"]),
         other => return Err(format!("expected Conflict variant, got {other}").into()),
     }
     assert_eq!(store.current_rev()?, 3);
@@ -540,16 +539,16 @@ fn config_store_conflict_safe_undo_and_genesis_rollback() -> Result<(), Box<dyn 
         .ok_or("expected CONFLICT on double undo")?;
     assert_eq!(double_undo.error_code(), ErrorCode::Conflict);
 
-    // Rollback to tag "baseline" (rev 1) restores display.mode="fun" and display.palette="cobalt".
+    // Rollback to tag "baseline" (rev 1) restores display.biome="ancient-temple" and display.audio=true.
     let rb = store.rollback_to_tag("baseline", "human", Some("cli-1".to_owned()))?;
     assert_eq!(rb.config_rev, 5);
     assert_eq!(
-        store.get("display.mode")?.map(|e| e.value),
-        Some(json!("fun"))
+        store.get("display.biome")?.map(|e| e.value),
+        Some(json!("ancient-temple"))
     );
     assert_eq!(
-        store.get("display.palette")?.map(|e| e.value),
-        Some(json!("cobalt"))
+        store.get("display.audio")?.map(|e| e.value),
+        Some(json!(true))
     );
     assert!(store.get("logging.level")?.is_none());
 
@@ -646,7 +645,7 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
 
     let raw_sk_err = store
         .set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.palette", json!(sk_fixture))],
+            entries: vec![entry("display.biome", json!(sk_fixture))],
             actor_id: "user".to_owned(),
             origin_client_id: None,
             expected_rev: Some(0),
@@ -662,7 +661,7 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
     // `llm.max_tokens` are accepted; secret keys are excluded from export_non_secret().
     let ok_ref = store.set_batch(ConfigWriteRequest {
         entries: vec![
-            entry("display.mode", json!("boring")),
+            entry("display.biome", json!("slate-dark")),
             entry("llm.max_tokens", json!(8192)),
             entry("provider.auth_handle", json!("keychain://owo-auth/work-profile")),
         ],
@@ -676,7 +675,7 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
     assert_eq!(ok_ref.config_rev, 1);
 
     let exported = store.export_non_secret()?;
-    assert_eq!(exported.get("display.mode"), Some(&json!("boring")));
+    assert_eq!(exported.get("display.biome"), Some(&json!("slate-dark")));
     assert_eq!(exported.get("llm.max_tokens"), Some(&json!(8192)));
     assert!(
         !exported.contains_key("provider.auth_handle"),
@@ -2087,17 +2086,14 @@ fn ticket_537_fresh_db_v2_genesis_and_core_schema_defaults()
             .and_then(|f| f.default_value.as_ref()),
         Some(&json!(false))
     );
-    assert_eq!(
-        schema
-            .get("display.mode")
-            .and_then(|f| f.default_value.as_ref()),
-        Some(&json!("boring"))
+    // Wave B3b (#540): retired legacy display.mode and display.palette are absent from core defaults.
+    assert!(
+        !schema.contains_key("display.mode"),
+        "display.mode must be retired from ConfigSchemaRegistry::with_core_defaults()"
     );
-    assert_eq!(
-        schema
-            .get("display.palette")
-            .and_then(|f| f.default_value.as_ref()),
-        Some(&json!("slate-dark"))
+    assert!(
+        !schema.contains_key("display.palette"),
+        "display.palette must be retired from ConfigSchemaRegistry::with_core_defaults()"
     );
     Ok(())
 }
@@ -2153,19 +2149,13 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
         };
         assert_eq!(raw_keys, vec!["display.biome".to_owned()]);
 
-        // Compat read alias exposes consistent values for all 3 keys.
+        // Post-Wave B3b (#540): only display.biome is exposed; retired legacy aliases are not projected.
         assert_eq!(
             store.get("display.biome")?.map(|s| s.value),
             Some(json!("graphite"))
         );
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("boring"))
-        );
-        assert_eq!(
-            store.get("display.palette")?.map(|s| s.value),
-            Some(json!("graphite"))
-        );
+        assert!(store.get("display.mode")?.is_none());
+        assert!(store.get("display.palette")?.is_none());
 
         let hist = store.history(&ConfigHistoryFilter {
             tag: Some("migration-v2".to_owned()),
@@ -2208,10 +2198,9 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
             Some(json!("slate-dark")),
             "case {label}"
         );
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("boring")),
-            "case {label}"
+        assert!(
+            store.get("display.mode")?.is_none(),
+            "case {label}: retired display.mode must not be synthesized"
         );
     }
 
@@ -2257,10 +2246,9 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
             Some(json!(expected_biome)),
             "case {label}"
         );
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("fun")),
-            "case {label}"
+        assert!(
+            store.get("display.mode")?.is_none(),
+            "case {label}: retired display.mode must not be synthesized"
         );
     }
 
@@ -2279,10 +2267,13 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
             Some(json!(expected_biome)),
             "case {label}"
         );
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("boring")),
-            "case {label}"
+        assert!(
+            store.get("display.mode")?.is_none(),
+            "case {label}: retired display.mode must not be synthesized"
+        );
+        assert!(
+            store.get("display.palette")?.is_none(),
+            "case {label}: retired display.palette must not be synthesized"
         );
     }
 
@@ -2302,37 +2293,15 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
 }
 
 #[test]
-fn ticket_537_config_store_compat_alias_rev_precedence_and_helpers()
+fn ticket_540_display_biome_has_no_legacy_alias_projection()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(DEFAULT_BIOME_ID, "slate-dark");
-    assert_eq!(DEFAULT_PIXEL_BIOME_ID, "ancient-temple");
-    assert_eq!(
-        BUILTIN_MINIMAL_BIOME_IDS,
-        &["slate-dark", "graphite", "paper-light", "nord-clean"]
-    );
-    for id in [
-        "slate-dark",
-        "graphite",
-        "paper-light",
-        "nord-clean",
-        "default",
-        "slate",
-        "slate-enterprise",
-        " slate-dark ",
-    ] {
-        assert!(is_minimal_biome_id(id), "{id} must be minimal");
-        assert_eq!(derive_display_mode_for_biome(id), "boring");
-    }
-    for id in ["ancient-temple", "space", "cyber-arcade", "custom-pixel"] {
-        assert!(!is_minimal_biome_id(id), "{id} must be pixel");
-        assert_eq!(derive_display_mode_for_biome(id), "fun");
-    }
 
-    let dir = TempTestDir::new("b1-compat-alias")?;
+    let dir = TempTestDir::new("b3b-no-compat-alias")?;
     let db_path = dir.path().join("owo.db");
     let mut store = ConfigStore::open(&db_path)?;
 
-    // Rev 1: new caller writes only display.biome = "paper-light".
+    // Rev 1: writing display.biome = "paper-light" stores ONLY display.biome (no synthetic aliases).
     let r1 = store.set_batch(ConfigWriteRequest {
         entries: vec![entry("display.biome", json!("paper-light"))],
         actor_id: "mux".to_owned(),
@@ -2347,21 +2316,15 @@ fn ticket_537_config_store_compat_alias_rev_precedence_and_helpers()
         store.get("display.biome")?.map(|s| s.value),
         Some(json!("paper-light"))
     );
-    assert_eq!(
-        store.get("display.mode")?.map(|s| s.value),
-        Some(json!("boring"))
-    );
-    assert_eq!(
-        store.get("display.palette")?.map(|s| s.value),
-        Some(json!("paper-light"))
-    );
+    assert!(store.get("display.mode")?.is_none());
+    assert!(store.get("display.palette")?.is_none());
+
     let all1 = store.get_all()?;
+    assert_eq!(all1.len(), 1);
     assert_eq!(all1.get("display.biome"), Some(&json!("paper-light")));
-    assert_eq!(all1.get("display.mode"), Some(&json!("boring")));
-    assert_eq!(all1.get("display.palette"), Some(&json!("paper-light")));
     assert_eq!(store.export_non_secret()?, all1);
 
-    // Rev 2: new caller writes display.biome = "space" -> display.mode becomes "fun".
+    // Rev 2 & 3: biome switch + undo + rollback work directly on display.biome.
     store.set_batch(ConfigWriteRequest {
         entries: vec![entry("display.biome", json!("space"))],
         actor_id: "mux".to_owned(),
@@ -2372,393 +2335,20 @@ fn ticket_537_config_store_compat_alias_rev_precedence_and_helpers()
         dry_run: false,
     })?;
     assert_eq!(
-        store.get("display.mode")?.map(|s| s.value),
-        Some(json!("fun"))
-    );
-    assert!(store.get("display.palette")?.is_none());
-
-    // Rev 3: legacy caller writes display.mode = "boring" + display.palette = "nord-clean".
-    store.set_batch(ConfigWriteRequest {
-        entries: vec![
-            entry("display.mode", json!("boring")),
-            entry("display.palette", json!("nord-clean")),
-        ],
-        actor_id: "legacy-cli".to_owned(),
-        origin_client_id: None,
-        expected_rev: Some(2),
-        batch_id: None,
-        tag: None,
-        dry_run: false,
-    })?;
-    assert_eq!(
-        store.get("display.mode")?.map(|s| s.value),
-        Some(json!("boring"))
-    );
-    assert_eq!(
-        store.get("display.palette")?.map(|s| s.value),
-        Some(json!("nord-clean"))
-    );
-    assert_eq!(
-        store.get("display.biome")?.map(|s| s.value),
-        Some(json!("nord-clean"))
-    );
-
-    // Rev 4: legacy caller flips display.mode = "fun" -> preserves pixel display.biome ("space")!
-    store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.mode", json!("fun"))],
-        actor_id: "legacy-cli".to_owned(),
-        origin_client_id: None,
-        expected_rev: Some(3),
-        batch_id: None,
-        tag: None,
-        dry_run: false,
-    })?;
-    assert_eq!(
-        store.get("display.mode")?.map(|s| s.value),
-        Some(json!("fun"))
-    );
-    assert_eq!(
         store.get("display.biome")?.map(|s| s.value),
         Some(json!("space"))
     );
-    assert_eq!(
-        store.get("display.palette")?.map(|s| s.value),
-        Some(json!("nord-clean"))
-    );
+    assert!(store.get("display.mode")?.is_none());
 
-    // Rev 5: new caller writes display.biome = "graphite" (rev 5 > mode rev 4, palette rev 3).
-    store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.biome", json!("graphite"))],
-        actor_id: "mux".to_owned(),
-        origin_client_id: None,
-        expected_rev: Some(4),
-        batch_id: None,
-        tag: None,
-        dry_run: false,
-    })?;
-    assert_eq!(
-        store.get("display.mode")?.map(|s| s.value),
-        Some(json!("boring"))
-    );
-    assert_eq!(
-        store.get("display.palette")?.map(|s| s.value),
-        Some(json!("graphite"))
-    );
+    store.undo_rev(2, "human", None)?;
     assert_eq!(
         store.get("display.biome")?.map(|s| s.value),
-        Some(json!("graphite"))
+        Some(json!("paper-light"))
     );
 
-    // Rev 6 & 7: toggling display.mode "fun" -> "boring" after minimal display.biome = "graphite"
-    // must keep display.biome and display.palette aligned on "graphite" (never revert to stale "nord-clean").
-    let r6 = store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.mode", json!("fun"))],
-        actor_id: "legacy-cli".to_owned(),
-        origin_client_id: None,
-        expected_rev: Some(5),
-        batch_id: None,
-        tag: None,
-        dry_run: false,
-    })?;
-    assert!(!r6.no_op, "superseded display.mode='fun' write must not no-op");
-    assert_eq!(
-        store.get("display.mode")?.map(|s| s.value),
-        Some(json!("fun"))
-    );
-    assert_eq!(
-        store.get("display.biome")?.map(|s| s.value),
-        Some(json!("ancient-temple"))
-    );
-
-    let r7 = store.set_batch(ConfigWriteRequest {
-        entries: vec![entry("display.mode", json!("boring"))],
-        actor_id: "legacy-cli".to_owned(),
-        origin_client_id: None,
-        expected_rev: Some(6),
-        batch_id: None,
-        tag: None,
-        dry_run: false,
-    })?;
-    assert!(!r7.no_op);
-    assert_eq!(
-        store.get("display.mode")?.map(|s| s.value),
-        Some(json!("boring"))
-    );
-    assert_eq!(
-        store.get("display.palette")?.map(|s| s.value),
-        Some(json!("graphite"))
-    );
-    assert_eq!(
-        store.get("display.biome")?.map(|s| s.value),
-        Some(json!("graphite"))
-    );
-
-    // Rollback to rev 0 restores empty Genesis state cleanly.
     store.rollback_to_rev(0, "human", None)?;
     assert!(store.get_all()?.is_empty());
-    assert!(store.get("display.mode")?.is_none());
     assert!(store.get("display.biome")?.is_none());
-    assert!(store.get("display.palette")?.is_none());
-
-    Ok(())
-}
-
-#[test]
-fn ticket_537_display_ping_pong_and_undo_rollback_precedence()
--> Result<(), Box<dyn std::error::Error>> {
-    // 1. A -> B -> A ping-pong across display.biome / display.mode / display.palette never drops
-    //    the third write as a stale-row no-op.
-    {
-        let dir = TempTestDir::new("b1-ping-pong")?;
-        let mut store = ConfigStore::open(&dir.path().join("owo.db"))?;
-
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.biome", json!("space"))],
-            actor_id: "mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.mode", json!("boring"))],
-            actor_id: "buddy".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        assert_eq!(
-            store.get("display.biome")?.map(|s| s.value),
-            Some(json!("slate-dark"))
-        );
-
-        let back_to_space = store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.biome", json!("space"))],
-            actor_id: "mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        assert!(
-            !back_to_space.no_op,
-            "re-selecting superseded display.biome='space' must not be dropped as no-op"
-        );
-        assert_eq!(
-            store.get("display.biome")?.map(|s| s.value),
-            Some(json!("space"))
-        );
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("fun"))
-        );
-
-        // Palette -> Biome -> Palette ping-pong
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.palette", json!("nord-clean"))],
-            actor_id: "cli".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.biome", json!("graphite"))],
-            actor_id: "mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        assert_eq!(
-            store.get("display.palette")?.map(|s| s.value),
-            Some(json!("graphite"))
-        );
-        let back_to_nord = store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.palette", json!("nord-clean"))],
-            actor_id: "cli".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        assert!(!back_to_nord.no_op);
-        assert_eq!(
-            store.get("display.palette")?.map(|s| s.value),
-            Some(json!("nord-clean"))
-        );
-        assert_eq!(
-            store.get("display.biome")?.map(|s| s.value),
-            Some(json!("nord-clean"))
-        );
-    }
-
-    // 2. undo_rev and rollback_to_rev preserve interleaved display precedence in both directions.
-    {
-        let dir = TempTestDir::new("b1-undo-dir1")?;
-        let mut store = ConfigStore::open(&dir.path().join("owo.db"))?;
-        // Rev 1: biome="space", Rev 2: mode="boring" (effective: slate-dark/boring), Rev 3: biome="ancient-temple"
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.biome", json!("space"))],
-            actor_id: "mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.mode", json!("boring"))],
-            actor_id: "cli".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.biome", json!("ancient-temple"))],
-            actor_id: "mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-
-        store.undo_rev(3, "human", None)?;
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("boring")),
-            "undoing rev 3 must restore rev 2 effective mode='boring'"
-        );
-        assert_eq!(
-            store.get("display.biome")?.map(|s| s.value),
-            Some(json!("slate-dark")),
-            "undoing rev 3 must restore rev 2 effective biome='slate-dark'"
-        );
-
-        // Re-apply biome="cyber-arcade", then rollback_to_rev(2).
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.biome", json!("cyber-arcade"))],
-            actor_id: "mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        store.rollback_to_rev(2, "human", None)?;
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("boring"))
-        );
-        assert_eq!(
-            store.get("display.biome")?.map(|s| s.value),
-            Some(json!("slate-dark"))
-        );
-    }
-
-    {
-        let dir = TempTestDir::new("b1-undo-dir2")?;
-        let mut store = ConfigStore::open(&dir.path().join("owo.db"))?;
-        // Rev 1: mode="boring", Rev 2: biome="space" (effective: space/fun), Rev 3: mode="fun"
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.mode", json!("boring"))],
-            actor_id: "cli".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.biome", json!("space"))],
-            actor_id: "mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.mode", json!("fun"))],
-            actor_id: "cli".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        store.rollback_to_rev(2, "human", None)?;
-        assert_eq!(
-            store.get("display.biome")?.map(|s| s.value),
-            Some(json!("space"))
-        );
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("fun"))
-        );
-    }
-
-    // 3. Same-rev legacy 3-key batch preserves persisted pixel display.biome across --fun flip.
-    {
-        let dir = TempTestDir::new("b1-same-rev-legacy")?;
-        let mut store = ConfigStore::open(&dir.path().join("owo.db"))?;
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![
-                entry("display.mode", json!("boring")),
-                entry("display.palette", json!("nord-clean")),
-                entry("display.biome", json!("sakura-shrine")),
-            ],
-            actor_id: "legacy-mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        assert_eq!(
-            store.get("display.biome")?.map(|s| s.value),
-            Some(json!("sakura-shrine"))
-        );
-        assert_eq!(
-            store.get("display.palette")?.map(|s| s.value),
-            Some(json!("nord-clean"))
-        );
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("boring"))
-        );
-        store.set_batch(ConfigWriteRequest {
-            entries: vec![entry("display.mode", json!("fun"))],
-            actor_id: "legacy-mux".to_owned(),
-            origin_client_id: None,
-            expected_rev: None,
-            batch_id: None,
-            tag: None,
-            dry_run: false,
-        })?;
-        assert_eq!(
-            store.get("display.biome")?.map(|s| s.value),
-            Some(json!("sakura-shrine"))
-        );
-        assert_eq!(
-            store.get("display.palette")?.map(|s| s.value),
-            Some(json!("nord-clean"))
-        );
-        assert_eq!(
-            store.get("display.mode")?.map(|s| s.value),
-            Some(json!("fun"))
-        );
-    }
 
     Ok(())
 }

@@ -388,7 +388,7 @@ fn all_core_daemons_survive_owod_kill_and_reregister_within_10s() -> TestResult 
     let home = TempOwoHome::new("r305")?;
     let sock = home.socket_path();
 
-    // 1. Start initial owod and set display.mode = "fun" so owo-buddyd stays online.
+    // 1. Start initial owod and set buddy.enabled = true so owo-buddyd stays active.
     let mut owod_proc = spawn_owod(owod_bin, home.root(), &sock)?;
     let mut cli = wait_for_owod_ready(&sock, Duration::from_secs(10))?;
     let _ = rpc_call(
@@ -396,7 +396,7 @@ fn all_core_daemons_survive_owod_kill_and_reregister_within_10s() -> TestResult 
         10,
         "config.set",
         json!({
-            "entries": [{ "key": "display.mode", "value": "fun" }]
+            "entries": [{ "key": "buddy.enabled", "value": true }]
         }),
     )?;
 
