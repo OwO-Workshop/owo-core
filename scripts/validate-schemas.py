@@ -667,8 +667,14 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
     if failures:
         raise SchemaError("Fixture validation failed:\n  " + "\n  ".join(failures))
 
-    # Validate all workspace crates/*/owo-component.json manifests against owo-component.schema.json.
-    manifest_files = sorted((repo_root / "crates").glob("*/owo-component.json"))
+    # Validate all workspace crates/*/owo-component.json and apps/*/owo-component.json manifests
+    # against owo-component.schema.json.
+    manifest_files = sorted(
+        [
+            *(repo_root / "crates").glob("*/owo-component.json"),
+            *(repo_root / "apps").glob("*/owo-component.json"),
+        ]
+    )
     required_manifests = {
         "crates/owo-authd/owo-component.json",
         "crates/owo-buddyd/owo-component.json",
@@ -677,6 +683,8 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
         "crates/owo-ptyd/owo-component.json",
         "crates/owo-stats/owo-component.json",
         "crates/owo-updater/owo-component.json",
+        "apps/owo-print/owo-component.json",
+        "apps/owo-osrs/owo-component.json",
     }
     found_rel = {str(p.relative_to(repo_root).as_posix()) for p in manifest_files}
     missing_manifests = sorted(required_manifests - found_rel)

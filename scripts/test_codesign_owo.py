@@ -58,6 +58,12 @@ ALL_CANONICAL_TARGETS = [
     ("owo-printd", "dev.owo.printd"),
     ("OwO OSRS.app", "dev.owo.osrsd"),
     ("owo-osrsd", "dev.owo.osrsd"),
+    ("dev.owo-workshop.owo-core-xpc.xpc", "dev.owo-workshop.owo-core-xpc"),
+    ("owo-core-xpc", "dev.owo-workshop.owo-core-xpc"),
+    (
+        "dev.owo-workshop.owo-speak.camera-extension.systemextension",
+        "dev.owo-workshop.owo-speak.camera-extension",
+    ),
 ]
 
 
@@ -208,6 +214,14 @@ if "-dvv" in args:
     sys.stderr.write(f"Executable={{args[-1]}}\\nIdentifier={{ident}}\\nCodeDirectory v=20500 size=100 {{flags}}\\n{{team_line}}")
     sys.exit(0)
 
+if "-d" in args and "--entitlements" in args:
+    entry = get_entry()
+    ent = entry.get("entitlements")
+    if ent:
+        import plistlib
+        sys.stdout.write(plistlib.dumps(ent, fmt=plistlib.FMT_XML).decode("utf-8"))
+    sys.exit(0)
+
 if "-d" in args and "-r-" in args:
     entry = get_entry()
     dr = {dr_override!r}
@@ -223,6 +237,7 @@ if "-d" in args and "-r-" in args:
     sys.exit(0)
 
 # Sign invocation: record identifier, team_id, requirements, and entitlements for subsequent checks.
+prev_entry = get_entry()
 entry = {{}}
 sign_id = ""
 for i, tok in enumerate(args):
@@ -237,6 +252,8 @@ for i, tok in enumerate(args):
         ent_p = pathlib.Path(args[i + 1])
         if ent_p.is_file():
             entry["entitlements"] = plistlib.loads(ent_p.read_bytes())
+    elif tok == "--preserve-metadata=entitlements" and "entitlements" in prev_entry:
+        entry["entitlements"] = prev_entry["entitlements"]
 
 if sign_id != "-":
     sha_upper = sign_id.upper()
@@ -283,7 +300,7 @@ class CodesignOwoTests(unittest.TestCase):
 
     def make_target(self, name: str) -> Path:
         target = self.tmp / name
-        if name.endswith(".app"):
+        if name.endswith((".app", ".xpc", ".systemextension")):
             (target / "Contents" / "MacOS").mkdir(parents=True)
             exe = target / "Contents" / "MacOS" / "appbin"
             write_executable(exe, "#!/bin/sh\nexit 0\n")
@@ -429,9 +446,14 @@ class CodesignOwoTests(unittest.TestCase):
 
     def test_sign_precedes_options_runtime_entitlements_and_timestamp(self) -> None:
         target = self.make_target("owod")
-        make_fake_toolchain(self.bin_dir, self.log_path, [(DEV_ID_HASH, DEV_ID_NAME)])
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME), (APPLE_DEV_HASH, APPLE_DEV_NAME)],
+            cert_ous={DEV_ID_HASH: TEAM_ID, APPLE_DEV_HASH: TEAM_ID},
+        )
 
-        # Default preserves entitlements and uses --timestamp=none.
+        # Developer ID Application auto-enables --timestamp and preserves entitlements by default.
         res = subprocess.run(
             ["bash", str(CODESIGN_SCRIPT), str(target)],
             env=clean_env(self.bin_dir),
@@ -444,11 +466,37 @@ class CodesignOwoTests(unittest.TestCase):
         opts_idx = sign_call.index("--options")
         self.assertLess(sign_idx, opts_idx, "--sign MUST precede --options runtime (macOS 15.7)")
         self.assertEqual(sign_call[opts_idx + 1], "runtime")
-        self.assertIn("--timestamp=none", sign_call)
+        self.assertIn("--timestamp", sign_call)
+        self.assertNotIn("--timestamp=none", sign_call)
         self.assertIn("--preserve-metadata=entitlements", sign_call)
         self.assertNotIn("--entitlements", sign_call)
 
-        # Explicit --entitlements + --timestamp switches flags cleanly.
+        # --no-timestamp overrides Developer ID auto-timestamp.
+        self.log_path.unlink()
+        res = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), "--no-timestamp", str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        sign_call = self.read_codesign_calls()[0]
+        self.assertIn("--timestamp=none", sign_call)
+        self.assertNotIn("--timestamp", sign_call)
+
+        # Apple Development defaults to --timestamp=none, and --timestamp opts in.
+        self.log_path.unlink()
+        res = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), "--identity", "Apple Development", str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        sign_call = self.read_codesign_calls()[0]
+        self.assertIn("--timestamp=none", sign_call)
+
+        # Explicit --entitlements + --timestamp switches flags cleanly on Apple Development.
         ent_plist = self.tmp / "entitlements.plist"
         ent_plist.write_text(
             '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>\n',
@@ -459,6 +507,8 @@ class CodesignOwoTests(unittest.TestCase):
             [
                 "bash",
                 str(CODESIGN_SCRIPT),
+                "--identity",
+                "Apple Development",
                 "--timestamp",
                 "--entitlements",
                 str(ent_plist),
@@ -475,6 +525,144 @@ class CodesignOwoTests(unittest.TestCase):
         self.assertIn("--entitlements", sign_call)
         self.assertEqual(sign_call[sign_call.index("--entitlements") + 1], str(ent_plist))
         self.assertNotIn("--preserve-metadata=entitlements", sign_call)
+
+    def test_team_id_env_fallbacks_and_entitlements_if_missing(self) -> None:
+        target = self.make_target("dev.owo-workshop.owo-speak.camera-extension.systemextension")
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, "Developer ID Application: No Paren Org")],
+        )
+
+        # OWO_DEVELOPMENT_TEAM and APPLE_TEAM_ID fallbacks resolve Team ID in precedence order.
+        for env_overrides, expected_team in [
+            ({"APPLE_TEAM_ID": "APPLETEAM1"}, "APPLETEAM1"),
+            ({"APPLE_TEAM_ID": "APPLETEAM1", "OWO_DEVELOPMENT_TEAM": "DEVTEAM002"}, "DEVTEAM002"),
+            (
+                {
+                    "APPLE_TEAM_ID": "APPLETEAM1",
+                    "OWO_DEVELOPMENT_TEAM": "DEVTEAM002",
+                    "OWO_TEAM_ID": TEAM_ID,
+                },
+                TEAM_ID,
+            ),
+        ]:
+            with self.subTest(env_overrides=env_overrides):
+                res = subprocess.run(
+                    ["bash", str(CODESIGN_SCRIPT), "--dry-run", str(target)],
+                    env=clean_env(self.bin_dir, **env_overrides),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                self.assertIn(f"team_id={expected_team}", res.stdout)
+
+        # --entitlements-if-missing applies fallback plist when target lacks entitlements,
+        # and switches to --preserve-metadata=entitlements when target already has entitlements.
+        fallback_ent = self.tmp / "fallback.entitlements"
+        with fallback_ent.open("wb") as fh:
+            plistlib.dump({"com.apple.developer.system-extension.install": True}, fh)
+
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: TEAM_ID},
+        )
+        res_apply = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--entitlements-if-missing",
+                str(fallback_ent),
+                str(target),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_apply.returncode, 0, msg=res_apply.stderr)
+        sign_calls = [c for c in self.read_codesign_calls() if "--sign" in c]
+        self.assertEqual(len(sign_calls), 1)
+        self.assertIn("--entitlements", sign_calls[0])
+        self.assertEqual(sign_calls[0][sign_calls[0].index("--entitlements") + 1], str(fallback_ent))
+
+        # Re-signing the same target (which now has entitlements recorded) must preserve them.
+        self.log_path.unlink()
+        res_preserve = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--entitlements-if-missing",
+                str(fallback_ent),
+                str(target),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_preserve.returncode, 0, msg=res_preserve.stderr)
+        sign_calls = [c for c in self.read_codesign_calls() if "--sign" in c]
+        self.assertEqual(len(sign_calls), 1)
+        self.assertIn("--preserve-metadata=entitlements", sign_calls[0])
+        self.assertNotIn("--entitlements", sign_calls[0])
+
+        # Mutual exclusion with --entitlements and missing file must fail closed.
+        for bad_args in (
+            ["--entitlements", str(fallback_ent), "--entitlements-if-missing", str(fallback_ent), str(target)],
+            ["--entitlements-if-missing", str(self.tmp / "does-not-exist.plist"), str(target)],
+            ["--heal-installed", "--entitlements-if-missing", str(fallback_ent)],
+        ):
+            bad_res = subprocess.run(
+                ["bash", str(CODESIGN_SCRIPT), *bad_args],
+                env=clean_env(self.bin_dir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_res.returncode, 0, f"expected failure for {bad_args}")
+
+    def test_workspace_app_packagers_delegate_to_codesign_owo(self) -> None:
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: TEAM_ID},
+        )
+        for script_rel, app_name, expected_id in [
+            ("apps/owo-print/scripts/package-app.sh", "OwO Print.app", "dev.owo.printd"),
+            ("apps/owo-osrs/scripts/package-app.sh", "OwO OSRS.app", "dev.owo.osrsd"),
+        ]:
+            script_path = ROOT_DIR / script_rel
+            with self.subTest(script=script_rel):
+                self.log_path.unlink(missing_ok=True)
+                out_dir = self.tmp / f"out-{expected_id}"
+                out_dir.mkdir()
+                fake_bin = self.tmp / f"bin-{expected_id}"
+                write_executable(fake_bin, "#!/bin/sh\nexit 0\n")
+                res = subprocess.run(
+                    [
+                        "bash",
+                        str(script_path),
+                        "--out",
+                        str(out_dir),
+                        "--binary",
+                        str(fake_bin),
+                        "--version",
+                        "2.0.0",
+                        "--bundle-version",
+                        "20261224.1",
+                        "--sign",
+                    ],
+                    env=clean_env(self.bin_dir),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+                sign_calls = [c for c in self.read_codesign_calls() if "--sign" in c]
+                self.assertEqual(len(sign_calls), 1, msg=f"expected 1 sign call, got {sign_calls}")
+                self.assertEqual(sign_calls[0][sign_calls[0].index("--identifier") + 1], expected_id)
+                self.assertIn("--timestamp", sign_calls[0])
+                self.assertEqual(sign_calls[0][-1], str(out_dir / app_name))
 
     def test_all_14_canonical_identifiers_and_unified_dr_csreq(self) -> None:
         make_fake_toolchain(self.bin_dir, self.log_path, [(DEV_ID_HASH, DEV_ID_NAME)])

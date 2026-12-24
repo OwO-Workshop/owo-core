@@ -1,4 +1,9 @@
 /target
+.build/
+.swiftpm/
+*.xcuserdata
+apps/owo-osrs/runelite-plugin/build/
+.gradle/
 .DS_Store
 *.swp
 *.swo

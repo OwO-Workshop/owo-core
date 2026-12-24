@@ -1,0 +1,60 @@
+{
+  "schema_version": 2,
+  "service_id": "print",
+  "version": "2.0.0",
+  "name": "OwO Print",
+  "description": "LAN-only Bambu Lab H2C 3D printer daemon, headless slicer, local model library, and live camera SHM bridge over owod.",
+  "transport": "owod",
+  "bundle_name": "OwO Print.app",
+  "executable_rel": "Contents/MacOS/owo-printd",
+  "launch": {
+    "bundle_name": "OwO Print.app",
+    "executable_rel": "Contents/MacOS/owo-printd",
+    "bin_rel": "Contents/MacOS/owo-printd",
+    "label": "dev.owo.printd",
+    "associated_bundle_identifiers": [
+      "dev.owo.printd"
+    ],
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": {
+      "SuccessfulExit": false
+    },
+    "run_at_load": true
+  },
+  "doctor": {
+    "bin_rel": "Contents/MacOS/owo-printd",
+    "args": [
+      "--doctor"
+    ],
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "owod-socket-dial",
+        "kind": "socket_dial",
+        "fix_hint": "Start owod via launchctl or owo doctor --fix so ~/.owo/global/run/owod.sock is listening."
+      },
+      {
+        "id": "print-binary-present",
+        "kind": "path_exists",
+        "target_rel": "Contents/MacOS/owo-printd",
+        "fix_hint": "Reinstall OwO Print.app so Contents/MacOS/owo-printd exists inside the bundle prefix."
+      },
+      {
+        "id": "print-models-dir-mode",
+        "kind": "mode_check",
+        "target_rel": "models",
+        "fix_hint": "Ensure ~/.owo/products/print/models exists with mode 0700."
+      },
+      {
+        "id": "print-doctor-command",
+        "kind": "command",
+        "target_rel": "Contents/MacOS/owo-printd",
+        "fix_hint": "Run OwO Print.app/Contents/MacOS/owo-printd --doctor to verify local socket, Local Network consent, and model library initialization."
+      }
+    ]
+  },
+  "host_id": "local"
+}
