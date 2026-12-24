@@ -53,8 +53,8 @@ use crate::multibox::{
     ResolvedAuthRef, SystemCommandRunner, TransportKind, UnconfiguredAuthRefResolver,
 };
 use crate::pty::{
-    EphemeralSecretEnv, LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, PtyTelemetryEvent,
-    PtyTelemetryUpdate, ReplayFraming, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
+    EphemeralSecretEnv, LivePtySession, PtyError, PtyIoPool, PtyLogChunk, PtySpawnConfig,
+    PtyTelemetryEvent, PtyTelemetryUpdate, ReplayFraming, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
 };
 use crate::ring::{
     count_logical_lines, tail_lines_slice, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
@@ -1364,6 +1364,19 @@ pub fn build_ability_manifest() -> AbilityManifest {
     }
 }
 
+/// Precomputed O(N) lookup tables for a single [`PtydService::list_sessions`] call so
+/// per-session view construction never repeats SQL queries, `foreground_process_name()`, or
+/// `fs::canonicalize()` across sibling sessions.
+struct SessionViewBatchContext {
+    home_dir: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+    claude_dir: Option<PathBuf>,
+    now_unix_ms: u64,
+    fg_procs: HashMap<String, Option<String>>,
+    canonical_cwds: HashMap<String, PathBuf>,
+    shared_cwd_counts: HashMap<(&'static str, PathBuf), usize>,
+}
+
 /// Core stateful `owo-ptyd` service owning `ptyd.db`, live PTY child processes, multi-box
 /// `link_state` tracker, `ArtifactPuller`, bounded PTY log channel, and Tier 2/3 auth handoff.
 pub struct PtydService {
@@ -1371,6 +1384,7 @@ pub struct PtydService {
     store: PtydStore,
     helpers: crate::helper::Helpers,
     live_ptys: HashMap<String, LivePtySession>,
+    io_pool: Arc<PtyIoPool>,
     spawn_configs: HashMap<String, PtySpawnConfig>,
     telemetry: HashMap<String, SessionTelemetry>,
     exited_telemetry_cleared: HashSet<String>,
@@ -1427,11 +1441,13 @@ impl PtydService {
         let cap = config.log_queue_capacity.max(1);
         let (log_tx, log_rx) = mpsc::sync_channel(cap);
         let (telemetry_tx, telemetry_rx) = mpsc::sync_channel(cap);
+        let io_pool = PtyIoPool::with_default_shards()?;
         Ok(Self {
             config,
             store,
             helpers: Default::default(),
             live_ptys: HashMap::new(),
+            io_pool,
             spawn_configs: HashMap::new(),
             telemetry: HashMap::new(),
             exited_telemetry_cleared: HashSet::new(),
@@ -1727,7 +1743,8 @@ impl PtydService {
                 max_ring_lines: self.config.max_ring_lines,
                 initial_scrollback: Vec::new(),
             };
-            match LivePtySession::spawn_with_sinks_and_ephemeral_env(
+            match LivePtySession::spawn_with_sinks_and_ephemeral_env_in_pool(
+                Arc::clone(&self.io_pool),
                 canonical_id.clone(),
                 &spawn_cfg,
                 &ephemeral_non_secret,
@@ -1752,11 +1769,63 @@ impl PtydService {
         self.session_view(&canonical_id)
     }
 
+    fn effective_program_args(&self, record: &SessionRecord) -> (String, Vec<String>) {
+        if let Some(cfg) = self.spawn_configs.get(&record.session_id) {
+            (cfg.program.clone(), cfg.args.clone())
+        } else if let Some(ref prog) = record.program {
+            (prog.clone(), record.args.clone().unwrap_or_default())
+        } else {
+            split_command_line(&record.command)
+        }
+    }
+
+    fn precompute_session_view_batch(
+        &self,
+        rows: &[(SessionRecord, usize)],
+    ) -> SessionViewBatchContext {
+        let mut fg_procs = HashMap::with_capacity(self.live_ptys.len());
+        let mut canonical_cwds: HashMap<String, PathBuf> = HashMap::new();
+        let mut shared_cwd_counts: HashMap<(&'static str, PathBuf), usize> = HashMap::new();
+
+        for (rec, _) in rows {
+            let Some(pty) = self.live_ptys.get(&rec.session_id) else {
+                continue;
+            };
+            let (program, args) = self.effective_program_args(rec);
+            let fg_proc = pty.foreground_process_name();
+            let profile = detect_agent_profile(&program, &args, fg_proc.as_deref());
+            if profile.capabilities().supports_ctx {
+                if let Some(raw_cwd) = rec.cwd.as_deref() {
+                    let canon = canonical_cwds
+                        .entry(raw_cwd.to_owned())
+                        .or_insert_with(|| {
+                            let path = PathBuf::from(raw_cwd);
+                            std::fs::canonicalize(&path).unwrap_or(path)
+                        })
+                        .clone();
+                    *shared_cwd_counts.entry((profile.id(), canon)).or_insert(0) += 1;
+                }
+            }
+            fg_procs.insert(rec.session_id.clone(), fg_proc);
+        }
+
+        SessionViewBatchContext {
+            home_dir: std::env::var_os("HOME").map(PathBuf::from),
+            codex_home: std::env::var_os("CODEX_HOME").map(PathBuf::from),
+            claude_dir: std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+            now_unix_ms: crate::db::now_unix_ms(),
+            fg_procs,
+            canonical_cwds,
+            shared_cwd_counts,
+        }
+    }
+
     fn build_session_view(
         &mut self,
         mut record: SessionRecord,
         saved_scrollback_len: usize,
         registry: &AgentRegistry,
+        batch: Option<&SessionViewBatchContext>,
     ) -> Result<SessionView, PtydError> {
         if let Some(&(cols, rows)) = self.dirty_sizes.get(&record.session_id) {
             record.cols = cols;
@@ -1766,17 +1835,14 @@ impl PtydService {
             .boxes
             .get(&record.host_id)
             .map_or(LinkState::Connected, |b| b.link_state);
-        let (program, args) = if let Some(cfg) = self.spawn_configs.get(&record.session_id) {
-            (cfg.program.clone(), cfg.args.clone())
-        } else if let Some(ref prog) = record.program {
-            (prog.clone(), record.args.clone().unwrap_or_default())
-        } else {
-            split_command_line(&record.command)
-        };
+        let (program, args) = self.effective_program_args(&record);
         let explicit_telemetry = self.telemetry.get(&record.session_id).cloned();
         if let Some(pty) = self.live_ptys.get(&record.session_id) {
             let metrics = pty.metrics()?;
-            let fg_proc = pty.foreground_process_name();
+            let fg_proc = match batch {
+                Some(ctx) => ctx.fg_procs.get(&record.session_id).cloned().flatten(),
+                None => pty.foreground_process_name(),
+            };
             let profile = detect_agent_profile(&program, &args, fg_proc.as_deref());
             let mut agent_profile = resolve_agent_profile(
                 profile.id(),
@@ -1796,53 +1862,36 @@ impl PtydService {
                 if let Some(pct) = layer_a {
                     (Some(pct), Some(TelemetrySource::LegacyLayerA))
                 } else {
-                    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-                    let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-                    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                    let owned_batch;
+                    let ctx = match batch {
+                        Some(ctx) => ctx,
+                        None => {
+                            let rows = self.store.list_sessions_with_scrollback_len()?;
+                            owned_batch = self.precompute_session_view_batch(&rows);
+                            &owned_batch
+                        }
+                    };
                     let cwd_path = record.cwd.as_deref().map(PathBuf::from);
-                    let canon_cwd = cwd_path
+                    let shared_cwd_ambiguous = record
+                        .cwd
                         .as_deref()
-                        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-                    let shared_cwd_ambiguous = canon_cwd.as_ref().is_some_and(|target_cwd| {
-                        self.live_ptys
-                            .keys()
-                            .filter(|other_id| other_id.as_str() != record.session_id.as_str())
-                            .filter_map(|other_id| self.store.get_session(other_id).ok().flatten())
-                            .any(|other| {
-                                let (op, oa) =
-                                    if let Some(cfg) = self.spawn_configs.get(&other.session_id) {
-                                        (cfg.program.clone(), cfg.args.clone())
-                                    } else if let Some(ref prog) = other.program {
-                                        (prog.clone(), other.args.clone().unwrap_or_default())
-                                    } else {
-                                        split_command_line(&other.command)
-                                    };
-                                let other_fg = self
-                                    .live_ptys
-                                    .get(&other.session_id)
-                                    .and_then(|p| p.foreground_process_name());
-                                let other_prof =
-                                    detect_agent_profile(&op, &oa, other_fg.as_deref());
-                                if other_prof.id() != profile.id() {
-                                    return false;
-                                }
-                                other.cwd.as_deref().is_some_and(|oc| {
-                                    let oc_path = PathBuf::from(oc);
-                                    let oc_canon =
-                                        std::fs::canonicalize(&oc_path).unwrap_or(oc_path);
-                                    oc_canon == *target_cwd
-                                })
-                            })
-                    });
+                        .and_then(|raw| ctx.canonical_cwds.get(raw))
+                        .is_some_and(|canon| {
+                            ctx.shared_cwd_counts
+                                .get(&(profile.id(), canon.clone()))
+                                .copied()
+                                .unwrap_or(0)
+                                > 1
+                        });
                     let agent_start_time = std::time::UNIX_EPOCH
                         .checked_add(std::time::Duration::from_millis(record.created_ts_ms));
                     let probe = LocalSessionProbe {
                         cwd: cwd_path.as_deref(),
                         fg_args: &args,
-                        home_dir: home_dir.as_deref(),
-                        codex_home: codex_home.as_deref(),
-                        claude_config_dir: claude_dir.as_deref(),
-                        now_unix_ms: crate::db::now_unix_ms(),
+                        home_dir: ctx.home_dir.as_deref(),
+                        codex_home: ctx.codex_home.as_deref(),
+                        claude_config_dir: ctx.claude_dir.as_deref(),
+                        now_unix_ms: ctx.now_unix_ms,
                         agent_start_time,
                         open_paths: &[],
                         shared_cwd_ambiguous,
@@ -1917,18 +1966,19 @@ impl PtydService {
                 .unwrap_or(0)
         };
         let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
-        self.build_session_view(record, saved_len, &registry)
+        self.build_session_view(record, saved_len, &registry, None)
     }
 
     /// Lists all persisted sessions enriched with live PTY metrics and per-box `link_state`
-    /// in a single SQL query (zero N+1 queries and zero 4 MiB BLOB reads).
+    /// in O(N) with a single SQL query (zero N+1 / O(N²) scans and zero 4 MiB BLOB reads).
     pub fn list_sessions(&mut self) -> Result<Vec<SessionView>, PtydError> {
         self.drain_pty_telemetry();
         let rows = self.store.list_sessions_with_scrollback_len()?;
         let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
+        let batch = self.precompute_session_view_batch(&rows);
         let mut out = Vec::with_capacity(rows.len());
         for (rec, saved_len) in rows {
-            out.push(self.build_session_view(rec, saved_len, &registry)?);
+            out.push(self.build_session_view(rec, saved_len, &registry, Some(&batch))?);
         }
         Ok(out)
     }
@@ -2878,7 +2928,8 @@ impl PtydService {
             } else if let Ok(Some(saved)) = self.store.load_session_scrollback(&sid) {
                 cfg.initial_scrollback = saved;
             }
-            match LivePtySession::spawn_with_sinks_and_ephemeral_env(
+            match LivePtySession::spawn_with_sinks_and_ephemeral_env_in_pool(
+                Arc::clone(&self.io_pool),
                 sid.clone(),
                 &cfg,
                 &ephemeral_non_secret,
@@ -3072,7 +3123,8 @@ impl PtydService {
                         )
                     });
                     if let Some(Ok((ephemeral_non_secret, ephemeral_secrets))) = resolved_recovery {
-                        if let Ok(recovered) = LivePtySession::spawn_with_sinks_and_ephemeral_env(
+                        if let Ok(recovered) = LivePtySession::spawn_with_sinks_and_ephemeral_env_in_pool(
+                            Arc::clone(&self.io_pool),
                             sid.clone(),
                             &cfg,
                             &ephemeral_non_secret,
@@ -3164,7 +3216,8 @@ impl PtydService {
                 ));
                 apply_env_overrides(&mut next_cfg.env, &extra_env);
 
-                match LivePtySession::spawn_with_sinks_and_ephemeral_env(
+                match LivePtySession::spawn_with_sinks_and_ephemeral_env_in_pool(
+                    Arc::clone(&self.io_pool),
                     sid.clone(),
                     &next_cfg,
                     &ephemeral_non_secret,
@@ -5004,6 +5057,107 @@ mod set_cwd_tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn precompute_session_view_batch_counts_shared_canonical_cwds_for_live_ctx_sessions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("owo-ptyd-batch462-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let shared = root.join("shared");
+        let unique = root.join("unique");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&shared)?;
+        fs::create_dir_all(&unique)?;
+        fs::create_dir_all(&bin_dir)?;
+        let shared_link = root.join("shared-link");
+        std::os::unix::fs::symlink(&shared, &shared_link)?;
+
+        let fake_claude = bin_dir.join("claude");
+        fs::write(&fake_claude, b"#!/bin/sh\nexec /bin/cat\n")?;
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))?;
+        let fake_claude_str = fake_claude.to_string_lossy().into_owned();
+
+        let fake_codex = bin_dir.join("codex");
+        fs::write(&fake_codex, b"#!/bin/sh\nexec /bin/cat\n")?;
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755))?;
+        let fake_codex_str = fake_codex.to_string_lossy().into_owned();
+
+        let mut svc = PtydService::open(PtydConfig::in_dir(&root.join("ptyd")))?;
+        let mk = |id: &str, program: &str, cwd: &Path, spawn_pty: bool| CreateSessionParams {
+            session_id: Some(id.to_owned()),
+            title: id.to_owned(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: program.to_owned(),
+            args: Vec::new(),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
+            spawn_pty,
+        };
+        let _ = svc.create_session(mk("c-shared-1", &fake_claude_str, &shared, true))?;
+        let _ = svc.create_session(mk("c-shared-2", &fake_claude_str, &shared_link, true))?;
+        // Distinct profile (`codex`) in the same `shared` cwd must NOT collide with `claude`.
+        let _ = svc.create_session(mk("x-shared-1", &fake_codex_str, &shared, true))?;
+        let _ = svc.create_session(mk("c-unique-1", &fake_claude_str, &unique, true))?;
+        // Detached session in `unique` must NOT increment live shared_cwd_counts.
+        let _ = svc.create_session(mk("c-detached", &fake_claude_str, &unique, false))?;
+
+        let rows = svc.store.list_sessions_with_scrollback_len()?;
+        let batch = svc.precompute_session_view_batch(&rows);
+
+        assert_eq!(batch.fg_procs.len(), 4, "only live sessions are probed");
+        let canon_shared = fs::canonicalize(&shared)?;
+        let canon_unique = fs::canonicalize(&unique)?;
+        assert_eq!(
+            batch.shared_cwd_counts.get(&("claude", canon_shared.clone())),
+            Some(&2),
+            "direct path and symlink alias must canonicalize to the same shared count"
+        );
+        assert_eq!(
+            batch.shared_cwd_counts.get(&("codex", canon_shared)),
+            Some(&1),
+            "distinct profile sharing the same cwd must keep its own count"
+        );
+        assert_eq!(
+            batch.shared_cwd_counts.get(&("claude", canon_unique)),
+            Some(&1),
+            "detached session must not make unique live cwd ambiguous"
+        );
+
+        let views = svc.list_sessions()?;
+        assert_eq!(views.len(), 5);
+        assert_eq!(
+            views
+                .iter()
+                .filter(|v| v.live && v.agent_profile == "claude")
+                .count(),
+            3
+        );
+        assert_eq!(
+            views
+                .iter()
+                .filter(|v| v.live && v.agent_profile == "codex")
+                .count(),
+            1
+        );
+
+        for id in ["c-shared-1", "c-shared-2", "x-shared-1", "c-unique-1"] {
+            let _ = svc.close_session(id)?;
+        }
+        drop(svc);
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
