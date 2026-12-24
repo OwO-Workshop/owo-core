@@ -2402,8 +2402,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         let mut updates: Vec<(String, SessionStatus, SessionLinkState, bool)> =
             Vec::with_capacity(self.session_activity.len());
-        let mut last_emitted_updates: Vec<(String, SessionStatus)> =
-            Vec::with_capacity(self.session_activity.len());
         let idle_timeout_ms = self.pty_idle_timeout_ms;
         let prompt_settle_ms = self.pty_prompt_settle_ms;
         let existing_link_states: HashMap<String, SessionLinkState> = self
@@ -2455,6 +2453,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let disc = ls == SessionLinkState::Disconnected || act.pty_error;
                 let effective_ls = if disc {
                     SessionLinkState::Disconnected
+                } else if ls == SessionLinkState::Connected
+                    && existing_link_states.get(sid) == Some(&SessionLinkState::Reconnecting)
+                {
+                    SessionLinkState::Reconnecting
                 } else {
                     ls
                 };
@@ -2487,14 +2489,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     ));
                 }
             }
-            last_emitted_updates.push((sid.clone(), status));
             updates.push((sid.clone(), status, link_state, disconnected));
         }
 
         {
             let ledger = self.shell.session_ledger_mut();
-            for (sid, status) in last_emitted_updates {
-                let _ = ledger.set_last_emitted_status(&sid, Some(status));
+            for (sid, status, _, _) in &updates {
+                let _ = ledger.mark_tracked(sid);
+                let _ = ledger.set_last_emitted_status(sid, Some(*status));
             }
         }
 
@@ -3358,13 +3360,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.last_tickets_updated_label = Some(rp.tickets_updated_label());
     }
 
-    fn is_local_host_name(&self, host: &str) -> bool {
-        let trimmed = host.trim();
-        trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("local")
-            || trimmed.eq_ignore_ascii_case(self.shell.local_hostname())
-    }
-
     fn is_local_connected_session(&self, session_id: &str) -> bool {
         if self.detached_pty_ids.contains(session_id) {
             return false;
@@ -3374,7 +3369,39 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .sessions()
             .iter()
             .find(|s| s.id == session_id)
-            .is_none_or(|s| self.is_local_host_name(&s.host) && !s.is_disconnected())
+            .is_none_or(|s| self.shell.is_local_session_host(&s.host) && !s.is_disconnected())
+    }
+
+    fn replay_in_flight_set_cwds(&mut self, in_flight: &HashMap<String, String>) -> bool {
+        let active_id = self.shell.left_rail().active_session_id().to_owned();
+        let mut replayed_active = false;
+        for (sid, cwd) in in_flight {
+            if self.pending_probed_set_cwds.contains_key(sid) {
+                continue;
+            }
+            if !self
+                .shell
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == *sid)
+            {
+                continue;
+            }
+            self.shell.ensure_ledger_tracked(sid);
+            let _ = self.shell.session_ledger_mut().record_explicit_ptyd_cwd(
+                sid,
+                PathBuf::from(cwd),
+                None,
+            );
+            if sid == &active_id {
+                replayed_active = true;
+            }
+        }
+        if replayed_active {
+            let _ = self.sync_active_session_scope();
+        }
+        replayed_active
     }
 
     /// Drains shell-queued PTY actions merged with coalesced live-CWD `SetSessionCwd` actions
@@ -3820,15 +3847,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 {
                     let is_local_connected = self.is_local_connected_session(&session_id);
                     if is_local_connected {
-                        if self
-                            .shell
-                            .left_rail()
-                            .sessions()
-                            .iter()
-                            .any(|s| s.id == session_id)
-                        {
-                            let _ = self.shell.session_ledger_mut().mark_tracked(&session_id);
-                        }
+                        self.shell.ensure_ledger_tracked(&session_id);
                         match self.shell.session_ledger_mut().record_live_probe_cwd_with(
                             &session_id,
                             &probed,
@@ -4599,7 +4618,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
 
         let now_ms = self.clock.now_ms();
-        let local_host = self.shell.local_hostname().to_owned();
         for s in &sessions {
             self.pty_id_by_session
                 .insert(s.session_id.clone(), s.session_id.clone());
@@ -4633,9 +4651,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let poll_targets: Vec<SessionPollTarget> = sessions
             .iter()
             .map(|s| {
-                let is_local_host = s.host.trim().is_empty()
-                    || s.host.eq_ignore_ascii_case("local")
-                    || s.host.eq_ignore_ascii_case(&local_host);
+                let is_local_host = self.shell.is_local_session_host(&s.host);
                 let local_live = s.live
                     && !s.disconnected
                     && is_local_host
@@ -4658,9 +4674,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             poller.set_session_targets(poll_targets);
         }
         for s in &mut sessions {
-            let is_local_host = s.host.trim().is_empty()
-                || s.host.eq_ignore_ascii_case("local")
-                || s.host.eq_ignore_ascii_case(&local_host);
+            let is_local_host = self.shell.is_local_session_host(&s.host);
             let is_local_connected = is_local_host
                 && !self.detached_pty_ids.contains(&s.session_id)
                 && !s.disconnected
@@ -4758,7 +4772,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 self.pending_session_status_dirty = true;
             }
         }
-        self.apply_ptyd_link_states();
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         !sessions.is_empty()
@@ -5015,7 +5028,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Returns the remote `host_id` backing `session_id` when it targets a non-local box.
     #[must_use]
     pub fn remote_host_id_for_session(&self, session_id: &str) -> Option<String> {
-        let local_host = self.shell.local_hostname();
         let sess = self
             .shell
             .left_rail()
@@ -5023,7 +5035,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .iter()
             .find(|s| s.id == session_id)?;
         let host = sess.host.trim();
-        if host.is_empty() || host.eq_ignore_ascii_case("local") || host == local_host {
+        if self.shell.is_local_session_host(host) {
             return None;
         }
         if self.ptyd_remote_hosts.contains_key(host)
@@ -5103,14 +5115,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     act.pty_error = link_state == SessionLinkState::Disconnected;
                 }
                 let is_remote = match host_id {
-                    Some(h) => !self.is_local_host_name(h),
+                    Some(h) => !self.shell.is_local_session_host(h),
                     None => self
                         .shell
                         .left_rail()
                         .sessions()
                         .iter()
                         .find(|s| s.id == sid)
-                        .is_some_and(|s| !self.is_local_host_name(&s.host)),
+                        .is_some_and(|s| !self.shell.is_local_session_host(&s.host)),
                 };
                 let is_explicit = sobj
                     .get("telemetry_source")
@@ -5137,14 +5149,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         .session_ledger()
                         .resolve_overview_agent_profile(sid, current_slug, profile)
                     {
-                        if has_explicit_tele {
-                            let _ = self
-                                .shell
-                                .left_rail_mut()
-                                .set_session_agent_profile(sid, profile);
-                        } else {
-                            let _ = self.shell.set_session_agent_profile(sid, profile);
-                        }
+                        let _ = self.shell.set_session_agent_profile(sid, profile);
                         if incoming_slug == "shell"
                             || existing_slug
                                 .as_deref()
@@ -5289,28 +5294,25 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             };
             tele.source = TelemetrySource::Explicit;
             let explicit_ctx_null = val.get("ctx_pct").is_some_and(Value::is_null);
-            let status_opt = tele
-                .status
-                .and_then(explicit_status_to_session_status);
-            if self.shell.set_session_explicit_telemetry_with_null(
+            let Ok(changed) = self.shell.set_session_explicit_telemetry_with_null(
                 sid_trimmed,
                 tele,
                 explicit_ctx_null,
-            ) {
+            ) else {
+                continue;
+            };
+            if changed {
                 self.pending_session_status_dirty = true;
             }
-            if self.shell.has_explicit_session_telemetry(sid_trimmed) {
-                let effective_status = self
-                    .shell
-                    .session_telemetry(sid_trimmed)
-                    .and_then(|t| t.status)
-                    .and_then(explicit_status_to_session_status)
-                    .or(status_opt);
-                if let Some(st) = effective_status {
-                    self.apply_explicit_status_to_rail(sid_trimmed, st);
-                } else {
-                    self.reset_untracked_session_status_on_clear(sid_trimmed);
-                }
+            let effective_status = self
+                .shell
+                .session_telemetry(sid_trimmed)
+                .and_then(|t| t.status)
+                .and_then(explicit_status_to_session_status);
+            if let Some(st) = effective_status {
+                self.apply_explicit_status_to_rail(sid_trimmed, st);
+            } else {
+                self.reset_untracked_session_status_on_clear(sid_trimmed);
             }
         }
         if !truncated || session_count == Some(0) {
@@ -5546,18 +5548,25 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .collect();
         for (sid, ls) in targets {
             let _ = self.shell.apply_session_link_state(&sid, ls);
+            let is_attached = self
+                .shell
+                .terminal_for_session(&sid)
+                .is_some_and(|t| t.is_attached());
+            if let Some(act) = self.session_activity.get_mut(&sid) {
+                act.pty_error = ls == SessionLinkState::Disconnected;
+                if ls != SessionLinkState::Disconnected && !is_attached {
+                    act.ever_attached = false;
+                }
+            }
         }
     }
 
-    /// Applies an `owo-ptyd` `reconnect` RPC response (`BoxLinkSnapshot`) onto `left_rail` and
-    /// `terminal`, returning the resulting [`SessionLinkState`].
-    pub fn apply_ptyd_reconnect_result(
+    fn apply_ptyd_reconnect_state(
         &mut self,
         ui_session_id: &str,
         host_id: &str,
-        result: &Map<String, Value>,
-    ) -> SessionLinkState {
-        let ls = parse_ptyd_link_state(result.get("link_state").and_then(Value::as_str));
+        ls: SessionLinkState,
+    ) {
         if !host_id.is_empty() {
             self.ptyd_box_link_states.insert(host_id.to_owned(), ls);
         }
@@ -5569,35 +5578,36 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .set_session_host(ui_session_id, host_id);
             }
             let _ = self.shell.apply_session_link_state(ui_session_id, ls);
+            let is_attached = self
+                .shell
+                .terminal_for_session(ui_session_id)
+                .is_some_and(|t| t.is_attached());
             if let Some(act) = self.session_activity.get_mut(ui_session_id) {
                 act.pty_error = ls == SessionLinkState::Disconnected;
+                if ls != SessionLinkState::Disconnected && !is_attached {
+                    act.ever_attached = false;
+                }
             }
         }
         self.apply_ptyd_link_states();
+    }
+
+    /// Applies an `owo-ptyd` `reconnect` RPC response (`BoxLinkSnapshot`) onto `left_rail` and
+    /// `terminal`, returning the resulting [`SessionLinkState`].
+    pub fn apply_ptyd_reconnect_result(
+        &mut self,
+        ui_session_id: &str,
+        host_id: &str,
+        result: &Map<String, Value>,
+    ) -> SessionLinkState {
+        let ls = parse_ptyd_link_state(result.get("link_state").and_then(Value::as_str));
+        self.apply_ptyd_reconnect_state(ui_session_id, host_id, ls);
         ls
     }
 
     /// Records a failed `ptyd.reconnect` RPC by marking the box and session `Disconnected`.
     pub fn apply_ptyd_reconnect_error(&mut self, ui_session_id: &str, host_id: &str) {
-        if !host_id.is_empty() {
-            self.ptyd_box_link_states
-                .insert(host_id.to_owned(), SessionLinkState::Disconnected);
-        }
-        if !ui_session_id.is_empty() {
-            if !host_id.is_empty() && !host_id.eq_ignore_ascii_case("local") {
-                let _ = self
-                    .shell
-                    .left_rail_mut()
-                    .set_session_host(ui_session_id, host_id);
-            }
-            let _ = self
-                .shell
-                .apply_session_link_state(ui_session_id, SessionLinkState::Disconnected);
-            if let Some(act) = self.session_activity.get_mut(ui_session_id) {
-                act.pty_error = true;
-            }
-        }
-        self.apply_ptyd_link_states();
+        self.apply_ptyd_reconnect_state(ui_session_id, host_id, SessionLinkState::Disconnected);
     }
 
     /// Applies a completed `ptyd.file_push` response by pasting the uploaded remote path cleanly
@@ -10234,7 +10244,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     if preset_edit_failed && preset_id.is_some() {
                         bootstrapped_initial_pty = true;
                         if let Ok(mut guard) = runtime.lock() {
-                            guard.shell_mut().left_rail_mut().delete_session(&session_id);
+                            guard.shell_mut().rollback_optimistic_session(&session_id);
                         }
                         continue;
                     }
@@ -10546,6 +10556,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             } if *deferred_sid == session_id
                         )
                     });
+                    flags.in_flight_set_cwds.remove(&session_id);
                     if let Some(old_sid) = pty_stream_ids.remove(&session_id) {
                         send_stream_close(&mut stream, max_frame_bytes, old_sid, "session_closed");
                     }
@@ -10561,6 +10572,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     ) {
                         eprintln!("owo-mux pty session_close failed: {err}");
                     }
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.remove_closed_pty_mapping(&session_id, target_pty);
+                    }
                 }
                 PtyShellAction::SendInput { session_id, data } => {
                     let target_pty = pty_map_snapshot
@@ -10575,9 +10589,6 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         &data,
                     ) {
                         eprintln!("owo-mux pty session_send failed: {err}");
-                    }
-                    if let Ok(mut guard) = runtime.lock() {
-                        guard.remove_closed_pty_mapping(&session_id, target_pty);
                     }
                 }
                 PtyShellAction::LaunchPlugin { service_id, action } => {
@@ -11617,35 +11628,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             }
                             let had_live =
                                 guard.apply_live_ptyd_sessions_inner(&result, clear_if_empty);
-                            let mut replayed_active = false;
-                            let active_id = guard.shell.left_rail().active_session_id().to_owned();
-                            for (sid, cwd) in &flags.in_flight_set_cwds {
-                                if !guard.pending_probed_set_cwds.contains_key(sid) {
-                                    let is_local_connected = guard.is_local_connected_session(sid);
-                                    if !guard
-                                        .shell()
-                                        .session_ledger()
-                                        .cwd_slot(sid)
-                                        .is_some_and(CwdSlot::is_osc7_owned)
-                                    {
-                                        let _ = guard
-                                            .shell_mut()
-                                            .session_ledger_mut()
-                                            .record_live_probe_cwd_with(
-                                                sid,
-                                                Path::new(cwd),
-                                                is_local_connected,
-                                                paths_same_dir,
-                                            );
-                                    }
-                                    if sid == &active_id {
-                                        replayed_active = true;
-                                    }
-                                }
-                            }
-                            if replayed_active {
-                                let _ = guard.sync_active_session_scope();
-                            }
+                            let _ = guard.replay_in_flight_set_cwds(&flags.in_flight_set_cwds);
                             if had_live || clear_if_empty {
                                 guard.set_last_ptyd_error(None);
                             }
@@ -12956,7 +12939,7 @@ impl PresetSyncState {
                 if let Ok(mut guard) = runtime.lock() {
                     for action in dropped {
                         if let PtyShellAction::CreateSession { session_id, .. } = action {
-                            guard.shell_mut().left_rail_mut().delete_session(&session_id);
+                            guard.shell_mut().rollback_optimistic_session(&session_id);
                         }
                     }
                 }
@@ -15628,6 +15611,9 @@ mod tests {
             .cwd_slot("sess-empty")
             .and_then(CwdSlot::live_probed)
             .is_none());
+        assert!(rt.shell_mut().select_session("sess-empty"));
+        let _ = rt.sync_active_session_scope();
+        assert_eq!(rt.shell().active_session_cwd(), Path::new("/"));
         let probes_before_ticks = probe_calls.load(Ordering::Acquire);
         for _ in 0..10 {
             let _ = rt.poll_live_data();
@@ -15754,7 +15740,7 @@ mod tests {
             None,
             "disconnected local session must omit child_pid from poll targets"
         );
-        // Workspace URI LiveDataUpdate must not overwrite or insert into osc7_cwds.
+        // Workspace URI LiveDataUpdate must not overwrite or claim LocalOsc7 ownership.
         rt.apply_live_data_update(LiveDataUpdate::SessionAgentTelemetry {
             session_id: "sess-uri".to_owned(),
             agent_profile: "generic_shell".to_owned(),
@@ -15772,7 +15758,7 @@ mod tests {
 
         // 2. User runs `cd repo_a` inside sess-a and `cd repo_b` inside sess-b (no OSC 7 hooks).
         //    Background LiveDataPoller probes PID 5001 -> repo_a & PID 5002 -> repo_b, updates
-        //    session_cwds, queues SetSessionCwd, and fetch_workspace_tickets populates Right Panel!
+        //    SessionLedger, queues SetSessionCwd, and fetch_workspace_tickets populates Right Panel!
         if let Ok(mut g) = pid_a_dir.lock() {
             *g = Some(repo_a.clone());
         }
@@ -15852,7 +15838,7 @@ mod tests {
         assert_eq!(rt.shell().right_panel().tickets.len(), 1);
         assert_eq!(rt.shell().right_panel().tickets[0].title, "Beta live ticket");
 
-        // 4. `cd /` -> switch -> `cd repo_a` recovers cleanly without bricking `osc7_cwds`.
+        // 4. `cd /` -> switch -> `cd repo_a` recovers cleanly without claiming `LocalOsc7`.
         if let Ok(mut g) = pid_a_dir.lock() {
             *g = Some(PathBuf::from("/"));
         }
@@ -15886,7 +15872,7 @@ mod tests {
         });
         assert_eq!(rt.shell().right_panel().tickets[0].title, "Alpha live ticket");
 
-        // 5. Real OSC 7 byte stream through `poll_active_terminal` populates `osc7_cwds`,
+        // 5. Real OSC 7 byte stream through `poll_active_terminal` claims `LocalOsc7`,
         //    takes precedence over `probe_process_cwd`, wins `drain_pty_actions` conflict,
         //    and preserves OSC 7 `cd /` across `sync_active_session_scope`.
         let (mut pty_write, mux_read) = std::os::unix::net::UnixStream::pair()?;
@@ -15951,7 +15937,7 @@ mod tests {
             .cwd_slot("sess-a")
             .is_some_and(CwdSlot::is_osc7_owned));
 
-        // 6. Respawn under the same `session_id` with a new `child_pid` clears `osc7_cwds`
+        // 6. Respawn under the same `session_id` with a new `child_pid` clears `LocalOsc7`
         //    and resumes live CWD tracking.
         let respawn_list = json!({
             "sessions": [
@@ -16022,7 +16008,7 @@ mod tests {
 
         // 1. Cold start where `ptyd` already holds `dir_explicit` (e.g. CLI `session_set_cwd`,
         //    ptyd OSC 7, or foreground `tcgetpgrp` child) while `child_pid` sits at `dir_home`:
-        //    Mux must preserve `dir_explicit`, record `explicit_ptyd_cwd_baselines`, and emit
+        //    Mux must preserve `dir_explicit`, record `explicit_ptyd_baseline`, and emit
         //    zero clobbering `SetSessionCwd` actions.
         let ptyd_explicit = json!({
             "sessions": [
@@ -18281,6 +18267,26 @@ mod tests {
             rt.shell().session_ledger().effective_ctx_pct(auth_id2),
             Some(29)
         );
+        // Merged early explicit telemetry projects immediately onto LeftRailState.
+        let merged_item = rt
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == auth_id2)
+            .ok_or("missing rekeyed auth_id2")?;
+        assert_eq!(merged_item.agent_type, "codex");
+        assert_eq!(merged_item.ctx_pct, Some(29));
+
+        // Invalid bidi/control new_id fails atomically without mutating left_rail or ledger.
+        assert!(!rt.rekey_session_id(auth_id2, "bad\u{202E}id"));
+        assert!(rt
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == auth_id2));
+        assert!(rt.shell().session_ledger().is_tracked(auth_id2));
         Ok(())
     }
 
@@ -18378,6 +18384,162 @@ mod tests {
             rt.remote_host_id_for_session("s-remote").as_deref(),
             Some("box-beta")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_531_review_ratchets_malformed_telemetry_box_sibling_reconnect_and_inflight_replay(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(70_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(PathBuf::from("/tmp/owo-531-ratchets")),
+        )?;
+        let ptyd_list = json!({
+            "sessions": [
+                {
+                    "session_id": "s-box-1",
+                    "title": "remote-1",
+                    "host_id": "box-alpha",
+                    "cwd": "/srv/a",
+                    "live": true,
+                    "disconnected": true,
+                    "link_state": "disconnected"
+                },
+                {
+                    "session_id": "s-box-2",
+                    "title": "remote-2",
+                    "host_id": "box-alpha",
+                    "cwd": "/srv/b",
+                    "live": true,
+                    "disconnected": true,
+                    "link_state": "disconnected"
+                }
+            ]
+        });
+        assert!(rt.apply_live_ptyd_sessions(ptyd_list.as_object().ok_or("obj")?));
+
+        // 1. Box reconnect clears pty_error for BOTH active s-box-1 and unattached sibling s-box-2,
+        //    and sync_live_session_statuses(0) keeps both Connected without reverting s-box-2.
+        let ok_res = json!({ "link_state": "connected" });
+        assert_eq!(
+            rt.apply_ptyd_reconnect_result("s-box-1", "box-alpha", ok_res.as_object().ok_or("obj")?),
+            SessionLinkState::Connected
+        );
+        let _ = rt.sync_live_session_statuses(0);
+        for sid in ["s-box-1", "s-box-2"] {
+            let item = rt
+                .shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .find(|s| s.id == sid)
+                .ok_or("missing box session")?;
+            assert_eq!(
+                item.link_state,
+                SessionLinkState::Connected,
+                "{sid} must stay Connected after box reconnect + status tick"
+            );
+            assert!(!item.is_disconnected());
+        }
+
+        // 2. Per-session Reconnecting survives sync_live_session_statuses and fresh session_list
+        //    even while ptyd_box_link_states["box-alpha"] is Connected.
+        let reconn_list = json!({
+            "sessions": [
+                {
+                    "session_id": "s-box-1",
+                    "title": "remote-1",
+                    "host_id": "box-alpha",
+                    "cwd": "/srv/a",
+                    "live": true,
+                    "disconnected": false,
+                    "link_state": "reconnecting"
+                },
+                {
+                    "session_id": "s-box-2",
+                    "title": "remote-2",
+                    "host_id": "box-alpha",
+                    "cwd": "/srv/b",
+                    "live": true,
+                    "disconnected": false,
+                    "link_state": "connected"
+                }
+            ]
+        });
+        assert!(rt.apply_live_ptyd_sessions(reconn_list.as_object().ok_or("obj")?));
+        let _ = rt.sync_live_session_statuses(0);
+        assert_eq!(
+            rt.shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .find(|s| s.id == "s-box-1")
+                .map(|s| s.link_state),
+            Some(SessionLinkState::Reconnecting)
+        );
+
+        // 3. Malformed ptyd.telemetry entry (status="error" + invalid ctx_pct=250) against a
+        //    session holding valid explicit telemetry (status: None) fails closed without
+        //    mutating left_rail status.
+        let valid_tele = json!({
+            "sessions": {
+                "s-box-2": {
+                    "agent": "pi",
+                    "ctx_pct": 40,
+                    "updated_unix_ms": 70_000
+                }
+            }
+        });
+        rt.apply_ptyd_telemetry(false, valid_tele.as_object());
+        let status_before = rt
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "s-box-2")
+            .map(|s| s.status);
+        let bad_tele = json!({
+            "sessions": {
+                "s-box-2": {
+                    "agent": "pi",
+                    "ctx_pct": 250,
+                    "status": { "state": "error" },
+                    "updated_unix_ms": 71_000
+                }
+            }
+        });
+        rt.apply_ptyd_telemetry(false, bad_tele.as_object());
+        assert_eq!(
+            rt.shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .find(|s| s.id == "s-box-2")
+                .map(|s| s.status),
+            status_before,
+            "malformed ptyd.telemetry must not leak unvalidated status onto left_rail"
+        );
+        assert_eq!(rt.shell().session_ledger().effective_ctx_pct("s-box-2"), Some(40));
+
+        // 4. replay_in_flight_set_cwds overrides baselined CWD, works for remote sessions, and
+        //    never re-inserts pruned sessions.
+        let _ = rt.shell_mut().session_ledger_mut().record_explicit_ptyd_cwd(
+            "s-box-1",
+            "/srv/stale",
+            Some(PathBuf::from("/srv/inflight-target")),
+        );
+        let mut in_flight = HashMap::new();
+        in_flight.insert("s-box-1".to_owned(), "/srv/inflight-target".to_owned());
+        in_flight.insert("s-pruned-gone".to_owned(), "/tmp/orphan".to_owned());
+        let _ = rt.replay_in_flight_set_cwds(&in_flight);
+        assert_eq!(
+            rt.shell().session_cwd("s-box-1"),
+            Some(Path::new("/srv/inflight-target"))
+        );
+        assert!(rt.shell().session_ledger().cwd_slot("s-pruned-gone").is_none());
         Ok(())
     }
 }

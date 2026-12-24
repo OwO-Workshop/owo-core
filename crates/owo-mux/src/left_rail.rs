@@ -6174,7 +6174,7 @@ mod v16_session_card_layout_tests {
         assert_eq!(rail.effective_title_for_id(&sid), Some("Pinned Production"));
         assert_eq!(rail.session_dynamic_title(&sid), Some("Noisy OSC Title"));
 
-        // rekey_session_id migrates both pinned_session_ids and dynamic_titles.
+        // rekey_session_id migrates both SessionItem.title_pinned and SessionItem.dynamic_title.
         assert!(rail.rekey_session_id(&sid, "pty-rekeyed-450"));
         assert!(rail.is_session_title_pinned("pty-rekeyed-450"));
         assert!(!rail.is_session_title_pinned(&sid));

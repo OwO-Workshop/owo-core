@@ -1398,7 +1398,14 @@ impl SessionLedger {
             return false;
         };
         if let Some(early_new) = self.entries.remove(new_id) {
-            if early_new.cwd.effective.is_some() && old_entry.cwd.effective.is_none() {
+            if early_new.cwd.effective.is_some()
+                && (old_entry.cwd.effective.is_none()
+                    || (old_entry.cwd.source == Some(CwdSource::Seeded)
+                        && early_new
+                            .cwd
+                            .source
+                            .is_some_and(|s| s != CwdSource::Seeded)))
+            {
                 old_entry.cwd = early_new.cwd;
             }
             if early_new.telemetry.has_explicit() && !old_entry.telemetry.has_explicit() {
