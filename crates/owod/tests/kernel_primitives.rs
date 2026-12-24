@@ -3770,6 +3770,11 @@ fn stream_open_notify_forwards_extra_across_all_four_modes_and_fails_closed(
         return Err("expected ResOk for sentinel inband stream.open".into());
     };
     let sentinel_opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(
+        sentinel_opened.stream_id,
+        blob_opened.stream_id + 1,
+        "rejected stream.open calls must not allocate broker stream_id slots"
+    );
     let Envelope::Notify { method, params, .. } = read_frame(&mut svc_io, MAX_FRAME_BYTES)? else {
         return Err("expected sentinel stream.open Notify".into());
     };

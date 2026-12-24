@@ -5397,10 +5397,11 @@ fn serve_control_loop(
                             }
                         }
                     }
-                    StreamFdKind::Shm => {
-                        // Drain and drop the paired 4-byte tag + SCM_RIGHTS SHM FD so the control
-                        // stream never desynchronizes if an unexpected `shm` stream is routed here.
-                        match drain_stream_fd(raw_fd, StreamFdKind::Shm) {
+                    kind @ (StreamFdKind::Shm | StreamFdKind::Blob) => {
+                        // Drain and drop the paired 4-byte tag + SCM_RIGHTS FD so the control
+                        // stream never desynchronizes if an unexpected `shm`/`blob` stream is
+                        // routed here.
+                        match drain_stream_fd(raw_fd, kind) {
                             Ok(tag_id) if tag_id == expected_stream_id => {}
                             _ => break SessionExit::Disconnected,
                         }
@@ -5412,7 +5413,6 @@ fn serve_control_loop(
                             break SessionExit::Disconnected;
                         }
                     }
-                    StreamFdKind::Blob => break SessionExit::Disconnected,
                 }
             }
             Envelope::Req { id, method, params } if method == "service.call" => {

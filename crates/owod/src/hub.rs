@@ -5751,10 +5751,6 @@ impl ReactorRuntime {
                 return;
             }
         };
-        if let Err(err) = params.validate() {
-            self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
-            return;
-        }
 
         let caller_ctx = match self.peers.get(&caller_token) {
             Some(PeerState {
@@ -5784,18 +5780,24 @@ impl ReactorRuntime {
                 .filter(|tok| self.peers.contains_key(tok));
             let Some(tp) = target_tok else {
                 drop(guard);
-                if allow_cold_start
-                    && self.try_enqueue_cold_start(
-                        &params.service_id,
-                        caller_token,
-                        req_id,
-                        None,
-                        ColdStartWaiterKind::StreamOpen {
-                            raw_params: raw_params.to_owned(),
-                        },
-                    )
-                {
-                    return;
+                if is_valid_service_id(&params.service_id) {
+                    if let Err(err) = params.validate() {
+                        self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+                        return;
+                    }
+                    if allow_cold_start
+                        && self.try_enqueue_cold_start(
+                            &params.service_id,
+                            caller_token,
+                            req_id,
+                            None,
+                            ColdStartWaiterKind::StreamOpen {
+                                raw_params: raw_params.to_owned(),
+                            },
+                        )
+                    {
+                        return;
+                    }
                 }
                 self.finish_peer_request_err(
                     caller_token,
@@ -5840,18 +5842,9 @@ impl ReactorRuntime {
                     fd_kind: None,
                     extra: params.extra,
                 };
-                self.encode_stream_open_notify_frame(target_token, &notify)
-                    .and_then(|bytes| {
-                        self.enqueue_bytes(target_token, bytes);
-                        if !self.peers.contains_key(&target_token) {
-                            Err(CtlError::stream(
-                                ErrorCode::Unavailable,
-                                "target service disconnected during inband stream.open",
-                            ))
-                        } else {
-                            self.finish_peer_request_ok(caller_token, req_id, res_map);
-                            Ok(())
-                        }
+                self.enqueue_service_stream_open(target_token, &notify, None)
+                    .map(|()| {
+                        self.finish_peer_request_ok(caller_token, req_id, res_map);
                     })
             }
             StreamTransport::Fd | StreamTransport::Shm => {
@@ -5863,7 +5856,7 @@ impl ReactorRuntime {
                         fd_kind: Some(StreamFdKind::Socket),
                         extra: params.extra,
                     };
-                    self.enqueue_service_stream_open_fd(target_token, &notify, service_fd)
+                    self.enqueue_service_stream_open(target_token, &notify, Some(service_fd))
                         .map(|()| {
                             self.finish_peer_request_ok_with_fd(
                                 caller_token,
@@ -5882,10 +5875,10 @@ impl ReactorRuntime {
                         extra: params.extra,
                     };
                     dup_fd_cloexec(shm_fd.as_raw_fd()).and_then(|service_shm_fd| {
-                        self.enqueue_service_stream_open_fd(
+                        self.enqueue_service_stream_open(
                             target_token,
                             &notify,
-                            service_shm_fd,
+                            Some(service_shm_fd),
                         )?;
                         self.finish_peer_request_ok_with_fd(
                             caller_token,
@@ -6010,7 +6003,8 @@ impl ReactorRuntime {
                     fd_kind: Some(StreamFdKind::Blob),
                     extra: pending.extra,
                 };
-                match self.enqueue_service_stream_open_fd(pending.target_token, &notify, blob_fd) {
+                match self.enqueue_service_stream_open(pending.target_token, &notify, Some(blob_fd))
+                {
                     Ok(()) => {
                         self.finish_peer_request_ok(caller_token, pending.req_id, pending.res_map);
                     }
@@ -6051,17 +6045,18 @@ impl ReactorRuntime {
         }
     }
 
-    fn encode_stream_open_notify_frame(
-        &self,
+    fn enqueue_service_stream_open(
+        &mut self,
         target_token: usize,
         notify: &StreamOpenNotify,
-    ) -> Result<Vec<u8>, CtlError> {
+        fd: Option<OwnedFd>,
+    ) -> Result<(), CtlError> {
         let notify_params = notify.to_json_map()?;
         let target_max = self
             .peers
             .get(&target_token)
             .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
-        encode_frame(
+        let bytes = encode_frame(
             &Envelope::Notify {
                 method: "stream.open".into(),
                 seq: None,
@@ -6069,21 +6064,17 @@ impl ReactorRuntime {
                 params: notify_params,
             },
             target_max,
-        )
-    }
-
-    fn enqueue_service_stream_open_fd(
-        &mut self,
-        target_token: usize,
-        notify: &StreamOpenNotify,
-        fd: OwnedFd,
-    ) -> Result<(), CtlError> {
-        let bytes = self.encode_stream_open_notify_frame(target_token, notify)?;
-        self.enqueue_bytes_and_fd(target_token, bytes, notify.stream_id.to_be_bytes(), fd);
+        )?;
+        match fd {
+            Some(fd) => {
+                self.enqueue_bytes_and_fd(target_token, bytes, notify.stream_id.to_be_bytes(), fd);
+            }
+            None => self.enqueue_bytes(target_token, bytes),
+        }
         if !self.peers.contains_key(&target_token) {
             return Err(CtlError::stream(
                 ErrorCode::Unavailable,
-                "target service disconnected during stream.open FD handoff",
+                "target service disconnected during stream.open handoff",
             ));
         }
         Ok(())
@@ -7277,7 +7268,7 @@ mod tests {
         caller_hub_sock.set_nonblocking(true)?;
         target_hub_sock.set_nonblocking(true)?;
         caller_client_sock.set_read_timeout(Some(Duration::from_secs(2)))?;
-        target_client_sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+        target_client_sock.set_nonblocking(true)?;
 
         let mut caller_inflight = InflightTracker::new();
         caller_inflight.track_incoming(41)?;
@@ -7382,10 +7373,17 @@ mod tests {
         );
 
         // Target MUST NOT receive any notification frame.
+        assert!(
+            runtime
+                .peers
+                .get(&target_token)
+                .is_some_and(|p| p.outbound.is_empty()),
+            "target outbound queue must remain empty on encode failure"
+        );
         let mut target_probe = [0u8; 16];
         let read_res = target_client_sock.read(&mut target_probe);
         assert!(
-            matches!(read_res, Err(ref e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+            matches!(read_res, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
             "target must receive no frame on encode failure, got {read_res:?}"
         );
 
