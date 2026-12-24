@@ -14,8 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::agent_profile::{
-    canonical_profile_id, parse_screen_quota_for_profile, profile_by_id, ProviderQuotaReading,
+    canonical_profile_id, normalize_agent_slug, parse_screen_quota_for_profile, profile_by_id,
+    ProviderQuotaReading,
 };
+use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 pub use owo_ctl::agent_profile::{
     detect_busy_state_for_profile, parse_ctx_pct_for_profile, strip_ansi_text,
     AgentActivitySignal,
@@ -1469,12 +1471,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn with_owo_home(mut self, root: PathBuf) -> Self {
         self.bridge.set_owo_home(root.clone());
         self.host = self.host.with_owo_home(root.clone());
+        self.shell
+            .set_agent_registry(AgentRegistry::load_from_owo_home(&root));
         self.owo_home = Some(root);
         self.last_loaded_pack_rev = None;
         self.last_loaded_pack_index_blake3 = None;
         self.loaded_buddy_sheet = None;
         self.reload_runtime_packs();
         self
+    }
+
+    /// Reloads `$OWO_HOME/agents/*.json` into [`BoringShell`] as an offline/fallback registry source.
+    pub fn reload_agent_registry_from_owo_home(&mut self) {
+        if let Some(ref home) = self.owo_home {
+            self.shell
+                .set_agent_registry(AgentRegistry::load_from_owo_home(home));
+        }
     }
 
     /// Scans `$OWO_HOME/global/palettes/` and (when `buddy_installed`) `$OWO_HOME/packs/` +
@@ -3819,6 +3831,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn apply_auth_list(&mut self, auth_map: &Map<String, Value>) {
         self.authd_online = true;
         self.authd_providers = map_auth_list_to_providers(auth_map, current_unix_ms());
+        let mut discovered_providers: Vec<String> = Vec::new();
+        if let Some(arr) = auth_map.get("enabled_providers").and_then(Value::as_array) {
+            discovered_providers.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        if let Some(arr) = auth_map.get("profiles").and_then(Value::as_array) {
+            discovered_providers.extend(
+                arr.iter()
+                    .filter_map(|v| v.get("provider").and_then(Value::as_str))
+                    .map(str::to_owned),
+            );
+        }
+        if !discovered_providers.is_empty() {
+            self.shell
+                .settings_mut()
+                .sync_available_auth_providers(discovered_providers);
+        }
         self.sync_live_auth_providers();
 
         let active_session = self.shell.left_rail().active_session_id().to_owned();
@@ -3916,6 +3944,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     fn sync_live_auth_providers(&mut self) {
         let merged = merge_auth_providers(&self.cli_auth_providers, &self.authd_providers);
+        let ids: Vec<String> = merged.iter().map(|p| p.id.clone()).collect();
+        if !ids.is_empty() {
+            self.shell
+                .settings_mut()
+                .sync_available_auth_providers(ids);
+        }
         self.shell
             .top_bar_mut()
             .apply_live_auth_providers(merged, self.authd_online);
@@ -4427,22 +4461,30 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
                 let is_remote = host_id.is_some_and(|h| !h.eq_ignore_ascii_case("local"))
                     || self.ptyd_session_hosts.contains_key(sid);
-                let existing_canonical = self.session_canonical_profile(sid);
+                let existing_slug = self
+                    .shell
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| normalize_agent_slug(&s.agent_type));
                 if let Some(profile) = sobj
                     .get("agent_profile")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let incoming_canonical = canonical_profile_id(profile);
+                    let incoming_slug = normalize_agent_slug(profile);
                     // Do not let `owo-ptyd` (which lacks descendant `ps` unwrapping for
                     // wrapped node/bun/python agents) downgrade a Mux-detected agent profile.
-                    let would_downgrade = incoming_canonical == "generic_shell"
-                        && existing_canonical.is_some_and(|prev| prev != "generic_shell");
+                    let would_downgrade = incoming_slug == "shell"
+                        && existing_slug.as_deref().is_some_and(|prev| prev != "shell");
                     if !would_downgrade {
                         let _ = self.shell.set_session_agent_profile(sid, profile);
-                        if incoming_canonical == "generic_shell"
-                            || existing_canonical.is_some_and(|prev| prev != incoming_canonical)
+                        if incoming_slug == "shell"
+                            || existing_slug
+                                .as_deref()
+                                .is_some_and(|prev| prev != incoming_slug)
                         {
                             if let Some(act) = self.session_activity.get_mut(sid) {
                                 act.layer_a_ctx_ms = None;
@@ -6080,6 +6122,7 @@ enum PendingMuxReq {
     PtyPresetSync {
         is_edit: bool,
     },
+    PtyAgentSync,
     PluginLaunch {
         service_id: String,
     },
@@ -6143,6 +6186,8 @@ struct BridgePendingFlags {
     speak_pending: bool,
     preset_sync_pending: bool,
     preset_edit_in_flight: bool,
+    agent_sync_pending: bool,
+    agent_sync_retry_after: Option<Instant>,
     buddy_start_in_flight: bool,
 }
 
@@ -6236,6 +6281,10 @@ fn sweep_expired_pending_reqs(
                 flags.preset_sync_pending = false;
                 flags.preset_edit_in_flight = false;
                 expired_preset_sync = Some(is_edit);
+            }
+            PendingMuxReq::PtyAgentSync => {
+                flags.agent_sync_pending = false;
+                flags.agent_sync_retry_after = Some(now + Duration::from_secs(5));
             }
             PendingMuxReq::ServiceStart { ref service_id } if service_id == "buddy" => {
                 flags.buddy_start_in_flight = false;
@@ -8951,6 +9000,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
     let mut pty_list_checked = false;
     let mut pty_refresh_queued = false;
     let mut preset_sync = PresetSyncState::default();
+    let mut agents_loaded = false;
     let mut last_parked_status_sync = Instant::now();
     let mut listed_session: Option<(String, String, String)> = None;
     let mut box_status_checked = false;
@@ -9361,6 +9411,38 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         );
                         eprintln!("owo-mux preset sync dispatch failed: {err}");
                     }
+                }
+            }
+        }
+        let agent_sync_ready = flags
+            .agent_sync_retry_after
+            .is_none_or(|deadline| now_cfg >= deadline);
+        let refresh_agents =
+            ptyd_seen && (!agents_loaded || force_owod_refresh || ptyd_refresh_requested);
+        if refresh_agents && !flags.agent_sync_pending && agent_sync_ready {
+            let mut params = Map::new();
+            params.insert("service_id".into(), json!("ptyd"));
+            params.insert("action".into(), json!("agent"));
+            params.insert("arguments".into(), json!({"op": "list"}));
+            match send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "service.call",
+                params,
+                PendingMuxReq::PtyAgentSync,
+            ) {
+                Ok(()) => {
+                    flags.agent_sync_pending = true;
+                    flags.agent_sync_retry_after = None;
+                }
+                Err(err) => {
+                    flags.agent_sync_retry_after = Some(now_cfg + Duration::from_secs(5));
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.reload_agent_registry_from_owo_home();
+                    }
+                    eprintln!("owo-mux agent sync dispatch failed: {err}");
                 }
             }
         }
@@ -12140,6 +12222,44 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             }
                         }
                     }
+                    PendingMuxReq::PtyAgentSync => {
+                        flags.agent_sync_pending = false;
+                        let parsed_agents: Result<Vec<AgentManifest>, String> = result
+                            .get("agents")
+                            .ok_or_else(|| "missing ptyd agent catalog".to_owned())
+                            .and_then(|v| {
+                                serde_json::from_value(v.clone()).map_err(|e| e.to_string())
+                            });
+                        match parsed_agents {
+                            Ok(manifests) => {
+                                let registry = AgentRegistry::from_manifests(manifests);
+                                if let Ok(mut guard) = runtime.lock() {
+                                    let now = guard.now_ms();
+                                    guard.shell_mut().set_agent_registry(registry);
+                                    if !agents_loaded {
+                                        if let Some(default) = startup_cfg
+                                            .as_ref()
+                                            .and_then(|cfg| cfg.get("mux.default_session_preset"))
+                                            .and_then(Value::as_str)
+                                        {
+                                            guard
+                                                .shell_mut()
+                                                .set_default_session_preset(Some(default), now);
+                                        }
+                                    }
+                                    guard.notify_host_wake();
+                                }
+                                agents_loaded = true;
+                            }
+                            Err(err_msg) => {
+                                agents_loaded = true;
+                                if let Ok(mut guard) = runtime.lock() {
+                                    guard.reload_agent_registry_from_owo_home();
+                                }
+                                eprintln!("owo-mux agent sync: {err_msg}");
+                            }
+                        }
+                    }
                 }
             }
             Envelope::ResErr { id, error } => {
@@ -12658,6 +12778,14 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             &msg,
                         );
                         eprintln!("owo-mux preset sync: {msg}");
+                    }
+                    PendingMuxReq::PtyAgentSync => {
+                        flags.agent_sync_pending = false;
+                        agents_loaded = true;
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.reload_agent_registry_from_owo_home();
+                        }
+                        eprintln!("owo-mux agent sync: {}: {}", error.code, error.message);
                     }
                     _ => {}
                 }

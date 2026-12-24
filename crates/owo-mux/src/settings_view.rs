@@ -13,11 +13,13 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
+use owo_ctl::agent_registry::{builtin_agent_manifests, AgentManifest, AgentRegistry};
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::biome_art::{self, ALL_BIOME_IDS};
+use crate::live_data::canonical_auth_provider_key;
 use crate::monitor_wire::{PermissionGuideState, PermissionHealthRow};
 use crate::palette::ResolvedTheme;
 use crate::px_icon::PxIcon;
@@ -218,16 +220,55 @@ const BUDDY_BRAIN_BUTTONS: [(&str, &str); 3] = [
     ("off", "off"),
 ];
 
-const AUTH_PROVIDER_CHIPS: [(&str, &str); 8] = [
+const DEFAULT_AUTH_PROVIDER_CHIPS: [(&str, &str); 17] = [
     ("gh", "GitHub"),
     ("aws", "AWS"),
     ("tailscale", "Tailscale"),
+    ("anthropic", "Anthropic"),
+    ("openai", "OpenAI"),
+    ("google", "Google"),
+    ("bedrock", "Bedrock"),
+    ("vertex", "Vertex"),
+    ("openrouter", "OpenRouter"),
+    ("xai", "xAI"),
+    ("kimi", "Kimi"),
+    ("local", "Local"),
     ("agy", "AGY"),
+    ("gemini", "Gemini"),
     ("claude", "Claude"),
     ("codex", "Codex"),
-    ("kimi", "Kimi"),
     ("grok", "Grok"),
 ];
+
+fn auth_provider_chip_label(id: &str) -> String {
+    let lower = id.trim().to_ascii_lowercase();
+    if let Some((_, label)) = DEFAULT_AUTH_PROVIDER_CHIPS
+        .iter()
+        .find(|(pid, _)| *pid == lower || canonical_auth_provider_key(pid) == canonical_auth_provider_key(&lower))
+    {
+        return (*label).to_owned();
+    }
+    lower
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().to_string();
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_builtin_agent_id(id: &str) -> bool {
+    builtin_agent_manifests().iter().any(|m| m.id == id)
+}
 
 /// Unified VS Code-style Searchable Settings view (`Cmd+/` / `Cmd+1..9`).
 #[derive(Debug, Clone)]
@@ -247,6 +288,8 @@ pub struct SettingsViewState {
     active_edit: Option<SettingEditDraft>,
     buddy_brain_status_badge: Option<String>,
     custom_session_presets: Vec<CustomSessionPreset>,
+    custom_registered_agents: Vec<AgentManifest>,
+    available_auth_providers: Vec<(String, String)>,
     mac_permissions: Vec<PermissionHealthRow>,
     active_permission_guide: Option<PermissionGuideState>,
     last_visible_cards: Cell<usize>,
@@ -279,6 +322,11 @@ impl SettingsViewState {
             active_edit: None,
             buddy_brain_status_badge: None,
             custom_session_presets: Vec::new(),
+            custom_registered_agents: Vec::new(),
+            available_auth_providers: DEFAULT_AUTH_PROVIDER_CHIPS
+                .iter()
+                .map(|(id, lbl)| ((*id).to_owned(), (*lbl).to_owned()))
+                .collect(),
             mac_permissions: Vec::new(),
             active_permission_guide: None,
             last_visible_cards: Cell::new(5),
@@ -332,7 +380,7 @@ impl SettingsViewState {
                     "key": "auth.enabled_providers",
                     "title": "Top-Bar Live Auth Status Pills",
                     "value_type": "string_array",
-                    "default_value": ["gh", "aws", "tailscale", "agy", "claude", "codex"],
+                    "default_value": ["gh", "aws", "tailscale", "agy", "gemini", "claude", "codex"],
                     "description": "Choose which owo-authd providers appear as live 26px top-bar status pills."
                 },
                 {
@@ -766,7 +814,8 @@ impl SettingsViewState {
         &self.custom_session_presets
     }
 
-    /// Returns the human display name for the built-in shell tile or any saved custom tile ID.
+    /// Returns the human display name for the built-in shell tile, saved custom tiles, or
+    /// custom registered agents from [`AgentRegistry`].
     #[must_use]
     pub fn session_preset_display_name(&self, preset_id: &str) -> String {
         if let Some(custom) = self
@@ -776,7 +825,57 @@ impl SettingsViewState {
         {
             return custom.name.clone();
         }
+        if let Some(agent) = self
+            .custom_registered_agents
+            .iter()
+            .find(|a| a.id == preset_id)
+        {
+            return agent.name.clone();
+        }
         "Shell (zsh)".to_owned()
+    }
+
+    /// Returns the dynamic list of `(provider_id, label)` chips rendered for `auth.enabled_providers`.
+    #[must_use]
+    pub fn available_auth_providers(&self) -> &[(String, String)] {
+        &self.available_auth_providers
+    }
+
+    /// Merges additional auth provider IDs (from `owo-authd`, [`AgentRegistry`], or config) into
+    /// the dynamic `auth.enabled_providers` chip list without duplicating canonical aliases.
+    pub fn sync_available_auth_providers<I, S>(&mut self, providers: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for raw in providers {
+            let trimmed = raw.as_ref().trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let canon = canonical_auth_provider_key(&trimmed);
+            if self
+                .available_auth_providers
+                .iter()
+                .any(|(existing, _)| canonical_auth_provider_key(existing) == canon)
+            {
+                continue;
+            }
+            let label = auth_provider_chip_label(&trimmed);
+            self.available_auth_providers.push((trimmed, label));
+        }
+    }
+
+    /// Synchronizes custom picker agents and agent-declared auth providers from [`AgentRegistry`].
+    pub fn sync_agent_registry(&mut self, registry: &AgentRegistry) {
+        self.custom_registered_agents = registry
+            .picker_agents()
+            .into_iter()
+            .filter(|m| !is_builtin_agent_id(&m.id))
+            .cloned()
+            .collect();
+        self.sync_available_auth_providers(registry.auth_providers());
+        self.rebuild_default_preset_options();
     }
 
     fn rebuild_default_preset_options(&mut self) {
@@ -784,6 +883,11 @@ impl SettingsViewState {
         for preset in &self.custom_session_presets {
             if !opts.iter().any(|o| o == &preset.id) {
                 opts.push(preset.id.clone());
+            }
+        }
+        for agent in &self.custom_registered_agents {
+            if !opts.iter().any(|o| o == &agent.id) {
+                opts.push(agent.id.clone());
             }
         }
         if let Some(entry) = self
@@ -796,6 +900,16 @@ impl SettingsViewState {
             if !opts.iter().any(|o| o == cur) {
                 entry.current_value = Value::String("shell".to_owned());
             }
+        }
+    }
+
+    fn auth_providers_card_height(&self, visible_h: f64) -> f64 {
+        let rows = self.available_auth_providers.len().max(1).div_ceil(4);
+        let desired = 62.0 + (rows as f64) * 24.0;
+        if visible_h > 82.0 {
+            desired.min(visible_h)
+        } else {
+            desired
         }
     }
 
@@ -1524,9 +1638,10 @@ impl SettingsViewState {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            if let Some(pos) = active.iter().position(|p| p == prov_id) {
-                active.remove(pos);
-            } else {
+            let target_key = canonical_auth_provider_key(prov_id);
+            let before_len = active.len();
+            active.retain(|p| canonical_auth_provider_key(p) != target_key);
+            if active.len() == before_len {
                 active.push(prov_id.to_owned());
             }
             return self
@@ -1841,6 +1956,10 @@ impl SettingsViewState {
             let parsed = parse_presets_json(presets_val);
             self.sync_session_presets(&parsed);
             updated = updated.saturating_add(1);
+        }
+        if let Some(auth_provs) = cfg.get("auth.enabled_providers").and_then(Value::as_array) {
+            let names: Vec<&str> = auth_provs.iter().filter_map(Value::as_str).collect();
+            self.sync_available_auth_providers(names);
         }
         for (key, val) in cfg {
             if key == "mux.session_presets" {
@@ -2833,7 +2952,7 @@ impl SettingsViewState {
         let max_preset_rows = ((visible_h - 70.0).max(26.0) / 26.0).floor().max(1.0) as usize;
         let entry_height = |e: &SettingEntry| {
             if e.key == "auth.enabled_providers" {
-                104.0
+                self.auth_providers_card_height(visible_h)
             } else if e.key == "auth.mac_permissions" {
                 self.mac_permissions_card_height(visible_h)
             } else if e.key == "mux.session_presets" {
@@ -3943,20 +4062,29 @@ impl SettingsViewState {
                 );
             }
             "auth.enabled_providers" => {
-                let enabled: Vec<&str> = entry
+                let enabled_keys: Vec<String> = entry
                     .current_value
                     .as_array()
-                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(canonical_auth_provider_key)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let chip_gap = 5.0;
                 let chip_w = (((rect.width - 22.0) - chip_gap * 3.0) / 4.0).max(48.0);
                 let chip_h = 20.0;
-                for (ci, (pid, plbl)) in AUTH_PROVIDER_CHIPS.iter().enumerate() {
+                for (ci, (pid, plbl)) in self.available_auth_providers.iter().enumerate() {
                     let row = ci / 4;
                     let col = ci % 4;
                     let cx = rect.x + 11.0 + (col as f64) * (chip_w + chip_gap);
                     let cy = rect.y + 58.0 + (row as f64) * (chip_h + 4.0);
-                    let on = enabled.contains(pid);
+                    if cy + chip_h > rect.bottom() - 2.0 {
+                        break;
+                    }
+                    let pid_key = canonical_auth_provider_key(pid);
+                    let on = enabled_keys.iter().any(|k| k == &pid_key);
                     let cid = format!("settings_auth_prov_{pid}");
                     let cquad = SceneQuad::new(
                         &cid,
