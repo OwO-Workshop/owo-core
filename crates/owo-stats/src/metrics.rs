@@ -431,6 +431,21 @@ impl MetricsSampler for MacosMetricsSampler {
     }
 }
 
+/// Returns the host's heterogeneous `(p_cores, e_cores)` logical CPU topology from Darwin
+/// `hw.nperflevels` / `hw.perflevel{0,1}.logicalcpu`, or `(0, 0)` on homogeneous hosts/VMs
+/// (`hw.nperflevels < 2`) and non-macOS targets.
+#[must_use]
+pub fn host_cluster_topology() -> (usize, usize) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_cluster_topology()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (0, 0)
+    }
+}
+
 /// Reads the current process's memory footprint (`ri_phys_footprint`, `ri_resident_size`,
 /// `ru_maxrss`) using stack-allocated Darwin `proc_pid_rusage` / `getrusage` calls.
 #[must_use]
@@ -563,9 +578,19 @@ mod macos {
     }
 
     pub(super) fn read_cluster_topology() -> (usize, usize) {
+        // Apple Virtualization.framework VMs expose `hw.nperflevels == 1` (single homogeneous vCPU
+        // cluster without `hw.perflevel1.logicalcpu`); only report P/E clusters when `>= 2` levels
+        // exist and both logical CPU counts are positive.
+        if read_sysctl_u32(c"hw.nperflevels").unwrap_or(0) < 2 {
+            return (0, 0);
+        }
         let p_cores = read_sysctl_u32(c"hw.perflevel0.logicalcpu").unwrap_or(0);
         let e_cores = read_sysctl_u32(c"hw.perflevel1.logicalcpu").unwrap_or(0);
-        (p_cores, e_cores)
+        if p_cores > 0 && e_cores > 0 {
+            (p_cores, e_cores)
+        } else {
+            (0, 0)
+        }
     }
 
     pub(super) fn read_per_core_cpu_ticks() -> Result<Vec<[u32; 4]>, StatsError> {

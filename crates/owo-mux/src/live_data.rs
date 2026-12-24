@@ -850,9 +850,18 @@ mod macos_hw {
     pub(super) fn host_cpu_cluster_topology() -> (u8, u8) {
         static TOPOLOGY: OnceLock<(u8, u8)> = OnceLock::new();
         *TOPOLOGY.get_or_init(|| {
+            // Single-cluster VMs (e.g. Apple Virtualization.framework `hw.nperflevels == 1`) have
+            // homogeneous vCPUs and must fall back to aggregate CPU% cleanly.
+            if read_sysctl_u8(c"hw.nperflevels") < 2 {
+                return (0, 0);
+            }
             let p_cores = read_sysctl_u8(c"hw.perflevel0.logicalcpu");
             let e_cores = read_sysctl_u8(c"hw.perflevel1.logicalcpu");
-            (p_cores, e_cores)
+            if p_cores > 0 && e_cores > 0 {
+                (p_cores, e_cores)
+            } else {
+                (0, 0)
+            }
         })
     }
 
@@ -5974,6 +5983,15 @@ mod daemon_health_tests {
             compute_cluster_pcts_from_per_core(&sample.per_core, 8, 4),
             Some((0, 100))
         );
+        // Homogeneous single-perf-level VM (`p_cores=4, e_cores=0` or `0, 0`): falls back to
+        // aggregate CPU% with `None` cluster splits and `(0, 0)` counts.
+        let vm_sample = compute_cpu_sample_with_topology(&curr[..4], Some(&prev[..4]), 4, 0)
+            .ok_or("expected homogeneous VM CpuSample")?;
+        assert_eq!(vm_sample.overall_pct, 100);
+        assert_eq!(vm_sample.p_core_count, 0);
+        assert_eq!(vm_sample.e_core_count, 0);
+        assert_eq!(vm_sample.p_core_pct, None);
+        assert_eq!(vm_sample.e_core_pct, None);
 
         // 2. Activity Monitor RAM formula: app = (internal - purgeable) * page,
         //    used = app + wired + compressed.

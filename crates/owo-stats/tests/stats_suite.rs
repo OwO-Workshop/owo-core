@@ -1581,14 +1581,43 @@ fn cluster_aware_pe_cpu_activity_monitor_ram_and_cobs_card_budget() -> TestResul
     assert!(!packets.is_empty());
     assert!(packets.iter().all(|p| p.len() < owo_hw_broker::MAX_COBS_PACKET_BYTES));
 
-    // 4. On Apple Silicon macOS, real MacosMetricsSampler populates P/E cluster percentages.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    // 4. Homogeneous single-perf-level VM fallback (`hw.nperflevels == 1`, `e_cores == 0` or `(0, 0)`):
+    //    must cleanly omit P/E cluster split and format flat aggregate CPU%.
+    let (vm_overall, vm_p, vm_e) =
+        owo_stats::compute_cluster_cpu_pcts(Some(&prev[..4]), &curr[..4], 4, 0);
+    assert!((vm_overall - 100.0).abs() < 0.5);
+    assert_eq!((vm_p, vm_e), (None, None));
+    assert_eq!(
+        owo_stats::format_cpu_cluster_text(vm_overall, vm_p, vm_e),
+        "100%"
+    );
+
+    // 5. On live macOS, `MacosMetricsSampler` populates P/E cluster percentages iff the host
+    //    exposes >= 2 perf levels (both P and E logical CPUs > 0); single-perf-level VMs
+    //    (e.g. Apple Virtualization.framework CI runners) cleanly report `None` and aggregate CPU%.
+    #[cfg(target_os = "macos")]
     {
+        let (host_p, host_e) = owo_stats::host_cluster_topology();
         let mut sampler = MacosMetricsSampler::new();
         let _ = sampler.sample()?;
         let s2 = sampler.sample()?;
-        assert!(s2.p_cpu_pct.is_some(), "Apple Silicon must report P-core CPU%");
-        assert!(s2.e_cpu_pct.is_some(), "Apple Silicon must report E-core CPU%");
+        assert!((0.0..=100.0).contains(&s2.cpu_pct));
+        if host_p > 0 && host_e > 0 {
+            assert!(
+                s2.p_cpu_pct.is_some(),
+                "heterogeneous Apple Silicon host ({host_p}P+{host_e}E) must report P-core CPU%"
+            );
+            assert!(
+                s2.e_cpu_pct.is_some(),
+                "heterogeneous Apple Silicon host ({host_p}P+{host_e}E) must report E-core CPU%"
+            );
+        } else {
+            assert_eq!(
+                (s2.p_cpu_pct, s2.e_cpu_pct),
+                (None, None),
+                "homogeneous single-cluster host/VM must omit P/E split"
+            );
+        }
     }
     Ok(())
 }

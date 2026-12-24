@@ -25,5 +25,5 @@ pub use metrics::{
     HostMetrics, MacosMetricsSampler, MetricsSampler, ProcessMemoryFootprint, SessionsSummary,
     StatsSnapshot, UsageMetrics, clamp_pct, compute_activity_monitor_ram_bytes,
     compute_cluster_cpu_pcts, compute_cpu_pct_from_ticks, compute_ram_pct,
-    current_memory_footprint,
+    current_memory_footprint, host_cluster_topology,
 };
