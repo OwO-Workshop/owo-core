@@ -18,9 +18,9 @@ use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, Rect, RenderScene, RenderedFrame, TextAlign, Z_PANEL,
 };
 use owo_mux::terminal_pane::{
-    format_pty_paste, main_frame_rect, telemetry_frame_rect, PtyStreamTerminal, TelemetryStripData,
-    TerminalColor, Vt100Screen, MAX_VIEWER_SCROLLBACK_BYTES, TELEMETRY_STRIP_GAP,
-    TELEMETRY_STRIP_HEIGHT,
+    format_pty_paste, main_frame_rect, telemetry_frame_rect, PtyStreamTerminal, Rgb,
+    TelemetryStripData, TerminalColor, Vt100Screen, MAX_VIEWER_SCROLLBACK_BYTES,
+    TELEMETRY_STRIP_GAP, TELEMETRY_STRIP_HEIGHT,
 };
 use owo_mux::DisplayMode;
 
@@ -92,8 +92,8 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
 
     // "RGB" at col 10 -> 24-bit truecolor fg=(12,234,189), bg=(45,18,72)
     assert_eq!(r0[10].ch, 'R');
-    assert_eq!(r0[10].fg, Some(TerminalColor::Rgb(12, 234, 189)));
-    assert_eq!(r0[10].bg, Some(TerminalColor::Rgb(45, 18, 72)));
+    assert_eq!(r0[10].fg, Some(TerminalColor::Rgb(Rgb::new(12, 234, 189))));
+    assert_eq!(r0[10].bg, Some(TerminalColor::Rgb(Rgb::new(45, 18, 72))));
 
     // "INV" at col 14 -> inverse flag set
     assert_eq!(r0[14].ch, 'I');
@@ -108,11 +108,11 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     assert_eq!(r1[0].ch, 'Z');
     assert_eq!(r1[1].ch, 'C');
     // libghostty-vt parses out-of-range SGR RGB channels without panicking (truncating modulo 256).
-    assert_eq!(r1[1].fg, Some(TerminalColor::Rgb(44, 10, 20)));
+    assert_eq!(r1[1].fg, Some(TerminalColor::Rgb(Rgb::new(44, 10, 20))));
     assert_eq!(r1[2].ch, 'K');
     assert_eq!(
         r1[2].fg,
-        Some(TerminalColor::Rgb(1, 2, 3)),
+        Some(TerminalColor::Rgb(Rgb::new(1, 2, 3))),
         "ISO 8613-6 colon SGR 38:2::1:2:3m must set truecolor RGB(1,2,3)"
     );
 
@@ -180,7 +180,7 @@ fn vt100_scrollback_offset_navigation_and_clamping() -> TestResult {
     let scrolled = screen.visible_viewport_rows();
     let s0: String = scrolled[0].iter().map(|c| c.ch).collect();
     assert!(s0.starts_with("line-04"), "got '{s0}'");
-    assert_eq!(scrolled[0][0].fg, Some(TerminalColor::Rgb(200, 4, 50)));
+    assert_eq!(scrolled[0][0].fg, Some(TerminalColor::Rgb(Rgb::new(200, 4, 50))));
 
     // Clamp at max scrollback and scroll down past 0
     screen.scroll_lines(10_000);

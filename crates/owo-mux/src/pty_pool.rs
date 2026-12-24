@@ -403,7 +403,10 @@ impl CellSnapshotArena {
             width: cell.width,
             zerowidth,
             attrs: cell.attrs,
+            resolved_fg: None,
+            resolved_bg: None,
             hyperlink_uri,
+            selected: false,
         }
     }
 }

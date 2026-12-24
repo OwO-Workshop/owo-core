@@ -7,7 +7,7 @@ use std::cell::Cell;
 
 use owo_ctl::agent_profile::AgentActivitySignal;
 use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
-use owo_mux::render_target::{ColorRgba, Rect, RenderScene, UnderlineStyle};
+use owo_mux::render_target::{Rect, RenderScene, UnderlineStyle};
 use owo_mux::terminal_pane::TerminalSelection;
 use owo_mux::terminal_surface::{
     OwOMetalSurface, SelectionMode, TerminalRenderOptions, TerminalSurface, TERM_CELL_WIDTH,
@@ -15,7 +15,7 @@ use owo_mux::terminal_surface::{
 };
 use owo_mux::terminal_vt::{
     CellAttrs, CellView, CommandOutputSpan, CursorShape, CursorState, FeedMode, GhosttyVt,
-    HyperlinkTarget, RowSemanticPrompt, TermModes, TerminalError, TerminalImagePlacement,
+    HyperlinkTarget, Rgb, RowSemanticPrompt, TermModes, TerminalError, TerminalImagePlacement,
     TerminalVt, VtDamage, VtEvent, VtPaletteRgb,
 };
 use owo_mux::DisplayMode;
@@ -151,7 +151,7 @@ fn ghostty_vt_visit_visible_rows_matches_per_row_across_styles_scrollback_alt_an
     // 5. Resize & palette change parity.
     vt.resize(44, 10)?;
     let mut pal = vt.palette();
-    pal.fg = ColorRgba::rgb(0xaa, 0xbb, 0xcc);
+    pal.fg = Rgb::new(0xaa, 0xbb, 0xcc);
     vt.set_palette(pal);
     assert_eq!(collect_via_single_pass(&vt), collect_via_per_row(&vt));
     Ok(())
@@ -201,7 +201,7 @@ fn ghostty_vt_take_damage_preserves_dirty_rows_across_consecutive_feeds_and_sync
 
     // Palette change and resize trigger Full damage then Clean.
     let mut pal = vt.palette();
-    pal.bg = ColorRgba::rgb(0x11, 0x22, 0x33);
+    pal.bg = Rgb::new(0x11, 0x22, 0x33);
     vt.set_palette(pal);
     assert_eq!(vt.take_damage(), VtDamage::Full);
     assert_eq!(vt.take_damage(), VtDamage::Partial(Vec::new()));
@@ -518,7 +518,7 @@ fn review_regressions_decscusr_overflow_inner_sync_hold_and_hidden_empty_buffer(
     );
     assert!(vt.is_synchronized_update_active());
     let mut pal = vt.palette();
-    pal.fg = ColorRgba::rgb(0x11, 0x22, 0x33);
+    pal.fg = Rgb::new(0x11, 0x22, 0x33);
     vt.set_palette(pal);
     vt.set_scrollback_max_bytes(256 * 1024)?;
     assert_eq!(
@@ -556,5 +556,97 @@ fn review_regressions_decscusr_overflow_inner_sync_hold_and_hidden_empty_buffer(
     assert!(!scene.texts.iter().any(|t| t.id.starts_with("term_run_")));
     assert!(!scene.quads.iter().any(|q| q.id.starts_with("term_bg_")));
     assert!(!hits.iter().any(|h| h.id.starts_with("term_link_")));
+    Ok(())
+}
+
+#[test]
+fn vt_mirror_types_reexported_from_owo_ghostty_vt_523() {
+    use std::any::TypeId;
+
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::TerminalColor>(),
+        TypeId::of::<owo_ghostty_vt::VtColor>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::TermModes>(),
+        TypeId::of::<owo_ghostty_vt::TermModes>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::CursorShape>(),
+        TypeId::of::<owo_ghostty_vt::CursorShape>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::CursorState>(),
+        TypeId::of::<owo_ghostty_vt::CursorState>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::UnderlineStyle>(),
+        TypeId::of::<owo_ghostty_vt::UnderlineStyle>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::CellAttrs>(),
+        TypeId::of::<owo_ghostty_vt::CellAttrs>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::CellView<'static>>(),
+        TypeId::of::<owo_ghostty_vt::CellView<'static>>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::HyperlinkTarget>(),
+        TypeId::of::<owo_ghostty_vt::HyperlinkTarget>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::FeedMode>(),
+        TypeId::of::<owo_ghostty_vt::FeedMode>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::VtEvent>(),
+        TypeId::of::<owo_ghostty_vt::VtEvent>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::VtLineDamage>(),
+        TypeId::of::<owo_ghostty_vt::VtLineDamage>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::VtDamage>(),
+        TypeId::of::<owo_ghostty_vt::VtDamage>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::VtPaletteRgb>(),
+        TypeId::of::<owo_ghostty_vt::VtPalette>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::RowSemanticPrompt>(),
+        TypeId::of::<owo_ghostty_vt::RowSemanticPrompt>()
+    );
+    assert_eq!(
+        TypeId::of::<owo_mux::terminal_vt::TerminalImageLayer>(),
+        TypeId::of::<owo_ghostty_vt::ImageLayer>()
+    );
+}
+
+#[test]
+fn ghostty_vt_strips_unhandled_notification_and_resize_bursts_preserving_order_523() -> TestResult {
+    let mut vt = GhosttyVt::new(80, 24)?;
+    let mut events = vec![VtEvent::Bell];
+
+    // Interleave handled events with a burst of unhandled desktop notifications and window resizes.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"\x1b]2;before\x07");
+    for _ in 0..256 {
+        payload.extend_from_slice(b"\x1b]9;spam\x07\x1b[8;24;80t");
+    }
+    payload.extend_from_slice(b"\x07\x1b]2;after\x07");
+
+    vt.feed_bytes(&payload, FeedMode::Live, &mut events);
+    assert_eq!(
+        events,
+        vec![
+            VtEvent::Bell,
+            VtEvent::TitleChanged(Some("before".to_owned())),
+            VtEvent::Bell,
+            VtEvent::TitleChanged(Some("after".to_owned())),
+        ]
+    );
     Ok(())
 }

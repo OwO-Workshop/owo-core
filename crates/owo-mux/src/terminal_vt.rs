@@ -1,5 +1,5 @@
 //! Seam 1: Backend-agnostic VT100/xterm/Kitty terminal engine trait (`TerminalVt`),
-//! OwO-owned terminal mode/cursor/cell/damage types, and the isolated `GhosttyVt` adapter
+//! re-exported `owo-ghostty-vt` terminal types, and the isolated `GhosttyVt` adapter
 //! backed by static `libghostty-vt` v1.1.0 (`crates/owo-ghostty-vt`).
 //!
 //! All `owo_ghostty_vt` terminal engine plumbing in `owo-mux` is confined to `ghostty_adapter`
@@ -8,13 +8,15 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
 
 use owo_ctl::agent_profile::AgentActivitySignal;
 pub use owo_ghostty_vt::{
-    ProgramStatus, ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState,
-    SemanticPromptEvent, SemanticPromptKind, SessionResume,
+    CellAttrs, CellView, CursorShape, CursorState, FeedMode, HyperlinkTarget,
+    ImageLayer as TerminalImageLayer, ProgramStatus, ProgramStatusKind, ProgramStatusState,
+    ProgressReport, ProgressState, Rgb, RowSemanticPrompt, SemanticPromptEvent, SemanticPromptKind,
+    SessionResume, TermModes, UnderlineStyle, VtColor as TerminalColor, VtDamage, VtEvent,
+    VtLineDamage, VtPalette as VtPaletteRgb,
 };
 
 use crate::palette::ResolvedTheme;
@@ -64,15 +66,6 @@ impl From<io::Error> for TerminalError {
     }
 }
 
-/// ANSI 16-color, xterm 256-color, or 24-bit truecolor terminal color specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalColor {
-    /// Standard 16-color (`0..=15`) or xterm 256-color palette index (`0..=255`).
-    Indexed(u8),
-    /// 24-bit truecolor RGB (`38;2;R;G;B` / `48;2;R;G;B`).
-    Rgb(u8, u8, u8),
-}
-
 /// Resolves xterm 256-color indices (`16..=255`) into RGB values.
 #[must_use]
 pub fn resolve_xterm_256_color(idx: u8) -> ColorRgba {
@@ -85,7 +78,7 @@ pub fn resolve_xterm_256_color(idx: u8) -> ColorRgba {
 pub fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> ColorRgba {
     let t = &theme.tokens;
     match color {
-        TerminalColor::Rgb(r, g, b) => ColorRgba::rgb(r, g, b),
+        TerminalColor::Rgb(rgb) => ColorRgba::rgb(rgb.r, rgb.g, rgb.b),
         TerminalColor::Indexed(idx) => match idx {
             0 => ColorRgba::rgb(0x18, 0x1c, 0x24),
             1 => t.err,
@@ -108,267 +101,19 @@ pub fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> Co
     }
 }
 
-/// OwO-owned terminal mode bitflags decoupled from any specific VT engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TermModes(u32);
-
-impl TermModes {
-    pub const APP_CURSOR: Self = Self(1 << 0);
-    pub const APP_KEYPAD: Self = Self(1 << 1);
-    pub const SHOW_CURSOR: Self = Self(1 << 2);
-    pub const ALT_SCREEN: Self = Self(1 << 3);
-    pub const BRACKETED_PASTE: Self = Self(1 << 4);
-    pub const FOCUS_IN_OUT: Self = Self(1 << 5);
-    pub const MOUSE_REPORT_CLICK: Self = Self(1 << 6);
-    pub const MOUSE_DRAG: Self = Self(1 << 7);
-    pub const MOUSE_MOTION: Self = Self(1 << 8);
-    pub const SGR_MOUSE: Self = Self(1 << 9);
-    pub const ALTERNATE_SCROLL: Self = Self(1 << 10);
-    pub const LINE_WRAP: Self = Self(1 << 11);
-    pub const ORIGIN: Self = Self(1 << 12);
-    pub const INSERT: Self = Self(1 << 13);
-    pub const DISAMBIGUATE_ESC_CODES: Self = Self(1 << 14);
-    pub const REPORT_EVENT_TYPES: Self = Self(1 << 15);
-    pub const REPORT_ALTERNATE_KEYS: Self = Self(1 << 16);
-    pub const REPORT_ALL_KEYS_AS_ESC: Self = Self(1 << 17);
-    pub const REPORT_ASSOCIATED_TEXT: Self = Self(1 << 18);
-    pub const SYNCHRONIZED_OUTPUT: Self = Self(1 << 19);
-    pub const GRAPHEME_CLUSTER: Self = Self(1 << 20);
-
-    /// Any active mouse reporting mode (`?1000`, `?1002`, `?1003`).
-    pub const MOUSE_MODE: Self =
-        Self(Self::MOUSE_REPORT_CLICK.0 | Self::MOUSE_DRAG.0 | Self::MOUSE_MOTION.0);
-
-    /// All Kitty keyboard protocol progressive enhancement flags.
-    pub const KITTY_KEYBOARD_PROTOCOL: Self = Self(
-        Self::DISAMBIGUATE_ESC_CODES.0
-            | Self::REPORT_EVENT_TYPES.0
-            | Self::REPORT_ALTERNATE_KEYS.0
-            | Self::REPORT_ALL_KEYS_AS_ESC.0
-            | Self::REPORT_ASSOCIATED_TEXT.0,
-    );
-
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self(0)
+/// Builds a [`VtPaletteRgb`] snapshot from the active [`ResolvedTheme`] for OSC 10/11/12/4 replies.
+#[must_use]
+pub fn vt_palette_from_theme(theme: &ResolvedTheme) -> VtPaletteRgb {
+    let t = &theme.tokens;
+    let to_rgb = |c: ColorRgba| Rgb::new(c.r, c.g, c.b);
+    VtPaletteRgb {
+        fg: to_rgb(t.text),
+        bg: to_rgb(t.term_bg),
+        cursor: to_rgb(t.accent),
+        ansi: std::array::from_fn(|i| {
+            to_rgb(resolve_terminal_color(TerminalColor::Indexed(i as u8), theme))
+        }),
     }
-
-    #[must_use]
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    #[must_use]
-    pub const fn intersects(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
-    }
-}
-
-impl Default for TermModes {
-    fn default() -> Self {
-        Self::SHOW_CURSOR | Self::LINE_WRAP | Self::ALTERNATE_SCROLL
-    }
-}
-
-impl BitOr for TermModes {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for TermModes {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// OwO-owned DECSCUSR cursor shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CursorShape {
-    #[default]
-    Block,
-    Underline,
-    Beam,
-    HollowBlock,
-    Hidden,
-}
-
-/// Complete cursor snapshot reported by a [`TerminalVt`] implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CursorState {
-    pub row: u16,
-    pub col: u16,
-    pub shape: CursorShape,
-    pub visible: bool,
-    pub wide: bool,
-    pub blinking: bool,
-}
-
-/// OwO-owned SGR underline style (`CSI 4:0..=5 m`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum UnderlineStyle {
-    #[default]
-    None,
-    Single,
-    Double,
-    Curly,
-    Dotted,
-    Dashed,
-}
-
-impl UnderlineStyle {
-    #[must_use]
-    pub const fn is_underlined(self) -> bool {
-        !matches!(self, Self::None)
-    }
-}
-
-/// Visual SGR attributes for a terminal cell, preserving underline style and underline color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CellAttrs {
-    pub fg: Option<TerminalColor>,
-    pub bg: Option<TerminalColor>,
-    pub underline_color: Option<TerminalColor>,
-    pub underline: UnderlineStyle,
-    pub bold: bool,
-    pub dim: bool,
-    pub italic: bool,
-    pub strikethrough: bool,
-    pub hidden: bool,
-    pub inverse: bool,
-    /// Last cell before VT automatic soft wrapping.
-    pub soft_wrap: bool,
-}
-
-/// Borrowed zero-copy view of a single terminal cell yielded by [`TerminalVt::visit_visible_row`]
-/// and [`TerminalVt::visit_visible_rows`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellView<'a> {
-    /// Authoritative 0-based column index assigned by the VT engine.
-    pub col: u16,
-    /// Authoritative cell display width (`0` = wide continuation spacer, `1` = single, `2` = wide).
-    pub width: u8,
-    /// Primary Unicode scalar value in this cell.
-    pub ch: char,
-    /// Combining / zero-width scalars attached to this cell (ZWJ sequences, flags, marks).
-    pub zerowidth: &'a [char],
-    /// Visual attributes (colors, underline style/color, bold/dim/italic/etc.).
-    pub attrs: CellAttrs,
-    /// Validated OSC-8 hyperlink URI attached to this cell, if any.
-    pub hyperlink_uri: Option<&'a str>,
-}
-
-/// OwO-owned OSC-8 hyperlink identity (`id` distinguishes adjacent spans sharing the same `uri`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HyperlinkTarget {
-    pub id: String,
-    pub uri: String,
-}
-
-/// Distinguishes live PTY bytes from historical attach/reattach scrollback replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FeedMode {
-    /// Live PTY stream: emits query replies (`PtyWrite`), `Bell`, and `ClipboardStore`.
-    Live,
-    /// Historical scrollback replay: updates grid/title/CWD/modes while suppressing
-    /// outbound query replies, BEL, and stale OSC-52 clipboard writes.
-    Replay,
-}
-
-/// Side-effect events emitted by a [`TerminalVt`] implementation during byte ingestion or sync flush.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VtEvent {
-    TitleChanged(Option<String>),
-    CwdChanged { path: String, host: String },
-    Bell,
-    ClipboardStore(String),
-    PtyWrite(Vec<u8>),
-    AgentActivity(AgentActivitySignal),
-    ProgramStatus(ProgramStatus),
-    ProgressReport(ProgressReport),
-    SessionResume(SessionResume),
-    SemanticPrompt(SemanticPromptEvent),
-}
-
-/// Column damage bounds for a single 0-based visible row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VtLineDamage {
-    pub row: u16,
-    pub left_col: u16,
-    pub right_col: u16,
-}
-
-/// Viewport damage reported by [`TerminalVt::take_damage`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VtDamage {
-    /// Entire visible viewport is dirty.
-    Full,
-    /// Only the listed visible rows/column ranges changed (empty = clean).
-    Partial(Vec<VtLineDamage>),
-}
-
-/// Theme RGB snapshot used by a [`TerminalVt`] engine to answer OSC 10/11/12/4 color queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VtPaletteRgb {
-    pub fg: ColorRgba,
-    pub bg: ColorRgba,
-    pub cursor: ColorRgba,
-    pub ansi: [ColorRgba; 16],
-}
-
-impl VtPaletteRgb {
-    #[must_use]
-    pub fn from_theme(theme: &ResolvedTheme) -> Self {
-        let t = &theme.tokens;
-        let ansi = std::array::from_fn(|i| {
-            resolve_terminal_color(TerminalColor::Indexed(i as u8), theme)
-        });
-        Self {
-            fg: t.text,
-            bg: t.term_bg,
-            cursor: t.accent,
-            ansi,
-        }
-    }
-}
-
-impl Default for VtPaletteRgb {
-    fn default() -> Self {
-        Self {
-            fg: ColorRgba::rgb(0xe6, 0xed, 0xf3),
-            bg: ColorRgba::rgb(0x0d, 0x11, 0x17),
-            cursor: ColorRgba::rgb(0x58, 0xa6, 0xff),
-            ansi: [
-                ColorRgba::rgb(0x18, 0x1c, 0x24),
-                ColorRgba::rgb(0xf8, 0x71, 0x71),
-                ColorRgba::rgb(0x34, 0xd3, 0x99),
-                ColorRgba::rgb(0xfb, 0xbf, 0x24),
-                ColorRgba::rgb(0x58, 0xa6, 0xff),
-                ColorRgba::rgb(0xc0, 0x84, 0xfc),
-                ColorRgba::rgb(0x38, 0xbd, 0xf8),
-                ColorRgba::rgb(0xe6, 0xed, 0xf3),
-                ColorRgba::rgb(0x8b, 0x94, 0x9e),
-                ColorRgba::rgb(0xff, 0x8a, 0x8a),
-                ColorRgba::rgb(0x6e, 0xe7, 0xb7),
-                ColorRgba::rgb(0xfd, 0xe0, 0x47),
-                ColorRgba::rgb(0x7d, 0xa8, 0xf8),
-                ColorRgba::rgb(0xd8, 0xb4, 0xfe),
-                ColorRgba::rgb(0x67, 0xe8, 0xf9),
-                ColorRgba::rgb(0xff, 0xff, 0xff),
-            ],
-        }
-    }
-}
-
-/// Semantic prompt state of a terminal row (`OSC 133`), read directly from the VT grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum RowSemanticPrompt {
-    #[default]
-    None,
-    Prompt,
-    PromptContinuation,
 }
 
 /// Direction for semantic `OSC 133` prompt navigation (`mux.prompt_jump`).
@@ -411,14 +156,6 @@ pub struct CommandOutputSpan {
     pub start: (usize, u16),
     pub end: (usize, u16),
     pub text: String,
-}
-
-/// Draw layer for a Kitty Graphics image placement relative to terminal cell backgrounds and text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TerminalImageLayer {
-    BelowBackground,
-    BelowText,
-    AboveText,
 }
 
 /// Resolved Kitty Graphics image placement ready for `RenderScene` sprite compositing.
@@ -601,24 +338,17 @@ mod ghostty_adapter {
 
     use owo_ctl::agent_profile::AgentActivitySignal;
     use owo_ghostty_vt::{
-        register_png_decoder, CellAttrs as GhosttyCellAttrs, CellView as GhosttyCellView,
-        CursorShape as GhosttyCursorShape, DecodedPng as GhosttyDecodedPng,
-        FeedMode as GhosttyFeedMode, GhosttyRenderState, GhosttyTerminal, GridPoint,
-        GridPointSpace, ImageLayer as GhosttyImageLayer, Rgb,
-        RowSemanticPrompt as GhosttyRowSemanticPrompt, TermModes as GhosttyTermModes,
-        TerminalSearch, UnderlineStyle as GhosttyUnderlineStyle, VtColor,
-        VtDamage as GhosttyVtDamage, VtError, VtEvent as GhosttyVtEvent, VtPalette,
-        DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
+        register_png_decoder, DecodedPng, GhosttyTerminal, GridPoint, GridPointSpace,
+        TerminalSearch, VtError, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
+        DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
     };
 
     use super::{
-        CellAttrs, CellView, CommandOutputSpan, CursorShape, CursorState, FeedMode,
-        HyperlinkTarget, ProgramStatus, ProgressReport, RowSemanticPrompt, SessionResume,
-        TermModes, TerminalColor, TerminalError,
-        TerminalImageLayer, TerminalImagePlacement, TerminalVt, UnderlineStyle, VtDamage, VtEvent,
-        VtLineDamage, VtPaletteRgb, MAX_VIEWER_SCROLLBACK_BYTES,
+        CellView, CommandOutputSpan, CursorState, FeedMode, HyperlinkTarget, ProgramStatus,
+        ProgressReport, RowSemanticPrompt, SessionResume, TermModes, TerminalError,
+        TerminalImagePlacement, TerminalVt, VtDamage, VtEvent, VtPaletteRgb,
+        MAX_VIEWER_SCROLLBACK_BYTES,
     };
-    use crate::render_target::ColorRgba;
 
     /// Maximum bytes buffered inside a single DEC 2026 synchronized update frame (`4 MiB`).
     const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -629,38 +359,27 @@ mod ghostty_adapter {
     const MAX_KITTY_STORAGE_BYTES: u64 = 40 * 1024 * 1024;
 
     // shortcut: delegates to `owo_packs::decode_png_rgba_bounded` (8-bit RGB/RGBA non-interlaced), upgrade to support color types 0/3/4 or interlaced PNGs if icat workloads require them.
-    fn decode_kitty_png(bytes: &[u8]) -> Option<GhosttyDecodedPng> {
+    fn decode_kitty_png(bytes: &[u8]) -> Option<DecodedPng> {
         let decoded =
             owo_packs::decode_png_rgba_bounded(bytes, MAX_KITTY_PNG_DECODED_BYTES).ok()?;
-        Some(GhosttyDecodedPng {
+        Some(DecodedPng {
             width: decoded.width,
             height: decoded.height,
             rgba: decoded.rgba,
         })
     }
 
-    const fn map_image_layer(layer: GhosttyImageLayer) -> TerminalImageLayer {
-        match layer {
-            GhosttyImageLayer::BelowBackground => TerminalImageLayer::BelowBackground,
-            GhosttyImageLayer::BelowText => TerminalImageLayer::BelowText,
-            GhosttyImageLayer::AboveText => TerminalImageLayer::AboveText,
-        }
-    }
-
-    fn map_damage(damage: GhosttyVtDamage) -> VtDamage {
-        match damage {
-            GhosttyVtDamage::Full => VtDamage::Full,
-            GhosttyVtDamage::Partial(lines) => VtDamage::Partial(
-                lines
-                    .into_iter()
-                    .map(|l| VtLineDamage {
-                        row: l.row,
-                        left_col: l.left_col,
-                        right_col: l.right_col,
-                    })
-                    .collect(),
-            ),
-        }
+    fn strip_unhandled_events(out: &mut Vec<VtEvent>, start: usize) {
+        let mut idx = 0usize;
+        out.retain(|ev| {
+            let keep = idx < start
+                || !matches!(
+                    ev,
+                    VtEvent::DesktopNotification(_) | VtEvent::ResizeWindow { .. }
+                );
+            idx += 1;
+            keep
+        });
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -823,175 +542,6 @@ mod ghostty_adapter {
         }
     }
 
-    const fn map_color_from_ghostty(c: VtColor) -> TerminalColor {
-        match c {
-            VtColor::Indexed(idx) => TerminalColor::Indexed(idx),
-            VtColor::Rgb(rgb) => TerminalColor::Rgb(rgb.r, rgb.g, rgb.b),
-        }
-    }
-
-    const fn map_underline_from_ghostty(u: GhosttyUnderlineStyle) -> UnderlineStyle {
-        match u {
-            GhosttyUnderlineStyle::None => UnderlineStyle::None,
-            GhosttyUnderlineStyle::Single => UnderlineStyle::Single,
-            GhosttyUnderlineStyle::Double => UnderlineStyle::Double,
-            GhosttyUnderlineStyle::Curly => UnderlineStyle::Curly,
-            GhosttyUnderlineStyle::Dotted => UnderlineStyle::Dotted,
-            GhosttyUnderlineStyle::Dashed => UnderlineStyle::Dashed,
-        }
-    }
-
-    const fn map_attrs_from_ghostty(a: GhosttyCellAttrs) -> CellAttrs {
-        CellAttrs {
-            fg: match a.fg {
-                Some(c) => Some(map_color_from_ghostty(c)),
-                None => None,
-            },
-            bg: match a.bg {
-                Some(c) => Some(map_color_from_ghostty(c)),
-                None => None,
-            },
-            underline_color: match a.underline_color {
-                Some(c) => Some(map_color_from_ghostty(c)),
-                None => None,
-            },
-            underline: map_underline_from_ghostty(a.underline),
-            bold: a.bold,
-            dim: a.dim,
-            italic: a.italic,
-            strikethrough: a.strikethrough,
-            hidden: a.hidden,
-            inverse: a.inverse,
-            soft_wrap: a.soft_wrap,
-        }
-    }
-
-    const fn map_cell_view(cell: GhosttyCellView<'_>) -> CellView<'_> {
-        CellView {
-            col: cell.col,
-            width: cell.width,
-            ch: cell.ch,
-            zerowidth: cell.zerowidth,
-            attrs: map_attrs_from_ghostty(cell.attrs),
-            hyperlink_uri: cell.hyperlink_uri,
-        }
-    }
-
-    const fn map_cursor_shape_from_ghostty(s: GhosttyCursorShape) -> CursorShape {
-        match s {
-            GhosttyCursorShape::Block => CursorShape::Block,
-            GhosttyCursorShape::Underline => CursorShape::Underline,
-            GhosttyCursorShape::Beam => CursorShape::Beam,
-            GhosttyCursorShape::HollowBlock => CursorShape::HollowBlock,
-            GhosttyCursorShape::Hidden => CursorShape::Hidden,
-        }
-    }
-
-    fn map_modes_from_ghostty(m: GhosttyTermModes) -> TermModes {
-        let mut out = TermModes::empty();
-        let pairs = [
-            (GhosttyTermModes::APP_CURSOR, TermModes::APP_CURSOR),
-            (GhosttyTermModes::APP_KEYPAD, TermModes::APP_KEYPAD),
-            (GhosttyTermModes::SHOW_CURSOR, TermModes::SHOW_CURSOR),
-            (GhosttyTermModes::ALT_SCREEN, TermModes::ALT_SCREEN),
-            (GhosttyTermModes::BRACKETED_PASTE, TermModes::BRACKETED_PASTE),
-            (GhosttyTermModes::FOCUS_IN_OUT, TermModes::FOCUS_IN_OUT),
-            (
-                GhosttyTermModes::MOUSE_REPORT_CLICK,
-                TermModes::MOUSE_REPORT_CLICK,
-            ),
-            (GhosttyTermModes::MOUSE_DRAG, TermModes::MOUSE_DRAG),
-            (GhosttyTermModes::MOUSE_MOTION, TermModes::MOUSE_MOTION),
-            (GhosttyTermModes::SGR_MOUSE, TermModes::SGR_MOUSE),
-            (
-                GhosttyTermModes::ALTERNATE_SCROLL,
-                TermModes::ALTERNATE_SCROLL,
-            ),
-            (GhosttyTermModes::LINE_WRAP, TermModes::LINE_WRAP),
-            (GhosttyTermModes::ORIGIN, TermModes::ORIGIN),
-            (GhosttyTermModes::INSERT, TermModes::INSERT),
-            (
-                GhosttyTermModes::DISAMBIGUATE_ESC_CODES,
-                TermModes::DISAMBIGUATE_ESC_CODES,
-            ),
-            (
-                GhosttyTermModes::REPORT_EVENT_TYPES,
-                TermModes::REPORT_EVENT_TYPES,
-            ),
-            (
-                GhosttyTermModes::REPORT_ALTERNATE_KEYS,
-                TermModes::REPORT_ALTERNATE_KEYS,
-            ),
-            (
-                GhosttyTermModes::REPORT_ALL_KEYS_AS_ESC,
-                TermModes::REPORT_ALL_KEYS_AS_ESC,
-            ),
-            (
-                GhosttyTermModes::REPORT_ASSOCIATED_TEXT,
-                TermModes::REPORT_ASSOCIATED_TEXT,
-            ),
-            (
-                GhosttyTermModes::SYNCHRONIZED_OUTPUT,
-                TermModes::SYNCHRONIZED_OUTPUT,
-            ),
-            (
-                GhosttyTermModes::GRAPHEME_CLUSTER,
-                TermModes::GRAPHEME_CLUSTER,
-            ),
-        ];
-        for (src, dst) in pairs {
-            if m.contains(src) {
-                out |= dst;
-            }
-        }
-        out
-    }
-
-    fn map_palette_to_ghostty(p: VtPaletteRgb) -> VtPalette {
-        VtPalette {
-            fg: Rgb::new(p.fg.r, p.fg.g, p.fg.b),
-            bg: Rgb::new(p.bg.r, p.bg.g, p.bg.b),
-            cursor: Rgb::new(p.cursor.r, p.cursor.g, p.cursor.b),
-            ansi: std::array::from_fn(|i| Rgb::new(p.ansi[i].r, p.ansi[i].g, p.ansi[i].b)),
-        }
-    }
-
-    fn map_palette_from_ghostty(p: VtPalette) -> VtPaletteRgb {
-        VtPaletteRgb {
-            fg: ColorRgba::rgb(p.fg.r, p.fg.g, p.fg.b),
-            bg: ColorRgba::rgb(p.bg.r, p.bg.g, p.bg.b),
-            cursor: ColorRgba::rgb(p.cursor.r, p.cursor.g, p.cursor.b),
-            ansi: std::array::from_fn(|i| ColorRgba::rgb(p.ansi[i].r, p.ansi[i].g, p.ansi[i].b)),
-        }
-    }
-
-    fn map_feed_mode(mode: FeedMode) -> GhosttyFeedMode {
-        match mode {
-            FeedMode::Live => GhosttyFeedMode::Live,
-            FeedMode::Replay => GhosttyFeedMode::Replay,
-        }
-    }
-
-    fn forward_events(raw: Vec<GhosttyVtEvent>, out: &mut Vec<VtEvent>) {
-        for ev in raw {
-            match ev {
-                GhosttyVtEvent::TitleChanged(t) => out.push(VtEvent::TitleChanged(t)),
-                GhosttyVtEvent::CwdChanged { path, host } => {
-                    out.push(VtEvent::CwdChanged { path, host });
-                }
-                GhosttyVtEvent::Bell => out.push(VtEvent::Bell),
-                GhosttyVtEvent::ClipboardStore(s) => out.push(VtEvent::ClipboardStore(s)),
-                GhosttyVtEvent::PtyWrite(b) => out.push(VtEvent::PtyWrite(b)),
-                GhosttyVtEvent::AgentActivity(sig) => out.push(VtEvent::AgentActivity(sig)),
-                GhosttyVtEvent::ProgramStatus(status) => out.push(VtEvent::ProgramStatus(status)),
-                GhosttyVtEvent::ProgressReport(report) => out.push(VtEvent::ProgressReport(report)),
-                GhosttyVtEvent::SessionResume(resume) => out.push(VtEvent::SessionResume(resume)),
-                GhosttyVtEvent::SemanticPrompt(prompt) => out.push(VtEvent::SemanticPrompt(prompt)),
-                GhosttyVtEvent::DesktopNotification(_) | GhosttyVtEvent::ResizeWindow { .. } => {}
-            }
-        }
-    }
-
     struct CachedKittyImage {
         width: u32,
         height: u32,
@@ -1001,12 +551,6 @@ mod ghostty_adapter {
     /// Seam 1 [`TerminalVt`] implementation backed by static `libghostty-vt` v1.1.0.
     pub struct GhosttyVt {
         inner: GhosttyTerminal,
-        render_state: GhosttyRenderState,
-        render_state_dirty: bool,
-        render_state_synced_gen: Option<u64>,
-        synced_cursor_shape: Option<CursorShape>,
-        last_damage_generation: Option<u64>,
-        force_full_damage: bool,
         cell_width_px: u32,
         cell_height_px: u32,
         cell_size_changed: bool,
@@ -1057,24 +601,18 @@ mod ghostty_adapter {
             if let Err(err) = inner.set_kitty_graphics_storage_limit(MAX_KITTY_STORAGE_BYTES) {
                 eprintln!("owo-mux: set_kitty_graphics_storage_limit failed: {err}");
             }
-            let render_state = GhosttyRenderState::new().map_err(map_vt_error)?;
             // Enable Mode 2027 grapheme clustering and ?1007h alternate scroll by default without
             // emitting side-effect events.
             let mut discarded = Vec::new();
             inner.feed_bytes_at(
                 b"\x1b[?2027h\x1b[?1007h",
-                GhosttyFeedMode::Replay,
+                FeedMode::Replay,
                 0,
                 &mut discarded,
             );
-            let mut vt = Self {
+            inner.sync_render_state();
+            Ok(Self {
                 inner,
-                render_state,
-                render_state_dirty: false,
-                render_state_synced_gen: None,
-                synced_cursor_shape: None,
-                last_damage_generation: None,
-                force_full_damage: true,
                 cell_width_px: DEFAULT_CELL_WIDTH_PX,
                 cell_height_px: DEFAULT_CELL_HEIGHT_PX,
                 cell_size_changed: false,
@@ -1085,9 +623,7 @@ mod ghostty_adapter {
                 kitty_placements: Vec::new(),
                 sync_gate: SyncFrameGate::new(),
                 started_at: Instant::now(),
-            };
-            vt.sync_render_state();
-            Ok(vt)
+            })
         }
 
         /// Returns remaining milliseconds until an active `?2026h` synchronized update expires
@@ -1113,10 +649,8 @@ mod ghostty_adapter {
             self.inner
                 .set_scrollback_max_bytes(max_bytes.min(MAX_VIEWER_SCROLLBACK_BYTES))
                 .map_err(map_vt_error)?;
-            if !self.inner.is_synchronized_update_active() {
-                self.render_state_synced_gen = None;
-                self.sync_render_state();
-            }
+            self.inner.invalidate_render_state();
+            self.inner.sync_render_state();
             Ok(())
         }
 
@@ -1124,28 +658,9 @@ mod ghostty_adapter {
             u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
         }
 
-        /// Refreshes `self.render_state` from `self.inner` while respecting DEC 2026 sync holds
-        /// and preserving accumulated per-row dirty flags until [`TerminalVt::take_damage`].
-        fn sync_render_state(&mut self) {
-            if self.inner.is_synchronized_update_active() {
-                return;
-            }
-            let cur_gen = self.inner.generation();
-            if self.render_state_synced_gen == Some(cur_gen) {
-                return;
-            }
-            if self.render_state.update(&mut self.inner).is_ok() {
-                self.render_state_dirty = true;
-                self.render_state_synced_gen = Some(cur_gen);
-                if let Ok(cur) = self.render_state.cursor() {
-                    self.synced_cursor_shape = Some(map_cursor_shape_from_ghostty(cur.shape));
-                }
-            }
-        }
-
         fn sync_kitty_placements(&mut self) {
-            self.sync_render_state();
-            if self.sync_gate.is_active() || self.inner.is_synchronized_update_active() {
+            let synced = self.inner.sync_render_state();
+            if !synced || self.sync_gate.is_active() {
                 return;
             }
             let storage_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
@@ -1156,10 +671,7 @@ mod ghostty_adapter {
             {
                 return;
             }
-            if self.render_state_synced_gen != Some(self.inner.generation()) {
-                return;
-            }
-            let placements_gen = self.render_state.image_placements_generation();
+            let placements_gen = self.inner.render_state().image_placements_generation();
             if placements_gen == self.last_placements_gen
                 && storage_gen == self.last_kitty_storage_gen
                 && !self.cell_size_changed
@@ -1167,7 +679,7 @@ mod ghostty_adapter {
                 return;
             }
 
-            let raw_placements = self.render_state.image_placements().unwrap_or_default();
+            let raw_placements = self.inner.render_state().image_placements().unwrap_or_default();
             let mut next_placements = Vec::with_capacity(raw_placements.len());
             if let Some(kg) = self.inner.kitty_graphics() {
                 // Evict cached RGBA buffers for images deleted or replaced in Ghostty storage.
@@ -1207,7 +719,7 @@ mod ghostty_adapter {
                             image_id: p.image_id,
                             image_generation: p.image_generation,
                             placement_id: p.placement_id,
-                            layer: map_image_layer(p.layer),
+                            layer: p.layer,
                             z_index: p.z_index,
                             viewport_col: p.viewport_col,
                             viewport_row: p.viewport_row,
@@ -1236,17 +748,16 @@ mod ghostty_adapter {
             self.cell_size_changed = false;
             if next_placements != self.kitty_placements {
                 self.kitty_placements = next_placements;
-                self.force_full_damage = true;
+                self.inner.mark_full_damage();
                 self.kitty_generation_bump = self.kitty_generation_bump.saturating_add(1);
             }
         }
 
         fn feed_inner(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
-            let mut raw = Vec::new();
             let now = self.now_ms();
-            self.inner
-                .feed_bytes_at(data, map_feed_mode(mode), now, &mut raw);
-            forward_events(raw, out_events);
+            let start = out_events.len();
+            self.inner.feed_bytes_at(data, mode, now, out_events);
+            strip_unhandled_events(out_events, start);
             self.sync_kitty_placements();
         }
 
@@ -1306,7 +817,6 @@ mod ghostty_adapter {
             self.inner
                 .resize_with_cell_px(cols, rows, self.cell_width_px, self.cell_height_px)
                 .map_err(map_vt_error)?;
-            self.force_full_damage = true;
             self.sync_kitty_placements();
             Ok(())
         }
@@ -1333,9 +843,9 @@ mod ghostty_adapter {
 
             let _ = self.flush_expired_sync_update(out_events);
             if data.is_empty() {
-                let mut raw = Vec::new();
-                self.inner.drain_pending_events(&mut raw);
-                forward_events(raw, out_events);
+                let start = out_events.len();
+                self.inner.drain_pending_events(out_events);
+                strip_unhandled_events(out_events, start);
                 return;
             }
 
@@ -1396,7 +906,7 @@ mod ghostty_adapter {
         }
 
         fn modes(&self) -> TermModes {
-            let mut m = map_modes_from_ghostty(self.inner.modes());
+            let mut m = self.inner.modes();
             if self.sync_gate.is_active() {
                 m |= TermModes::SYNCHRONIZED_OUTPUT;
             }
@@ -1404,18 +914,7 @@ mod ghostty_adapter {
         }
 
         fn cursor(&self) -> CursorState {
-            let c = self.inner.cursor();
-            let shape = self
-                .synced_cursor_shape
-                .unwrap_or_else(|| map_cursor_shape_from_ghostty(c.shape));
-            CursorState {
-                row: c.row,
-                col: c.col,
-                shape,
-                visible: c.visible && shape != CursorShape::Hidden,
-                wide: c.wide,
-                blinking: c.blinking,
-            }
+            self.inner.cursor()
         }
 
         fn scroll_offset(&self) -> usize {
@@ -1454,7 +953,6 @@ mod ghostty_adapter {
             if let Err(err) = self.inner.clear_screen_and_scrollback() {
                 eprintln!("owo-mux: clear_screen_and_scrollback failed: {err}");
             }
-            self.force_full_damage = true;
             self.sync_kitty_placements();
         }
 
@@ -1472,9 +970,9 @@ mod ghostty_adapter {
                 .inner
                 .flush_expired_sync_update(now, DEFAULT_SYNC_UPDATE_TIMEOUT_MS)
             {
-                let mut raw = Vec::new();
-                self.inner.drain_pending_events(&mut raw);
-                forward_events(raw, out_events);
+                let start = out_events.len();
+                self.inner.drain_pending_events(out_events);
+                strip_unhandled_events(out_events, start);
                 self.sync_kitty_placements();
                 return true;
             }
@@ -1490,24 +988,23 @@ mod ghostty_adapter {
             }
             if self.inner.is_synchronized_update_active() {
                 self.inner.force_flush_sync_update();
-                let mut raw = Vec::new();
-                self.inner.drain_pending_events(&mut raw);
-                forward_events(raw, out_events);
+                let start = out_events.len();
+                self.inner.drain_pending_events(out_events);
+                strip_unhandled_events(out_events, start);
                 self.sync_kitty_placements();
             }
         }
 
         fn set_palette(&mut self, palette: VtPaletteRgb) {
-            if let Err(err) = self.inner.set_palette(map_palette_to_ghostty(palette)) {
+            if let Err(err) = self.inner.set_palette(palette) {
                 eprintln!("owo-mux: set_palette failed: {err}");
             } else {
-                self.force_full_damage = true;
-                self.sync_render_state();
+                self.inner.sync_render_state();
             }
         }
 
         fn palette(&self) -> VtPaletteRgb {
-            map_palette_from_ghostty(self.inner.palette())
+            self.inner.palette()
         }
 
         fn title(&self) -> Option<&str> {
@@ -1546,66 +1043,42 @@ mod ghostty_adapter {
             if self.is_synchronized_update_active() {
                 return VtDamage::Partial(Vec::new());
             }
-            if !self.render_state_dirty
-                && !self.force_full_damage
-                && self.last_damage_generation == Some(self.generation())
-            {
-                return VtDamage::Partial(Vec::new());
-            }
-            self.sync_render_state();
-            let update_ok = self.render_state_synced_gen == Some(self.inner.generation());
-            let damage = if self.force_full_damage || !update_ok {
-                self.force_full_damage = false;
-                VtDamage::Full
-            } else {
-                map_damage(
-                    self.render_state
-                        .collect_damage()
-                        .unwrap_or(GhosttyVtDamage::Full),
-                )
-            };
-            let _ = self.render_state.clean();
-            self.render_state_dirty = false;
-            self.last_damage_generation = Some(self.generation());
-            damage
+            self.inner.take_damage()
         }
 
         fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
             let inner_sync_hold = self.inner.is_synchronized_update_active();
+            let rs = self.inner.render_state();
             if inner_sync_hold
-                && self.render_state_synced_gen.is_some()
-                && self.render_state.cols() == self.inner.cols()
-                && self.render_state.rows() == self.inner.rows()
-                && self
-                    .render_state
-                    .visit_visible_row(vis_row, None, &mut |cell| f(map_cell_view(cell)))
-                    .is_ok()
+                && self.inner.render_state_synced_generation().is_some()
+                && rs.cols() == self.inner.cols()
+                && rs.rows() == self.inner.rows()
+                && rs.visit_visible_row(vis_row, None, f).is_ok()
             {
                 return;
             }
-            self.inner
-                .visit_visible_row(vis_row, &mut |cell| f(map_cell_view(cell)));
+            self.inner.visit_visible_row(vis_row, f);
         }
 
         fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
             let inner_sync_hold = self.inner.is_synchronized_update_active();
+            let rs = self.inner.render_state();
             let use_render_state = if inner_sync_hold {
-                self.render_state_synced_gen.is_some()
-                    && self.render_state.cols() == self.inner.cols()
-                    && self.render_state.rows() == self.inner.rows()
+                self.inner.render_state_synced_generation().is_some()
+                    && rs.cols() == self.inner.cols()
+                    && rs.rows() == self.inner.rows()
             } else {
-                self.render_state_synced_gen == Some(self.inner.generation())
+                self.inner.render_state_synced_generation() == Some(self.inner.generation())
             };
             let mut last_row_emitted: Option<usize> = None;
             if use_render_state {
                 // During an inner-only DEC 2026 hold, skip live terminal hyperlink lookups so
                 // uncommitted post-BSU links never mix into the frozen pre-BSU render state.
                 let link_term = (!inner_sync_hold).then_some(&self.inner);
-                if self
-                    .render_state
+                if rs
                     .visit_visible_rows(link_term, &mut |vis_row, cell| {
                         last_row_emitted = Some(vis_row);
-                        f(vis_row, map_cell_view(cell));
+                        f(vis_row, cell);
                     })
                     .is_ok()
                 {
@@ -1616,13 +1089,12 @@ mod ghostty_adapter {
                 if last_row_emitted.is_some_and(|emitted| vis_row <= emitted) {
                     return;
                 }
-                f(vis_row, map_cell_view(cell));
+                f(vis_row, cell);
             });
         }
 
         fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool {
-            self.inner
-                .visit_abs_row(abs_row, &mut |cell| f(map_cell_view(cell)))
+            self.inner.visit_abs_row(abs_row, f)
         }
 
         fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize> {
@@ -1634,9 +1106,7 @@ mod ghostty_adapter {
         }
 
         fn hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<HyperlinkTarget> {
-            self.inner
-                .hyperlink_at_abs(abs_row, col)
-                .map(|h| HyperlinkTarget { id: h.id, uri: h.uri })
+            self.inner.hyperlink_at_abs(abs_row, col)
         }
 
         fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String> {
@@ -1729,13 +1199,7 @@ mod ghostty_adapter {
         }
 
         fn row_semantic_prompt_at_abs(&self, abs_row: usize) -> RowSemanticPrompt {
-            match self.inner.row_semantic_prompt_at_abs(abs_row) {
-                GhosttyRowSemanticPrompt::None => RowSemanticPrompt::None,
-                GhosttyRowSemanticPrompt::Prompt => RowSemanticPrompt::Prompt,
-                GhosttyRowSemanticPrompt::PromptContinuation => {
-                    RowSemanticPrompt::PromptContinuation
-                }
-            }
+            self.inner.row_semantic_prompt_at_abs(abs_row)
         }
 
         fn scroll_prompts(&mut self, delta: isize) {
@@ -1800,7 +1264,6 @@ mod ghostty_adapter {
             self.cell_width_px = w;
             self.cell_height_px = h;
             self.cell_size_changed = true;
-            self.force_full_damage = true;
             if let Err(err) =
                 self.inner
                     .resize_with_cell_px(self.inner.cols(), self.inner.rows(), w, h)
@@ -1816,9 +1279,7 @@ mod ghostty_adapter {
             let post_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
             // Also sync when `next_ms` is `None` if a finite-loop animation just stepped onto its final frame.
             if next_ms.is_some() || post_gen != prev_gen {
-                if !self.inner.is_synchronized_update_active() {
-                    self.render_state_synced_gen = None;
-                }
+                self.inner.invalidate_render_state();
                 self.sync_kitty_placements();
             }
             next_ms

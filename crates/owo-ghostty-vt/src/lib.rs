@@ -3,9 +3,8 @@
 //! Architecture & safety guarantees:
 //! - **Zone B1 zero-network:** zero HTTP/network crates, zero standard-library networking, zero
 //!   network calls in `build.rs`, zero `-lc++` dynamic linkage.
-//! - **No Cargo cycle with `owo-mux`:** standalone crate whose public types align 1:1 with
-//!   `crates/owo-mux/src/terminal_vt.rs` (Seam 1) so Wave 3 (`#351`) implements `TerminalVt`
-//!   in a thin adapter.
+//! - **No Cargo cycle with `owo-mux`:** standalone crate whose public VT types are re-exported
+//!   directly by `crates/owo-mux/src/terminal_vt.rs` (Seam 1).
 //! - **Memory & lifetime safety:** all `unsafe` C FFI is encapsulated behind `Send + !Sync`
 //!   owned handles (`GhosttyTerminal`, `GhosttyRenderState`) and `!Send + !Sync` lifetime-checked
 //!   views/encoders (`RowIterator<'a>`, `CellIterator<'a>`, `Selection<'a>`, `TerminalSearch<'a>`,
@@ -286,7 +285,7 @@ impl Default for VtPalette {
     }
 }
 
-/// Terminal mode bitflags aligned 1:1 with `crates/owo-mux/src/terminal_vt.rs::TermModes`.
+/// Terminal mode bitflags re-exported by `crates/owo-mux/src/terminal_vt.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TermModes(u32);
 
@@ -360,7 +359,7 @@ impl BitOrAssign for TermModes {
     }
 }
 
-/// DECSCUSR cursor shape aligned with Seam 1.
+/// DECSCUSR cursor shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CursorShape {
     #[default]
@@ -371,7 +370,7 @@ pub enum CursorShape {
     Hidden,
 }
 
-/// Cursor snapshot aligned with Seam 1.
+/// Cursor snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorState {
     pub row: u16,
@@ -382,7 +381,7 @@ pub struct CursorState {
     pub blinking: bool,
 }
 
-/// SGR underline style (`CSI 4:0..=5 m`) aligned with Seam 1.
+/// SGR underline style (`CSI 4:0..=5 m`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UnderlineStyle {
     #[default]
@@ -401,7 +400,7 @@ impl UnderlineStyle {
     }
 }
 
-/// Visual SGR attributes for a terminal cell, aligned with Seam 1.
+/// Visual SGR attributes for a terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CellAttrs {
     pub fg: Option<VtColor>,

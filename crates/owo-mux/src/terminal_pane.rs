@@ -25,12 +25,12 @@ pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, Terminal
 use crate::terminal_surface::{OwOMetalSurface, TerminalSurface, TERM_PAD_X, TERM_PAD_Y};
 pub use crate::terminal_vt::{
     parse_osc7_cwd, validate_hyperlink_uri, ProgramStatus, ProgramStatusKind, ProgramStatusState,
-    ProgressReport, ProgressState, SemanticPromptEvent, SemanticPromptKind, SessionResume,
+    ProgressReport, ProgressState, Rgb, SemanticPromptEvent, SemanticPromptKind, SessionResume,
     TerminalColor, TerminalError, MAX_VIEWER_SCROLLBACK_BYTES,
 };
 use crate::terminal_vt::{
-    CellView, CursorShape, CursorState, FeedMode, TermModes, TerminalVt, UnderlineStyle, VtDamage,
-    VtEvent, VtPaletteRgb,
+    vt_palette_from_theme, CellView, CursorShape, CursorState, FeedMode, TermModes, TerminalVt,
+    UnderlineStyle, VtDamage, VtEvent,
 };
 use crate::DisplayMode;
 
@@ -602,13 +602,13 @@ impl Vt100Screen {
         (cur.row, cur.col)
     }
 
-    /// Full OwO-owned cursor snapshot (position, shape, visibility, wide-cell span).
+    /// Full cursor snapshot (position, shape, visibility, wide-cell span).
     #[must_use]
     pub fn cursor_state(&self) -> CursorState {
         self.surface.vt_ref().cursor()
     }
 
-    /// Active OwO-owned terminal mode bitflags (`APP_CURSOR`, `ALT_SCREEN`, `KITTY_KEYBOARD_PROTOCOL`,
+    /// Active terminal mode bitflags (`APP_CURSOR`, `ALT_SCREEN`, `KITTY_KEYBOARD_PROTOCOL`,
     /// `FOCUS_IN_OUT`, `MOUSE_MODE`, `SGR_MOUSE`, `BRACKETED_PASTE`, etc.).
     #[must_use]
     pub fn term_mode(&self) -> TermModes {
@@ -625,7 +625,7 @@ impl Vt100Screen {
     pub fn set_theme_colors(&mut self, theme: &ResolvedTheme) {
         self.surface
             .vt_mut()
-            .set_palette(VtPaletteRgb::from_theme(theme));
+            .set_palette(vt_palette_from_theme(theme));
     }
 
     /// Returns `true` while a `?2026h` synchronized update frame is actively buffered.
@@ -1050,7 +1050,9 @@ impl Vt100Screen {
                 VtEvent::Bell
                 | VtEvent::AgentActivity(_)
                 | VtEvent::ProgressReport(_)
-                | VtEvent::SessionResume(_) => {}
+                | VtEvent::SessionResume(_)
+                | VtEvent::DesktopNotification(_)
+                | VtEvent::ResizeWindow { .. } => {}
             }
         }
     }
