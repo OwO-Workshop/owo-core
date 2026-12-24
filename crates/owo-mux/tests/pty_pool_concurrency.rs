@@ -614,7 +614,7 @@ fn mux_runtime_isolates_hidden_control_bytes_and_preserves_overflowed_osc_metada
     );
 
     // Overflow MAX_SLOT_EVENTS (4096) after OSC 2 title + OSC 7 CWD on hidden tab:
-    // sync_metadata() fallback must STILL propagate title & CWD onto left_rail!
+    // VtMetaCache sync fallback must STILL propagate title & CWD onto left_rail!
     let mut flood = Vec::with_capacity(5_100);
     flood.extend_from_slice(b"\x1b]2;overflow-survived-title\x07\x1b]7;file://localhost/tmp\x07");
     flood.resize(flood.len() + 5_000, 0x07);

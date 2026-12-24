@@ -206,25 +206,11 @@ impl SessionSlot {
         let arena = {
             let vt = lock_unpoisoned(&self.vt);
             let mut arena = CellSnapshotArena::with_capacity(usize::from(vt.cols()));
-            vt.visit_visible_row(vis_row, &mut |cell| arena.push(vis_row, cell));
+            vt.visit_visible_row(vis_row, &mut |cell| arena.push(cell));
             arena
         };
         for cell in &arena.cells {
             f(arena.view(cell));
-        }
-    }
-
-    /// Snapshots all visible rows under the VT mutex and invokes `f` after unlocking.
-    pub fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
-        let arena = {
-            let vt = lock_unpoisoned(&self.vt);
-            let cap = usize::from(vt.rows()).saturating_mul(usize::from(vt.cols()));
-            let mut arena = CellSnapshotArena::with_capacity(cap);
-            vt.visit_visible_rows(&mut |row, cell| arena.push(row, cell));
-            arena
-        };
-        for cell in &arena.cells {
-            f(cell.row, arena.view(cell));
         }
     }
 
@@ -233,7 +219,7 @@ impl SessionSlot {
         let (found, arena) = {
             let vt = lock_unpoisoned(&self.vt);
             let mut arena = CellSnapshotArena::with_capacity(usize::from(vt.cols()));
-            let ok = vt.visit_abs_row(abs_row, &mut |cell| arena.push(abs_row, cell));
+            let ok = vt.visit_abs_row(abs_row, &mut |cell| arena.push(cell));
             (ok, arena)
         };
         if found {
@@ -372,7 +358,6 @@ impl SessionSlot {
 }
 
 struct CompactCell {
-    row: usize,
     col: u16,
     ch: char,
     width: u8,
@@ -400,7 +385,7 @@ impl CellSnapshotArena {
         }
     }
 
-    fn push(&mut self, row: usize, cell: CellView<'_>) {
+    fn push(&mut self, cell: CellView<'_>) {
         let zw_start = self.zerowidth.len() as u32;
         let zw_len = u16::try_from(cell.zerowidth.len()).unwrap_or(u16::MAX);
         if zw_len > 0 {
@@ -428,7 +413,6 @@ impl CellSnapshotArena {
             }
         };
         self.cells.push(CompactCell {
-            row,
             col: cell.col,
             ch: cell.ch,
             width: cell.width,
@@ -1426,13 +1410,6 @@ mod tests {
             }
         });
         assert!(saw_uri);
-        let mut saw_rows = false;
-        slot.visit_visible_rows(&mut |row, cell| {
-            if row == 0 && cell.col == 0 {
-                saw_rows |= slot.with_vt(GhosttyVt::cols) == 40;
-            }
-        });
-        assert!(saw_rows);
         let abs0 = slot.with_vt(|vt| vt.visible_row_to_abs(0)).unwrap_or(0);
         let mut saw_abs = false;
         assert!(slot.visit_abs_row(abs0, &mut |cell| {

@@ -469,57 +469,11 @@ impl TerminalSelection {
     }
 }
 
-/// Summary of borrowed metadata fields that changed during [`VtMetaCache::sync_from_vt`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct VtMetaChanges {
-    title_or_status_changed: bool,
-    cwd_changed: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-struct VtMetaCache {
-    title: Option<String>,
-    cwd: Option<String>,
-    cwd_host: String,
-    last_program_status: Option<ProgramStatus>,
-    last_session_resume: Option<SessionResume>,
-}
-
-impl VtMetaCache {
-    fn sync_from_vt(&mut self, vt: &GhosttyVt) -> VtMetaChanges {
-        let mut changes = VtMetaChanges::default();
-        let next_title = vt.title();
-        if self.title.as_deref() != next_title {
-            self.title = next_title.map(str::to_owned);
-            changes.title_or_status_changed = true;
-        }
-        let next_cwd = vt.cwd();
-        let next_host = vt.cwd_host();
-        if self.cwd.as_deref() != next_cwd || self.cwd_host != next_host {
-            self.cwd = next_cwd.map(str::to_owned);
-            self.cwd_host.clear();
-            self.cwd_host.push_str(next_host);
-            changes.cwd_changed = self.cwd.is_some();
-        }
-        let next_ps = vt.last_program_status();
-        if self.last_program_status.as_ref() != next_ps {
-            self.last_program_status = next_ps.cloned();
-            changes.title_or_status_changed = true;
-        }
-        let next_resume = vt.last_session_resume();
-        if self.last_session_resume.as_ref() != next_resume {
-            self.last_session_resume = next_resume.cloned();
-        }
-        changes
-    }
-}
-
 /// Terminal screen buffer facade backed by a Seam 2 [`OwOMetalSurface`],
 /// reading visible cells and scrollback on demand directly from the shared VT grid.
 #[derive(Debug)]
 pub struct Vt100Screen {
     surface: OwOMetalSurface,
-    meta: VtMetaCache,
     pending_pty_writes: VecDeque<u8>,
     pending_clipboard_store: Option<String>,
     pending_cwd_change: Option<(String, String)>,
@@ -529,14 +483,8 @@ pub struct Vt100Screen {
 
 impl Vt100Screen {
     fn from_vt(vt: GhosttyVt) -> Self {
-        let surface = OwOMetalSurface::new(vt);
-        let mut meta = VtMetaCache::default();
-        surface.with_vt(|vt| {
-            let _ = meta.sync_from_vt(vt);
-        });
         Self {
-            surface,
-            meta,
+            surface: OwOMetalSurface::new(vt),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
             pending_cwd_change: None,
@@ -554,11 +502,6 @@ impl Vt100Screen {
     /// Creates a blank VT100 screen grid (`cols >= 1`, `rows >= 1`).
     pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
         Ok(Self::from_vt(GhosttyVt::new(cols, rows)?))
-    }
-
-    fn sync_meta(&mut self) -> VtMetaChanges {
-        let meta = &mut self.meta;
-        self.surface.with_vt(|vt| meta.sync_from_vt(vt))
     }
 
     /// Borrows the Seam 2 [`OwOMetalSurface`] owning viewport interaction state.
@@ -591,17 +534,16 @@ impl Vt100Screen {
         if !events.is_empty() {
             self.apply_vt_events(events);
         }
-        let changes = self.sync_meta();
+        let changes = self.surface.reconcile_external_vt_mutation();
         if changes.title_or_status_changed {
             self.title_signal_dirty = true;
         }
         if changes.cwd_changed && self.pending_cwd_change.is_none() {
-            if let Some(cwd) = self.meta.cwd.clone() {
-                let host = self.meta.cwd_host.clone();
+            if let Some(cwd) = self.surface.cwd().map(str::to_owned) {
+                let host = self.surface.cwd_host().to_owned();
                 self.pending_cwd_change = Some((cwd, host));
             }
         }
-        self.surface.reconcile_external_vt_mutation();
     }
 
     #[must_use]
@@ -618,7 +560,7 @@ impl Vt100Screen {
     /// Returns the latest structured Rex `OSC 7501` / `OSC 21337` program status report, if active.
     #[must_use]
     pub fn last_program_status(&self) -> Option<&ProgramStatus> {
-        self.meta.last_program_status.as_ref()
+        self.surface.last_program_status()
     }
 
     /// Returns the latest `OSC 9;4` terminal progress report, if active.
@@ -630,7 +572,7 @@ impl Vt100Screen {
     /// Returns the latest validated `OSC 7577` session resume metadata, if active.
     #[must_use]
     pub fn last_session_resume(&self) -> Option<&SessionResume> {
-        self.meta.last_session_resume.as_ref()
+        self.surface.last_session_resume()
     }
 
     #[must_use]
@@ -692,7 +634,6 @@ impl Vt100Screen {
         let mut events = Vec::new();
         let flushed = self.surface.flush_expired_sync_update(&mut events);
         if flushed {
-            let _ = self.sync_meta();
             self.apply_vt_events(events);
         }
         flushed
@@ -702,7 +643,6 @@ impl Vt100Screen {
     pub fn force_flush_sync_update(&mut self) {
         let mut events = Vec::new();
         self.surface.force_flush_sync_update(&mut events);
-        let _ = self.sync_meta();
         self.apply_vt_events(events);
     }
 
@@ -774,17 +714,17 @@ impl Vt100Screen {
 
     #[must_use]
     pub fn title(&self) -> Option<&str> {
-        self.meta.title.as_deref()
+        self.surface.title()
     }
 
     pub(crate) fn cwd_host(&self) -> &str {
-        &self.meta.cwd_host
+        self.surface.cwd_host()
     }
 
     /// Current working directory reported via `OSC 7;file://host/path`.
     #[must_use]
     pub fn cwd(&self) -> Option<&str> {
-        self.meta.cwd.as_deref()
+        self.surface.cwd()
     }
 
     /// Returns the validated OSC-8 hyperlink URI attached to active grid cell `(row, col)`.
@@ -898,15 +838,11 @@ impl Vt100Screen {
         col_0: u16,
         row_0: u16,
     ) -> Option<Vec<u8>> {
+        let (cols, rows, modes) = self
+            .surface
+            .with_vt(|vt| (vt.cols(), vt.rows(), vt.modes()));
         crate::terminal_input::encode_mouse_event(
-            button,
-            action,
-            mods,
-            col_0,
-            row_0,
-            self.cols(),
-            self.rows(),
-            self.term_mode(),
+            button, action, mods, col_0, row_0, cols, rows, modes,
         )
     }
 
@@ -986,20 +922,17 @@ impl Vt100Screen {
     /// Scrolls the viewport up (`delta > 0`) into scrollback or down (`delta < 0`) toward live bottom.
     pub fn scroll_lines(&mut self, delta: isize) {
         self.surface.with_vt_mut(|vt| vt.scroll_lines(delta));
-        let _ = self.sync_meta();
     }
 
     /// Pins the terminal viewport back to the live bottom (`scroll_offset = 0`).
     pub fn scroll_to_bottom(&mut self) {
         self.surface.with_vt_mut(GhosttyVt::scroll_to_bottom);
-        let _ = self.sync_meta();
     }
 
     /// Clears visible grid contents, saved scrollback history, and selection on the primary
     /// screen, resetting DECSTBM and cursor to `(0, 0)`. No-op while alternate screen is active.
     pub fn clear_scrollback(&mut self) {
         self.surface.clear_scrollback();
-        let _ = self.sync_meta();
     }
 
     /// Materializes visible row `row_idx` (`0..self.rows()`) on demand via `GhosttyVt::visit_visible_row`.
@@ -1048,9 +981,7 @@ impl Vt100Screen {
 
     /// Resizes the VT100 grid with full reflow and scrollback preservation.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-        self.surface.resize(cols, rows)?;
-        let _ = self.sync_meta();
-        Ok(())
+        self.surface.resize(cols, rows)
     }
 
     /// Feeds raw VT100/UTF-8 bytes from a PTY `socketpair` into the VT engine.
@@ -1068,7 +999,6 @@ impl Vt100Screen {
     fn feed_bytes_with_mode(&mut self, data: &[u8], mode: FeedMode) {
         let mut events = Vec::new();
         self.surface.feed_bytes(data, mode, &mut events);
-        let _ = self.sync_meta();
         self.apply_vt_events(events);
     }
 
@@ -3155,6 +3085,50 @@ mod tests {
             Some("Recovered Title")
         );
         assert!(!replay_screen.has_pending_pty_writes());
+        Ok(())
+    }
+
+    #[test]
+    fn surface_mut_mutations_keep_vt100_screen_cached_metadata_coherent() -> Result<(), TerminalError>
+    {
+        let mut screen = Vt100Screen::new(80, 24)?;
+        let mut events = Vec::new();
+        screen.surface_mut().feed_bytes(
+            b"\x1b]2;via-surface-mut\x07\x1b]7;file://localhost/tmp/s529\x07\
+              \x1b]7501;state=working:app=claude:title=U29tZSBXb3Jr\x07\
+              \x1b]7577;app=claude:session_id=s529\x07",
+            FeedMode::Live,
+            &mut events,
+        );
+        assert_eq!(screen.title(), Some("via-surface-mut"));
+        assert_eq!(screen.cwd(), Some("/tmp/s529"));
+        assert_eq!(screen.cwd_host(), "localhost");
+        assert_eq!(screen.active_program_title(), Some("Some Work"));
+        assert_eq!(
+            screen
+                .last_session_resume()
+                .and_then(|r| r.session_id.as_deref()),
+            Some("s529")
+        );
+
+        // Buffered DEC 2026 title update flushed through `surface_mut().force_flush_sync_update()`
+        // and `surface_mut().clear_scrollback()` also refresh cached metadata coherently.
+        screen.surface_mut().feed_bytes(
+            b"\x1b[?2026h\x1b]2;buffered-title\x07",
+            FeedMode::Live,
+            &mut events,
+        );
+        assert_eq!(screen.title(), Some("via-surface-mut"));
+        screen.surface_mut().force_flush_sync_update(&mut events);
+        assert_eq!(screen.title(), Some("buffered-title"));
+
+        screen.surface_mut().feed_bytes(
+            b"\x1b[?2026h\x1b]2;cleared-flush-title\x07",
+            FeedMode::Live,
+            &mut events,
+        );
+        screen.surface_mut().clear_scrollback();
+        assert_eq!(screen.title(), Some("cleared-flush-title"));
         Ok(())
     }
 }

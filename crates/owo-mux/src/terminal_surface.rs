@@ -29,9 +29,10 @@ use crate::terminal_input::{
 use crate::terminal_link::hovered_link_span_in_vt;
 use crate::terminal_pane::{contrast_on, TerminalSelection};
 use crate::terminal_vt::{
-    resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, PromptJumpDirection,
-    PromptJumpResult, RowSemanticPrompt, TermModes, TerminalError, TerminalImageLayer,
-    TerminalImagePlacement, UnderlineStyle as VtUnderlineStyle, VtDamage, VtEvent,
+    resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, ProgramStatus,
+    PromptJumpDirection, PromptJumpResult, RowSemanticPrompt, SessionResume, TermModes,
+    TerminalError, TerminalImageLayer, TerminalImagePlacement, UnderlineStyle as VtUnderlineStyle,
+    VtDamage, VtEvent,
 };
 
 /// Default monospace terminal font size in logical points (`Variant #16`).
@@ -232,6 +233,51 @@ struct RowDrawCache {
     last_rebuilt_rows: usize,
 }
 
+/// Summary of borrowed metadata fields that changed during [`VtMetaCache::sync_from_vt`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VtMetaChanges {
+    pub title_or_status_changed: bool,
+    pub cwd_changed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VtMetaCache {
+    title: Option<String>,
+    cwd: Option<String>,
+    cwd_host: String,
+    last_program_status: Option<ProgramStatus>,
+    last_session_resume: Option<SessionResume>,
+}
+
+impl VtMetaCache {
+    fn sync_from_vt(&mut self, vt: &GhosttyVt) -> VtMetaChanges {
+        let mut changes = VtMetaChanges::default();
+        let next_title = vt.title();
+        if self.title.as_deref() != next_title {
+            self.title = next_title.map(str::to_owned);
+            changes.title_or_status_changed = true;
+        }
+        let next_cwd = vt.cwd();
+        let next_host = vt.cwd_host();
+        if self.cwd.as_deref() != next_cwd || self.cwd_host != next_host {
+            self.cwd = next_cwd.map(str::to_owned);
+            self.cwd_host.clear();
+            self.cwd_host.push_str(next_host);
+            changes.cwd_changed = self.cwd.is_some();
+        }
+        let next_ps = vt.last_program_status();
+        if self.last_program_status.as_ref() != next_ps {
+            self.last_program_status = next_ps.cloned();
+            changes.title_or_status_changed = true;
+        }
+        let next_resume = vt.last_session_resume();
+        if self.last_session_resume.as_ref() != next_resume {
+            self.last_session_resume = next_resume.cloned();
+        }
+        changes
+    }
+}
+
 #[derive(Debug)]
 struct SurfaceState {
     grid_content_rect: Rect,
@@ -246,6 +292,7 @@ struct SurfaceState {
     search: TerminalSurfaceSearch,
     ime_preedit: Option<String>,
     row_cache: RowDrawCache,
+    meta: VtMetaCache,
     last_known_alt: bool,
     last_known_history: usize,
 }
@@ -335,6 +382,7 @@ impl SurfaceState {
         }
         self.last_known_alt = now_alt;
         self.last_known_history = after_history;
+        let _ = self.meta.sync_from_vt(vt);
 
         // shortcut: rescans open search matches on PTY feed, upgrade to dirty-flag/incremental scan if streaming heavy output with Cmd+F open.
         if self.search.open && !self.search.query.is_empty() {
@@ -493,26 +541,6 @@ impl SurfaceState {
         self.scroll_abs_row_into_view(vt, matched.abs_row);
         Some(matched)
     }
-
-    fn reconcile_external_vt_mutation(&mut self, vt: &mut GhosttyVt) {
-        let now_alt = vt.modes().contains(TermModes::ALT_SCREEN);
-        let after_history = vt.scrollback_len();
-        if self.last_known_alt != now_alt
-            || (!now_alt && after_history == 0 && self.last_known_history > 0)
-        {
-            self.clear_selection_and_anchors();
-            self.hovered_link = None;
-        } else if let Some(sel) = self.selection {
-            // shortcut: clamps selection without eviction shift after shard VT mutation, add evicted-row counter to SessionSlot if selection drifts during 4 MiB cap streaming.
-            self.set_selection_with_mode(vt, sel, self.selection_mode);
-        }
-        self.last_known_alt = now_alt;
-        self.last_known_history = after_history;
-        // shortcut: rescans open search matches on shard sync, upgrade to incremental scan if streaming heavy output with Cmd+F open.
-        if self.search.open && !self.search.query.is_empty() {
-            self.recompute_search_matches(vt, false);
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -540,7 +568,9 @@ impl OwOMetalSurface {
     /// Creates a new surface bound directly to an existing `Arc<SessionSlot>`.
     #[must_use]
     pub fn from_slot(slot: Arc<SessionSlot>) -> Self {
+        let mut meta = VtMetaCache::default();
         let (last_known_alt, last_known_history) = slot.with_vt(|vt| {
+            let _ = meta.sync_from_vt(vt);
             (
                 vt.modes().contains(TermModes::ALT_SCREEN),
                 vt.scrollback_len(),
@@ -561,6 +591,7 @@ impl OwOMetalSurface {
                 search: TerminalSurfaceSearch::default(),
                 ime_preedit: None,
                 row_cache: RowDrawCache::default(),
+                meta,
                 last_known_alt,
                 last_known_history,
             },
@@ -578,9 +609,45 @@ impl OwOMetalSurface {
         self.slot.with_vt(f)
     }
 
-    /// Executes `f` while holding the underlying [`GhosttyVt`] mutex once for mutation.
+    /// Executes `f` while holding the underlying [`GhosttyVt`] mutex once for mutation,
+    /// keeping cached borrowed metadata coherent.
     pub fn with_vt_mut<R>(&mut self, f: impl FnOnce(&mut GhosttyVt) -> R) -> R {
-        self.slot.with_vt_mut(f)
+        let meta = &mut self.state.meta;
+        self.slot.with_vt_mut(|vt| {
+            let res = f(vt);
+            let _ = meta.sync_from_vt(vt);
+            res
+        })
+    }
+
+    /// Cached terminal title (`OSC 0/2`) synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.state.meta.title.as_deref()
+    }
+
+    /// Cached working directory (`OSC 7`) synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn cwd(&self) -> Option<&str> {
+        self.state.meta.cwd.as_deref()
+    }
+
+    /// Cached `OSC 7` hostname synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn cwd_host(&self) -> &str {
+        &self.state.meta.cwd_host
+    }
+
+    /// Cached `OSC 7501` / `OSC 21337` program status report synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn last_program_status(&self) -> Option<&ProgramStatus> {
+        self.state.meta.last_program_status.as_ref()
+    }
+
+    /// Cached `OSC 7577` session resume metadata synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn last_session_resume(&self) -> Option<&SessionResume> {
+        self.state.meta.last_session_resume.as_ref()
     }
 
     /// Number of visible rows rebuilt during the most recent cached render call (`#463`).
@@ -589,12 +656,31 @@ impl OwOMetalSurface {
         self.state.row_cache.last_rebuilt_rows
     }
 
-    /// Reconciles selection, hover, and open search state after an out-of-band VT mutation
-    /// performed on a [`crate::pty_pool::PtyWorkerPool`] shard thread.
-    pub fn reconcile_external_vt_mutation(&mut self) {
+    /// Reconciles cached metadata, selection, hover, and open search state under a single VT lock
+    /// after an out-of-band mutation performed on a [`crate::pty_pool::PtyWorkerPool`] shard thread.
+    pub(crate) fn reconcile_external_vt_mutation(&mut self) -> VtMetaChanges {
         let state = &mut self.state;
-        self.slot
-            .with_vt_mut(|vt| state.reconcile_external_vt_mutation(vt));
+        self.slot.with_vt_mut(|vt| {
+            let changes = state.meta.sync_from_vt(vt);
+            let now_alt = vt.modes().contains(TermModes::ALT_SCREEN);
+            let after_history = vt.scrollback_len();
+            if state.last_known_alt != now_alt
+                || (!now_alt && after_history == 0 && state.last_known_history > 0)
+            {
+                state.clear_selection_and_anchors();
+                state.hovered_link = None;
+            } else if let Some(sel) = state.selection {
+                // shortcut: clamps selection without eviction shift after shard VT mutation, add evicted-row counter to SessionSlot if selection drifts during 4 MiB cap streaming.
+                state.set_selection_with_mode(vt, sel, state.selection_mode);
+            }
+            state.last_known_alt = now_alt;
+            state.last_known_history = after_history;
+            // shortcut: rescans open search matches on shard sync, upgrade to incremental scan if streaming heavy output with Cmd+F open.
+            if state.search.open && !state.search.query.is_empty() {
+                state.recompute_search_matches(vt, false);
+            }
+            changes
+        })
     }
 
     /// Returns the active font-measured physical-pixel-aligned cell metrics for this surface.
@@ -665,9 +751,7 @@ impl OwOMetalSurface {
         })
     }
 
-    /// Feeds VT bytes while preserving selection accuracy across scrollback ring eviction
-    /// and clearing selection cleanly on alternate-screen transitions or history clear.
-    pub fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
+    fn mutate_vt_tracked<R>(&mut self, f: impl FnOnce(&mut GhosttyVt) -> (R, bool, bool)) -> R {
         let state = &mut self.state;
         self.slot.with_vt_mut(|vt| {
             let was_alt = vt.modes().contains(TermModes::ALT_SCREEN);
@@ -675,47 +759,49 @@ impl OwOMetalSurface {
             let eviction_probe = (!was_alt)
                 .then(|| state.capture_selection_eviction_probe(vt))
                 .flatten();
-            let sync_was_active = vt.is_synchronized_update_active();
+            let (res, committed, may_have_scrolled) = f(vt);
+            if committed {
+                state.finish_vt_mutation(
+                    vt,
+                    was_alt,
+                    prev_history,
+                    eviction_probe,
+                    may_have_scrolled,
+                );
+            }
+            res
+        })
+    }
 
+    /// Feeds VT bytes while preserving selection accuracy across scrollback ring eviction
+    /// and clearing selection cleanly on alternate-screen transitions or history clear.
+    pub fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
+        self.mutate_vt_tracked(|vt| {
+            let sync_was_active = vt.is_synchronized_update_active();
             vt.feed_bytes(data, mode, out_events);
             let may_have_scrolled = sync_was_active
                 || data
                     .iter()
                     .any(|&b| matches!(b, b'\n' | 0x0b | 0x0c | b'\x1b'));
-            state.finish_vt_mutation(vt, was_alt, prev_history, eviction_probe, may_have_scrolled);
+            ((), true, may_have_scrolled)
         });
     }
 
     /// Flushes an expired `?2026h` synchronized update while keeping selection, hover, and search
     /// state consistent with the committed mutation.
     pub fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
-        let state = &mut self.state;
-        self.slot.with_vt_mut(|vt| {
-            let was_alt = vt.modes().contains(TermModes::ALT_SCREEN);
-            let prev_history = vt.scrollback_len();
-            let eviction_probe = (!was_alt)
-                .then(|| state.capture_selection_eviction_probe(vt))
-                .flatten();
+        self.mutate_vt_tracked(|vt| {
             let flushed = vt.flush_expired_sync_update(out_events);
-            if flushed {
-                state.finish_vt_mutation(vt, was_alt, prev_history, eviction_probe, true);
-            }
-            flushed
+            (flushed, flushed, true)
         })
     }
 
     /// Immediately flushes any buffered `?2026h` synchronized update while keeping selection, hover,
     /// and search state consistent with the committed mutation.
     pub fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
-        let state = &mut self.state;
-        self.slot.with_vt_mut(|vt| {
-            let was_alt = vt.modes().contains(TermModes::ALT_SCREEN);
-            let prev_history = vt.scrollback_len();
-            let eviction_probe = (!was_alt)
-                .then(|| state.capture_selection_eviction_probe(vt))
-                .flatten();
+        self.mutate_vt_tracked(|vt| {
             vt.force_flush_sync_update(out_events);
-            state.finish_vt_mutation(vt, was_alt, prev_history, eviction_probe, true);
+            ((), true, true)
         });
     }
 
@@ -727,61 +813,11 @@ impl OwOMetalSurface {
         })
     }
 
-    /// Maps a logical viewport point inside `grid_content_rect` to `(abs_row, col)`.
-    #[must_use]
-    pub fn point_to_abs_cell_in_rect(&self, rect: Rect, pt: (f64, f64)) -> Option<(usize, u16)> {
-        self.slot
-            .with_vt(|vt| self.state.point_to_abs_cell(vt, rect, pt))
-    }
-
     /// Returns the exact logical cursor rectangle for an explicit `grid_content_rect`.
     #[must_use]
     pub fn cursor_viewport_rect_in_rect(&self, rect: Rect) -> Option<Rect> {
         self.slot
             .with_vt(|vt| cursor_viewport_rect_for_metrics(vt, rect, self.state.metrics))
-    }
-
-    /// Emits the full terminal surface scene pinned to an explicit `rect` (used by `PtyStreamTerminal`
-    /// without mutating `&self` during render).
-    pub fn append_surface_scene_in_rect(
-        &self,
-        rect: Rect,
-        viewport_focused: bool,
-        theme: &ResolvedTheme,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        self.append_surface_scene_in_rect_with_blink(
-            rect,
-            viewport_focused,
-            true,
-            theme,
-            scene,
-            hit_rects,
-        );
-    }
-
-    /// Emits the full terminal surface scene with deterministic cursor blink phase visibility.
-    pub fn append_surface_scene_in_rect_with_blink(
-        &self,
-        rect: Rect,
-        viewport_focused: bool,
-        cursor_blink_visible: bool,
-        theme: &ResolvedTheme,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        self.append_surface_scene_in_rect_with_options(
-            rect,
-            TerminalRenderOptions {
-                viewport_focused,
-                cursor_blink_visible,
-                empty_placeholder: None,
-            },
-            theme,
-            scene,
-            hit_rects,
-        );
     }
 
     /// Emits the full terminal surface scene with explicit focus, blink, and empty-status options.
@@ -1487,6 +1523,7 @@ impl OwOMetalSurface {
                 return;
             }
             vt.clear_scrollback();
+            let _ = state.meta.sync_from_vt(vt);
             state.last_known_history = 0;
             state.clear_selection_and_anchors();
             state.hovered_link = None;
@@ -1504,9 +1541,13 @@ impl OwOMetalSurface {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        self.append_surface_scene_in_rect(
+        self.append_surface_scene_in_rect_with_options(
             self.state.grid_content_rect,
-            viewport_focused,
+            TerminalRenderOptions {
+                viewport_focused,
+                cursor_blink_visible: true,
+                empty_placeholder: None,
+            },
             theme,
             scene,
             hit_rects,
@@ -1601,13 +1642,6 @@ pub fn point_to_grid_cell_with_metrics(
     Some((vis_row, col))
 }
 
-/// Maps a logical viewport point inside `grid_content_rect` to clamped 0-based visible `(row, col)`
-/// using default `13pt` `0xProto` metrics.
-#[must_use]
-pub fn point_to_grid_cell(rect: Rect, cols: u16, rows: u16, pt: (f64, f64)) -> Option<(u16, u16)> {
-    point_to_grid_cell_with_metrics(rect, cols, rows, pt, TerminalCellMetrics::default())
-}
-
 fn point_strictly_inside_grid(rect: Rect, pt: (f64, f64)) -> bool {
     rect_is_finite(rect)
         && pt.0.is_finite()
@@ -1673,12 +1707,6 @@ pub fn cursor_viewport_rect_for_metrics(
         return None;
     }
     Some(Rect::new(x, y, w, metrics.line_height))
-}
-
-/// Computes the exact logical rectangle of the live cursor inside `grid_content_rect` using default metrics.
-#[must_use]
-pub fn cursor_viewport_rect_for(vt: &GhosttyVt, rect: Rect) -> Option<Rect> {
-    cursor_viewport_rect_for_metrics(vt, rect, TerminalCellMetrics::default())
 }
 
 /// Delegates word selection to the VT engine (`libghostty-vt` `selection.h`), falling back to `(col, col)`.
