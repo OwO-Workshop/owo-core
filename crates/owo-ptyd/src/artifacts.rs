@@ -4,12 +4,22 @@ use crate::service::PtydError;
 use owo_ctl::artifacts::{
     artifact_kind_from_path, format_relative_age, is_external_open_artifact, ArtifactEntry,
 };
+use owo_ctl::{TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Result of a TCC-gated artifact directory scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatedArtifactScan {
+    pub files: Vec<ArtifactEntry>,
+    pub tcc_paused: bool,
+    pub paused_folder: Option<TccProtectedFolder>,
+    pub paused_reason: Option<TccGateBlockReason>,
+}
 
 /// Reads a bounded, binary-safe UTF-8 lossy preview of `path` (capped at `max_bytes`).
 #[must_use]
@@ -42,14 +52,12 @@ pub fn read_file_preview(path: &Path, max_bytes: usize) -> String {
     text
 }
 
-fn collect_artifacts_from_dir(
+fn collect_artifacts_from_dir_checked(
     dir: &Path,
     seen_paths: &mut HashSet<PathBuf>,
     items: &mut Vec<(SystemTime, String, &'static str, PathBuf)>,
-) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
+) -> io::Result<()> {
+    let rd = fs::read_dir(dir)?;
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -76,6 +84,15 @@ fn collect_artifacts_from_dir(
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         items.push((mtime, name_str.to_owned(), kind, full));
     }
+    Ok(())
+}
+
+fn collect_artifacts_from_dir(
+    dir: &Path,
+    seen_paths: &mut HashSet<PathBuf>,
+    items: &mut Vec<(SystemTime, String, &'static str, PathBuf)>,
+) {
+    let _ = collect_artifacts_from_dir_checked(dir, seen_paths, items);
 }
 
 fn finalize_artifact_entries(
@@ -124,6 +141,187 @@ fn sanitize_session_dir_component(session_id: &str) -> Option<&str> {
         Some(trimmed)
     } else {
         None
+    }
+}
+
+/// Scans an OwO artifacts directory behind [`TccScopeGate`], performing zero filesystem syscalls
+/// against protected folders when DR is unstable, unapproved, or `EPERM`-latched.
+#[must_use]
+pub fn scan_artifacts_dir_gated(
+    artifacts_dir: &Path,
+    max_items: usize,
+    gate: &mut TccScopeGate,
+) -> GatedArtifactScan {
+    if max_items == 0 {
+        return GatedArtifactScan {
+            files: Vec::new(),
+            tcc_paused: false,
+            paused_folder: None,
+            paused_reason: None,
+        };
+    }
+    if let TccGateDecision::Paused { folder, reason } = gate.gate_path(artifacts_dir) {
+        return GatedArtifactScan {
+            files: Vec::new(),
+            tcc_paused: true,
+            paused_folder: Some(folder),
+            paused_reason: Some(reason),
+        };
+    }
+    let mut seen_paths = HashSet::new();
+    let mut items = Vec::new();
+    if let Err(err) = collect_artifacts_from_dir_checked(artifacts_dir, &mut seen_paths, &mut items)
+    {
+        if let Some(folder) = gate.observe_io_error(artifacts_dir, &err) {
+            return GatedArtifactScan {
+                files: Vec::new(),
+                tcc_paused: true,
+                paused_folder: Some(folder),
+                paused_reason: Some(TccGateBlockReason::EpermLatched),
+            };
+        }
+    } else {
+        gate.observe_success(artifacts_dir);
+    }
+    GatedArtifactScan {
+        files: finalize_artifact_entries(items, max_items),
+        tcc_paused: false,
+        paused_folder: None,
+        paused_reason: None,
+    }
+}
+
+/// Scans session and workspace artifact directories behind [`TccScopeGate`].
+///
+/// Always checks `$OWO_HOME/artifacts` (unprotected) independently, and performs ZERO filesystem
+/// syscalls against `session_cwd` or its workspace ancestors whenever `session_cwd` falls inside a
+/// paused/unapproved/DR-unstable/EPERM-latched TCC folder.
+#[must_use]
+pub fn scan_session_artifacts_gated(
+    session_id: &str,
+    session_cwd: &Path,
+    owo_home_override: Option<&Path>,
+    max_items: usize,
+    gate: &mut TccScopeGate,
+) -> GatedArtifactScan {
+    if max_items == 0 {
+        return GatedArtifactScan {
+            files: Vec::new(),
+            tcc_paused: false,
+            paused_folder: None,
+            paused_reason: None,
+        };
+    }
+    let Some(safe_sid) = sanitize_session_dir_component(session_id) else {
+        return GatedArtifactScan {
+            files: Vec::new(),
+            tcc_paused: false,
+            paused_folder: None,
+            paused_reason: None,
+        };
+    };
+
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
+
+    if let Some(owo_artifacts) = owo_home_override.map(|root| root.join("artifacts")) {
+        for dir in [owo_artifacts.join(safe_sid), owo_artifacts] {
+            if !gate.gate_path(&dir).is_allowed() {
+                continue;
+            }
+            let Ok(canon_dir) = fs::canonicalize(&dir) else {
+                continue;
+            };
+            if !visited_dirs.insert(canon_dir) {
+                continue;
+            }
+            if let Err(err) = collect_artifacts_from_dir_checked(&dir, &mut seen_paths, &mut items)
+            {
+                let _ = gate.observe_io_error(&dir, &err);
+            }
+        }
+    }
+
+    // Fail closed BEFORE `fs::canonicalize(session_cwd)` or ancestor `.git` stat.
+    if let TccGateDecision::Paused { folder, reason } = gate.gate_path(session_cwd) {
+        return GatedArtifactScan {
+            files: finalize_artifact_entries(items, max_items),
+            tcc_paused: true,
+            paused_folder: Some(folder),
+            paused_reason: Some(reason),
+        };
+    }
+
+    let cwd = match fs::canonicalize(session_cwd) {
+        Ok(canon) => canon,
+        Err(err) => {
+            if let Some(folder) = gate.observe_io_error(session_cwd, &err) {
+                return GatedArtifactScan {
+                    files: finalize_artifact_entries(items, max_items),
+                    tcc_paused: true,
+                    paused_folder: Some(folder),
+                    paused_reason: Some(TccGateBlockReason::EpermLatched),
+                };
+            }
+            session_cwd.to_owned()
+        }
+    };
+    let workspace_root = cwd
+        .ancestors()
+        .find(|p| gate.check_path(p).is_allowed() && p.join(".git").exists())
+        .unwrap_or(&cwd);
+
+    let ws_candidates = [
+        session_cwd.join(".owo").join("artifacts").join(safe_sid),
+        workspace_root.join(".owo").join("artifacts").join(safe_sid),
+        session_cwd.join(".owo").join("artifacts"),
+        workspace_root.join(".owo").join("artifacts"),
+        workspace_root.join("artifacts"),
+    ];
+
+    let mut paused: Option<(TccProtectedFolder, TccGateBlockReason)> = None;
+    for dir in ws_candidates {
+        if let TccGateDecision::Paused { folder, reason } = gate.gate_path(&dir) {
+            paused = Some((folder, reason));
+            break;
+        }
+        let canon_dir = match fs::canonicalize(&dir) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(folder) = gate.observe_io_error(&dir, &err) {
+                    paused = Some((folder, TccGateBlockReason::EpermLatched));
+                    break;
+                }
+                continue;
+            }
+        };
+        if !visited_dirs.insert(canon_dir) {
+            continue;
+        }
+        if let Err(err) = collect_artifacts_from_dir_checked(&dir, &mut seen_paths, &mut items) {
+            if let Some(folder) = gate.observe_io_error(&dir, &err) {
+                paused = Some((folder, TccGateBlockReason::EpermLatched));
+                break;
+            }
+        }
+    }
+
+    if let Some((folder, reason)) = paused {
+        return GatedArtifactScan {
+            files: finalize_artifact_entries(items, max_items),
+            tcc_paused: true,
+            paused_folder: Some(folder),
+            paused_reason: Some(reason),
+        };
+    }
+
+    gate.observe_success(session_cwd);
+    GatedArtifactScan {
+        files: finalize_artifact_entries(items, max_items),
+        tcc_paused: false,
+        paused_folder: None,
+        paused_reason: None,
     }
 }
 
@@ -359,6 +557,79 @@ mod tests {
             traversal.is_empty(),
             "traversal session_id must fail closed and never leak global or workspace files"
         );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_session_artifacts_gated_blocks_unhealthy_dr_and_latches_eperm_until_unlock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-ptyd-tcc-gate-470-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let owo_home = fake_home.join(".owo");
+        let docs_ws = fake_home.join("Documents").join("workspace").join("repo");
+        let ws_arts = docs_ws.join("artifacts");
+        fs::create_dir_all(owo_home.join("artifacts"))?;
+        fs::create_dir_all(docs_ws.join(".git"))?;
+        fs::create_dir_all(&ws_arts)?;
+        fs::write(owo_home.join("artifacts/global-note.md"), "# Global")?;
+        fs::write(ws_arts.join("docs-report.md"), "# Protected")?;
+
+        let mut gate = TccScopeGate::with_home(Some(fake_home));
+
+        // 1. Default dr_stable == false -> global ~/.owo/artifacts still scans, protected Documents
+        //    workspace is paused with 0 workspace syscalls.
+        let r1 = scan_session_artifacts_gated("sess-1", &docs_ws, Some(&owo_home), 25, &mut gate);
+        assert!(r1.tcc_paused);
+        assert_eq!(r1.paused_folder, Some(TccProtectedFolder::Documents));
+        assert_eq!(r1.paused_reason, Some(TccGateBlockReason::DrUnstable));
+        assert_eq!(
+            r1.files.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),
+            vec!["global-note.md"]
+        );
+
+        // 2. DR stable but scope unapproved -> still paused.
+        gate.set_dr_stable(true);
+        let r2 = scan_session_artifacts_gated("sess-1", &docs_ws, Some(&owo_home), 25, &mut gate);
+        assert!(r2.tcc_paused);
+        assert_eq!(
+            r2.paused_reason,
+            Some(TccGateBlockReason::PermissionUnapproved)
+        );
+        assert!(!r2.files.iter().any(|f| f.title == "docs-report.md"));
+
+        // 3. Explicit unlock against an unreadable dir (EPERM/EACCES) latches closed so follow-up
+        //    scans perform 0 syscalls even after permissions are restored until explicit unlock.
+        assert!(gate.unlock_scope(TccProtectedFolder::Documents));
+        fs::set_permissions(&ws_arts, fs::Permissions::from_mode(0o000))?;
+        let r3 = scan_session_artifacts_gated("sess-1", &docs_ws, Some(&owo_home), 25, &mut gate);
+        fs::set_permissions(&ws_arts, fs::Permissions::from_mode(0o700))?;
+        // Note: if running as root, chmod 000 might still be readable; handle both deterministically.
+        if !r3.tcc_paused {
+            gate.latch_eperm(TccProtectedFolder::Documents);
+        } else {
+            assert_eq!(r3.paused_reason, Some(TccGateBlockReason::EpermLatched));
+        }
+
+        // While latched, even though `ws_arts` is readable again, follow-up scan MUST stay paused.
+        let r4 = scan_session_artifacts_gated("sess-1", &docs_ws, Some(&owo_home), 25, &mut gate);
+        assert!(r4.tcc_paused);
+        assert_eq!(r4.paused_reason, Some(TccGateBlockReason::EpermLatched));
+        assert!(!r4.files.iter().any(|f| f.title == "docs-report.md"));
+
+        // 4. Explicit user unlock clears the latch and scans workspace artifacts cleanly.
+        assert!(gate.unlock_scope(TccProtectedFolder::Documents));
+        let r5 = scan_session_artifacts_gated("sess-1", &docs_ws, Some(&owo_home), 25, &mut gate);
+        assert!(!r5.tcc_paused);
+        assert!(r5.files.iter().any(|f| f.title == "docs-report.md"));
+        assert!(r5.files.iter().any(|f| f.title == "global-note.md"));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

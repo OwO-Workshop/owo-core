@@ -35,12 +35,12 @@ use crate::secret_guard::{
     validate_metadata_entry, validate_metadata_map,
 };
 use crate::permissions::{
-    build_permission_guide, discover_owo_app_bundles, record_has_unstable_dr, validate_bundle_id,
-    validate_bundle_path, validate_permission_id, validate_team_id, BundleAuditEntry,
-    BundleAuditor, HostPermissionItem, HostPermissionRecord, MacOsSecurityAuditor, PermAuditRequest,
-    PermAuditResult, PermGuideRequest, PermGuideResult, PermListRequest, PermListResult,
-    PermReportRequest, PermReportResult, TccStatus, MAX_PERM_AUDIT_BUNDLES,
-    PERMISSIONS_REGISTRY_SCHEMA_VERSION, STATE_KEY_PERMISSIONS_LOCAL,
+    build_permission_guide, discover_owo_app_bundles, is_bare_daemon_bundle_id,
+    record_has_unstable_dr, validate_bundle_id, validate_bundle_path, validate_permission_id,
+    validate_team_id, BundleAuditEntry, BundleAuditor, HostPermissionItem, HostPermissionRecord,
+    MacOsSecurityAuditor, PermAuditRequest, PermAuditResult, PermGuideRequest, PermGuideResult,
+    PermListRequest, PermListResult, PermReportRequest, PermReportResult, TccStatus,
+    MAX_PERM_AUDIT_BUNDLES, PERMISSIONS_REGISTRY_SCHEMA_VERSION, STATE_KEY_PERMISSIONS_LOCAL,
 };
 use crate::probe::ProbeObservation;
 use crate::store::{now_unix_ms, AuthStore, UpsertProfileInput};
@@ -622,11 +622,15 @@ impl<K: KeychainBackend> AuthService<K> {
     /// and initial [`AuthConfig`].
     #[must_use]
     pub fn new(store: AuthStore, keychain: K, config: AuthConfig) -> Self {
+        let workspace = crate::workspace::Workspace::default();
+        if let Ok(rows) = store.list_host_permissions(RESERVED_HOST_LOCAL, None) {
+            workspace.sync_tcc_from_permissions(&rows);
+        }
         Self {
             store,
             keychain,
             config,
-            workspace: crate::workspace::Workspace::default(),
+            workspace,
             probe_runner: None,
             switch_executor: None,
             handoff_dispatcher: None,
@@ -636,6 +640,22 @@ impl<K: KeychainBackend> AuthService<K> {
             last_handoff_summary: None,
             provider_quotas: BTreeMap::new(),
             seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Overrides the `$HOME` used by `workspace`'s [`owo_ctl::TccScopeGate`] (tests).
+    pub fn set_workspace_tcc_home_override(&self, home: Option<PathBuf>) {
+        self.workspace.set_tcc_home_override(home);
+    }
+
+    /// Explicitly resets a latched TCC folder scope in `workspace` when DR is healthy.
+    pub fn unlock_tcc_scope(&self, folder: owo_ctl::TccProtectedFolder) -> bool {
+        self.workspace.unlock_tcc_scope(folder)
+    }
+
+    fn sync_workspace_tcc_gate(&self) {
+        if let Ok(rows) = self.store.list_host_permissions(RESERVED_HOST_LOCAL, None) {
+            self.workspace.sync_tcc_from_permissions(&rows);
         }
     }
 
@@ -2013,6 +2033,7 @@ impl<K: KeychainBackend> AuthService<K> {
             .into_iter()
             .map(HostPermissionItem::from_record)
             .collect();
+        self.sync_workspace_tcc_gate();
         Ok(PermReportResult {
             host_id,
             bundle_id,
@@ -2095,6 +2116,7 @@ impl<K: KeychainBackend> AuthService<K> {
 
         let stable_count = bundles.iter().filter(|b| b.dr_stable).count();
         let unstable_count = bundles.len().saturating_sub(stable_count);
+        self.sync_workspace_tcc_gate();
         Ok(PermAuditResult {
             host_id,
             audited_count: bundles.len(),
@@ -2143,10 +2165,28 @@ impl<K: KeychainBackend> AuthService<K> {
             .list_host_permissions(RESERVED_HOST_LOCAL, None)?;
         let items_total = rows.len();
         let (missing_count, unstable_dr_count) = count_permission_issues(&rows);
+        let bare_daemon_warnings: Vec<Value> = rows
+            .iter()
+            .filter(|r| record_has_unstable_dr(r) && is_bare_daemon_bundle_id(&r.bundle_id))
+            .map(|r| r.bundle_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|bid| Value::String(bid.to_owned()))
+            .collect();
+        let latched_folders: Vec<Value> = self
+            .workspace
+            .latched_folder_slugs()
+            .into_iter()
+            .map(|slug| Value::String(slug.to_owned()))
+            .collect();
 
-        let summary_state = if rows.is_empty() {
+        let summary_state = if rows.is_empty() && latched_folders.is_empty() {
             SummaryState::Idle
-        } else if missing_count > 0 || unstable_dr_count > 0 {
+        } else if missing_count > 0
+            || unstable_dr_count > 0
+            || !bare_daemon_warnings.is_empty()
+            || !latched_folders.is_empty()
+        {
             SummaryState::Alert
         } else {
             SummaryState::Happy
@@ -2190,6 +2230,18 @@ impl<K: KeychainBackend> AuthService<K> {
                 "unstable_dr_count".to_owned(),
                 Value::from(unstable_dr_count as u64),
             );
+            if !bare_daemon_warnings.is_empty() {
+                payload.insert(
+                    "bare_daemon_warnings".to_owned(),
+                    Value::Array(bare_daemon_warnings.clone()),
+                );
+            }
+            if !latched_folders.is_empty() {
+                payload.insert(
+                    "latched_folders".to_owned(),
+                    Value::Array(latched_folders.clone()),
+                );
+            }
 
             let params = StatePublishParams {
                 service_id: AUTH_SERVICE_ID.to_owned(),

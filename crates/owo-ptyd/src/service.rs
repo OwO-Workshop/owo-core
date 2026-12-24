@@ -20,7 +20,8 @@ use owo_ctl::{
     wait_ready, write_frame, AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock,
     CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventSpec, HelloParams,
     PeerRole, PollInterest, ProductDaemonRunner, RegisterParams, Reversibility, RiskTier,
-    RunnerExit, SessionExit, StreamFdKind, SummaryState, UptimeClock, FEATURE_SCM_RIGHTS,
+    RunnerExit, SessionExit, StreamFdKind, SummaryState, TccProtectedFolder, TccScopeGate,
+    TccScopePermission, UptimeClock, FEATURE_SCM_RIGHTS,
     MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION,
     RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
@@ -1443,6 +1444,7 @@ pub struct PtydService {
     log_tx: SyncSender<PtyLogChunk>,
     log_rx: Arc<Mutex<Receiver<PtyLogChunk>>>,
     has_custom_workspace_resolver: bool,
+    tcc_gate: TccScopeGate,
 }
 
 impl PtydService {
@@ -1510,7 +1512,38 @@ impl PtydService {
             log_tx,
             log_rx: Arc::new(Mutex::new(log_rx)),
             has_custom_workspace_resolver: false,
+            tcc_gate: TccScopeGate::new(),
         })
+    }
+
+    /// Returns a read-only reference to the per-scope macOS TCC circuit breaker.
+    #[must_use]
+    pub fn tcc_gate(&self) -> &TccScopeGate {
+        &self.tcc_gate
+    }
+
+    /// Returns a mutable reference to the per-scope macOS TCC circuit breaker.
+    pub fn tcc_gate_mut(&mut self) -> &mut TccScopeGate {
+        &mut self.tcc_gate
+    }
+
+    /// Updates the Designated Requirement (DR) stability status governing protected folder scans.
+    pub fn set_tcc_dr_stable(&mut self, dr_stable: bool) {
+        self.tcc_gate.set_dr_stable(dr_stable);
+    }
+
+    /// Updates a specific protected folder's permission status on `ptyd`'s TCC gate.
+    pub fn set_tcc_scope_permission(
+        &mut self,
+        folder: TccProtectedFolder,
+        permission: TccScopePermission,
+    ) {
+        self.tcc_gate.set_scope_permission(folder, permission);
+    }
+
+    /// Explicitly resets/unlocks a latched protected folder scope when DR is healthy.
+    pub fn unlock_tcc_scope(&mut self, folder: TccProtectedFolder) -> bool {
+        self.tcc_gate.unlock_scope(folder)
     }
 
     /// Replaces the late [`WorkspaceResolver`] used when `session_create` receives a
@@ -3769,30 +3802,62 @@ impl PtydService {
                     session_id: Option<String>,
                 }
                 let args: List = parse_args(val, action)?;
-                let files = if let Some(ref id) = args.session_id {
+                let scan = if let Some(ref id) = args.session_id {
                     self.drain_pty_telemetry();
                     let mut record = self
                         .store
                         .get_session(id)?
                         .ok_or_else(|| PtydError::NotFound("Unknown PTY session".into()))?;
                     self.sync_live_cwd_for_session(&mut record);
-                    let home = &self.config.artifact_home;
+                    let home = self.config.artifact_home.clone();
                     let cwd = self
                         .spawn_configs
                         .get(&record.session_id)
                         .and_then(|cfg| cfg.cwd.clone())
                         .or_else(|| record.cwd.map(PathBuf::from).filter(|p| p.is_absolute()));
                     match cwd.filter(|_| record.host_id == RESERVED_HOST_LOCAL) {
-                        Some(dir) => {
-                            crate::artifacts::scan_session_artifacts(id, &dir, Some(home), 25)
-                        }
-                        None => crate::artifacts::session_history(home, id),
+                        Some(dir) => crate::artifacts::scan_session_artifacts_gated(
+                            id,
+                            &dir,
+                            Some(&home),
+                            25,
+                            &mut self.tcc_gate,
+                        ),
+                        None => crate::artifacts::GatedArtifactScan {
+                            files: crate::artifacts::session_history(&home, id),
+                            tcc_paused: false,
+                            paused_folder: None,
+                            paused_reason: None,
+                        },
                     }
                 } else {
-                    let home = &self.config.artifact_home;
-                    crate::artifacts::scan_artifacts_dir(&home.join("artifacts"), 25)
+                    let dir = self.config.artifact_home.join("artifacts");
+                    crate::artifacts::scan_artifacts_dir_gated(&dir, 25, &mut self.tcc_gate)
                 };
-                to_map(&json!({"session_id":args.session_id,"files":files}))
+                let mut payload = json!({"session_id": args.session_id, "files": scan.files});
+                if scan.tcc_paused {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("tcc_paused".into(), Value::Bool(true));
+                        if let Some(folder) = scan.paused_folder {
+                            if let Some(slug) = folder.permission_slug() {
+                                obj.insert("tcc_folder".into(), Value::String(slug.to_owned()));
+                            }
+                            if let Some(label) = folder.display_name() {
+                                obj.insert(
+                                    "tcc_folder_label".into(),
+                                    Value::String(label.to_owned()),
+                                );
+                            }
+                        }
+                        if let Some(reason) = scan.paused_reason {
+                            obj.insert(
+                                "tcc_reason".into(),
+                                Value::String(reason.as_str().to_owned()),
+                            );
+                        }
+                    }
+                }
+                to_map(&payload)
             }
             "artifact_open" => {
                 #[derive(Deserialize)]

@@ -21,7 +21,10 @@ use owo_ctl::agent_profile::{
     canonical_profile_id, detect_agent_profile, probe_local_ctx_for_profile, profile_by_id,
     split_command_line, AgentProfile, AuthSwitchTier, LocalSessionProbe, ProviderQuotaReading,
 };
-use owo_ctl::{ArtifactKind, ArtifactRef};
+use owo_ctl::{
+    is_permission_denied_message, ArtifactKind, ArtifactRef, TccGateBlockReason, TccGateDecision,
+    TccProtectedFolder, TccScopeGate, TccScopePermission,
+};
 use serde_json::{Map, Value};
 
 use crate::monitor_wire::{
@@ -255,6 +258,68 @@ pub enum LiveDataUpdate {
         live_cwd: Option<PathBuf>,
     },
     ProviderQuota(ProviderQuotaReading),
+    TccScopePaused {
+        session_id: String,
+        cwd: PathBuf,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+    },
+}
+
+/// Formats a plain-English paused status banner for a TCC-gated folder scope.
+#[must_use]
+pub fn format_tcc_paused_status(
+    folder: TccProtectedFolder,
+    reason: TccGateBlockReason,
+) -> String {
+    let label = folder.display_name().unwrap_or("Protected folder");
+    match reason {
+        TccGateBlockReason::DrUnstable => format!(
+            "{label} access paused (unstable code signature). Open ⌘M Health to re-audit & unlock."
+        ),
+        _ => format!("{label} access paused. Open ⌘M Health to unlock {label} Access."),
+    }
+}
+
+/// Synchronizes a [`TccScopeGate`] with the merged `permissions.local` / service permission rows.
+pub fn sync_tcc_gate_from_permissions(
+    gate: &mut TccScopeGate,
+    rows: &[PermissionHealthRow],
+) {
+    let any_unstable = rows.iter().any(|r| {
+        r.has_unstable_dr()
+            && (matches!(
+                r.bundle_id.as_str(),
+                "dev.owo.mux" | "dev.owo.ptyd" | "dev.owo.authd" | "dev.owo.auth-probe"
+            ) || r.is_bare_daemon)
+    });
+    let any_verified_stable = rows.iter().any(|r| {
+        r.dr_stable == Some(true)
+            && matches!(
+                r.bundle_id.as_str(),
+                "dev.owo.mux" | "dev.owo.ptyd" | "dev.owo.authd"
+            )
+    });
+    gate.set_dr_stable(!any_unstable && any_verified_stable);
+
+    for row in rows {
+        if !matches!(
+            row.bundle_id.as_str(),
+            "dev.owo.mux" | "dev.owo.ptyd" | "dev.owo.authd" | "dev.owo.auth-probe"
+        ) {
+            continue;
+        }
+        let Some(folder) = TccProtectedFolder::from_permission_slug(&row.id) else {
+            continue;
+        };
+        if row.status == "granted" && !row.has_unstable_dr() {
+            gate.set_scope_permission(folder, TccScopePermission::Granted);
+        } else if row.latched || matches!(row.status.as_str(), "latched" | "paused") {
+            gate.latch_eperm(folder);
+        } else {
+            gate.set_scope_permission(folder, TccScopePermission::parse_status(&row.status));
+        }
+    }
 }
 
 /// Returns the local machine's short hostname (stripping `.local`), falling back to `"localhost"`.
@@ -806,6 +871,121 @@ pub fn parse_github_remote_url(raw_url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+/// Scans the configured workspace artifacts folder behind [`TccScopeGate`], performing ZERO
+/// filesystem syscalls when `cwd` falls inside a paused/unapproved/DR-unstable/EPERM-latched folder.
+pub fn scan_workspace_artifacts_gated(
+    cwd: &Path,
+    artifacts_dir: &str,
+    max_items: usize,
+    gate: &mut TccScopeGate,
+) -> Result<Vec<ArtifactEntry>, (TccProtectedFolder, TccGateBlockReason)> {
+    if max_items == 0 || is_placeholder_cwd(cwd) {
+        return Ok(Vec::new());
+    }
+    if let TccGateDecision::Paused { folder, reason } = gate.gate_path(cwd) {
+        return Err((folder, reason));
+    }
+    let dir_name = artifacts_dir.trim();
+    let effective_dir = if dir_name.is_empty() {
+        DEFAULT_ARTIFACTS_DIR
+    } else {
+        dir_name
+    };
+    let rel_or_abs = Path::new(effective_dir);
+    let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
+    if rel_or_abs.is_absolute() {
+        if let TccGateDecision::Paused { folder, reason } = gate.gate_path(rel_or_abs) {
+            return Err((folder, reason));
+        }
+        candidate_dirs.push(rel_or_abs.to_path_buf());
+    } else {
+        let workspace_root = resolve_workspace_root(cwd);
+        candidate_dirs.push(cwd.join(rel_or_abs));
+        candidate_dirs.push(workspace_root.join(rel_or_abs));
+    }
+
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
+    for dir in candidate_dirs {
+        if let TccGateDecision::Paused { folder, reason } = gate.gate_path(&dir) {
+            return Err((folder, reason));
+        }
+        let canon_dir = match fs::canonicalize(&dir) {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(folder) = gate.observe_io_error(&dir, &err) {
+                    return Err((folder, TccGateBlockReason::EpermLatched));
+                }
+                continue;
+            }
+        };
+        if !visited_dirs.insert(canon_dir) {
+            continue;
+        }
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                if let Some(folder) = gate.observe_io_error(&dir, &err) {
+                    return Err((folder, TccGateBlockReason::EpermLatched));
+                }
+                continue;
+            }
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.is_empty() || name_str.starts_with('.') {
+                continue;
+            }
+            let full = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(kind) = artifact_kind_from_path(&full) else {
+                continue;
+            };
+            let dedup_key = fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
+            if !seen_paths.insert(dedup_key) {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            items.push((mtime, name_str.to_owned(), kind, full));
+        }
+    }
+
+    gate.observe_success(cwd);
+    let now = SystemTime::now();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(items
+        .into_iter()
+        .take(max_items)
+        .map(|(mtime, title, kind, path)| {
+            let updated_label = if mtime == UNIX_EPOCH {
+                "—".to_owned()
+            } else {
+                now.duration_since(mtime).ok().map_or_else(
+                    || "just now".to_owned(),
+                    |d| format_relative_age(d.as_secs()),
+                )
+            };
+            ArtifactEntry {
+                title,
+                kind: kind.to_owned(),
+                updated_label,
+                preview: String::new(),
+                path: Some(path),
+                remote_ref: None,
+            }
+        })
+        .collect())
+}
+
 /// Scans the configured workspace artifacts folder (default `"artifacts"`, configurable via
 /// `mux.artifacts_dir`) under `cwd` and its enclosing git workspace root.
 /// Skips dotfiles, directories, symlinks, and non-artifact files; sorted newest-first.
@@ -1118,6 +1298,88 @@ pub fn scan_local_tickets(cwd: &Path) -> Option<Vec<TicketEntry>> {
     }
 
     None
+}
+
+/// Resolves workspace tickets behind [`TccScopeGate`], performing ZERO filesystem syscalls or
+/// `git`/`gh` spawns when `cwd` falls inside a paused/unapproved/DR-unstable/EPERM-latched folder.
+pub fn fetch_workspace_tickets_gated(
+    cwd: &Path,
+    gate: &mut TccScopeGate,
+) -> Result<IssuesRefresh, (TccProtectedFolder, TccGateBlockReason)> {
+    if let TccGateDecision::Paused { folder, reason } = gate.gate_path(cwd) {
+        return Err((folder, reason));
+    }
+
+    if let Some(tickets) = scan_local_tickets(cwd) {
+        gate.observe_success(cwd);
+        let empty_message = if tickets.is_empty() {
+            "No local tickets".to_owned()
+        } else {
+            String::new()
+        };
+        return Ok(IssuesRefresh {
+            tickets,
+            empty_message,
+        });
+    }
+
+    let root = resolve_workspace_root(cwd);
+    let root_str = root.to_string_lossy();
+    let (git_ok, git_out, git_err) =
+        run_readonly_cli("git", &["-C", root_str.as_ref(), "remote", "get-url", "origin"]);
+    if !git_ok && is_permission_denied_message(&git_err) {
+        if let Some(folder) = gate.observe_error_message(cwd, &git_err) {
+            return Err((folder, TccGateBlockReason::EpermLatched));
+        }
+    }
+    let Some(repo) = git_ok
+        .then(|| parse_github_remote_url(&git_out))
+        .flatten()
+    else {
+        return Ok(IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "No local tickets or GitHub remote".to_owned(),
+        });
+    };
+
+    let (gh_ok, gh_out, _) = run_readonly_cli(
+        "gh",
+        &[
+            "issue",
+            "list",
+            "--repo",
+            &repo,
+            "--limit",
+            "30",
+            "--json",
+            "number,title,state,labels,url",
+        ],
+    );
+    if !gh_ok {
+        return Ok(IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "GitHub issues unavailable (gh offline or not installed)".to_owned(),
+        });
+    }
+
+    match parse_gh_issues_json(&gh_out, Some(&repo)) {
+        Ok(tickets) => {
+            gate.observe_success(cwd);
+            let empty_message = if tickets.is_empty() {
+                "No open issues".to_owned()
+            } else {
+                String::new()
+            };
+            Ok(IssuesRefresh {
+                tickets,
+                empty_message,
+            })
+        }
+        Err(_) => Ok(IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "Unable to parse GitHub issues".to_owned(),
+        }),
+    }
 }
 
 /// Resolves workspace tickets for `cwd`: prefers local tickets (`docs/agents/issue-tracker.md` or
@@ -3523,6 +3785,18 @@ pub type MetricsProbe = Box<dyn FnMut() -> SystemMetricsSnapshot + Send>;
 
 type AgentTelemetryProbe = Box<dyn FnMut(&[SessionPollTarget]) -> Vec<LiveDataUpdate> + Send>;
 
+/// Injectable workspace artifacts probe used by [`LiveDataPoller`] tests.
+pub type WorkspaceArtifactsProbe = Box<
+    dyn FnMut(&Path, &str, usize, &mut TccScopeGate) -> Result<Vec<ArtifactEntry>, (TccProtectedFolder, TccGateBlockReason)>
+        + Send,
+>;
+
+/// Injectable workspace tickets probe used by [`LiveDataPoller`] tests.
+pub type WorkspaceTicketsProbe = Box<
+    dyn FnMut(&Path, &mut TccScopeGate) -> Result<IssuesRefresh, (TccProtectedFolder, TccGateBlockReason)>
+        + Send,
+>;
+
 struct PollerSignal {
     shutdown: bool,
     refresh_gen: u64,
@@ -3536,6 +3810,8 @@ pub struct LiveDataPoller {
     session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
     active_workspace: Arc<Mutex<Option<(String, PathBuf)>>>,
     artifacts_dir: Arc<Mutex<String>>,
+    tcc_gate: Arc<Mutex<TccScopeGate>>,
+    single_owner_online: Arc<Mutex<(bool, bool)>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
@@ -3557,7 +3833,32 @@ impl LiveDataPoller {
     /// Spawns the background sampler with an injected host-metrics probe (used by tests).
     #[must_use]
     pub fn spawn_with_metrics_probe(sample_metrics: MetricsProbe) -> Self {
-        Self::spawn_internal(sample_metrics, Box::new(|_| Vec::new()), false)
+        Self::spawn_internal(
+            sample_metrics,
+            Box::new(|_| Vec::new()),
+            Box::new(scan_workspace_artifacts_gated),
+            Box::new(fetch_workspace_tickets_gated),
+            TccScopeGate::new(),
+            false,
+        )
+    }
+
+    /// Spawns a test poller with injectable workspace artifact/ticket probes and a deterministic
+    /// [`TccScopeGate`] (zero host metrics/process sampling).
+    #[must_use]
+    pub fn spawn_with_workspace_probes(
+        tcc_gate: TccScopeGate,
+        probe_artifacts: WorkspaceArtifactsProbe,
+        probe_tickets: WorkspaceTicketsProbe,
+    ) -> Self {
+        Self::spawn_internal(
+            Box::new(|| (None, None, None)),
+            Box::new(|_| Vec::new()),
+            probe_artifacts,
+            probe_tickets,
+            tcc_gate,
+            true,
+        )
     }
 
     fn spawn_system_default() -> Self {
@@ -3571,6 +3872,9 @@ impl LiveDataPoller {
                 )
             }),
             Box::new(probe_sessions_agent_telemetry),
+            Box::new(scan_workspace_artifacts_gated),
+            Box::new(fetch_workspace_tickets_gated),
+            TccScopeGate::new(),
             true,
         )
     }
@@ -3578,12 +3882,17 @@ impl LiveDataPoller {
     fn spawn_internal(
         sample_metrics: MetricsProbe,
         probe_agent_telemetry: AgentTelemetryProbe,
+        probe_artifacts: WorkspaceArtifactsProbe,
+        probe_tickets: WorkspaceTicketsProbe,
+        initial_tcc_gate: TccScopeGate,
         poll_workspace: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let session_targets = Arc::new(Mutex::new(Vec::new()));
         let active_workspace = Arc::new(Mutex::new(None));
         let artifacts_dir = Arc::new(Mutex::new(DEFAULT_ARTIFACTS_DIR.to_owned()));
+        let tcc_gate = Arc::new(Mutex::new(initial_tcc_gate));
+        let single_owner_online = Arc::new(Mutex::new((false, false)));
         let signal = Arc::new((
             Mutex::new(PollerSignal {
                 shutdown: false,
@@ -3595,6 +3904,8 @@ impl LiveDataPoller {
         let worker_sessions = Arc::clone(&session_targets);
         let worker_workspace = Arc::clone(&active_workspace);
         let worker_artifacts_dir = Arc::clone(&artifacts_dir);
+        let worker_tcc_gate = Arc::clone(&tcc_gate);
+        let worker_owners = Arc::clone(&single_owner_online);
         let worker_sig = Arc::clone(&signal);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
@@ -3604,9 +3915,13 @@ impl LiveDataPoller {
                     worker_sessions,
                     worker_workspace,
                     worker_artifacts_dir,
+                    worker_tcc_gate,
+                    worker_owners,
                     worker_sig,
                     sample_metrics,
                     probe_agent_telemetry,
+                    probe_artifacts,
+                    probe_tickets,
                     poll_workspace,
                 );
             })
@@ -3617,8 +3932,54 @@ impl LiveDataPoller {
             session_targets,
             active_workspace,
             artifacts_dir,
+            tcc_gate,
+            single_owner_online,
             signal,
             handle,
+        }
+    }
+
+    /// Overrides `$HOME` on the poller's [`TccScopeGate`] (tests).
+    pub fn set_tcc_home_override(&self, home: Option<PathBuf>) {
+        if let Ok(mut gate) = self.tcc_gate.lock() {
+            gate.set_home_override(home);
+        }
+    }
+
+    /// Updates DR stability on the poller's [`TccScopeGate`].
+    pub fn set_tcc_dr_stable(&self, dr_stable: bool) {
+        if let Ok(mut gate) = self.tcc_gate.lock() {
+            gate.set_dr_stable(dr_stable);
+        }
+    }
+
+    /// Synchronizes the poller's [`TccScopeGate`] from merged `permissions.local` rows.
+    pub fn sync_tcc_from_permissions(&self, rows: &[PermissionHealthRow]) {
+        if let Ok(mut gate) = self.tcc_gate.lock() {
+            sync_tcc_gate_from_permissions(&mut gate, rows);
+        }
+    }
+
+    /// Explicitly unlocks a paused TCC folder scope (only when `dr_stable == true`) and wakes
+    /// the poller immediately so workspace scans resume cleanly.
+    pub fn unlock_tcc_scope(&self, folder: TccProtectedFolder) -> bool {
+        let unlocked = self
+            .tcc_gate
+            .lock()
+            .ok()
+            .is_some_and(|mut gate| gate.unlock_scope(folder));
+        if unlocked {
+            self.trigger_refresh();
+        }
+        unlocked
+    }
+
+    /// Configures single-owner consolidation: when `auth_online == true`, `owo-authd` owns
+    /// workspace git/ticket probes; when `ptyd_online == true`, signed `owo-ptyd` owns workspace
+    /// artifact scans so `OwO Mux` never triggers duplicate parallel TCC probes.
+    pub fn set_single_owner_online(&self, auth_online: bool, ptyd_online: bool) {
+        if let Ok(mut owners) = self.single_owner_online.lock() {
+            *owners = (auth_online, ptyd_online);
         }
     }
 
@@ -3708,9 +4069,13 @@ fn run_live_data_loop(
     session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
     active_workspace: Arc<Mutex<Option<(String, PathBuf)>>>,
     artifacts_dir: Arc<Mutex<String>>,
+    tcc_gate: Arc<Mutex<TccScopeGate>>,
+    single_owner_online: Arc<Mutex<(bool, bool)>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     mut sample_metrics: MetricsProbe,
     mut probe_agent_telemetry: AgentTelemetryProbe,
+    mut probe_artifacts: WorkspaceArtifactsProbe,
+    mut probe_tickets: WorkspaceTicketsProbe,
     poll_workspace: bool,
 ) {
     let mut last_metrics_at: Option<Instant> = None;
@@ -3719,6 +4084,8 @@ fn run_live_data_loop(
     let mut last_artifacts_key: Option<(String, PathBuf, String)> = None;
     let mut last_tickets_at: Option<Instant> = None;
     let mut last_tickets_key: Option<(String, PathBuf)> = None;
+    let mut last_paused_key: Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)> =
+        None;
     let mut seen_refresh_gen: u64 = 0;
 
     loop {
@@ -3781,57 +4148,154 @@ fn run_live_data_loop(
         if poll_workspace {
             let ws_snap = active_workspace.lock().ok().and_then(|g| g.clone());
             if let Some((session_id, cwd)) = ws_snap.filter(|(_, p)| !is_placeholder_cwd(p)) {
-                let art_dir = artifacts_dir
+                let (auth_owner_online, ptyd_owner_online) = single_owner_online
                     .lock()
                     .ok()
-                    .map(|g| g.clone())
-                    .unwrap_or_else(|| DEFAULT_ARTIFACTS_DIR.to_owned());
-                let art_key = (session_id.clone(), cwd.clone(), art_dir.clone());
-                let need_artifacts = force_refresh
-                    || last_artifacts_key.as_ref() != Some(&art_key)
-                    || last_artifacts_at.is_none_or(|t| {
-                        now.saturating_duration_since(t) >= WORKSPACE_ARTIFACTS_INTERVAL
-                    });
-                if need_artifacts {
-                    let files = scan_workspace_artifacts(&cwd, &art_dir, DEFAULT_MAX_ARTIFACTS);
-                    if tx
-                        .send(LiveDataUpdate::SessionArtifacts {
-                            session_id: session_id.clone(),
-                            cwd: cwd.clone(),
-                            files,
-                        })
-                        .is_err()
-                    {
+                    .map(|g| *g)
+                    .unwrap_or((false, false));
+
+                let gate_decision = tcc_gate
+                    .lock()
+                    .ok()
+                    .map(|mut g| g.gate_path(&cwd))
+                    .unwrap_or(TccGateDecision::Allowed);
+
+                if let TccGateDecision::Paused { folder, reason } = gate_decision {
+                    let paused_key = (session_id.clone(), cwd.clone(), folder, reason);
+                    if last_paused_key.as_ref() != Some(&paused_key) {
+                        if tx
+                            .send(LiveDataUpdate::TccScopePaused {
+                                session_id,
+                                cwd,
+                                folder,
+                                reason,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        last_paused_key = Some(paused_key);
+                    }
+                } else {
+                    last_paused_key = None;
+
+                    if !ptyd_owner_online {
+                        let art_dir = artifacts_dir
+                            .lock()
+                            .ok()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|| DEFAULT_ARTIFACTS_DIR.to_owned());
+                        let art_key = (session_id.clone(), cwd.clone(), art_dir.clone());
+                        let need_artifacts = force_refresh
+                            || last_artifacts_key.as_ref() != Some(&art_key)
+                            || last_artifacts_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= WORKSPACE_ARTIFACTS_INTERVAL
+                            });
+                        if need_artifacts {
+                            let art_res = if let Ok(mut gate) = tcc_gate.lock() {
+                                probe_artifacts(&cwd, &art_dir, DEFAULT_MAX_ARTIFACTS, &mut gate)
+                            } else {
+                                Ok(Vec::new())
+                            };
+                            match art_res {
+                                Ok(files) => {
+                                    if tx
+                                        .send(LiveDataUpdate::SessionArtifacts {
+                                            session_id: session_id.clone(),
+                                            cwd: cwd.clone(),
+                                            files,
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    last_artifacts_key = Some(art_key);
+                                    last_artifacts_at = Some(Instant::now());
+                                }
+                                Err((folder, reason)) => {
+                                    let paused_key =
+                                        (session_id.clone(), cwd.clone(), folder, reason);
+                                    if last_paused_key.as_ref() != Some(&paused_key) {
+                                        if tx
+                                            .send(LiveDataUpdate::TccScopePaused {
+                                                session_id: session_id.clone(),
+                                                cwd: cwd.clone(),
+                                                folder,
+                                                reason,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        last_paused_key = Some(paused_key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if poller_is_shutdown(&signal) {
                         break;
                     }
-                    last_artifacts_key = Some(art_key);
-                    last_artifacts_at = Some(Instant::now());
-                }
 
-                if poller_is_shutdown(&signal) {
-                    break;
-                }
+                    // Re-check gate before ticket probe in case artifact probe just latched EPERM.
+                    let still_allowed = tcc_gate
+                        .lock()
+                        .ok()
+                        .is_none_or(|g| g.check_path(&cwd).is_allowed());
 
-                let tkt_key = (session_id.clone(), cwd.clone());
-                let need_tickets = force_refresh
-                    || last_tickets_key.as_ref() != Some(&tkt_key)
-                    || last_tickets_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL);
-                if need_tickets {
-                    let refresh = fetch_workspace_tickets(&cwd);
-                    if tx
-                        .send(LiveDataUpdate::SessionGithubIssues {
-                            session_id,
-                            cwd,
-                            refresh,
-                            updated_unix_ms: current_unix_ms(),
-                        })
-                        .is_err()
-                    {
-                        break;
+                    if still_allowed && !auth_owner_online {
+                        let tkt_key = (session_id.clone(), cwd.clone());
+                        let need_tickets = force_refresh
+                            || last_tickets_key.as_ref() != Some(&tkt_key)
+                            || last_tickets_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL
+                            });
+                        if need_tickets {
+                            let tkt_res = if let Ok(mut gate) = tcc_gate.lock() {
+                                probe_tickets(&cwd, &mut gate)
+                            } else {
+                                Ok(IssuesRefresh {
+                                    tickets: Vec::new(),
+                                    empty_message: String::new(),
+                                })
+                            };
+                            match tkt_res {
+                                Ok(refresh) => {
+                                    if tx
+                                        .send(LiveDataUpdate::SessionGithubIssues {
+                                            session_id,
+                                            cwd,
+                                            refresh,
+                                            updated_unix_ms: current_unix_ms(),
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    last_tickets_key = Some(tkt_key);
+                                    last_tickets_at = Some(Instant::now());
+                                }
+                                Err((folder, reason)) => {
+                                    let paused_key = (session_id.clone(), cwd.clone(), folder, reason);
+                                    if last_paused_key.as_ref() != Some(&paused_key) {
+                                        if tx
+                                            .send(LiveDataUpdate::TccScopePaused {
+                                                session_id,
+                                                cwd,
+                                                folder,
+                                                reason,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        last_paused_key = Some(paused_key);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    last_tickets_key = Some(tkt_key);
-                    last_tickets_at = Some(Instant::now());
                 }
             }
         }
@@ -4577,6 +5041,126 @@ mod daemon_health_tests {
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn live_data_poller_gates_protected_folders_with_zero_probes_and_consolidates_owners() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let fake_home = Path::new("/").join("home").join("alice");
+        let docs_repo = fake_home.join("Documents").join("workspace").join("repo");
+        let art_calls = Arc::new(AtomicUsize::new(0));
+        let tkt_calls = Arc::new(AtomicUsize::new(0));
+        let fail_eperm = Arc::new(AtomicBool::new(true));
+
+        let art_calls_c = Arc::clone(&art_calls);
+        let fail_eperm_c = Arc::clone(&fail_eperm);
+        let tkt_calls_c = Arc::clone(&tkt_calls);
+
+        let poller = LiveDataPoller::spawn_with_workspace_probes(
+            TccScopeGate::with_home(Some(fake_home)),
+            Box::new(move |cwd, _dir, _max, gate| {
+                art_calls_c.fetch_add(1, Ordering::SeqCst);
+                if fail_eperm_c.load(Ordering::SeqCst) {
+                    let err = std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Operation not permitted",
+                    );
+                    if let Some(folder) = gate.observe_io_error(cwd, &err) {
+                        return Err((folder, TccGateBlockReason::EpermLatched));
+                    }
+                }
+                gate.observe_success(cwd);
+                Ok(Vec::new())
+            }),
+            Box::new(move |_cwd, _gate| {
+                tkt_calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok(IssuesRefresh {
+                    tickets: Vec::new(),
+                    empty_message: "No open issues".to_owned(),
+                })
+            }),
+        );
+
+        // 1. dr_stable == false -> 0 artifact/ticket probes across repeated refresh triggers.
+        poller.set_active_workspace("s1".to_owned(), docs_repo.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_dr_pause = false;
+        while Instant::now() < deadline && !saw_dr_pause {
+            for upd in poller.drain_updates() {
+                if matches!(
+                    upd,
+                    LiveDataUpdate::TccScopePaused {
+                        folder: TccProtectedFolder::Documents,
+                        reason: TccGateBlockReason::DrUnstable,
+                        ..
+                    }
+                ) {
+                    saw_dr_pause = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_dr_pause, "expected TccScopePaused(DrUnstable)");
+        poller.trigger_refresh();
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(art_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
+
+        // 2. dr_stable == true but scope unapproved -> still 0 probes.
+        poller.set_tcc_dr_stable(true);
+        poller.trigger_refresh();
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(art_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Explicit unlock while EPERM occurs -> probes once, latches closed; follow-ups do 0 calls.
+        assert!(poller.unlock_tcc_scope(TccProtectedFolder::Documents));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_eperm_pause = false;
+        while Instant::now() < deadline && !saw_eperm_pause {
+            for upd in poller.drain_updates() {
+                if matches!(
+                    upd,
+                    LiveDataUpdate::TccScopePaused {
+                        folder: TccProtectedFolder::Documents,
+                        reason: TccGateBlockReason::EpermLatched,
+                        ..
+                    }
+                ) {
+                    saw_eperm_pause = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_eperm_pause, "expected TccScopePaused(EpermLatched)");
+        assert_eq!(art_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
+        poller.trigger_refresh();
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            art_calls.load(Ordering::SeqCst),
+            1,
+            "latched EPERM scope must perform 0 follow-up probes"
+        );
+
+        // 4. Clear EPERM + explicit unlock -> probes resume cleanly.
+        fail_eperm.store(false, Ordering::SeqCst);
+        assert!(poller.unlock_tcc_scope(TccProtectedFolder::Documents));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && tkt_calls.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(art_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tkt_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Single-owner consolidation: when authd & ptyd owners are online, LiveDataPoller
+        //    performs 0 duplicate direct workspace probes.
+        poller.set_single_owner_online(true, true);
+        poller.trigger_refresh();
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(art_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tkt_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
