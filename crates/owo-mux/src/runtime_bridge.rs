@@ -35,6 +35,7 @@ use owo_ctl::{
     TccScopeGate, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
     MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
+use owo_ctl::is_permission_denied_io_error;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -3098,6 +3099,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if !self.auth_permissions_local.is_empty() {
                 poller.sync_tcc_from_permissions(&self.auth_permissions_local);
             }
+            poller.set_single_owner_online(self.authd_online, false);
             poller.set_active_workspace(active_sid, cwd);
             if !self.ptyd_session_targets.is_empty() {
                 poller.set_session_targets(self.ptyd_session_targets.clone());
@@ -3892,15 +3894,32 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Updates single-owner consolidation flags on the background [`LiveDataPoller`].
-    pub fn set_single_owner_online(&self, auth_online: bool, ptyd_online: bool) {
+    pub(crate) fn set_single_owner_online(&self, auth_online: bool, ptyd_online: bool) {
         if let Some(ref poller) = self.live_poller {
             poller.set_single_owner_online(auth_online, ptyd_online);
         }
     }
 
     /// Checks and records TCC gating for `path` without performing any filesystem syscalls.
-    pub fn gate_workspace_path(&mut self, path: &Path) -> TccGateDecision {
+    pub(crate) fn gate_workspace_path(&mut self, path: &Path) -> TccGateDecision {
         self.tcc_gate.gate_path(path)
+    }
+
+    /// Parses and records a `tcc_paused: true` reply from `auth.workspace_*` or `ptyd.artifact_list`.
+    fn record_tcc_paused_reply(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        payload: &Map<String, Value>,
+    ) -> (TccProtectedFolder, TccGateBlockReason) {
+        let folder = payload
+            .get("tcc_folder")
+            .and_then(Value::as_str)
+            .and_then(TccProtectedFolder::from_permission_slug)
+            .unwrap_or_else(|| self.tcc_gate.classify_path(cwd));
+        let reason = TccGateBlockReason::parse(payload.get("tcc_reason").and_then(Value::as_str));
+        self.record_tcc_scope_paused(session_id, cwd, folder, reason);
+        (folder, reason)
     }
 
     /// Surfaces a paused/latched TCC folder scope into the Right Panel empty reason and `⌘M`
@@ -4175,9 +4194,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .iter_mut()
                 .find(|r| r.bundle_id == "dev.owo.mux" && r.id == slug)
             {
-                if existing.status != "granted" || reason == TccGateBlockReason::DrUnstable {
+                if existing.status != "granted"
+                    || matches!(
+                        reason,
+                        TccGateBlockReason::DrUnstable | TccGateBlockReason::EpermLatched
+                    )
+                {
                     existing.latched = true;
-                    if existing.status == "unknown" {
+                    if existing.status == "unknown" || existing.status == "granted" {
                         existing.status = "paused".to_owned();
                     }
                 }
@@ -4281,17 +4305,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
         if data.get("tcc_paused") == Some(&Value::Bool(true)) {
-            let folder = data
-                .get("tcc_folder")
-                .and_then(Value::as_str)
-                .and_then(TccProtectedFolder::from_permission_slug)
-                .unwrap_or_else(|| self.tcc_gate.classify_path(Path::new(cwd)));
-            let reason = parse_tcc_block_reason(data.get("tcc_reason").and_then(Value::as_str));
-            self.record_tcc_scope_paused(&sid, Path::new(cwd), folder, reason);
-            if self.shell.right_panel().tickets.is_empty() {
-                self.shell.right_panel_mut().tickets_empty_reason =
-                    Some(format_tcc_paused_status(folder, reason));
-            }
+            let _ = self.record_tcc_paused_reply(&sid, Path::new(cwd), data);
             return;
         }
         let failed = data.get("failed") == Some(&Value::Bool(true));
@@ -9385,14 +9399,15 @@ fn request_pty_session_set_cwd<W: io::Write>(
 
 const WORKSPACE_AUTO_PRIME_COOLDOWN: Duration = Duration::from_secs(60);
 
-fn parse_tcc_block_reason(raw: Option<&str>) -> TccGateBlockReason {
-    match raw.unwrap_or_default() {
-        "dr_unstable" => TccGateBlockReason::DrUnstable,
-        "not_determined" => TccGateBlockReason::PermissionNotDetermined,
-        "denied" => TccGateBlockReason::PermissionDenied,
-        "restricted" => TccGateBlockReason::PermissionRestricted,
-        "eperm_latched" => TccGateBlockReason::EpermLatched,
-        _ => TccGateBlockReason::PermissionUnapproved,
+fn fail_closed_mux_gate_decision(cwd: &Path) -> TccGateDecision {
+    let folder = TccProtectedFolder::classify(cwd);
+    if folder.is_protected() {
+        TccGateDecision::Paused {
+            folder,
+            reason: TccGateBlockReason::DrUnstable,
+        }
+    } else {
+        TccGateDecision::Allowed
     }
 }
 
@@ -10644,8 +10659,10 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     }
                 }
                 MonitorAction::RefreshPermissions => {
-                    // If the user clicked Re-check after opening an unlock walkthrough with
-                    // verified healthy DR, explicitly clear the folder pause latch so scans resume.
+                    // On explicit user Re-check after an unlock walkthrough with verified DR,
+                    // unlock the folder latch and perform one user-initiated folder read check
+                    // so `auth.perm_report` synchronizes `owo-authd` and `owo-ptyd` via `owod`.
+                    let mut folder_recheck_entry: Option<MuxTccProbeEntry> = None;
                     if let Ok(mut guard) = runtime.lock() {
                         let unlock_target = guard
                             .shell
@@ -10667,14 +10684,46 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 workspace_last = None;
                                 workspace_tcc_paused_key = None;
                                 listed_session = None;
+                                if let Some(slug) = folder.permission_slug() {
+                                    let probe_path = Path::new(&active_cwd);
+                                    if guard.tcc_gate.classify_path(probe_path) == folder {
+                                        match std::fs::read_dir(probe_path) {
+                                            Ok(_) => {
+                                                guard.tcc_gate.observe_success(probe_path);
+                                                folder_recheck_entry = Some(MuxTccProbeEntry {
+                                                    permission: slug.to_owned(),
+                                                    status: "granted".to_owned(),
+                                                });
+                                            }
+                                            Err(err) if is_permission_denied_io_error(&err) => {
+                                                guard.tcc_gate.latch_eperm(folder);
+                                                guard.record_tcc_scope_paused(
+                                                    &active_ui_id,
+                                                    probe_path,
+                                                    folder,
+                                                    TccGateBlockReason::EpermLatched,
+                                                );
+                                                folder_recheck_entry = Some(MuxTccProbeEntry {
+                                                    permission: slug.to_owned(),
+                                                    status: "denied".to_owned(),
+                                                });
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    let report_entries = runtime
+                    let mut report_entries = runtime
                         .lock()
                         .ok()
                         .map(|g| g.mux_tcc_report_entries())
                         .unwrap_or_default();
+                    if let Some(entry) = folder_recheck_entry {
+                        report_entries.retain(|e| e.permission != entry.permission);
+                        report_entries.push(entry);
+                    }
                     if !report_entries.is_empty() {
                         if let Err(err) = send_mux_perm_report(
                             &mut stream,
@@ -11061,23 +11110,32 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 Err(err) => eprintln!("owo-mux service.health dispatch failed: {err}"),
             }
         }
+        let effective_ws_cwd = workspace_refresh
+            .as_ref()
+            .map(|(_, cwd)| cwd.as_str())
+            .unwrap_or(active_cwd.as_str());
         let ws_tcc_decision = if is_live_ws {
             runtime
                 .lock()
                 .ok()
-                .map(|mut g| g.gate_workspace_path(Path::new(&active_cwd)))
-                .unwrap_or(TccGateDecision::Allowed)
+                .map(|mut g| g.gate_workspace_path(Path::new(effective_ws_cwd)))
+                .unwrap_or_else(|| fail_closed_mux_gate_decision(Path::new(effective_ws_cwd)))
         } else {
             TccGateDecision::Allowed
         };
         if let TccGateDecision::Paused { folder, reason } = ws_tcc_decision {
-            let key = (active_ui_id.clone(), active_cwd.clone(), folder, reason);
+            let key = (
+                active_ui_id.clone(),
+                effective_ws_cwd.to_owned(),
+                folder,
+                reason,
+            );
             if workspace_tcc_paused_key.as_ref() != Some(&key) {
                 workspace_tcc_paused_key = Some(key);
                 if let Ok(mut guard) = runtime.lock() {
                     guard.record_tcc_scope_paused(
                         &active_ui_id,
-                        Path::new(&active_cwd),
+                        Path::new(effective_ws_cwd),
                         folder,
                         reason,
                     );
@@ -12382,11 +12440,21 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             }
                             Ok(()) => {
                                 if let Ok(mut guard) = runtime.lock() {
+                                    guard.apply_auth_permissions_payload(&result);
                                     guard.tcc_gate.set_dr_stable(true);
                                     if let Some(ref poller) = guard.live_poller {
                                         poller.set_tcc_dr_stable(true);
                                     }
                                 }
+                                let _ = send_auth_perm_call(
+                                    &mut stream,
+                                    &mut next_req_id,
+                                    &mut pending,
+                                    max_frame_bytes,
+                                    "perm_list",
+                                    json!({ "host_id": "local" }),
+                                    PendingMuxReq::AuthPermList,
+                                );
                                 if let Err(err) = send_auth_perm_call(
                                     &mut stream,
                                     &mut next_req_id,
@@ -12590,21 +12658,10 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                         .or_default()
                                         .owner_files = files;
                                     if is_tcc_paused {
-                                        let folder = result
-                                            .get("tcc_folder")
-                                            .and_then(Value::as_str)
-                                            .and_then(TccProtectedFolder::from_permission_slug)
-                                            .unwrap_or_else(|| {
-                                                guard.tcc_gate.classify_path(Path::new(&cwd))
-                                            });
-                                        let reason = parse_tcc_block_reason(
-                                            result.get("tcc_reason").and_then(Value::as_str),
-                                        );
-                                        guard.record_tcc_scope_paused(
+                                        let (folder, reason) = guard.record_tcc_paused_reply(
                                             &session,
                                             Path::new(&cwd),
-                                            folder,
-                                            reason,
+                                            &result,
                                         );
                                         if files_empty {
                                             guard.shell_mut().right_panel_mut().artifact_list_error =
@@ -12732,7 +12789,10 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         let tcc_allowed = runtime
                             .lock()
                             .ok()
-                            .is_none_or(|g| g.tcc_gate().check_path(Path::new(&cwd)).is_allowed());
+                            .map(|g| g.tcc_gate().check_path(Path::new(&cwd)).is_allowed())
+                            .unwrap_or_else(|| {
+                                fail_closed_mux_gate_decision(Path::new(&cwd)).is_allowed()
+                            });
                         if !is_refresh
                             && tcc_allowed
                             && result.get("tcc_paused") != Some(&Value::Bool(true))

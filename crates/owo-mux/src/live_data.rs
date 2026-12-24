@@ -22,8 +22,9 @@ use owo_ctl::agent_profile::{
     split_command_line, AgentProfile, AuthSwitchTier, LocalSessionProbe, ProviderQuotaReading,
 };
 use owo_ctl::{
-    is_permission_denied_message, ArtifactKind, ArtifactRef, TccGateBlockReason, TccGateDecision,
-    TccProtectedFolder, TccScopeGate, TccScopePermission,
+    aggregate_scope_permission, is_permission_denied_io_error, is_permission_denied_message,
+    ArtifactKind, ArtifactRef, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
+    TccScopeGate, TccScopePermission,
 };
 use serde_json::{Map, Value};
 
@@ -282,26 +283,21 @@ pub fn format_tcc_paused_status(
 }
 
 /// Synchronizes a [`TccScopeGate`] with the merged `permissions.local` / service permission rows.
+/// Requires `dev.owo.mux` affirmatively `dr_stable == Some(true)` and zero unstable Mux/bare-daemon
+/// rows, and aggregates per-folder status fail-closed (most-restrictive wins).
 pub fn sync_tcc_gate_from_permissions(
     gate: &mut TccScopeGate,
     rows: &[PermissionHealthRow],
 ) {
     let any_unstable = rows.iter().any(|r| {
-        r.has_unstable_dr()
-            && (matches!(
-                r.bundle_id.as_str(),
-                "dev.owo.mux" | "dev.owo.ptyd" | "dev.owo.authd" | "dev.owo.auth-probe"
-            ) || r.is_bare_daemon)
+        r.has_unstable_dr() && (r.bundle_id == "dev.owo.mux" || r.is_bare_daemon)
     });
-    let any_verified_stable = rows.iter().any(|r| {
-        r.dr_stable == Some(true)
-            && matches!(
-                r.bundle_id.as_str(),
-                "dev.owo.mux" | "dev.owo.ptyd" | "dev.owo.authd"
-            )
-    });
-    gate.set_dr_stable(!any_unstable && any_verified_stable);
+    let own_verified_stable = rows
+        .iter()
+        .any(|r| r.dr_stable == Some(true) && r.bundle_id == "dev.owo.mux");
+    let dr_ok = !any_unstable && own_verified_stable;
 
+    let mut aggregated: BTreeMap<TccProtectedFolder, (TccScopePermission, bool)> = BTreeMap::new();
     for row in rows {
         if !matches!(
             row.bundle_id.as_str(),
@@ -312,14 +308,18 @@ pub fn sync_tcc_gate_from_permissions(
         let Some(folder) = TccProtectedFolder::from_permission_slug(&row.id) else {
             continue;
         };
-        if row.status == "granted" && !row.has_unstable_dr() {
-            gate.set_scope_permission(folder, TccScopePermission::Granted);
-        } else if row.latched || matches!(row.status.as_str(), "latched" | "paused") {
-            gate.latch_eperm(folder);
+        let latched = row.status != "granted"
+            && (row.latched || matches!(row.status.as_str(), "latched" | "paused"));
+        let perm = if row.status == "granted" && !row.has_unstable_dr() {
+            TccScopePermission::Granted
         } else {
-            gate.set_scope_permission(folder, TccScopePermission::parse_status(&row.status));
-        }
+            TccScopePermission::parse_status(&row.status)
+        };
+        let next = aggregate_scope_permission(aggregated.get(&folder).copied(), perm, latched);
+        aggregated.insert(folder, next);
     }
+
+    gate.apply_permission_snapshot(dr_ok, &aggregated);
 }
 
 /// Returns the local machine's short hostname (stripping `.local`), falling back to `"localhost"`.
@@ -871,20 +871,70 @@ pub fn parse_github_remote_url(raw_url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-/// Scans the configured workspace artifacts folder behind [`TccScopeGate`], performing ZERO
-/// filesystem syscalls when `cwd` falls inside a paused/unapproved/DR-unstable/EPERM-latched folder.
-pub fn scan_workspace_artifacts_gated(
+fn observe_mux_io_err_with_symlink(
+    gate: &mut TccScopeGate,
+    primary: &Path,
+    fallback: Option<&Path>,
+    err: &std::io::Error,
+) -> Option<TccProtectedFolder> {
+    if !is_permission_denied_io_error(err) {
+        return None;
+    }
+    gate.observe_io_error(primary, err)
+        .or_else(|| fallback.and_then(|p| gate.observe_io_error(p, err)))
+        .or_else(|| {
+            fs::read_link(primary).ok().and_then(|target| {
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    primary.parent().map_or(target.clone(), |p| p.join(&target))
+                };
+                gate.observe_io_error(&resolved, err)
+            })
+        })
+}
+
+fn canonicalize_and_gate(
+    path: &Path,
+    mut gate: Option<&mut TccScopeGate>,
+) -> Result<PathBuf, (TccProtectedFolder, TccGateBlockReason)> {
+    if let Some(ref mut g) = gate {
+        if let TccGateDecision::Paused { folder, reason } = g.gate_path(path) {
+            return Err((folder, reason));
+        }
+    }
+    match fs::canonicalize(path) {
+        Ok(canon) => {
+            if let Some(ref mut g) = gate {
+                if canon != path {
+                    if let TccGateDecision::Paused { folder, reason } = g.gate_path(&canon) {
+                        return Err((folder, reason));
+                    }
+                }
+            }
+            Ok(canon)
+        }
+        Err(err) => {
+            if let Some(ref mut g) = gate {
+                if let Some(folder) = observe_mux_io_err_with_symlink(g, path, None, &err) {
+                    return Err((folder, TccGateBlockReason::EpermLatched));
+                }
+            }
+            Ok(path.to_path_buf())
+        }
+    }
+}
+
+fn scan_workspace_artifacts_impl(
     cwd: &Path,
     artifacts_dir: &str,
     max_items: usize,
-    gate: &mut TccScopeGate,
+    mut gate: Option<&mut TccScopeGate>,
 ) -> Result<Vec<ArtifactEntry>, (TccProtectedFolder, TccGateBlockReason)> {
     if max_items == 0 || is_placeholder_cwd(cwd) {
         return Ok(Vec::new());
     }
-    if let TccGateDecision::Paused { folder, reason } = gate.gate_path(cwd) {
-        return Err((folder, reason));
-    }
+    let canon_cwd = canonicalize_and_gate(cwd, gate.as_deref_mut())?;
     let dir_name = artifacts_dir.trim();
     let effective_dir = if dir_name.is_empty() {
         DEFAULT_ARTIFACTS_DIR
@@ -894,13 +944,16 @@ pub fn scan_workspace_artifacts_gated(
     let rel_or_abs = Path::new(effective_dir);
     let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
     if rel_or_abs.is_absolute() {
-        if let TccGateDecision::Paused { folder, reason } = gate.gate_path(rel_or_abs) {
-            return Err((folder, reason));
-        }
-        candidate_dirs.push(rel_or_abs.to_path_buf());
+        let abs_dir = canonicalize_and_gate(rel_or_abs, gate.as_deref_mut())?;
+        candidate_dirs.push(abs_dir);
     } else {
-        let workspace_root = resolve_workspace_root(cwd);
-        candidate_dirs.push(cwd.join(rel_or_abs));
+        let workspace_root = resolve_workspace_root(&canon_cwd);
+        if let Some(ref mut g) = gate {
+            if let TccGateDecision::Paused { folder, reason } = g.gate_path(&workspace_root) {
+                return Err((folder, reason));
+            }
+        }
+        candidate_dirs.push(canon_cwd.join(rel_or_abs));
         candidate_dirs.push(workspace_root.join(rel_or_abs));
     }
 
@@ -908,26 +961,43 @@ pub fn scan_workspace_artifacts_gated(
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
     for dir in candidate_dirs {
-        if let TccGateDecision::Paused { folder, reason } = gate.gate_path(&dir) {
-            return Err((folder, reason));
+        if let Some(ref mut g) = gate {
+            if let TccGateDecision::Paused { folder, reason } = g.gate_path(&dir) {
+                return Err((folder, reason));
+            }
         }
         let canon_dir = match fs::canonicalize(&dir) {
             Ok(c) => c,
             Err(err) => {
-                if let Some(folder) = gate.observe_io_error(&dir, &err) {
-                    return Err((folder, TccGateBlockReason::EpermLatched));
+                if let Some(ref mut g) = gate {
+                    if let Some(folder) =
+                        observe_mux_io_err_with_symlink(g, &dir, Some(&canon_cwd), &err)
+                    {
+                        return Err((folder, TccGateBlockReason::EpermLatched));
+                    }
                 }
                 continue;
             }
         };
-        if !visited_dirs.insert(canon_dir) {
+        if let Some(ref mut g) = gate {
+            if canon_dir != dir {
+                if let TccGateDecision::Paused { folder, reason } = g.gate_path(&canon_dir) {
+                    return Err((folder, reason));
+                }
+            }
+        }
+        if !visited_dirs.insert(canon_dir.clone()) {
             continue;
         }
-        let rd = match fs::read_dir(&dir) {
+        let rd = match fs::read_dir(&canon_dir) {
             Ok(rd) => rd,
             Err(err) => {
-                if let Some(folder) = gate.observe_io_error(&dir, &err) {
-                    return Err((folder, TccGateBlockReason::EpermLatched));
+                if let Some(ref mut g) = gate {
+                    if let Some(folder) =
+                        observe_mux_io_err_with_symlink(g, &canon_dir, Some(&dir), &err)
+                    {
+                        return Err((folder, TccGateBlockReason::EpermLatched));
+                    }
                 }
                 continue;
             }
@@ -959,7 +1029,10 @@ pub fn scan_workspace_artifacts_gated(
         }
     }
 
-    gate.observe_success(cwd);
+    if let Some(ref mut g) = gate {
+        g.observe_success(&canon_cwd);
+        g.observe_success(cwd);
+    }
     let now = SystemTime::now();
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     Ok(items
@@ -986,6 +1059,17 @@ pub fn scan_workspace_artifacts_gated(
         .collect())
 }
 
+/// Scans the configured workspace artifacts folder behind [`TccScopeGate`], performing ZERO
+/// filesystem syscalls when `cwd` falls inside a paused/unapproved/DR-unstable/EPERM-latched folder.
+pub fn scan_workspace_artifacts_gated(
+    cwd: &Path,
+    artifacts_dir: &str,
+    max_items: usize,
+    gate: &mut TccScopeGate,
+) -> Result<Vec<ArtifactEntry>, (TccProtectedFolder, TccGateBlockReason)> {
+    scan_workspace_artifacts_impl(cwd, artifacts_dir, max_items, Some(gate))
+}
+
 /// Scans the configured workspace artifacts folder (default `"artifacts"`, configurable via
 /// `mux.artifacts_dir`) under `cwd` and its enclosing git workspace root.
 /// Skips dotfiles, directories, symlinks, and non-artifact files; sorted newest-first.
@@ -995,89 +1079,7 @@ pub fn scan_workspace_artifacts(
     artifacts_dir: &str,
     max_items: usize,
 ) -> Vec<ArtifactEntry> {
-    if max_items == 0 || is_placeholder_cwd(cwd) {
-        return Vec::new();
-    }
-    let dir_name = artifacts_dir.trim();
-    let effective_dir = if dir_name.is_empty() {
-        DEFAULT_ARTIFACTS_DIR
-    } else {
-        dir_name
-    };
-    let rel_or_abs = Path::new(effective_dir);
-    let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
-    if rel_or_abs.is_absolute() {
-        candidate_dirs.push(rel_or_abs.to_path_buf());
-    } else {
-        let workspace_root = resolve_workspace_root(cwd);
-        candidate_dirs.push(cwd.join(rel_or_abs));
-        candidate_dirs.push(workspace_root.join(rel_or_abs));
-    }
-
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
-    for dir in candidate_dirs {
-        let Ok(canon_dir) = fs::canonicalize(&dir) else {
-            continue;
-        };
-        if !visited_dirs.insert(canon_dir) {
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.is_empty() || name_str.starts_with('.') {
-                continue;
-            }
-            let full = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&full) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let Some(kind) = artifact_kind_from_path(&full) else {
-                continue;
-            };
-            let dedup_key = fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
-            if !seen_paths.insert(dedup_key) {
-                continue;
-            }
-            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            items.push((mtime, name_str.to_owned(), kind, full));
-        }
-    }
-
-    let now = SystemTime::now();
-    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    items
-        .into_iter()
-        .take(max_items)
-        .map(|(mtime, title, kind, path)| {
-            let updated_label = if mtime == UNIX_EPOCH {
-                "—".to_owned()
-            } else {
-                now.duration_since(mtime).ok().map_or_else(
-                    || "just now".to_owned(),
-                    |d| format_relative_age(d.as_secs()),
-                )
-            };
-            ArtifactEntry {
-                title,
-                kind: kind.to_owned(),
-                updated_label,
-                preview: String::new(),
-                path: Some(path),
-                remote_ref: None,
-            }
-        })
-        .collect()
+    scan_workspace_artifacts_impl(cwd, artifacts_dir, max_items, None).unwrap_or_default()
 }
 
 /// Parses a local markdown issue tracker (`docs/agents/issue-tracker.md`) supporting both
@@ -1300,18 +1302,24 @@ pub fn scan_local_tickets(cwd: &Path) -> Option<Vec<TicketEntry>> {
     None
 }
 
-/// Resolves workspace tickets behind [`TccScopeGate`], performing ZERO filesystem syscalls or
-/// `git`/`gh` spawns when `cwd` falls inside a paused/unapproved/DR-unstable/EPERM-latched folder.
-pub fn fetch_workspace_tickets_gated(
+fn fetch_workspace_tickets_impl(
     cwd: &Path,
-    gate: &mut TccScopeGate,
+    mut gate: Option<&mut TccScopeGate>,
 ) -> Result<IssuesRefresh, (TccProtectedFolder, TccGateBlockReason)> {
-    if let TccGateDecision::Paused { folder, reason } = gate.gate_path(cwd) {
-        return Err((folder, reason));
+    let canon_cwd = canonicalize_and_gate(cwd, gate.as_deref_mut())?;
+    let root = resolve_workspace_root(&canon_cwd);
+    if let Some(ref mut g) = gate {
+        if let TccGateDecision::Paused { folder, reason } = g.gate_path(&root) {
+            return Err((folder, reason));
+        }
     }
 
-    if let Some(tickets) = scan_local_tickets(cwd) {
-        gate.observe_success(cwd);
+    if let Some(tickets) = scan_local_tickets(&canon_cwd) {
+        if let Some(ref mut g) = gate {
+            g.observe_success(&root);
+            g.observe_success(&canon_cwd);
+            g.observe_success(cwd);
+        }
         let empty_message = if tickets.is_empty() {
             "No local tickets".to_owned()
         } else {
@@ -1323,13 +1331,18 @@ pub fn fetch_workspace_tickets_gated(
         });
     }
 
-    let root = resolve_workspace_root(cwd);
     let root_str = root.to_string_lossy();
     let (git_ok, git_out, git_err) =
         run_readonly_cli("git", &["-C", root_str.as_ref(), "remote", "get-url", "origin"]);
     if !git_ok && is_permission_denied_message(&git_err) {
-        if let Some(folder) = gate.observe_error_message(cwd, &git_err) {
-            return Err((folder, TccGateBlockReason::EpermLatched));
+        if let Some(ref mut g) = gate {
+            if let Some(folder) = g
+                .observe_error_message(&root, &git_err)
+                .or_else(|| g.observe_error_message(&canon_cwd, &git_err))
+                .or_else(|| g.observe_error_message(cwd, &git_err))
+            {
+                return Err((folder, TccGateBlockReason::EpermLatched));
+            }
         }
     }
     let Some(repo) = git_ok
@@ -1364,7 +1377,11 @@ pub fn fetch_workspace_tickets_gated(
 
     match parse_gh_issues_json(&gh_out, Some(&repo)) {
         Ok(tickets) => {
-            gate.observe_success(cwd);
+            if let Some(ref mut g) = gate {
+                g.observe_success(&root);
+                g.observe_success(&canon_cwd);
+                g.observe_success(cwd);
+            }
             let empty_message = if tickets.is_empty() {
                 "No open issues".to_owned()
             } else {
@@ -1382,74 +1399,24 @@ pub fn fetch_workspace_tickets_gated(
     }
 }
 
+/// Resolves workspace tickets behind [`TccScopeGate`], performing ZERO filesystem syscalls or
+/// `git`/`gh` spawns when `cwd` falls inside a paused/unapproved/DR-unstable/EPERM-latched folder.
+pub fn fetch_workspace_tickets_gated(
+    cwd: &Path,
+    gate: &mut TccScopeGate,
+) -> Result<IssuesRefresh, (TccProtectedFolder, TccGateBlockReason)> {
+    fetch_workspace_tickets_impl(cwd, Some(gate))
+}
+
 /// Resolves workspace tickets for `cwd`: prefers local tickets (`docs/agents/issue-tracker.md` or
 /// `tickets/*.md`), otherwise queries open GitHub issues via `gh issue list` for the workspace's
 /// `origin` GitHub remote. Fails open cleanly when `gh` is missing or offline.
 #[must_use]
 pub fn fetch_workspace_tickets(cwd: &Path) -> IssuesRefresh {
-    if let Some(tickets) = scan_local_tickets(cwd) {
-        let empty_message = if tickets.is_empty() {
-            "No local tickets".to_owned()
-        } else {
-            String::new()
-        };
-        return IssuesRefresh {
-            tickets,
-            empty_message,
-        };
-    }
-
-    let root = resolve_workspace_root(cwd);
-    let root_str = root.to_string_lossy();
-    let (git_ok, git_out, _) =
-        run_readonly_cli("git", &["-C", root_str.as_ref(), "remote", "get-url", "origin"]);
-    let Some(repo) = git_ok
-        .then(|| parse_github_remote_url(&git_out))
-        .flatten()
-    else {
-        return IssuesRefresh {
-            tickets: Vec::new(),
-            empty_message: "No local tickets or GitHub remote".to_owned(),
-        };
-    };
-
-    let (gh_ok, gh_out, _) = run_readonly_cli(
-        "gh",
-        &[
-            "issue",
-            "list",
-            "--repo",
-            &repo,
-            "--limit",
-            "30",
-            "--json",
-            "number,title,state,labels,url",
-        ],
-    );
-    if !gh_ok {
-        return IssuesRefresh {
-            tickets: Vec::new(),
-            empty_message: "GitHub issues unavailable (gh offline or not installed)".to_owned(),
-        };
-    }
-
-    match parse_gh_issues_json(&gh_out, Some(&repo)) {
-        Ok(tickets) => {
-            let empty_message = if tickets.is_empty() {
-                "No open issues".to_owned()
-            } else {
-                String::new()
-            };
-            IssuesRefresh {
-                tickets,
-                empty_message,
-            }
-        }
-        Err(_) => IssuesRefresh {
-            tickets: Vec::new(),
-            empty_message: "Unable to parse GitHub issues".to_owned(),
-        },
-    }
+    fetch_workspace_tickets_impl(cwd, None).unwrap_or_else(|_| IssuesRefresh {
+        tickets: Vec::new(),
+        empty_message: "No local tickets or GitHub remote".to_owned(),
+    })
 }
 
 /// Resolves the enclosing git repository root by walking `dir` and its ancestors for a `.git`
@@ -4063,6 +4030,44 @@ fn poller_is_shutdown(signal: &(Mutex<PollerSignal>, Condvar)) -> bool {
     signal.0.lock().ok().is_none_or(|g| g.shutdown)
 }
 
+fn fail_closed_lock_decision(cwd: &Path) -> TccGateDecision {
+    let folder = TccProtectedFolder::classify(cwd);
+    if folder.is_protected() {
+        TccGateDecision::Paused {
+            folder,
+            reason: TccGateBlockReason::DrUnstable,
+        }
+    } else {
+        TccGateDecision::Allowed
+    }
+}
+
+fn emit_tcc_paused(
+    tx: &mpsc::Sender<LiveDataUpdate>,
+    last_paused_key: &mut Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)>,
+    session_id: &str,
+    cwd: &Path,
+    folder: TccProtectedFolder,
+    reason: TccGateBlockReason,
+) -> bool {
+    let paused_key = (session_id.to_owned(), cwd.to_path_buf(), folder, reason);
+    if last_paused_key.as_ref() != Some(&paused_key) {
+        if tx
+            .send(LiveDataUpdate::TccScopePaused {
+                session_id: session_id.to_owned(),
+                cwd: cwd.to_path_buf(),
+                folder,
+                reason,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        *last_paused_key = Some(paused_key);
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_live_data_loop(
     tx: mpsc::Sender<LiveDataUpdate>,
@@ -4154,27 +4159,21 @@ fn run_live_data_loop(
                     .map(|g| *g)
                     .unwrap_or((false, false));
 
-                let gate_decision = tcc_gate
-                    .lock()
-                    .ok()
-                    .map(|mut g| g.gate_path(&cwd))
-                    .unwrap_or(TccGateDecision::Allowed);
+                let (gate_decision, gate_snapshot) = match tcc_gate.lock() {
+                    Ok(mut g) => (g.gate_path(&cwd), Some(g.clone())),
+                    Err(_) => (fail_closed_lock_decision(&cwd), None),
+                };
 
                 if let TccGateDecision::Paused { folder, reason } = gate_decision {
-                    let paused_key = (session_id.clone(), cwd.clone(), folder, reason);
-                    if last_paused_key.as_ref() != Some(&paused_key) {
-                        if tx
-                            .send(LiveDataUpdate::TccScopePaused {
-                                session_id,
-                                cwd,
-                                folder,
-                                reason,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        last_paused_key = Some(paused_key);
+                    if !emit_tcc_paused(
+                        &tx,
+                        &mut last_paused_key,
+                        &session_id,
+                        &cwd,
+                        folder,
+                        reason,
+                    ) {
+                        break;
                     }
                 } else {
                     last_paused_key = None;
@@ -4192,13 +4191,20 @@ fn run_live_data_loop(
                                 now.saturating_duration_since(t) >= WORKSPACE_ARTIFACTS_INTERVAL
                             });
                         if need_artifacts {
-                            let art_res = if let Ok(mut gate) = tcc_gate.lock() {
-                                probe_artifacts(&cwd, &art_dir, DEFAULT_MAX_ARTIFACTS, &mut gate)
-                            } else {
-                                Ok(Vec::new())
-                            };
+                            // Never hold `tcc_gate.lock()` across filesystem scans.
+                            let mut local_gate =
+                                gate_snapshot.clone().unwrap_or_else(TccScopeGate::new);
+                            let art_res = probe_artifacts(
+                                &cwd,
+                                &art_dir,
+                                DEFAULT_MAX_ARTIFACTS,
+                                &mut local_gate,
+                            );
                             match art_res {
                                 Ok(files) => {
+                                    if let Ok(mut g) = tcc_gate.lock() {
+                                        g.observe_success(&cwd);
+                                    }
                                     if tx
                                         .send(LiveDataUpdate::SessionArtifacts {
                                             session_id: session_id.clone(),
@@ -4213,21 +4219,20 @@ fn run_live_data_loop(
                                     last_artifacts_at = Some(Instant::now());
                                 }
                                 Err((folder, reason)) => {
-                                    let paused_key =
-                                        (session_id.clone(), cwd.clone(), folder, reason);
-                                    if last_paused_key.as_ref() != Some(&paused_key) {
-                                        if tx
-                                            .send(LiveDataUpdate::TccScopePaused {
-                                                session_id: session_id.clone(),
-                                                cwd: cwd.clone(),
-                                                folder,
-                                                reason,
-                                            })
-                                            .is_err()
-                                        {
-                                            break;
+                                    if reason == TccGateBlockReason::EpermLatched {
+                                        if let Ok(mut g) = tcc_gate.lock() {
+                                            g.latch_eperm(folder);
                                         }
-                                        last_paused_key = Some(paused_key);
+                                    }
+                                    if !emit_tcc_paused(
+                                        &tx,
+                                        &mut last_paused_key,
+                                        &session_id,
+                                        &cwd,
+                                        folder,
+                                        reason,
+                                    ) {
+                                        break;
                                     }
                                 }
                             }
@@ -4239,10 +4244,10 @@ fn run_live_data_loop(
                     }
 
                     // Re-check gate before ticket probe in case artifact probe just latched EPERM.
-                    let still_allowed = tcc_gate
-                        .lock()
-                        .ok()
-                        .is_none_or(|g| g.check_path(&cwd).is_allowed());
+                    let (still_allowed, ticket_gate_snapshot) = match tcc_gate.lock() {
+                        Ok(g) => (g.check_path(&cwd).is_allowed(), Some(g.clone())),
+                        Err(_) => (fail_closed_lock_decision(&cwd).is_allowed(), None),
+                    };
 
                     if still_allowed && !auth_owner_online {
                         let tkt_key = (session_id.clone(), cwd.clone());
@@ -4252,16 +4257,15 @@ fn run_live_data_loop(
                                 now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL
                             });
                         if need_tickets {
-                            let tkt_res = if let Ok(mut gate) = tcc_gate.lock() {
-                                probe_tickets(&cwd, &mut gate)
-                            } else {
-                                Ok(IssuesRefresh {
-                                    tickets: Vec::new(),
-                                    empty_message: String::new(),
-                                })
-                            };
+                            // Never hold `tcc_gate.lock()` across `git`/`gh` subprocesses.
+                            let mut local_gate =
+                                ticket_gate_snapshot.unwrap_or_else(TccScopeGate::new);
+                            let tkt_res = probe_tickets(&cwd, &mut local_gate);
                             match tkt_res {
                                 Ok(refresh) => {
+                                    if let Ok(mut g) = tcc_gate.lock() {
+                                        g.observe_success(&cwd);
+                                    }
                                     if tx
                                         .send(LiveDataUpdate::SessionGithubIssues {
                                             session_id,
@@ -4277,20 +4281,20 @@ fn run_live_data_loop(
                                     last_tickets_at = Some(Instant::now());
                                 }
                                 Err((folder, reason)) => {
-                                    let paused_key = (session_id.clone(), cwd.clone(), folder, reason);
-                                    if last_paused_key.as_ref() != Some(&paused_key) {
-                                        if tx
-                                            .send(LiveDataUpdate::TccScopePaused {
-                                                session_id,
-                                                cwd,
-                                                folder,
-                                                reason,
-                                            })
-                                            .is_err()
-                                        {
-                                            break;
+                                    if reason == TccGateBlockReason::EpermLatched {
+                                        if let Ok(mut g) = tcc_gate.lock() {
+                                            g.latch_eperm(folder);
                                         }
-                                        last_paused_key = Some(paused_key);
+                                    }
+                                    if !emit_tcc_paused(
+                                        &tx,
+                                        &mut last_paused_key,
+                                        &session_id,
+                                        &cwd,
+                                        folder,
+                                        reason,
+                                    ) {
+                                        break;
                                     }
                                 }
                             }
@@ -5082,85 +5086,198 @@ mod daemon_health_tests {
             }),
         );
 
-        // 1. dr_stable == false -> 0 artifact/ticket probes across repeated refresh triggers.
-        poller.set_active_workspace("s1".to_owned(), docs_repo.clone());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut saw_dr_pause = false;
-        while Instant::now() < deadline && !saw_dr_pause {
-            for upd in poller.drain_updates() {
-                if matches!(
-                    upd,
-                    LiveDataUpdate::TccScopePaused {
-                        folder: TccProtectedFolder::Documents,
-                        reason: TccGateBlockReason::DrUnstable,
-                        ..
+        let wait_for_pause = |expected: TccGateBlockReason| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                for upd in poller.drain_updates() {
+                    if matches!(
+                        upd,
+                        LiveDataUpdate::TccScopePaused {
+                            folder: TccProtectedFolder::Documents,
+                            reason,
+                            ..
+                        } if reason == expected
+                    ) {
+                        return true;
                     }
-                ) {
-                    saw_dr_pause = true;
                 }
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(15));
-        }
-        assert!(saw_dr_pause, "expected TccScopePaused(DrUnstable)");
-        poller.trigger_refresh();
-        thread::sleep(Duration::from_millis(150));
+            false
+        };
+
+        let wait_for_metrics_tick = || {
+            poller.trigger_refresh();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                for upd in poller.drain_updates() {
+                    if matches!(upd, LiveDataUpdate::SystemMetrics { .. }) {
+                        return true;
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+
+        poller.set_active_workspace("s1".to_owned(), docs_repo.clone());
+        assert!(wait_for_pause(TccGateBlockReason::DrUnstable));
+        assert!(wait_for_metrics_tick());
         assert_eq!(art_calls.load(Ordering::SeqCst), 0);
         assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
 
-        // 2. dr_stable == true but scope unapproved -> still 0 probes.
         poller.set_tcc_dr_stable(true);
         poller.trigger_refresh();
-        thread::sleep(Duration::from_millis(150));
+        assert!(wait_for_pause(TccGateBlockReason::PermissionUnapproved));
         assert_eq!(art_calls.load(Ordering::SeqCst), 0);
         assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
 
-        // 3. Explicit unlock while EPERM occurs -> probes once, latches closed; follow-ups do 0 calls.
         assert!(poller.unlock_tcc_scope(TccProtectedFolder::Documents));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut saw_eperm_pause = false;
-        while Instant::now() < deadline && !saw_eperm_pause {
-            for upd in poller.drain_updates() {
-                if matches!(
-                    upd,
-                    LiveDataUpdate::TccScopePaused {
-                        folder: TccProtectedFolder::Documents,
-                        reason: TccGateBlockReason::EpermLatched,
-                        ..
-                    }
-                ) {
-                    saw_eperm_pause = true;
-                }
-            }
-            thread::sleep(Duration::from_millis(15));
-        }
-        assert!(saw_eperm_pause, "expected TccScopePaused(EpermLatched)");
+        assert!(wait_for_pause(TccGateBlockReason::EpermLatched));
         assert_eq!(art_calls.load(Ordering::SeqCst), 1);
         assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
-        poller.trigger_refresh();
-        thread::sleep(Duration::from_millis(150));
-        assert_eq!(
-            art_calls.load(Ordering::SeqCst),
-            1,
-            "latched EPERM scope must perform 0 follow-up probes"
-        );
+        assert!(wait_for_metrics_tick());
+        assert_eq!(art_calls.load(Ordering::SeqCst), 1);
 
-        // 4. Clear EPERM + explicit unlock -> probes resume cleanly.
         fail_eperm.store(false, Ordering::SeqCst);
         assert!(poller.unlock_tcc_scope(TccProtectedFolder::Documents));
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && tkt_calls.load(Ordering::SeqCst) == 0 {
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(art_calls.load(Ordering::SeqCst), 2);
         assert_eq!(tkt_calls.load(Ordering::SeqCst), 1);
 
-        // 5. Single-owner consolidation: when authd & ptyd owners are online, LiveDataPoller
-        //    performs 0 duplicate direct workspace probes.
-        poller.set_single_owner_online(true, true);
-        poller.trigger_refresh();
-        thread::sleep(Duration::from_millis(150));
-        assert_eq!(art_calls.load(Ordering::SeqCst), 2);
+        // Partial and full single-owner consolidation.
+        poller.set_single_owner_online(true, false);
+        assert!(wait_for_metrics_tick());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && art_calls.load(Ordering::SeqCst) < 3 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(art_calls.load(Ordering::SeqCst), 3);
         assert_eq!(tkt_calls.load(Ordering::SeqCst), 1);
+
+        poller.set_single_owner_online(false, true);
+        assert!(wait_for_metrics_tick());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && tkt_calls.load(Ordering::SeqCst) < 2 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(art_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(tkt_calls.load(Ordering::SeqCst), 2);
+
+        poller.set_single_owner_online(true, true);
+        assert!(wait_for_metrics_tick());
+        assert_eq!(art_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(tkt_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn gated_mux_workspace_scanners_and_permission_sync_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-mux-tcc-scanners-470-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _guard = TempDirGuard(root.clone());
+        let fake_home = root.join("home");
+        let docs_repo = fake_home.join("Documents").join("workspace").join("repo");
+        let sym_into_docs = root.join("sym-docs");
+        fs::create_dir_all(docs_repo.join("artifacts"))?;
+        fs::create_dir_all(docs_repo.join("docs/agents"))?;
+        fs::write(docs_repo.join("artifacts/plan.md"), "# Plan")?;
+        fs::write(
+            docs_repo.join("docs/agents/issue-tracker.md"),
+            "- [ ] #99 Protected ticket\n",
+        )?;
+        std::os::unix::fs::symlink(&docs_repo, &sym_into_docs)?;
+
+        let mut gate = TccScopeGate::with_home(Some(fake_home));
+        assert_eq!(
+            scan_workspace_artifacts_gated(&docs_repo, DEFAULT_ARTIFACTS_DIR, 10, &mut gate),
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
+        );
+        assert_eq!(
+            scan_workspace_artifacts_gated(&sym_into_docs, DEFAULT_ARTIFACTS_DIR, 10, &mut gate),
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
+        );
+        assert_eq!(
+            fetch_workspace_tickets_gated(&docs_repo, &mut gate),
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
+        );
+        assert_eq!(
+            fetch_workspace_tickets_gated(&sym_into_docs, &mut gate),
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
+        );
+
+        let partial_rows = parse_auth_permissions_local(
+            serde_json::json!({
+                "items": [
+                    { "bundle_id": "dev.owo.ptyd", "id": "code_signing", "status": "granted", "dr_stable": true }
+                ]
+            })
+            .as_object()
+            .ok_or("obj")?,
+        );
+        sync_tcc_gate_from_permissions(&mut gate, &partial_rows);
+        assert!(!gate.dr_stable());
+
+        let conflicted_rows = parse_auth_permissions_local(
+            serde_json::json!({
+                "items": [
+                    { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                    { "bundle_id": "dev.owo.authd", "id": "documents_folder", "status": "denied", "dr_stable": true },
+                    { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+                ]
+            })
+            .as_object()
+            .ok_or("obj")?,
+        );
+        sync_tcc_gate_from_permissions(&mut gate, &conflicted_rows);
+        assert!(gate.dr_stable());
+        assert_eq!(
+            fetch_workspace_tickets_gated(&docs_repo, &mut gate),
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::PermissionDenied))
+        );
+
+        let granted_rows = parse_auth_permissions_local(
+            serde_json::json!({
+                "items": [
+                    { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                    { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+                ]
+            })
+            .as_object()
+            .ok_or("obj")?,
+        );
+        sync_tcc_gate_from_permissions(&mut gate, &granted_rows);
+        let arts = scan_workspace_artifacts_gated(&docs_repo, DEFAULT_ARTIFACTS_DIR, 10, &mut gate)
+            .map_err(|e| format!("unexpected pause: {e:?}"))?;
+        assert_eq!(arts.len(), 1);
+        let tkts = fetch_workspace_tickets_gated(&docs_repo, &mut gate)
+            .map_err(|e| format!("unexpected pause: {e:?}"))?;
+        assert_eq!(tkts.tickets.len(), 1);
+        assert!(
+            format_tcc_paused_status(TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable)
+                .contains("unstable code signature")
+        );
+        assert!(
+            format_tcc_paused_status(
+                TccProtectedFolder::Documents,
+                TccGateBlockReason::EpermLatched
+            )
+            .contains("unlock Documents Access")
+        );
+        Ok(())
     }
 
     #[test]

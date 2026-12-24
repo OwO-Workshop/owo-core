@@ -2,7 +2,7 @@
 //! and independent LaunchAgent `owod.sock` reconnect loop (`CHARTER.md` §§3, 10.2, 10.5).
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -16,12 +16,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    is_valid_host_id, parse_hub_draining_reconnect_ms, read_frame, recv_stream_fd, set_fd_cloexec,
-    wait_ready, write_frame, AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock,
-    CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventSpec, HelloParams,
-    PeerRole, PollInterest, ProductDaemonRunner, RegisterParams, Reversibility, RiskTier,
-    RunnerExit, SessionExit, StreamFdKind, SummaryState, TccProtectedFolder, TccScopeGate,
-    TccScopePermission, UptimeClock, FEATURE_SCM_RIGHTS,
+    aggregate_scope_permission, is_valid_host_id, parse_hub_draining_reconnect_ms, read_frame,
+    recv_stream_fd, set_fd_cloexec, wait_ready, write_frame, AbilityManifest, ArtifactRef,
+    BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError, Envelope, ErrorCode,
+    ErrorObject, EventSpec, HelloParams, PeerRole, PollInterest, ProductDaemonRunner,
+    RegisterParams, Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind, SummaryState,
+    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, FEATURE_SCM_RIGHTS,
     MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION,
     RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
@@ -1527,23 +1527,111 @@ impl PtydService {
         &mut self.tcc_gate
     }
 
-    /// Updates the Designated Requirement (DR) stability status governing protected folder scans.
-    pub fn set_tcc_dr_stable(&mut self, dr_stable: bool) {
-        self.tcc_gate.set_dr_stable(dr_stable);
-    }
+    /// Synchronizes `ptyd`'s [`TccScopeGate`] from an `auth:permissions.local` `StateTable` payload.
+    /// Requires `dev.owo.ptyd` affirmatively audited with `dr_stable == true` and zero unstable
+    /// Mux/bare-daemon DR rows.
+    pub fn sync_tcc_from_permissions_payload(&mut self, payload: &Map<String, Value>) {
+        let mut any_unstable = payload
+            .get("bare_daemon_warnings")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let mut own_verified_stable = false;
+        let mut scopes: BTreeMap<TccProtectedFolder, (TccScopePermission, bool)> = BTreeMap::new();
 
-    /// Updates a specific protected folder's permission status on `ptyd`'s TCC gate.
-    pub fn set_tcc_scope_permission(
-        &mut self,
-        folder: TccProtectedFolder,
-        permission: TccScopePermission,
-    ) {
-        self.tcc_gate.set_scope_permission(folder, permission);
-    }
+        if let Some(items) = payload.get("items").and_then(Value::as_array) {
+            for obj in items.iter().filter_map(Value::as_object) {
+                let bid = obj
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = obj
+                    .get("id")
+                    .or_else(|| obj.get("permission"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let dr_stable = obj.get("dr_stable").and_then(Value::as_bool);
+                let has_fp = obj
+                    .get("dr_fingerprint")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let is_unstable =
+                    dr_stable == Some(false) && (has_fp || id == "code_signing");
+                if is_unstable
+                    && matches!(
+                        bid,
+                        "dev.owo.ptyd"
+                            | "dev.owo.mux"
+                            | "dev.owo.authd"
+                            | "dev.owo.auth-probe"
+                            | "dev.owo.owod"
+                            | "dev.owo.buddyd"
+                            | "dev.owo.hw-broker"
+                            | "dev.owo.stats"
+                            | "dev.owo.ssh-bridge"
+                            | "dev.owo.updater"
+                    )
+                {
+                    any_unstable = true;
+                }
+                if bid == "dev.owo.ptyd" && dr_stable == Some(true) {
+                    own_verified_stable = true;
+                }
+                if matches!(bid, "dev.owo.ptyd" | "dev.owo.mux" | "dev.owo.authd") {
+                    if let Some(folder) = TccProtectedFolder::from_permission_slug(id) {
+                        let status = obj
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let latched = status != "granted"
+                            && (obj.get("latched").and_then(Value::as_bool).unwrap_or(false)
+                                || matches!(status, "latched" | "paused"));
+                        let perm = TccScopePermission::parse_status(status);
+                        let next =
+                            aggregate_scope_permission(scopes.get(&folder).copied(), perm, latched);
+                        scopes.insert(folder, next);
+                    }
+                }
+            }
+        }
 
-    /// Explicitly resets/unlocks a latched protected folder scope when DR is healthy.
-    pub fn unlock_tcc_scope(&mut self, folder: TccProtectedFolder) -> bool {
-        self.tcc_gate.unlock_scope(folder)
+        for arr_key in ["latched_folders", "paused_scopes"] {
+            if let Some(entries) = payload.get(arr_key).and_then(Value::as_array) {
+                for entry in entries {
+                    let slug = match entry {
+                        Value::String(s) => s.as_str(),
+                        Value::Object(m) => m
+                            .get("permission")
+                            .or_else(|| m.get("id"))
+                            .or_else(|| m.get("folder"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                        _ => "",
+                    };
+                    if let Some(folder) = TccProtectedFolder::from_permission_slug(slug) {
+                        let next = aggregate_scope_permission(
+                            scopes.get(&folder).copied(),
+                            TccScopePermission::Unknown,
+                            true,
+                        );
+                        scopes.insert(folder, next);
+                    }
+                }
+            }
+        }
+
+        let dr_ok = !any_unstable && own_verified_stable;
+        self.tcc_gate.apply_permission_snapshot(dr_ok, &scopes);
+        // When permissions.local reports an explicit Granted (not latched) under healthy DR,
+        // release any prior local EPERM latch for that folder so artifact scans resume cleanly.
+        if dr_ok {
+            for (&folder, &(perm, latched)) in &scopes {
+                if perm == TccScopePermission::Granted && !latched {
+                    let _ = self.tcc_gate.unlock_scope(folder);
+                    self.tcc_gate
+                        .set_scope_permission(folder, TccScopePermission::Granted);
+                }
+            }
+        }
     }
 
     /// Replaces the late [`WorkspaceResolver`] used when `session_create` receives a
@@ -3823,12 +3911,11 @@ impl PtydService {
                             25,
                             &mut self.tcc_gate,
                         ),
-                        None => crate::artifacts::GatedArtifactScan {
-                            files: crate::artifacts::session_history(&home, id),
-                            tcc_paused: false,
-                            paused_folder: None,
-                            paused_reason: None,
-                        },
+                        None => crate::artifacts::session_history_gated(
+                            &home,
+                            id,
+                            &mut self.tcc_gate,
+                        ),
                     }
                 } else {
                     let dir = self.config.artifact_home.join("artifacts");
@@ -4817,6 +4904,27 @@ fn connect_and_register(
         }
     }
 
+    // Subscribe to `auth:permissions.local` via `state.watch` so `ptyd`'s `TccScopeGate` tracks
+    // live DR audits and user folder grants without adding a single byte to `service.register`.
+    let mut watch_params = Map::new();
+    watch_params.insert("service_id".into(), json!("auth"));
+    watch_params.insert("key".into(), json!("permissions.local"));
+    if let Ok(watch_res) = client.call("state.watch", watch_params) {
+        if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
+            for entry in entries {
+                if entry.get("service_id").and_then(Value::as_str) == Some("auth")
+                    && entry.get("key").and_then(Value::as_str) == Some("permissions.local")
+                {
+                    if let Some(payload) = entry.get("payload").and_then(Value::as_object) {
+                        if let Ok(mut guard) = service.lock() {
+                            guard.sync_tcc_from_permissions_payload(payload);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let stream = client.into_inner();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -4892,6 +5000,21 @@ fn serve_control_loop(
             Envelope::Notify { method, .. } if method == "lifecycle.quit" => {
                 shutdown.store(true, Ordering::Release);
                 return SessionExit::Shutdown;
+            }
+            Envelope::Notify { method, params, .. } if method == "state.delta" => {
+                if params.get("service_id").and_then(Value::as_str) == Some("auth")
+                    && params.get("key").and_then(Value::as_str) == Some("permissions.local")
+                {
+                    if let Ok(mut guard) = service.lock() {
+                        if params.get("removed") == Some(&Value::Bool(true)) {
+                            guard.tcc_gate_mut().set_dr_stable(false);
+                        } else if let Some(payload) =
+                            params.get("payload").and_then(Value::as_object)
+                        {
+                            guard.sync_tcc_from_permissions_payload(payload);
+                        }
+                    }
+                }
             }
             Envelope::Notify { method, params, .. } if method == "stream.open" => {
                 let Some(expected_stream_id) = params

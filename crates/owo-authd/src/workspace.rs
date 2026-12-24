@@ -10,13 +10,14 @@ use owo_ctl::agent_profile::{
     MAX_LOCAL_TELEMETRY_READ_BYTES,
 };
 use owo_ctl::{
-    is_permission_denied_io_error, is_permission_denied_message, normalize_lexical_path,
-    TccGateDecision, TccProtectedFolder, TccScopeGate, TccScopePermission,
+    aggregate_scope_permission, is_permission_denied_io_error, is_permission_denied_message,
+    normalize_lexical_path, TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate,
+    TccScopePermission,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -254,26 +255,6 @@ impl Workspace {
         }
     }
 
-    /// Updates DR stability on the workspace [`TccScopeGate`].
-    #[allow(dead_code)]
-    pub fn set_tcc_dr_stable(&self, dr_stable: bool) {
-        if let Ok(mut gate) = self.tcc_gate.lock() {
-            gate.set_dr_stable(dr_stable);
-        }
-    }
-
-    /// Updates a specific protected folder's permission status on the workspace [`TccScopeGate`].
-    #[allow(dead_code)]
-    pub fn set_tcc_scope_permission(
-        &self,
-        folder: TccProtectedFolder,
-        permission: TccScopePermission,
-    ) {
-        if let Ok(mut gate) = self.tcc_gate.lock() {
-            gate.set_scope_permission(folder, permission);
-        }
-    }
-
     /// Explicitly unlocks a paused protected folder scope when DR is healthy.
     pub fn unlock_tcc_scope(&self, folder: TccProtectedFolder) -> bool {
         self.tcc_gate
@@ -292,27 +273,24 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    /// Synchronizes [`TccScopeGate`] DR health and folder permissions from persisted local rows.
+    /// Synchronizes [`TccScopeGate`] DR health and fail-closed aggregated folder permissions from
+    /// persisted local rows. Requires `dev.owo.authd` affirmatively stable and zero unstable
+    /// Mux/bare-daemon rows.
     pub fn sync_tcc_from_permissions(&self, rows: &[HostPermissionRecord]) {
         let Ok(mut gate) = self.tcc_gate.lock() else {
             return;
         };
         let any_unstable = rows.iter().any(|r| {
             record_has_unstable_dr(r)
-                && (matches!(
-                    r.bundle_id.as_str(),
-                    "dev.owo.authd" | "dev.owo.auth-probe" | "dev.owo.mux" | "dev.owo.ptyd"
-                ) || is_bare_daemon_bundle_id(&r.bundle_id))
+                && (r.bundle_id == "dev.owo.mux" || is_bare_daemon_bundle_id(&r.bundle_id))
         });
-        let any_verified_stable = rows.iter().any(|r| {
-            r.dr_stable
-                && matches!(
-                    r.bundle_id.as_str(),
-                    "dev.owo.authd" | "dev.owo.mux" | "dev.owo.ptyd"
-                )
-        });
-        gate.set_dr_stable(!any_unstable && any_verified_stable);
+        let own_verified_stable = rows
+            .iter()
+            .any(|r| r.dr_stable && r.bundle_id == "dev.owo.authd");
+        let dr_stable = !any_unstable && own_verified_stable;
 
+        let mut aggregated: BTreeMap<TccProtectedFolder, (TccScopePermission, bool)> =
+            BTreeMap::new();
         for row in rows {
             if !matches!(
                 row.bundle_id.as_str(),
@@ -320,31 +298,24 @@ impl Workspace {
             ) {
                 continue;
             }
-            if let Some(folder) = TccProtectedFolder::from_permission_slug(&row.permission) {
-                gate.set_scope_permission(
-                    folder,
-                    TccScopePermission::parse_status(row.status.as_str()),
-                );
-            }
+            let Some(folder) = TccProtectedFolder::from_permission_slug(&row.permission) else {
+                continue;
+            };
+            let perm = TccScopePermission::parse_status(row.status.as_str());
+            let next = aggregate_scope_permission(aggregated.get(&folder).copied(), perm, false);
+            aggregated.insert(folder, next);
         }
+        gate.apply_permission_snapshot(dr_stable, &aggregated);
     }
 
-    fn build_paused_reply(
+    fn build_reply(
         &self,
-        cwd: &Path,
-        folder: TccProtectedFolder,
-        reason: owo_ctl::TccGateBlockReason,
+        cache: &Cache,
+        snapshot: Option<&Snapshot>,
+        refreshing: bool,
+        paused: Option<(TccProtectedFolder, TccGateBlockReason)>,
         config: &AuthConfig,
     ) -> Result<Map<String, Value>, AuthError> {
-        let lexical = normalize_lexical_path(cwd);
-        let cache = self
-            .cache
-            .lock()
-            .map_err(|_| AuthError::Conflict("Workspace cache unavailable".into()))?;
-        let snapshot = cache
-            .snapshots
-            .iter()
-            .find(|s| s.cwd == lexical || s.cwd == cwd);
         let profiles = cache
             .profiles
             .iter()
@@ -359,19 +330,47 @@ impl Workspace {
         }
         let updated = snapshot.and_then(|s| s.updated);
         let failed = snapshot.is_some_and(|s| s.failed);
-        crate::service::to_json_map(&json!({
-            "refreshing": false,
+        let mut payload = json!({
+            "refreshing": refreshing,
             "tickets": snapshot.map(|s| &s.tickets),
             "updated_unix_ms": updated,
             "failed": failed,
             "stale": failed || updated.is_none_or(|t| now_unix_ms().saturating_sub(t) > 300_000),
             "profiles": profiles,
             "quotas": quota,
-            "tcc_paused": true,
-            "tcc_folder": folder.permission_slug(),
-            "tcc_folder_label": folder.display_name(),
-            "tcc_reason": reason.as_str(),
-        }))
+        });
+        if let Some((folder, reason)) = paused {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("tcc_paused".into(), Value::Bool(true));
+                if let Some(slug) = folder.permission_slug() {
+                    obj.insert("tcc_folder".into(), Value::String(slug.to_owned()));
+                }
+                if let Some(label) = folder.display_name() {
+                    obj.insert("tcc_folder_label".into(), Value::String(label.to_owned()));
+                }
+                obj.insert("tcc_reason".into(), Value::String(reason.as_str().to_owned()));
+            }
+        }
+        crate::service::to_json_map(&payload)
+    }
+
+    fn paused_reply(
+        &self,
+        cwd: &Path,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+        config: &AuthConfig,
+    ) -> Result<Map<String, Value>, AuthError> {
+        let lexical = normalize_lexical_path(cwd);
+        let cache = self
+            .cache
+            .lock()
+            .map_err(|_| AuthError::Conflict("Workspace cache unavailable".into()))?;
+        let snapshot = cache
+            .snapshots
+            .iter()
+            .find(|s| s.cwd == lexical || s.cwd == cwd);
+        self.build_reply(&cache, snapshot, false, Some((folder, reason)), config)
     }
 
     pub fn query(
@@ -394,28 +393,49 @@ impl Workspace {
             .map_err(|_| AuthError::Conflict("TCC gate unavailable".into()))?
             .gate_path(&cwd);
         if let TccGateDecision::Paused { folder, reason } = gate_decision {
-            return self.build_paused_reply(&cwd, folder, reason, config);
+            return self.paused_reply(&cwd, folder, reason, config);
         }
 
         let raw_cwd = cwd.clone();
         let cwd = match std::fs::canonicalize(&cwd) {
             Ok(canon) => canon,
             Err(err) => {
-                if let Ok(mut gate) = self.tcc_gate.lock() {
-                    if let Some(folder) = gate.observe_io_error(&cwd, &err) {
-                        drop(gate);
-                        return self.build_paused_reply(
-                            &cwd,
-                            folder,
-                            owo_ctl::TccGateBlockReason::EpermLatched,
-                            config,
-                        );
+                if is_permission_denied_io_error(&err) {
+                    let link_target = std::fs::read_link(&raw_cwd).ok().map(|t| {
+                        if t.is_absolute() {
+                            t
+                        } else {
+                            raw_cwd.parent().map_or(t.clone(), |p| p.join(&t))
+                        }
+                    });
+                    if let Ok(mut gate) = self.tcc_gate.lock() {
+                        let folder = gate
+                            .observe_io_error(&raw_cwd, &err)
+                            .or_else(|| {
+                                link_target
+                                    .as_deref()
+                                    .and_then(|t| gate.observe_io_error(t, &err))
+                            });
+                        if let Some(folder) = folder {
+                            drop(gate);
+                            return self.paused_reply(
+                                &raw_cwd,
+                                folder,
+                                TccGateBlockReason::EpermLatched,
+                                config,
+                            );
+                        }
                     }
+                    // Never spawn helper on an EPERM-denied directory even if unclassified.
+                    return Err(AuthError::Io {
+                        context: "Access workspace directory".into(),
+                        source: err,
+                    });
                 }
                 cwd
             }
         };
-        // Re-check canonicalized path too in case a symlink outside Documents pointed INTO Documents!
+        // Re-check canonicalized path in case a symlink outside Documents pointed INTO Documents.
         if cwd != raw_cwd {
             let canon_decision = self
                 .tcc_gate
@@ -423,7 +443,7 @@ impl Workspace {
                 .map_err(|_| AuthError::Conflict("TCC gate unavailable".into()))?
                 .gate_path(&cwd);
             if let TccGateDecision::Paused { folder, reason } = canon_decision {
-                return self.build_paused_reply(&cwd, folder, reason, config);
+                return self.paused_reply(&cwd, folder, reason, config);
             }
         }
         let mut cache = self
@@ -493,29 +513,13 @@ impl Workspace {
             }
         }
         let snapshot = cache.snapshots.iter().find(|s| s.cwd == cwd);
-        let profiles = cache
-            .profiles
-            .iter()
-            .filter(|p| config.is_provider_enabled(p.provider))
-            .collect::<Vec<_>>();
-        let mut quota = Vec::new();
-        if config.is_provider_enabled(AuthProvider::Agy) {
-            quota.extend(cache.quota.clone());
-        }
-        if self.helper.is_none() {
-            quota.extend(cached_usage());
-        }
-        let updated = snapshot.and_then(|s| s.updated);
-        let failed = snapshot.is_some_and(|s| s.failed);
-        crate::service::to_json_map(&json!({
-            "refreshing":cache.active.as_ref()==Some(&cwd),
-            "tickets":snapshot.map(|s|&s.tickets),
-            "updated_unix_ms":updated,
-            "failed":failed,
-            "stale":failed || updated.is_none_or(|t|now_unix_ms().saturating_sub(t)>300_000),
-            "profiles":profiles,
-            "quotas":quota,
-        }))
+        self.build_reply(
+            &cache,
+            snapshot,
+            cache.active.as_ref() == Some(&cwd),
+            None,
+            config,
+        )
     }
 }
 
@@ -622,14 +626,24 @@ mod tests {
     #[test]
     fn tcc_gate_blocks_protected_folder_with_zero_spawns_until_explicit_unlock()
     -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
         let root = std::env::temp_dir().join(format!(
             "owo-authd-tcc-gate-470-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
+        let _guard = TempDirGuard(root.clone());
         let fake_home = root.join("home");
         let docs_repo = fake_home.join("Documents").join("workspace").join("repo");
+        let symlink_into_docs = root.join("link-to-docs");
         fs::create_dir_all(&docs_repo)?;
+        std::os::unix::fs::symlink(&docs_repo, &symlink_into_docs)?;
 
         let calls_file = root.join("calls");
         let eperm_flag = root.join("eperm");
@@ -650,7 +664,6 @@ mod tests {
         };
         ws.set_tcc_home_override(Some(fake_home));
 
-        // 1. Default dr_stable == false -> 0 spawns, tcc_paused == true, reason == dr_unstable.
         let r1 = ws.query(
             Query {
                 cwd: docs_repo.clone(),
@@ -661,11 +674,24 @@ mod tests {
         assert_eq!(r1.get("tcc_paused"), Some(&Value::Bool(true)));
         assert_eq!(r1.get("tcc_reason"), Some(&Value::String("dr_unstable".into())));
         assert_eq!(r1.get("refreshing"), Some(&Value::Bool(false)));
-        assert!(!calls_file.exists(), "0 helper spawns when dr_stable == false");
+        assert!(!calls_file.exists());
         assert_eq!(ws.latched_folder_slugs(), vec!["documents_folder"]);
 
-        // 2. DR stable but scope still unapproved -> still 0 spawns.
-        ws.set_tcc_dr_stable(true);
+        // Symlink outside Documents pointing INTO Documents must also fail closed with 0 spawns.
+        let r_sym = ws.query(
+            Query {
+                cwd: symlink_into_docs,
+            },
+            true,
+            &AuthConfig::default(),
+        )?;
+        assert_eq!(r_sym.get("tcc_paused"), Some(&Value::Bool(true)));
+        assert!(!calls_file.exists());
+
+        ws.tcc_gate
+            .lock()
+            .map_err(|_| "gate lock")?
+            .set_dr_stable(true);
         let r2 = ws.query(
             Query {
                 cwd: docs_repo.clone(),
@@ -675,9 +701,29 @@ mod tests {
         )?;
         assert_eq!(r2.get("tcc_paused"), Some(&Value::Bool(true)));
         assert_eq!(r2.get("tcc_reason"), Some(&Value::String("unapproved".into())));
-        assert!(!calls_file.exists(), "0 helper spawns when scope unapproved");
+        assert!(!calls_file.exists());
 
-        // 3. Explicit unlock with EPERM error -> spawns once, latches closed; follow-up does 0 spawns.
+        // Explicit not_determined and denied scopes also produce 0 spawns.
+        for (perm, expected) in [
+            (TccScopePermission::NotDetermined, "not_determined"),
+            (TccScopePermission::Denied, "denied"),
+        ] {
+            ws.tcc_gate
+                .lock()
+                .map_err(|_| "gate lock")?
+                .set_scope_permission(TccProtectedFolder::Documents, perm);
+            let r_perm = ws.query(
+                Query {
+                    cwd: docs_repo.clone(),
+                },
+                true,
+                &AuthConfig::default(),
+            )?;
+            assert_eq!(r_perm.get("tcc_paused"), Some(&Value::Bool(true)));
+            assert_eq!(r_perm.get("tcc_reason"), Some(&Value::String(expected.into())));
+            assert!(!calls_file.exists());
+        }
+
         fs::write(&eperm_flag, b"1")?;
         assert!(ws.unlock_tcc_scope(TccProtectedFolder::Documents));
         let r3 = ws.query(
@@ -698,7 +744,6 @@ mod tests {
         assert_eq!(ws.latched_folder_slugs(), vec!["documents_folder"]);
         assert_eq!(fs::read_to_string(&calls_file)?.lines().count(), 1);
 
-        // Follow-up refresh MUST perform 0 additional spawns while EPERM-latched.
         let r4 = ws.query(
             Query {
                 cwd: docs_repo.clone(),
@@ -713,7 +758,6 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&calls_file)?.lines().count(), 1);
 
-        // 4. Clear EPERM + explicit user unlock -> resumes cleanly and fetches tickets.
         fs::remove_file(&eperm_flag)?;
         assert!(ws.unlock_tcc_scope(TccProtectedFolder::Documents));
         let _ = ws.query(
@@ -751,7 +795,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&calls_file)?.lines().count(), 2);
         assert!(ws.latched_folder_slugs().is_empty());
 
-        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

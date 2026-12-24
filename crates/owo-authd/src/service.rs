@@ -614,6 +614,8 @@ pub struct AuthService<K: KeychainBackend> {
     handoff_scratch_dir: Option<PathBuf>,
     last_handoff_summary: Option<LastHandoffSummary>,
     provider_quotas: BTreeMap<String, ProviderQuotaReading>,
+    audited_bare_daemons: BTreeSet<String>,
+    audited_app_bundles: BTreeSet<String>,
     seq: AtomicU64,
 }
 
@@ -639,6 +641,8 @@ impl<K: KeychainBackend> AuthService<K> {
             handoff_scratch_dir: None,
             last_handoff_summary: None,
             provider_quotas: BTreeMap::new(),
+            audited_bare_daemons: BTreeSet::new(),
+            audited_app_bundles: BTreeSet::new(),
             seq: AtomicU64::new(1),
         }
     }
@@ -646,11 +650,6 @@ impl<K: KeychainBackend> AuthService<K> {
     /// Overrides the `$HOME` used by `workspace`'s [`owo_ctl::TccScopeGate`] (tests).
     pub fn set_workspace_tcc_home_override(&self, home: Option<PathBuf>) {
         self.workspace.set_tcc_home_override(home);
-    }
-
-    /// Explicitly resets a latched TCC folder scope in `workspace` when DR is healthy.
-    pub fn unlock_tcc_scope(&self, folder: owo_ctl::TccProtectedFolder) -> bool {
-        self.workspace.unlock_tcc_scope(folder)
     }
 
     fn sync_workspace_tcc_gate(&self) {
@@ -2034,6 +2033,16 @@ impl<K: KeychainBackend> AuthService<K> {
             .map(HostPermissionItem::from_record)
             .collect();
         self.sync_workspace_tcc_gate();
+        // When an explicit perm_report marks a protected folder Granted with healthy DR,
+        // release any prior EPERM latch for that folder so workspace polling resumes cleanly.
+        for item in &items {
+            if item.status == TccStatus::Granted {
+                if let Some(folder) = owo_ctl::TccProtectedFolder::from_permission_slug(&item.permission)
+                {
+                    let _ = self.workspace.unlock_tcc_scope(folder);
+                }
+            }
+        }
         Ok(PermReportResult {
             host_id,
             bundle_id,
@@ -2116,6 +2125,13 @@ impl<K: KeychainBackend> AuthService<K> {
 
         let stable_count = bundles.iter().filter(|b| b.dr_stable).count();
         let unstable_count = bundles.len().saturating_sub(stable_count);
+        for entry in &bundles {
+            if entry.is_bare_daemon {
+                self.audited_bare_daemons.insert(entry.bundle_id.clone());
+            } else {
+                self.audited_app_bundles.insert(entry.bundle_id.clone());
+            }
+        }
         self.sync_workspace_tcc_gate();
         Ok(PermAuditResult {
             host_id,
@@ -2167,7 +2183,12 @@ impl<K: KeychainBackend> AuthService<K> {
         let (missing_count, unstable_dr_count) = count_permission_issues(&rows);
         let bare_daemon_warnings: Vec<Value> = rows
             .iter()
-            .filter(|r| record_has_unstable_dr(r) && is_bare_daemon_bundle_id(&r.bundle_id))
+            .filter(|r| {
+                record_has_unstable_dr(r)
+                    && (self.audited_bare_daemons.contains(&r.bundle_id)
+                        || (is_bare_daemon_bundle_id(&r.bundle_id)
+                            && !self.audited_app_bundles.contains(&r.bundle_id)))
+            })
             .map(|r| r.bundle_id.as_str())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -2462,11 +2483,12 @@ impl<K: KeychainBackend> AuthService<K> {
         match normalized {
             "workspace_status" | "workspace_refresh" => {
                 let query = parse_args(arguments, normalized)?;
-                Ok((
-                    self.workspace
-                        .query(query, normalized == "workspace_refresh", &self.config)?,
-                    false,
-                ))
+                let before_latched = self.workspace.latched_folder_slugs();
+                let res = self
+                    .workspace
+                    .query(query, normalized == "workspace_refresh", &self.config)?;
+                let mutated = self.workspace.latched_folder_slugs() != before_latched;
+                Ok((res, mutated))
             }
             "list" => {
                 let args: ListArgs = parse_args(arguments, normalized)?;

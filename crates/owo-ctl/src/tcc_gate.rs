@@ -88,7 +88,7 @@ impl TccProtectedFolder {
         };
 
         // Strip macOS firmlink data-volume prefix (`System` / `Volumes` / `Data`) and `/private`
-        // alias purely lexically (zero FS syscalls) so canonicalized paths still match `$HOME`.
+        // alias purely lexically (zero FS syscalls) so canonicalized paths match `$HOME` & mounts.
         fn strip_macos_prefixes(parts: &[String]) -> &[String] {
             let parts = match parts {
                 [a, b, c, rest @ ..]
@@ -105,18 +105,18 @@ impl TccProtectedFolder {
                 other => other,
             }
         }
-        let effective_for_home = strip_macos_prefixes(&norm_path);
+        let effective = strip_macos_prefixes(&norm_path);
 
         if let Some(home_parts_raw) = home.and_then(lexical_components_if_absolute) {
             let home_parts = strip_macos_prefixes(&home_parts_raw);
             if !home_parts.is_empty()
-                && effective_for_home.len() > home_parts.len()
-                && effective_for_home[..home_parts.len()]
+                && effective.len() > home_parts.len()
+                && effective[..home_parts.len()]
                     .iter()
                     .zip(home_parts.iter())
                     .all(|(p, h)| p.eq_ignore_ascii_case(h))
             {
-                let child = effective_for_home[home_parts.len()].as_str();
+                let child = effective[home_parts.len()].as_str();
                 if child.eq_ignore_ascii_case("Documents") {
                     return Self::Documents;
                 }
@@ -129,7 +129,7 @@ impl TccProtectedFolder {
             }
         }
 
-        if let [first, second, ..] = norm_path.as_slice()
+        if let [first, second, ..] = effective
             && !second.is_empty()
         {
             if first.eq_ignore_ascii_case("Volumes") {
@@ -147,30 +147,28 @@ impl TccProtectedFolder {
 /// Purely normalizes `.` and `..` segments on `path` without touching the filesystem.
 #[must_use]
 pub fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    let mut is_abs = false;
+    if let Some(parts) = lexical_components_if_absolute(path) {
+        let mut out = PathBuf::from("/");
+        for part in parts {
+            out.push(part);
+        }
+        return out;
+    }
     let mut parts: Vec<std::ffi::OsString> = Vec::new();
     for comp in path.components() {
         match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => {
-                is_abs = true;
-                parts.clear();
-            }
-            Component::CurDir => {}
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
             Component::ParentDir => {
-                if !parts.is_empty() {
+                if parts.last().is_some_and(|p| p != "..") {
                     parts.pop();
-                } else if !is_abs {
+                } else {
                     parts.push(std::ffi::OsString::from(".."));
                 }
             }
             Component::Normal(seg) => parts.push(seg.to_os_string()),
         }
     }
-    if is_abs {
-        out.push(Path::new("/"));
-    }
+    let mut out = PathBuf::new();
     for part in parts {
         out.push(part);
     }
@@ -223,6 +221,39 @@ impl TccScopePermission {
             _ => Self::Unknown,
         }
     }
+
+    /// Strictness rank for fail-closed multi-bundle aggregation (higher wins).
+    const fn restrictiveness_rank(self) -> u8 {
+        match self {
+            Self::Granted => 0,
+            Self::Unknown => 1,
+            Self::NotDetermined => 2,
+            Self::Restricted => 3,
+            Self::Denied => 4,
+        }
+    }
+}
+
+/// Fail-closed multi-bundle permission aggregator (most-restrictive wins):
+/// `latched` > `Denied` > `Restricted` > `NotDetermined` > `Unknown` > `Granted`.
+#[must_use]
+pub fn aggregate_scope_permission(
+    current: Option<(TccScopePermission, bool)>,
+    next_perm: TccScopePermission,
+    next_latched: bool,
+) -> (TccScopePermission, bool) {
+    match current {
+        None => (next_perm, next_latched),
+        Some((cur_perm, cur_latched)) => {
+            let latched = cur_latched || next_latched;
+            let perm = if next_perm.restrictiveness_rank() > cur_perm.restrictiveness_rank() {
+                next_perm
+            } else {
+                cur_perm
+            };
+            (perm, latched)
+        }
+    }
 }
 
 /// Concrete reason why [`TccScopeGate`] blocked background access to a protected folder.
@@ -248,6 +279,19 @@ impl TccGateBlockReason {
             Self::PermissionRestricted => "restricted",
             Self::PermissionUnapproved => "unapproved",
             Self::EpermLatched => "eperm_latched",
+        }
+    }
+
+    /// Parses a wire `tcc_reason` string into a [`TccGateBlockReason`].
+    #[must_use]
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "dr_unstable" => Self::DrUnstable,
+            "not_determined" => Self::PermissionNotDetermined,
+            "denied" => Self::PermissionDenied,
+            "restricted" => Self::PermissionRestricted,
+            "eperm_latched" => Self::EpermLatched,
+            _ => Self::PermissionUnapproved,
         }
     }
 }
@@ -336,15 +380,6 @@ impl TccScopeGate {
         }
     }
 
-    /// Creates a gate initialized with an explicit `dr_stable` flag.
-    #[must_use]
-    pub fn with_dr_stable(dr_stable: bool) -> Self {
-        Self {
-            dr_stable,
-            ..Self::default()
-        }
-    }
-
     /// Updates the optional home-directory override used for pure path classification.
     pub fn set_home_override(&mut self, home_override: Option<PathBuf>) {
         self.home_override = home_override;
@@ -376,7 +411,8 @@ impl TccScopeGate {
         }
     }
 
-    /// Updates the known permission state for `folder` (e.g. ingested from `permissions.local`).
+    /// Updates the known permission state for `folder`. Never silently clears a live `EPERM` latch
+    /// (only [`Self::unlock_scope`] clears `eperm_latched`).
     pub fn set_scope_permission(
         &mut self,
         folder: TccProtectedFolder,
@@ -389,8 +425,7 @@ impl TccScopeGate {
         entry.permission = permission;
         match permission {
             TccScopePermission::Granted => {
-                if self.dr_stable {
-                    entry.eperm_latched = false;
+                if self.dr_stable && !entry.eperm_latched {
                     self.paused_observed.remove(&folder);
                 }
             }
@@ -400,6 +435,37 @@ impl TccScopeGate {
                 entry.user_unlocked = false;
             }
             TccScopePermission::Unknown => {}
+        }
+    }
+
+    /// Applies an aggregated `permissions.local` snapshot (`dr_stable` + per-folder
+    /// `(permission, latched)`) without letting stale periodic snapshots clobber an active
+    /// explicit `user_unlocked` permit or silently unlatch a live `EPERM`.
+    pub fn apply_permission_snapshot(
+        &mut self,
+        dr_stable: bool,
+        scopes: &BTreeMap<TccProtectedFolder, (TccScopePermission, bool)>,
+    ) {
+        self.set_dr_stable(dr_stable);
+        for (&folder, &(perm, latched)) in scopes {
+            if !folder.is_protected() {
+                continue;
+            }
+            let entry = self.scopes.entry(folder).or_default();
+            // Preserve an active explicit user unlock while awaiting the follow-up probe/report;
+            // DR drift already cleared `user_unlocked` in `set_dr_stable(false)` above.
+            if entry.user_unlocked {
+                if perm == TccScopePermission::Granted && !latched && !entry.eperm_latched {
+                    entry.permission = TccScopePermission::Granted;
+                    self.paused_observed.remove(&folder);
+                }
+                continue;
+            }
+            if latched {
+                self.latch_eperm(folder);
+            } else {
+                self.set_scope_permission(folder, perm);
+            }
         }
     }
 
@@ -510,16 +576,17 @@ impl TccScopeGate {
         }
     }
 
-    /// Records a successful read against `path` (promoting an unlocked scope cleanly and clearing
-    /// stale pause observations when DR is healthy).
+    /// Records a successful read against `path` (promoting an unlocked scope when DR is healthy
+    /// and no `EPERM` latch is active).
     pub fn observe_success(&mut self, path: &Path) {
         let folder = self.classify_path(path);
         if !folder.is_protected() || !self.dr_stable {
             return;
         }
         let entry = self.scopes.entry(folder).or_default();
-        if entry.user_unlocked || entry.permission == TccScopePermission::Granted {
-            entry.eperm_latched = false;
+        if !entry.eperm_latched
+            && (entry.user_unlocked || entry.permission == TccScopePermission::Granted)
+        {
             entry.permission = TccScopePermission::Granted;
             self.paused_observed.remove(&folder);
         }
@@ -588,7 +655,6 @@ mod tests {
     fn pure_path_classifier_maps_home_folders_and_volumes_with_zero_io() {
         let home = fake_home();
 
-        // Non-existent paths classify purely lexically without touching disk.
         assert_eq!(
             TccProtectedFolder::classify_with_home(&home.join("Documents"), Some(&home)),
             TccProtectedFolder::Documents
@@ -600,7 +666,6 @@ mod tests {
             ),
             TccProtectedFolder::Documents
         );
-        // Case-insensitive macOS APFS defense.
         assert_eq!(
             TccProtectedFolder::classify_with_home(
                 &home.join("documents").join("repo"),
@@ -610,7 +675,7 @@ mod tests {
         );
         assert_eq!(
             TccProtectedFolder::classify_with_home(
-                &home.join("Downloads").join("archive"),
+                &Path::new("/").join("Home").join("Alice").join("DOWNLOADS").join("archive"),
                 Some(&home)
             ),
             TccProtectedFolder::Downloads
@@ -623,7 +688,6 @@ mod tests {
             TccProtectedFolder::Desktop
         );
 
-        // Lexical `..` and `.` traversal must resolve before classification.
         let escaped_into_desktop = home
             .join("Documents")
             .join("..")
@@ -640,7 +704,6 @@ mod tests {
             TccProtectedFolder::None
         );
 
-        // Sibling prefix must never falsely match (`DocumentsExtra` != `Documents`).
         assert_eq!(
             TccProtectedFolder::classify_with_home(
                 &home.join("DocumentsExtra").join("repo"),
@@ -657,7 +720,6 @@ mod tests {
             TccProtectedFolder::None
         );
 
-        // macOS Data volume firmlink prefix.
         let data_vol_docs = Path::new("/")
             .join("System")
             .join("Volumes")
@@ -670,11 +732,49 @@ mod tests {
             TccProtectedFolder::classify_with_home(&data_vol_docs, Some(&home)),
             TccProtectedFolder::Documents
         );
+        let data_vol_unprotected = Path::new("/")
+            .join("System")
+            .join("Volumes")
+            .join("Data")
+            .join("home")
+            .join("alice")
+            .join("code");
+        assert_eq!(
+            TccProtectedFolder::classify_with_home(&data_vol_unprotected, Some(&home)),
+            TccProtectedFolder::None
+        );
+        let private_docs = Path::new("/")
+            .join("private")
+            .join("home")
+            .join("alice")
+            .join("Documents")
+            .join("repo");
+        assert_eq!(
+            TccProtectedFolder::classify_with_home(&private_docs, Some(&home)),
+            TccProtectedFolder::Documents
+        );
+        let private_home = Path::new("/").join("private").join("home").join("alice");
+        assert_eq!(
+            TccProtectedFolder::classify_with_home(
+                &home.join("Documents").join("repo"),
+                Some(&private_home)
+            ),
+            TccProtectedFolder::Documents
+        );
 
-        // Removable and network volumes constructed dynamically (ADR-0002 compliant).
         let removable = Path::new("/").join("Volumes").join("ExternalSSD").join("repo");
         assert_eq!(
             TccProtectedFolder::classify_with_home(&removable, Some(&home)),
+            TccProtectedFolder::RemovableVolumes
+        );
+        let data_removable = Path::new("/")
+            .join("System")
+            .join("Volumes")
+            .join("Data")
+            .join("Volumes")
+            .join("ExternalSSD");
+        assert_eq!(
+            TccProtectedFolder::classify_with_home(&data_removable, None),
             TccProtectedFolder::RemovableVolumes
         );
         let volumes_root_only = Path::new("/").join("Volumes");
@@ -684,35 +784,42 @@ mod tests {
         );
         let network_share = Path::new("/").join("Network").join("nas").join("share");
         assert_eq!(
-            TccProtectedFolder::classify_with_home(&network_share, Some(&home)),
+            TccProtectedFolder::classify_with_home(&network_share, None),
             TccProtectedFolder::NetworkVolumes
         );
-        let automount_net = Path::new("/").join("net").join("fileserver").join("proj");
+        let private_net = Path::new("/").join("private").join("net").join("fileserver");
         assert_eq!(
-            TccProtectedFolder::classify_with_home(&automount_net, Some(&home)),
+            TccProtectedFolder::classify_with_home(&private_net, None),
             TccProtectedFolder::NetworkVolumes
         );
-
-        // Relative paths return None (never calls getcwd).
+        assert_eq!(
+            TccProtectedFolder::classify_with_home(&Path::new("/").join("net"), None),
+            TccProtectedFolder::None
+        );
+        assert_eq!(
+            TccProtectedFolder::classify_with_home(&home.join("Documents"), None),
+            TccProtectedFolder::None
+        );
         assert_eq!(
             TccProtectedFolder::classify_with_home(Path::new("Documents/repo"), Some(&home)),
             TccProtectedFolder::None
         );
+        assert_eq!(
+            normalize_lexical_path(&home.join("Documents").join("..").join(".").join("code")),
+            home.join("code")
+        );
     }
 
     #[test]
-    fn scope_gate_fails_closed_on_dr_unapproved_and_eperm_and_requires_explicit_unlock() {
+    fn scope_gate_fails_closed_preserves_eperm_and_requires_explicit_unlock() {
         let home = fake_home();
         let docs_repo = home.join("Documents").join("workspace").join("repo");
         let downloads_repo = home.join("Downloads").join("pkg");
         let tmp_repo = PathBuf::from("/tmp/unprotected-repo");
 
         let mut gate = TccScopeGate::with_home(Some(home));
-
-        // 1. Unprotected paths are always allowed even when DR is unstable.
         assert_eq!(gate.check_path(&tmp_repo), TccGateDecision::Allowed);
 
-        // 2. Default dr_stable == false fails closed with DrUnstable and refuses unlock.
         assert_eq!(
             gate.gate_path(&docs_repo),
             TccGateDecision::Paused {
@@ -723,7 +830,6 @@ mod tests {
         assert!(!gate.unlock_scope(TccProtectedFolder::Documents));
         assert_eq!(gate.latched_folder_slugs(), vec!["documents_folder"]);
 
-        // 3. Even after DR becomes stable, unapproved/not_determined/denied scopes remain paused.
         gate.set_dr_stable(true);
         assert_eq!(
             gate.check_path(&docs_repo),
@@ -743,6 +849,17 @@ mod tests {
                 reason: TccGateBlockReason::PermissionNotDetermined,
             }
         );
+        gate.set_scope_permission(
+            TccProtectedFolder::Documents,
+            TccScopePermission::Restricted,
+        );
+        assert_eq!(
+            gate.check_path(&docs_repo),
+            TccGateDecision::Paused {
+                folder: TccProtectedFolder::Documents,
+                reason: TccGateBlockReason::PermissionRestricted,
+            }
+        );
         gate.set_scope_permission(TccProtectedFolder::Documents, TccScopePermission::Denied);
         assert_eq!(
             gate.check_path(&docs_repo),
@@ -752,7 +869,6 @@ mod tests {
             }
         );
 
-        // 4. Explicit user unlock clears the latch for Documents ONLY (Downloads stays paused).
         assert!(gate.unlock_scope(TccProtectedFolder::Documents));
         assert_eq!(gate.check_path(&docs_repo), TccGateDecision::Allowed);
         assert_eq!(
@@ -763,12 +879,23 @@ mod tests {
             }
         );
 
-        // 5. Observing EPERM / PermissionDenied immediately re-latches closed.
-        let eperm = io::Error::new(ErrorKind::PermissionDenied, "Operation not permitted");
+        // Stale periodic permission snapshot must not clobber active explicit unlock.
+        let mut stale_snap = BTreeMap::new();
+        stale_snap.insert(
+            TccProtectedFolder::Documents,
+            (TccScopePermission::NotDetermined, true),
+        );
+        gate.apply_permission_snapshot(true, &stale_snap);
+        assert_eq!(gate.check_path(&docs_repo), TccGateDecision::Allowed);
+
+        // Live EPERM immediately latches closed; stale Granted or observe_success cannot clear it.
+        let eperm = io::Error::from_raw_os_error(libc::EPERM);
         assert_eq!(
             gate.observe_io_error(&docs_repo, &eperm),
             Some(TccProtectedFolder::Documents)
         );
+        gate.set_scope_permission(TccProtectedFolder::Documents, TccScopePermission::Granted);
+        gate.observe_success(&docs_repo);
         assert_eq!(
             gate.check_path(&docs_repo),
             TccGateDecision::Paused {
@@ -778,13 +905,11 @@ mod tests {
         );
         assert_eq!(gate.latched_folder_slugs(), vec!["documents_folder"]);
 
-        // 6. Explicit unlock + successful access promotes to Granted and clears paused_scopes.
         assert!(gate.unlock_scope(TccProtectedFolder::Documents));
         assert_eq!(gate.check_path(&docs_repo), TccGateDecision::Allowed);
         gate.observe_success(&docs_repo);
         assert!(gate.paused_scopes().is_empty());
 
-        // 7. Subsequent DR drift immediately fails closed even on a previously Granted scope.
         gate.set_dr_stable(false);
         assert_eq!(
             gate.check_path(&docs_repo),
@@ -796,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn slug_roundtrip_and_message_detection() {
+    fn fail_closed_aggregation_and_slug_roundtrips() {
         for (folder, slug) in [
             (TccProtectedFolder::Documents, "documents_folder"),
             (TccProtectedFolder::Downloads, "downloads_folder"),
@@ -807,8 +932,36 @@ mod tests {
             assert_eq!(folder.permission_slug(), Some(slug));
             assert_eq!(TccProtectedFolder::from_permission_slug(slug), Some(folder));
         }
+        assert_eq!(
+            TccGateBlockReason::parse(Some("eperm_latched")),
+            TccGateBlockReason::EpermLatched
+        );
+        assert_eq!(
+            TccScopePermission::parse_status("restricted"),
+            TccScopePermission::Restricted
+        );
         assert!(is_permission_denied_message("git: Operation not permitted"));
         assert!(is_permission_denied_message("Permission denied (os error 1)"));
         assert!(!is_permission_denied_message("not a git repository"));
+
+        // Order-independent fail-closed aggregation: Denied/Latched beats Granted in either order.
+        let a = aggregate_scope_permission(
+            Some((TccScopePermission::Denied, false)),
+            TccScopePermission::Granted,
+            false,
+        );
+        let b = aggregate_scope_permission(
+            Some((TccScopePermission::Granted, false)),
+            TccScopePermission::Denied,
+            false,
+        );
+        assert_eq!(a, (TccScopePermission::Denied, false));
+        assert_eq!(b, (TccScopePermission::Denied, false));
+        let c = aggregate_scope_permission(
+            Some((TccScopePermission::Unknown, true)),
+            TccScopePermission::Granted,
+            false,
+        );
+        assert_eq!(c, (TccScopePermission::Unknown, true));
     }
 }

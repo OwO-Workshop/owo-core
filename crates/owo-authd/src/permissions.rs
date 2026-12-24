@@ -209,6 +209,22 @@ const PERMISSION_CATALOG: &[PermissionGuideMeta] = &[
         requires_app_restart: false,
     },
     PermissionGuideMeta {
+        id: "removable_volumes",
+        label: "Removable Volumes",
+        settings_url:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+        settings_pane: "Privacy & Security -> Files & Folders",
+        requires_app_restart: false,
+    },
+    PermissionGuideMeta {
+        id: "network_volumes",
+        label: "Network Volumes",
+        settings_url:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+        settings_pane: "Privacy & Security -> Files & Folders",
+        requires_app_restart: false,
+    },
+    PermissionGuideMeta {
         id: "developer_tools",
         label: "Developer Tools",
         settings_url: "x-apple.systempreferences:com.apple.preference.security?Privacy_DevTools",
@@ -906,27 +922,7 @@ pub(crate) fn discover_owo_audit_targets_with(
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut dir_apps = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !(name_str.starts_with("OwO ") && name_str.ends_with(".app")) {
-                continue;
-            }
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                    dir_apps.push(path);
-                }
-            }
-        }
-        dir_apps.sort();
-        for app in dir_apps {
+        for app in scan_owo_app_bundles_in_dir(&dir) {
             let nested_helpers = discover_nested_helper_bundles(&app);
             if seen.insert(app.clone()) {
                 found.push(app);
@@ -958,6 +954,30 @@ pub(crate) fn discover_owo_audit_targets_with(
     Ok(found)
 }
 
+fn scan_owo_app_bundles_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut apps = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !(name_str.starts_with("OwO ") && name_str.ends_with(".app")) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                apps.push(path);
+            }
+        }
+    }
+    apps.sort();
+    apps
+}
+
 /// Scans `<app>/Contents/Helpers/` for nested `OwO *.app` helper bundles (e.g. `OwO Pty.app`),
 /// refusing symlinked `Contents`, `Helpers`, or helper bundle directories.
 fn discover_nested_helper_bundles(app_bundle: &Path) -> Vec<PathBuf> {
@@ -975,27 +995,7 @@ fn discover_nested_helper_bundles(app_bundle: &Path) -> Vec<PathBuf> {
     if helpers_meta.file_type().is_symlink() || !helpers_meta.is_dir() {
         return Vec::new();
     }
-    let Ok(entries) = fs::read_dir(&helpers_dir) else {
-        return Vec::new();
-    };
-    let mut helpers = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !(name_str.starts_with("OwO ") && name_str.ends_with(".app")) {
-            continue;
-        }
-        let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                helpers.push(path);
-            }
-        }
-    }
-    helpers.sort();
-    helpers
+    scan_owo_app_bundles_in_dir(&helpers_dir)
 }
 
 /// Discovers installed executable `owod` / `owo-*` binaries under
@@ -1009,9 +1009,15 @@ fn discover_release_daemon_binaries(
         if raw.is_empty() {
             return Ok(Vec::new());
         }
+        let raw_lossy = raw.to_string_lossy();
+        if raw_lossy.len() > 1024 || raw_lossy.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(AuthError::InvalidParams(format!(
+                "{OWO_RELEASE_CURRENT_DIR_ENV} length or characters are invalid"
+            )));
+        }
         let p = PathBuf::from(raw);
         if !p.is_absolute()
-            || p.to_string_lossy()
+            || raw_lossy
                 .split('/')
                 .any(|seg| seg == "." || seg == "..")
         {
@@ -1046,8 +1052,11 @@ fn discover_release_daemon_binaries(
         else {
             return Ok(Vec::new());
         };
-        // Symlink confinement: `releases/current` must never escape `releases/`.
-        if !canon_current.is_dir() || !canon_current.starts_with(&canon_releases) {
+        // Symlink confinement: `releases/current` must target a strict child under `releases/`.
+        if !canon_current.is_dir()
+            || canon_current == canon_releases
+            || !canon_current.starts_with(&canon_releases)
+        {
             return Ok(Vec::new());
         }
         canon_current
@@ -1818,6 +1827,8 @@ mod tests {
             ("documents_folder", "Privacy_FilesAndFolders", false),
             ("downloads_folder", "Privacy_FilesAndFolders", false),
             ("desktop_folder", "Privacy_FilesAndFolders", false),
+            ("removable_volumes", "Privacy_FilesAndFolders", false),
+            ("network_volumes", "Privacy_FilesAndFolders", false),
             ("developer_tools", "Privacy_DevTools", true),
         ] {
             let meta = validate_permission_id(perm, false)?;
@@ -1828,6 +1839,9 @@ mod tests {
             assert!(guide.settings_url.ends_with(expected_suffix));
             assert_eq!(guide.requires_app_restart, expected_restart);
         }
+        assert_eq!(canonical_daemon_bundle_id_for_stem("owo-authd"), Some("dev.owo.authd"));
+        assert_eq!(canonical_daemon_bundle_id_for_stem("owod"), Some("dev.owo.owod"));
+        assert_eq!(canonical_daemon_bundle_id_for_stem("unknown-bin"), None);
         Ok(())
     }
 
@@ -1836,22 +1850,28 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
         let root = std::env::temp_dir().join(format!(
             "owo-authd-discover-470-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
+        let _guard = TempDirGuard(root.clone());
         let apps = root.join("Apps");
         let mux_app = apps.join("OwO Mux.app");
         let pty_helper = mux_app.join("Contents/Helpers/OwO Pty.app");
         fs::create_dir_all(&pty_helper)?;
 
-        // Symlinked helper inside Contents/Helpers must be ignored.
         let decoy_app = root.join("Decoy.app");
         fs::create_dir_all(&decoy_app)?;
         symlink(&decoy_app, mux_app.join("Contents/Helpers/OwO Evil.app"))?;
 
-        // Installed releases/current/{bin,libexec} binaries.
         let owo_home = root.join("owo-home");
         let rev_dir = owo_home.join("global/releases/20261224T000000Z-0001");
         let bin_dir = rev_dir.join("bin");
@@ -1877,8 +1897,6 @@ mod tests {
             owo_home.join("global/releases/current"),
         )?;
 
-        // 1. Explicit OWO_APP_BUNDLE_DIRS + OWO_RELEASE_CURRENT_DIR finds top-level app,
-        //    nested helper OwO Pty.app, and executable release daemons (skipping symlinks/non-exec).
         let current_link = owo_home.join("global/releases/current");
         let found = discover_owo_audit_targets_with(
             Some(apps.as_os_str()),
@@ -1886,42 +1904,64 @@ mod tests {
             Some(owo_home.as_os_str()),
             None,
         )?;
-        assert!(found.contains(&mux_app), "expected OwO Mux.app in {found:?}");
-        assert!(
-            found.contains(&pty_helper),
-            "expected nested OwO Pty.app in {found:?}"
-        );
-        assert!(
-            !found.iter().any(|p| p.ends_with("OwO Evil.app")),
-            "symlinked nested helper must be excluded: {found:?}"
-        );
+        assert!(found.contains(&mux_app));
+        assert!(found.contains(&pty_helper));
+        assert!(!found.iter().any(|p| p.ends_with("OwO Evil.app")));
         let canon_authd = fs::canonicalize(&authd_bin)?;
         let canon_owod = fs::canonicalize(&owod_bin)?;
         let canon_stats = fs::canonicalize(&cli_bin)?;
-        assert!(found.contains(&canon_authd), "expected owo-authd in {found:?}");
-        assert!(found.contains(&canon_owod), "expected owod in {found:?}");
-        assert!(found.contains(&canon_stats), "expected owo-stats in {found:?}");
+        assert!(found.contains(&canon_authd));
+        assert!(found.contains(&canon_owod));
+        assert!(found.contains(&canon_stats));
         assert!(!found.iter().any(|p| p.ends_with("owo-readme")));
         assert!(!found.iter().any(|p| p.ends_with("owo-meta.json")));
         assert!(!found.iter().any(|p| p.ends_with("owo-symlink")));
 
-        // 2. Hermetic CI mode (`OWO_APP_BUNDLE_DIRS=""`, no release override) returns empty.
+        // Default `$OWO_HOME/global/releases/current` confinement happy path (no override).
+        let default_daemons =
+            discover_release_daemon_binaries(None, Some(owo_home.as_os_str()), None)?;
+        assert_eq!(default_daemons, vec![canon_stats, canon_authd.clone(), canon_owod]);
+
+        // Empty override disables scanning; relative, `..`, and control-char overrides reject.
+        assert!(
+            discover_release_daemon_binaries(Some(std::ffi::OsStr::new("")), None, None)?
+                .is_empty()
+        );
+        assert!(
+            discover_release_daemon_binaries(Some(std::ffi::OsStr::new("relative/dir")), None, None)
+                .is_err()
+        );
+        assert!(
+            discover_release_daemon_binaries(Some(std::ffi::OsStr::new("/tmp/../etc")), None, None)
+                .is_err()
+        );
+        assert!(
+            discover_release_daemon_binaries(Some(std::ffi::OsStr::new("/tmp/bad\npath")), None, None)
+                .is_err()
+        );
+
         let hermetic = discover_owo_audit_targets_with(
             Some(std::ffi::OsStr::new("")),
             None,
             Some(owo_home.as_os_str()),
             None,
         )?;
-        assert!(hermetic.is_empty(), "hermetic CI must scan 0 host targets");
+        assert!(hermetic.is_empty());
 
-        // 3. Escaped `releases/current` symlink outside `releases/` is refused.
+        // Self-symlink `releases/current -> .` and escaped symlink outside `releases/` are refused.
+        let self_home = root.join("self-home");
+        fs::create_dir_all(self_home.join("global/releases/bin"))?;
+        let self_bin = self_home.join("global/releases/bin/owod");
+        fs::write(&self_bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&self_bin, fs::Permissions::from_mode(0o700))?;
+        symlink(".", self_home.join("global/releases/current"))?;
+        assert!(discover_release_daemon_binaries(None, Some(self_home.as_os_str()), None)?.is_empty());
+
         let escape_home = root.join("escape-home");
         fs::create_dir_all(escape_home.join("global/releases"))?;
         symlink(&rev_dir, escape_home.join("global/releases/current"))?;
-        let escaped = discover_release_daemon_binaries(None, Some(escape_home.as_os_str()), None)?;
-        assert!(escaped.is_empty(), "escaped releases/current symlink must be refused");
+        assert!(discover_release_daemon_binaries(None, Some(escape_home.as_os_str()), None)?.is_empty());
 
-        // 4. Bare daemon audit entry sets `is_bare_daemon = true` while `.app` sets `false`.
         let bare_insp = BundleSigningInspection {
             bundle_id: "dev.owo.authd".to_owned(),
             signature_valid: true,
@@ -1938,7 +1978,6 @@ mod tests {
         let app_entry = evaluate_dr_stability(&pty_helper, &bare_insp, None);
         assert!(!app_entry.is_bare_daemon);
 
-        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
