@@ -13,8 +13,8 @@ import tempfile
 import time
 from pathlib import Path
 
-PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd', 'print': 'owo-printd', 'frame': 'owo-frame'}
-APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app', 'print': 'OwO Print.app', 'frame': 'OwO Frame.app'}
+PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd', 'print': 'owo-printd', 'osrs': 'owo-osrsd', 'frame': 'owo-frame'}
+APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app', 'print': 'OwO Print.app', 'osrs': 'OwO OSRS.app', 'frame': 'OwO Frame.app'}
 CORE_APPS = ('OwO Mux.app', 'OwO Buddy.app')
 BINARY_APPS = {
     'owo-mux': 'OwO Mux.app',
@@ -22,6 +22,7 @@ BINARY_APPS = {
     'owo-speak': 'OwO Speak.app',
     'owo-macrosd': 'OwO Macros.app',
     'owo-printd': 'OwO Print.app',
+    'owo-osrsd': 'OwO OSRS.app',
     'owo-frame': 'OwO Frame.app',
 }
 # Nested helper `.app` bundles hosted inside a parent OwO `.app` (never launched via `/usr/bin/open`).
@@ -33,6 +34,7 @@ PRODUCT_REPOS = {
     'speak': 'OwO-Workshop/owo-speak.git',
     'macros': 'OwO-Workshop/owo-macros.git',
     'print': 'OwO-Workshop/owo-print-v2.git',
+    'osrs': 'OwO-Workshop/owo-osrs.git',
     'frame': 'OwO-Workshop/owo-frame.git',
 }
 GUI_BINARIES = frozenset(BINARY_APPS.keys())
@@ -476,13 +478,13 @@ def stage(product, source, destination):
 
     app = staged_apps_dir / APPS[product]
     binary = PRODUCTS[product]
-    if product == 'print':
+    if product in ('print', 'osrs'):
         run('cargo', 'build', '--locked', '--release', '--bin', binary)
-        print_bin = source / 'target/release' / binary
-        if not (print_bin.is_file() and os.access(print_bin, os.X_OK)):
-            raise RuntimeError('missing print executable')
+        rust_bin = source / 'target/release' / binary
+        if not (rust_bin.is_file() and os.access(rust_bin, os.X_OK)):
+            raise RuntimeError(f'missing {product} executable')
         run('bash', 'scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
-            '--binary', print_bin, '--out', staged_apps_dir)
+            '--binary', rust_bin, '--out', staged_apps_dir)
     else:
         targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
         for name in targets:
@@ -517,6 +519,7 @@ LAUNCHD_LABELS = {
     'owo-buddyd': 'dev.owo.buddyd',
     'owo-ptyd': 'dev.owo.ptyd',
     'owo-printd': 'dev.owo.printd',
+    'owo-osrsd': 'dev.owo.osrsd',
     'owo-frame': 'dev.owo.frame',
 }
 
@@ -940,6 +943,10 @@ def restart(product, old, new, swapped_apps=None):
             for p in printers
         ):
             raise RuntimeError('Print is busy')
+    if (product == 'osrs' and active) or 'osrs' in online:
+        status = control(old, 'osrs', 'status')
+        if status.get('running') is not False or status.get('state') not in ('stopped', 'error'):
+            raise RuntimeError('OSRS is busy')
 
     # Auto-restart owo-ptyd only when strictly 0 live PTY sessions exist.
     if product == 'core' and 'ptyd' in online and _ptyd_has_zero_live_sessions(old):
@@ -952,7 +959,7 @@ def restart(product, old, new, swapped_apps=None):
     if 'owo-buddy-app' in active and 'buddy' in online:
         required.add('buddy')
     if 'owod' in active:
-        required.update(online & {'speak', 'macros', 'print', 'frame', 'ptyd'})
+        required.update(online & {'speak', 'macros', 'print', 'osrs', 'frame', 'ptyd'})
 
     # Probe with `new`'s `owo` binary first so first-time upgrades from pre-#383 still verify
     # `(hub_pid, hub_epoch)` continuity.
@@ -1026,7 +1033,7 @@ def restart(product, old, new, swapped_apps=None):
             if 'owod' not in managed:
                 _, _, relative, flags = active['owod']
                 started.append(start(_resolve_target_exe(new, 'owod', relative, swapped_apps), flags))
-            ready(new, online & {'ptyd', 'speak', 'macros', 'print', 'frame'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
+            ready(new, online & {'ptyd', 'speak', 'macros', 'print', 'osrs', 'frame'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
                   previous_hub_identity=pre_hub_identity)
 
         # Start non-GUI daemons before GUI apps so buddy is registered before OwO Buddy.app opens.
@@ -1103,7 +1110,7 @@ def prune(root):
         if meta is not None and meta.get('source') == 'cutting-edge':
             owned.append(directory)
             continue
-        match = re.fullmatch(r'edge-(core|speak|macros|print|frame)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
+        match = re.fullmatch(r'edge-(core|speak|macros|print|osrs|frame)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
         if match:
             receipt = directory / ('.cutting-edge-' + match[1])
             if receipt.is_file() and re.fullmatch(match[2] + r'[a-f0-9]{28}', receipt.read_text().strip()):

@@ -340,6 +340,10 @@ pub enum PtyShellAction {
     CloseSession {
         session_id: String,
     },
+    CloseExternalApp {
+        service_id: String,
+        session_id: String,
+    },
     SendInput {
         session_id: String,
         data: String,
@@ -1714,6 +1718,8 @@ pub struct BoringShell {
     terminal_status: TerminalBootstrapStatus,
     habitat_slot: Box<dyn MuxSlotBridge>,
     pub print_views: BTreeMap<String, crate::print_view::PrintViewState>,
+    pub external_views: BTreeMap<String, crate::external_view::ExternalAppViewState>,
+    pending_external_activate_pid: Option<u32>,
 }
 
 impl Default for BoringShell {
@@ -1908,6 +1914,8 @@ impl BoringShell {
             terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
             print_views: BTreeMap::new(),
+            external_views: BTreeMap::new(),
+            pending_external_activate_pid: None,
         }
     }
 
@@ -2069,6 +2077,8 @@ impl BoringShell {
             terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
             print_views: BTreeMap::new(),
+            external_views: BTreeMap::new(),
+            pending_external_activate_pid: None,
         }
     }
 
@@ -3141,6 +3151,9 @@ impl BoringShell {
             if self.is_active_session_print() {
                 return Ok(format!("{prefix}:print_readonly"));
             }
+            if self.is_active_session_external_app() {
+                return Ok(format!("{prefix}:external_app_readonly"));
+            }
             if self.focused_panel.is_some() {
                 self.set_focused_panel(None);
             }
@@ -3790,8 +3803,36 @@ impl BoringShell {
             && self.left_rail.sessions().len() > 1
     }
 
+    /// Returns `true` when any modal, popover, settings panel, or Monitor/Wire overlay is open
+    /// (used to set `modal_overlay_open` in `mux.stage` so docked external windows yield focus).
+    #[must_use]
+    pub fn modal_overlay_open(&self) -> bool {
+        self.any_overlay_open()
+    }
+
+    /// Returns the center stage backdrop [`Rect`] in top-left logical view coordinates (excluding
+    /// the `30px` bottom telemetry strip) for `mux.stage` screen-rect conversion.
+    #[must_use]
+    pub fn stage_pane_rect(&self, viewport: (u32, u32)) -> Rect {
+        let layout = compute_v16_layout(viewport.0, viewport.1, self.right_panel.is_open);
+        let [cx, cy, cw, ch] = layout.terminal;
+        crate::terminal_pane::main_frame_rect(Rect::new(cx, cy, cw, ch))
+    }
+
+    /// Takes a queued external-app PID activation request triggered by clicking an external tab or
+    /// stage backdrop (fulfilled by AppKit `NSRunningApplication.activateWithOptions` with 0 TCC).
+    pub fn take_pending_external_activate_pid(&mut self) -> Option<u32> {
+        self.pending_external_activate_pid.take()
+    }
+
     fn delete_session_and_sync(&mut self, sid: &str) -> bool {
-        if self.left_rail.sessions().len() <= 1 {
+        let external_svc = self
+            .left_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == sid)
+            .and_then(|s| s.kind.external_app_service_id().map(ToOwned::to_owned));
+        if external_svc.is_none() && self.left_rail.sessions().len() <= 1 {
             return false;
         }
         let was_active = self.left_rail.active_session_id() == sid;
@@ -3802,9 +3843,18 @@ impl BoringShell {
             if was_active {
                 self.terminal.detach_stream();
             }
-            self.pending_pty_actions.push(PtyShellAction::CloseSession {
-                session_id: sid.to_owned(),
-            });
+            if let Some(service_id) = external_svc {
+                self.external_views.remove(sid);
+                self.pending_pty_actions
+                    .push(PtyShellAction::CloseExternalApp {
+                        service_id,
+                        session_id: sid.to_owned(),
+                    });
+            } else {
+                self.pending_pty_actions.push(PtyShellAction::CloseSession {
+                    session_id: sid.to_owned(),
+                });
+            }
             self.enqueue_dissolved_folder_deletes();
             self.sync_terminal_session();
             let now_ms = self.last_shell_now_ms;
@@ -5771,7 +5821,7 @@ impl BoringShell {
             .map(normalize_agent_slug)
             .filter(|s| s != "shell")
             .unwrap_or_else(|| normalize_agent_slug(&active.agent_type));
-        let is_plain_shell = active.kind == SessionKind::Print
+        let is_plain_shell = active.kind.is_non_pty()
             || slug == "print"
             || (slug == "shell" && explicit.is_none() && vt_meta.is_none());
 
@@ -5995,6 +6045,74 @@ impl BoringShell {
     pub fn active_print_view(&self) -> Option<&crate::print_view::PrintViewState> {
         let device_id = self.active_print_device_id()?;
         self.print_views.get(device_id)
+    }
+
+    /// Returns the owning `service_id` when a `SessionKind::ExternalApp` tile is focused.
+    #[must_use]
+    pub fn active_external_service_id(&self) -> Option<&str> {
+        self.left_rail
+            .active_session()
+            .and_then(|s| s.kind.external_app_service_id())
+    }
+
+    /// Returns the active [`crate::external_view::ExternalAppViewState`] when an `ExternalApp` tile is focused.
+    #[must_use]
+    pub fn active_external_view(&self) -> Option<&crate::external_view::ExternalAppViewState> {
+        let active = self.left_rail.active_session()?;
+        active.kind.external_app_service_id()?;
+        self.external_views.get(&active.id)
+    }
+
+    /// Returns the OS PID of the currently focused docked external app (when known and `> 0`),
+    /// so macOS AppKit / `main.rs` can count it toward `mux_frontmost` and activate it with 0 TCC.
+    #[must_use]
+    pub fn active_external_pid(&self) -> Option<u32> {
+        self.active_external_view()
+            .map(|v| v.pid)
+            .filter(|&pid| pid > 0)
+    }
+
+    pub(crate) fn remove_external_session(&mut self, session_id: &str) -> bool {
+        self.external_views.remove(session_id);
+        self.cleanup_removed_session_state(session_id);
+        let was_active = self.left_rail.active_session_id() == session_id;
+        if self.left_rail.delete_session(session_id) && was_active {
+            self.sync_terminal_session();
+            self.anim_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn clear_external_sessions_for_service(&mut self, service_id: &str) -> bool {
+        let target_svc = service_id.trim();
+        self.external_views.retain(|_, v| {
+            !target_svc.is_empty() && !v.service_id.eq_ignore_ascii_case(target_svc)
+        });
+        let ext_ids: Vec<String> = self
+            .left_rail
+            .sessions()
+            .iter()
+            .filter(|s| {
+                s.kind.external_app_service_id().is_some_and(|svc| {
+                    target_svc.is_empty() || svc.eq_ignore_ascii_case(target_svc)
+                })
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in &ext_ids {
+            self.cleanup_removed_session_state(sid);
+        }
+        let was_active = self.active_external_service_id().is_some_and(|svc| {
+            target_svc.is_empty() || svc.eq_ignore_ascii_case(target_svc)
+        });
+        self.left_rail.remove_external_sessions(target_svc);
+        if was_active {
+            self.sync_terminal_session();
+            self.anim_dirty = true;
+            return true;
+        }
+        false
     }
 
     fn ordered_print_views(&self, limit: usize) -> Vec<&crate::print_view::PrintViewState> {
@@ -6780,7 +6898,7 @@ impl BoringShell {
     pub fn hydrate_live_pty_sessions(&mut self, sessions: &[LivePtySessionMeta]) {
         let restored = self.pending_workspace_restore.take();
         let prev_active_id = self.left_rail.active_session_id().to_owned();
-        let prev_active_is_print = self.is_active_session_print();
+        let prev_active_is_non_pty = self.is_active_session_non_pty();
         let existing_sessions: HashMap<String, SessionItem> = self
             .left_rail
             .sessions()
@@ -6825,16 +6943,16 @@ impl BoringShell {
             })
             .unwrap_or_default();
 
-        let print_ids: Vec<String> = self
+        let non_pty_ids: Vec<String> = self
             .left_rail
             .sessions()
             .iter()
-            .filter(|s| s.kind == SessionKind::Print)
+            .filter(|s| s.kind.is_non_pty())
             .map(|s| s.id.clone())
             .collect();
         let _ = self.session_ledger.retain_live(
             sessions.iter().map(|s| s.session_id.as_str()),
-            print_ids.iter().map(String::as_str),
+            non_pty_ids.iter().map(String::as_str),
         );
 
         let home_dir = self.home_dir.clone();
@@ -7063,7 +7181,7 @@ impl BoringShell {
                 items.iter().any(|s| s.id == *id)
                     || existing_sessions
                         .get(*id)
-                        .is_some_and(|s| s.kind == SessionKind::Print)
+                        .is_some_and(|s| s.kind.is_non_pty())
             })
             .map(ToOwned::to_owned);
         // A config.get echo can arrive long after the user has selected another
@@ -7073,7 +7191,7 @@ impl BoringShell {
             .filter(|_| !self.session_selection_initialized)
             .cloned()
             .or_else(|| {
-                (items.iter().any(|s| s.id == prev_active_id) || prev_active_is_print)
+                (items.iter().any(|s| s.id == prev_active_id) || prev_active_is_non_pty)
                     .then_some(prev_active_id)
             })
             .or_else(|| items.first().map(|s| s.id.clone()));
@@ -7401,8 +7519,22 @@ impl BoringShell {
             .is_some_and(|s| s.kind == SessionKind::Print)
     }
 
+    #[must_use]
+    pub fn is_active_session_external_app(&self) -> bool {
+        self.left_rail
+            .active_session()
+            .is_some_and(|s| matches!(s.kind, SessionKind::ExternalApp(_)))
+    }
+
+    #[must_use]
+    pub fn is_active_session_non_pty(&self) -> bool {
+        self.left_rail
+            .active_session()
+            .is_some_and(|s| s.kind.is_non_pty())
+    }
+
     pub fn send_terminal_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
-        if self.is_active_session_print() {
+        if self.is_active_session_non_pty() {
             return Ok(0);
         }
         let written = self.terminal.send_input(bytes)?;
@@ -7992,11 +8124,26 @@ impl BoringShell {
 
         let mut closed = 0usize;
         for sid in session_ids {
+            let external_svc = self
+                .left_rail
+                .sessions()
+                .iter()
+                .find(|s| s.id == sid)
+                .and_then(|s| s.kind.external_app_service_id().map(ToOwned::to_owned));
             if self.left_rail.delete_session(&sid) {
                 self.cleanup_removed_session_state(&sid);
-                self.pending_pty_actions.push(PtyShellAction::CloseSession {
-                    session_id: sid,
-                });
+                if let Some(service_id) = external_svc {
+                    self.external_views.remove(&sid);
+                    self.pending_pty_actions
+                        .push(PtyShellAction::CloseExternalApp {
+                            service_id,
+                            session_id: sid,
+                        });
+                } else {
+                    self.pending_pty_actions.push(PtyShellAction::CloseSession {
+                        session_id: sid,
+                    });
+                }
                 closed += 1;
             }
         }
@@ -8904,6 +9051,14 @@ impl BoringShell {
                 scene,
                 hit_rects,
             );
+        } else if self.is_active_session_external_app() {
+            crate::external_view::append_external_center_scene(
+                Rect::new(cx, cy, cw, ch),
+                self.active_external_view(),
+                theme,
+                scene,
+                hit_rects,
+            );
         } else {
             let cursor_blink_visible = self.is_terminal_cursor_blink_visible(now_ms);
             let empty_placeholder = self.empty_terminal_placeholder();
@@ -8941,6 +9096,14 @@ impl BoringShell {
             crate::print_view::append_print_center_scene(
                 Rect::new(cx, cy, cw, ch),
                 self.active_print_view(),
+                theme,
+                scene,
+                hit_rects,
+            );
+        } else if self.is_active_session_external_app() {
+            crate::external_view::append_external_center_scene(
+                Rect::new(cx, cy, cw, ch),
+                self.active_external_view(),
                 theme,
                 scene,
                 hit_rects,
@@ -13101,13 +13264,10 @@ impl BoringShell {
         // (explicit detail fields are already projected by `sync_active_agent_telemetry`).
         {
             let tele = *self.terminal.telemetry();
-            let is_print = self
-                .left_rail
-                .active_session()
-                .is_some_and(|s| s.kind == SessionKind::Print);
+            let is_non_pty = self.is_active_session_non_pty();
             let snap = self.monitor_wire.snapshot_mut();
             if self.live_workspace {
-                if is_print {
+                if is_non_pty {
                     snap.ctx_pct = None;
                     snap.pace_5h_pct = None;
                     snap.pace_7d_pct = None;
@@ -13554,6 +13714,16 @@ impl BoringShell {
         h.u64(self.print_views.len() as u64);
         for dev_id in self.print_views.keys() {
             h.bytes(dev_id.as_bytes());
+        }
+        h.u64(self.external_views.len() as u64);
+        for (sid, ext) in &self.external_views {
+            h.bytes(sid.as_bytes());
+            h.bytes(ext.state.as_bytes());
+            h.bytes(ext.subtitle.as_bytes());
+            h.u64(u64::from(ext.pid));
+            h.u64(u64::from(ext.docked));
+            h.u64(u64::from(ext.needs_attention));
+            h.u64(u64::from(ext.world.unwrap_or(0)));
         }
         h.u64(self.live_plugin_slots.len() as u64);
         for p in &self.live_plugin_slots {
@@ -14666,7 +14836,7 @@ impl BoringShell {
     }
 
     fn write_pty_or_mark_offline(&mut self, bytes: &[u8]) {
-        if self.is_active_session_print() {
+        if self.is_active_session_non_pty() {
             return;
         }
         if let Err(err) = self.terminal.send_input(bytes) {
@@ -14678,7 +14848,7 @@ impl BoringShell {
     }
 
     fn paste_pty_or_mark_offline(&mut self, text: &str) {
-        if self.is_active_session_print() {
+        if self.is_active_session_non_pty() {
             return;
         }
         if let Err(err) = self.terminal.send_paste(text) {
@@ -15185,11 +15355,11 @@ impl BoringShell {
                 self.terminal.attached_fd(),
             );
         }
-        let active_is_print = active_meta
+        let active_is_non_pty = active_meta
             .as_ref()
-            .is_some_and(|s| s.kind == SessionKind::Print);
+            .is_some_and(|s| s.kind.is_non_pty());
         if allow_reconnect
-            && !active_is_print
+            && !active_is_non_pty
             && self.live_pty_enabled
             && !self.terminal.is_attached()
             && self.terminal.link_state() != SessionLinkState::Disconnected
@@ -15591,10 +15761,54 @@ impl BoringShell {
                             return self.focus_print_picker_entry(&dev_id);
                         }
                     }
+                    // If a live docked ExternalApp tile (e.g. `osrs:*`) already exists, focus it
+                    // instead of spawning a duplicate instance.
+                    let existing_ext_sid = self
+                        .left_rail
+                        .sessions()
+                        .iter()
+                        .find(|s| {
+                            s.kind
+                                .external_app_service_id()
+                                .is_some_and(|svc| svc.eq_ignore_ascii_case(&plugin.service_id))
+                        })
+                        .map(|s| s.id.clone())
+                        .or_else(|| {
+                            self.external_views
+                                .values()
+                                .find(|v| {
+                                    v.service_id.eq_ignore_ascii_case(&plugin.service_id)
+                                        && v.is_live_tile()
+                                })
+                                .map(|v| v.session_id.clone())
+                        });
+                    if let Some(ext_sid) = existing_ext_sid {
+                        if !self.left_rail.sessions().iter().any(|s| s.id == ext_sid) {
+                            if let Some(view) = self.external_views.get(&ext_sid).cloned() {
+                                let sub = view.rail_subtitle();
+                                self.left_rail.upsert_external_session(
+                                    &view.session_id,
+                                    &view.service_id,
+                                    &view.title,
+                                    &sub,
+                                    view.rail_state_tag(),
+                                );
+                            }
+                        }
+                        if self.request_selection(SessionIntent::Select(ext_sid.clone())) {
+                            if let Some(pid) = self.active_external_pid() {
+                                self.pending_external_activate_pid = Some(pid);
+                            }
+                            return format!("session_picker:focus:{ext_sid}");
+                        }
+                        return format!("session_picker:focus_blocked:{ext_sid}");
+                    }
                     // Offline `print` has no cold-start UI action; route through `service.start` (`action: None`).
-                    // Other plugins keep `launch_action` so `owod` cold-start delivers both start + open.
+                    // Other plugins keep `launch_action` so `owod` cold-start delivers both start + open/launch.
                     let action = if plugin.service_id == "print" && !plugin.running {
                         None
+                    } else if plugin.service_id == "osrs" {
+                        plugin.launch_action.or_else(|| Some("launch".to_owned()))
                     } else {
                         plugin.launch_action
                     };
@@ -16035,7 +16249,7 @@ impl BoringShell {
                     let rows = self.terminal.screen().rows();
                     let _ = self.resize_active_terminal(cols, rows);
                     if !self.terminal.is_attached()
-                        && !self.is_active_session_print()
+                        && !self.is_active_session_non_pty()
                         && (self.live_workspace || self.live_pty_enabled)
                     {
                         self.pending_pty_actions
@@ -17595,9 +17809,23 @@ impl BoringShell {
         self.left_rail.clear_multi_select();
         self.broadcast_input.clear();
         for session_id in targets {
+            let external_svc = self
+                .left_rail
+                .sessions()
+                .iter()
+                .find(|s| s.id == session_id)
+                .and_then(|s| s.kind.external_app_service_id().map(ToOwned::to_owned));
             if !self.delete_session_and_sync(&session_id) {
-                self.pending_pty_actions
-                    .push(PtyShellAction::CloseSession { session_id });
+                if let Some(service_id) = external_svc {
+                    self.pending_pty_actions
+                        .push(PtyShellAction::CloseExternalApp {
+                            service_id,
+                            session_id,
+                        });
+                } else {
+                    self.pending_pty_actions
+                        .push(PtyShellAction::CloseSession { session_id });
+                }
             }
         }
         count
@@ -18161,14 +18389,20 @@ impl BoringShell {
             }
             "keycap_slash" => self.apply_key_tap("/", &["cmd".into()], false, now_ms),
             "terminal_reconnect" => {
-                if self.is_active_session_print() {
-                    return "click:terminal_reconnect:ignored_print".to_owned();
+                if self.is_active_session_non_pty() {
+                    return "click:terminal_reconnect:ignored_non_pty".to_owned();
                 }
                 let sid = self.terminal.session_id().to_owned();
                 let _ = self.apply_session_link_state(&sid, SessionLinkState::Reconnecting);
                 self.pending_pty_actions
                     .push(PtyShellAction::ReconnectActive { session_id: sid });
                 "click:terminal_reconnect".to_owned()
+            }
+            crate::external_view::EXTERNAL_VIEWPORT_HIT_ID => {
+                if let Some(pid) = self.active_external_pid() {
+                    self.pending_external_activate_pid = Some(pid);
+                }
+                "click:external_viewport".to_owned()
             }
             "session_picker" => {
                 if self.is_session_picker_open() {
@@ -18654,7 +18888,7 @@ impl BoringShell {
             let mut sessions = self.left_rail.sessions().to_vec();
             if let Some(s) = sessions
                 .iter_mut()
-                .find(|s| s.id == sid && s.kind != SessionKind::Print)
+                .find(|s| s.id == sid && !s.kind.is_non_pty())
             {
                 s.disconnected = false;
                 s.link_state = SessionLinkState::Reconnecting;
@@ -18835,6 +19069,9 @@ impl BoringShell {
                 if other.starts_with("session_tile_") && count >= 2 {
                     let _ = self.left_rail.start_rename_session(sid);
                     return format!("dblclick:session_tile:{sid}->rename");
+                }
+                if let Some(pid) = self.active_external_pid() {
+                    self.pending_external_activate_pid = Some(pid);
                 }
                 return format!("click:session_tile:{sid}");
             }

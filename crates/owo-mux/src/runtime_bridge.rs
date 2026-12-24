@@ -47,7 +47,7 @@ use crate::headless::{
     HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
     TOP_BAR_HEIGHT,
 };
-use crate::left_rail::{SessionKind, SessionLinkState, SessionStatus};
+use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, build_dr_blocked_unlock_guide, build_fallback_folder_unlock_guide,
     build_perm_guide_error_state, current_unix_ms, extract_artifact_refs,
@@ -68,18 +68,18 @@ use crate::monitor_wire::{
     MonitorAction, MuxTccProbeEntry, PermissionGuideState, PermissionHealthRow,
 };
 use crate::mux_control_protocol::{
-    drain_late_stream_open_reply, emit_mux_buddy_event, recv_shm_stream_open_fd,
-    request_auth_shell_action, request_buddy_shell_action, request_plugin_launch,
-    request_pty_artifact_pull, request_pty_file_push, request_pty_folder_create,
-    request_pty_folder_delete, request_pty_folder_rename, request_pty_reconnect,
-    request_pty_session_close, request_pty_session_create, request_pty_session_move,
-    request_pty_session_rename, request_pty_session_resize, request_pty_session_send,
-    request_pty_session_set_cwd, request_pty_stream_open, request_pty_stream_open_with_framing,
-    request_service_call_empty, request_shm_stream, send_auth_perm_call, send_config_get,
-    send_config_get_with_reset, send_mux_perm_report, send_pty_session_create_args, send_req,
-    send_service_start, send_stream_close, sweep_expired_pending_reqs, BridgePendingFlags,
-    InFlightMuxReq, PendingMuxReq, PtyCreateSpec, PtyFilePushSpec, ShmStreamSpec,
-    PENDING_RPC_TIMEOUT,
+    drain_late_stream_open_reply, emit_mux_buddy_event, publish_mux_state, recv_shm_stream_open_fd,
+    request_auth_shell_action, request_buddy_shell_action, request_external_app_close,
+    request_plugin_launch, request_pty_artifact_pull, request_pty_file_push,
+    request_pty_folder_create, request_pty_folder_delete, request_pty_folder_rename,
+    request_pty_reconnect, request_pty_session_close, request_pty_session_create,
+    request_pty_session_move, request_pty_session_rename, request_pty_session_resize,
+    request_pty_session_send, request_pty_session_set_cwd, request_pty_stream_open,
+    request_pty_stream_open_with_framing, request_service_call_empty, request_shm_stream,
+    send_auth_perm_call, send_config_get, send_config_get_with_reset, send_mux_perm_report,
+    send_pty_session_create_args, send_req, send_service_start, send_stream_close,
+    sweep_expired_pending_reqs, BridgePendingFlags, InFlightMuxReq, PendingMuxReq, PtyCreateSpec,
+    PtyFilePushSpec, ShmStreamSpec, PENDING_RPC_TIMEOUT,
 };
 pub use crate::mux_control_protocol::{
     encode_auth_shell_action, encode_buddy_shell_action, encode_mux_buddy_event,
@@ -1168,6 +1168,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     discovered_component_plugins: BTreeMap<String, LivePluginSlot>,
     discovered_service_plugins: BTreeMap<String, LivePluginSlot>,
     print_state_key_devices: BTreeMap<String, String>,
+    external_state_key_sessions: BTreeMap<String, String>,
+    window_stage: Option<crate::external_view::WindowStageTelemetry>,
     component_health_meta: BTreeMap<String, ComponentHealthMeta>,
     permissions_by_service: BTreeMap<String, Vec<PermissionHealthRow>>,
     auth_permissions_local: Vec<PermissionHealthRow>,
@@ -1554,6 +1556,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             discovered_component_plugins: BTreeMap::new(),
             discovered_service_plugins: BTreeMap::new(),
             print_state_key_devices: BTreeMap::new(),
+            external_state_key_sessions: BTreeMap::new(),
+            window_stage: None,
             component_health_meta: BTreeMap::new(),
             permissions_by_service: BTreeMap::new(),
             auth_permissions_local: Vec::new(),
@@ -4490,12 +4494,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         let live_ids: std::collections::HashSet<&str> =
             sessions.iter().map(|s| s.session_id.as_str()).collect();
-        let print_ids: Vec<String> = self
+        let non_pty_ids: Vec<String> = self
             .shell
             .left_rail()
             .sessions()
             .iter()
-            .filter(|s| s.kind == SessionKind::Print)
+            .filter(|s| s.kind.is_non_pty())
             .map(|s| s.id.clone())
             .collect();
         self.detached_pty_ids
@@ -4506,10 +4510,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .retain(|k, _| live_ids.contains(k.as_str()));
         self.pending_probed_set_cwds
             .retain(|k, _| live_ids.contains(k.as_str()));
-        // Prune dead sessions and mark live/print sessions tracked before per-session CWD writes.
+        // Prune dead sessions and mark live/non-PTY sessions tracked before per-session CWD writes.
         let _ = self.shell.session_ledger_mut().retain_live(
             live_ids.iter().copied(),
-            print_ids.iter().map(String::as_str),
+            non_pty_ids.iter().map(String::as_str),
         );
         let prev_pids: HashMap<String, Option<u32>> = self
             .ptyd_session_targets
@@ -4800,11 +4804,39 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     })
                     .unwrap_or("")
                     .to_owned();
+                let on_demand = obj
+                    .get("on_demand")
+                    .and_then(Value::as_bool)
+                    .or_else(|| {
+                        manifest_from_disk
+                            .as_ref()
+                            .and_then(|m| m.get("launch"))
+                            .and_then(|l| l.get("on_demand"))
+                            .and_then(Value::as_bool)
+                    })
+                    .unwrap_or(false);
                 let launch_action = obj
                     .get("launch_action")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned);
+                    .or_else(|| {
+                        manifest_from_disk
+                            .as_ref()
+                            .and_then(|m| {
+                                m.get("launch_action")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| {
+                                        m.get("launch")
+                                            .and_then(|l| l.get("launch_action"))
+                                            .and_then(Value::as_str)
+                                    })
+                            })
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        (on_demand && service_id == "osrs").then(|| "launch".to_owned())
+                    });
                 let running = obj
                     .get("state")
                     .and_then(Value::as_str)
@@ -5913,6 +5945,68 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let _ = self.sync_active_session_scope();
             }
         }
+        if is_external_session_state_key(service_id, key) {
+            let mut active_changed = false;
+            let state_key = external_state_tracking_key(service_id, key);
+            if removed {
+                if let Some(prev_sid) = self.external_state_key_sessions.remove(&state_key) {
+                    if !self
+                        .external_state_key_sessions
+                        .values()
+                        .any(|v| v == &prev_sid)
+                    {
+                        active_changed |= self.shell.remove_external_session(&prev_sid);
+                    }
+                } else if let Some(svc) = service_id.filter(|s| !s.is_empty()) {
+                    active_changed |= self.shell.clear_external_sessions_for_service(svc);
+                }
+            } else if let Some(obj) = payload {
+                let default_svc = service_id.unwrap_or("osrs");
+                if let Some(view) =
+                    crate::external_view::ExternalAppViewState::from_state_payload(default_svc, obj)
+                {
+                    let sid = view.session_id.clone();
+                    if view.is_live_tile() {
+                        let can_insert = self.shell.external_views.contains_key(&sid)
+                            || self.shell.external_views.len()
+                                < crate::external_view::MAX_EXTERNAL_VIEWS;
+                        if can_insert {
+                            let svc = view.service_id.clone();
+                            let title = view.title.clone();
+                            let subtitle = view.rail_subtitle();
+                            let rail_state = view.rail_state_tag().to_owned();
+                            self.shell.external_views.insert(sid.clone(), view);
+                            if let Some(prev_sid) = self
+                                .external_state_key_sessions
+                                .insert(state_key, sid.clone())
+                            {
+                                if prev_sid != sid
+                                    && !self
+                                        .external_state_key_sessions
+                                        .values()
+                                        .any(|v| v == &prev_sid)
+                                {
+                                    active_changed |= self.shell.remove_external_session(&prev_sid);
+                                }
+                            }
+                            self.shell.left_rail_mut().upsert_external_session(
+                                &sid,
+                                &svc,
+                                &title,
+                                &subtitle,
+                                &rail_state,
+                            );
+                        }
+                    } else {
+                        self.external_state_key_sessions.remove(&state_key);
+                        active_changed |= self.shell.remove_external_session(&sid);
+                    }
+                }
+            }
+            if active_changed {
+                let _ = self.sync_active_session_scope();
+            }
+        }
         if service_id == Some("ptyd") && key == "helper.approvals" {
             if removed {
                 self.shell.set_helper_pending_approval(None);
@@ -6043,6 +6137,51 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         for key in stale_keys {
             self.apply_state_delta(Some("print"), &key, true, None);
         }
+    }
+
+    fn reconcile_external_snapshot_keys(&mut self, seen_external_keys: &HashSet<String>) {
+        let stale_entries: Vec<(String, String)> = self
+            .external_state_key_sessions
+            .keys()
+            .filter(|k| !seen_external_keys.contains(k.as_str()))
+            .filter_map(|k| k.split_once(':').map(|(svc, key)| (svc.to_owned(), key.to_owned())))
+            .collect();
+        for (svc, key) in stale_entries {
+            self.apply_state_delta((!svc.is_empty()).then_some(svc.as_str()), &key, true, None);
+        }
+    }
+
+    /// Updates host window stage geometry/visibility telemetry supplied by AppKit (`main.rs`).
+    pub fn update_window_stage_telemetry(
+        &mut self,
+        telemetry: crate::external_view::WindowStageTelemetry,
+    ) {
+        self.window_stage = Some(telemetry);
+    }
+
+    /// Computes the current [`crate::external_view::MuxStageSnapshot`] when host window telemetry
+    /// is available, combining AppKit geometry/focus state with live active tab & overlay state.
+    #[must_use]
+    pub fn current_mux_stage_snapshot(
+        &self,
+        mux_pid: u32,
+    ) -> Option<crate::external_view::MuxStageSnapshot> {
+        let window = self.window_stage?;
+        let active_session_id = self.shell.left_rail().active_session_id().to_owned();
+        let active_service_id = self
+            .shell
+            .active_external_service_id()
+            .map(ToOwned::to_owned);
+        let active_external_pid = self.shell.active_external_pid();
+        let modal_overlay_open = self.shell.modal_overlay_open();
+        Some(crate::external_view::MuxStageSnapshot::build(
+            window,
+            active_session_id,
+            active_service_id,
+            active_external_pid,
+            mux_pid,
+            modal_overlay_open,
+        ))
     }
 
     fn apply_auth_quota_payload(&mut self, obj: &Map<String, Value>) {
@@ -6712,6 +6851,23 @@ fn is_print_state_key(service_id: Option<&str>, key: &str) -> bool {
     let trimmed = key.trim();
     matches!(service_id, None | Some("print"))
         && (trimmed == "print" || trimmed.starts_with("print."))
+}
+
+fn is_external_session_state_key(service_id: Option<&str>, key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed == crate::external_view::OSRS_SESSION_STATE_KEY {
+        return matches!(service_id, None | Some("osrs"));
+    }
+    if let Some(svc) =
+        service_id.filter(|s| !s.is_empty() && !is_core_infra_service(s) && *s != "print")
+    {
+        return trimmed == format!("{svc}.session");
+    }
+    false
+}
+
+fn external_state_tracking_key(service_id: Option<&str>, key: &str) -> String {
+    format!("{}:{}", service_id.unwrap_or("osrs"), key.trim())
 }
 
 fn is_core_infra_service(service_id: &str) -> bool {
@@ -8317,8 +8473,9 @@ struct TickSnapshot {
     buddy_enabled: bool,
     pty_attached: bool,
     active_pty_detached: bool,
-    active_is_print: bool,
+    active_is_non_pty: bool,
     active_print_device: Option<String>,
+    stage_snapshot: Option<crate::external_view::MuxStageSnapshot>,
     print_shm_attached: bool,
     attached_print_device: Option<String>,
     print_shm_retry_ready: bool,
@@ -8356,6 +8513,8 @@ struct TickSnapshot {
 struct ConnectedSessionState {
     socket_path: PathBuf,
     max_frame_bytes: usize,
+    mux_pid: u32,
+    last_published_stage: Option<crate::external_view::MuxStageSnapshot>,
     startup_default_preset: Option<String>,
     config_sync: ConfigSyncState,
     config_writer: ConfigWriterWorker,
@@ -8433,6 +8592,8 @@ impl ConnectedSessionState {
         Self {
             socket_path,
             max_frame_bytes,
+            mux_pid: pid,
+            last_published_stage: None,
             startup_default_preset: None,
             config_sync,
             config_writer,
@@ -8591,6 +8752,7 @@ impl ConnectedSessionState {
             guard.permissions_by_service.clear();
             guard.auth_permissions_local.clear();
             let mut seen_print_keys = HashSet::new();
+            let mut seen_external_keys = HashSet::new();
             let mut seen_helper_approvals = false;
             guard.shell_mut().clear_helper_approval_submitting();
             for entry in entries {
@@ -8614,6 +8776,9 @@ impl ConnectedSessionState {
                     if is_print_state_key(svc_id, key) {
                         seen_print_keys.insert(key.to_owned());
                     }
+                    if is_external_session_state_key(svc_id, key) {
+                        seen_external_keys.insert(external_state_tracking_key(svc_id, key));
+                    }
                     guard.apply_state_delta(svc_id, key, false, payload);
                 }
             }
@@ -8621,6 +8786,7 @@ impl ConnectedSessionState {
                 guard.shell_mut().set_helper_pending_approval(None);
             }
             guard.reconcile_print_snapshot_keys(&seen_print_keys);
+            guard.reconcile_external_snapshot_keys(&seen_external_keys);
         }
 
         let mut config_sync = ConfigSyncState::new();
@@ -8755,8 +8921,9 @@ impl ConnectedSessionState {
         let shm_attached = guard.is_shm_attached();
         let buddy_enabled = guard.buddy_enabled();
         let pty_attached = guard.shell().terminal().is_attached();
-        let active_is_print = guard.shell().is_active_session_print();
+        let active_is_non_pty = guard.shell().is_active_session_non_pty();
         let active_print_device = guard.shell().active_print_device_id().map(ToOwned::to_owned);
+        let stage_snapshot = guard.current_mux_stage_snapshot(self.mux_pid);
         let print_shm_attached = guard.is_print_shm_attached();
         let attached_print_device = guard.print_shm_device_id().map(ToOwned::to_owned);
         let print_shm_retry_ready = guard
@@ -8824,8 +8991,9 @@ impl ConnectedSessionState {
             buddy_enabled,
             pty_attached,
             active_pty_detached,
-            active_is_print,
+            active_is_non_pty,
             active_print_device,
+            stage_snapshot,
             print_shm_attached,
             attached_print_device,
             print_shm_retry_ready,
@@ -8873,8 +9041,9 @@ impl ConnectedSessionState {
             buddy_enabled,
             pty_attached,
             active_pty_detached,
-            active_is_print,
+            active_is_non_pty,
             active_print_device,
+            stage_snapshot,
             mut print_shm_attached,
             attached_print_device,
             mut print_shm_retry_ready,
@@ -8918,6 +9087,22 @@ impl ConnectedSessionState {
 
         for (sid, reason) in pending_print_closes {
             send_stream_close(stream, self.max_frame_bytes, sid, reason);
+        }
+
+        // Coalesced `mux.stage` StateTable publishing (publishes only when geometry/visibility/tab/overlay changes).
+        if let Some(next_stage) = stage_snapshot {
+            if self.last_published_stage.as_ref() != Some(&next_stage) {
+                if let Err(err) = publish_mux_state(
+                    stream,
+                    self.max_frame_bytes,
+                    crate::external_view::MUX_STAGE_STATE_KEY,
+                    next_stage.to_state_payload(),
+                ) {
+                    eprintln!("owo-mux mux.stage publish failed: {err}");
+                } else {
+                    self.last_published_stage = Some(next_stage);
+                }
+            }
         }
 
         // Sweep stalled in-flight RPCs so no `*_pending` bool wedges forever.
@@ -9845,7 +10030,7 @@ impl ConnectedSessionState {
                 } else {
                     None
                 }
-            } else if active_is_print {
+            } else if active_is_non_pty {
                 None
             } else if let Some(ref sid) = live_pty_id {
                     Some(request_pty_stream_open(
@@ -10579,18 +10764,17 @@ impl ConnectedSessionState {
                     if session_id.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX) {
                         continue;
                     }
-                    let (is_print_session, remote_host) =
+                    let (is_non_pty_session, remote_host) =
                         runtime.lock().ok().map_or((false, None), |g| {
-                            let is_print = g.shell().left_rail().sessions().iter().any(|s| {
-                                s.id == session_id
-                                    && s.kind == crate::left_rail::SessionKind::Print
+                            let is_non_pty = g.shell().left_rail().sessions().iter().any(|s| {
+                                s.id == session_id && s.kind.is_non_pty()
                             });
-                            let host = (!is_print)
+                            let host = (!is_non_pty)
                                 .then(|| g.remote_host_id_for_session(&session_id))
                                 .flatten();
-                            (is_print, host)
+                            (is_non_pty, host)
                         });
-                    if is_print_session {
+                    if is_non_pty_session {
                         continue;
                     }
                     let res = if let Some(host_id) = remote_host {
@@ -10714,6 +10898,20 @@ impl ConnectedSessionState {
                     }
                     if let Ok(mut guard) = runtime.lock() {
                         guard.remove_closed_pty_mapping(&session_id, target_pty);
+                    }
+                }
+                PtyShellAction::CloseExternalApp {
+                    service_id,
+                    session_id: _,
+                } => {
+                    if let Err(err) = request_external_app_close(
+                        stream,
+                        &mut self.next_req_id,
+                        &mut self.pending,
+                        self.max_frame_bytes,
+                        &service_id,
+                    ) {
+                        eprintln!("owo-mux external app close '{service_id}' failed: {err}");
                     }
                 }
                 PtyShellAction::SendInput { session_id, data } => {
@@ -11191,6 +11389,7 @@ impl ConnectedSessionState {
                     let _ = guard.apply_ptyd_boxes(&result);
                 }
             }
+            PendingMuxReq::ExternalAppClose => {}
             PendingMuxReq::PluginLaunch { .. } => {
                 if let Err(err) = send_req(
                     stream,
@@ -11345,6 +11544,7 @@ impl ConnectedSessionState {
                         guard.permissions_by_service.clear();
                         guard.auth_permissions_local.clear();
                         let mut seen_print_keys = HashSet::new();
+                        let mut seen_external_keys = HashSet::new();
                         let mut seen_helper_approvals = false;
                         guard.shell_mut().clear_helper_approval_submitting();
                         for entry in entries {
@@ -11378,6 +11578,10 @@ impl ConnectedSessionState {
                                 if is_print_state_key(svc_id, key) {
                                     seen_print_keys.insert(key.to_owned());
                                 }
+                                if is_external_session_state_key(svc_id, key) {
+                                    seen_external_keys
+                                        .insert(external_state_tracking_key(svc_id, key));
+                                }
                                 guard.apply_state_delta(svc_id, key, false, payload);
                             }
                         }
@@ -11385,6 +11589,7 @@ impl ConnectedSessionState {
                             guard.shell_mut().set_helper_pending_approval(None);
                         }
                         guard.reconcile_print_snapshot_keys(&seen_print_keys);
+                        guard.reconcile_external_snapshot_keys(&seen_external_keys);
                         guard.refresh_monitor_health_and_surfaces();
                         guard.notify_host_wake();
                     }
@@ -11802,7 +12007,7 @@ impl ConnectedSessionState {
                     let attach = if had_live
                         && can_attach
                         && !guard.shell().terminal().is_attached()
-                        && !guard.shell().is_active_session_print()
+                        && !guard.shell().is_active_session_non_pty()
                     {
                         Some(guard.shell().left_rail().active_session_id().to_owned())
                     } else {
@@ -13011,6 +13216,20 @@ impl ConnectedSessionState {
                             eprintln!("owo-mux shutdown session_close failed: {err}");
                         }
                         guard.remove_closed_pty_mapping(&session_id, target_pty);
+                    }
+                    PtyShellAction::CloseExternalApp {
+                        service_id,
+                        session_id: _,
+                    } => {
+                        if let Err(err) = request_external_app_close(
+                            stream,
+                            &mut self.next_req_id,
+                            &mut self.pending,
+                            self.max_frame_bytes,
+                            &service_id,
+                        ) {
+                            eprintln!("owo-mux shutdown external app close '{service_id}' failed: {err}");
+                        }
                     }
                     PtyShellAction::SendInput { session_id, data } => {
                         let target_pty = pty_map

@@ -1021,7 +1021,75 @@ class Activation(unittest.TestCase):
     def test_print_product_registration_and_remote(self):
         self.assertEqual(edge.PRODUCT_REPOS['print'], 'OwO-Workshop/owo-print-v2.git')
         self.assertEqual(edge.remote('print'), 'https://github.com/OwO-Workshop/owo-print-v2.git')
+        self.assertEqual(edge.PRODUCT_REPOS['osrs'], 'OwO-Workshop/owo-osrs.git')
+        self.assertEqual(edge.remote('osrs'), 'https://github.com/OwO-Workshop/owo-osrs.git')
+        self.assertEqual(edge.PRODUCTS['osrs'], 'owo-osrsd')
+        self.assertEqual(edge.APPS['osrs'], 'OwO OSRS.app')
+        self.assertEqual(edge.BINARY_APPS['owo-osrsd'], 'OwO OSRS.app')
+        self.assertEqual(edge.LAUNCHD_LABELS['owo-osrsd'], 'dev.owo.osrsd')
         self.assertEqual(edge.remote('core'), 'https://github.com/OwO-Workshop/owo-core.git')
+
+    def test_stage_osrs_builds_rust_binary_packages_and_verifies_without_resigning(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'source'
+            release_bins = source / 'target/release'
+            release_bins.mkdir(parents=True)
+            osrsd = release_bins / 'owo-osrsd'
+            osrsd.write_text('bin-osrsd')
+            osrsd.chmod(0o755)
+
+            dest = self.root / 'staged-osrs'
+            dest.mkdir()
+            (dest / 'owo-osrsd').write_text('stale-root')
+            (dest / 'libexec').mkdir()
+            (dest / 'libexec/owo-osrsd').write_text('stale-libexec')
+
+            commands = []
+
+            def fake_run(args, **kwargs):
+                commands.append(tuple(str(a) for a in args))
+                return MagicMock(returncode=0)
+
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                edge.stage('osrs', source, dest)
+
+            self.assertEqual(commands[0], ('cargo', 'build', '--locked', '--release', '--bin', 'owo-osrsd'))
+            self.assertFalse(any(c[0] == 'swift' for c in commands))
+            pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-app.sh']
+            self.assertEqual(len(pkg_cmds), 1)
+            self.assertIn('--sign', pkg_cmds[0])
+            self.assertIn('--bundle-version', pkg_cmds[0])
+            self.assertIn(str(osrsd), pkg_cmds[0])
+            self.assertEqual(pkg_cmds[0][-1], str(dest / edge.STAGED_APPS_DIRNAME))
+            self.assertFalse(any(c[:2] == ('codesign', '--force') for c in commands))
+            verify_cmds = [c for c in commands if c[:6] == ('codesign', '--verify', '--deep', '--strict', '-v', '--')]
+            self.assertEqual(len(verify_cmds), 1)
+            self.assertTrue(verify_cmds[0][-1].endswith(f'{edge.STAGED_APPS_DIRNAME}/OwO OSRS.app'))
+            self.assertFalse((dest / 'owo-osrsd').exists())
+            self.assertFalse((dest / 'libexec/owo-osrsd').exists())
+
+            osrsd.unlink()
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaisesRegex(RuntimeError, 'missing osrs executable'):
+                    edge.stage('osrs', source, dest)
+
+    def test_busy_osrs_service_deferred_before_stop_or_swap(self):
+        staged = self.new / edge.STAGED_APPS_DIRNAME / 'OwO OSRS.app'
+        staged.mkdir(parents=True)
+        for status in (
+            {'running': True, 'state': 'running'},
+            {'running': False, 'state': 'launching'},
+            {'running': False, 'state': 'stopping'},
+        ):
+            with patch.object(edge, 'running', return_value={'owo-osrsd': (99, self.old / 'owo-osrsd', 'owo-osrsd', [])}), \
+                    patch.object(edge, 'control', return_value=status), \
+                    patch.object(edge, 'stop') as stop_mock, \
+                    patch.object(edge, 'swap_staged_apps') as swap_mock:
+                with self.assertRaisesRegex(RuntimeError, 'OSRS is busy'):
+                    edge.restart('osrs', self.old, self.new)
+                stop_mock.assert_not_called()
+                swap_mock.assert_not_called()
+                self.assertEqual(self.current.resolve(), self.old)
 
     def test_stage_print_builds_rust_binary_packages_and_verifies_without_resigning(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:

@@ -91,6 +91,8 @@ const KNOWN_OWO_PROCESS_NAMES: &[&str] = &[
     "owo-speakd",
     "owo-macrosd",
     "owo-frame",
+    "owo-printd",
+    "owo-osrsd",
 ];
 
 /// Maximum `archive_rel_path` length (`"dbs/"` + `service_id` (<=32) + `"/"` + `rel_path` (<=256)).

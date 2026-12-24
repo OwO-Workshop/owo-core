@@ -67,6 +67,7 @@ canonical_identifier_for_basename() {
                                       printf '%s\n' "dev.owo-workshop.owo-speak" ;;
     "OwO Frame.app"|owo-frame)        printf '%s\n' "dev.owo.frame" ;;
     "OwO Print.app"|owo-printd)       printf '%s\n' "dev.owo.printd" ;;
+    "OwO OSRS.app"|owo-osrsd)         printf '%s\n' "dev.owo.osrsd" ;;
     *)                                return 1 ;;
   esac
 }

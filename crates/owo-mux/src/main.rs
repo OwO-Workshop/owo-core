@@ -295,10 +295,12 @@ mod macos_window {
     }
 
     const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
+    const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
     const NS_WINDOW_STYLE_TITLED: usize = 1 << 0;
     const NS_WINDOW_STYLE_CLOSABLE: usize = 1 << 1;
     const NS_WINDOW_STYLE_MINIATURIZABLE: usize = 1 << 2;
     const NS_WINDOW_STYLE_RESIZABLE: usize = 1 << 3;
+    const NS_WINDOW_STYLE_FULL_SCREEN: usize = 1 << 14;
     const NS_BACKING_STORE_BUFFERED: usize = 2;
     const NS_EVENT_TYPE_APPLICATION_DEFINED: usize = 15;
 
@@ -829,6 +831,161 @@ mod macos_window {
             // SAFETY: `self.window_ptr` is a valid retained `NSWindow*` on the main thread.
             let bits: usize = unsafe { msg_send!(win, sel_occ => usize) };
             WindowOcclusionState::from_nswindow_occlusion_state(bits)
+        }
+
+        /// Queries `NSScreen.screens[0].frame.size.height` (NEVER `[window screen]`) so Cocoa
+        /// bottom-left -> Java AWT top-left conversion stays exact across multi-monitor setups.
+        fn query_primary_screen_height() -> Option<f64> {
+            let cls = get_class(c"NSScreen").ok()?;
+            let sel_screens = get_sel(c"screens").ok()?;
+            let sel_count = get_sel(c"count").ok()?;
+            let sel_obj_at = get_sel(c"objectAtIndex:").ok()?;
+            let sel_frame = get_sel(c"frame").ok()?;
+            // SAFETY: Standard AppKit main-thread query of `NSScreen.screens[0].frame.size.height`.
+            unsafe {
+                let screens = msg_send!(cls, sel_screens => Option<NonNull<c_void>>)?;
+                let count: usize = msg_send!(screens, sel_count => usize);
+                if count == 0 {
+                    return None;
+                }
+                let primary =
+                    msg_send!(screens, sel_obj_at, (0usize, usize) => Option<NonNull<c_void>>)?;
+                let frame = query_view_bounds(primary, sel_frame);
+                (frame.size.height.is_finite() && frame.size.height > 0.0)
+                    .then_some(frame.size.height)
+            }
+        }
+
+        fn query_frontmost_application_pid() -> Option<u32> {
+            let ws_cls = get_class(c"NSWorkspace").ok()?;
+            let sel_shared = get_sel(c"sharedWorkspace").ok()?;
+            let sel_front = get_sel(c"frontmostApplication").ok()?;
+            let sel_pid = get_sel(c"processIdentifier").ok()?;
+            // SAFETY: Standard AppKit `NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier` (0 TCC).
+            unsafe {
+                let ws = msg_send!(ws_cls, sel_shared => Option<NonNull<c_void>>)?;
+                let front = msg_send!(ws, sel_front => Option<NonNull<c_void>>)?;
+                let raw_pid: i32 = msg_send!(front, sel_pid => i32);
+                u32::try_from(raw_pid).ok().filter(|&p| p > 0)
+            }
+        }
+
+        fn query_stage_telemetry(
+            &self,
+            app_ptr: usize,
+            stage_view_rect: Rect,
+            app_hidden_override: Option<bool>,
+            miniaturized_override: Option<bool>,
+            fullscreen_override: Option<bool>,
+        ) -> Option<owo_mux::external_view::WindowStageTelemetry> {
+            let view = NonNull::new(self.view_ptr as *mut c_void)?;
+            let win = NonNull::new(self.window_ptr as *mut c_void)?;
+            let sel_bounds = get_sel(c"bounds").ok()?;
+            let primary_h = Self::query_primary_screen_height()?;
+            // SAFETY: Main-thread queries on valid retained `NSView*` and `NSWindow*`.
+            let view_bounds = unsafe { query_view_bounds(view, sel_bounds) };
+            let cocoa_rect = {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if let (Ok(sel_conv_view), Ok(sel_conv_screen)) = (
+                        get_sel(c"convertRect:toView:"),
+                        get_sel(c"convertRectToScreen:"),
+                    ) {
+                        let view_rect =
+                            logical_rect_to_appkit_view_rect(stage_view_rect, view_bounds.size.height);
+                        let win_rect: NSRect = unsafe {
+                            msg_send!(
+                                view,
+                                sel_conv_view,
+                                (view_rect, NSRect),
+                                (None, Option<NonNull<c_void>>) => NSRect
+                            )
+                        };
+                        let scr_rect: NSRect =
+                            unsafe { msg_send!(win, sel_conv_screen, (win_rect, NSRect) => NSRect) };
+                        owo_mux::external_view::CocoaRect {
+                            x: scr_rect.origin.x,
+                            y: scr_rect.origin.y,
+                            width: scr_rect.size.width,
+                            height: scr_rect.size.height,
+                        }
+                    } else {
+                        let sel_frame = get_sel(c"frame").ok()?;
+                        let win_frame = unsafe { query_view_bounds(win, sel_frame) };
+                        let content_frame = unsafe { query_view_bounds(view, sel_frame) };
+                        owo_mux::external_view::view_rect_to_cocoa_screen_rect(
+                            stage_view_rect,
+                            view_bounds.size.height,
+                            (
+                                win_frame.origin.x + content_frame.origin.x,
+                                win_frame.origin.y + content_frame.origin.y,
+                            ),
+                        )
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let sel_frame = get_sel(c"frame").ok()?;
+                    let win_frame = unsafe { query_view_bounds(win, sel_frame) };
+                    let content_frame = unsafe { query_view_bounds(view, sel_frame) };
+                    owo_mux::external_view::view_rect_to_cocoa_screen_rect(
+                        stage_view_rect,
+                        view_bounds.size.height,
+                        (
+                            win_frame.origin.x + content_frame.origin.x,
+                            win_frame.origin.y + content_frame.origin.y,
+                        ),
+                    )
+                }
+            };
+            let stage_rect =
+                owo_mux::external_view::cocoa_rect_to_top_left_logical(cocoa_rect, primary_h);
+
+            let is_key = get_sel(c"isKeyWindow")
+                .ok()
+                .map(|sel| unsafe { msg_send!(win, sel => i8) } != 0)
+                .unwrap_or(false);
+            let is_visible = get_sel(c"isVisible")
+                .ok()
+                .map(|sel| unsafe { msg_send!(win, sel => i8) } != 0)
+                .unwrap_or(true);
+            let is_miniaturized = miniaturized_override.unwrap_or_else(|| {
+                get_sel(c"isMiniaturized")
+                    .ok()
+                    .map(|sel| unsafe { msg_send!(win, sel => i8) } != 0)
+                    .unwrap_or(false)
+            });
+            let native_fullscreen = fullscreen_override.unwrap_or_else(|| {
+                get_sel(c"styleMask")
+                    .ok()
+                    .map(|sel| {
+                        let mask: usize = unsafe { msg_send!(win, sel => usize) };
+                        (mask & NS_WINDOW_STYLE_FULL_SCREEN) != 0
+                    })
+                    .unwrap_or(false)
+            });
+            let is_app_hidden = app_hidden_override.unwrap_or_else(|| {
+                NonNull::new(app_ptr as *mut c_void)
+                    .and_then(|app| {
+                        let sel = get_sel(c"isHidden").ok()?;
+                        Some(unsafe { msg_send!(app, sel => i8) } != 0)
+                    })
+                    .unwrap_or(false)
+            });
+            let occluded = self.query_occlusion() == WindowOcclusionState::Occluded;
+            let mux_visible = is_visible && !is_miniaturized && !is_app_hidden && !occluded;
+            let frontmost_pid = Self::query_frontmost_application_pid();
+            let primary_screen_height = primary_h.round().clamp(0.0, f64::from(i32::MAX)) as i32;
+
+            Some(owo_mux::external_view::WindowStageTelemetry {
+                stage_rect,
+                mux_visible,
+                window_is_key: is_key,
+                frontmost_pid,
+                native_fullscreen,
+                backing_scale: self.scale,
+                primary_screen_height,
+            })
         }
 
         fn query_display_max_hz(&self) -> u32 {
@@ -1484,6 +1641,63 @@ mod macos_window {
         reload_target: Option<PathBuf>,
         last_cursor_kind: MuxCursorKind,
         owo_home: Option<PathBuf>,
+        app_hidden: bool,
+        window_miniaturized: bool,
+        native_fullscreen: bool,
+    }
+
+    /// Activates a docked external app process via `NSRunningApplication.activateWithOptions:`
+    /// without requiring macOS Accessibility or Screen Recording TCC permissions.
+    fn activate_external_app_pid(pid: u32) -> bool {
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return false;
+        };
+        if pid_i32 <= 0 {
+            return false;
+        }
+        let (Ok(cls), Ok(sel_by_pid), Ok(sel_activate)) = (
+            get_class(c"NSRunningApplication"),
+            get_sel(c"runningApplicationWithProcessIdentifier:"),
+            get_sel(c"activateWithOptions:"),
+        ) else {
+            return false;
+        };
+        // SAFETY: Standard AppKit main-thread lookup & activation (0 TCC).
+        unsafe {
+            let Some(app) = msg_send!(cls, sel_by_pid, (pid_i32, i32) => Option<NonNull<c_void>>)
+            else {
+                return false;
+            };
+            let ok: i8 = msg_send!(
+                app,
+                sel_activate,
+                (NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS, usize) => i8
+            );
+            ok != 0
+        }
+    }
+
+    fn sync_window_stage_telemetry(ui: &mut ActiveWindowUi) {
+        let (w, h) = ui.surface.logical_size();
+        let stage_view_rect = ui
+            .runtime
+            .lock()
+            .ok()
+            .map(|rt| rt.shell().stage_pane_rect((w, h)));
+        let Some(stage_rect) = stage_view_rect else {
+            return;
+        };
+        if let Some(telemetry) = ui.surface.query_stage_telemetry(
+            ui.app_ptr,
+            stage_rect,
+            Some(ui.app_hidden),
+            Some(ui.window_miniaturized),
+            Some(ui.native_fullscreen),
+        ) {
+            if let Ok(mut rt) = ui.runtime.lock() {
+                rt.update_window_stage_telemetry(telemetry);
+            }
+        }
     }
 
     static ACTIVE_MUX_UI: OnceLock<Mutex<Option<ActiveWindowUi>>> = OnceLock::new();
@@ -1952,6 +2166,7 @@ mod macos_window {
             return;
         };
         let mut reload_triggered = false;
+        let mut external_activate_pid: Option<u32> = None;
         if let Ok(mut guard) = slot.lock() {
             if let Some(ref mut ui) = *guard {
                 let (w, h) = ui.surface.logical_size();
@@ -1986,6 +2201,9 @@ mod macos_window {
                     }
                     if let Some(clip_text) = rt.shell_mut().take_pending_clipboard_copy() {
                         let _ = write_clipboard_string(&clip_text);
+                    }
+                    if let Some(ext_pid) = rt.shell_mut().take_pending_external_activate_pid() {
+                        external_activate_pid = Some(ext_pid);
                     }
                     if rt.shell().right_panel().is_open != before.right_panel_open {
                         let (cols, rows) = rt.shell().terminal_grid_for_current_state(w, h);
@@ -2036,7 +2254,13 @@ mod macos_window {
                         }
                     }
                 }
+                if !reload_triggered {
+                    sync_window_stage_telemetry(ui);
+                }
             }
+        }
+        if let Some(ext_pid) = external_activate_pid {
+            let _ = activate_external_app_pid(ext_pid);
         }
         if reload_triggered {
             request_window_shutdown();
@@ -4169,6 +4393,7 @@ mod macos_window {
                             ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
+                    sync_window_stage_telemetry(ui);
                 }
             }
         }
@@ -4196,6 +4421,168 @@ mod macos_window {
                             ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_window_did_move(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_window_did_miniaturize(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    ui.window_miniaturized = true;
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_window_did_deminiaturize(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    ui.window_miniaturized = false;
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_window_did_enter_full_screen(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    ui.native_fullscreen = true;
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_window_did_exit_full_screen(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    ui.native_fullscreen = false;
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_window_did_change_backing_properties(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let _ = ui.surface.sync_bounds_and_scale();
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        let _ = rt.shell_mut().sync_display_scale(ui.surface.backing_scale());
+                        ui.sched.wake_for_dirty(&rt, false);
+                    }
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_workspace_active_space_did_change(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_workspace_did_activate_application(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_application_did_hide(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    ui.app_hidden = true;
+                    sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_application_did_unhide(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    ui.app_hidden = false;
+                    sync_window_stage_telemetry(ui);
                 }
             }
         }
@@ -4242,6 +4629,7 @@ mod macos_window {
                             }
                         }
                     }
+                    sync_window_stage_telemetry(ui);
                 }
             }
         }
@@ -4282,6 +4670,7 @@ mod macos_window {
                         rt.pacer_mut().set_display_max_hz(ui.display_hz);
                         ui.sched.wake_for_dirty(&rt, false);
                     }
+                    sync_window_stage_telemetry(ui);
                 }
             }
         }
@@ -4341,6 +4730,7 @@ mod macos_window {
                             ui.sched.dirty = false;
                         }
                     }
+                    sync_window_stage_telemetry(ui);
                 }
             }
         }
@@ -4368,6 +4758,7 @@ mod macos_window {
                         }
                         ui.sched.wake_for_dirty(&rt, false);
                     }
+                    sync_window_stage_telemetry(ui);
                 }
             }
         }
@@ -4774,6 +5165,42 @@ mod macos_window {
             )?;
             add_objc_method(
                 cls,
+                c"windowDidMove:",
+                on_window_did_move as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowDidMiniaturize:",
+                on_window_did_miniaturize as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowDidDeminiaturize:",
+                on_window_did_deminiaturize as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowDidEnterFullScreen:",
+                on_window_did_enter_full_screen as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowDidExitFullScreen:",
+                on_window_did_exit_full_screen as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowDidChangeBackingProperties:",
+                on_window_did_change_backing_properties as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
                 c"windowDidEndLiveResize:",
                 on_window_end_live_resize as *const c_void,
                 c"v@:@",
@@ -4806,6 +5233,30 @@ mod macos_window {
                 cls,
                 c"workspaceDidWake:",
                 on_workspace_did_wake as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"workspaceActiveSpaceDidChange:",
+                on_workspace_active_space_did_change as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"workspaceDidActivateApplication:",
+                on_workspace_did_activate_application as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"applicationDidHide:",
+                on_application_did_hide as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"applicationDidUnhide:",
+                on_application_did_unhide as *const c_void,
                 c"v@:@",
             )?;
             add_objc_method(
@@ -5313,6 +5764,59 @@ mod macos_window {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub(super) fn target_class_registers_stage_and_workspace_selectors() -> Result<bool, RenderError>
+    {
+        let cls = ensure_target_class()?;
+        let pairs: &[(&CStr, *const c_void)] = &[
+            (c"windowDidMove:", on_window_did_move as *const c_void),
+            (
+                c"windowDidMiniaturize:",
+                on_window_did_miniaturize as *const c_void,
+            ),
+            (
+                c"windowDidDeminiaturize:",
+                on_window_did_deminiaturize as *const c_void,
+            ),
+            (
+                c"windowDidEnterFullScreen:",
+                on_window_did_enter_full_screen as *const c_void,
+            ),
+            (
+                c"windowDidExitFullScreen:",
+                on_window_did_exit_full_screen as *const c_void,
+            ),
+            (
+                c"windowDidChangeBackingProperties:",
+                on_window_did_change_backing_properties as *const c_void,
+            ),
+            (
+                c"workspaceActiveSpaceDidChange:",
+                on_workspace_active_space_did_change as *const c_void,
+            ),
+            (
+                c"workspaceDidActivateApplication:",
+                on_workspace_did_activate_application as *const c_void,
+            ),
+            (
+                c"applicationDidHide:",
+                on_application_did_hide as *const c_void,
+            ),
+            (
+                c"applicationDidUnhide:",
+                on_application_did_unhide as *const c_void,
+            ),
+        ];
+        for (name, expected_imp) in pairs {
+            let sel = get_sel(name)?;
+            // SAFETY: `cls` is registered by `ensure_target_class` and selectors are valid ObjC selectors.
+            if unsafe { class_getMethodImplementation(cls, sel) } != *expected_imp {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// RAII guard unregistering `target` from `notif_center` before `target` drops.
     struct WorkspaceWakeObserverGuard {
         notif_center: OwnedObjc,
@@ -5388,6 +5892,44 @@ mod macos_window {
                 (
                     "NSWorkspaceScreensDidWakeNotification",
                     c"workspaceScreensDidWake:",
+                ),
+                (
+                    "NSWorkspaceActiveSpaceDidChangeNotification",
+                    c"workspaceActiveSpaceDidChange:",
+                ),
+                (
+                    "NSWorkspaceDidActivateApplicationNotification",
+                    c"workspaceDidActivateApplication:",
+                ),
+            ],
+        )?;
+        Ok(WorkspaceWakeObserverGuard {
+            notif_center,
+            target,
+            sel_remove,
+        })
+    }
+
+    fn register_app_visibility_observer(
+        target: NonNull<c_void>,
+    ) -> Result<WorkspaceWakeObserverGuard, RenderError> {
+        let nc_cls = get_class(c"NSNotificationCenter")?;
+        let sel_default = get_sel(c"defaultCenter")?;
+        let sel_remove = get_sel(c"removeObserver:")?;
+        // SAFETY: Standard Foundation singleton `[NSNotificationCenter defaultCenter]`.
+        let nc_raw = unsafe { msg_send!(nc_cls, sel_default => Option<NonNull<c_void>>) }
+            .ok_or_else(|| RenderError::CommandExecution("NSNotificationCenter nil".into()))?;
+        let notif_center = OwnedObjc::retain(nc_raw).ok_or_else(|| {
+            RenderError::CommandExecution("retain NSNotificationCenter failed".into())
+        })?;
+        add_notification_observers(
+            notif_center.as_non_null(),
+            target,
+            &[
+                ("NSApplicationDidHideNotification", c"applicationDidHide:"),
+                (
+                    "NSApplicationDidUnhideNotification",
+                    c"applicationDidUnhide:",
                 ),
             ],
         )?;
@@ -5600,6 +6142,13 @@ mod macos_window {
             Ok(g) => Some(g),
             Err(err) => {
                 eprintln!("owo-mux NSWorkspaceDidWakeNotification registration warning: {err}");
+                None
+            }
+        };
+        let _app_vis_guard = match register_app_visibility_observer(target.as_non_null()) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!("owo-mux NSApplication hide/unhide observer registration warning: {err}");
                 None
             }
         };
@@ -5866,10 +6415,14 @@ mod macos_window {
                 reload_target: None,
                 last_cursor_kind: MuxCursorKind::Arrow,
                 owo_home,
+                app_hidden: false,
+                window_miniaturized: false,
+                native_fullscreen: false,
             };
             if let Ok(rt) = ui.runtime.lock() {
                 ui.sched.sync_pty_fds(&rt, false);
             }
+            sync_window_stage_telemetry(&mut ui);
             ui.sched.schedule_one_shot(Duration::ZERO, true);
             *guard = Some(ui);
         }
@@ -6794,6 +7347,11 @@ mod tests {
             macos_window::target_class_registers_screensaver_power_selectors().ok(),
             Some(true),
             "OwoMuxWindowTarget must register workspaceScreensDidSleep: and workspaceScreensDidWake: for immediate PreventUserIdleDisplaySleep release"
+        );
+        assert_eq!(
+            macos_window::target_class_registers_stage_and_workspace_selectors().ok(),
+            Some(true),
+            "OwoMuxWindowTarget must register all 10 stage/window/workspace/app visibility selectors for mux.stage"
         );
         assert_eq!(macos_window::macos_special_key_name(122), Some("F1"));
         assert_eq!(macos_window::macos_special_key_name(111), Some("F12"));

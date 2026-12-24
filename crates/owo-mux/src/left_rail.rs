@@ -180,13 +180,31 @@ fn builtin_agent_registry() -> &'static AgentRegistry {
 }
 
 /// Open session workload kind mapped to Boring monograms via [`AgentRegistry`]
-/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`KIM`/`GRO`/`PRT`, plus custom manifests like `pi`).
+/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`KIM`/`GRO`/`PRT`/`OSR`, plus custom manifests like `pi`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SessionKind {
     #[default]
     Shell,
     Print,
+    ExternalApp(String),
     Agent(String),
+}
+
+/// Derives a crisp 3-character uppercase ASCII monogram for a docked external-app service ID
+/// (e.g., `"osrs"` -> `"OSR"`).
+#[must_use]
+pub fn external_app_monogram(service_id: &str) -> String {
+    let mono: String = service_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(3)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if mono.is_empty() {
+        "APP".to_owned()
+    } else {
+        mono
+    }
 }
 
 impl Serialize for SessionKind {
@@ -194,7 +212,10 @@ impl Serialize for SessionKind {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(self.as_slug())
+        match self {
+            Self::ExternalApp(svc) => serializer.serialize_str(&format!("external:{svc}")),
+            _ => serializer.serialize_str(self.as_slug()),
+        }
     }
 }
 
@@ -215,13 +236,29 @@ impl SessionKind {
         Self::from_agent_type(slug.as_ref())
     }
 
-    /// Canonical flat wire slug (`"shell"`, `"print"`, or the open agent slug).
+    /// Canonical flat wire slug (`"shell"`, `"print"`, external app service ID, or agent slug).
     #[must_use]
     pub fn as_slug(&self) -> &str {
         match self {
             Self::Shell => "shell",
             Self::Print => "print",
+            Self::ExternalApp(svc) => svc.as_str(),
             Self::Agent(slug) => slug.as_str(),
+        }
+    }
+
+    /// Returns `true` when this session is backed by a non-PTY view (`Print` or `ExternalApp`).
+    #[must_use]
+    pub const fn is_non_pty(&self) -> bool {
+        matches!(self, Self::Print | Self::ExternalApp(_))
+    }
+
+    /// Returns the owning `service_id` when this kind is [`Self::ExternalApp`].
+    #[must_use]
+    pub fn external_app_service_id(&self) -> Option<&str> {
+        match self {
+            Self::ExternalApp(svc) => Some(svc.as_str()),
+            _ => None,
         }
     }
 
@@ -232,19 +269,31 @@ impl SessionKind {
     }
 
     /// Parses a persisted flat-string wire slug (`"open_code"` -> `Agent("opencode")`,
-    /// valid unknown future slugs -> `Agent(slug)`, invalid/secret strings -> `Shell` so
-    /// `PersistedMuxWorkspace` never fails to load).
+    /// `"external:osrs"` -> `ExternalApp("osrs")`, valid unknown future slugs -> `Agent(slug)`,
+    /// invalid/secret strings -> `Shell` so `PersistedMuxWorkspace` never fails to load).
     #[must_use]
     pub fn from_wire_slug(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if let Some(svc) = lower.strip_prefix("external:") {
+            let trimmed = svc.trim();
+            if !trimmed.is_empty()
+                && !contains_raw_secret(trimmed)
+                && owo_ctl::is_valid_service_id(trimmed)
+            {
+                return Self::ExternalApp(trimmed.to_owned());
+            }
+            return Self::Shell;
+        }
         Self::from_agent_type(raw)
     }
 
-    /// Resolves the Boring monogram through `registry` (`SHE`, `PRT`, `OPC`, `KIM`, `GRO`, …).
+    /// Resolves the Boring monogram through `registry` (`SHE`, `PRT`, `OSR`, `OPC`, `KIM`, `GRO`, …).
     #[must_use]
     pub fn monogram_with_registry(&self, registry: &AgentRegistry) -> String {
         match self {
             Self::Shell => "SHE".to_owned(),
             Self::Print => "PRT".to_owned(),
+            Self::ExternalApp(svc) => external_app_monogram(svc),
             Self::Agent(slug) => registry.monogram_for(slug),
         }
     }
@@ -798,6 +847,7 @@ impl SessionItem {
     pub fn monogram_with_registry(&self, registry: &AgentRegistry) -> String {
         match &self.kind {
             SessionKind::Print => "PRT".to_owned(),
+            SessionKind::ExternalApp(svc) => external_app_monogram(svc),
             SessionKind::Agent(slug) => registry.monogram_for(slug),
             SessionKind::Shell => {
                 let trimmed = self.agent_type.trim();
@@ -2506,7 +2556,8 @@ impl LeftRailState {
     }
 
     /// Hydrates folders and sessions from live `owo-ptyd` `session_list` projections (Wave 6 `#12`),
-    /// preserving any live `SessionKind::Print` tiles (which are owned by `print.*` state deltas).
+    /// preserving any live non-PTY tiles (`SessionKind::Print` and `SessionKind::ExternalApp`,
+    /// which are owned by `StateTable` deltas rather than `owo-ptyd`).
     pub fn replace_sessions(
         &mut self,
         folders: Vec<FolderGroup>,
@@ -2514,9 +2565,9 @@ impl LeftRailState {
         active_id: Option<&str>,
     ) {
         let prev_active_id = std::mem::take(&mut self.active_session_id);
-        let preserved_prints: Vec<SessionItem> = std::mem::take(&mut self.sessions)
+        let preserved_non_pty: Vec<SessionItem> = std::mem::take(&mut self.sessions)
             .into_iter()
-            .filter(|s| s.kind == SessionKind::Print)
+            .filter(|s| s.kind.is_non_pty())
             .collect();
         self.folders = folders;
         if let Some(max_fseq) = self
@@ -2528,10 +2579,10 @@ impl LeftRailState {
             self.next_folder_seq = self.next_folder_seq.max(max_fseq.saturating_add(1));
         }
         let mut seen_ids =
-            std::collections::HashSet::with_capacity(sessions.len() + preserved_prints.len());
+            std::collections::HashSet::with_capacity(sessions.len() + preserved_non_pty.len());
         self.sessions = sessions
             .into_iter()
-            .chain(preserved_prints)
+            .chain(preserved_non_pty)
             .filter(|s| seen_ids.insert(s.id.clone()))
             .collect();
         if let Some(max_seq) =
@@ -2540,13 +2591,13 @@ impl LeftRailState {
             self.next_session_seq = self.next_session_seq.max(max_seq.saturating_add(1));
         }
         for s in &mut self.sessions {
-            if s.kind == SessionKind::Print
+            if s.kind.is_non_pty()
                 && self.optional_folders
                 && !self.folders.iter().any(|f| f.id == s.folder)
             {
                 s.folder.clear();
             } else if !s.folder.trim().is_empty()
-                || (!self.optional_folders && s.kind != SessionKind::Print)
+                || (!self.optional_folders && !s.kind.is_non_pty())
             {
                 s.folder = ensure_folder_in(&mut self.folders, &s.folder);
             } else {
@@ -2570,7 +2621,7 @@ impl LeftRailState {
             .or_else(|| {
                 self.sessions
                     .iter()
-                    .find(|s| s.id == prev_active_id && s.kind == SessionKind::Print)
+                    .find(|s| s.id == prev_active_id && s.kind.is_non_pty())
                     .map(|s| s.id.clone())
             })
             .or_else(|| self.sessions.first().map(|s| s.id.clone()))
@@ -2783,6 +2834,91 @@ impl LeftRailState {
             .map(|s| s.id.clone())
             .collect();
         for id in print_ids {
+            let _ = self.delete_session(&id);
+        }
+    }
+
+    /// Upserts a docked `SessionKind::ExternalApp` tile in the left rail (selectable via existing
+    /// OwO Control `session_select` / `next` / `prev`). Maps `"attn"` / `"needs_attention"` to
+    /// [`SessionStatus::NeedsAttention`].
+    pub fn upsert_external_session(
+        &mut self,
+        id: &str,
+        service_id: &str,
+        name: &str,
+        subtitle: &str,
+        state: &str,
+    ) {
+        let svc = service_id.trim().to_ascii_lowercase();
+        let norm_state = state.trim().to_ascii_lowercase();
+        let status = match norm_state.as_str() {
+            "attn" | "needs_attention" | "paused" => SessionStatus::NeedsAttention,
+            "running" | "launching" | "stopping" | "active" => SessionStatus::Running,
+            "error" | "failed" => SessionStatus::Error,
+            _ => SessionStatus::Idle,
+        };
+        let disconnected = matches!(norm_state.as_str(), "offline" | "stopped");
+        let workspace = if subtitle.trim().is_empty() {
+            state.to_owned()
+        } else {
+            subtitle.trim().to_owned()
+        };
+        let kind = SessionKind::ExternalApp(svc.clone());
+        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == id) {
+            existing.name = name.to_owned();
+            existing.host = svc.clone();
+            existing.workspace = workspace;
+            existing.kind = kind;
+            existing.agent_type = svc;
+            existing.status = status;
+            existing.disconnected = disconnected;
+            existing.link_state = if disconnected {
+                SessionLinkState::Disconnected
+            } else {
+                SessionLinkState::Connected
+            };
+            return;
+        }
+        self.sessions.push(SessionItem {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            folder: String::new(),
+            host: svc.clone(),
+            workspace,
+            agent_type: svc,
+            kind,
+            status,
+            link_state: if disconnected {
+                SessionLinkState::Disconnected
+            } else {
+                SessionLinkState::Connected
+            },
+            disconnected,
+            ctx_pct: None,
+            buddy_id: String::new(),
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
+            dynamic_title: None,
+            title_pinned: false,
+        });
+    }
+
+    /// Removes `SessionKind::ExternalApp` tiles matching `service_id` (or all `ExternalApp` tiles
+    /// when `service_id` is empty), updating active selection if needed.
+    pub fn remove_external_sessions(&mut self, service_id: &str) {
+        let filter_svc = service_id.trim();
+        let ext_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| match &s.kind {
+                SessionKind::ExternalApp(svc) => {
+                    filter_svc.is_empty() || svc.eq_ignore_ascii_case(filter_svc)
+                }
+                _ => false,
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for id in ext_ids {
             let _ = self.delete_session(&id);
         }
     }

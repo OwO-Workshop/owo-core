@@ -56,6 +56,8 @@ ALL_CANONICAL_TARGETS = [
     ("owo-frame", "dev.owo.frame"),
     ("OwO Print.app", "dev.owo.printd"),
     ("owo-printd", "dev.owo.printd"),
+    ("OwO OSRS.app", "dev.owo.osrsd"),
+    ("owo-osrsd", "dev.owo.osrsd"),
 ]
 
 
