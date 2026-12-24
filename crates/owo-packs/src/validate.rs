@@ -712,22 +712,20 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
             });
         }
     }
-    if let Some(chrome_style) = biome.chrome_style {
-        let expected = match biome.mode {
-            BiomeMode::Boring => ChromeStyle::Minimal,
-            BiomeMode::Pixel => ChromeStyle::Pixel,
-        };
-        if chrome_style != expected {
+    match (biome.mode, biome.chrome_style) {
+        (BiomeMode::Boring, Some(ChromeStyle::Pixel)) => {
             return Err(PackError::SchemaViolation {
                 field: "biome.chrome_style".to_owned(),
-                reason: match biome.mode {
-                    BiomeMode::Boring => {
-                        "mode 'boring' requires chrome_style 'minimal'".to_owned()
-                    }
-                    BiomeMode::Pixel => "mode 'pixel' requires chrome_style 'pixel'".to_owned(),
-                },
+                reason: "mode 'boring' requires chrome_style 'minimal'".to_owned(),
             });
         }
+        (BiomeMode::Pixel, Some(ChromeStyle::Minimal)) => {
+            return Err(PackError::SchemaViolation {
+                field: "biome.chrome_style".to_owned(),
+                reason: "mode 'pixel' requires chrome_style 'pixel'".to_owned(),
+            });
+        }
+        _ => {}
     }
 
     let p = &biome.palette;

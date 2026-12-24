@@ -323,7 +323,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
 "#,
     },
     Migration {
-        version: OWO_DB_SCHEMA_VERSION,
+        version: 2,
         name: "unify_display_biome_v2",
         sql: r#"
 CREATE TEMP TABLE _owo_v2_mig AS
@@ -368,19 +368,11 @@ plan AS (
         ts_ms,
         'migration-v2-unify-display-biome-' || (cur_rev + 1) AS batch_id,
         CASE
-            WHEN mode_str IN ('boring', 'fun') THEN 1
-            WHEN mode_raw IS NULL AND pal_raw IS NOT NULL AND biome_raw IS NULL THEN 1
-            ELSE 0
-        END AS should_migrate,
-        CASE
-            WHEN mode_str = 'boring' THEN
+            WHEN mode_str = 'boring'
+                 OR (mode_raw IS NULL AND pal_raw IS NOT NULL AND biome_raw IS NULL) THEN
                 CASE
-                    WHEN pal_str IS NOT NULL AND pal_str != '' THEN
-                        CASE
-                            WHEN pal_str IN ('default', 'slate') THEN 'slate-dark'
-                            ELSE pal_str
-                        END
-                    ELSE 'slate-dark'
+                    WHEN pal_str IS NULL OR pal_str IN ('', 'default', 'slate') THEN 'slate-dark'
+                    ELSE pal_str
                 END
             WHEN mode_str = 'fun' THEN
                 CASE
@@ -392,15 +384,6 @@ plan AS (
                          )
                     THEN biome_str
                     ELSE 'ancient-temple'
-                END
-            WHEN mode_raw IS NULL AND pal_raw IS NOT NULL AND biome_raw IS NULL THEN
-                CASE
-                    WHEN pal_str IS NOT NULL AND pal_str != '' THEN
-                        CASE
-                            WHEN pal_str IN ('default', 'slate') THEN 'slate-dark'
-                            ELSE pal_str
-                        END
-                    ELSE 'slate-dark'
                 END
             ELSE NULL
         END AS target_biome,
@@ -423,11 +406,9 @@ SELECT
     next_rev,
     ts_ms,
     batch_id,
-    should_migrate,
     CASE WHEN target_biome IS NOT NULL THEN json_quote(target_biome) ELSE NULL END AS target_biome_json,
     CASE
-        WHEN should_migrate = 1
-             AND target_biome IS NOT NULL
+        WHEN target_biome IS NOT NULL
              AND (biome_raw IS NULL OR biome_raw != json_quote(target_biome))
         THEN 1
         ELSE 0
@@ -441,14 +422,13 @@ SET current_rev = (SELECT next_rev FROM _owo_v2_mig)
 WHERE id = 1
   AND EXISTS (
       SELECT 1 FROM _owo_v2_mig
-      WHERE should_migrate = 1
-        AND (write_biome = 1 OR remove_mode = 1 OR remove_palette = 1)
+      WHERE write_biome = 1 OR remove_mode = 1 OR remove_palette = 1
   );
 
 INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id)
 SELECT 'display.biome', target_biome_json, next_rev, ts_ms, 'owod-migration', NULL
 FROM _owo_v2_mig
-WHERE should_migrate = 1 AND write_biome = 1
+WHERE write_biome = 1
 ON CONFLICT(key) DO UPDATE SET
     value_json = excluded.value_json,
     rev = excluded.rev,
@@ -459,25 +439,25 @@ ON CONFLICT(key) DO UPDATE SET
 INSERT INTO config_history (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
 SELECT next_rev, 'display.biome', biome_raw, target_biome_json, 0, 'owod-migration', NULL, batch_id, 'migration-v2', ts_ms
 FROM _owo_v2_mig
-WHERE should_migrate = 1 AND write_biome = 1;
+WHERE write_biome = 1;
 
 DELETE FROM config_kv
 WHERE key = 'display.mode'
-  AND EXISTS (SELECT 1 FROM _owo_v2_mig WHERE should_migrate = 1 AND remove_mode = 1);
+  AND EXISTS (SELECT 1 FROM _owo_v2_mig WHERE remove_mode = 1);
 
 INSERT INTO config_history (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
 SELECT next_rev, 'display.mode', mode_raw, 'null', 1, 'owod-migration', NULL, batch_id, 'migration-v2', ts_ms
 FROM _owo_v2_mig
-WHERE should_migrate = 1 AND remove_mode = 1;
+WHERE remove_mode = 1;
 
 DELETE FROM config_kv
 WHERE key = 'display.palette'
-  AND EXISTS (SELECT 1 FROM _owo_v2_mig WHERE should_migrate = 1 AND remove_palette = 1);
+  AND EXISTS (SELECT 1 FROM _owo_v2_mig WHERE remove_palette = 1);
 
 INSERT INTO config_history (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
 SELECT next_rev, 'display.palette', pal_raw, 'null', 1, 'owod-migration', NULL, batch_id, 'migration-v2', ts_ms
 FROM _owo_v2_mig
-WHERE should_migrate = 1 AND remove_palette = 1;
+WHERE remove_palette = 1;
 
 DROP TABLE _owo_v2_mig;
 "#,
