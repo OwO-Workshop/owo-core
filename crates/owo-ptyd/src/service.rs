@@ -9,21 +9,22 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    aggregate_scope_permission, is_valid_host_id, parse_hub_draining_reconnect_ms, read_frame,
-    recv_stream_fd, set_fd_cloexec, wait_ready, write_frame, AbilityManifest, ArtifactRef,
-    BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError, Envelope, ErrorCode,
-    ErrorObject, EventSpec, HelloParams, PeerRole, PollInterest, ProductDaemonRunner,
-    RegisterParams, Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind, SummaryState,
-    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, FEATURE_SCM_RIGHTS,
-    MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION,
-    RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
+    aggregate_scope_permission, drain_stream_fd, is_valid_host_id,
+    parse_hub_draining_reconnect_ms, read_frame, recv_stream_fd, set_fd_cloexec, wait_ready,
+    write_frame, AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec,
+    CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventReactor, EventSpec, FdPollerWaker,
+    HelloParams, PeerRole, PollEvent, PollInterest, ProductDaemonRunner, RegisterParams,
+    Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind, SummaryState,
+    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker,
+    FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE,
+    PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use owo_ctl::agent_registry::AgentRegistry;
 use owo_ctl::keychain::{KeychainBackend, MacOsKeychainBackend};
@@ -1439,7 +1440,8 @@ pub struct PtydService {
     telemetry: HashMap<String, SessionTelemetry>,
     exited_telemetry_cleared: HashSet<String>,
     telemetry_tx: SyncSender<PtyTelemetryEvent>,
-    telemetry_rx: Receiver<PtyTelemetryEvent>,
+    telemetry_rx: Option<Receiver<PtyTelemetryEvent>>,
+    telemetry_queue: Arc<Mutex<VecDeque<PtyTelemetryEvent>>>,
     telemetry_dirty_since: Option<Instant>,
     telemetry_last_published_at: Option<Instant>,
     telemetry_immediate_pending: bool,
@@ -1507,7 +1509,8 @@ impl PtydService {
             telemetry: HashMap::new(),
             exited_telemetry_cleared: HashSet::new(),
             telemetry_tx,
-            telemetry_rx,
+            telemetry_rx: Some(telemetry_rx),
+            telemetry_queue: Arc::new(Mutex::new(VecDeque::new())),
             telemetry_dirty_since: None,
             telemetry_last_published_at: None,
             telemetry_immediate_pending: false,
@@ -1759,6 +1762,27 @@ impl PtydService {
             }
         }
         Ok(())
+    }
+
+    fn take_log_receiver_for_daemon(&mut self) -> Result<Receiver<PtyLogChunk>, PtydError> {
+        let (_tx, empty_rx) = mpsc::sync_channel(1);
+        let prev = std::mem::replace(&mut self.log_rx, Arc::new(Mutex::new(empty_rx)));
+        match Arc::try_unwrap(prev) {
+            Ok(mutex) => Ok(match mutex.into_inner() {
+                Ok(rx) => rx,
+                Err(poisoned) => poisoned.into_inner(),
+            }),
+            Err(shared) => {
+                self.log_rx = shared;
+                Err(PtydError::InvalidParams(
+                    "cannot start PtydDaemon while log_receiver() handle is still held".into(),
+                ))
+            }
+        }
+    }
+
+    fn take_telemetry_receiver_for_daemon(&mut self) -> Option<Receiver<PtyTelemetryEvent>> {
+        self.telemetry_rx.take()
     }
 
     /// Shared receiver for non-blocking semantic PTY lifecycle/activity events (`kind = "event"`).
@@ -2445,7 +2469,16 @@ impl PtydService {
     /// Deterministic clock variant of [`Self::drain_pty_telemetry`].
     pub fn drain_pty_telemetry_at(&mut self, now: Instant) -> bool {
         let mut any_changed = false;
-        while let Ok(ev) = self.telemetry_rx.try_recv() {
+        let mut pending = Vec::new();
+        if let Some(ref rx) = self.telemetry_rx {
+            while let Ok(ev) = rx.try_recv() {
+                pending.push(ev);
+            }
+        }
+        if let Ok(mut queue) = self.telemetry_queue.lock() {
+            pending.extend(queue.drain(..));
+        }
+        for ev in pending {
             if self.apply_pty_telemetry_event(ev, now) {
                 any_changed = true;
             }
@@ -2824,6 +2857,41 @@ impl PtydService {
         false
     }
 
+    /// Returns the shortest remaining wait until a pending coalesced telemetry publish or
+    /// debounced `session_resize` flush is due, or `None` when completely idle (`0 Hz`).
+    fn next_maintenance_deadline(&self, now: Instant) -> Option<Duration> {
+        if self.telemetry_immediate_pending {
+            return Some(Duration::ZERO);
+        }
+        let mut min_wait: Option<Duration> = None;
+        let mut consider = |d: Duration| {
+            min_wait = Some(match min_wait {
+                Some(prev) => prev.min(d),
+                None => d,
+            });
+        };
+        if self.telemetry_dirty_since.is_some() {
+            match self.telemetry_last_published_at {
+                None => return Some(Duration::ZERO),
+                Some(last) => {
+                    let due_at = last + TELEMETRY_PUBLISH_COALESCE;
+                    consider(due_at.saturating_duration_since(now));
+                }
+            }
+        }
+        if !self.dirty_sizes.is_empty() {
+            if let Some(last) = self.dirty_sizes_last_at {
+                let due_at = last + RESIZE_PERSIST_DEBOUNCE;
+                consider(due_at.saturating_duration_since(now));
+            }
+            if let Some(first) = self.dirty_sizes_first_at {
+                let due_at = first + RESIZE_PERSIST_MAX_DELAY;
+                consider(due_at.saturating_duration_since(now));
+            }
+        }
+        min_wait
+    }
+
     /// Returns `true` if `ptyd.usage` should be included in `StateTable` publications.
     #[must_use]
     pub fn should_publish_usage(&self) -> bool {
@@ -2971,14 +3039,13 @@ impl PtydService {
         Ok(updated)
     }
 
-    fn flush_dirty_sizes_if_due(&mut self, now: Instant, idle_tick: bool) -> Result<usize, PtydError> {
+    fn flush_dirty_sizes_if_due(&mut self, now: Instant) -> Result<usize, PtydError> {
         if self.dirty_sizes.is_empty() {
             return Ok(0);
         }
-        let quiescent = idle_tick
-            && self
-                .dirty_sizes_last_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_DEBOUNCE);
+        let quiescent = self
+            .dirty_sizes_last_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_DEBOUNCE);
         let max_aged = self
             .dirty_sizes_first_at
             .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_MAX_DELAY);
@@ -4637,11 +4704,94 @@ fn mutation_event_topic(action: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Default)]
+struct ControlWakerSlot(Arc<Mutex<Option<FdPollerWaker>>>);
+
+impl ControlWakerSlot {
+    fn set(&self, waker: Option<FdPollerWaker>) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = waker;
+        }
+    }
+
+    fn wake(&self) {
+        let waker = self.0.lock().ok().and_then(|g| g.clone());
+        if let Some(w) = waker {
+            let _ = w.wake();
+        }
+    }
+}
+
+struct ControlWakerGuard<'a>(&'a ControlWakerSlot);
+
+impl Drop for ControlWakerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
+}
+
+struct ExitNotifier {
+    exited: Arc<AtomicBool>,
+    exit_waker: Option<WakePipeWaker>,
+}
+
+impl Drop for ExitNotifier {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Release);
+        if let Some(ref waker) = self.exit_waker {
+            let _ = waker.wake();
+        }
+    }
+}
+
+fn spawn_wake_relay<T: Send + 'static>(
+    thread_name: &str,
+    rx: Receiver<T>,
+    queue: Arc<Mutex<VecDeque<T>>>,
+    max_len: Option<usize>,
+    waker: ControlWakerSlot,
+) -> Result<JoinHandle<()>, PtydError> {
+    let cap = max_len.map(|n| n.max(1));
+    thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            while let Ok(item) = rx.recv() {
+                if let Ok(mut guard) = queue.lock() {
+                    if let Some(limit) = cap {
+                        if guard.len() >= limit {
+                            let _ = guard.pop_front();
+                        }
+                    }
+                    guard.push_back(item);
+                }
+                waker.wake();
+            }
+        })
+        .map_err(|source| PtydError::Io {
+            context: format!("spawn {thread_name} thread"),
+            source,
+        })
+}
+
+struct ControlLoopState {
+    service: Arc<Mutex<PtydService>>,
+    log_queue: Arc<Mutex<VecDeque<PtyLogChunk>>>,
+    close_tx: Sender<u32>,
+    close_queue: Arc<Mutex<VecDeque<u32>>>,
+    next_close_token: Arc<AtomicU32>,
+    control_waker: ControlWakerSlot,
+    shutdown: Arc<AtomicBool>,
+    reactor_wakeups: Arc<AtomicU64>,
+    // Persisted across hub reconnects so an in-flight helper turn continues publishing approval
+    // updates after `owod` restarts.
+    active_helper_deadlines: HashMap<u64, Instant>,
+}
+
 struct DaemonLoopCtx {
     socket_path: PathBuf,
-    service: Arc<Mutex<PtydService>>,
-    log_rx: Arc<Mutex<Receiver<PtyLogChunk>>>,
-    shutdown: Arc<AtomicBool>,
+    control: ControlLoopState,
+    exited: Arc<AtomicBool>,
+    exit_waker: Option<WakePipeWaker>,
     connected: Arc<AtomicBool>,
     halted: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -4651,18 +4801,33 @@ struct DaemonLoopCtx {
 /// Independent LaunchAgent daemon host connecting outbound-only to `owod.sock`, surviving
 /// `owod` and `OwO Mux` restarts without dropping active PTYs or scrollback.
 pub struct PtydDaemon {
-    service: Arc<Mutex<PtydService>>,
+    service: Option<Arc<Mutex<PtydService>>>,
     shutdown: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     halted: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
     registrations: Arc<AtomicU64>,
+    reactor_wakeups: Arc<AtomicU64>,
+    control_waker: ControlWakerSlot,
     worker: Option<JoinHandle<()>>,
+    relay_workers: Vec<JoinHandle<()>>,
 }
 
 impl PtydDaemon {
     /// Starts the background outbound `owod.sock` connection + reconnect loop owning `service`.
-    pub fn start(socket_path: PathBuf, mut service: PtydService) -> Result<Self, PtydError> {
+    pub fn start(socket_path: PathBuf, service: PtydService) -> Result<Self, PtydError> {
+        Self::start_with_exit_waker(socket_path, service, None)
+    }
+
+    /// Starts the background `owod.sock` reconnect loop with an optional [`WakePipeWaker`]
+    /// signaled as soon as the worker exits (allowing `owo-ptyd serve` to wait with `0 Hz`
+    /// idle wakeups instead of polling `is_finished()`).
+    pub fn start_with_exit_waker(
+        socket_path: PathBuf,
+        mut service: PtydService,
+        exit_waker: Option<WakePipeWaker>,
+    ) -> Result<Self, PtydError> {
         if !service.has_custom_workspace_resolver {
             service.config.workspace_resolver =
                 Arc::new(OwodWorkspaceResolver::new(socket_path.clone()));
@@ -4674,52 +4839,112 @@ impl PtydDaemon {
             service.config.auth_ref_resolver =
                 Arc::new(OwodAuthRefResolver::new(socket_path.clone()));
         }
-        let log_rx = service.log_receiver();
+        let queue_cap = service.config.log_queue_capacity.max(1);
+        let raw_log_rx = service.take_log_receiver_for_daemon()?;
+        let raw_telemetry_rx = service.take_telemetry_receiver_for_daemon();
+        let telemetry_queue = Arc::clone(&service.telemetry_queue);
+        let log_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let (close_tx, raw_close_rx) = mpsc::channel::<u32>();
+        let close_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let next_close_token = Arc::new(AtomicU32::new(1));
+        let control_waker = ControlWakerSlot::default();
+
         let service = Arc::new(Mutex::new(service));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
         let halted = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(Mutex::new(None));
         let registrations = Arc::new(AtomicU64::new(0));
+        let reactor_wakeups = Arc::new(AtomicU64::new(0));
 
-        let svc_clone = Arc::clone(&service);
-        let stop_clone = Arc::clone(&shutdown);
-        let conn_clone = Arc::clone(&connected);
-        let halt_clone = Arc::clone(&halted);
-        let err_clone = Arc::clone(&last_error);
-        let regs_clone = Arc::clone(&registrations);
+        let mut relay_workers = Vec::with_capacity(3);
+        let start_result: Result<JoinHandle<()>, PtydError> = (|| {
+            relay_workers.push(spawn_wake_relay(
+                "owo-ptyd-log-wake",
+                raw_log_rx,
+                Arc::clone(&log_queue),
+                Some(queue_cap),
+                control_waker.clone(),
+            )?);
+            if let Some(tel_rx) = raw_telemetry_rx {
+                relay_workers.push(spawn_wake_relay(
+                    "owo-ptyd-tel-wake",
+                    tel_rx,
+                    telemetry_queue,
+                    Some(queue_cap.max(256)),
+                    control_waker.clone(),
+                )?);
+            }
+            relay_workers.push(spawn_wake_relay(
+                "owo-ptyd-close-wake",
+                raw_close_rx,
+                Arc::clone(&close_queue),
+                None,
+                control_waker.clone(),
+            )?);
 
-        let ctx = DaemonLoopCtx {
-            socket_path,
-            service: svc_clone,
-            log_rx,
-            shutdown: stop_clone,
-            connected: conn_clone,
-            halted: halt_clone,
-            last_error: err_clone,
-            registrations: regs_clone,
-        };
-        let worker = thread::Builder::new()
-            .name("owo-ptyd-host".to_owned())
-            .spawn(move || {
-                if let Err(err) = owo_ctl::set_current_thread_qos(owo_ctl::ThreadQos::UserInteractive) {
-                    eprintln!("owo-ptyd: failed to set UserInteractive QoS on owo-ptyd-host: {err}");
+            let ctx = DaemonLoopCtx {
+                socket_path,
+                control: ControlLoopState {
+                    service: Arc::clone(&service),
+                    log_queue,
+                    close_tx,
+                    close_queue,
+                    next_close_token,
+                    control_waker: control_waker.clone(),
+                    shutdown: Arc::clone(&shutdown),
+                    reactor_wakeups: Arc::clone(&reactor_wakeups),
+                    active_helper_deadlines: HashMap::new(),
+                },
+                exited: Arc::clone(&exited),
+                exit_waker,
+                connected: Arc::clone(&connected),
+                halted: Arc::clone(&halted),
+                last_error: Arc::clone(&last_error),
+                registrations: Arc::clone(&registrations),
+            };
+            thread::Builder::new()
+                .name("owo-ptyd-host".to_owned())
+                .spawn(move || {
+                    if let Err(err) =
+                        owo_ctl::set_current_thread_qos(owo_ctl::ThreadQos::UserInteractive)
+                    {
+                        eprintln!(
+                            "owo-ptyd: failed to set UserInteractive QoS on owo-ptyd-host: {err}"
+                        );
+                    }
+                    daemon_reconnect_loop(ctx);
+                })
+                .map_err(|source| PtydError::Io {
+                    context: "spawn owo-ptyd daemon thread".into(),
+                    source,
+                })
+        })();
+
+        let worker = match start_result {
+            Ok(worker) => worker,
+            Err(err) => {
+                drop(service);
+                for h in relay_workers {
+                    let _ = h.join();
                 }
-                daemon_reconnect_loop(ctx);
-            })
-            .map_err(|source| PtydError::Io {
-                context: "spawn owo-ptyd daemon thread".into(),
-                source,
-            })?;
+                return Err(err);
+            }
+        };
 
         Ok(Self {
-            service,
+            service: Some(service),
             shutdown,
+            exited,
             connected,
             halted,
             last_error,
             registrations,
+            reactor_wakeups,
+            control_waker,
             worker: Some(worker),
+            relay_workers,
         })
     }
 
@@ -4746,9 +4971,11 @@ impl PtydDaemon {
     /// `lifecycle.quit`/shutdown or terminal `SecurityHalted`).
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.worker
-            .as_ref()
-            .is_none_or(JoinHandle::is_finished)
+        self.exited.load(Ordering::Acquire)
+            || self
+                .worker
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished)
     }
 
     /// Returns `true` when clean shutdown was requested (either externally or via `lifecycle.quit`).
@@ -4763,17 +4990,27 @@ impl PtydDaemon {
         self.registrations.load(Ordering::Acquire)
     }
 
+    /// Total number of [`EventReactor::wait`] returns observed by the control loop across
+    /// connected hub sessions (used to verify `0 Hz` idle wakeups).
+    #[must_use]
+    pub fn reactor_wakeups(&self) -> u64 {
+        self.reactor_wakeups.load(Ordering::Acquire)
+    }
+
     /// Requests clean shutdown of the `owod` loop, checkpoints all live session scrollbacks
     /// into `ptyd.db`, and terminates live PTYs on drop.
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.control_waker.wake();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
-            if let Ok(mut guard) = self.service.lock() {
-                if let Err(err) = guard.flush_dirty_sizes() {
-                    eprintln!("owo-ptyd: failed to flush dirty session sizes on stop: {err}");
+            if let Some(ref svc) = self.service {
+                if let Ok(mut guard) = svc.lock() {
+                    if let Err(err) = guard.flush_dirty_sizes() {
+                        eprintln!("owo-ptyd: failed to flush dirty session sizes on stop: {err}");
+                    }
+                    guard.checkpoint_all_live_scrollbacks();
                 }
-                guard.checkpoint_all_live_scrollbacks();
             }
         }
     }
@@ -4782,20 +5019,27 @@ impl PtydDaemon {
 impl Drop for PtydDaemon {
     fn drop(&mut self) {
         self.stop();
+        // Drop `service` (releasing live PTYs + `log_tx` / `telemetry_tx` / viewer `close_tx`)
+        // before joining the blocking wake-relay threads so all receivers close immediately.
+        self.service = None;
+        for handle in self.relay_workers.drain(..) {
+            let _ = handle.join();
+        }
     }
 }
 
 fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
     let DaemonLoopCtx {
         socket_path,
-        service,
-        log_rx,
-        shutdown,
+        mut control,
+        exited,
+        exit_waker,
         connected,
         halted,
         last_error,
         registrations,
     } = ctx;
+    let _exit_notifier = ExitNotifier { exited, exit_waker };
 
     let mut runner = ProductDaemonRunner::new_uptime(
         BackoffConfig::default(),
@@ -4803,6 +5047,8 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
     )
     .with_socket_path(&socket_path);
     let mut last_logged_err: Option<String> = None;
+    let shutdown = Arc::clone(&control.shutdown);
+    let service = Arc::clone(&control.service);
 
     let exit = runner.run(
         &shutdown,
@@ -4827,7 +5073,7 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
             }
         },
         |(mut stream, buffered)| {
-            let outcome = serve_control_loop(&mut stream, buffered, &service, &log_rx, &shutdown);
+            let outcome = serve_control_loop(&mut stream, buffered, &mut control);
             connected.store(false, Ordering::Release);
             drop(stream);
             if let Ok(mut guard) = service.lock() {
@@ -4858,23 +5104,12 @@ fn connect_and_register(
 ) -> Result<(UnixStream, VecDeque<Envelope>), CtlError> {
     // Pre-build `hello` and `service.register` payloads BEFORE `connect(2)` so the mandatory
     // frame #1 `hello` hits the kernel socket buffer immediately on connect.
-    let hello = HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: PROTOCOL_VERSION,
-        spec_version: None,
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Product,
-        client: ClientIdentity {
-            instance_id: format!("owo-ptyd-{}", std::process::id()),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid: std::process::id(),
-            service_id: Some(SERVICE_ID.to_owned()),
-        },
-        capabilities: vec!["state".to_owned(), "streams".to_owned()],
-        features: vec![FEATURE_SCM_RIGHTS.to_owned()],
-        required_features: Vec::new(),
-    };
+    let hello = HelloParams::product(
+        SERVICE_ID,
+        env!("CARGO_PKG_VERSION"),
+        &["state", "streams"],
+        &[FEATURE_SCM_RIGHTS],
+    );
     let reg = RegisterParams {
         service_id: SERVICE_ID.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -4965,34 +5200,61 @@ fn connect_and_register(
 
 /// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`,
 /// `lifecycle.quit`, and `hub.draining` frames from `owod` without ever touching or killing
-/// live PTYs on disconnect, while draining queued semantic PTY events and `stream.close` notices.
+/// live PTYs on disconnect, while draining queued semantic PTY events and `stream.close` notices
+/// on a persistent zero-wakeup [`EventReactor`].
 fn serve_control_loop(
     stream: &mut UnixStream,
     mut buffered: VecDeque<Envelope>,
-    service: &Arc<Mutex<PtydService>>,
-    log_rx: &Arc<Mutex<Receiver<PtyLogChunk>>>,
-    shutdown: &AtomicBool,
+    state: &mut ControlLoopState,
 ) -> SessionExit {
+    const TOK_STREAM: usize = 1;
+    const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
     let raw_fd = stream.as_raw_fd();
-    let (close_tx, close_rx) = mpsc::channel::<u32>();
-    while !shutdown.load(Ordering::Acquire) {
-        if !drain_and_emit_stream_closes(stream, &close_rx) {
-            return SessionExit::Disconnected;
+    let mut reactor = match EventReactor::new() {
+        Ok(r) => r,
+        Err(err) => return SessionExit::Error(err),
+    };
+    if let Err(err) = reactor.register_read(raw_fd, TOK_STREAM) {
+        return SessionExit::Error(err);
+    }
+    state.control_waker.set(Some(reactor.waker()));
+    let _waker_guard = ControlWakerGuard(&state.control_waker);
+
+    // Discard any stale viewer-close tokens from prior hub connections before this session begins.
+    if let Ok(mut queue) = state.close_queue.lock() {
+        queue.clear();
+    }
+
+    let mut active_streams: HashMap<u32, u32> = HashMap::new();
+    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
+
+    let outcome = loop {
+        if state.shutdown.load(Ordering::Acquire) {
+            break SessionExit::Shutdown;
         }
-        if !drain_and_emit_pty_logs(stream, log_rx) {
-            return SessionExit::Disconnected;
+        let (close_ok, has_more_closes) =
+            drain_and_emit_stream_closes(stream, &state.close_queue, &mut active_streams);
+        if !close_ok {
+            break SessionExit::Disconnected;
         }
-        if let Ok(mut guard) = service.lock() {
-            if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), false) {
-                eprintln!("owo-ptyd: failed to flush aged dirty session sizes: {err}");
-            }
+        let (logs_ok, has_more_logs) = drain_and_emit_pty_logs(stream, &state.log_queue);
+        if !logs_ok {
+            break SessionExit::Disconnected;
+        }
+        let mut maintenance_wait = None;
+        if let Ok(mut guard) = state.service.lock() {
             let now = Instant::now();
+            if let Err(err) = guard.flush_dirty_sizes_if_due(now) {
+                eprintln!("owo-ptyd: failed to flush dirty session sizes: {err}");
+            }
             guard.drain_pty_telemetry_at(now);
             let publish_due = guard.take_due_telemetry_publish(now);
             let approval_updates = guard.helpers.take_approval_updates();
+            maintenance_wait = guard.next_maintenance_deadline(now);
             drop(guard);
             if publish_due {
-                publish_telemetry_bundle_notify(stream, service);
+                publish_telemetry_bundle_notify(stream, &state.service);
             }
             if let Some(updates) = approval_updates {
                 publish_helper_approval_updates_notify(stream, updates);
@@ -5001,54 +5263,70 @@ fn serve_control_loop(
         let env = if let Some(frame) = buffered.pop_front() {
             frame
         } else {
-            match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
-                Ok(ready) if ready.readable || ready.hangup => {}
-                Ok(_) => {
-                    if let Ok(mut guard) = service.lock() {
-                        if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), true) {
-                            eprintln!(
-                                "owo-ptyd: failed to flush debounced dirty session sizes: {err}"
-                            );
-                        }
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    return if err.is_peer_closed() {
-                        SessionExit::Disconnected
-                    } else {
-                        SessionExit::Error(err)
-                    };
-                }
+            if state.shutdown.load(Ordering::Acquire) {
+                break SessionExit::Shutdown;
+            }
+            let now = Instant::now();
+            state
+                .active_helper_deadlines
+                .retain(|_, deadline| *deadline > now);
+            let mut wait_timeout = maintenance_wait;
+            if !state.active_helper_deadlines.is_empty() {
+                wait_timeout = Some(match wait_timeout {
+                    Some(d) => d.min(HELPER_POLL_INTERVAL),
+                    None => HELPER_POLL_INTERVAL,
+                });
+            }
+            if has_more_logs || has_more_closes {
+                wait_timeout = Some(Duration::ZERO);
+            }
+
+            if let Err(err) = reactor.wait(&mut events, wait_timeout) {
+                break if err.is_peer_closed() {
+                    SessionExit::Disconnected
+                } else {
+                    SessionExit::Error(err)
+                };
+            }
+            state.reactor_wakeups.fetch_add(1, Ordering::Release);
+
+            if state.shutdown.load(Ordering::Acquire) {
+                break SessionExit::Shutdown;
+            }
+            let stream_ready = events
+                .iter()
+                .any(|ev| ev.token == TOK_STREAM && (ev.readable || ev.hangup));
+            if !stream_ready {
+                continue;
             }
 
             match read_frame(stream, MAX_FRAME_BYTES) {
                 Ok(frame) => frame,
-                Err(err) if err.is_peer_closed() => return SessionExit::Disconnected,
-                Err(err) => return SessionExit::Error(err),
+                Err(err) if err.is_peer_closed() => break SessionExit::Disconnected,
+                Err(err) => break SessionExit::Error(err),
             }
         };
 
         match env {
             Envelope::Ping { ts_ms } => {
                 if write_frame(stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES).is_err() {
-                    return SessionExit::Disconnected;
+                    break SessionExit::Disconnected;
                 }
             }
             Envelope::Notify { method, params, .. } if method == "hub.draining" => {
-                return SessionExit::Draining {
+                break SessionExit::Draining {
                     reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
                 };
             }
             Envelope::Notify { method, .. } if method == "lifecycle.quit" => {
-                shutdown.store(true, Ordering::Release);
-                return SessionExit::Shutdown;
+                state.shutdown.store(true, Ordering::Release);
+                break SessionExit::Shutdown;
             }
             Envelope::Notify { method, params, .. } if method == "state.delta" => {
                 if params.get("service_id").and_then(Value::as_str) == Some("auth")
                     && params.get("key").and_then(Value::as_str) == Some("permissions.local")
                 {
-                    if let Ok(mut guard) = service.lock() {
+                    if let Ok(mut guard) = state.service.lock() {
                         if params.get("removed") == Some(&Value::Bool(true)) {
                             guard.tcc_gate_mut().set_dr_stable(false);
                         } else if let Some(payload) =
@@ -5065,7 +5343,7 @@ fn serve_control_loop(
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok())
                 else {
-                    return SessionExit::Disconnected;
+                    break SessionExit::Disconnected;
                 };
                 let purpose = params
                     .get("purpose")
@@ -5082,41 +5360,99 @@ fn serve_control_loop(
                         let mut tag = [0u8; 4];
                         let Ok((n, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket)
                         else {
-                            return SessionExit::Disconnected;
+                            break SessionExit::Disconnected;
                         };
                         if n != 4 || u32::from_be_bytes(tag) != expected_stream_id {
-                            return SessionExit::Disconnected;
+                            break SessionExit::Disconnected;
                         }
-                        let attached = service.lock().ok().is_some_and(|guard| {
+                        let mut close_token =
+                            state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                        while active_streams.contains_key(&close_token) {
+                            close_token = state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                        }
+                        active_streams.insert(close_token, expected_stream_id);
+                        let attached = state.service.lock().ok().is_some_and(|guard| {
                             guard
                                 .attach_stream_fd_with_close(
                                     &purpose,
                                     fd,
                                     true,
-                                    Some((expected_stream_id, close_tx.clone())),
+                                    Some((close_token, state.close_tx.clone())),
                                 )
                                 .is_ok()
                         });
-                        if !attached && !emit_stream_close_notify(stream, expected_stream_id, "attach_failed") {
-                            return SessionExit::Disconnected;
+                        if !attached {
+                            active_streams.remove(&close_token);
+                            if !emit_stream_close_notify(stream, expected_stream_id, "attach_failed")
+                            {
+                                break SessionExit::Disconnected;
+                            }
                         }
                     }
                     "shm" => {
                         // Drain and drop the paired 4-byte tag + SCM_RIGHTS SHM FD so the control
                         // stream never desynchronizes if an unexpected `shm` stream is routed here.
-                        let mut tag = [0u8; 4];
-                        if recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Shm).is_err() {
-                            return SessionExit::Disconnected;
+                        match drain_stream_fd(raw_fd, StreamFdKind::Shm) {
+                            Ok(tag_id) if tag_id == expected_stream_id => {}
+                            _ => break SessionExit::Disconnected,
                         }
-                        if !emit_stream_close_notify(stream, expected_stream_id, "unsupported_fd_kind") {
-                            return SessionExit::Disconnected;
+                        if !emit_stream_close_notify(
+                            stream,
+                            expected_stream_id,
+                            "unsupported_fd_kind",
+                        ) {
+                            break SessionExit::Disconnected;
                         }
                     }
-                    _ => return SessionExit::Disconnected,
+                    _ => break SessionExit::Disconnected,
                 }
             }
             Envelope::Req { id, method, params } if method == "service.call" => {
-                let (reply, mutated_topic) = handle_service_call(id, params, service);
+                let helper_op = if params.get("action").and_then(Value::as_str) == Some("helper") {
+                    let args = params.get("arguments");
+                    let op = args
+                        .and_then(|a| a.get("op"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let start_timeout_ms = if op.as_deref() == Some("start") {
+                        Some(
+                            args.and_then(|a| a.get("turn"))
+                                .and_then(|t| t.get("timeout_ms"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(90_000),
+                        )
+                    } else {
+                        None
+                    };
+                    Some((op, start_timeout_ms))
+                } else {
+                    None
+                };
+                let (reply, mutated_topic) = handle_service_call(id, params, &state.service);
+                if let (Some((op, start_timeout_ms)), Envelope::ResOk { result, .. }) =
+                    (helper_op, &reply)
+                {
+                    if let Some(job_id) = result.get("id").and_then(Value::as_u64) {
+                        let done = result.get("done").and_then(Value::as_bool);
+                        if done == Some(true) {
+                            state.active_helper_deadlines.remove(&job_id);
+                        } else if done == Some(false) {
+                            if let Some(timeout_ms) = start_timeout_ms {
+                                state.active_helper_deadlines.insert(
+                                    job_id,
+                                    Instant::now()
+                                        + Duration::from_millis(timeout_ms.saturating_add(5_000)),
+                                );
+                            } else if op.as_deref() == Some("cancel") {
+                                let cancel_cap = Instant::now() + Duration::from_secs(2);
+                                state
+                                    .active_helper_deadlines
+                                    .entry(job_id)
+                                    .and_modify(|dl| *dl = (*dl).min(cancel_cap));
+                            }
+                        }
+                    }
+                }
                 match write_frame(stream, &reply, MAX_FRAME_BYTES) {
                     Ok(()) => {}
                     Err(CtlError::FrameTooLarge { len, max }) => {
@@ -5128,12 +5464,13 @@ fn serve_control_loop(
                             ),
                         };
                         if write_frame(stream, &fallback, MAX_FRAME_BYTES).is_err() {
-                            return SessionExit::Disconnected;
+                            break SessionExit::Disconnected;
                         }
                     }
-                    Err(_) => return SessionExit::Disconnected,
+                    Err(_) => break SessionExit::Disconnected,
                 }
-                let (telemetry_due, approval_updates) = service
+                let (telemetry_due, approval_updates) = state
+                    .service
                     .lock()
                     .ok()
                     .map_or((false, None), |mut g| {
@@ -5145,12 +5482,12 @@ fn serve_control_loop(
                 if let Some((topic, action_name)) = mutated_topic {
                     emit_domain_event_notify(stream, topic, &action_name);
                     if telemetry_due {
-                        publish_telemetry_bundle_notify(stream, service);
+                        publish_telemetry_bundle_notify(stream, &state.service);
                     } else {
-                        publish_state_notify(stream, service);
+                        publish_state_notify(stream, &state.service);
                     }
                 } else if telemetry_due {
-                    publish_telemetry_bundle_notify(stream, service);
+                    publish_telemetry_bundle_notify(stream, &state.service);
                 }
                 if let Some(updates) = approval_updates {
                     publish_helper_approval_updates_notify(stream, updates);
@@ -5165,13 +5502,15 @@ fn serve_control_loop(
                     ),
                 };
                 if write_frame(stream, &err, MAX_FRAME_BYTES).is_err() {
-                    return SessionExit::Disconnected;
+                    break SessionExit::Disconnected;
                 }
             }
             _ => {}
         }
-    }
-    SessionExit::Shutdown
+    };
+
+    let _ = reactor.deregister(raw_fd);
+    outcome
 }
 
 fn emit_stream_close_notify(stream: &mut UnixStream, stream_id: u32, reason: &str) -> bool {
@@ -5193,20 +5532,29 @@ fn emit_stream_close_notify(stream: &mut UnixStream, stream_id: u32, reason: &st
 
 fn drain_and_emit_stream_closes(
     stream: &mut UnixStream,
-    close_rx: &Receiver<u32>,
-) -> bool {
+    close_queue: &Arc<Mutex<VecDeque<u32>>>,
+    active_streams: &mut HashMap<u32, u32>,
+) -> (bool, bool) {
     const MAX_DRAIN_PER_TICK: usize = 64;
-    for _ in 0..MAX_DRAIN_PER_TICK {
-        match close_rx.try_recv() {
-            Ok(stream_id) => {
-                if !emit_stream_close_notify(stream, stream_id, "viewer_closed") {
-                    return false;
-                }
+    let mut batch = Vec::new();
+    let mut has_more = false;
+    if let Ok(mut queue) = close_queue.lock() {
+        for _ in 0..MAX_DRAIN_PER_TICK {
+            match queue.pop_front() {
+                Some(token) => batch.push(token),
+                None => break,
             }
-            Err(_) => break,
+        }
+        has_more = !queue.is_empty();
+    }
+    for token in batch {
+        if let Some(stream_id) = active_streams.remove(&token) {
+            if !emit_stream_close_notify(stream, stream_id, "viewer_closed") {
+                return (false, false);
+            }
         }
     }
-    true
+    (true, has_more)
 }
 
 fn handle_service_call(
@@ -5283,17 +5631,19 @@ fn handle_service_call(
 
 fn drain_and_emit_pty_logs(
     stream: &mut UnixStream,
-    log_rx: &Arc<Mutex<Receiver<PtyLogChunk>>>,
-) -> bool {
+    log_queue: &Arc<Mutex<VecDeque<PtyLogChunk>>>,
+) -> (bool, bool) {
     const MAX_DRAIN_PER_TICK: usize = 64;
     let mut batch = Vec::new();
-    if let Ok(rx) = log_rx.lock() {
+    let mut has_more = false;
+    if let Ok(mut queue) = log_queue.lock() {
         for _ in 0..MAX_DRAIN_PER_TICK {
-            match rx.try_recv() {
-                Ok(chunk) => batch.push(chunk),
-                Err(_) => break,
+            match queue.pop_front() {
+                Some(chunk) => batch.push(chunk),
+                None => break,
             }
         }
+        has_more = !queue.is_empty();
     }
     for chunk in batch {
         let mut params = Map::new();
@@ -5320,10 +5670,10 @@ fn drain_and_emit_pty_logs(
         )
         .is_err()
         {
-            return false;
+            return (false, false);
         }
     }
-    true
+    (true, has_more)
 }
 
 fn emit_domain_event_notify(stream: &mut UnixStream, topic: &str, action: &str) {
