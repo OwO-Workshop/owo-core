@@ -470,7 +470,7 @@ impl Rgb565Framebuffer {
             height: phys_h,
             scale,
             sha256,
-            // Strictly display.mode-blind: reports only neutral hardware pixel format.
+            // Strictly biome-blind and buddy-blind: reports only neutral hardware pixel format.
             skin: "hardware-rgb565".to_owned(),
             display_mode: "hardware".to_owned(),
             render_ms,

@@ -382,7 +382,7 @@ fn call_buffering_and_daemon_session_preserve_interleaved_startup_notifications(
         };
         let mut n1 = Map::new();
         n1.insert("hub_epoch".into(), json!(42));
-        n1.insert("key".into(), json!("display.mode"));
+        n1.insert("key".into(), json!("display.biome"));
         srv.send_notify("config.changed", Some(101), Some(1_000), n1)
             .map_err(|e| e.to_string())?;
         srv.send_response_ok(req_id1, Map::new())

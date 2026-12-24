@@ -161,7 +161,7 @@ fn component_manifest_and_ability_manifest_satisfy_v2_contracts() -> TestResult 
         reg_bytes.len()
     );
 
-    // Verify 100% buddy-blind and display.mode-blind source tree (zero buddy/Fun/Boring imports or branches).
+    // Verify 100% buddy-blind and biome-blind source tree (zero buddy/biome imports or branches).
     let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     for entry in fs::read_dir(&src_dir)? {
         let path = entry?.path();
@@ -178,7 +178,8 @@ fn component_manifest_and_ability_manifest_satisfy_v2_contracts() -> TestResult 
             assert!(
                 !lower.contains("owo_buddyd")
                     && !lower.contains("owo-buddyd")
-                    && !lower.contains("display.mode")
+                    && !lower.contains("display.biome")
+                    && !lower.contains("buddy.enabled")
                     && !lower.contains("pixel-biome")
                     && !lower.contains("clean-studio"),
                 "domain-blindness violation in {}: {trimmed}",

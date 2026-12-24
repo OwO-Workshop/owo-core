@@ -18,6 +18,65 @@
           }
         },
         "required": [
+          "mode",
+          "chrome_style"
+        ]
+      },
+      "then": {
+        "properties": {
+          "chrome_style": {
+            "const": "minimal"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "fun"
+          }
+        },
+        "required": [
+          "mode",
+          "chrome_style"
+        ]
+      },
+      "then": {
+        "properties": {
+          "chrome_style": {
+            "const": "pixel"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "chrome_style": {
+            "const": "minimal"
+          }
+        },
+        "required": [
+          "chrome_style"
+        ]
+      },
+      "then": {
+        "properties": {
+          "ornaments": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "boring"
+          }
+        },
+        "required": [
           "mode"
         ]
       },
@@ -31,11 +90,22 @@
     },
     {
       "if": {
-        "not": {
-          "required": [
-            "mode"
-          ]
-        }
+        "allOf": [
+          {
+            "not": {
+              "required": [
+                "chrome_style"
+              ]
+            }
+          },
+          {
+            "not": {
+              "required": [
+                "mode"
+              ]
+            }
+          }
+        ]
       },
       "then": {
         "properties": {
@@ -60,6 +130,13 @@
       "not": {
         "pattern": "(://|javascript:|vbscript:|data:|@import|\\.\\.)"
       }
+    },
+    "chrome_style": {
+      "type": "string",
+      "enum": [
+        "minimal",
+        "pixel"
+      ]
     },
     "mode": {
       "type": "string",

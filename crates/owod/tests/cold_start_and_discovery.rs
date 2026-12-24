@@ -962,9 +962,10 @@ fn cold_start_timeout_fails_closed_with_stderr_tail_without_wedging_hub_lock() -
 }
 
 /// A6.3: `stream.open` targeting an offline launchable `buddy` cold-starts it on demand,
-/// and `config.set` flipping `display.mode` from `boring` to `fun` proactively starts `buddy`.
+/// and `config.set` flipping `buddy.enabled` to `true` proactively starts `buddy`
+/// (while biome selection stays display-only and never triggers `buddy` launch).
 #[test]
-fn a6_3_stream_open_and_display_mode_fun_flip_cold_start_buddy() -> TestResult {
+fn a6_3_stream_open_and_buddy_enabled_flip_cold_start_buddy() -> TestResult {
     let tmp = TempDir::new("a6-3-buddy-cold-start")?;
     let comps = tmp.path().join("components");
     fs::create_dir_all(&comps)?;
@@ -1045,8 +1046,9 @@ fn a6_3_stream_open_and_display_mode_fun_flip_cold_start_buddy() -> TestResult {
         }
     }
 
-    // Part 2: `config.set` flipping `display.mode` from `boring` -> `fun` cold-starts `buddy`.
-    let sock2 = tmp.path().join("owod-fun-flip.sock");
+    // Part 2: `config.set` flipping `buddy.enabled` from `false` -> `true` cold-starts `buddy`,
+    // whereas changing `display.biome` (even to a pixel biome) does not launch `buddy`.
+    let sock2 = tmp.path().join("owod-buddy-enabled-flip.sock");
     let (started_tx, started_rx) = std::sync::mpsc::channel::<String>();
     let started_tx = Arc::new(Mutex::new(started_tx));
     let launcher2 = Arc::new(MockLauncher::new(move |service_id, _spec, _sock| {
@@ -1066,11 +1068,23 @@ fn a6_3_stream_open_and_display_mode_fun_flip_cold_start_buddy() -> TestResult {
         .with_launcher(Arc::clone(&launcher2) as Arc<dyn ComponentLauncher>);
     let mut server2 = HubServer::bind(&sock2, hub2)?;
 
-    let mut cli2 = connect_client(&sock2, PeerRole::Client, "cli-fun-flip", None)?;
+    let mut cli2 = connect_client(&sock2, PeerRole::Client, "cli-buddy-enabled-flip", None)?;
     let _ = cli2.call(
         "config.set",
         to_map(json!({
-            "entries": [{ "key": "display.mode", "value": "boring" }]
+            "entries": [
+                { "key": "buddy.enabled", "value": false },
+                { "key": "display.biome", "value": "ancient-temple" }
+            ]
+        }))?,
+    )?;
+    assert_eq!(launcher2.start_calls.load(Ordering::SeqCst), 0);
+
+    // Retired legacy `display.mode = "fun"` key must never trigger a `buddy` cold-start.
+    let _ = cli2.call(
+        "config.set",
+        to_map(json!({
+            "entries": [{ "key": "display.mode", "value": "fun" }]
         }))?,
     )?;
     assert_eq!(launcher2.start_calls.load(Ordering::SeqCst), 0);
@@ -1078,7 +1092,7 @@ fn a6_3_stream_open_and_display_mode_fun_flip_cold_start_buddy() -> TestResult {
     let _ = cli2.call(
         "config.set",
         to_map(json!({
-            "entries": [{ "key": "display.mode", "value": "fun" }]
+            "entries": [{ "key": "buddy.enabled", "value": true }]
         }))?,
     )?;
     let launched_service = started_rx.recv_timeout(Duration::from_secs(2))?;

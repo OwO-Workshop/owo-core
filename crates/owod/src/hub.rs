@@ -4186,25 +4186,25 @@ impl ReactorRuntime {
                     config_changed,
                     journal,
                 } => {
-                    let mut start_buddy_for_fun = false;
+                    let mut start_buddy_for_enabled = false;
                     if config_changed.is_some() || journal.is_some() {
                         if let Ok(mut guard) = self.hub.lock() {
                             if let Some(outcome) = config_changed {
-                                let flipped_display_mode = !outcome.dry_run
-                                    && outcome.changed_keys.iter().any(|k| k == "display.mode");
+                                let flipped_buddy_enabled = !outcome.dry_run
+                                    && !outcome.no_op
+                                    && outcome.changed_keys.iter().any(|k| k == "buddy.enabled");
                                 guard.emit_config_changed(&outcome);
                                 need_flush_subs = true;
-                                if flipped_display_mode
+                                if flipped_buddy_enabled
                                     && guard
                                         .config_store
                                         .lock()
                                         .ok()
-                                        .and_then(|s| s.get("display.mode").ok().flatten())
-                                        .and_then(|entry| entry.value.as_str().map(str::to_owned))
-                                        .as_deref()
-                                        == Some("fun")
+                                        .and_then(|s| s.get("buddy.enabled").ok().flatten())
+                                        .and_then(|entry| entry.value.as_bool())
+                                        == Some(true)
                                 {
-                                    start_buddy_for_fun = true;
+                                    start_buddy_for_enabled = true;
                                 }
                             }
                             if let Some(entry) = journal {
@@ -4218,7 +4218,7 @@ impl ReactorRuntime {
                             }
                         }
                     }
-                    if start_buddy_for_fun && self.try_enqueue_supervisor_launch("buddy") {
+                    if start_buddy_for_enabled && self.try_enqueue_supervisor_launch("buddy") {
                         if let Ok(mut guard) = self.hub.lock() {
                             let now_mono = guard.now_mono_ms();
                             guard.mark_supervisor_started("buddy", now_mono);

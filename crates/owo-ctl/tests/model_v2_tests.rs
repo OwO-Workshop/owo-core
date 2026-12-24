@@ -1016,9 +1016,9 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
     drain.validate()?;
 
     // Echo-free multi-key ConfigSet
-    assert!(is_valid_config_key("display.mode"));
+    assert!(is_valid_config_key("display.biome"));
     assert!(is_valid_config_key("synth.voice_count"));
-    assert!(!is_valid_config_key("display..mode"));
+    assert!(!is_valid_config_key("display..biome"));
     assert!(!is_valid_config_key(".leading"));
 
     let cfg_set = ConfigSetParams {
@@ -1027,8 +1027,8 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         config: None,
         entries: vec![
             ConfigSetEntry {
-                key: "display.mode".into(),
-                value: json!("boring"),
+                key: "display.biome".into(),
+                value: json!("slate-dark"),
                 extra: Map::new(),
             },
             ConfigSetEntry {
@@ -1053,8 +1053,8 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
     // Duplicate keys in multi-key ConfigSet must fail closed.
     let mut dup_cfg = cfg_set.clone();
     dup_cfg.entries.push(ConfigSetEntry {
-        key: "display.mode".into(),
-        value: json!("fun"),
+        key: "display.biome".into(),
+        value: json!("ancient-temple"),
         extra: Map::new(),
     });
     assert!(dup_cfg.validate().is_err());
@@ -1093,7 +1093,7 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         file: "owo.toml".into(),
         generation: 13,
         blake3: "d".repeat(64),
-        changed_keys: vec!["display.mode".into(), "display.audio".into()],
+        changed_keys: vec!["display.biome".into(), "display.audio".into()],
         dry_run: false,
         notified_services: vec!["mux".into()],
         config_rev: Some(13),
@@ -1107,7 +1107,7 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         file: "owo.toml".into(),
         generation: 13,
         blake3: "d".repeat(64),
-        changed_keys: vec!["display.mode".into()],
+        changed_keys: vec!["display.biome".into()],
         config_rev: Some(13),
         origin_client_id: Some("cli-session-42".into()),
         batch_id: Some("bat_0123456789abcdef".into()),

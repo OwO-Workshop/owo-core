@@ -1,4 +1,4 @@
-//! Buddy-blind, `display.mode`-blind `HwBroker` state machine and live `owod.sock` service
+//! Buddy-blind, biome-blind `HwBroker` state machine and live `owod.sock` service
 //! runner (`service_id = "hw"`, `CHARTER.md` §§6, 9).
 //!
 //! Enforces Infinite-Loop Guardrail #1 structurally: `hw.draw` is strictly one-way output and
@@ -599,7 +599,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
     }
 }
 
-/// Core 100% buddy-blind and `display.mode`-blind hardware broker orchestrating:
+/// Core 100% buddy-blind and biome-blind hardware broker orchestrating:
 /// - independent `OwO Pad` (`VID 0x1209`) and `OwO Terminal` (`VID 0x303A`) actors,
 /// - 4-tier priority surface lease stack with zero-copy 0-RTT shadow resume and `EVFILT_PROC`,
 /// - BLAKE3 PSRAM asset cache,

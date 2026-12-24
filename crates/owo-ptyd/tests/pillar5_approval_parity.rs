@@ -443,12 +443,12 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
                 &[
                     "--approval-token".into(),
                     valid_token.into(),
-                    "display.mode=boring".into(),
+                    "display.biome=slate-dark".into(),
                 ],
                 &mut out,
             )?;
             let cfg: Value = serde_json::from_slice(&out)?;
-            assert_eq!(cfg["changed_keys"], json!(["display.mode"]));
+            assert_eq!(cfg["changed_keys"], json!(["display.biome"]));
         }
         Surface::Mcp => {
             let mut mcp =
@@ -476,7 +476,7 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
                     "params": {
                         "name": "owo_config_set",
                         "arguments": {
-                            "entries": [{ "key": "display.mode", "value": "boring" }]
+                            "entries": [{ "key": "display.biome", "value": "slate-dark" }]
                         },
                         "_meta": { "approval_token": valid_token }
                     }
@@ -485,7 +485,7 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
             assert_eq!(cfg_resp["result"]["isError"], json!(false));
             assert_eq!(
                 cfg_resp["result"]["structuredContent"]["changed_keys"],
-                json!(["display.mode"])
+                json!(["display.biome"])
             );
         }
     }

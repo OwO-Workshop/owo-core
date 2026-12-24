@@ -261,11 +261,11 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
             &mut svc_ctx,
             "config.set",
             to_map(json!({
-                "entries": [{ "key": "display.mode", "value": "fun" }]
+                "entries": [{ "key": "display.biome", "value": "ancient-temple" }]
             }))?,
         )
         .err()
-        .ok_or("expected product write-scope denial on display.mode")?;
+        .ok_or("expected product write-scope denial on display.biome")?;
     assert_eq!(prod_cfg_err.error_code(), ErrorCode::Forbidden);
 
     let prod_undo_err = hub
@@ -278,7 +278,7 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
         &mut cli_ctx,
         "config.set",
         to_map(json!({
-            "entries": [{ "key": "display.mode", "value": "boring" }]
+            "entries": [{ "key": "display.biome", "value": "slate-dark" }]
         }))?,
     )?;
     assert_eq!(set_res.get("no_op"), Some(&Value::Bool(false)));
@@ -294,7 +294,7 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
             &mut cli_ctx,
             "config.set",
             to_map(json!({
-                "entries": [{ "key": "display.mode", "value": "fun" }],
+                "entries": [{ "key": "display.biome", "value": "ancient-temple" }],
                 "expected_rev": rev1.saturating_add(99)
             }))?,
         )
@@ -311,7 +311,7 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
         &mut cli_ctx,
         "config.import_batch",
         to_map(json!({
-            "entries": [{ "key": "display.mode", "value": "fun" }]
+            "entries": [{ "key": "display.biome", "value": "ancient-temple" }]
         }))?,
     )?;
     let history = hub.dispatch_request(&mut cli_ctx, "config.history", Map::new())?;
@@ -328,14 +328,17 @@ fn all_five_frozen_primitives_and_sixth_verb_rejected() -> Result<(), Box<dyn st
     let get_res = hub.dispatch_request(
         &mut cli_ctx,
         "config.get",
-        to_map(json!({ "key": "display.mode" }))?,
+        to_map(json!({ "key": "display.biome" }))?,
     )?;
-    assert_eq!(get_res.get("value"), Some(&Value::String("boring".into())));
+    assert_eq!(
+        get_res.get("value"),
+        Some(&Value::String("slate-dark".into()))
+    );
 
     let export_res = hub.dispatch_request(&mut cli_ctx, "config.export", Map::new())?;
     assert_eq!(
-        export_res.get("config").and_then(|c| c.get("display.mode")),
-        Some(&Value::String("boring".into()))
+        export_res.get("config").and_then(|c| c.get("display.biome")),
+        Some(&Value::String("slate-dark".into()))
     );
 
     let reload_res = hub.dispatch_request(&mut cli_ctx, "config.reload", Map::new())?;

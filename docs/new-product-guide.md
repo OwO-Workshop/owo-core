@@ -10,7 +10,7 @@ It derives from [`CHARTER.md`](../CHARTER.md) (including v2 §9–§10 extension
 
 1. **Zero-Core-Edit Extensibility:** Drop in a product manifest and register an `AbilityManifest` over `owod.sock`. Core binaries never add product-specific `match` arms, CLI subcommands, UI panels, or database schemas.
 2. **Control = Agent = User Parity:** Every capability routes through `owod` and is automatically reachable via UI (`OwO Mux`), CLI (`owo`), and MCP (`owo mcp` as `owo_<service>_<action>`). Zero GUI-only backdoors.
-3. **Display-Blind Product Logic:** Core daemons never read or branch on `display.mode` (`boring` vs `fun`), biomes, or `owo-buddyd`. Visual skins live strictly in the display layer and optional `~/.owo/buddy/`.
+3. **Display-Blind Product Logic:** Core daemons never read or branch on biomes (`display.biome`), `buddy.enabled`, or `owo-buddyd`. Visual skins live strictly in the display layer and optional `~/.owo/buddy/`.
 4. **Fail-Closed Host Security (Zone B1):** Core and Zone B1 product binaries carry zero HTTP/network crates, communicate exclusively over `0600` `AF_UNIX` (`owod.sock`), verify peer credentials via kernel audit tokens, and never leak personal or machine paths (`ADR-0002`).
 5. **Single-Root Data Layout (`~/.owo/`, `0700`):** All runtime sockets, manifests, databases, and captures live under `$OWO_HOME` (`~/.owo/`), with product-private state isolated under `~/.owo/products/<service_id>/` (`0700` dirs, `0600` files).
 

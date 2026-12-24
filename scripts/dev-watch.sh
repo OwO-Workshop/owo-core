@@ -23,7 +23,7 @@ Options:
   -h, --help          Show this help message
 
 Default launch flags (override after `--`):
-  --window --buddy-installed --fun
+  --window
 EOF
 }
 
@@ -103,7 +103,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "${#mux_args[@]}" -eq 0 ]; then
-  mux_args=(--window --buddy-installed --fun)
+  mux_args=(--window)
 fi
 
 if [ -z "${OWO_HOME:-}" ] && [ -z "${HOME:-}" ]; then
