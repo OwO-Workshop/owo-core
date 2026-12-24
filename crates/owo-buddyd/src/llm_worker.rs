@@ -2,7 +2,7 @@
 //!
 //! Zero network dependencies (`scripts/ci.sh` Gate 7). Runs quantized Qwen2.5 GGUF inference
 //! exclusively on a dedicated background thread so `owo-buddyd` keeps 30 Hz mini-games, 3 Hz OLED
-//! pushes, and instant `0 MB` weight unload when switching off `local_llm` or entering Boring mode.
+//! pushes, and instant `0 MB` weight unload when switching off `local_llm`, on idle/memory pressure, or on daemon shutdown.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read};
@@ -1456,7 +1456,7 @@ pub fn build_ask_prompt(req: &AskLlmRequest) -> String {
          - pose: cozy|working|thinking|reacting|happy|excited|watching|alarmed|snoozing.\n\
          - quip: short playful tagline under 40 chars.\n\
          - action: null for chat, or when the user asks for a change MUST be one of: \
-         {{\"type\":\"set_biome\",\"biome\":\"<id>\"}}, {{\"type\":\"set_mode\",\"mode\":\"fun|boring\"}}, \
+         {{\"type\":\"set_biome\",\"biome\":\"<id>\"}}, \
          {{\"type\":\"select_buddy\",\"buddy_id\":\"<id>\"}}, {{\"type\":\"care\",\"action\":\"pet|feed|play|nap|wake\"}}, \
          {{\"type\":\"open_settings\"}}, {{\"type\":\"show_tickets\"}}, {{\"type\":\"show_artifacts\"}}, {{\"type\":\"new_session\"}}, \
          {{\"type\":\"launch_component\",\"service_id\":\"<installed_id>\"}}, \
@@ -1533,7 +1533,7 @@ enum WorkerCommand {
 /// Non-blocking background inference worker owning the GGUF model lifetime.
 ///
 /// Main-thread calls (`submit_ambient`, `poll_ambient`, `reload_models`, `status`) NEVER block on
-/// Metal/CPU inference. Switching off `local_llm` or entering Boring mode drops weights immediately.
+/// Metal/CPU inference. Switching off `local_llm`, idle timeout, memory pressure, or daemon shutdown drops weights immediately.
 pub struct LlmWorker {
     cmd_tx: Option<SyncSender<WorkerCommand>>,
     thread: Option<JoinHandle<()>>,
@@ -1774,6 +1774,22 @@ impl LlmWorker {
         } else {
             self.pending_ambient = None;
             self.unload_sync("local_llm inactive");
+        }
+    }
+
+    /// Handles a `models/` directory change without breaking lazy `0 MB` standby: reloads weights
+    /// when already resident (or non-lazy), otherwise re-arms lazy standby so a newly dropped GGUF
+    /// loads transparently on the next `ask` or active-habitat trigger.
+    pub fn on_models_dir_changed(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        if self.model_loaded() || !self.lazy_load {
+            self.reload_models();
+        } else if !self.is_low_battery() {
+            if let Ok(mut snap) = self.status.lock() {
+                snap.fallback_reason = Some(LAZY_UNLOADED_REASON.to_owned());
+            }
         }
     }
 

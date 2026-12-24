@@ -1,5 +1,5 @@
 //! Hardened `~/.owo/buddy/buddy.db` SQLite persistence (`0600` perms, `WAL`, `fullfsync=ON`,
-//! pre-migration `VACUUM INTO .pre-v<N>.bak`, `db-versions.json`, and Boring-mode WAL checkpoint).
+//! pre-migration `VACUUM INTO .pre-v<N>.bak`, `db-versions.json`, and clean shutdown WAL checkpoint).
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -897,7 +897,7 @@ impl BuddyDb {
         &self.migration_outcome
     }
 
-    /// Checkpoints WAL (`TRUNCATE`) and closes the SQLite connection cleanly for Boring-mode exit.
+    /// Checkpoints WAL (`TRUNCATE`) and closes the SQLite connection cleanly on daemon shutdown.
     pub fn checkpoint_and_close(self) -> Result<bool, BuddyError> {
         let ok = wal_checkpoint_truncate(&self.conn)?;
         let path = self.path;

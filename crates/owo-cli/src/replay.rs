@@ -183,34 +183,45 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayOptions, RpcError> {
 
 fn extract_display_mode_from_params(params: &Map<String, Value>) -> Option<&str> {
     if let Some(mode) = params
-        .get("display_mode")
+        .get("display.biome")
+        .or_else(|| params.get("display_biome"))
+        .or_else(|| params.get("display.mode"))
+        .or_else(|| params.get("display_mode"))
         .or_else(|| params.get("mode"))
         .and_then(Value::as_str)
     {
         return Some(mode);
     }
     if let Some(entries) = params.get("entries").and_then(Value::as_array) {
-        let mut found: Option<&str> = None;
+        let mut found_biome: Option<&str> = None;
+        let mut found_mode: Option<&str> = None;
         for entry in entries {
             if let Some(obj) = entry.as_object() {
-                if matches!(
-                    obj.get("key").and_then(Value::as_str),
-                    Some("display.mode" | "display_mode" | "mode")
-                ) {
-                    if let Some(val) = obj.get("value").and_then(Value::as_str) {
-                        found = Some(val);
+                match obj.get("key").and_then(Value::as_str) {
+                    Some("display.biome" | "display_biome") => {
+                        if let Some(val) = obj.get("value").and_then(Value::as_str) {
+                            found_biome = Some(val);
+                        }
                     }
+                    Some("display.mode" | "display_mode" | "mode") => {
+                        if let Some(val) = obj.get("value").and_then(Value::as_str) {
+                            found_mode = Some(val);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        if found.is_some() {
-            return found;
+        if let Some(val) = found_biome.or(found_mode) {
+            return Some(val);
         }
     }
     for container in ["patch", "config"] {
         if let Some(sub) = params.get(container).and_then(Value::as_object) {
             if let Some(mode) = sub
-                .get("display.mode")
+                .get("display.biome")
+                .or_else(|| sub.get("display_biome"))
+                .or_else(|| sub.get("display.mode"))
                 .or_else(|| sub.get("display_mode"))
                 .or_else(|| sub.get("mode"))
                 .and_then(Value::as_str)
@@ -524,5 +535,42 @@ pub fn scrub_wire_payload(val: Value) -> Value {
         Value::Array(items) => Value::Array(items.into_iter().map(scrub_wire_payload).collect()),
         Value::String(s) => scrub_string_value(s),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_step_prefers_display_biome_over_compat_display_mode_and_keeps_legacy_fallback() {
+        let combined = ReplayFrame {
+            seq: 1,
+            ts_ms: 100,
+            src: "owod".to_owned(),
+            dst: "cli".to_owned(),
+            method: "config.get".to_owned(),
+            payload: json!({
+                "config": {
+                    "display.biome": "ancient-temple",
+                    "display.mode": "fun"
+                }
+            }),
+        };
+        let state = replay_step(ReplaySummary::default(), &combined);
+        assert_eq!(state.mode, "ancient-temple");
+
+        let legacy = ReplayFrame {
+            seq: 2,
+            ts_ms: 200,
+            src: "owod".to_owned(),
+            dst: "cli".to_owned(),
+            method: "config.set".to_owned(),
+            payload: json!({
+                "display_mode": "boring"
+            }),
+        };
+        let state2 = replay_step(state, &legacy);
+        assert_eq!(state2.mode, "boring");
     }
 }

@@ -6,16 +6,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use owo_buddyd::{
-    resolve_default_buddy_root, should_self_exit, BrainKind, BuddyDb, BuddyError,
-    BUDDY_DB_FILENAME,
-};
+use owo_buddyd::{resolve_default_buddy_root, BrainKind, BuddyError};
 use owo_ctl::resolve_socket_path;
 
 struct AppCliArgs {
     socket_path: Option<PathBuf>,
     buddy_root: Option<PathBuf>,
-    display_mode: String,
     brain: BrainKind,
     open_window: bool,
     show_version: bool,
@@ -27,7 +23,6 @@ fn parse_args() -> Result<AppCliArgs, BuddyError> {
     let mut out = AppCliArgs {
         socket_path: None,
         buddy_root: None,
-        display_mode: "fun".to_owned(),
         brain: BrainKind::Code,
         open_window: false,
         show_version: false,
@@ -51,17 +46,6 @@ fn parse_args() -> Result<AppCliArgs, BuddyError> {
                     BuddyError::InvalidParams("--buddy-root requires a path".into())
                 })?;
                 out.buddy_root = Some(PathBuf::from(val));
-            }
-            "--display-mode" => {
-                let val = args.next().ok_or_else(|| {
-                    BuddyError::InvalidParams("--display-mode requires fun|boring".into())
-                })?;
-                if !matches!(val.as_str(), "fun" | "boring") {
-                    return Err(BuddyError::InvalidParams(format!(
-                        "invalid --display-mode '{val}' (expected fun | boring)"
-                    )));
-                }
-                out.display_mode = val;
             }
             "--brain" => {
                 let val = args.next().ok_or_else(|| {
@@ -88,7 +72,6 @@ fn print_help() {
          Usage: owo-buddy-app [OPTIONS]\n\
            --socket <path>           Path to owod.sock\n\
            --buddy-root <path>       Buddy data root (default: $OWO_HOME/buddy)\n\
-           --display-mode <mode>     Initial display.mode: fun | boring\n\
            --brain <kind>            Initial brain: code | local_llm | off\n\
            --window                  Open the floating Studio window immediately on launch\n\
            --version                 Print version\n\
@@ -118,15 +101,6 @@ fn run() -> Result<(), BuddyError> {
         None => resolve_default_buddy_root()?,
     };
 
-    if should_self_exit(&cli.display_mode) {
-        let db_path = buddy_root.join(BUDDY_DB_FILENAME);
-        if db_path.exists() {
-            let db = BuddyDb::open(&db_path)?;
-            let _ = db.checkpoint_and_close()?;
-        }
-        return Ok(());
-    }
-
     #[cfg(target_os = "macos")]
     {
         let socket_path = match cli.socket_path {
@@ -136,7 +110,6 @@ fn run() -> Result<(), BuddyError> {
         owo_buddyd::macos_ui::run_buddy_app(owo_buddyd::macos_ui::BuddyAppLaunchConfig {
             socket_path,
             buddy_root,
-            display_mode: cli.display_mode,
             initial_brain: cli.brain,
             open_window_on_launch: cli.open_window,
         })

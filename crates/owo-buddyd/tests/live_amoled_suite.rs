@@ -92,6 +92,13 @@ impl Clock for FakeClock {
     }
 }
 
+fn active_habitat_config(buddy_root: PathBuf) -> BuddyServiceConfig {
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.buddy_enabled = true;
+    cfg.display_biome = "ancient-temple".to_owned();
+    cfg
+}
+
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -299,7 +306,7 @@ fn tier1_immediate_draw_on_lease_acquire_resok_and_terminal_connected_wake() -> 
     );
 
     let clock = FakeClock::new(1_000);
-    let mut cfg = BuddyServiceConfig::new(buddy_root.clone());
+    let mut cfg = active_habitat_config(buddy_root.clone());
     cfg.display_biome = "space".to_owned();
     let (svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
@@ -345,7 +352,7 @@ fn tier1_immediate_draw_on_lease_acquire_resok_and_terminal_connected_wake() -> 
     // second immediate `tick()` does NOT spam while in-flight!
     let clock2 = FakeClock::new(5_000);
     let (mut svc2, _) = BuddyService::new_manual(
-        BuddyServiceConfig::new(buddy_root),
+        active_habitat_config(buddy_root),
         Arc::clone(&clock2) as Arc<dyn Clock + Send + Sync>,
     )?;
     let mut delta = Map::new();
@@ -431,7 +438,7 @@ fn multi_frame_column_extraction_and_ambient_3hz_loop_with_bob() -> TestResult {
 
     let clock = FakeClock::new(10_000);
     let (mut svc, _) = BuddyService::new_manual(
-        BuddyServiceConfig::new(buddy_root),
+        active_habitat_config(buddy_root),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
     assert_eq!(svc.ambient_state().animation, "typing");
@@ -503,13 +510,25 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
     seed_second_buddy(&buddy_root, "koko", "Koko")?;
 
     let clock = FakeClock::new(20_000);
-    let mut cfg = BuddyServiceConfig::new(buddy_root.clone());
+    let mut cfg = active_habitat_config(buddy_root.clone());
+    cfg.display_biome = "halloween".to_owned();
     cfg.active_buddy_id = Some("pincer".to_owned());
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
     assert_eq!(svc.ambient_state().active_buddy_id, "pincer");
     let _ = svc.set_hw_display_active(true, false);
     svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_biome".to_owned());
+
+    // Verify the 4 minimal clean biomes also resolve distinct native palettes.
+    for (minimal_id, expected_label) in [
+        ("slate-dark", "SLATE DARK"),
+        ("graphite", "GRAPHITE"),
+        ("paper-light", "PAPER LIGHT"),
+        ("nord-clean", "NORD CLEAN"),
+    ] {
+        let pal = resolve_oled_biome_palette(minimal_id);
+        assert_eq!(pal.label, expected_label);
+    }
 
     let ten_biomes = [
         ("ancient-temple", "ANCIENT TEMPLE"),
@@ -615,7 +634,7 @@ fn distinct_care_and_animate_quips_poses_and_auto_revert() -> TestResult {
 
     let clock = FakeClock::new(30_000);
     let (mut svc, _) = BuddyService::new_manual(
-        BuddyServiceConfig::new(buddy_root),
+        active_habitat_config(buddy_root),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
     let _ = svc.set_hw_display_active(true, false);
@@ -698,7 +717,7 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
 
     let clock = FakeClock::new(40_000);
     let (mut svc, _) = BuddyService::new_manual(
-        BuddyServiceConfig::new(buddy_root.clone()),
+        active_habitat_config(buddy_root.clone()),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
     let _ = svc.set_hw_display_active(true, false);
@@ -880,7 +899,7 @@ fn idle_ambient_ticks_suppress_redundant_hw_draw_and_disconnected_terminal() -> 
 
     let clock = FakeClock::new(50_000);
     let (mut svc, _) = BuddyService::new_manual(
-        BuddyServiceConfig::new(buddy_root),
+        active_habitat_config(buddy_root),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
 

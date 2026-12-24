@@ -696,7 +696,8 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         json!({
             "entries": [
                 { "key": "display.mode", "value": "fun" },
-                { "key": "display.biome", "value": "coral-reef" }
+                { "key": "display.biome", "value": "coral-reef" },
+                { "key": "buddy.enabled", "value": true }
             ]
         })
         .as_object()

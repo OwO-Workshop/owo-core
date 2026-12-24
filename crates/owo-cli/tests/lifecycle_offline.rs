@@ -2049,7 +2049,7 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
             "latency_us": 90,
             "bytes": 120,
             "payload": {
-                "display_mode": "fun",
+                "display_biome": "ancient-temple",
                 "config_rev": 8
             }
         }),
@@ -2090,7 +2090,10 @@ fn cli_replay_reduces_event_stream_deterministically_and_rejects_bad_inputs() ->
     );
     let rep1: Value = serde_json::from_slice(&out1.stdout)?;
     assert_eq!(rep1.get("seq"), Some(&Value::from(103)));
-    assert_eq!(rep1.get("mode"), Some(&Value::String("fun".to_owned())));
+    assert_eq!(
+        rep1.get("mode"),
+        Some(&Value::String("ancient-temple".to_owned()))
+    );
     assert_eq!(rep1.get("config_rev"), Some(&Value::from(8)));
     assert_eq!(
         rep1.get("active_session"),
@@ -2600,7 +2603,7 @@ fn cli_replay_from_seq_queries_rpc_kind_and_reduces_params_redacted() -> TestRes
                         "method": "config.set",
                         "config_rev": 3,
                         "params_redacted": {
-                            "entries": [{ "key": "display.mode", "value": "fun" }]
+                            "entries": [{ "key": "display.biome", "value": "ancient-temple" }]
                         }
                     }
                 },
@@ -2641,7 +2644,10 @@ fn cli_replay_from_seq_queries_rpc_kind_and_reduces_params_redacted() -> TestRes
     );
     let rep: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(rep.get("seq"), Some(&Value::from(6)));
-    assert_eq!(rep.get("mode"), Some(&Value::String("fun".to_owned())));
+    assert_eq!(
+        rep.get("mode"),
+        Some(&Value::String("ancient-temple".to_owned()))
+    );
     assert_eq!(rep.get("config_rev"), Some(&Value::from(3)));
     assert_eq!(
         rep.get("last_method"),

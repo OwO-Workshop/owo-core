@@ -24,8 +24,8 @@ use owo_buddyd::{
     build_ask_prompt, compute_hw_asset_blake3, create_minigame, discover_model_in_dir,
     is_model_watch_path, is_pack_watch_path, parse_and_validate_ask_json, parse_pmset_low_battery,
     pre_migration_backup_path, read_sqlite_header_user_version, resolve_available_biomes,
-    run_owod_service_loop, sanitize_quip, should_self_exit, validate_single_file_buddy_dir,
-    validate_workspace_action, verify_png_complete,
+    run_owod_service_loop, sanitize_quip, validate_single_file_buddy_dir,
+    validate_workspace_action, verify_png_complete, LAZY_UNLOADED_REASON,
 };
 use owo_ctl::{
     AudioCmd, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode, FEATURE_RPC_CANCEL,
@@ -548,7 +548,7 @@ fn declarative_prop_fsm_temple_brazier_tamagotchi_soft_floor_and_minigame_seam()
         focus_xp: 100,
         hearts: 2,
     };
-    // Boring mode pauses decay completely.
+    // Inactive habitat pauses decay completely.
     let paused = stats.tick_elapsed(86_400_000, true, false);
     assert_eq!(paused.delta_happiness, 0);
     assert_eq!(paused.delta_energy, 0);
@@ -594,6 +594,13 @@ fn declarative_prop_fsm_temple_brazier_tamagotchi_soft_floor_and_minigame_seam()
     Ok(())
 }
 
+fn active_habitat_config(buddy_root: PathBuf) -> BuddyServiceConfig {
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.buddy_enabled = true;
+    cfg.display_biome = "ancient-temple".to_owned();
+    cfg
+}
+
 #[test]
 fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -603,7 +610,7 @@ fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
     let _ = write_temple_brazier_prop(&buddy_root)?;
 
     let clock = FakeClock::new(10_000);
-    let cfg = BuddyServiceConfig::new(buddy_root);
+    let cfg = active_habitat_config(buddy_root);
     let (mut svc, _) = BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
 
     // Verify bounded `< 4 KiB` ambient StateTable payload.
@@ -684,8 +691,9 @@ fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
 
     // Confirm Tier 1 lease -> subsequent ambient draws reuse the cached BLAKE3 asset AND keep BlitAsset!
     svc.record_hw_lease_acquired(1, "lease_t1_000001".to_owned());
+    let (ar, ag, ab) = owo_buddyd::hw_push::resolve_oled_biome_palette("ancient-temple").accent_rgb;
     let expected_badge_hash =
-        compute_hw_asset_blake3(16, 16, &[owo_buddyd::rgb8_to_rgb565(255, 106, 92); 256]);
+        compute_hw_asset_blake3(16, 16, &[owo_buddyd::rgb8_to_rgb565(ar, ag, ab); 256]);
     let (_, hw_push1) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
     assert_eq!(hw_push1.hw_calls.len(), 1);
     assert_eq!(hw_push1.hw_calls[0].action, "draw");
@@ -709,7 +717,7 @@ fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
 }
 
 #[test]
-fn live_owod_hub_registration_shm_minigame_and_boring_mode_clean_exit()
+fn live_owod_hub_registration_shm_minigame_and_clean_shutdown()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("live_hub");
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
@@ -727,7 +735,7 @@ fn live_owod_hub_registration_shm_minigame_and_boring_mode_clean_exit()
     let mut hub_server = HubServer::bind(&sock_path, hub)?;
 
     let clock = FakeClock::new(50_000);
-    let cfg = BuddyServiceConfig::new(buddy_root.clone());
+    let cfg = active_habitat_config(buddy_root.clone());
     let (svc, _) = BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
     let shared_svc = Arc::new(Mutex::new(svc));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -871,20 +879,28 @@ fn live_owod_hub_registration_shm_minigame_and_boring_mode_clean_exit()
     assert_eq!(frame.game_id, CRABBY_JUMP_ID);
     assert!(frame.jumping);
 
-    // 3. Trigger Boring mode -> clean WAL checkpoint + daemon self-exit (`0 MB` footprint)!
-    assert!(should_self_exit("boring"));
-    assert!(!should_self_exit("fun"));
-    let mut boring_args = Map::new();
-    boring_args.insert("display.mode".into(), json!("boring"));
-    let boring_res = call_buddy(&mut client, "config_sync", boring_args)?;
-    assert_eq!(boring_res["boring_exit_requested"], json!(true));
+    // 3. Legacy `display.mode: "boring"` & minimal biome keep daemon online (Helper brain works!),
+    //    then explicit shutdown checkpoints `buddy.db` WAL cleanly!
+    let mut minimal_args = Map::new();
+    minimal_args.insert("display.mode".into(), json!("boring"));
+    minimal_args.insert("display.biome".into(), json!("slate-dark"));
+    minimal_args.insert("buddy.enabled".into(), json!(false));
+    let sync_res = call_buddy(&mut client, "config_sync", minimal_args)?;
+    assert_eq!(sync_res["habitat_active"], json!(false));
+    assert_eq!(sync_res["display_biome"], json!("slate-dark"));
 
+    let mut ask_args = Map::new();
+    ask_args.insert("prompt".into(), json!("open settings"));
+    let ask_res = call_buddy(&mut client, "ask", ask_args)?;
+    assert_eq!(ask_res["action"], json!({"type": "open_settings"}));
+
+    shutdown.store(true, Ordering::Release);
     let exit_reason = daemon_handle
         .join()
         .map_err(|_| "daemon thread panicked")??;
-    assert_eq!(exit_reason, DaemonExitReason::BoringMode);
+    assert_eq!(exit_reason, DaemonExitReason::ShutdownSignal);
 
-    // Verify `buddy.db` WAL was truncated cleanly on Boring-mode exit!
+    // Verify `buddy.db` WAL was truncated cleanly on daemon shutdown!
     let wal_file = buddy_root.join("buddy.db-wal");
     if wal_file.exists() {
         assert_eq!(fs::metadata(&wal_file)?.len(), 0);
@@ -963,7 +979,7 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
 
     let clock = FakeClock::new(1_000);
     let (mut svc, source) = BuddyService::new_manual(
-        BuddyServiceConfig::new(buddy_root.clone()),
+        active_habitat_config(buddy_root.clone()),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
     assert_eq!(svc.equipped_gear().get("hat").map(String::as_str), Some("scuba"));
@@ -1006,7 +1022,7 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
     //    `state.delta`, fails closed on `reaction_depth: 256` / `"bad"`, and handles `hub.draining`.
     let mut cfg_ev = Map::new();
     cfg_ev.insert("topic".into(), json!("config.changed"));
-    cfg_ev.insert("payload".into(), json!({"changed_keys": ["display.mode"]}));
+    cfg_ev.insert("payload".into(), json!({"changed_keys": ["display.biome"]}));
     let cfg_eff = svc.handle_notify("events.emit", &cfg_ev)?;
     assert!(cfg_eff.refresh_config);
 
@@ -1075,7 +1091,7 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
     assert!(idx_bytes.len() < MAX_STATE_PAYLOAD_BYTES);
 
     // Verify `equipped_gear` persisted intact in `buddy.db` after clean shutdown.
-    let (checkpointed, _) = svc.shutdown_for_boring_mode()?;
+    let (checkpointed, _) = svc.shutdown_cleanly()?;
     assert!(checkpointed);
     let reopen = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;
     let row = reopen.get_profile("pincer")?.ok_or("missing pincer row")?;
@@ -1096,7 +1112,7 @@ fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud()
 
     let clock = FakeClock::new(10_000);
     let (mut svc, _) = BuddyService::new_manual(
-        BuddyServiceConfig::new(buddy_root),
+        active_habitat_config(buddy_root),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
 
@@ -1265,7 +1281,7 @@ fn buddy_crud_rpcs_list_select_equip_persist_and_manifest_fits_8kib()
     }
 
     // 6. Drop and reopen BuddyService against same buddy.db -> verify active buddy & gear persist!
-    let _ = svc.shutdown_for_boring_mode()?;
+    let _ = svc.shutdown_cleanly()?;
     drop(svc);
 
     let (mut reopened, _) = BuddyService::new_manual(
@@ -1412,7 +1428,7 @@ fn code_brain_uses_buddy_json_quips_pools_with_deterministic_rotation_and_40_cha
     }
 
     let clock = FakeClock::new(1_000);
-    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    let mut cfg = active_habitat_config(buddy_root);
     cfg.active_buddy_id = Some("pincer".to_owned());
     let (mut svc, _) = BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
 
@@ -1670,7 +1686,7 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     assert_eq!(llm.status().inference_device, InferenceDevice::Metal);
 
     let clock = FakeClock::new(10_000);
-    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    let mut cfg = active_habitat_config(buddy_root);
     cfg.initial_brain = BrainKind::LocalLlm;
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
@@ -1758,7 +1774,7 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     assert!(!svc.status().model_loaded);
     assert_eq!(svc.status().inference_device, "none");
 
-    // Re-enable AC power and wait for reload, then verify switching to `code` & Boring unloads!
+    // Re-enable AC power and wait for reload, then verify switching to `code` & clean shutdown unloads!
     svc.set_low_battery_fallback(false);
     for _ in 0..40 {
         if stats.loaded.load(Ordering::SeqCst) && svc.status().model_loaded {
@@ -1775,7 +1791,7 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     assert!(!svc.status().model_loaded);
     assert_eq!(svc.status().inference_device, "none");
 
-    // Switch back to `local_llm`, then trigger `shutdown_for_boring_mode` -> instant `0 MB` drop!
+    // Switch back to `local_llm`, then trigger `shutdown_cleanly` -> instant `0 MB` drop!
     let mut llm_args = Map::new();
     llm_args.insert("brain".into(), json!("local_llm"));
     let _ = svc.dispatch_action("buddy.set_brain", &llm_args)?;
@@ -1786,7 +1802,7 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
         thread::sleep(Duration::from_millis(10));
     }
     assert!(stats.loaded.load(Ordering::SeqCst));
-    let (checkpointed, _) = svc.shutdown_for_boring_mode()?;
+    let (checkpointed, _) = svc.shutdown_cleanly()?;
     assert!(checkpointed);
     assert!(!stats.loaded.load(Ordering::SeqCst));
     assert!(stats.unload_calls.load(Ordering::SeqCst) >= 3);
@@ -1892,11 +1908,12 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
     bad_ctx.insert("workspace_context".into(), json!("not-an-object"));
     assert!(svc.dispatch_action("buddy.ask", &bad_ctx).is_err());
 
-    // CodeBrain fuzzy/synonym matching for all 8 WorkspaceAction variants.
+    // CodeBrain fuzzy/synonym matching for WorkspaceAction variants (minimal/pixel route to set_biome).
     let cases = [
         ("make it spoky please", json!({"type": "set_biome", "biome": "halloween"})),
         ("switch to spooky theme", json!({"type": "set_biome", "biome": "halloween"})),
-        ("go boring mode", json!({"type": "set_mode", "mode": "boring"})),
+        ("go boring mode", json!({"type": "set_biome", "biome": "slate-dark"})),
+        ("clean theme", json!({"type": "set_biome", "biome": "slate-dark"})),
         ("switch buddy to byte", json!({"type": "select_buddy", "buddy_id": "byte"})),
         ("pet my buddy", json!({"type": "care", "action": "pet"})),
         ("open settings", json!({"type": "open_settings"})),
@@ -2225,7 +2242,7 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
     assert!(ask_prompt.contains("set_biome"));
     assert!(ask_prompt.contains("halloween"));
 
-    // 2. Startup with `--display-mode fun --brain local_llm` must NEVER stay stuck on
+    // 2. Startup with `--brain local_llm` must NEVER stay stuck on
     //    `fallback_reason: "local_llm inactive"`!
     let tmp = TempDir::new("local_llm_startup_activation");
     let buddy_root = tmp.path().join("buddy");
@@ -2238,20 +2255,19 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
     )?;
 
     let clock = FakeClock::new(30_000);
-    let mut cfg = BuddyServiceConfig::new(buddy_root.clone());
-    cfg.display_mode = "fun".to_owned();
-    cfg.buddy_enabled = true;
+    let mut cfg = active_habitat_config(buddy_root.clone());
     cfg.initial_brain = BrainKind::LocalLlm;
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
     assert_ne!(
         svc.status().fallback_reason.as_deref(),
         Some("local_llm inactive"),
-        "startup with fun + enabled + local_llm must activate immediately"
+        "startup with local_llm must activate immediately"
     );
 
-    // 3. `apply_config_map` without `buddy.brain` preserves CLI `--brain local_llm`, toggles
-    //    cleanly on `buddy.enabled` false -> true, and `tick()` marks `state_dirty` on load.
+    // 3. `apply_config_map` without `buddy.brain` preserves CLI `--brain local_llm`, keeps
+    //    `LocalLlm` available for Helper `buddy.ask` even when `buddy.enabled` toggles false,
+    //    and `tick()` marks `state_dirty` on load.
     let (mock_backend, mock_stats) = MockLlmBackend::new("not valid json at all");
     let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
     svc.set_local_llm(mock_llm);
@@ -2269,31 +2285,25 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
     );
 
     let mut cfg_without_brain = Map::new();
-    cfg_without_brain.insert("display.mode".into(), json!("fun"));
+    cfg_without_brain.insert("display.biome".into(), json!("ancient-temple"));
     cfg_without_brain.insert("buddy.enabled".into(), json!(true));
     let _ = svc.apply_config_map(&cfg_without_brain)?;
     assert_eq!(svc.brain_kind(), BrainKind::LocalLlm);
     assert!(svc.status().model_loaded);
 
+    // Disabling visual buddy habitat must NOT unload Helper brain `LocalLlm`.
     let mut disable_cfg = Map::new();
     disable_cfg.insert("buddy.enabled".into(), json!(false));
     let _ = svc.apply_config_map(&disable_cfg)?;
-    assert!(!svc.status().model_loaded);
-    assert!(!mock_stats.loaded.load(Ordering::SeqCst));
+    assert!(svc.status().model_loaded);
+    assert!(mock_stats.loaded.load(Ordering::SeqCst));
+    assert!(!svc.habitat_active());
 
     let mut reenable_cfg = Map::new();
     reenable_cfg.insert("buddy.enabled".into(), json!(true));
     let _ = svc.apply_config_map(&reenable_cfg)?;
-    for _ in 0..40 {
-        if svc.status().model_loaded {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        svc.status().model_loaded,
-        "re-enabling buddy.enabled must reload local_llm automatically without set_brain"
-    );
+    assert!(svc.status().model_loaded);
+    assert!(svc.habitat_active());
 
     // 4. Parse failure falls back to CodeBrain AND records diagnostic `fallback_reason` instead
     //    of swallowing the error silently.
@@ -2458,9 +2468,7 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
     copy_dir_recursive(&src_halloween, &dst_halloween)?;
 
     let clock = FakeClock::new(40_000);
-    let mut cfg = BuddyServiceConfig::new(buddy_root);
-    cfg.display_mode = "fun".to_owned();
-    cfg.buddy_enabled = true;
+    let mut cfg = active_habitat_config(buddy_root);
     cfg.initial_brain = BrainKind::LocalLlm;
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
@@ -2514,9 +2522,7 @@ fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambie
     let _ = write_stub_model_files(&models_dir)?;
 
     let clock = FakeClock::new(50_000);
-    let mut cfg = BuddyServiceConfig::new(buddy_root);
-    cfg.display_mode = "fun".to_owned();
-    cfg.buddy_enabled = true;
+    let mut cfg = active_habitat_config(buddy_root);
     cfg.initial_brain = BrainKind::LocalLlm;
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
@@ -2668,7 +2674,7 @@ fn ticket_224_live_owod_loop_subscribes_mux_events_and_publishes_llm_ambient()
     let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
     let mut hub_server = HubServer::bind(&sock_path, hub)?;
 
-    // Seed `display.mode = "fun"` and `buddy.brain = "local_llm"` on `owod` before daemon startup.
+    // Seed `display.biome = "ancient-temple"`, `buddy.enabled = true`, and `buddy.brain = "local_llm"` on `owod`.
     {
         let mut admin = CtlClient::connect_with_policy(
             &sock_path,
@@ -2697,7 +2703,8 @@ fn ticket_224_live_owod_loop_subscribes_mux_events_and_publishes_llm_ambient()
         set_map.insert(
             "entries".into(),
             json!([
-                { "key": "display.mode", "value": "fun" },
+                { "key": "display.biome", "value": "ancient-temple" },
+                { "key": "buddy.enabled", "value": true },
                 { "key": "buddy.brain", "value": "local_llm" }
             ]),
         );
@@ -2705,9 +2712,7 @@ fn ticket_224_live_owod_loop_subscribes_mux_events_and_publishes_llm_ambient()
     }
 
     let clock = FakeClock::new(60_000);
-    let mut cfg = BuddyServiceConfig::new(buddy_root);
-    cfg.display_mode = "fun".to_owned();
-    cfg.buddy_enabled = true;
+    let mut cfg = active_habitat_config(buddy_root);
     cfg.initial_brain = BrainKind::LocalLlm;
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
@@ -2852,7 +2857,7 @@ fn ticket_302_pincer_service(
     fs::copy(src.join("buddy.json"), dst.join("buddy.json"))?;
     fs::copy(src.join("sheet.png"), dst.join("sheet.png"))?;
     let clock = FakeClock::new(start_ms);
-    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    let mut cfg = active_habitat_config(buddy_root);
     cfg.active_buddy_id = Some("pincer".to_owned());
     let (svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
@@ -3112,11 +3117,11 @@ fn ticket_321_mux_event_burst_respects_min_dwell_except_alerts(
     Ok(())
 }
 
-/// `#343` item 2: `owo-buddyd` sends a clean `service.stop` before exiting in Boring mode so
-/// `owod`'s supervisor marks it `Stopped` without relaunching, without calling `stop_component`,
-/// and without counting toward `CRASH_LOOP_THRESHOLD` across repeated Fun -> Boring cycles.
+/// Wave B2 + `#343`: `owo-buddyd` stays online across minimal clean biomes (`slate-dark`) and
+/// `buddy.enabled = false` serving `buddy.ask`, and sends a clean `service.stop` on explicit
+/// shutdown without relaunching, calling `stop_component`, or counting toward `CRASH_LOOP_THRESHOLD`.
 #[test]
-fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
+fn buddyd_stays_online_in_minimal_biomes_and_clean_shutdown_sends_stop_without_crash_count(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::atomic::AtomicUsize;
 
@@ -3220,22 +3225,26 @@ fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
             service_id: None,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             pid,
-            instance_id: format!("buddyd-boring-test-{pid}"),
+            instance_id: format!("buddyd-minimal-test-{pid}"),
         },
         capabilities: vec!["commands".into(), "state".into(), "events".into()],
         features: vec![FEATURE_RPC_CANCEL.into()],
         required_features: Vec::new(),
     })?;
 
-    // Repeat 4 Fun -> Boring cycles (> crash_loop_threshold of 3) to prove clean Boring exits
-    // neither relaunch nor accumulate crash counts in Supervisor or ServiceRegistry.
+    // Start in minimal clean biome (`slate-dark`, `buddy.enabled = false`) and prove `owo-buddyd`
+    // registers online, stays online across biome toggles, serves `buddy.ask`, and sends clean
+    // `service.stop` on explicit shutdown with 0 relaunches and 0 crashes across 4 cycles.
     for cycle in 0..4usize {
-        let mut fun_params = Map::new();
-        fun_params.insert(
+        let mut minimal_params = Map::new();
+        minimal_params.insert(
             "entries".into(),
-            json!([{ "key": "display.mode", "value": "fun" }]),
+            json!([
+                { "key": "display.biome", "value": "slate-dark" },
+                { "key": "buddy.enabled", "value": false }
+            ]),
         );
-        let _ = client.call("config.set", fun_params)?;
+        let _ = client.call("config.set", minimal_params)?;
 
         let clock = FakeClock::new(50_000 + (cycle as u64) * 1_000);
         let cfg = BuddyServiceConfig::new(buddy_root.clone());
@@ -3273,30 +3282,29 @@ fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
         }
         assert!(
             online_healthy,
-            "cycle {cycle}: buddy should register Healthy and Online with 0 recent_launches"
+            "cycle {cycle}: buddy must register Healthy and Online even in slate-dark with buddy.enabled=false"
         );
 
-        let launches_before_boring = start_calls.load(Ordering::SeqCst);
+        // `buddy.ask` works live in `slate-dark` while `buddy.enabled == false`.
+        let mut ask_args = Map::new();
+        ask_args.insert("prompt".into(), json!("open settings"));
+        let ask_res = call_buddy(&mut client, "ask", ask_args)?;
+        assert_eq!(ask_res["action"], json!({"type": "open_settings"}));
 
-        // Flip `display.mode` -> "boring" via `owod` config.set.
-        let mut boring_params = Map::new();
-        boring_params.insert(
-            "entries".into(),
-            json!([{ "key": "display.mode", "value": "boring" }]),
-        );
-        let _ = client.call("config.set", boring_params)?;
+        let launches_before_stop = start_calls.load(Ordering::SeqCst);
+        shutdown.store(true, Ordering::Release);
 
         let exit_reason = daemon_handle
             .join()
             .map_err(|_| "buddy daemon thread panicked")??;
-        assert_eq!(exit_reason, DaemonExitReason::BoringMode);
+        assert_eq!(exit_reason, DaemonExitReason::ShutdownSignal);
 
         // Wait well past backoff + boot grace: supervisor MUST NOT relaunch or increment crashes.
         thread::sleep(Duration::from_millis(160));
         assert_eq!(
             start_calls.load(Ordering::SeqCst),
-            launches_before_boring,
-            "cycle {cycle}: Boring-mode exit must not trigger supervisor relaunch"
+            launches_before_stop,
+            "cycle {cycle}: clean shutdown must not trigger supervisor relaunch"
         );
         assert_eq!(
             stop_calls.load(Ordering::SeqCst),
@@ -3323,39 +3331,10 @@ fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
                 .map_or(0, |s| s.crash_timestamps_ms.len());
             assert_eq!(
                 crash_len, 0,
-                "cycle {cycle}: Boring-mode exit must not increment registry crash count"
+                "cycle {cycle}: clean shutdown must not increment registry crash count"
             );
         }
     }
-
-    // Also verify startup-in-Boring-mode (`connect_buddy_session` pre-register self-stop):
-    // `display.mode` is already `"boring"`, so starting `owo-buddyd` self-exits before registering
-    // and leaves the supervisor `Stopped` with zero relaunches, zero `stop_calls`, and 0 crashes.
-    let launches_before_startup_boring = start_calls.load(Ordering::SeqCst);
-    let clock = FakeClock::new(90_000);
-    let cfg = BuddyServiceConfig::new(buddy_root);
-    let (svc, _) =
-        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
-    let shared_svc = Arc::new(Mutex::new(svc));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let sock_clone = sock_path.clone();
-    let startup_handle =
-        thread::spawn(move || run_owod_service_loop(&sock_clone, shared_svc, shutdown));
-    let startup_exit = startup_handle
-        .join()
-        .map_err(|_| "startup boring buddy thread panicked")??;
-    assert_eq!(startup_exit, DaemonExitReason::BoringMode);
-    thread::sleep(Duration::from_millis(120));
-    assert_eq!(
-        start_calls.load(Ordering::SeqCst),
-        launches_before_startup_boring,
-        "startup Boring-mode exit must not trigger supervisor relaunch"
-    );
-    assert_eq!(
-        stop_calls.load(Ordering::SeqCst),
-        0,
-        "startup Boring-mode self-stop must not invoke stop_component"
-    );
 
     drop(client);
     hub_server.stop();
@@ -3384,11 +3363,11 @@ fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
     assert_eq!(reconciled.hearts, 1);
     assert_eq!(reconciled.happiness, 60);
 
-    // 2. Gentle awake decay drains hearts; Boring mode and sleeping pause heart decay.
+    // 2. Gentle awake decay drains hearts; inactive habitat and sleeping pause heart decay.
     let mut stats = TamagotchiStats::default();
     assert_eq!(stats.hearts, 2);
-    let boring_tick = stats.tick_elapsed(86_400_000, true, false);
-    assert_eq!(boring_tick.delta_hearts, 0);
+    let paused_tick = stats.tick_elapsed(86_400_000, true, false);
+    assert_eq!(paused_tick.delta_hearts, 0);
     assert_eq!(stats.hearts, 2);
     let sleep_tick = stats.tick_elapsed(86_400_000, false, true);
     assert_eq!(sleep_tick.delta_hearts, 0);
@@ -3417,7 +3396,7 @@ fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
     let buddy_root = tmp.path().join("buddy");
     let clock = FakeClock::new(10_000);
     let (mut svc, _) = BuddyService::new_manual(
-        BuddyServiceConfig::new(buddy_root.clone()),
+        active_habitat_config(buddy_root.clone()),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
     let db_path = buddy_root.join(BUDDY_DB_FILENAME);
@@ -3493,9 +3472,7 @@ fn zero_wakeup_buddy_event_reactor_idles_with_zero_timer_wakeups(
     let mut hub_server = HubServer::bind(&sock_path, hub)?;
 
     let clock = Arc::new(owo_ctl::UptimeClock::new());
-    let mut cfg = BuddyServiceConfig::new(buddy_root);
-    cfg.display_mode = "fun".to_owned();
-    cfg.buddy_enabled = true;
+    let mut cfg = active_habitat_config(buddy_root);
     cfg.initial_brain = BrainKind::Code;
     let (svc, _) = BuddyService::new_manual(cfg, clock)?;
     let shared_svc = Arc::new(Mutex::new(svc));
@@ -3582,5 +3559,316 @@ fn zero_wakeup_buddy_event_reactor_idles_with_zero_timer_wakeups(
     drop(wake_pipe);
     drop(client);
     hub_server.stop();
+    Ok(())
+}
+
+/// Wave B2 (`#538`): verifies Helper brain stays online across minimal biomes & `buddy.enabled = false`
+/// with `0 MB` lazy GGUF standby (`#465`), while visual habitat, care decay, AMOLED Tier 1 `ambient`
+/// leases, Buddy audio, and ambient `observe_log_event` are strictly gated on `habitat_active()`.
+#[test]
+fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("wave-b2-gating");
+    let buddy_root = tmp.path().join("buddy");
+    let models_dir = buddy_root.join("models");
+    let _ = write_stub_model_files(&models_dir)?;
+    let _ = write_pincer_buddy(&buddy_root, 18)?;
+    for biome_id in ["slate-dark", "ancient-temple", "nord-clean"] {
+        copy_dir_recursive(
+            &workspace_root().join("spec/packs/biomes").join(biome_id),
+            &tmp.path().join("packs/biomes").join(biome_id),
+        )?;
+    }
+
+    // 1. Default config starts on `slate-dark` + `buddy.enabled = false` with LocalLlm lazy standby (0 MB).
+    let clock = FakeClock::new(100_000);
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.initial_brain = BrainKind::LocalLlm;
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    assert!(!svc.habitat_active());
+    assert!(!svc.active_biome_shows_habitat());
+    assert!(!svc.status().buddy_enabled);
+    assert_eq!(svc.status().display_biome, "slate-dark");
+
+    // Wire a lazy-loading mock LlmWorker (`0 MB` until first `buddy.ask`).
+    let (mock_backend, mock_stats) = MockLlmBackend::new(
+        r#"{"reply":"Switching to Nord Clean!","pose":"cozy","quip":"nord clean!","action":{"type":"set_biome","biome":"nord-clean"}}"#,
+    );
+    let lazy_worker = LlmWorker::with_backend_lazy(
+        models_dir,
+        1_250_000_000,
+        AMBIENT_COOLDOWN_MS,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+        Box::new(mock_backend),
+    );
+    let lazy_llm = LocalLlmBrain::with_worker(lazy_worker, None)?;
+    svc.set_local_llm(lazy_llm);
+    assert!(!svc.status().model_loaded);
+    assert!(!mock_stats.loaded.load(Ordering::SeqCst));
+    assert_eq!(
+        svc.status().fallback_reason.as_deref(),
+        Some(LAZY_UNLOADED_REASON)
+    );
+
+    // 2. While `!habitat_active()`: AMOLED display active emits ZERO lease_acquire, audio stays
+    //    disposed even if display.audio=true, care decay pauses, and observe_log_event is suppressed.
+    let hw_eff = svc.set_hw_display_active(true, false);
+    assert!(
+        hw_eff.hw_calls.is_empty(),
+        "inactive habitat must emit zero hw.lease_acquire calls"
+    );
+    let mut audio_cfg = Map::new();
+    audio_cfg.insert("display.audio".into(), json!(true));
+    let audio_eff = svc.apply_config_map(&audio_cfg)?;
+    assert!(
+        audio_eff.audio_cmds.is_empty(),
+        "enabling display.audio while habitat inactive must not emit spurious Stop"
+    );
+    assert!(svc.status().audio.effectively_muted);
+
+    let hearts_before = svc.stats().hearts;
+    clock.advance(40 * DECAY_INTERVAL_MS);
+    let decay_tick = svc.tick()?;
+    assert_eq!(svc.stats().hearts, hearts_before, "care decay must pause when !habitat_active");
+    assert!(decay_tick.hw_calls.is_empty());
+
+    let (suppressed_react, suppressed_eff) =
+        svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert!(suppressed_react.is_none());
+    assert!(suppressed_eff.hw_calls.is_empty());
+    assert!(suppressed_eff.audio_cmds.is_empty());
+    assert!(!mock_stats.loaded.load(Ordering::SeqCst), "ambient logs must not wake lazy LLM");
+    assert!(
+        svc.dispatch_action("minigame_start", &Map::new()).is_err(),
+        "minigame_start must fail closed while !habitat_active()"
+    );
+
+    // 3. `buddy.ask` works in `slate-dark` with `buddy.enabled = false`, loads lazy LLM on demand,
+    //    returns structured action, and leaves visual pose/quip/AMOLED untouched!
+    let pose_before = svc.ambient_state().pose;
+    let quip_before = svc.ambient_state().quip;
+    let mut ask_args = Map::new();
+    ask_args.insert("prompt".into(), json!("switch to nord-clean"));
+    let ask_out = svc.dispatch_action("buddy.ask", &ask_args)?;
+    assert_eq!(ask_out.result["brain_used"], json!("local_llm"));
+    assert_eq!(
+        ask_out.result["action"],
+        json!({"type": "set_biome", "biome": "nord-clean"})
+    );
+    assert!(mock_stats.loaded.load(Ordering::SeqCst));
+    assert!(ask_out.effects.hw_calls.is_empty());
+    assert_eq!(svc.ambient_state().pose, pose_before);
+    assert_eq!(svc.ambient_state().quip, quip_before);
+
+    // Legacy model-hallucinated `SetMode` translates fail-closed into installed biomes.
+    let biomes = vec!["slate-dark".to_owned(), "ancient-temple".to_owned()];
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::SetMode {
+                mode: "boring".into()
+            },
+            &biomes,
+            None
+        ),
+        Some(WorkspaceAction::SetBiome {
+            biome: "slate-dark".into()
+        })
+    );
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::SetMode { mode: "fun".into() },
+            &biomes,
+            None
+        ),
+        Some(WorkspaceAction::SetBiome {
+            biome: "ancient-temple".into()
+        })
+    );
+
+    // 4. Enable `buddy.enabled = true` on pixel biome `ancient-temple` -> habitat activates,
+    //    re-acquires Tier 1 `ambient` lease, re-arms audio, and allows ambient reactions.
+    let mut enable_pixel = Map::new();
+    enable_pixel.insert("buddy.enabled".into(), json!(true));
+    enable_pixel.insert("display.biome".into(), json!("ancient-temple"));
+    let act_eff = svc.apply_config_map(&enable_pixel)?;
+    assert!(svc.habitat_active());
+    assert!(!svc.status().audio.effectively_muted);
+    assert!(
+        act_eff.hw_calls.iter().any(|c| c.action == "lease_acquire"),
+        "activating habitat with hw.display_active must acquire Tier 1 ambient lease"
+    );
+    svc.record_hw_lease_acquired(1, "lease_t1_b2".to_owned());
+
+    let (active_react, active_eff) =
+        svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert!(active_react.is_some());
+    assert!(!active_eff.audio_cmds.is_empty());
+    assert!(active_eff.hw_calls.iter().any(|c| c.action == "draw"));
+
+    // 5. Switch to minimal biome `slate-dark` (while `buddy.enabled` stays `true`) -> immediately
+    //    releases Tier 1 `ambient` lease (`hw.lease_release`), emits `AudioCmd::Stop`, and keeps
+    //    `buddy.ask` online!
+    let mut to_minimal = Map::new();
+    to_minimal.insert("display.biome".into(), json!("slate-dark"));
+    let min_eff = svc.apply_config_map(&to_minimal)?;
+    assert!(!svc.habitat_active());
+    assert!(svc.status().audio.effectively_muted);
+    assert!(
+        min_eff.hw_calls.iter().any(|c| c.action == "lease_release"),
+        "switching to minimal biome must emit hw.lease_release back to owo-stats Tier 0"
+    );
+    assert!(
+        min_eff
+            .audio_cmds
+            .iter()
+            .any(|c| matches!(c, AudioCmd::Stop { .. })),
+        "switching to minimal biome must dispose active Buddy audio with AudioCmd::Stop"
+    );
+
+    // 6. Re-enable `ancient-temple`, re-acquire Tier 1, then flip `buddy.enabled = false` ->
+    //    identical clean Tier 1 release + AudioCmd::Stop while `buddy.ask` stays online.
+    let mut back_pixel = Map::new();
+    back_pixel.insert("display.biome".into(), json!("ancient-temple"));
+    let back_eff = svc.apply_config_map(&back_pixel)?;
+    assert!(svc.habitat_active());
+    assert!(back_eff.hw_calls.iter().any(|c| c.action == "lease_acquire"));
+    svc.record_hw_lease_acquired(1, "lease_t1_b2_re".to_owned());
+
+    let mut disable_buddy = Map::new();
+    disable_buddy.insert("buddy.enabled".into(), json!(false));
+    let dis_eff = svc.apply_config_map(&disable_buddy)?;
+    assert!(!svc.habitat_active());
+    assert!(dis_eff.hw_calls.iter().any(|c| c.action == "lease_release"));
+    assert!(dis_eff
+        .audio_cmds
+        .iter()
+        .any(|c| matches!(c, AudioCmd::Stop { .. })));
+
+    let ask_after_disable = svc.dispatch_action("buddy.ask", &ask_args)?;
+    assert_eq!(ask_after_disable.result["brain_used"], json!("local_llm"));
+
+    // 7. Step 4 review ratchets:
+    //    (a) In-flight Tier 1 `hw.lease_acquire` ResOk after habitat deactivated emits immediate lease_release.
+    let mut enable_again = Map::new();
+    enable_again.insert("buddy.enabled".into(), json!(true));
+    enable_again.insert("display.biome".into(), json!("ancient-temple"));
+    let _ = svc.apply_config_map(&enable_again)?;
+    let mut disable_while_inflight = Map::new();
+    disable_while_inflight.insert("display.biome".into(), json!("slate-dark"));
+    let _ = svc.apply_config_map(&disable_while_inflight)?;
+    svc.record_hw_lease_acquired(1, "lease_inflight_stale".to_owned());
+    let post_acquire_eff = svc.plan_post_lease_acquire_hw_draw(1)?;
+    assert!(
+        post_acquire_eff
+            .hw_calls
+            .iter()
+            .any(|c| c.action == "lease_release"),
+        "stale in-flight Tier 1 lease_acquire ResOk while !habitat_active must release immediately"
+    );
+    assert!(svc.hw_status().active_lease_id.is_none());
+
+    //    (b) Speak Listening emits ZERO AudioCmd while !habitat_active(), and unmutes cleanly
+    //        after Speak Listening -> minimal biome -> Speak Idle -> pixel biome.
+    let speak_while_inactive = svc.set_speak_listening(true);
+    assert!(
+        speak_while_inactive.audio_cmds.is_empty(),
+        "Speak Listening while !habitat_active must emit zero AudioCmds"
+    );
+    let _ = svc.set_speak_listening(false);
+    let _ = svc.apply_config_map(&enable_again)?;
+    let speak_while_active = svc.set_speak_listening(true);
+    assert!(speak_while_active
+        .audio_cmds
+        .iter()
+        .any(|c| matches!(c, AudioCmd::SetMute { muted: true, .. })));
+    let _ = svc.apply_config_map(&disable_while_inflight)?;
+    let _ = svc.set_speak_listening(false);
+    let rearm_eff = svc.apply_config_map(&enable_again)?;
+    assert!(
+        rearm_eff
+            .audio_cmds
+            .iter()
+            .any(|c| matches!(c, AudioCmd::SetMute { muted: false, .. })),
+        "re-arming habitat after Speak Listening ended must unmute downstream surfaces"
+    );
+
+    //    (c) Case-insensitive & legacy minimal aliases (`Slate-Dark`, `default`, `slate`, `slate-enterprise`).
+    for alias in ["Slate-Dark", "default", "slate", "slate-enterprise"] {
+        let mut alias_cfg = Map::new();
+        alias_cfg.insert("display.biome".into(), json!(alias));
+        let _ = svc.apply_config_map(&alias_cfg)?;
+        assert!(
+            !svc.active_biome_shows_habitat(),
+            "minimal alias '{alias}' must hide habitat"
+        );
+    }
+
+    //    (d) Pack reload (`buddy.pack_reload`) mutating `show_habitat` true -> false -> true
+    //        emits `hw.lease_release` + `AudioCmd::Stop` and preserves lazy `0 MB` standby.
+    let reload_tmp = TempDir::new("wave-b2-pack-reload");
+    let reload_root = reload_tmp.path().join("buddy");
+    let reload_models = reload_root.join("models");
+    let _ = write_stub_model_files(&reload_models)?;
+    let custom_biome_dir = reload_tmp.path().join("packs/biomes/custom-toggle");
+    copy_dir_recursive(
+        &workspace_root().join("spec/packs/biomes/ancient-temple"),
+        &custom_biome_dir,
+    )?;
+    let biome_json_path = custom_biome_dir.join("biome.json");
+    let orig_json = fs::read_to_string(&biome_json_path)?;
+    let toggled_on = orig_json.replace("\"id\": \"ancient-temple\"", "\"id\": \"custom-toggle\"");
+    fs::write(&biome_json_path, &toggled_on)?;
+
+    let mut rcfg = BuddyServiceConfig::new(reload_root);
+    rcfg.buddy_enabled = true;
+    rcfg.display_biome = "custom-toggle".to_owned();
+    rcfg.display_audio = true;
+    rcfg.initial_brain = BrainKind::LocalLlm;
+    let (mut rsvc, _) =
+        BuddyService::new_manual(rcfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    let (rmock, rstats) = MockLlmBackend::new(
+        r#"{"reply":"Ok","pose":"cozy","quip":"ok","action":null}"#,
+    );
+    let rlazy = LlmWorker::with_backend_lazy(
+        reload_models,
+        1_250_000_000,
+        AMBIENT_COOLDOWN_MS,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+        Box::new(rmock),
+    );
+    rsvc.set_local_llm(LocalLlmBrain::with_worker(rlazy, None)?);
+    let _ = rsvc.set_hw_display_active(true, false);
+    rsvc.record_hw_lease_acquired(1, "lease_reload_t1".to_owned());
+    assert!(rsvc.habitat_active());
+    assert!(!rstats.loaded.load(Ordering::SeqCst));
+
+    let toggled_off = toggled_on.replace("\"show_habitat\": true", "\"show_habitat\": false");
+    fs::write(&biome_json_path, &toggled_off)?;
+    let reload_off = rsvc.dispatch_action("buddy.pack_reload", &Map::new())?;
+    assert!(!rsvc.habitat_active());
+    assert!(
+        reload_off
+            .effects
+            .hw_calls
+            .iter()
+            .any(|c| c.action == "lease_release"),
+        "pack_reload flipping show_habitat true->false must release Tier 1 lease"
+    );
+    assert!(
+        reload_off
+            .effects
+            .audio_cmds
+            .iter()
+            .any(|c| matches!(c, AudioCmd::Stop { .. })),
+        "pack_reload flipping show_habitat true->false must stop Buddy audio"
+    );
+    assert!(
+        !rstats.loaded.load(Ordering::SeqCst),
+        "pack_reload must preserve lazy 0 MB LocalLlm standby"
+    );
+
     Ok(())
 }

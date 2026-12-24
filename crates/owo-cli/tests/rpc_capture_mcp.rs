@@ -1497,37 +1497,40 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
         }
     );
     assert_eq!(
-        parse_route(&["config", "get", "display.mode"]),
+        parse_route(&["config", "get", "display.biome"]),
         Route::Config {
             action: "get".into(),
-            args: vec!["display.mode".into()],
+            args: vec!["display.biome".into()],
         }
     );
     assert_eq!(
         parse_route(&[
             "config",
             "set",
-            "display.mode=fun",
+            "display.biome=ancient-temple",
             "display.audio=true"
         ]),
         Route::Config {
             action: "set".into(),
-            args: vec!["display.mode=fun".into(), "display.audio=true".into()],
+            args: vec![
+                "display.biome=ancient-temple".into(),
+                "display.audio=true".into()
+            ],
         }
     );
 
     // 2. Offline argument parsers handle all value types and fail closed on bad input.
     assert_eq!(parse_config_get_key(&[])?, None);
     assert_eq!(
-        parse_config_get_key(&["display.mode".into()])?,
-        Some("display.mode".to_owned())
+        parse_config_get_key(&["display.biome".into()])?,
+        Some("display.biome".to_owned())
     );
-    assert!(parse_config_get_key(&["display..mode".into()]).is_err());
+    assert!(parse_config_get_key(&["display..biome".into()]).is_err());
     assert!(parse_config_get_key(&["UPPER.KEY".into()]).is_err());
-    assert!(parse_config_get_key(&["display.mode".into(), "extra".into()]).is_err());
+    assert!(parse_config_get_key(&["display.biome".into(), "extra".into()]).is_err());
 
     let parsed_entries = parse_config_set_entries(&[
-        "display.mode=fun".into(),
+        "display.biome=ancient-temple".into(),
         "display.audio=true".into(),
         "buddy.enabled=false".into(),
         "auth.enabled_providers=[\"gh\",\"aws\"]".into(),
@@ -1539,7 +1542,7 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
         "some.eq=a=b".into(),
     ])?;
     assert_eq!(parsed_entries.len(), 10);
-    assert_eq!(parsed_entries[0].value, json!("fun"));
+    assert_eq!(parsed_entries[0].value, json!("ancient-temple"));
     assert_eq!(parsed_entries[1].value, json!(true));
     assert_eq!(parsed_entries[2].value, json!(false));
     assert_eq!(parsed_entries[3].value, json!(["gh", "aws"]));
@@ -1551,10 +1554,14 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     assert_eq!(parsed_entries[9].value, json!("a=b"));
 
     assert!(parse_config_set_entries(&[]).is_err());
-    assert!(parse_config_set_entries(&["display.mode".into()]).is_err());
-    assert!(parse_config_set_entries(&["=fun".into()]).is_err());
-    assert!(parse_config_set_entries(&["display..mode=fun".into()]).is_err());
-    assert!(parse_config_set_entries(&["display.mode=fun".into(), "display.mode=boring".into()]).is_err());
+    assert!(parse_config_set_entries(&["display.biome".into()]).is_err());
+    assert!(parse_config_set_entries(&["=slate-dark".into()]).is_err());
+    assert!(parse_config_set_entries(&["display..biome=slate-dark".into()]).is_err());
+    assert!(parse_config_set_entries(&[
+        "display.biome=ancient-temple".into(),
+        "display.biome=slate-dark".into()
+    ])
+    .is_err());
 
     // Offline CLI validation fails fast without dialing owod.sock.
     let mut err_out = Vec::new();
@@ -1594,26 +1601,29 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     let mut cli_rpc = hub.connect()?;
     let mut out = Vec::new();
 
-    // `owo config set display.mode=fun display.audio=true`
+    // `owo config set display.biome=ancient-temple display.audio=true`
     execute_config_cmd(
         &mut cli_rpc,
         "set",
-        &["display.mode=fun".into(), "display.audio=true".into()],
+        &[
+            "display.biome=ancient-temple".into(),
+            "display.audio=true".into(),
+        ],
         &mut out,
     )?;
     let set_json: Value = serde_json::from_slice(&out)?;
     assert_eq!(
         set_json["changed_keys"],
-        json!(["display.mode", "display.audio"])
+        json!(["display.biome", "display.audio"])
     );
     assert_eq!(set_json["config_rev"], json!(1));
 
-    // `owo config get display.mode`
+    // `owo config get display.biome`
     out.clear();
-    execute_config_cmd(&mut cli_rpc, "get", &["display.mode".into()], &mut out)?;
+    execute_config_cmd(&mut cli_rpc, "get", &["display.biome".into()], &mut out)?;
     let get_one: Value = serde_json::from_slice(&out)?;
-    assert_eq!(get_one["key"], json!("display.mode"));
-    assert_eq!(get_one["value"], json!("fun"));
+    assert_eq!(get_one["key"], json!("display.biome"));
+    assert_eq!(get_one["value"], json!("ancient-temple"));
     assert_eq!(get_one["found"], json!(true));
     assert_eq!(get_one["config_rev"], json!(1));
 
@@ -1621,7 +1631,7 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     out.clear();
     execute_config_cmd(&mut cli_rpc, "get", &[], &mut out)?;
     let get_all: Value = serde_json::from_slice(&out)?;
-    assert_eq!(get_all["config"]["display.mode"], json!("fun"));
+    assert_eq!(get_all["config"]["display.biome"], json!("ancient-temple"));
     assert_eq!(get_all["config"]["display.audio"], json!(true));
     assert_eq!(get_all["config_rev"], json!(1));
 
@@ -1636,9 +1646,9 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
         "\n",
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"owo_config_get","arguments":{}}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owo_config_set","arguments":{"entries":[{"key":"display.mode","value":"boring"}],"dry_run":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owo_config_set","arguments":{"entries":[{"key":"display.biome","value":"slate-dark"}],"dry_run":true}}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owo_config_get","arguments":{"key":"display.mode"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owo_config_get","arguments":{"key":"display.biome"}}}"#,
         "\n",
     );
     let mut mcp_out = Vec::new();
@@ -1674,8 +1684,8 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
 
     assert_eq!(responses[3]["result"]["isError"], json!(false));
     assert_eq!(
-        responses[3]["result"]["structuredContent"]["config"]["display.mode"],
-        json!("fun")
+        responses[3]["result"]["structuredContent"]["config"]["display.biome"],
+        json!("ancient-temple")
     );
     assert_eq!(
         responses[3]["result"]["structuredContent"]["config"]["buddy.enabled"],
@@ -1688,7 +1698,7 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     assert_eq!(responses[4]["result"]["structuredContent"]["config_rev"], json!(2));
     assert_eq!(
         responses[5]["result"]["structuredContent"]["value"],
-        json!("fun")
+        json!("ancient-temple")
     );
 
     // Fail-closed MCP argument validation
@@ -1710,12 +1720,12 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     for bad_args in [
         json!({}),
         json!({"entries": []}),
-        json!({"entries": [{"key": "display.mode"}]}),
-        json!({"entries": [{"key": "display.mode", "value": "fun", "extra": 1}]}),
-        json!({"entries": [{"key": "bad..key", "value": "fun"}]}),
-        json!({"entries": [{"key": "display.mode", "value": "fun"}], "unknown": true}),
-        json!({"entries": [{"key": "display.mode", "value": "fun"}], "dry_run": "yes"}),
-        json!({"entries": [{"key": "display.mode", "value": "fun"}], "expected_rev": -1}),
+        json!({"entries": [{"key": "display.biome"}]}),
+        json!({"entries": [{"key": "display.biome", "value": "slate-dark", "extra": 1}]}),
+        json!({"entries": [{"key": "bad..key", "value": "slate-dark"}]}),
+        json!({"entries": [{"key": "display.biome", "value": "slate-dark"}], "unknown": true}),
+        json!({"entries": [{"key": "display.biome", "value": "slate-dark"}], "dry_run": "yes"}),
+        json!({"entries": [{"key": "display.biome", "value": "slate-dark"}], "expected_rev": -1}),
     ] {
         let reply = mcp
             .handle_json_rpc(&json!({
@@ -1731,7 +1741,7 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     // 6. Real compiled `owo` binary end-to-end via OWO_CTL_SOCK (sandboxed).
     let owo_home = hub.temp_dir.join("owo-home");
     let bin_set = common::sandboxed_owo_cmd(&hub.temp_dir, &owo_home)?
-        .args(["config", "set", "display.mode=boring", "display.palette=slate"])
+        .args(["config", "set", "display.biome=slate-dark", "buddy.enabled=false"])
         .env("OWO_CTL_SOCK", &hub.sock_path)
         .output()?;
     assert!(
@@ -1742,12 +1752,12 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     let bin_set_json: Value = serde_json::from_slice(&bin_set.stdout)?;
     assert_eq!(
         bin_set_json["changed_keys"],
-        json!(["display.mode", "display.palette"])
+        json!(["display.biome", "buddy.enabled"])
     );
     assert_eq!(bin_set_json["config_rev"], json!(3));
 
     let bin_get = common::sandboxed_owo_cmd(&hub.temp_dir, &owo_home)?
-        .args(["config", "get", "display.palette"])
+        .args(["config", "get", "display.biome"])
         .env("OWO_CTL_SOCK", &hub.sock_path)
         .output()?;
     assert!(
@@ -1756,7 +1766,7 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
         String::from_utf8_lossy(&bin_get.stderr)
     );
     let bin_get_json: Value = serde_json::from_slice(&bin_get.stdout)?;
-    assert_eq!(bin_get_json["value"], json!("slate"));
+    assert_eq!(bin_get_json["value"], json!("slate-dark"));
     assert_eq!(bin_get_json["found"], json!(true));
 
     let bin_list = common::sandboxed_owo_cmd(&hub.temp_dir, &owo_home)?

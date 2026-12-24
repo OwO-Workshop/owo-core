@@ -18,17 +18,13 @@ use std::time::Duration;
 
 use crate::brain::BrainKind;
 use crate::care::{CareAction, HEARTS_MAX};
-use crate::db::{BuddyDb, BUDDY_DB_FILENAME};
 use crate::error::BuddyError;
-use crate::service::{
-    run_owod_service_loop_with_wake, should_self_exit, BuddyService, BuddyServiceConfig,
-};
+use crate::service::{run_owod_service_loop_with_wake, BuddyService, BuddyServiceConfig};
 use crate::studio::{
-    display_buddy_root, effective_display_mode, render_pixel_head_template_rgba,
-    render_studio_heart_rgba, should_close_on_status_click, step_studio_sync, BuddyStudioLayout,
-    BuddyStudioPalette, BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient,
-    StudioConnectionState, StudioControlTransport, StudioRect, StudioSyncOutcome,
-    STUDIO_POLL_TIMEOUT,
+    display_buddy_root, render_pixel_head_template_rgba, render_studio_heart_rgba,
+    should_close_on_status_click, step_studio_sync, BuddyStudioLayout, BuddyStudioPalette,
+    BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient, StudioConnectionState,
+    StudioControlTransport, StudioRect, StudioSyncOutcome, STUDIO_POLL_TIMEOUT,
 };
 
 /// Embedded official OwO Workshop `AppIcon.icns` (self-contained in Option A `owo-buddyd`).
@@ -39,7 +35,6 @@ const APP_ICON_ICNS_BYTES: &[u8] = include_bytes!("../assets/AppIcon.icns");
 pub struct BuddyAppLaunchConfig {
     pub socket_path: PathBuf,
     pub buddy_root: PathBuf,
-    pub display_mode: String,
     pub initial_brain: BrainKind,
     pub open_window_on_launch: bool,
 }
@@ -473,7 +468,7 @@ const TAG_BRAIN_OFF: isize = 402;
 const TAG_TOGGLE_ENABLED: isize = 500;
 const TAG_TOGGLE_AUDIO: isize = 501;
 const TAG_CYCLE_BIOME: isize = 502;
-const TAG_SWITCH_BORING: isize = 503;
+const TAG_MINIMAL_FOCUS: isize = 503;
 const TAG_BUDDY_PICK_BASE: isize = 1_000;
 const TAG_GEAR_TOGGLE_BASE: isize = 2_000;
 const TAG_MENU_OPEN: isize = 9_000;
@@ -797,10 +792,31 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
     let _pool = AutoreleasePool::push();
     let pal = BuddyStudioPalette::for_biome(&state.vm.snapshot.display_biome);
 
-    // Update panel window level (`NSNormalWindowLevel` = 0 vs `NSFloatingWindowLevel` = 3).
+    // Update panel window level (`NSNormalWindowLevel` = 0 vs `NSFloatingWindowLevel` = 3) and
+    // match NSAppearance to light vs. dark biome surfaces so button titles stay legible on `paper-light`.
     let level = state.vm.window_level() as isize;
+    let appearance_name = if pal.is_light() {
+        "NSAppearanceNameAqua"
+    } else {
+        "NSAppearanceNameDarkAqua"
+    };
+    let appearance_cls = get_class(c"NSAppearance")?;
+    let desired_appearance = unsafe {
+        msg_send!(
+            appearance_cls,
+            get_sel(c"appearanceNamed:")?,
+            (ns_string(appearance_name)?, NonNull<c_void>) => Option<NonNull<c_void>>
+        )
+    };
     // SAFETY: `state.panel` is a valid `NSPanel*`.
     unsafe {
+        if let Some(app_appearance) = desired_appearance {
+            msg_send!(
+                state.panel,
+                get_sel(c"setAppearance:")?,
+                (app_appearance, NonNull<c_void>) => ()
+            );
+        }
         msg_send!(state.panel, get_sel(c"setLevel:")?, (level, isize) => ());
     }
 
@@ -1236,13 +1252,14 @@ fn render_settings_tab(
         )?,
     )?;
 
-    // Symmetric "Switch to Boring (0 MB)" button routing through `config.set display.mode=boring`.
+    // Quick minimal clean focus preset routing through `config.set display.biome=slate-dark` +
+    // `buddy.enabled=false` while keeping the Helper brain and Studio UI online.
     add_subview(
         state.content_host,
         make_button(
             NSRect::new(18.0, 240.0, content_w - 36.0, 30.0),
-            "Switch to Boring (0 MB)",
-            TAG_SWITCH_BORING,
+            "Minimal Clean Focus (slate-dark, Hide Buddy)",
+            TAG_MINIMAL_FOCUS,
             state.handler,
             false,
             pal,
@@ -1272,7 +1289,7 @@ fn render_settings_tab(
         state.content_host,
         make_label(
             NSRect::new(18.0, 306.0, content_w - 36.0, 18.0),
-            &state.vm.display_mode_label(),
+            &state.vm.habitat_status_label(),
             11.5,
             false,
             if state.vm.connection_state == StudioConnectionState::Disconnected {
@@ -1420,11 +1437,8 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
                 let _ = state.vm.set_display_biome(&state.transport, &next_biome);
             }
         }
-        TAG_SWITCH_BORING => {
-            if state.vm.switch_to_boring(&state.transport).is_ok() {
-                request_quit_now(state);
-                return;
-            }
+        TAG_MINIMAL_FOCUS => {
+            let _ = state.vm.set_minimal_focus_mode(&state.transport);
         }
         TAG_MENU_OPEN => {
             show_or_toggle_panel(state, true);
@@ -1450,13 +1464,6 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
             }
         }
         _ => {}
-    }
-
-    if state.vm.connection_state == StudioConnectionState::Connected
-        && should_self_exit(&state.vm.snapshot.display_mode)
-    {
-        request_quit_now(state);
-        return;
     }
 
     let _ = render_studio_ui(state);
@@ -1630,13 +1637,9 @@ unsafe extern "C" fn imp_handle_poll_timer(
             return;
         };
         if let Some(outcome) = state.sync.take_update(&mut state.last_sync_rev) {
-            let should_exit = state.vm.apply_sync_outcome(outcome);
+            state.vm.apply_sync_outcome(outcome);
             // Always update the menu-bar tooltip even while the popover is closed.
             let _ = update_status_bar_tooltip(state);
-            if should_exit {
-                request_quit_now(state);
-                return;
-            }
             // Re-render whenever visible, including Disconnected/error states so `last_error`
             // is never hidden behind stale UI.
             if state.vm.is_visible {
@@ -1780,15 +1783,6 @@ fn ensure_objc_classes() -> Result<RegisteredObjcClasses, BuddyError> {
     })
 }
 
-fn checkpoint_buddy_db_if_present(buddy_root: &std::path::Path) -> Result<(), BuddyError> {
-    let db_path = buddy_root.join(BUDDY_DB_FILENAME);
-    if db_path.exists() {
-        let db = BuddyDb::open(&db_path)?;
-        let _ = db.checkpoint_and_close()?;
-    }
-    Ok(())
-}
-
 type EmbeddedBuddyWorker = (Option<owo_ctl::WakePipeWaker>, JoinHandle<()>);
 
 fn ensure_embedded_service(
@@ -1810,7 +1804,6 @@ fn ensure_embedded_service(
 
     if worker.is_none() {
         let mut svc_cfg = BuddyServiceConfig::new(config.buddy_root.clone());
-        svc_cfg.display_mode.clone_from(&config.display_mode);
         svc_cfg.initial_brain = config.initial_brain;
         let Ok(svc) = BuddyService::new_live(svc_cfg) else {
             return false;
@@ -1876,12 +1869,7 @@ fn spawn_studio_sync_worker(
                     &worker_coord.shutdown,
                 )
             });
-            let should_stop = matches!(outcome, StudioSyncOutcome::BoringExit);
             worker_coord.publish(outcome);
-            if should_stop {
-                worker_coord.shutdown.store(true, Ordering::Release);
-                break;
-            }
             worker_coord.wait_for_next_tick(STUDIO_SYNC_INTERVAL);
         }
 
@@ -1900,31 +1888,9 @@ fn spawn_studio_sync_worker(
 
 /// Launches the native macOS `OwO Buddy.app` menu-bar icon & pinnable Studio UI.
 ///
-/// Respects Boring mode cleanly (`0 MB` self-exit with zero disk footprint on clean installs) and
-/// routes 100% of Studio reads/mutations through `owod.sock`.
+/// Stays online across all biomes (including minimal clean themes) and routes 100% of Studio
+/// reads/mutations through `owod.sock`.
 pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
-    if should_self_exit(&config.display_mode) {
-        checkpoint_buddy_db_if_present(&config.buddy_root)?;
-        return Ok(());
-    }
-
-    let poll_transport =
-        OwodStudioClient::with_timeout(config.socket_path.clone(), STUDIO_POLL_TIMEOUT);
-    let initial_error = match poll_transport.read_display_mode() {
-        Ok(mode_opt) => {
-            if should_self_exit(effective_display_mode(mode_opt.as_deref())) {
-                eprintln!(
-                    "owo-buddy-app: display.mode is '{}' (schema default 'boring'); self-exiting cleanly (run 'owo config set display.mode fun' to enable Fun mode)",
-                    mode_opt.as_deref().unwrap_or("unset")
-                );
-                checkpoint_buddy_db_if_present(&config.buddy_root)?;
-                return Ok(());
-            }
-            None
-        }
-        Err(err) => Some(err.to_string()),
-    };
-
     let coordinator = Arc::new(SyncCoordinator::new());
     let transport = OwodStudioClient::new(config.socket_path.clone());
 
@@ -2191,10 +2157,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         msg_send!(panel_ptr, get_sel(c"setContentView:")?, (root_view, NonNull<c_void>) => ());
     }
 
-    let mut vm = BuddyStudioViewModel::new(display_buddy_root(&config.buddy_root));
-    if let Some(err) = initial_error {
-        let _ = vm.apply_sync_outcome(StudioSyncOutcome::Disconnected(err));
-    }
+    let vm = BuddyStudioViewModel::new(display_buddy_root(&config.buddy_root));
 
     let mut state = MainThreadUiState {
         app,
@@ -2229,7 +2192,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     });
 
     // Attach 250ms repeating main-thread timer (lock-only, zero socket I/O) to apply background
-    // sync updates, keep menu-bar tooltips fresh while closed, and handle Boring-mode exits.
+    // sync updates and keep menu-bar tooltips fresh while closed.
     let timer_cls = get_class(c"NSTimer")?;
     let sel_timer = get_sel(c"timerWithTimeInterval:target:selector:userInfo:repeats:")?;
     let timer_ptr = unsafe {
@@ -2263,7 +2226,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     // guarded by RAII shutdown + join.
     let _sync_worker = spawn_studio_sync_worker(config, Arc::clone(&coordinator));
 
-    // Enter AppKit run loop until Quit or Boring-mode self-exit.
+    // Enter AppKit run loop until Quit.
     unsafe {
         msg_send!(app, get_sel(c"run")? => ());
     }
