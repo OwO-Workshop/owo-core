@@ -601,10 +601,10 @@ sign_and_verify_target() {
     return 0
   fi
 
-  # Strip quarantine/FinderInfo/provenance xattrs before sealing so copied artifacts never fail codesign.
+  # Strip quarantine/FinderInfo/provenance xattrs before sealing (-s avoids following symlinks).
   if command -v xattr >/dev/null 2>&1; then
-    if ! xattr -cr -- "$target_path"; then
-      die "failed to strip extended attributes on '$target_path'" "xattr -cr exited non-zero." "verify write permissions on '$target_path' and retry." 1
+    if ! xattr -crs -- "$target_path"; then
+      die "failed to strip extended attributes on '$target_path'" "xattr -crs exited non-zero." "verify write permissions on '$target_path' and retry." 1
     fi
   fi
 

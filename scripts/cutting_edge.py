@@ -371,14 +371,15 @@ def _build_log_path(source):
     return source.parent / 'build.log'
 
 
-def _bundle_script_supports_bundle_version(product, source):
+def _bundle_script_supports_bundle_version(source):
     bundle_script = source / 'scripts' / 'bundle-app.sh'
-    if bundle_script.is_file() and not bundle_script.is_symlink():
-        try:
-            return '--bundle-version' in bundle_script.read_text(encoding='utf-8', errors='ignore')
-        except OSError:
-            return False
-    return product in ('macros', 'frame')
+    if not bundle_script.is_file() or bundle_script.is_symlink():
+        return False
+    try:
+        text = bundle_script.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return False
+    return bool(re.search(r'(?m)^\s*(?:[^#\n]*\|)?--bundle-version(?:\)|=|\|)', text))
 
 
 def stage(product, source, destination):
@@ -487,7 +488,7 @@ def stage(product, source, destination):
         for name in targets:
             run('swift', 'build', '-c', 'release', '--product', name)
         bundle_cmd = ['bash', 'scripts/bundle-app.sh']
-        if _bundle_script_supports_bundle_version(product, source):
+        if _bundle_script_supports_bundle_version(source):
             bundle_cmd.extend(['--bundle-version', bundle_version])
         bundle_cmd.extend(source / '.build/release' / name for name in targets)
         bundle_cmd.append(staged_apps_dir)

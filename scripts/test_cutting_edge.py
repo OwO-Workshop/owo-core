@@ -1376,7 +1376,7 @@ class Activation(unittest.TestCase):
             (source / '.build/release').mkdir(parents=True)
             (source / '.build/release/owo-frame').write_text('bin-frame')
             (source / 'scripts').mkdir()
-            (source / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\n# --bundle-version\n')
+            (source / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
 
             dest = self.root / 'staged-frame'
             dest.mkdir()
@@ -1408,11 +1408,13 @@ class Activation(unittest.TestCase):
             self.assertFalse((dest / 'libexec/owo-frame').exists())
 
     def test_stage_swift_bundle_version_gating_for_macros_and_speak(self):
-        # Macros receives --bundle-version even without bundle-app.sh on disk (and when declared).
+        # Macros receives --bundle-version when declared, and fails closed on symlinked bundle-app.sh.
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             source = Path(tmp) / 'macros-src'
             (source / '.build/release').mkdir(parents=True)
             (source / '.build/release/owo-macrosd').write_text('bin')
+            (source / 'scripts').mkdir()
+            (source / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
             dest = self.root / 'staged-macros-bv'
             dest.mkdir()
             commands = []
@@ -1421,17 +1423,31 @@ class Activation(unittest.TestCase):
             bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
             self.assertEqual(bundle_cmd[:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
 
-        # Speak omits --bundle-version when bundle-app.sh does not declare it, and passes it when declared.
-        for supports_bv in (False, True):
-            with self.subTest(speak_supports_bundle_version=supports_bv), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            real_script = Path(tmp) / 'outside-bundle.sh'
+            real_script.write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
+            (source / 'scripts/bundle-app.sh').unlink()
+            (source / 'scripts/bundle-app.sh').symlink_to(real_script)
+            commands.clear()
+            with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
+                edge.stage('macros', source, dest)
+            bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
+            self.assertNotIn('--bundle-version', bundle_cmd)
+
+        # Speak omits --bundle-version when only mentioned in comments or absent, and passes it when a case branch declares it.
+        cases = [
+            ('absent', '#!/usr/bin/env bash\ncase "$1" in\n  --version) ;;\nesac\n', False),
+            ('comment_only', '#!/usr/bin/env bash\n# TODO: add --bundle-version\ncase "$1" in\n  --version) ;;\nesac\n', False),
+            ('case_branch', '#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n', True),
+        ]
+        for label, script_body, supports_bv in cases:
+            with self.subTest(speak_case=label), tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 source = Path(tmp) / 'speak-src'
                 (source / '.build/release').mkdir(parents=True)
                 (source / '.build/release/owo-speak').write_text('bin')
                 (source / '.build/release/owo-core-xpc').write_text('xpc')
                 (source / 'scripts').mkdir()
-                script_body = '#!/usr/bin/env bash\ncase "$1" in --bundle-version) ;; esac\n' if supports_bv else '#!/usr/bin/env bash\ncase "$1" in --version) ;; esac\n'
                 (source / 'scripts/bundle-app.sh').write_text(script_body)
-                dest = self.root / f'staged-speak-{supports_bv}'
+                dest = self.root / f'staged-speak-{label}'
                 dest.mkdir()
                 commands = []
                 with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
@@ -1513,7 +1529,7 @@ class Activation(unittest.TestCase):
                 patch.object(edge, 'ready', side_effect=lambda rel, req, **kw: ready_sets.append(set(req))):
             start_mock.return_value.poll.return_value = None
             edge.restart('core', self.old, self.new)
-        self.assertTrue(all('frame' in req for req in ready_sets), f'expected frame in ready sets: {ready_sets}')
+        self.assertEqual(ready_sets, [{'frame'}, {'frame'}])
 
         self.new.mkdir(exist_ok=True)
         legacy_frames = []

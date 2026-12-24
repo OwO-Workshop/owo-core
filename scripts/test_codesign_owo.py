@@ -1370,7 +1370,7 @@ sys.exit(0)
         self.assertIn("identifier=dev.owo.printd", res_dry.stdout)
         self.assertEqual(self.read_codesign_calls(), [], "--dry-run must not invoke xattr or codesign")
 
-        # Real sign runs `xattr -cr -- <target>` strictly before `codesign --force --sign`.
+        # Real sign runs `xattr -crs -- <target>` strictly before `codesign --force --sign`.
         res_sign = subprocess.run(
             ["bash", str(CODESIGN_SCRIPT), str(target)],
             env=clean_env(self.bin_dir),
@@ -1380,7 +1380,7 @@ sys.exit(0)
         self.assertEqual(res_sign.returncode, 0, msg=f"stdout={res_sign.stdout}\nstderr={res_sign.stderr}")
         calls = self.read_codesign_calls()
         self.assertGreaterEqual(len(calls), 2, msg=f"expected xattr + codesign calls, got {calls}")
-        self.assertEqual(calls[0][:3], ["xattr", "-cr", "--"])
+        self.assertEqual(calls[0][:3], ["xattr", "-crs", "--"])
         self.assertEqual(calls[0][3], str(target))
         self.assertIn("--sign", calls[1])
 
@@ -1427,6 +1427,31 @@ sys.exit(1)
             self.assertEqual(res_real.returncode, 0, msg=f"stdout={res_real.stdout}\nstderr={res_real.stderr}")
             attrs = subprocess.run(["xattr", str(real_target)], capture_output=True, text=True, check=True)
             self.assertNotIn("com.apple.quarantine", attrs.stdout)
+
+            # Real macOS symlink safety check (-s): strips symlink xattrs without touching external target.
+            (self.bin_dir / "xattr").unlink()
+            external_file = self.tmp / "external-sentinel.txt"
+            external_file.write_text("keep", encoding="utf-8")
+            subprocess.run(["xattr", "-w", "com.example.sentinel", "keep-me", str(external_file)], check=True)
+            sym_bundle = self.make_target("OwO Frame.app")
+            sym_link = sym_bundle / "Contents" / "Resources" / "ext-link"
+            sym_link.parent.mkdir(parents=True, exist_ok=True)
+            sym_link.symlink_to(external_file)
+            subprocess.run(
+                ["xattr", "-s", "-w", "com.apple.quarantine", "0081;00000000;test;", str(sym_link)],
+                check=True,
+            )
+            res_sym = subprocess.run(
+                ["bash", str(CODESIGN_SCRIPT), str(sym_bundle)],
+                env=clean_env(self.bin_dir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_sym.returncode, 0, msg=f"stdout={res_sym.stdout}\nstderr={res_sym.stderr}")
+            ext_attrs = subprocess.run(["xattr", str(external_file)], capture_output=True, text=True, check=True)
+            self.assertIn("com.example.sentinel", ext_attrs.stdout)
+            link_attrs = subprocess.run(["xattr", "-s", str(sym_link)], capture_output=True, text=True, check=True)
+            self.assertNotIn("com.apple.quarantine", link_attrs.stdout)
 
     def test_dr_verification_reads_stdout_only_ignoring_stderr(self) -> None:
         target = self.make_target("owod")
