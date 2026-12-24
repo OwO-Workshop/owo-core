@@ -35,10 +35,58 @@ pub struct OledBiomePalette {
     pub dim_rgb: (u8, u8, u8),
 }
 
-/// Resolves the 600x450 AMOLED palette for any of the 10 Variant `#16` biomes (or default studio).
+/// Resolves the 600x450 AMOLED / Studio palette for any shipped minimal or pixel biome.
 #[must_use]
 pub fn resolve_oled_biome_palette(biome_id: &str) -> OledBiomePalette {
     match biome_id {
+        "slate-dark" => OledBiomePalette {
+            label: "SLATE DARK",
+            bg_rgb: (0x0f, 0x11, 0x17),
+            panel_rgb: (0x12, 0x15, 0x1d),
+            track_rgb: (0x1e, 0x22, 0x2e),
+            border_rgb: (0x2b, 0x32, 0x42),
+            accent_rgb: (0x5b, 0x8d, 0xef),
+            accent2_rgb: (0x38, 0xbd, 0xf8),
+            amber_rgb: (0xf5, 0x9e, 0x0b),
+            text_rgb: (0xe6, 0xea, 0xf2),
+            dim_rgb: (0x8b, 0x95, 0xa8),
+        },
+        "graphite" => OledBiomePalette {
+            label: "GRAPHITE",
+            bg_rgb: (0x14, 0x14, 0x16),
+            panel_rgb: (0x17, 0x17, 0x1b),
+            track_rgb: (0x25, 0x25, 0x2b),
+            border_rgb: (0x32, 0x32, 0x3a),
+            accent_rgb: (0xa1, 0xa1, 0xaa),
+            accent2_rgb: (0x71, 0x71, 0x7a),
+            amber_rgb: (0xfb, 0xbf, 0x24),
+            text_rgb: (0xec, 0xec, 0xef),
+            dim_rgb: (0x93, 0x93, 0x9f),
+        },
+        "paper-light" => OledBiomePalette {
+            label: "PAPER LIGHT",
+            bg_rgb: (0xf3, 0xf4, 0xf6),
+            panel_rgb: (0xf8, 0xf9, 0xfb),
+            track_rgb: (0xee, 0xf0, 0xf4),
+            border_rgb: (0xd0, 0xd5, 0xdd),
+            accent_rgb: (0x25, 0x63, 0xeb),
+            accent2_rgb: (0x02, 0x84, 0xc7),
+            amber_rgb: (0xb4, 0x53, 0x09),
+            text_rgb: (0x10, 0x18, 0x28),
+            dim_rgb: (0x47, 0x54, 0x67),
+        },
+        "nord-clean" => OledBiomePalette {
+            label: "NORD CLEAN",
+            bg_rgb: (0x24, 0x29, 0x33),
+            panel_rgb: (0x27, 0x2c, 0x36),
+            track_rgb: (0x3b, 0x42, 0x52),
+            border_rgb: (0x43, 0x4c, 0x5e),
+            accent_rgb: (0x88, 0xc0, 0xd0),
+            accent2_rgb: (0x81, 0xa1, 0xc1),
+            amber_rgb: (0xeb, 0xcb, 0x8b),
+            text_rgb: (0xec, 0xef, 0xf4),
+            dim_rgb: (0x9a, 0xa7, 0xbd),
+        },
         "ancient-temple" => OledBiomePalette {
             label: "ANCIENT TEMPLE",
             bg_rgb: (0x14, 0x10, 0x0d),

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use owo_buddyd::{
     BUDDY_SERVICE_ID, BrainKind, BuddyError, BuddyService, BuddyServiceConfig,
-    resolve_default_buddy_root, run_owod_service_loop_with_wake, should_self_exit,
+    resolve_default_buddy_root, run_owod_service_loop_with_wake,
     validate_single_file_buddy_dir,
 };
 use owo_ctl::{ServiceInstanceLock, UptimeClock, WakePipe, resolve_socket_path, wake_raw_fd};
@@ -39,7 +39,6 @@ fn install_signal_handlers() {
 struct CliArgs {
     socket_path: Option<PathBuf>,
     buddy_root: Option<PathBuf>,
-    display_mode: String,
     brain: BrainKind,
     self_check: bool,
     app_mode: bool,
@@ -54,7 +53,6 @@ fn parse_args() -> Result<CliArgs, BuddyError> {
     let mut out = CliArgs {
         socket_path: None,
         buddy_root: None,
-        display_mode: "fun".to_owned(),
         brain: BrainKind::Code,
         self_check: false,
         app_mode: false,
@@ -77,17 +75,6 @@ fn parse_args() -> Result<CliArgs, BuddyError> {
                     BuddyError::InvalidParams("--buddy-root requires a path".into())
                 })?;
                 out.buddy_root = Some(PathBuf::from(val));
-            }
-            "--display-mode" => {
-                let val = args.next().ok_or_else(|| {
-                    BuddyError::InvalidParams("--display-mode requires fun|boring".into())
-                })?;
-                if !matches!(val.as_str(), "fun" | "boring") {
-                    return Err(BuddyError::InvalidParams(format!(
-                        "invalid --display-mode '{val}' (expected fun | boring)"
-                    )));
-                }
-                out.display_mode = val;
             }
             "--brain" => {
                 let val = args.next().ok_or_else(|| {
@@ -125,7 +112,6 @@ fn print_help() {
          Usage: owo-buddyd [OPTIONS]\n\
            --socket <path>           Path to owod.sock\n\
            --buddy-root <path>       Buddy data root (default: $OWO_HOME/buddy)\n\
-           --display-mode <mode>     Initial display.mode: fun | boring\n\
            --brain <kind>            Initial brain: code | local_llm | off\n\
            --self-check              Initialize buddy.db + pack scan, print JSON status, and exit\n\
            --app                     Launch macOS menu-bar OwO Buddy.app Studio UI\n\
@@ -173,33 +159,18 @@ fn run() -> Result<(), BuddyError> {
         None => resolve_default_buddy_root()?,
     };
     let mut cfg = BuddyServiceConfig::new(buddy_root);
-    cfg.display_mode = cli.display_mode.clone();
     cfg.initial_brain = cli.brain;
 
     if cli.self_check {
         let clock = Arc::new(UptimeClock::new());
         let (mut svc, _) = BuddyService::new_manual(cfg, clock)?;
-        if !should_self_exit(&cli.display_mode) && cli.brain == BrainKind::LocalLlm {
+        if cli.brain == BrainKind::LocalLlm {
             svc.reload_llm_models_sync();
         }
         let status = svc.status();
         let serialized = serde_json::to_string_pretty(&status)
             .map_err(|err| BuddyError::json("serialize self-check status", err))?;
-        if should_self_exit(&cli.display_mode) {
-            let _ = svc.shutdown_for_boring_mode()?;
-        }
         println!("{serialized}");
-        return Ok(());
-    }
-
-    if should_self_exit(&cli.display_mode) {
-        // Keep clean Boring installs at zero disk footprint: only open & checkpoint `buddy.db`
-        // if an existing database is already present on disk.
-        let db_path = cfg.buddy_root.join(owo_buddyd::BUDDY_DB_FILENAME);
-        if db_path.exists() {
-            let db = owo_buddyd::BuddyDb::open(&db_path)?;
-            let _ = db.checkpoint_and_close()?;
-        }
         return Ok(());
     }
 
@@ -214,7 +185,6 @@ fn run() -> Result<(), BuddyError> {
             return owo_buddyd::macos_ui::run_buddy_app(owo_buddyd::macos_ui::BuddyAppLaunchConfig {
                 socket_path,
                 buddy_root: cfg.buddy_root,
-                display_mode: cfg.display_mode,
                 initial_brain: cfg.initial_brain,
                 open_window_on_launch: cli.open_window,
             });

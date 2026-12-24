@@ -61,6 +61,38 @@ const VALID_POSES: &[&str] = &[
     "snoozing",
 ];
 
+/// Built-in minimal clean biome slugs (ordered by default preference).
+const MINIMAL_BIOME_SLUGS: &[&str] = &["slate-dark", "graphite", "paper-light", "nord-clean"];
+
+fn pick_minimal_biome(available_biomes: &[String]) -> String {
+    for candidate in MINIMAL_BIOME_SLUGS {
+        if let Some(found) = available_biomes
+            .iter()
+            .find(|b| b.eq_ignore_ascii_case(candidate))
+        {
+            return found.to_ascii_lowercase();
+        }
+    }
+    "slate-dark".to_owned()
+}
+
+fn pick_pixel_biome(available_biomes: &[String]) -> String {
+    if let Some(found) = available_biomes
+        .iter()
+        .find(|b| b.eq_ignore_ascii_case("ancient-temple"))
+    {
+        return found.to_ascii_lowercase();
+    }
+    if let Some(found) = available_biomes.iter().find(|b| {
+        !MINIMAL_BIOME_SLUGS
+            .iter()
+            .any(|m| b.eq_ignore_ascii_case(m))
+    }) {
+        return found.to_ascii_lowercase();
+    }
+    "ancient-temple".to_owned()
+}
+
 /// Allowed care actions for `WorkspaceAction::Care`.
 const VALID_CARE_ACTIONS: &[&str] = &["pet", "feed", "play", "nap", "wake"];
 
@@ -469,34 +501,41 @@ impl CodeBrain {
             };
         }
 
-        // 1. Display mode switches (`fun` | `boring`).
-        if let Some(mode) = match_mode_intent(&lower, &words) {
-            let reply = if mode == "boring" {
-                format!("{buddy_name}: Switching to clean Boring focus mode.")
-            } else {
-                format!("{buddy_name}: Switching to playful Fun mode!")
-            };
-            let quip = react_quip.unwrap_or_else(|| {
-                if mode == "boring" {
-                    "focus mode armed!".to_owned()
+        // 1. Minimal/focus vs. playful/pixel biome switches (unless an explicit biome slug is named).
+        let explicit_biome_named = ctx.available_biomes.iter().any(|biome| {
+            let b_lower = biome.to_ascii_lowercase();
+            let spaced = b_lower.replace('-', " ");
+            lower.contains(&b_lower) || lower.contains(&spaced)
+        });
+        if !explicit_biome_named {
+            if let Some(style) = match_mode_intent(&lower, &words) {
+                let (biome, reply, default_quip, pose) = if style == "minimal" {
+                    let biome = pick_minimal_biome(&ctx.available_biomes);
+                    (
+                        biome.clone(),
+                        format!("{buddy_name}: Switching to clean minimal biome {biome}."),
+                        "minimal focus armed!".to_owned(),
+                        "cozy".to_owned(),
+                    )
                 } else {
-                    "fun mode activated!".to_owned()
-                }
-            });
-            return BuddyAskResult {
-                reply,
-                pose: if mode == "boring" {
-                    "cozy".to_owned()
-                } else {
-                    "excited".to_owned()
-                },
-                quip,
-                action: Some(WorkspaceAction::SetMode {
-                    mode: mode.to_owned(),
-                }),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
+                    let biome = pick_pixel_biome(&ctx.available_biomes);
+                    (
+                        biome.clone(),
+                        format!("{buddy_name}: Switching to playful pixel biome {biome}!"),
+                        "pixel biome activated!".to_owned(),
+                        "excited".to_owned(),
+                    )
+                };
+                let quip = react_quip.unwrap_or(default_quip);
+                return BuddyAskResult {
+                    reply,
+                    pose,
+                    quip,
+                    action: Some(WorkspaceAction::SetBiome { biome }),
+                    brain_used: "code".to_owned(),
+                    latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+                };
+            }
         }
 
         // 2. Buddy selection (`select_buddy`) takes precedence when user explicitly asks to switch buddy.
@@ -948,10 +987,6 @@ impl BuddyBrainRuntime {
         self.local_llm.reload_models_sync();
     }
 
-    pub fn unload_for_boring_mode(&mut self) {
-        self.local_llm.unload_sync("boring mode");
-    }
-
     pub fn set_low_battery_fallback(&mut self, low_battery: bool) {
         self.local_llm.set_low_battery_fallback(low_battery);
     }
@@ -1193,9 +1228,33 @@ pub fn validate_workspace_action(
             valid.then_some(WorkspaceAction::SetBiome { biome: norm })
         }
         WorkspaceAction::SetMode { mode } => {
+            // Translate legacy model-hallucinated `set_mode` fail-closed into an installed biome.
             let norm = mode.trim().to_ascii_lowercase();
-            matches!(norm.as_str(), "fun" | "boring")
-                .then_some(WorkspaceAction::SetMode { mode: norm })
+            match norm.as_str() {
+                "boring" => MINIMAL_BIOME_SLUGS
+                    .iter()
+                    .find_map(|cand| {
+                        available_biomes
+                            .iter()
+                            .find(|b| b.eq_ignore_ascii_case(cand))
+                            .map(|b| b.to_ascii_lowercase())
+                    })
+                    .map(|biome| WorkspaceAction::SetBiome { biome }),
+                "fun" => available_biomes
+                    .iter()
+                    .find(|b| b.eq_ignore_ascii_case("ancient-temple"))
+                    .or_else(|| {
+                        available_biomes.iter().find(|b| {
+                            !MINIMAL_BIOME_SLUGS
+                                .iter()
+                                .any(|m| b.eq_ignore_ascii_case(m))
+                        })
+                    })
+                    .map(|b| WorkspaceAction::SetBiome {
+                        biome: b.to_ascii_lowercase(),
+                    }),
+                _ => None,
+            }
         }
         WorkspaceAction::SelectBuddy { buddy_id } => {
             let norm = buddy_id.trim().to_ascii_lowercase();
@@ -1998,24 +2057,30 @@ fn extract_first_json_object(raw: &str) -> Option<&str> {
 
 fn match_mode_intent(lower: &str, words: &[&str]) -> Option<&'static str> {
     let mentions_mode = words.contains(&"mode")
+        || words.contains(&"theme")
         || lower.contains("distraction")
         || lower.contains("hide buddy")
         || lower.contains("bring buddy")
         || lower.contains("go boring")
-        || lower.contains("go fun");
+        || lower.contains("go fun")
+        || words.iter().any(|w| matches_fuzzy(w, &["minimal"]));
     if !mentions_mode {
         return None;
     }
-    if words.iter().any(|w| matches_fuzzy(w, &["boring", "focus", "quiet", "minimal"]))
+    if words
+        .iter()
+        .any(|w| matches_fuzzy(w, &["boring", "focus", "quiet", "minimal", "clean"]))
         || lower.contains("hide buddy")
         || lower.contains("distraction free")
     {
-        return Some("boring");
+        return Some("minimal");
     }
-    if words.iter().any(|w| matches_fuzzy(w, &["fun", "playful", "pixel"]))
+    if words
+        .iter()
+        .any(|w| matches_fuzzy(w, &["fun", "playful", "pixel"]))
         || lower.contains("bring buddy")
     {
-        return Some("fun");
+        return Some("pixel");
     }
     None
 }

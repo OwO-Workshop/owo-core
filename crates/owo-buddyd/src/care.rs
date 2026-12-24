@@ -5,7 +5,7 @@
 //! - `happiness`: soft floor `40..=100` (never dies, never guilt-trips).
 //! - `energy`: soft floor `30..=100` (recharges during idle/naps).
 //! - `focus_xp`: strictly monotonic (`u64`, never decays).
-//! - All soft-floor decay pauses automatically in Boring mode or while sleeping.
+//! - All soft-floor decay pauses automatically when the visual habitat is inactive or while sleeping.
 
 use serde::{Deserialize, Serialize};
 
@@ -229,17 +229,12 @@ impl TamagotchiStats {
 
     /// Applies time-based gentle decay or nap recharge.
     ///
-    /// - Pauses completely (`0` change) when `paused_or_boring` is `true`.
+    /// - Pauses completely (`0` change) when `paused` is `true`.
     /// - Recharges energy when `sleeping` is `true` (never decays hearts, happiness, or XP).
     /// - Never drops `happiness` below `40` (`0` hearts), never drops `energy` below `30`, and
     ///   NEVER decreases `focus_xp`.
-    pub fn tick_elapsed(
-        &mut self,
-        elapsed_ms: u64,
-        paused_or_boring: bool,
-        sleeping: bool,
-    ) -> CareDelta {
-        if paused_or_boring || elapsed_ms == 0 {
+    pub fn tick_elapsed(&mut self, elapsed_ms: u64, paused: bool, sleeping: bool) -> CareDelta {
+        if paused || elapsed_ms == 0 {
             return CareDelta {
                 delta_happiness: 0,
                 delta_energy: 0,

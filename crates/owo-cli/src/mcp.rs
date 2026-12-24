@@ -547,7 +547,7 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
                     "properties": {
                         "key": {
                             "type": "string",
-                            "description": "Dotted config key (e.g. display.mode)."
+                            "description": "Dotted config key (e.g. display.biome, buddy.enabled)."
                         },
                         "value": {
                             "description": "JSON value matching the key's schema (string, boolean, number, array, object, or null)."

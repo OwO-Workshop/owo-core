@@ -1,4 +1,4 @@
-//! Integration tests for `OwO Buddy.app` Studio UI, Control parity, Boring mode exit, and packaging.
+//! Integration tests for `OwO Buddy.app` Studio UI, Control parity, minimal-biome focus, and packaging.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -11,11 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_buddyd::studio::{
-    effective_display_mode, render_pixel_head_template_rgba, step_studio_sync,
-    BuddyStatusBarPresentation, BuddyStudioLayout, BuddyStudioTab, BuddyStudioViewModel,
-    OwodStudioClient, StudioConnectionState, StudioControlTransport, StudioSyncOutcome,
-    BUDDY_APP_BUNDLE_NAME, DEFAULT_DISPLAY_MODE, STUDIO_POLL_TIMEOUT, WINDOW_LEVEL_FLOATING,
-    WINDOW_LEVEL_NORMAL,
+    render_pixel_head_template_rgba, step_studio_sync, BuddyStatusBarPresentation,
+    BuddyStudioLayout, BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient,
+    StudioConnectionState, StudioControlTransport, StudioSyncOutcome, BUDDY_APP_BUNDLE_NAME,
+    DEFAULT_STUDIO_BIOME, STUDIO_POLL_TIMEOUT, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL,
 };
 use owo_buddyd::{
     run_owod_service_loop, BrainKind, BuddyService, BuddyServiceConfig, CareAction,
@@ -253,14 +252,14 @@ fn studio_control_parity_roundtrip_against_live_owod() -> Result<(), Box<dyn std
     let hub = MicrokernelHub::open(hub_cfg)?;
     let mut server = HubServer::bind(&socket_path, hub)?;
 
-    // Seed display.mode = "fun" before starting BuddyService.
+    // Seed display.biome = "ancient-temple" and buddy.enabled = true before starting BuddyService.
     {
         let mut admin = connect_inspector(&socket_path)?;
         let mut set_map = Map::new();
         set_map.insert(
             "entries".into(),
             json!([
-                { "key": "display.mode", "value": "fun" },
+                { "key": "display.biome", "value": "ancient-temple" },
                 { "key": "buddy.enabled", "value": true }
             ]),
         );
@@ -268,7 +267,7 @@ fn studio_control_parity_roundtrip_against_live_owod() -> Result<(), Box<dyn std
     }
 
     let mut svc_cfg = BuddyServiceConfig::new(buddy_root.clone());
-    svc_cfg.display_mode = "fun".to_owned();
+    svc_cfg.display_biome = "ancient-temple".to_owned();
     svc_cfg.buddy_enabled = true;
     svc_cfg.active_buddy_id = Some("pincer".to_owned());
     let (svc, _) = BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new()))?;
@@ -383,52 +382,29 @@ fn studio_control_parity_roundtrip_against_live_owod() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn headless_and_boring_mode_exit_cleanly() -> Result<(), Box<dyn std::error::Error>> {
-    let tmp = TempDir::new("boring-exit")?;
+fn headless_self_check_and_deleted_display_mode_flag() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("cli-flags")?;
     let daemon_bin = env!("CARGO_BIN_EXE_owo-buddyd");
     let app_bin = env!("CARGO_BIN_EXE_owo-buddy-app");
 
-    // 1. Headless `owo-buddyd` in Boring mode exits 0 with zero files created.
-    let daemon_boring_root = tmp.path().join("daemon-boring");
-    let out = Command::new(daemon_bin)
-        .args([
-            "--display-mode",
-            "boring",
-            "--buddy-root",
-            &daemon_boring_root.to_string_lossy(),
-        ])
+    // 1. Deleted `--display-mode` CLI flag is rejected fail-closed by both binaries.
+    let out_daemon = Command::new(daemon_bin)
+        .args(["--display-mode", "boring"])
         .output()?;
     assert!(
-        out.status.success(),
-        "owo-buddyd boring exit failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !daemon_boring_root.exists(),
-        "clean Boring mode must leave zero disk footprint for owo-buddyd"
+        !out_daemon.status.success(),
+        "owo-buddyd must reject deleted --display-mode flag"
     );
 
-    // 2. Standalone `owo-buddy-app` in Boring mode also exits 0 with zero files created.
-    let app_boring_root = tmp.path().join("app-boring");
-    let out = Command::new(app_bin)
-        .args([
-            "--display-mode",
-            "boring",
-            "--buddy-root",
-            &app_boring_root.to_string_lossy(),
-        ])
+    let out_app = Command::new(app_bin)
+        .args(["--display-mode", "boring"])
         .output()?;
     assert!(
-        out.status.success(),
-        "owo-buddy-app boring exit failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !app_boring_root.exists(),
-        "clean Boring mode must leave zero disk footprint for owo-buddy-app"
+        !out_app.status.success(),
+        "owo-buddy-app must reject deleted --display-mode flag"
     );
 
-    // 3. Headless `owo-buddyd --self-check` still returns valid JSON status.
+    // 2. Headless `owo-buddyd --self-check` returns valid JSON with Wave B2 defaults.
     let self_check_root = tmp.path().join("self-check");
     let out = Command::new(daemon_bin)
         .args([
@@ -444,6 +420,10 @@ fn headless_and_boring_mode_exit_cleanly() -> Result<(), Box<dyn std::error::Err
     );
     let parsed: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(parsed["service_id"], json!("buddy"));
+    assert_eq!(parsed["buddy_enabled"], json!(false));
+    assert_eq!(parsed["display_biome"], json!("slate-dark"));
+    assert!(parsed.get("display_mode").is_none());
+    assert!(parsed.get("boring_exit_requested").is_none());
 
     Ok(())
 }
@@ -543,7 +523,7 @@ fn studio_quit_button_layout_and_disconnected_state_invariants(
         matches!(outcome, StudioSyncOutcome::Disconnected(_)),
         "expected Disconnected outcome on missing socket, got {outcome:?}"
     );
-    assert!(!vm.apply_sync_outcome(outcome));
+    vm.apply_sync_outcome(outcome);
     assert_eq!(vm.connection_state, StudioConnectionState::Disconnected);
     assert!(!vm.snapshot.connected);
     assert!(vm.last_error.is_some());
@@ -555,7 +535,7 @@ fn studio_quit_button_layout_and_disconnected_state_invariants(
     assert!(!vm.header_feedback_text().contains("Synced via owod"));
     assert!(!vm.display_biome_label().contains("clean-studio"));
     assert!(vm.display_biome_label().contains("Disconnected"));
-    assert!(vm.display_mode_label().contains("Disconnected"));
+    assert!(vm.habitat_status_label().contains("Disconnected"));
 
     // Switching tabs while disconnected preserves the error banner instead of clearing it.
     vm.select_tab(BuddyStudioTab::Settings);
@@ -583,7 +563,7 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
     let mut vm = BuddyStudioViewModel::new(buddy_root.to_string_lossy().into_owned());
     assert!(!vm.is_visible, "popover starts closed");
 
-    // 1. Start owod #1 with display.mode = "fun" and BuddyService #1.
+    // 1. Start owod #1 with display.biome = "ancient-temple" and BuddyService #1.
     let hub1 = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
     let mut server1 = HubServer::bind(&socket_path, hub1)?;
     {
@@ -592,8 +572,7 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
         set_map.insert(
             "entries".into(),
             json!([
-                { "key": "display.mode", "value": "fun" },
-                { "key": "display.biome", "value": "pixel-biome" },
+                { "key": "display.biome", "value": "ancient-temple" },
                 { "key": "buddy.enabled", "value": true }
             ]),
         );
@@ -604,7 +583,7 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
     let spawn_service = |sock: &Path, root: &Path, counter: &Arc<AtomicUsize>| {
         counter.fetch_add(1, Ordering::AcqRel);
         let mut svc_cfg = BuddyServiceConfig::new(root.to_path_buf());
-        svc_cfg.display_mode = "fun".to_owned();
+        svc_cfg.display_biome = "ancient-temple".to_owned();
         svc_cfg.buddy_enabled = true;
         svc_cfg.active_buddy_id = Some("pincer".to_owned());
         let (svc, _) = match BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new())) {
@@ -638,11 +617,11 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
         "expected Connected on initial owod, got {outcome1:?}"
     );
     assert_eq!(spawn_count.load(Ordering::Acquire), 1);
-    assert!(!vm.apply_sync_outcome(outcome1));
+    vm.apply_sync_outcome(outcome1);
     assert_eq!(vm.connection_state, StudioConnectionState::Connected);
     // Menu-bar tooltip reflects live Buddy state even while popover remains closed (`!vm.is_visible`).
     assert!(vm.status_bar_presentation().tooltip().contains("Pincer"));
-    assert!(vm.display_biome_label().contains("pixel-biome"));
+    assert!(vm.display_biome_label().contains("ancient-temple"));
 
     // 2. Stop owod #1 + BuddyService #1 -> sync reports Disconnected and surfaces error.
     if let Some((stop, handle)) = worker1.take() {
@@ -660,7 +639,7 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
         matches!(outcome_down, StudioSyncOutcome::Disconnected(_)),
         "expected Disconnected after owod stop, got {outcome_down:?}"
     );
-    assert!(!vm.apply_sync_outcome(outcome_down));
+    vm.apply_sync_outcome(outcome_down);
     assert_eq!(vm.connection_state, StudioConnectionState::Disconnected);
     assert_eq!(
         vm.status_bar_presentation().tooltip(),
@@ -689,7 +668,7 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
         "expected clean reconnect after owod restart, got {outcome2:?}"
     );
     assert_eq!(spawn_count.load(Ordering::Acquire), 2);
-    assert!(!vm.apply_sync_outcome(outcome2));
+    vm.apply_sync_outcome(outcome2);
     assert_eq!(vm.connection_state, StudioConnectionState::Connected);
     assert!(vm.last_error.is_none());
     assert!(vm.status_bar_presentation().tooltip().contains("Pincer"));
@@ -703,71 +682,64 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
 }
 
 #[test]
-fn studio_unset_display_mode_matches_schema_default_boring_and_exits(
+fn studio_stays_online_on_minimal_biome_and_default_config(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(DEFAULT_DISPLAY_MODE, "boring");
-    assert_eq!(effective_display_mode(None), "boring");
-    assert_eq!(effective_display_mode(Some("fun")), "fun");
-    assert_eq!(effective_display_mode(Some("boring")), "boring");
+    assert_eq!(DEFAULT_STUDIO_BIOME, "slate-dark");
 
-    let tmp = TempDir::new("unset-mode")?;
+    let tmp = TempDir::new("minimal-online")?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
     let hub_root = tmp.path().join("hub");
     fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    write_test_buddy_pack(&buddy_root, "pincer", "Pincer")?;
     let socket_path = tmp.path().join("owod.sock");
 
-    // Start fresh owod with NO `display.mode` persisted in config_kv.
+    // Start fresh owod with default minimal clean biome (`slate-dark`, `buddy.enabled = false`).
     let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
     let mut server = HubServer::bind(&socket_path, hub)?;
 
     let transport = OwodStudioClient::with_timeout(socket_path.clone(), Duration::from_secs(2));
-    assert_eq!(
-        transport.read_display_mode()?,
-        None,
-        "fresh owod has no persisted display.mode row"
-    );
-
-    let mut spawned = false;
+    let mut worker: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
     let outcome = step_studio_sync(&transport, || {
-        spawned = true;
+        let svc_cfg = BuddyServiceConfig::new(buddy_root.clone());
+        let Ok((svc, _)) = BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new())) else {
+            return false;
+        };
+        let shared = Arc::new(Mutex::new(svc));
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = socket_path.clone();
+        let st = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let _ = run_owod_service_loop(&s, shared, st);
+        });
+        let probe = OwodStudioClient::with_timeout(socket_path.clone(), Duration::from_secs(2));
+        for _ in 0..80 {
+            if probe.is_buddy_registered().unwrap_or(false) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        worker = Some((stop, handle));
         true
     });
-    assert_eq!(
-        outcome,
-        StudioSyncOutcome::BoringExit,
-        "unset display.mode must resolve to schema default 'boring' and trigger BoringExit"
-    );
     assert!(
-        !spawned,
-        "unset display.mode (boring) must not spawn embedded BuddyService"
+        matches!(outcome, StudioSyncOutcome::Connected(_)),
+        "Studio must stay online in minimal clean biome (slate-dark), got {outcome:?}"
     );
 
     let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".to_owned());
-    assert!(vm.apply_sync_outcome(outcome));
-    assert!(vm.quit_requested);
+    vm.apply_sync_outcome(outcome);
+    assert!(!vm.quit_requested);
+    assert_eq!(vm.connection_state, StudioConnectionState::Connected);
+    assert_eq!(vm.snapshot.display_biome, "slate-dark");
+    assert!(!vm.snapshot.buddy_enabled);
+    assert!(vm.habitat_status_label().contains("Hidden (slate-dark)"));
+    assert!(vm.habitat_status_label().contains("Helper: code"));
 
-    // Real `owo-buddy-app` binary against live owod with unset display.mode self-exits 0
-    // with zero disk footprint.
-    let app_bin = env!("CARGO_BIN_EXE_owo-buddy-app");
-    let unused_root = tmp.path().join("unused-buddy-root");
-    let out = Command::new(app_bin)
-        .args([
-            "--socket",
-            &socket_path.to_string_lossy(),
-            "--buddy-root",
-            &unused_root.to_string_lossy(),
-        ])
-        .output()?;
-    assert!(
-        out.status.success(),
-        "owo-buddy-app should self-exit cleanly on unset (default boring) display.mode: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !unused_root.exists(),
-        "unset (default boring) display.mode must leave zero disk footprint"
-    );
-
+    if let Some((stop, handle)) = worker.take() {
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+    }
     server.stop();
     Ok(())
 }
@@ -789,7 +761,7 @@ fn studio_poll_timeout_is_bounded_on_hung_socket() -> Result<(), Box<dyn std::er
 
     let client = OwodStudioClient::with_timeout(sock_path, Duration::from_millis(200));
     let started = Instant::now();
-    let res = client.read_display_mode();
+    let res = client.is_buddy_registered();
     let elapsed = started.elapsed();
 
     assert!(res.is_err(), "expected timeout error on hung socket");
@@ -803,7 +775,7 @@ fn studio_poll_timeout_is_bounded_on_hung_socket() -> Result<(), Box<dyn std::er
 }
 
 #[test]
-fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_boring(
+fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use owo_buddyd::{
         BuddyStudioPalette, FleetHealthSummary, filter_studio_biome_packs,
@@ -828,13 +800,23 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
         "default snapshot must not fabricate clean-studio/pixel-biome entries"
     );
 
-    // 2. Live biome palette varies dynamically across biomes.
+    // 2. Live biome palette varies dynamically across pixel AND minimal clean biomes.
     let temple = BuddyStudioPalette::for_biome("ancient-temple");
     let space = BuddyStudioPalette::for_biome("space");
     let sakura = BuddyStudioPalette::for_biome("sakura-shrine");
+    let slate = BuddyStudioPalette::for_biome("slate-dark");
+    let graphite = BuddyStudioPalette::for_biome("graphite");
+    let paper = BuddyStudioPalette::for_biome("paper-light");
+    let nord = BuddyStudioPalette::for_biome("nord-clean");
     assert_ne!(temple.accent, space.accent);
     assert_ne!(space.accent, sakura.accent);
     assert_ne!(temple.root_bg, space.root_bg);
+    assert_eq!(slate.biome_label, "SLATE DARK");
+    assert_eq!(graphite.biome_label, "GRAPHITE");
+    assert_eq!(paper.biome_label, "PAPER LIGHT");
+    assert_eq!(nord.biome_label, "NORD CLEAN");
+    assert_ne!(slate.root_bg, paper.root_bg);
+    assert_ne!(slate.accent, nord.accent);
 
     // 3. 1-click menu-bar toggle predicate: unfocused panel opens/activates on click 1 instead of closing.
     assert!(!should_close_on_status_click(false, false, false, false));
@@ -903,27 +885,59 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
     assert!(badge.contains("1 version skew"), "badge={badge}");
     assert!(badge.contains("2 perm action"), "badge={badge}");
 
-    // 5. Buddy tab biome badge + symmetric Switch to Boring (0 MB) via owod config.set.
-    let tmp = TempDir::new("switch-boring")?;
+    // 5. Buddy tab biome badge + Minimal Clean Focus (`display.biome=slate-dark` + `buddy.enabled=false`)
+    //    via owod config.set WITHOUT quitting Studio or the Helper daemon.
+    let tmp = TempDir::new("minimal-focus")?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
     let hub_root = tmp.path().join("hub");
     fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    write_test_buddy_pack(&buddy_root, "pincer", "Pincer")?;
     let socket_path = tmp.path().join("owod.sock");
     let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
     let mut server = HubServer::bind(&socket_path, hub)?;
 
+    let mut svc_cfg = BuddyServiceConfig::new(buddy_root);
+    svc_cfg.display_biome = "space".to_owned();
+    svc_cfg.buddy_enabled = true;
+    let (svc, _) = BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new()))?;
+    let shared_svc = Arc::new(Mutex::new(svc));
+    let stop_svc = Arc::new(AtomicBool::new(false));
+    let svc_handle = {
+        let sock = socket_path.clone();
+        let s = Arc::clone(&shared_svc);
+        let st = Arc::clone(&stop_svc);
+        thread::spawn(move || run_owod_service_loop(&sock, s, st))
+    };
+
     let transport = OwodStudioClient::with_timeout(socket_path.clone(), Duration::from_secs(2));
-    transport.set_config("display.mode", Value::String("fun".to_owned()))?;
+    for _ in 0..80 {
+        if transport.is_buddy_registered().unwrap_or(false) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    transport.set_config("display.biome", Value::String("space".to_owned()))?;
+    transport.set_config("buddy.enabled", Value::Bool(true))?;
     let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".to_owned());
     vm.connection_state = StudioConnectionState::Connected;
     vm.snapshot.display_biome = "space".to_owned();
+    vm.snapshot.buddy_enabled = true;
     vm.snapshot.available_biomes = vec!["ancient-temple".to_owned(), "space".to_owned()];
     assert!(vm.display_biome_badge_text().contains("SPACE"));
     assert!(vm.display_biome_badge_text().contains("space"));
 
-    vm.switch_to_boring(&transport)?;
-    assert!(vm.quit_requested);
-    assert_eq!(transport.read_display_mode()?.as_deref(), Some("boring"));
+    vm.set_minimal_focus_mode(&transport)?;
+    assert!(
+        !vm.quit_requested,
+        "minimal clean focus must keep Studio UI & Helper online"
+    );
+    assert_eq!(vm.snapshot.display_biome, "slate-dark");
+    assert!(!vm.snapshot.buddy_enabled);
+    let mut inspector = connect_inspector(&socket_path)?;
+    let cfg_after = inspector.call("config.get", Map::new())?;
+    assert_eq!(cfg_after["config"]["display.biome"], json!("slate-dark"));
+    assert_eq!(cfg_after["config"]["buddy.enabled"], json!(false));
 
     // 6. Ticket #393: Buddy Studio uses 3 biome-styled hearts with zero Happiness/Energy/Focus XP.
     let status_line = vm.buddy_status_line();
@@ -938,6 +952,8 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
     assert_eq!((ew, eh), (18, 16));
     assert_ne!(filled_rgba, empty_rgba);
 
+    stop_svc.store(true, Ordering::Release);
+    let _ = svc_handle.join();
     server.stop();
     Ok(())
 }

@@ -615,7 +615,7 @@ fn mcp_approval_flow_single_use_replay_forged_bidi_and_no_auto_retry() -> TestRe
 
     // 5. Same flow for `owo_config_set`: unapproved -> APPROVAL_REQUIRED -> allow -> replay rejected.
     let cfg_req = json!({
-        "entries": [{ "key": "display.mode", "value": "boring" }]
+        "entries": [{ "key": "display.biome", "value": "slate-dark" }]
     });
     let cfg1 = mcp
         .handle_json_rpc(&json!({
@@ -768,7 +768,7 @@ fn cli_approval_token_flow_on_dynamic_service_call_and_config_set() -> TestResul
         assert!(parse_config_set_options(&[
             "--approval-token".into(),
             bad.into(),
-            "display.mode=boring".into()
+            "display.biome=slate-dark".into()
         ])
         .is_err());
     }
@@ -865,9 +865,10 @@ fn cli_approval_token_flow_on_dynamic_service_call_and_config_set() -> TestResul
 
     // 4. `owo config set --approval-token <apr_id>` flow.
     out.clear();
-    let cfg_err = execute_config_cmd(&mut cli, "set", &["display.mode=boring".into()], &mut out)
-        .err()
-        .ok_or("expected config APPROVAL_REQUIRED")?;
+    let cfg_err =
+        execute_config_cmd(&mut cli, "set", &["display.biome=slate-dark".into()], &mut out)
+            .err()
+            .ok_or("expected config APPROVAL_REQUIRED")?;
     let cfg_apr = match cfg_err {
         RpcError::Ctl(CtlError::Remote(remote)) => {
             assert_eq!(remote.code, ErrorCode::ApprovalRequired);
@@ -883,7 +884,7 @@ fn cli_approval_token_flow_on_dynamic_service_call_and_config_set() -> TestResul
         &[
             "--approval-token".into(),
             cfg_apr.clone(),
-            "display.mode=boring".into(),
+            "display.biome=slate-dark".into(),
         ],
         &mut out,
     )?;
@@ -899,7 +900,7 @@ fn cli_approval_token_flow_on_dynamic_service_call_and_config_set() -> TestResul
         "set",
         &[
             format!("--approval-token={cfg_apr}"),
-            "display.mode=fun".into(),
+            "buddy.enabled=true".into(),
         ],
         &mut out,
     );

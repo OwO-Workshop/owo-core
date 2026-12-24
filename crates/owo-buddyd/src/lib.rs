@@ -12,7 +12,8 @@
 //!   (`40..=100`, `30..=100`, monotonic `focus_xp`), and `MiniGame` trait (`crabby-jump`)
 //! - Opt-in `AudioCmd` (fail-closed hard-mute on `OwO Speak` `Listening`) & `hw.display_active`-gated
 //!   hardware display pushes (`0%` HW CPU when inactive)
-//! - Boring-mode WAL checkpoint + clean zero-footprint exit
+//! - Always-available Helper brain (`buddy.ask`, lazy `0 MB` GGUF) across all biomes
+//! - Clean daemon shutdown WAL checkpoint + resource release
 
 pub mod audio;
 pub mod brain;
@@ -78,15 +79,14 @@ pub use service::{
     FALLBACK_BUDDY_ID, MAX_SHM_STREAMS, MiniGameStateProjection, PackIndexSummary,
     STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX, build_ability_manifest,
     run_owod_service_loop, run_owod_service_loop_with_stop, run_owod_service_loop_with_wake,
-    should_self_exit,
 };
 pub use studio::{
     BUDDY_APP_BUNDLE_NAME, BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout,
     BuddyStudioPalette, BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel,
-    DEFAULT_DISPLAY_MODE, DEFAULT_STUDIO_BIOME, FleetHealthSummary, GearPackItem, OwodStudioClient,
+    DEFAULT_STUDIO_BIOME, FleetHealthSummary, GearPackItem, OwodStudioClient,
     STUDIO_POLL_TIMEOUT, StudioConnectionState, StudioControlTransport, StudioRect,
     StudioSyncOutcome, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL, display_buddy_root,
-    effective_display_mode, filter_studio_biome_packs, render_pixel_head_template_rgba,
+    filter_studio_biome_packs, render_pixel_head_template_rgba,
     should_close_on_status_click, step_studio_sync, summarize_fleet_health,
 };
 pub use watcher::{

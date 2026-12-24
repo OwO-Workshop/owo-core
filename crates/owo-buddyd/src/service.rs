@@ -1,6 +1,6 @@
 //! Core `owo-buddyd` (`service_id = "buddy"`) service orchestrator, `AbilityManifest`,
 //! `< 4 KiB` bounded `StateTable` projections, `stream.open` `shm` mini-game frame streaming,
-//! Boring-mode zero-footprint WAL checkpoint exit, and outbound-only `owod.sock` runner.
+//! clean shutdown WAL checkpoint, and outbound-only `owod.sock` runner.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
@@ -89,17 +89,10 @@ const MINIGAME_GAME_OVER_HOLD_MS: u64 = 3_000;
 /// Maximum accepted `buddy.ask` prompt length in Unicode scalar characters.
 const MAX_ASK_PROMPT_CHARS: usize = 1_000;
 
-/// Pure display-only gate: `owo-buddyd` self-exits cleanly to `0 MB` RAM in Boring mode.
-#[must_use]
-pub fn should_self_exit(display_mode: &str) -> bool {
-    display_mode == "boring"
-}
-
 /// Reason why the live `owo-buddyd` daemon loop exited cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonExitReason {
-    BoringMode,
     HubDraining,
     ShutdownSignal,
     HubDisconnected,
@@ -109,6 +102,9 @@ pub enum DaemonExitReason {
 #[derive(Debug, Clone)]
 pub struct BuddyServiceConfig {
     pub buddy_root: PathBuf,
+    /// Deprecated compatibility field retained until Wave B3 removes remaining test assignments;
+    /// ignored by `BuddyService`.
+    #[doc(hidden)]
     pub display_mode: String,
     pub buddy_enabled: bool,
     pub display_audio: bool,
@@ -125,10 +121,10 @@ impl BuddyServiceConfig {
         let pid = i32::try_from(std::process::id()).unwrap_or(1).max(1);
         Self {
             buddy_root,
-            display_mode: "fun".to_owned(),
-            buddy_enabled: true,
+            display_mode: String::new(),
+            buddy_enabled: false,
             display_audio: false,
-            display_biome: "clean-studio".to_owned(),
+            display_biome: "slate-dark".to_owned(),
             initial_brain: BrainKind::Code,
             active_buddy_id: None,
             owner_pid: pid,
@@ -142,7 +138,6 @@ impl BuddyServiceConfig {
 pub struct AmbientBuddyState {
     pub pack_rev: u64,
     pub index_blake3: String,
-    pub display_mode: String,
     pub display_biome: String,
     pub buddy_enabled: bool,
     pub active_buddy_id: String,
@@ -204,8 +199,6 @@ pub struct MiniGameStateProjection {
 pub struct BuddyStatusResult {
     pub service_id: String,
     pub version: String,
-    pub display_mode: String,
-    pub boring_exit_requested: bool,
     pub buddy_enabled: bool,
     pub display_biome: String,
     pub active_buddy_id: String,
@@ -234,7 +227,6 @@ pub struct BuddyEffects {
     pub pack_updated: bool,
     pub audio_cmds: Vec<AudioCmd>,
     pub hw_calls: Vec<OutboundHwCall>,
-    pub boring_exit: bool,
     pub hub_draining: bool,
     pub refresh_config: bool,
 }
@@ -327,7 +319,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "config_sync",
-                "Apply display.mode, display.biome, buddy.enabled, buddy.brain, or display.audio config updates.",
+                "Apply display.biome, buddy.enabled, buddy.brain, or display.audio config updates.",
                 RiskTier::Write,
                 true,
             ),
@@ -418,10 +410,8 @@ pub struct BuddyService {
     audio: AudioController,
     hw: HwDisplayPusher,
     cached_sheet: Option<CachedBuddySheet>,
-    display_mode: String,
     display_biome: String,
     buddy_enabled: bool,
-    boring_exit_requested: bool,
     active_buddy_id: String,
     active_buddy_label: String,
     equipped_gear: BTreeMap<String, String>,
@@ -467,13 +457,7 @@ impl BuddyService {
         let watcher =
             PackWatcher::with_source(config.buddy_root.clone(), Arc::clone(&clock), source)?;
 
-        let mut audio = AudioController::default();
-        let _ = audio.set_display_audio_enabled(config.display_audio);
-
-        let boring_exit_requested = should_self_exit(&config.display_mode);
-        if boring_exit_requested {
-            let _ = audio.dispose();
-        }
+        let audio = AudioController::default();
 
         let persisted_active = match config.active_buddy_id {
             Some(id) => id,
@@ -485,19 +469,12 @@ impl BuddyService {
         };
 
         let models_dir = config.buddy_root.join(MODELS_SUBDIR);
-        let activate_llm = !boring_exit_requested
-            && config.buddy_enabled
-            && config.initial_brain == BrainKind::LocalLlm;
-        let mut brain = BuddyBrainRuntime::new_with_models_dir_active(
+        let activate_llm = config.initial_brain == BrainKind::LocalLlm;
+        let brain = BuddyBrainRuntime::new_with_models_dir_active(
             config.initial_brain,
             models_dir,
             activate_llm,
         );
-        if boring_exit_requested {
-            brain.unload_for_boring_mode();
-        } else if !config.buddy_enabled {
-            brain.unload_with_reason("buddy disabled");
-        }
         let initial_llm = brain.llm_status();
         let last_observed_llm_state = (
             initial_llm.model_loaded,
@@ -514,10 +491,8 @@ impl BuddyService {
             audio,
             hw: HwDisplayPusher::default(),
             cached_sheet: None,
-            display_mode: config.display_mode,
             display_biome: config.display_biome,
             buddy_enabled: config.buddy_enabled,
-            boring_exit_requested,
             active_buddy_id: persisted_active,
             active_buddy_label: "OwO Bot".to_owned(),
             equipped_gear: BTreeMap::new(),
@@ -549,6 +524,9 @@ impl BuddyService {
         };
 
         svc.sync_from_pack_snapshot(now_ms)?;
+        let _ = svc
+            .audio
+            .set_display_audio_enabled_gated(config.display_audio, svc.habitat_active());
         svc.load_or_init_profile()?;
         Ok(svc)
     }
@@ -582,9 +560,22 @@ impl BuddyService {
         self.watcher.snapshot()
     }
 
+    /// Returns `true` when the active biome permits the visual Buddy habitat diorama.
     #[must_use]
-    pub const fn boring_exit_requested(&self) -> bool {
-        self.boring_exit_requested
+    pub fn active_biome_shows_habitat(&self) -> bool {
+        if let Some(biome) = self.watcher.snapshot().biomes.get(&self.display_biome) {
+            return biome.effective_show_habitat();
+        }
+        !matches!(
+            self.display_biome.as_str(),
+            "slate-dark" | "graphite" | "paper-light" | "nord-clean"
+        )
+    }
+
+    /// Returns `true` iff both `buddy.enabled` is `true` and the active biome shows the habitat.
+    #[must_use]
+    pub fn habitat_active(&self) -> bool {
+        self.buddy_enabled && self.active_biome_shows_habitat()
     }
 
     #[must_use]
@@ -600,23 +591,14 @@ impl BuddyService {
 
     /// Synchronously loads local LLM weights if `LocalLlm` is active (used by `--self-check`).
     pub fn reload_llm_models_sync(&mut self) {
-        if !self.boring_exit_requested
-            && self.buddy_enabled
-            && self.brain.kind() == BrainKind::LocalLlm
-        {
+        if self.brain.kind() == BrainKind::LocalLlm {
             self.brain.reload_models_sync();
         }
     }
 
     fn sync_llm_worker(&mut self) {
-        if self.boring_exit_requested {
-            self.brain.unload_for_boring_mode();
-        } else if !self.buddy_enabled {
-            self.brain.unload_with_reason("buddy disabled");
-        } else {
-            self.brain
-                .set_active(self.brain.kind() == BrainKind::LocalLlm);
-        }
+        self.brain
+            .set_active(self.brain.kind() == BrainKind::LocalLlm);
     }
 
     /// Sets an explicit low-battery fallback flag on the active `LocalLlm` worker.
@@ -681,7 +663,7 @@ impl BuddyService {
         self.hw.set_display_active(active);
         self.audio.set_hw_overlay_muted(overlay_audio_muted);
         effects.state_dirty = true;
-        if active && self.buddy_enabled && !self.boring_exit_requested {
+        if active && self.habitat_active() {
             let tier = if self.active_minigame.is_some() {
                 HW_TIER_INTERACTIVE
             } else {
@@ -767,13 +749,10 @@ impl BuddyService {
     }
 
     /// Cleanly checkpoints `buddy.db` WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), closes the DB,
-    /// disposes audio, and releases any HW lease so the process exits cleanly (`0 MB` RAM).
-    pub fn shutdown_for_boring_mode(&mut self) -> Result<(bool, BuddyEffects), BuddyError> {
-        let mut effects = BuddyEffects {
-            boring_exit: true,
-            ..BuddyEffects::default()
-        };
-        self.brain.unload_for_boring_mode();
+    /// unloads `LocalLlm`, disposes audio, and releases any HW lease on daemon shutdown.
+    pub fn shutdown_cleanly(&mut self) -> Result<(bool, BuddyEffects), BuddyError> {
+        let mut effects = BuddyEffects::default();
+        self.brain.unload_with_reason("daemon shutdown");
         effects.audio_cmds.extend(self.audio.dispose());
         if let Some(rel) = self.hw.plan_lease_release() {
             effects.hw_calls.push(rel);
@@ -791,21 +770,48 @@ impl BuddyService {
         Ok((checkpointed, effects))
     }
 
+    fn apply_habitat_transition(&mut self, was_active: bool, effects: &mut BuddyEffects) {
+        let is_active = self.habitat_active();
+        if was_active && !is_active {
+            if let Some(rel) = self.hw.plan_lease_release() {
+                effects.hw_calls.push(rel);
+            }
+            effects.audio_cmds.extend(self.audio.set_habitat_active(false));
+            self.transient_pose_until_ms = None;
+            self.active_minigame = None;
+            self.minigame_game_over_until_ms = None;
+            self.minigame_score_recorded = false;
+            effects.state_dirty = true;
+        } else if !was_active && is_active {
+            effects.audio_cmds.extend(self.audio.set_habitat_active(true));
+            self.last_care_tick_ms = self.clock.now_ms();
+            if self.hw.hw_display_active() && !self.hw.has_active_lease() {
+                let now_ms = self.clock.now_ms();
+                if let Some(call) = self.hw.plan_lease_acquire(
+                    HW_TIER_AMBIENT,
+                    self.owner_pid,
+                    self.owner_pidversion,
+                    now_ms,
+                ) {
+                    effects.hw_calls.push(call);
+                }
+            }
+            effects.state_dirty = true;
+        }
+    }
+
     /// Advances periodic daemon timers (sole FSEvents `80 ms + 120 ms` debounce, prop `auto_next`,
     /// soft-floor Tamagotchi decay/recharge, HW lease TTL renewal, and 30 Hz mini-game ticks).
     pub fn tick(&mut self) -> Result<BuddyEffects, BuddyError> {
         let mut effects = BuddyEffects::default();
-        if self.boring_exit_requested {
-            effects.boring_exit = true;
-            return Ok(effects);
-        }
-
         let now_ms = self.clock.now_ms();
         let mut ambient_visual_dirty = false;
 
         // 1. Sole FSEvents watcher debounced scan (packs + `~/.owo/buddy/models/`).
         if self.watcher.poll()?.is_some() {
+            let was_habitat_active = self.habitat_active();
             self.sync_from_pack_snapshot(now_ms)?;
+            self.apply_habitat_transition(was_habitat_active, &mut effects);
             effects.pack_updated = true;
             effects.state_dirty = true;
             ambient_visual_dirty = true;
@@ -873,9 +879,9 @@ impl BuddyService {
         }
 
         // 3. Soft-floor Tamagotchi decay (5m awake) / nap recharge (30s sleeping).
-        // Paused/disabled resets the watermark so paused time never bursts on resume.
-        let paused_or_boring = !self.buddy_enabled || self.boring_exit_requested;
-        if paused_or_boring {
+        // Inactive habitat resets the watermark so paused time never bursts on resume.
+        let paused = !self.habitat_active();
+        if paused {
             self.last_care_tick_ms = now_ms;
         } else {
             let interval = if self.sleeping {
@@ -900,8 +906,8 @@ impl BuddyService {
             }
         }
 
-        // 4. Acquire or renew HW lease (guarded against in-flight bursts) when display is active.
-        if self.hw.hw_display_active() && self.buddy_enabled && !self.boring_exit_requested {
+        // 4. Acquire or renew HW lease (guarded against in-flight bursts) when habitat + display are active.
+        if self.hw.hw_display_active() && self.habitat_active() {
             let desired_tier = if self.active_minigame.is_some() {
                 HW_TIER_INTERACTIVE
             } else {
@@ -950,10 +956,9 @@ impl BuddyService {
             }
         }
 
-        // 6. Live ~3 Hz ambient AMOLED animation loop while Tier 1 is active.
+        // 6. Live ~3 Hz ambient AMOLED animation loop while habitat + Tier 1 are active.
         if self.hw.hw_display_active()
-            && self.buddy_enabled
-            && !self.boring_exit_requested
+            && self.habitat_active()
             && self.active_minigame.is_none()
             && self.hw.active_tier() == Some(HW_TIER_AMBIENT)
         {
@@ -1007,7 +1012,7 @@ impl BuddyService {
             clamp_min(16);
         } else if self.watcher.debounce_pending() {
             clamp_min(20);
-        } else if self.hw.hw_display_active()
+        } else if (self.habitat_active() && self.hw.hw_display_active())
             || self.transient_pose_until_ms.is_some()
             || self.minigame_game_over_until_ms.is_some()
             || self.brain.has_pending_ambient()
@@ -1022,13 +1027,13 @@ impl BuddyService {
     }
 
     /// Evaluates an observed log event through [`BuddyBrainRuntime`] (enforcing self-log
-    /// suppression, `reaction_depth == 0`, `_ => None` wildcard, and `buddy.enabled` gating).
+    /// suppression, `reaction_depth == 0`, `_ => None` wildcard, and `habitat_active()` gating).
     pub fn observe_log_event(
         &mut self,
         event: &BrainEvent,
     ) -> Result<(Option<BuddyReaction>, BuddyEffects), BuddyError> {
         let mut effects = BuddyEffects::default();
-        if !self.buddy_enabled || self.boring_exit_requested {
+        if !self.habitat_active() {
             return Ok((None, effects));
         }
         let now_ms = self.clock.now_ms();
@@ -1130,7 +1135,6 @@ impl BuddyService {
         AmbientBuddyState {
             pack_rev: snap.pack_rev,
             index_blake3: snap.index_blake3.clone(),
-            display_mode: self.display_mode.clone(),
             display_biome: self.display_biome.chars().take(64).collect(),
             buddy_enabled: self.buddy_enabled,
             active_buddy_id: self.active_buddy_id.clone(),
@@ -1252,8 +1256,6 @@ impl BuddyService {
         BuddyStatusResult {
             service_id: BUDDY_SERVICE_ID.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            display_mode: self.display_mode.clone(),
-            boring_exit_requested: self.boring_exit_requested,
             buddy_enabled: self.buddy_enabled,
             display_biome: self.display_biome.clone(),
             active_buddy_id: self.active_buddy_id.clone(),
@@ -1640,28 +1642,38 @@ impl BuddyService {
             self.brain
                 .ask(trimmed, workspace_context, &available_biomes, &available_buddies);
 
-        let now_ms = self.clock.now_ms();
-        self.pose.clone_from(&ask_res.pose);
-        let target_anim = match ask_res.pose.as_str() {
-            "snoozing" => "snoozing",
-            "alarmed" => "alarmed",
-            "working" | "thinking" => "typing",
-            _ => "waving",
-        };
-        self.animation = self.resolve_animation_slug(target_anim);
-        self.quip = Some(ask_res.quip.clone());
-        self.quip_shown_at_ms = Some(now_ms);
-        self.marker = None;
-        self.ambient_frame_idx = 0;
-        self.last_ambient_draw_ms = now_ms;
-        self.transient_pose_until_ms = Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
-
-        let mut effects = BuddyEffects {
-            state_dirty: true,
-            ..BuddyEffects::default()
-        };
-        if self.active_minigame.is_none() {
-            self.ensure_ambient_lease_and_push(&mut effects)?;
+        let mut effects = BuddyEffects::default();
+        if self.habitat_active() {
+            let now_ms = self.clock.now_ms();
+            self.pose.clone_from(&ask_res.pose);
+            let target_anim = match ask_res.pose.as_str() {
+                "snoozing" => "snoozing",
+                "alarmed" => "alarmed",
+                "working" | "thinking" => "typing",
+                _ => "waving",
+            };
+            self.animation = self.resolve_animation_slug(target_anim);
+            self.quip = Some(ask_res.quip.clone());
+            self.quip_shown_at_ms = Some(now_ms);
+            self.marker = None;
+            self.ambient_frame_idx = 0;
+            self.last_ambient_draw_ms = now_ms;
+            self.transient_pose_until_ms = Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
+            effects.state_dirty = true;
+            if self.active_minigame.is_none() {
+                self.ensure_ambient_lease_and_push(&mut effects)?;
+            }
+        } else {
+            let llm_snap = self.brain.llm_status();
+            let observed = (
+                llm_snap.model_loaded,
+                llm_snap.inference_device,
+                llm_snap.fallback_reason,
+            );
+            if observed != self.last_observed_llm_state {
+                self.last_observed_llm_state = observed;
+                effects.state_dirty = true;
+            }
         }
 
         Ok(BuddyActionOutcome {
@@ -1679,8 +1691,7 @@ impl BuddyService {
             .and_then(Value::as_str)
             .ok_or_else(|| BuddyError::InvalidParams("missing string 'brain'".into()))?;
         let kind = BrainKind::parse(raw)?;
-        let allow_active = !self.boring_exit_requested && self.buddy_enabled;
-        self.brain.set_kind_if_active(kind, allow_active);
+        self.brain.set_kind_if_active(kind, true);
         self.sync_llm_worker();
         if let Some(ref db) = self.db {
             db.kv_set("buddy.brain", &Value::String(kind.as_str().to_owned()))?;
@@ -2089,8 +2100,15 @@ impl BuddyService {
         let now_ms = self.clock.now_ms();
         let bumped = self.watcher.force_rescan()?;
         let models_changed = self.watcher.take_models_changed();
+        let mut effects = BuddyEffects {
+            state_dirty: bumped.is_some() || models_changed,
+            pack_updated: bumped.is_some(),
+            ..BuddyEffects::default()
+        };
         if bumped.is_some() {
+            let was_habitat_active = self.habitat_active();
             self.sync_from_pack_snapshot(now_ms)?;
+            self.apply_habitat_transition(was_habitat_active, &mut effects);
         }
         if models_changed || self.brain.kind() == BrainKind::LocalLlm {
             self.brain.reload_models_sync();
@@ -2098,11 +2116,7 @@ impl BuddyService {
         let summary = self.pack_index_summary();
         Ok(BuddyActionOutcome {
             result: to_json_map(&summary)?,
-            effects: BuddyEffects {
-                state_dirty: bumped.is_some() || models_changed,
-                pack_updated: bumped.is_some(),
-                ..BuddyEffects::default()
-            },
+            effects,
         })
     }
 
@@ -2113,18 +2127,14 @@ impl BuddyService {
         let effects = self.apply_config_map(args)?;
         let mut result = Map::new();
         result.insert(
-            "display_mode".into(),
-            Value::String(self.display_mode.clone()),
-        );
-        result.insert(
-            "boring_exit_requested".into(),
-            Value::Bool(self.boring_exit_requested),
-        );
-        result.insert(
             "brain".into(),
             Value::String(self.brain.kind().as_str().to_owned()),
         );
         result.insert("buddy_enabled".into(), Value::Bool(self.buddy_enabled));
+        result.insert(
+            "habitat_active".into(),
+            Value::Bool(self.habitat_active()),
+        );
         result.insert(
             "display_audio".into(),
             Value::Bool(self.audio.status().display_audio_enabled),
@@ -2159,42 +2169,19 @@ impl BuddyService {
         Ok(BuddyActionOutcome { result, effects })
     }
 
-    /// Applies generic `config_kv` keys (`display.mode`, `display.biome`, `buddy.enabled`,
-    /// `buddy.brain`, `display.audio`, `buddy.active` / `buddy.species`).
+    /// Applies generic `config_kv` keys (`display.biome`, `buddy.enabled`, `buddy.brain`,
+    /// `display.audio`, `buddy.active` / `buddy.species`); legacy `display.mode` keys are ignored.
     pub fn apply_config_map(
         &mut self,
         cfg: &Map<String, Value>,
     ) -> Result<BuddyEffects, BuddyError> {
         let mut effects = BuddyEffects::default();
-        let mut mode_changed = false;
+        let was_habitat_active = self.habitat_active();
         let mut biome_changed = false;
         let mut enabled_changed = false;
         let mut brain_changed = false;
         let mut buddy_changed = false;
 
-        if let Some(mode) = cfg.get("display.mode").and_then(Value::as_str) {
-            if !matches!(mode, "fun" | "boring") {
-                return Err(BuddyError::InvalidParams(format!(
-                    "invalid display.mode '{mode}' (expected fun | boring)"
-                )));
-            }
-            if self.display_mode != mode {
-                self.display_mode = mode.to_owned();
-                mode_changed = true;
-                effects.state_dirty = true;
-            }
-            if should_self_exit(mode) {
-                self.boring_exit_requested = true;
-                self.brain.unload_for_boring_mode();
-                effects.boring_exit = true;
-                effects.audio_cmds.extend(self.audio.dispose());
-                if let Some(rel) = self.hw.plan_lease_release() {
-                    effects.hw_calls.push(rel);
-                }
-            } else {
-                self.boring_exit_requested = false;
-            }
-        }
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
             let len = biome.chars().count();
             if len == 0 || len > 64 {
@@ -2214,17 +2201,11 @@ impl BuddyService {
                 enabled_changed = true;
                 effects.state_dirty = true;
             }
-            if !enabled {
-                if let Some(rel) = self.hw.plan_lease_release() {
-                    effects.hw_calls.push(rel);
-                }
-            }
         }
         if let Some(brain_str) = cfg.get("buddy.brain").and_then(Value::as_str) {
             let parsed = BrainKind::parse(brain_str)?;
             if self.brain.kind() != parsed {
-                let allow_active = !self.boring_exit_requested && self.buddy_enabled;
-                self.brain.set_kind_if_active(parsed, allow_active);
+                self.brain.set_kind_if_active(parsed, true);
                 brain_changed = true;
                 effects.state_dirty = true;
             }
@@ -2243,11 +2224,13 @@ impl BuddyService {
                 ),
             }
         }
-        if mode_changed || enabled_changed || brain_changed {
+        if brain_changed {
             self.sync_llm_worker();
         }
         if let Some(audio_on) = cfg.get("display.audio").and_then(Value::as_bool) {
-            let cmds = self.audio.set_display_audio_enabled(audio_on);
+            let cmds = self
+                .audio
+                .set_display_audio_enabled_gated(audio_on, self.habitat_active());
             if !cmds.is_empty() {
                 effects.audio_cmds.extend(cmds);
             }
@@ -2280,9 +2263,6 @@ impl BuddyService {
         }
 
         if let Some(ref db) = self.db {
-            if mode_changed {
-                db.kv_set("display.mode", &Value::String(self.display_mode.clone()))?;
-            }
             if biome_changed {
                 db.kv_set("display.biome", &Value::String(self.display_biome.clone()))?;
             }
@@ -2297,7 +2277,9 @@ impl BuddyService {
             }
         }
 
-        if !self.boring_exit_requested && self.buddy_enabled && self.hw.hw_display_active() {
+        self.apply_habitat_transition(was_habitat_active, &mut effects);
+
+        if self.habitat_active() && self.hw.hw_display_active() {
             if !self.hw.has_active_lease() {
                 let tier = if self.active_minigame.is_some() {
                     HW_TIER_INTERACTIVE
@@ -2312,7 +2294,7 @@ impl BuddyService {
                     effects.hw_calls.push(call);
                 }
             } else if self.active_minigame.is_none()
-                && (mode_changed || biome_changed || enabled_changed || buddy_changed)
+                && (biome_changed || enabled_changed || buddy_changed)
             {
                 self.last_ambient_draw_ms = self.clock.now_ms();
                 self.maybe_plan_ambient_hw_push(&mut effects)?;
@@ -2326,7 +2308,7 @@ impl BuddyService {
         if let Some(rel) = self.hw.plan_lease_release() {
             effects.hw_calls.push(rel);
         }
-        if self.hw.hw_display_active() && self.buddy_enabled && !self.boring_exit_requested {
+        if self.hw.hw_display_active() && self.habitat_active() {
             let now_ms = self.clock.now_ms();
             if let Some(call) = self.hw.plan_lease_acquire(
                 HW_TIER_AMBIENT,
@@ -2343,7 +2325,7 @@ impl BuddyService {
         &mut self,
         effects: &mut BuddyEffects,
     ) -> Result<(), BuddyError> {
-        if !self.hw.hw_display_active() || !self.buddy_enabled || self.boring_exit_requested {
+        if !self.hw.hw_display_active() || !self.habitat_active() {
             return Ok(());
         }
         if !self.hw.has_active_lease() {
@@ -2431,7 +2413,7 @@ impl BuddyService {
         frame: &MiniGameFrame,
         effects: &mut BuddyEffects,
     ) -> Result<Option<String>, BuddyError> {
-        if !self.hw.hw_display_active() || !self.buddy_enabled || self.boring_exit_requested {
+        if !self.hw.hw_display_active() || !self.habitat_active() {
             return Ok(None);
         }
         let (pose, anim) = if frame.jumping || frame.game_over {
@@ -2560,7 +2542,7 @@ impl BuddyService {
     }
 
     fn maybe_plan_ambient_hw_push(&mut self, effects: &mut BuddyEffects) -> Result<(), BuddyError> {
-        if !self.hw.hw_display_active() || !self.buddy_enabled || self.boring_exit_requested {
+        if !self.hw.hw_display_active() || !self.habitat_active() {
             return Ok(());
         }
         let palette = resolve_oled_biome_palette(&self.display_biome);
@@ -2959,8 +2941,8 @@ enum PendingOutboundReq {
 
 /// Runs the outbound-only `owo-buddyd` (`service_id = "buddy"`) service loop over `owod.sock`,
 /// reconnecting via `owo_ctl::ProductDaemonRunner` on hub hangup/EOF or `hub.draining` and
-/// exiting cleanly only on explicit shutdown (SIGTERM, `lifecycle.quit`, or Boring mode) or
-/// fail-closed on security/fatal errors.
+/// exiting cleanly only on explicit shutdown (SIGTERM or `lifecycle.quit`) or fail-closed on
+/// security/fatal errors.
 pub fn run_owod_service_loop(
     socket_path: &Path,
     service: Arc<Mutex<BuddyService>>,
@@ -2989,11 +2971,6 @@ pub fn run_owod_service_loop_with_wake(
     shutdown: &AtomicBool,
     wake_fd: Option<RawFd>,
 ) -> Result<DaemonExitReason, BuddyError> {
-    enum BuddySession {
-        BoringExit,
-        Live(BuddyLiveSession),
-    }
-
     let exit_reason = std::cell::Cell::new(DaemonExitReason::ShutdownSignal);
     let fatal_error: std::cell::RefCell<Option<BuddyError>> = std::cell::RefCell::new(None);
     let mut last_logged_err: Option<String> = None;
@@ -3005,35 +2982,28 @@ pub fn run_owod_service_loop_with_wake(
 
     let runner_exit = runner.run(
         shutdown,
-        || {
-            match connect_buddy_session(socket_path, &service) {
-                Ok(None) => {
-                    last_logged_err = None;
-                    exit_reason.set(DaemonExitReason::BoringMode);
-                    Ok(BuddySession::BoringExit)
+        || match connect_buddy_session(socket_path, &service) {
+            Ok(live) => {
+                last_logged_err = None;
+                Ok(Some(live))
+            }
+            Err(BuddyError::Ctl(err)) => {
+                let msg = err.to_string();
+                if last_logged_err.as_deref() != Some(msg.as_str()) {
+                    eprintln!("owo-buddyd: hub connect/register failed (will retry): {msg}");
+                    last_logged_err = Some(msg);
                 }
-                Ok(Some(live)) => {
-                    last_logged_err = None;
-                    Ok(BuddySession::Live(live))
-                }
-                Err(BuddyError::Ctl(err)) => {
-                    let msg = err.to_string();
-                    if last_logged_err.as_deref() != Some(msg.as_str()) {
-                        eprintln!("owo-buddyd: hub connect/register failed (will retry): {msg}");
-                        last_logged_err = Some(msg);
-                    }
-                    Err(err)
-                }
-                Err(err) => {
-                    *fatal_error.borrow_mut() = Some(err);
-                    // Exit via Shutdown branch below once `fatal_error` is recorded.
-                    Ok(BuddySession::BoringExit)
-                }
+                Err(err)
+            }
+            Err(err) => {
+                *fatal_error.borrow_mut() = Some(err);
+                // Exit via Shutdown branch below once `fatal_error` is recorded.
+                Ok(None)
             }
         },
         |session| match session {
-            BuddySession::BoringExit => owo_ctl::SessionExit::Shutdown,
-            BuddySession::Live(mut live) => {
+            None => owo_ctl::SessionExit::Shutdown,
+            Some(mut live) => {
                 let mut reason_out = exit_reason.get();
                 let mut fatal_out = None;
                 let res = serve_buddy_session(
@@ -3066,7 +3036,7 @@ pub fn run_owod_service_loop_with_wake(
     }
     if final_exit_reason == DaemonExitReason::ShutdownSignal {
         if let Ok(mut guard) = service.lock() {
-            let _ = guard.shutdown_for_boring_mode();
+            let _ = guard.shutdown_cleanly();
         }
     }
     Ok(final_exit_reason)
@@ -3082,7 +3052,7 @@ struct BuddyLiveSession {
 fn connect_buddy_session(
     socket_path: &Path,
     service: &Arc<Mutex<BuddyService>>,
-) -> Result<Option<BuddyLiveSession>, BuddyError> {
+) -> Result<BuddyLiveSession, BuddyError> {
     let mut client = CtlClient::connect_with_policy(
         socket_path,
         Duration::from_secs(5),
@@ -3109,27 +3079,11 @@ fn connect_buddy_session(
     })?;
     let max_frame_bytes = (hello_res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
 
-    // 1. Fetch initial config fail-closed BEFORE registering — self-exit immediately on Boring!
+    // 1. Fetch initial config before registering so biome / buddy.enabled / brain are live.
     let cfg_res = client.call("config.get", Map::new())?;
     if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
-        let effects = {
-            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-            guard.apply_config_map(cfg_map)?
-        };
-        if effects.boring_exit {
-            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-            let _ = guard.shutdown_for_boring_mode()?;
-            drop(guard);
-            // Notify `owod` of intentional Boring-mode self-stop so the supervisor clears any
-            // pending launch without invoking `launchctl bootout` or counting a crash.
-            let mut stop_params = Map::new();
-            stop_params.insert("service_id".into(), Value::String(BUDDY_SERVICE_ID.to_owned()));
-            stop_params.insert("self_stop".into(), Value::Bool(true));
-            if let Err(err) = client.call("service.stop", stop_params) {
-                eprintln!("owo-buddyd: Boring-mode clean service.stop failed (continuing exit): {err}");
-            }
-            return Ok(None);
-        }
+        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+        let _ = guard.apply_config_map(cfg_map)?;
     }
 
     // 2. Subscribe to `log.subscribe` with explicit self-log suppression (`exclude_service: "buddy"`).
@@ -3210,12 +3164,12 @@ fn connect_buddy_session(
         max_frame_bytes,
     )?;
 
-    Ok(Some(BuddyLiveSession {
+    Ok(BuddyLiveSession {
         stream,
         max_frame_bytes,
         next_req_id,
         pending_reqs,
-    }))
+    })
 }
 
 fn serve_buddy_session(
@@ -3319,31 +3273,6 @@ fn send_clean_self_stop(
     }
 }
 
-fn perform_boring_mode_clean_exit(
-    stream: &mut std::os::unix::net::UnixStream,
-    service: &Arc<Mutex<BuddyService>>,
-    next_req_id: &mut u64,
-    pending_reqs: &mut HashMap<u64, PendingOutboundReq>,
-    max_frame_bytes: usize,
-    exit_reason: &mut DaemonExitReason,
-) -> Result<owo_ctl::SessionExit, BuddyError> {
-    let (_, shut_effects) = {
-        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        guard.shutdown_for_boring_mode()?
-    };
-    flush_effects(
-        stream,
-        service,
-        &shut_effects,
-        next_req_id,
-        pending_reqs,
-        max_frame_bytes,
-    )?;
-    send_clean_self_stop(stream, next_req_id, max_frame_bytes);
-    *exit_reason = DaemonExitReason::BoringMode;
-    Ok(owo_ctl::SessionExit::Shutdown)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn serve_buddy_session_inner(
     stream: &mut std::os::unix::net::UnixStream,
@@ -3410,16 +3339,6 @@ fn serve_buddy_session_inner(
             }
             guard.tick()?
         };
-        if tick_effects.boring_exit {
-            return perform_boring_mode_clean_exit(
-                stream,
-                service,
-                next_req_id,
-                pending_reqs,
-                max_frame_bytes,
-                exit_reason,
-            );
-        }
         flush_effects(
             stream,
             service,
@@ -3490,7 +3409,7 @@ fn serve_buddy_session_inner(
                 if method == "lifecycle.quit" {
                     let (_, shut_effects) = {
                         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                        guard.shutdown_for_boring_mode()?
+                        guard.shutdown_cleanly()?
                     };
                     let _ = flush_effects(
                         stream,
@@ -3513,16 +3432,6 @@ fn serve_buddy_session_inner(
                         return Ok(owo_ctl::SessionExit::Draining {
                             reconnect_after_ms: owo_ctl::parse_hub_draining_reconnect_ms(&params),
                         });
-                    }
-                    if effects.boring_exit {
-                        return perform_boring_mode_clean_exit(
-                            stream,
-                            service,
-                            next_req_id,
-                            pending_reqs,
-                            max_frame_bytes,
-                            exit_reason,
-                        );
                     }
                     flush_effects(
                         stream,
@@ -3575,16 +3484,6 @@ fn serve_buddy_session_inner(
                                 },
                                 max_frame_bytes,
                             )?;
-                            if outcome.effects.boring_exit {
-                                return perform_boring_mode_clean_exit(
-                                    stream,
-                                    service,
-                                    next_req_id,
-                                    pending_reqs,
-                                    max_frame_bytes,
-                                    exit_reason,
-                                );
-                            }
                             flush_effects(
                                 stream,
                                 service,
@@ -3626,16 +3525,6 @@ fn serve_buddy_session_inner(
                             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                             guard.apply_config_map(cfg_map)?
                         };
-                        if effects.boring_exit {
-                            return perform_boring_mode_clean_exit(
-                                stream,
-                                service,
-                                next_req_id,
-                                pending_reqs,
-                                max_frame_bytes,
-                                exit_reason,
-                            );
-                        }
                         flush_effects(
                             stream,
                             service,
@@ -3865,7 +3754,7 @@ fn publish_ambient_and_minigame_states<W: io::Write>(
     let ambient_publish = StatePublishParams {
         service_id: BUDDY_SERVICE_ID.to_owned(),
         key: STATE_KEY_AMBIENT.to_owned(),
-        summary_state: Some(if !service.buddy_enabled || service.sleeping {
+        summary_state: Some(if !service.habitat_active() || service.sleeping {
             SummaryState::Sleeping
         } else {
             SummaryState::Idle
@@ -4190,6 +4079,44 @@ mod tests {
             svc.idle_poll_timeout(),
             None,
             "completely idle service must wait indefinitely (0 Hz)"
+        );
+
+        // Even when AMOLED display is active, `!habitat_active()` must keep 0 timer wakeups (`None`).
+        let _ = svc.set_hw_display_active(true, false);
+        assert!(!svc.habitat_active());
+        assert_eq!(
+            svc.idle_poll_timeout(),
+            None,
+            "inactive habitat must keep 0 Hz idle wait even with hw.display_active == true"
+        );
+
+        // Enabling buddy on a pixel biome activates habitat -> 100 ms HW animation poll.
+        let mut enable_cfg = Map::new();
+        enable_cfg.insert("buddy.enabled".into(), Value::Bool(true));
+        enable_cfg.insert(
+            "display.biome".into(),
+            Value::String("ancient-temple".to_owned()),
+        );
+        let _ = svc.apply_config_map(&enable_cfg)?;
+        assert!(svc.habitat_active());
+        assert_eq!(
+            svc.idle_poll_timeout(),
+            Some(Duration::from_millis(100)),
+            "active habitat with hw.display_active must poll at 100 ms"
+        );
+
+        // Switching back to a minimal biome restores `None` (0 timer wakeups).
+        let mut minimal_cfg = Map::new();
+        minimal_cfg.insert(
+            "display.biome".into(),
+            Value::String("slate-dark".to_owned()),
+        );
+        let _ = svc.apply_config_map(&minimal_cfg)?;
+        assert!(!svc.habitat_active());
+        assert_eq!(
+            svc.idle_poll_timeout(),
+            None,
+            "minimal biome must restore 0 Hz idle wait even with hw.display_active == true"
         );
 
         svc.transient_pose_until_ms = Some(3_500);

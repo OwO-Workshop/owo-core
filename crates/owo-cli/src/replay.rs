@@ -185,26 +185,34 @@ fn extract_display_mode_from_params(params: &Map<String, Value>) -> Option<&str>
     if let Some(mode) = params
         .get("display_mode")
         .or_else(|| params.get("mode"))
+        .or_else(|| params.get("display_biome"))
+        .or_else(|| params.get("display.biome"))
         .and_then(Value::as_str)
     {
         return Some(mode);
     }
     if let Some(entries) = params.get("entries").and_then(Value::as_array) {
-        let mut found: Option<&str> = None;
+        let mut found_mode: Option<&str> = None;
+        let mut found_biome: Option<&str> = None;
         for entry in entries {
             if let Some(obj) = entry.as_object() {
-                if matches!(
-                    obj.get("key").and_then(Value::as_str),
-                    Some("display.mode" | "display_mode" | "mode")
-                ) {
-                    if let Some(val) = obj.get("value").and_then(Value::as_str) {
-                        found = Some(val);
+                match obj.get("key").and_then(Value::as_str) {
+                    Some("display.mode" | "display_mode" | "mode") => {
+                        if let Some(val) = obj.get("value").and_then(Value::as_str) {
+                            found_mode = Some(val);
+                        }
                     }
+                    Some("display.biome" | "display_biome") => {
+                        if let Some(val) = obj.get("value").and_then(Value::as_str) {
+                            found_biome = Some(val);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        if found.is_some() {
-            return found;
+        if let Some(val) = found_mode.or(found_biome) {
+            return Some(val);
         }
     }
     for container in ["patch", "config"] {
@@ -213,6 +221,8 @@ fn extract_display_mode_from_params(params: &Map<String, Value>) -> Option<&str>
                 .get("display.mode")
                 .or_else(|| sub.get("display_mode"))
                 .or_else(|| sub.get("mode"))
+                .or_else(|| sub.get("display.biome"))
+                .or_else(|| sub.get("display_biome"))
                 .and_then(Value::as_str)
             {
                 return Some(mode);

@@ -1,5 +1,5 @@
 //! Opt-in cross-surface [`AudioCmd`] controller with fail-closed `OwO Speak` `Listening`
-//! hard-mute and Boring-mode zero-CPU queue disposal (`CHARTER.md` §5, `v2-master.md` §4.4).
+//! hard-mute and inactive-habitat zero-CPU queue disposal (`CHARTER.md` §5, `v2-master.md` §4.4).
 
 use owo_ctl::AudioCmd;
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,7 @@ impl Default for AudioController {
 
 impl AudioController {
     /// Returns `true` whenever audio output must fail closed (`!display.audio`, `Speak Listening`,
-    /// Tier 3 HW overlay mute, or Boring-mode disposed).
+    /// Tier 3 HW overlay mute, or inactive-habitat / shutdown disposed).
     #[must_use]
     pub const fn is_effectively_muted(&self) -> bool {
         !self.display_audio_enabled
@@ -68,19 +68,42 @@ impl AudioController {
 
     /// Updates `display.audio` opt-in setting. Disabling disposes the audio queue immediately.
     pub fn set_display_audio_enabled(&mut self, enabled: bool) -> Vec<AudioCmd> {
-        let was_enabled = self.display_audio_enabled;
+        self.set_display_audio_enabled_gated(enabled, true)
+    }
+
+    /// Updates `display.audio` opt-in setting gated on whether the visual habitat is active.
+    /// When `habitat_active` is `false`, `display_audio_enabled` is recorded without un-disposing
+    /// the queue so hidden/minimal biomes emit zero audio.
+    pub fn set_display_audio_enabled_gated(
+        &mut self,
+        enabled: bool,
+        habitat_active: bool,
+    ) -> Vec<AudioCmd> {
+        let was_active = self.display_audio_enabled && !self.disposed;
         self.display_audio_enabled = enabled;
-        if enabled {
+        if enabled && habitat_active {
             self.disposed = false;
             Vec::new()
         } else {
             self.disposed = true;
-            if was_enabled {
+            if was_active {
                 self.emitted_cmds = self.emitted_cmds.saturating_add(1);
                 vec![AudioCmd::Stop { cue_id: None }]
             } else {
                 Vec::new()
             }
+        }
+    }
+
+    /// Re-arms or disposes Buddy audio when `habitat_active()` transitions.
+    pub fn set_habitat_active(&mut self, active: bool) -> Vec<AudioCmd> {
+        if active {
+            if self.display_audio_enabled {
+                self.disposed = false;
+            }
+            Vec::new()
+        } else {
+            self.dispose()
         }
     }
 
@@ -116,7 +139,8 @@ impl AudioController {
         self.hw_overlay_muted = muted;
     }
 
-    /// Disposes the audio engine completely (used when entering Boring mode for `0%` idle CPU).
+    /// Disposes the audio engine completely (used when the visual habitat is inactive or on clean
+    /// daemon shutdown for `0%` idle CPU).
     pub fn dispose(&mut self) -> Vec<AudioCmd> {
         let was_active = !self.disposed && self.display_audio_enabled;
         self.disposed = true;

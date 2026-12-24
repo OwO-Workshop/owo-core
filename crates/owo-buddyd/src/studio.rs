@@ -38,16 +38,6 @@ const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 /// Short bounded timeout for background polling so unreachable/wedged sockets never stall shutdown.
 pub const STUDIO_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Schema default for `display.mode` (`crates/owod/src/config_store.rs`), used whenever `owod`
-/// returns `config.get` without an explicit `display.mode` entry.
-pub const DEFAULT_DISPLAY_MODE: &str = "boring";
-
-/// Resolves the effective `display.mode` consistent with `owod` schema defaults (`boring`).
-#[must_use]
-pub fn effective_display_mode(configured: Option<&str>) -> &str {
-    configured.unwrap_or(DEFAULT_DISPLAY_MODE)
-}
-
 /// Minimal 3-tab navigation matching `OwO Speak` and `OwO Macros` Variant C Studio Window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -356,7 +346,7 @@ pub struct GearPackItem {
 }
 
 /// Default biome slug used before live `owod` config is fetched.
-pub const DEFAULT_STUDIO_BIOME: &str = "ancient-temple";
+pub const DEFAULT_STUDIO_BIOME: &str = "slate-dark";
 
 /// Compact fleet health badge projected from `owod` `service.health` + `state.get`
 /// (`updater:status`, `*:permissions`).
@@ -798,7 +788,6 @@ fn commits_match(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuddyStudioSnapshot {
     pub connected: bool,
-    pub display_mode: String,
     pub display_biome: String,
     pub buddy_enabled: bool,
     pub display_audio: bool,
@@ -828,9 +817,8 @@ impl Default for BuddyStudioSnapshot {
     fn default() -> Self {
         Self {
             connected: false,
-            display_mode: DEFAULT_DISPLAY_MODE.to_owned(),
             display_biome: DEFAULT_STUDIO_BIOME.to_owned(),
-            buddy_enabled: true,
+            buddy_enabled: false,
             display_audio: false,
             active_buddy_id: FALLBACK_BUDDY_ID.to_owned(),
             active_buddy_label: "OwO Bot".to_owned(),
@@ -858,7 +846,6 @@ impl Default for BuddyStudioSnapshot {
 /// Control-plane transport seam used by [`BuddyStudioViewModel`].
 pub trait StudioControlTransport {
     fn is_buddy_registered(&self) -> Result<bool, BuddyError>;
-    fn read_display_mode(&self) -> Result<Option<String>, BuddyError>;
     fn fetch_snapshot(&self) -> Result<BuddyStudioSnapshot, BuddyError>;
     fn select_buddy(&self, buddy_id: &str) -> Result<(), BuddyError>;
     fn equip_gear(&self, slot: &str, gear_id: Option<&str>) -> Result<(), BuddyError>;
@@ -975,16 +962,6 @@ impl StudioControlTransport for OwodStudioClient {
         Ok(found)
     }
 
-    fn read_display_mode(&self) -> Result<Option<String>, BuddyError> {
-        let mut client = self.connect()?;
-        let res = client.call("config.get", Map::new())?;
-        Ok(res
-            .get("config")
-            .and_then(|c| c.get("display.mode"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned))
-    }
-
     fn fetch_snapshot(&self) -> Result<BuddyStudioSnapshot, BuddyError> {
         let mut client = self.connect()?;
         let status = Self::call_buddy(&mut client, "status", Map::new(), self.timeout)?;
@@ -1022,9 +999,6 @@ impl StudioControlTransport for OwodStudioClient {
             ..BuddyStudioSnapshot::default()
         };
 
-        if let Some(mode) = status.get("display_mode").and_then(Value::as_str) {
-            snap.display_mode = mode.to_owned();
-        }
         if let Some(biome) = status.get("display_biome").and_then(Value::as_str) {
             snap.display_biome = biome.to_owned();
         }
@@ -1183,8 +1157,6 @@ impl StudioControlTransport for OwodStudioClient {
             }
         }
 
-        snap.display_mode =
-            effective_display_mode(cfg_map.get("display.mode").and_then(Value::as_str)).to_owned();
         if let Some(biome) = cfg_map.get("display.biome").and_then(Value::as_str) {
             snap.display_biome = biome.to_owned();
         }
@@ -1260,8 +1232,6 @@ impl StudioControlTransport for OwodStudioClient {
 /// Result of one background sync/reconnect poll against `owod`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StudioSyncOutcome {
-    /// `owod` reported `display.mode == "boring"` (or unset, defaulting to schema `boring`).
-    BoringExit,
     /// Successfully synced live `BuddyService` + `owod` snapshot.
     Connected(Box<BuddyStudioSnapshot>),
     /// `owod` or `buddy` service is currently unreachable; UI should render error and retry.
@@ -1270,9 +1240,8 @@ pub enum StudioSyncOutcome {
 
 /// Executes one sync/reconnect step off the UI thread.
 ///
-/// `ensure_embedded_service` is called whenever `owod` is reachable in Fun mode and no
-/// `service_id = "buddy"` provider is currently registered (e.g. after `owod`/`owo-buddyd`
-/// restarts).
+/// `ensure_embedded_service` is called whenever `owod` is reachable and no `service_id = "buddy"`
+/// provider is currently registered (e.g. after `owod`/`owo-buddyd` restarts).
 pub fn step_studio_sync<F>(
     transport: &dyn StudioControlTransport,
     mut ensure_embedded_service: F,
@@ -1280,14 +1249,6 @@ pub fn step_studio_sync<F>(
 where
     F: FnMut() -> bool,
 {
-    let mode_opt = match transport.read_display_mode() {
-        Ok(opt) => opt,
-        Err(err) => return StudioSyncOutcome::Disconnected(err.to_string()),
-    };
-    if crate::service::should_self_exit(effective_display_mode(mode_opt.as_deref())) {
-        return StudioSyncOutcome::BoringExit;
-    }
-
     match transport.is_buddy_registered() {
         Ok(true) => {}
         Ok(false) => {
@@ -1301,13 +1262,7 @@ where
     }
 
     match transport.fetch_snapshot() {
-        Ok(snap) => {
-            if crate::service::should_self_exit(&snap.display_mode) {
-                StudioSyncOutcome::BoringExit
-            } else {
-                StudioSyncOutcome::Connected(Box::new(snap))
-            }
-        }
+        Ok(snap) => StudioSyncOutcome::Connected(Box::new(snap)),
         Err(err) => StudioSyncOutcome::Disconnected(err.to_string()),
     }
 }
@@ -1458,14 +1413,33 @@ impl BuddyStudioViewModel {
     }
 
     #[must_use]
-    pub fn display_mode_label(&self) -> String {
+    pub fn habitat_status_label(&self) -> String {
         match self.connection_state {
             StudioConnectionState::Connected => {
-                format!("Display Mode: {}", self.snapshot.display_mode)
+                let companion = if self.snapshot.buddy_enabled {
+                    "Enabled"
+                } else {
+                    "Hidden"
+                };
+                let helper = match self.snapshot.brain {
+                    BrainKind::LocalLlm => {
+                        if self.snapshot.model_loaded {
+                            "local_llm (loaded)"
+                        } else {
+                            "local_llm (0 MB standby)"
+                        }
+                    }
+                    BrainKind::Code => "code",
+                    BrainKind::Off => "off",
+                };
+                format!(
+                    "Habitat: {companion} ({})  ·  Helper: {helper}",
+                    self.snapshot.display_biome
+                )
             }
-            StudioConnectionState::Connecting => "Display Mode: Connecting…".to_owned(),
+            StudioConnectionState::Connecting => "Habitat: Connecting…".to_owned(),
             StudioConnectionState::Disconnected => {
-                "Display Mode: Unavailable (Disconnected from owod)".to_owned()
+                "Habitat: Unavailable (Disconnected from owod)".to_owned()
             }
         }
     }
@@ -1523,42 +1497,41 @@ impl BuddyStudioViewModel {
         }
     }
 
-    /// Switches `display.mode` back to `"boring"` via `owod` `config.set`, triggering symmetric
-    /// `0 MB` self-exit of `OwO Buddy.app`.
-    pub fn switch_to_boring(
+    /// Switches to minimal clean focus (`display.biome = "slate-dark"`, `buddy.enabled = false`)
+    /// via `owod` `config.set` while keeping the Helper brain and Studio UI online.
+    pub fn set_minimal_focus_mode(
         &mut self,
         transport: &dyn StudioControlTransport,
     ) -> Result<(), BuddyError> {
         transport
-            .set_config("display.mode", Value::String(DEFAULT_DISPLAY_MODE.to_owned()))
+            .set_config(
+                "display.biome",
+                Value::String(DEFAULT_STUDIO_BIOME.to_owned()),
+            )
             .map_err(|e| self.record_transport_error(e))?;
-        self.snapshot.display_mode = DEFAULT_DISPLAY_MODE.to_owned();
-        self.last_feedback = Some("Switched to Boring mode (0 MB)".to_owned());
-        self.quit_requested = true;
-        Ok(())
+        transport
+            .set_config("buddy.enabled", Value::Bool(false))
+            .map_err(|e| self.record_transport_error(e))?;
+        self.snapshot.display_biome = DEFAULT_STUDIO_BIOME.to_owned();
+        self.snapshot.buddy_enabled = false;
+        self.last_feedback =
+            Some("Minimal clean focus (slate-dark, Buddy hidden; Helper online)".to_owned());
+        self.refresh(transport)
     }
 
-    /// Applies one background sync outcome and returns `true` when the app should self-exit
-    /// for Boring mode.
-    pub fn apply_sync_outcome(&mut self, outcome: StudioSyncOutcome) -> bool {
+    /// Applies one background sync outcome without self-exiting on minimal biomes.
+    pub fn apply_sync_outcome(&mut self, outcome: StudioSyncOutcome) {
         match outcome {
-            StudioSyncOutcome::BoringExit => {
-                self.snapshot.display_mode = DEFAULT_DISPLAY_MODE.to_owned();
-                self.quit_requested = true;
-                true
-            }
             StudioSyncOutcome::Connected(snap) => {
                 self.snapshot = *snap;
                 self.snapshot.connected = true;
                 self.connection_state = StudioConnectionState::Connected;
                 self.last_error = None;
-                false
             }
             StudioSyncOutcome::Disconnected(err) => {
                 self.snapshot.connected = false;
                 self.connection_state = StudioConnectionState::Disconnected;
                 self.last_error = Some(err);
-                false
             }
         }
     }

@@ -3,7 +3,7 @@
   "service_id": "buddy",
   "version": "2.0.0",
   "name": "OwO Buddy",
-  "description": "Optional Zone B1 Fun plugin daemon owning sole FSEvents pack_rev watcher, buddy.db, 1-file buddies, declarative prop FSMs, Tamagotchi care, mini-games, and opt-in audio.",
+  "description": "Always-available Zone B1 Helper brain + optional visual Buddy companion daemon owning sole FSEvents pack_rev watcher, buddy.db, 1-file buddies, declarative prop FSMs, Tamagotchi care, mini-games, and opt-in audio.",
   "transport": "owod",
   "launch": {
     "bin_rel": "libexec/owo-buddyd",
@@ -51,11 +51,6 @@
     "x-owo-scope": "global",
     "x-owo-widget": "toggle",
     "properties": {
-      "display.mode": {
-        "type": "string",
-        "x-owo-scope": "global",
-        "x-owo-widget": "select"
-      },
       "display.biome": {
         "type": "string",
         "x-owo-scope": "global",
