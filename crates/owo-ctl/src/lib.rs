@@ -97,7 +97,10 @@ pub use hash::{
     Sha256, blake3_hash, blake3_hex, bytes_to_lower_hex, crc32, rgb8_to_rgb565, sha256_hash,
     sha256_hex,
 };
-pub use io_poll::{DirWatcher, PollInterest, PollReady, SplitStream, wait_ready};
+pub use io_poll::{
+    DirWatcher, FdPoller, FdPollerWaker, PollEvent, PollInterest, PollReady, SplitStream,
+    wait_ready,
+};
 pub use legacy_toml::{
     LEGACY_TOML_IMPORT_TAG, LegacyTomlParseResult, RejectedSecretKey, is_legacy_secret_key,
     parse_legacy_owo_toml,

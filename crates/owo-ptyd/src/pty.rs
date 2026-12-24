@@ -3,22 +3,25 @@
 //! master writes, automatic zombie reaping, and bidirectional `stream.open` VT100
 //! `socketpair` viewer fan-out that survives `OwO Mux` and `owod` restarts.
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use owo_ctl::{set_fd_cloexec, set_nosigpipe, wait_ready, ErrorCode, PollInterest};
+use owo_ctl::{
+    set_current_thread_qos, set_fd_cloexec, set_nosigpipe, wait_ready, ErrorCode, FdPoller,
+    FdPollerWaker, PollEvent, PollInterest, ThreadQos,
+};
 use serde_json::{json, Value};
 
 use crate::agent_profile::{
@@ -292,127 +295,191 @@ pub struct PtyMetrics {
     pub dropped_log_chunks: u64,
 }
 
-struct ViewerQueueState {
-    buf: Vec<u8>,
-    closed: bool,
-    aborted: bool,
-    abort_socket: Option<Arc<UnixStream>>,
+/// Minimum and maximum `UserInteractive` `FdPoller` shard threads in [`PtyIoPool`].
+const PTY_IO_SHARD_MIN: usize = 2;
+const PTY_IO_SHARD_MAX: usize = 4;
+
+/// Maximum master PTY reads processed per poll wakeup before yielding to sibling sessions/viewers.
+const MAX_MASTER_READS_PER_EVENT: usize = 4;
+
+/// Maximum viewer inbound reads processed per poll wakeup.
+const MAX_VIEWER_READS_PER_EVENT: usize = 4;
+
+/// Bounded per-session viewer->master non-blocking input queue cap (`64 KiB`).
+const MASTER_IN_QUEUE_MAX_BYTES: usize = 64 * 1024;
+
+/// Non-blocking retry interval/count for reaping a naturally exited child after PTY EOF.
+const NATURAL_REAP_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+const NATURAL_REAP_MAX_RETRIES: u8 = 5;
+
+struct StreamCloseGuard {
+    stream_id: u32,
+    tx: Sender<u32>,
 }
 
-enum ViewerTake {
-    Data,
-    Finished,
-    Aborted,
-}
-
-struct ViewerQueue {
-    state: Mutex<ViewerQueueState>,
-    not_empty: Condvar,
-}
-
-impl ViewerQueue {
-    #[cfg(test)]
-    fn new() -> Self {
-        Self::with_abort_socket(None)
+impl Drop for StreamCloseGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(self.stream_id);
     }
+}
 
-    fn with_abort_socket(abort_socket: Option<Arc<UnixStream>>) -> Self {
-        Self {
-            state: Mutex::new(ViewerQueueState {
-                buf: Vec::new(),
-                closed: false,
-                aborted: false,
-                abort_socket,
-            }),
-            not_empty: Condvar::new(),
-        }
-    }
+enum ShardCmd {
+    AddSession {
+        session_key: u64,
+        master_read_fd: OwnedFd,
+        ring: Arc<Mutex<ScrollbackRing>>,
+        attached_viewers: Arc<AtomicUsize>,
+        child: Arc<Mutex<Child>>,
+        alive: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
+        log_sink: PtyLogSink,
+        telemetry_sink: PtyTelemetrySink,
+        reply: SyncSender<Result<(), PtyError>>,
+    },
+    AttachViewer {
+        session_key: u64,
+        viewer_id: u64,
+        stream_fd: OwnedFd,
+        replay_scrollback: bool,
+        framing: ReplayFraming,
+        close_guard: Option<StreamCloseGuard>,
+        reply: SyncSender<Result<(), PtyError>>,
+    },
+    RemoveSession {
+        session_key: u64,
+        reply: SyncSender<()>,
+    },
+}
 
-    /// Non-blocking bounded enqueue for `pty_reader_loop`. Never waits on a slow viewer:
-    /// if appending `chunk` would exceed `max_bytes`, aborts and shuts down the stalled
-    /// viewer immediately so `ScrollbackRing` and sibling viewers never stall.
-    fn try_push(&self, chunk: &[u8], shutdown: &AtomicBool, max_bytes: usize) -> bool {
-        if chunk.is_empty() {
-            return true;
-        }
-        let abort_sock = {
-            let Ok(mut state) = self.state.lock() else {
-                return false;
-            };
-            if state.closed || state.aborted || shutdown.load(Ordering::Acquire) {
-                return false;
-            }
-            if !state.buf.is_empty() && state.buf.len().saturating_add(chunk.len()) > max_bytes {
-                state.closed = true;
-                state.aborted = true;
-                state.buf.clear();
-                let sock = state.abort_socket.take();
-                self.not_empty.notify_all();
-                sock
-            } else {
-                state.buf.extend_from_slice(chunk);
-                self.not_empty.notify_one();
-                return true;
-            }
+struct ShardHandle {
+    cmd_tx: Mutex<Option<Sender<ShardCmd>>>,
+    waker: FdPollerWaker,
+    shutdown: Arc<AtomicBool>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ShardHandle {
+    fn send(&self, cmd: ShardCmd) -> Result<(), PtyError> {
+        let tx = {
+            let guard = self.cmd_tx.lock().map_err(|_| PtyError::LockPoisoned)?;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| PtyError::Exited("PTY I/O pool shut down".into()))?
         };
-        if let Some(sock) = abort_sock {
-            shutdown_fd_both(sock.as_raw_fd());
-        }
-        false
-    }
-
-    fn take_into(&self, dst: &mut Vec<u8>) -> ViewerTake {
-        dst.clear();
-        if dst.capacity() > VIEWER_DRAIN_RETAIN_BYTES {
-            dst.shrink_to(VIEWER_DRAIN_RETAIN_BYTES);
-        }
-        let Ok(mut state) = self.state.lock() else {
-            return ViewerTake::Aborted;
-        };
-        loop {
-            if state.aborted {
-                return ViewerTake::Aborted;
-            }
-            if !state.buf.is_empty() {
-                std::mem::swap(&mut state.buf, dst);
-                return ViewerTake::Data;
-            }
-            if state.closed {
-                return ViewerTake::Finished;
-            }
-            match self.not_empty.wait(state) {
-                Ok(guard) => state = guard,
-                Err(_) => return ViewerTake::Aborted,
-            }
-        }
-    }
-
-    fn finish(&self) {
-        let sock = self.state.lock().ok().and_then(|mut state| {
-            state.closed = true;
-            self.not_empty.notify_all();
-            state.abort_socket.take()
-        });
-        drop(sock);
-    }
-
-    fn abort(&self) {
-        let sock = self.state.lock().ok().and_then(|mut state| {
-            state.closed = true;
-            state.aborted = true;
-            state.buf.clear();
-            self.not_empty.notify_all();
-            state.abort_socket.take()
-        });
-        if let Some(sock) = sock {
-            shutdown_fd_both(sock.as_raw_fd());
-        }
+        tx.send(cmd)
+            .map_err(|_| PtyError::Exited("PTY I/O shard exited".into()))?;
+        let _ = self.waker.wake();
+        Ok(())
     }
 }
 
-struct ViewerChannel {
-    id: u64,
-    queue: Arc<ViewerQueue>,
+static GLOBAL_PTY_IO_POOL: Mutex<Option<Arc<PtyIoPool>>> = Mutex::new(None);
+
+/// Fixed-size sharded `UserInteractive` `FdPoller` I/O pool multiplexing all live PTY master
+/// descriptors, attached viewer `socketpair`s, on-demand `EVFILT_WRITE`, and on-demand
+/// `EVFILT_TIMER` idle quiescence timers with `0%` idle CPU.
+pub struct PtyIoPool {
+    shards: Vec<ShardHandle>,
+    next_shard: AtomicUsize,
+    next_session_key: AtomicU64,
+}
+
+impl PtyIoPool {
+    /// Returns the default shard count: `clamp(available_parallelism() / 2, 2, 4)`.
+    #[must_use]
+    pub fn default_shard_count() -> usize {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .saturating_div(2)
+            .clamp(PTY_IO_SHARD_MIN, PTY_IO_SHARD_MAX)
+    }
+
+    /// Creates a dedicated `PtyIoPool` with `shard_count.clamp(1, 4)` `UserInteractive` shards.
+    pub fn new(shard_count: usize) -> Result<Arc<Self>, PtyError> {
+        let count = shard_count.clamp(1, PTY_IO_SHARD_MAX);
+        let mut shards = Vec::with_capacity(count);
+        for idx in 0..count {
+            let poller = FdPoller::new().map_err(|err| {
+                PtyError::io(
+                    format!("create FdPoller for shard {idx}"),
+                    io::Error::other(err.to_string()),
+                )
+            })?;
+            let waker = poller.waker();
+            let (cmd_tx, cmd_rx) = mpsc::channel::<ShardCmd>();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_clone = Arc::clone(&shutdown);
+            let join = thread::Builder::new()
+                .name(format!("ptyd-io-{idx}"))
+                .spawn(move || {
+                    let _ = set_current_thread_qos(ThreadQos::UserInteractive);
+                    run_io_shard(poller, cmd_rx, shutdown_clone);
+                })
+                .map_err(|err| PtyError::io(format!("spawn PTY I/O shard {idx}"), err))?;
+            shards.push(ShardHandle {
+                cmd_tx: Mutex::new(Some(cmd_tx)),
+                waker,
+                shutdown,
+                join: Mutex::new(Some(join)),
+            });
+        }
+        Ok(Arc::new(Self {
+            shards,
+            next_shard: AtomicUsize::new(0),
+            next_session_key: AtomicU64::new(1),
+        }))
+    }
+
+    /// Creates a dedicated `PtyIoPool` using [`Self::default_shard_count`].
+    pub fn with_default_shards() -> Result<Arc<Self>, PtyError> {
+        Self::new(Self::default_shard_count())
+    }
+
+    /// Returns the lazily initialized process-wide shared `PtyIoPool`.
+    pub fn global() -> Result<Arc<Self>, PtyError> {
+        let mut guard = GLOBAL_PTY_IO_POOL
+            .lock()
+            .map_err(|_| PtyError::LockPoisoned)?;
+        if let Some(pool) = guard.as_ref() {
+            return Ok(Arc::clone(pool));
+        }
+        let pool = Self::with_default_shards()?;
+        *guard = Some(Arc::clone(&pool));
+        Ok(pool)
+    }
+
+    /// Number of `UserInteractive` `FdPoller` shard threads in this pool.
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    fn alloc_session_slot(&self) -> (usize, u64) {
+        let shard_idx = self.next_shard.fetch_add(1, Ordering::Relaxed) % self.shards.len();
+        let session_key = self.next_session_key.fetch_add(1, Ordering::Relaxed);
+        (shard_idx, session_key)
+    }
+}
+
+impl Drop for PtyIoPool {
+    fn drop(&mut self) {
+        for shard in &self.shards {
+            shard.shutdown.store(true, Ordering::Release);
+            if let Ok(mut tx) = shard.cmd_tx.lock() {
+                *tx = None;
+            }
+            let _ = shard.waker.wake();
+        }
+        for shard in &self.shards {
+            if let Ok(mut join) = shard.join.lock() {
+                if let Some(handle) = join.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
 }
 
 fn is_non_empty_env(val: Option<&std::ffi::OsStr>) -> bool {
@@ -741,6 +808,18 @@ impl SemanticEventExtractor {
         }
     }
 
+    const fn is_busy(&self) -> bool {
+        matches!(self.agent_state, AgentState::Busy)
+    }
+
+    fn idle_remaining(&self, now: Instant) -> Option<Duration> {
+        if self.agent_state != AgentState::Busy {
+            return None;
+        }
+        let deadline = self.last_output_at? + IDLE_QUIESCENCE;
+        Some(deadline.saturating_duration_since(now))
+    }
+
     fn take_cmd_token(&mut self, now: Instant) -> bool {
         let last = self.cmd_last_refill.get_or_insert(now);
         let elapsed_secs = now.saturating_duration_since(*last).as_secs();
@@ -915,39 +994,48 @@ impl SemanticEventExtractor {
     }
 }
 
-struct OutputState {
-    ring: ScrollbackRing,
-    viewers: Vec<ViewerChannel>,
-}
-
-struct ViewerPumpHandles {
-    out_thread: JoinHandle<()>,
-    in_thread: JoinHandle<()>,
-}
-
 /// Live POSIX PTY session owning a detached child process (`setsid`), bounded scrollback ring,
-/// and zero or more attached `stream.open` `socketpair` viewers.
+/// and zero or more attached `stream.open` `socketpair` viewers multiplexed on a shared
+/// [`PtyIoPool`] shard.
 pub struct LivePtySession {
     session_id: String,
     child_pid: u32,
     child: Arc<Mutex<Child>>,
     master_writer: Arc<Mutex<OwnedFd>>,
-    output: Arc<Mutex<OutputState>>,
+    ring: Arc<Mutex<ScrollbackRing>>,
+    attached_viewers: Arc<AtomicUsize>,
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     size: Mutex<(u16, u16)>,
     next_viewer_id: AtomicU64,
-    viewer_threads: Mutex<Vec<ViewerPumpHandles>>,
     dropped_log_chunks: Arc<AtomicU64>,
-    reader_thread: Option<JoinHandle<()>>,
+    io_pool: Arc<PtyIoPool>,
+    shard_idx: usize,
+    pool_session_key: u64,
 }
 
 impl LivePtySession {
     /// Spawns a new real POSIX PTY child process in its own session (`setsid`) with
-    /// `FD_CLOEXEC` + `O_NONBLOCK` master descriptors and a background reader feeding
-    /// [`ScrollbackRing`].
+    /// `FD_CLOEXEC` + `O_NONBLOCK` master descriptors multiplexed on [`PtyIoPool::global`].
     pub fn spawn(session_id: impl Into<String>, config: &PtySpawnConfig) -> Result<Self, PtyError> {
         Self::spawn_with_log_sink(session_id, config, None)
+    }
+
+    /// Spawns a new real POSIX PTY child process inside an explicit [`PtyIoPool`].
+    pub fn spawn_in_pool(
+        pool: Arc<PtyIoPool>,
+        session_id: impl Into<String>,
+        config: &PtySpawnConfig,
+    ) -> Result<Self, PtyError> {
+        Self::spawn_with_sinks_and_ephemeral_env_in_pool(
+            pool,
+            session_id,
+            config,
+            &[],
+            EphemeralSecretEnv::new(),
+            None,
+            None,
+        )
     }
 
     /// Spawns a new real POSIX PTY child process and optionally streams rate-limited semantic
@@ -983,6 +1071,29 @@ impl LivePtySession {
     /// `spawn()` and dropping/zeroizing all secret blobs immediately after spawn without storing
     /// them in `PtySpawnConfig`.
     pub fn spawn_with_sinks_and_ephemeral_env(
+        session_id: impl Into<String>,
+        config: &PtySpawnConfig,
+        ephemeral_non_secret_env: &[(String, String)],
+        ephemeral_secrets: EphemeralSecretEnv,
+        log_tx: Option<SyncSender<PtyLogChunk>>,
+        telemetry_tx: Option<SyncSender<PtyTelemetryEvent>>,
+    ) -> Result<Self, PtyError> {
+        let pool = PtyIoPool::global()?;
+        Self::spawn_with_sinks_and_ephemeral_env_in_pool(
+            pool,
+            session_id,
+            config,
+            ephemeral_non_secret_env,
+            ephemeral_secrets,
+            log_tx,
+            telemetry_tx,
+        )
+    }
+
+    /// Spawns a new real POSIX PTY child process multiplexed onto `io_pool` with transient
+    /// `ephemeral_non_secret_env`, zeroizing [`EphemeralSecretEnv`], and optional sinks.
+    pub fn spawn_with_sinks_and_ephemeral_env_in_pool(
+        io_pool: Arc<PtyIoPool>,
         session_id: impl Into<String>,
         config: &PtySpawnConfig,
         ephemeral_non_secret_env: &[(String, String)],
@@ -1121,18 +1232,13 @@ impl LivePtySession {
 
         let child_arc = Arc::new(Mutex::new(child));
         let master_writer = Arc::new(Mutex::new(master_fd));
-        let output = Arc::new(Mutex::new(OutputState {
-            ring,
-            viewers: Vec::new(),
-        }));
+        let ring_arc = Arc::new(Mutex::new(ring));
+        let attached_viewers = Arc::new(AtomicUsize::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let shutdown = Arc::new(AtomicBool::new(false));
         let dropped_log_chunks = Arc::new(AtomicU64::new(0));
 
-        let output_clone = Arc::clone(&output);
-        let child_clone = Arc::clone(&child_arc);
-        let alive_clone = Arc::clone(&alive);
-        let shutdown_clone = Arc::clone(&shutdown);
+        let (shard_idx, pool_session_key) = io_pool.alloc_session_slot();
         let reader_sink = PtyLogSink {
             session_id: session_id.clone(),
             tx: log_tx,
@@ -1144,44 +1250,52 @@ impl LivePtySession {
             tx: telemetry_tx,
             dropped: Arc::clone(&dropped_log_chunks),
         };
-        let reader_name = format!("ptyd-read-{child_pid}");
-        let reader_thread = match thread::Builder::new().name(reader_name).spawn(move || {
-            pty_reader_loop(
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let reg_res = io_pool.shards[shard_idx]
+            .send(ShardCmd::AddSession {
+                session_key: pool_session_key,
                 master_read_fd,
-                output_clone,
-                child_clone,
-                alive_clone,
-                shutdown_clone,
-                reader_sink,
+                ring: Arc::clone(&ring_arc),
+                attached_viewers: Arc::clone(&attached_viewers),
+                child: Arc::clone(&child_arc),
+                alive: Arc::clone(&alive),
+                shutdown: Arc::clone(&shutdown),
+                log_sink: reader_sink,
                 telemetry_sink,
-            );
-        }) {
-            Ok(h) => h,
-            Err(err) => {
-                if let Ok(mut ch) = child_arc.lock() {
-                    if let Err(err) = ch.kill() {
-                        eprintln!("ptyd: cannot stop child after reader setup failure: {err}");
-                    }
-                    drop(ch);
-                    reap_after_kill(&child_arc);
+                reply: reply_tx,
+            })
+            .and_then(|()| {
+                reply_rx
+                    .recv()
+                    .map_err(|_| PtyError::Exited("PTY I/O shard stopped during attach".into()))?
+            });
+        if let Err(err) = reg_res {
+            if let Ok(mut ch) = child_arc.lock() {
+                if let Err(kill_err) = ch.kill() {
+                    eprintln!("ptyd: cannot stop child after shard attach failure: {kill_err}");
                 }
-                return Err(PtyError::io("spawn PTY reader thread", err));
+                drop(ch);
+                reap_after_kill(&child_arc);
             }
-        };
+            return Err(err);
+        }
 
         Ok(Self {
             session_id,
             child_pid,
             child: child_arc,
             master_writer,
-            output,
+            ring: ring_arc,
+            attached_viewers,
             alive,
             shutdown,
             size: Mutex::new((cols, rows)),
             next_viewer_id: AtomicU64::new(1),
-            viewer_threads: Mutex::new(Vec::new()),
             dropped_log_chunks,
-            reader_thread: Some(reader_thread),
+            io_pool,
+            shard_idx,
+            pool_session_key,
         })
     }
 
@@ -1267,31 +1381,31 @@ impl LivePtySession {
 
     /// Returns a contiguous snapshot of the bounded scrollback ring.
     pub fn scrollback_snapshot(&self) -> Result<Vec<u8>, PtyError> {
-        let guard = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
-        Ok(guard.ring.snapshot_bytes())
+        let guard = self.ring.lock().map_err(|_| PtyError::LockPoisoned)?;
+        Ok(guard.snapshot_bytes())
     }
 
     /// Returns the trailing `max_lines` logical lines of scrollback.
     pub fn scrollback_tail(&self, max_lines: usize) -> Result<Vec<u8>, PtyError> {
-        let guard = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
-        Ok(guard.ring.tail_lines(max_lines))
+        let guard = self.ring.lock().map_err(|_| PtyError::LockPoisoned)?;
+        Ok(guard.tail_lines(max_lines))
     }
 
     /// Returns current PTY metrics (scrollback usage, evictions, attached viewers, liveness).
     pub fn metrics(&self) -> Result<PtyMetrics, PtyError> {
         let (cols, rows) = self.size.lock().map_or((80, 24), |g| *g);
         let alive = self.is_alive();
-        let out = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
+        let ring = self.ring.lock().map_err(|_| PtyError::LockPoisoned)?;
         Ok(PtyMetrics {
             child_pid: self.child_pid,
             alive,
             cols,
             rows,
-            ring_bytes: out.ring.len_bytes(),
-            ring_lines: out.ring.len_lines(),
-            evicted_bytes: out.ring.evicted_bytes(),
-            evicted_lines: out.ring.evicted_lines(),
-            attached_viewers: out.viewers.len(),
+            ring_bytes: ring.len_bytes(),
+            ring_lines: ring.len_lines(),
+            evicted_bytes: ring.evicted_bytes(),
+            evicted_lines: ring.evicted_lines(),
+            attached_viewers: self.attached_viewers.load(Ordering::Acquire),
             dropped_log_chunks: self.dropped_log_chunks.load(Ordering::Acquire),
         })
     }
@@ -1310,13 +1424,13 @@ impl LivePtySession {
     }
 
     /// Attaches a `stream.open` `socketpair` FD and invokes `close_notify` (`stream_id` over
-    /// `tx`) once both viewer I/O threads finish so `owo-ptyd` can emit `stream.close` to `owod`
+    /// `tx`) once the viewer detaches so `owo-ptyd` can emit `stream.close` to `owod`
     /// and release its per-peer stream quota slot (`A2.2`).
     pub fn attach_stream_with_close(
         &self,
         stream_fd: OwnedFd,
         replay_scrollback: bool,
-        close_notify: Option<(u32, std::sync::mpsc::Sender<u32>)>,
+        close_notify: Option<(u32, Sender<u32>)>,
     ) -> Result<u64, PtyError> {
         self.attach_stream_with_options(
             stream_fd,
@@ -1332,150 +1446,52 @@ impl LivePtySession {
         stream_fd: OwnedFd,
         replay_scrollback: bool,
         framing: ReplayFraming,
-        close_notify: Option<(u32, std::sync::mpsc::Sender<u32>)>,
+        close_notify: Option<(u32, Sender<u32>)>,
     ) -> Result<u64, PtyError> {
-        struct StreamCloseGuard {
-            stream_id: u32,
-            tx: std::sync::mpsc::Sender<u32>,
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(PtyError::Exited(self.session_id.clone()));
         }
-        impl Drop for StreamCloseGuard {
-            fn drop(&mut self) {
-                let _ = self.tx.send(self.stream_id);
-            }
-        }
-
         set_fd_cloexec(stream_fd.as_raw_fd())
             .map_err(|err| PtyError::InvalidParams(format!("set FD_CLOEXEC on stream: {err}")))?;
         let _ = set_nosigpipe(stream_fd.as_raw_fd());
-
-        let viewer_reader = UnixStream::from(stream_fd);
-        let viewer_writer = Arc::new(
-            viewer_reader
-                .try_clone()
-                .map_err(|err| PtyError::io("clone stream socketpair fd", err))?,
-        );
-        let _ = viewer_writer.set_write_timeout(Some(Duration::from_secs(2)));
+        set_fd_nonblocking(stream_fd.as_raw_fd())?;
 
         let viewer_id = self.next_viewer_id.fetch_add(1, Ordering::AcqRel);
-        let queue = Arc::new(ViewerQueue::with_abort_socket(Some(Arc::clone(
-            &viewer_writer,
-        ))));
-        let close_guard = close_notify
-            .map(|(stream_id, tx)| Arc::new(StreamCloseGuard { stream_id, tx }));
-
-        let initial_snapshot = {
-            let mut guard = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
-            let snap = if replay_scrollback {
-                guard.ring.snapshot_bytes()
-            } else {
-                Vec::new()
-            };
-            guard.viewers.push(ViewerChannel {
-                id: viewer_id,
-                queue: Arc::clone(&queue),
-            });
-            snap
-        };
-        let replay_bytes = initial_snapshot.len() as u64;
-
-        let output_for_out = Arc::clone(&self.output);
-        let queue_for_out = Arc::clone(&queue);
-        let close_for_out = close_guard.clone();
-        let out_thread = match thread::Builder::new()
-            .name(format!("ptyd-vout-{viewer_id}"))
-            .spawn(move || {
-                let _close_guard = close_for_out;
-                let mut writer_ref = &*viewer_writer;
-                let mut write_failed = false;
-                if framing == ReplayFraming::Framed {
-                    let header = encode_replay_header(replay_bytes);
-                    if writer_ref.write_all(&header).is_err() {
-                        write_failed = true;
-                    }
-                }
-                if !write_failed
-                    && !initial_snapshot.is_empty()
-                    && writer_ref.write_all(&initial_snapshot).is_err()
-                {
-                    write_failed = true;
-                }
-                if !write_failed {
-                    let mut drain_buf = Vec::new();
-                    loop {
-                        match queue_for_out.take_into(&mut drain_buf) {
-                            ViewerTake::Data => {
-                                if writer_ref.write_all(&drain_buf).is_err() {
-                                    write_failed = true;
-                                    break;
-                                }
-                            }
-                            ViewerTake::Finished => break,
-                            ViewerTake::Aborted => {
-                                write_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if write_failed {
-                    queue_for_out.abort();
-                    // Wake the paired inbound reader thread so stalled viewers never leak threads/FDs.
-                    shutdown_fd_both(viewer_writer.as_raw_fd());
-                }
-                remove_viewer(&output_for_out, viewer_id);
-            }) {
-            Ok(h) => h,
-            Err(err) => {
-                queue.abort();
-                remove_viewer(&self.output, viewer_id);
-                return Err(PtyError::io("spawn viewer outbound thread", err));
-            }
-        };
-
-        let master_for_in = Arc::clone(&self.master_writer);
-        let shutdown_for_in = Arc::clone(&self.shutdown);
-        let alive_for_in = Arc::clone(&self.alive);
-        let output_for_in = Arc::clone(&self.output);
-        let close_for_in = close_guard;
-        let in_thread = match thread::Builder::new()
-            .name(format!("ptyd-vin-{viewer_id}"))
-            .spawn(move || {
-                let _close_guard = close_for_in;
-                viewer_input_loop(viewer_reader, master_for_in, shutdown_for_in, alive_for_in);
-                remove_viewer(&output_for_in, viewer_id);
-            }) {
-            Ok(h) => h,
-            Err(err) => {
-                queue.abort();
-                remove_viewer(&self.output, viewer_id);
-                let _ = out_thread.join();
-                return Err(PtyError::io("spawn viewer inbound thread", err));
-            }
-        };
-
-        if let Ok(mut list) = self.viewer_threads.lock() {
-            list.retain(|h| !h.out_thread.is_finished() || !h.in_thread.is_finished());
-            list.push(ViewerPumpHandles {
-                out_thread,
-                in_thread,
-            });
-        }
-
+        let close_guard = close_notify.map(|(stream_id, tx)| StreamCloseGuard { stream_id, tx });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.io_pool.shards[self.shard_idx].send(ShardCmd::AttachViewer {
+            session_key: self.pool_session_key,
+            viewer_id,
+            stream_fd,
+            replay_scrollback,
+            framing,
+            close_guard,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| PtyError::Exited("PTY I/O shard stopped during viewer attach".into()))??;
         Ok(viewer_id)
     }
 
-    /// Cleanly terminates the PTY process group and joins I/O threads.
+    /// Cleanly detaches from the [`PtyIoPool`] shard and terminates/reaps the PTY process group.
     pub fn terminate(&mut self) {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
         self.alive.store(false, Ordering::Release);
 
-        // Abort all viewer outbound queues so writer threads and reader backpressure exit immediately.
-        if let Ok(mut guard) = self.output.lock() {
-            for viewer in guard.viewers.drain(..) {
-                viewer.queue.abort();
-            }
+        // Detach master FD and abort all attached viewers on the shard thread first so
+        // no shard references to the child or viewer sockets outlive termination.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self.io_pool.shards[self.shard_idx]
+            .send(ShardCmd::RemoveSession {
+                session_key: self.pool_session_key,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
         }
 
         let mut escalated = false;
@@ -1513,24 +1529,8 @@ impl LivePtySession {
             }
         }
 
-        if let Some(handle) = self.reader_thread.take() {
-            if handle.join().is_err() {
-                eprintln!("ptyd: reader failed during shutdown");
-            }
-        }
-        // Only hand off the wait after the reader has released the master and child lock.
         if escalated {
             reap_after_kill(&self.child);
-        }
-
-        let handles: Vec<ViewerPumpHandles> = self
-            .viewer_threads
-            .lock()
-            .map(|mut list| list.drain(..).collect())
-            .unwrap_or_default();
-        for h in handles {
-            let _ = h.out_thread.join();
-            let _ = h.in_thread.join();
         }
     }
 }
@@ -1548,168 +1548,973 @@ fn shutdown_fd_both(fd: RawFd) {
     }
 }
 
-fn remove_viewer(output: &Arc<Mutex<OutputState>>, viewer_id: u64) {
-    if let Ok(mut guard) = output.lock() {
-        guard.viewers.retain(|v| {
-            if v.id == viewer_id {
-                v.queue.finish();
-                false
-            } else {
-                true
-            }
-        });
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenOwner {
+    Master { session_key: u64 },
+    Viewer { session_key: u64, viewer_id: u64 },
+    IdleTimer { session_key: u64 },
+    ReapTimer { session_key: u64 },
 }
 
-fn pty_reader_loop(
-    master_read_fd: OwnedFd,
-    output: Arc<Mutex<OutputState>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    Emptied,
+    WouldBlock,
+    Closed,
+}
+
+struct ShardViewer {
+    viewer_id: u64,
+    token: usize,
+    fd: OwnedFd,
+    out_buf: VecDeque<u8>,
+    replay_remaining: usize,
+    write_armed: bool,
+    close_after_flush: bool,
+    _close_guard: Option<StreamCloseGuard>,
+}
+
+struct ShardSession {
+    master_fd: Option<OwnedFd>,
+    master_token: usize,
+    master_write_armed: bool,
+    master_in_buf: VecDeque<u8>,
+    master_eof: bool,
+    ring: Arc<Mutex<ScrollbackRing>>,
+    attached_viewers: Arc<AtomicUsize>,
     child: Arc<Mutex<Child>>,
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     log_sink: PtyLogSink,
     telemetry_sink: PtyTelemetrySink,
-) {
-    let mut buf = [0u8; PTY_READ_BUF_BYTES];
-    let raw_fd = master_read_fd.as_raw_fd();
-    let mut active_viewers: Vec<(u64, Arc<ViewerQueue>)> = Vec::new();
-    let mut dead_viewers: Vec<u64> = Vec::new();
-    let mut extractor = SemanticEventExtractor::new();
-    let mut semantic_events: Vec<SemanticEvent> = Vec::new();
-    let mut telemetry_updates: Vec<PtyTelemetryUpdate> = Vec::new();
+    extractor: SemanticEventExtractor,
+    idle_timer_token: usize,
+    idle_timer_armed: bool,
+    reap_timer_token: usize,
+    reap_retries_left: u8,
+    reap_emitted: bool,
+    viewers: HashMap<u64, ShardViewer>,
+}
 
-    while !shutdown.load(Ordering::Acquire) {
-        match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(50)) {
-            Ok(ready) if ready.readable || ready.hangup => {}
-            Ok(_) => {
-                semantic_events.clear();
-                extractor.on_tick(Instant::now(), &mut semantic_events);
-                for ev in semantic_events.drain(..) {
-                    log_sink.emit_event(ev.name, ev.payload);
-                }
-                continue;
-            }
-            Err(_) => break,
-        }
+struct ShardState {
+    poller: FdPoller,
+    next_token: usize,
+    token_map: HashMap<usize, TokenOwner>,
+    sessions: HashMap<u64, ShardSession>,
+    read_buf: [u8; PTY_READ_BUF_BYTES],
+    semantic_events: Vec<SemanticEvent>,
+    telemetry_updates: Vec<PtyTelemetryUpdate>,
+    dead_viewers: Vec<u64>,
+}
 
-        // SAFETY: `raw_fd` is owned by `master_read_fd` and `buf` is valid writable memory.
-        let n = unsafe { libc::read(raw_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
-        if n > 0 {
-            let chunk = &buf[..(n as usize)];
-            active_viewers.clear();
-            if let Ok(mut guard) = output.lock() {
-                guard.ring.push(chunk);
-                for viewer in &guard.viewers {
-                    active_viewers.push((viewer.id, Arc::clone(&viewer.queue)));
-                }
-            }
-            dead_viewers.clear();
-            for (viewer_id, queue) in active_viewers.drain(..) {
-                if !queue.try_push(chunk, &shutdown, VIEWER_QUEUE_MAX_BYTES) {
-                    dead_viewers.push(viewer_id);
-                }
-            }
-            if !dead_viewers.is_empty() {
-                if let Ok(mut guard) = output.lock() {
-                    guard.viewers.retain(|v| !dead_viewers.contains(&v.id));
-                }
-            }
-            semantic_events.clear();
-            telemetry_updates.clear();
-            extractor.feed_chunk(
-                chunk,
-                Instant::now(),
-                &mut semantic_events,
-                &mut telemetry_updates,
-            );
-            for ev in semantic_events.drain(..) {
-                log_sink.emit_event(ev.name, ev.payload);
-            }
-            for upd in telemetry_updates.drain(..) {
-                telemetry_sink.emit(upd);
-            }
-        } else if n == 0 {
-            break;
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
-                continue;
-            }
-            // Darwin & Linux return `EIO` when the slave side of a PTY closes.
-            break;
+impl ShardState {
+    fn new(poller: FdPoller) -> Self {
+        Self {
+            poller,
+            next_token: 1,
+            token_map: HashMap::new(),
+            sessions: HashMap::new(),
+            read_buf: [0u8; PTY_READ_BUF_BYTES],
+            semantic_events: Vec::new(),
+            telemetry_updates: Vec::new(),
+            dead_viewers: Vec::new(),
         }
     }
 
-    alive.store(false, Ordering::Release);
-    // Reap naturally exited children promptly so no `<defunct>` zombies accumulate and
-    // emit a semantic `session_exited` event (never on explicit daemon shutdown).
-    let mut exit_code: Option<i32> = None;
-    let natural_exit = !shutdown.load(Ordering::Acquire);
-    let reap_deadline = Instant::now() + Duration::from_millis(50);
-    loop {
-        if let Ok(mut ch) = child.lock() {
+    fn alloc_token(&mut self) -> usize {
+        loop {
+            let tok = self.next_token;
+            self.next_token = self.next_token.wrapping_add(1).max(1);
+            if tok != 0 && !self.token_map.contains_key(&tok) {
+                return tok;
+            }
+        }
+    }
+
+    fn drain_commands(&mut self, cmd_rx: &Receiver<ShardCmd>) {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                ShardCmd::AddSession {
+                    session_key,
+                    master_read_fd,
+                    ring,
+                    attached_viewers,
+                    child,
+                    alive,
+                    shutdown,
+                    log_sink,
+                    telemetry_sink,
+                    reply,
+                } => {
+                    let master_token = self.alloc_token();
+                    let idle_timer_token = self.alloc_token();
+                    let reap_timer_token = self.alloc_token();
+                    let reg = self.poller.register(
+                        master_read_fd.as_raw_fd(),
+                        master_token,
+                        PollInterest::Readable,
+                    );
+                    match reg {
+                        Ok(()) => {
+                            self.token_map
+                                .insert(master_token, TokenOwner::Master { session_key });
+                            self.token_map
+                                .insert(idle_timer_token, TokenOwner::IdleTimer { session_key });
+                            self.token_map
+                                .insert(reap_timer_token, TokenOwner::ReapTimer { session_key });
+                            self.sessions.insert(
+                                session_key,
+                                ShardSession {
+                                    master_fd: Some(master_read_fd),
+                                    master_token,
+                                    master_write_armed: false,
+                                    master_in_buf: VecDeque::new(),
+                                    master_eof: false,
+                                    ring,
+                                    attached_viewers,
+                                    child,
+                                    alive,
+                                    shutdown,
+                                    log_sink,
+                                    telemetry_sink,
+                                    extractor: SemanticEventExtractor::new(),
+                                    idle_timer_token,
+                                    idle_timer_armed: false,
+                                    reap_timer_token,
+                                    reap_retries_left: 0,
+                                    reap_emitted: false,
+                                    viewers: HashMap::new(),
+                                },
+                            );
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(PtyError::io(
+                                "register PTY master fd",
+                                io::Error::other(err.to_string()),
+                            )));
+                        }
+                    }
+                }
+                ShardCmd::AttachViewer {
+                    session_key,
+                    viewer_id,
+                    stream_fd,
+                    replay_scrollback,
+                    framing,
+                    close_guard,
+                    reply,
+                } => {
+                    let res = self.attach_viewer(
+                        session_key,
+                        viewer_id,
+                        stream_fd,
+                        replay_scrollback,
+                        framing,
+                        close_guard,
+                    );
+                    let _ = reply.send(res);
+                }
+                ShardCmd::RemoveSession { session_key, reply } => {
+                    self.remove_session(session_key);
+                    let _ = reply.send(());
+                }
+            }
+        }
+    }
+
+    fn attach_viewer(
+        &mut self,
+        session_key: u64,
+        viewer_id: u64,
+        stream_fd: OwnedFd,
+        replay_scrollback: bool,
+        framing: ReplayFraming,
+        close_guard: Option<StreamCloseGuard>,
+    ) -> Result<(), PtyError> {
+        let Some(session) = self.sessions.get(&session_key) else {
+            return Err(PtyError::Exited("PTY session closed".into()));
+        };
+        let initial_snapshot = if replay_scrollback {
+            let guard = session.ring.lock().map_err(|_| PtyError::LockPoisoned)?;
+            guard.snapshot_bytes()
+        } else {
+            Vec::new()
+        };
+        let close_after_flush = session.master_eof;
+
+        let mut out_buf = VecDeque::new();
+        if framing == ReplayFraming::Framed {
+            let hdr = encode_replay_header(initial_snapshot.len() as u64);
+            out_buf.extend(hdr);
+        }
+        out_buf.extend(&initial_snapshot);
+        let replay_remaining = out_buf.len();
+
+        let token = self.alloc_token();
+        let mut viewer = ShardViewer {
+            viewer_id,
+            token,
+            fd: stream_fd,
+            out_buf,
+            replay_remaining,
+            write_armed: false,
+            close_after_flush,
+            _close_guard: close_guard,
+        };
+
+        // Attempt an immediate non-blocking flush of header + snapshot before registering.
+        if !viewer.out_buf.is_empty() {
+            match flush_viewer_out(&mut viewer) {
+                FlushOutcome::Emptied => {}
+                FlushOutcome::WouldBlock => {}
+                FlushOutcome::Closed => {
+                    shutdown_fd_both(viewer.fd.as_raw_fd());
+                    // Viewer peer already closed before attach completed; succeed cleanly
+                    // without registering a dead socket (dropping `viewer` triggers `close_guard`).
+                    return Ok(());
+                }
+            }
+        }
+
+        if viewer.close_after_flush && viewer.out_buf.is_empty() {
+            // Session already exited and full replay flushed immediately; close viewer cleanly.
+            return Ok(());
+        }
+
+        let interest = if viewer.out_buf.is_empty() {
+            PollInterest::Readable
+        } else {
+            viewer.write_armed = true;
+            PollInterest::ReadWrite
+        };
+        self.poller
+            .register(viewer.fd.as_raw_fd(), token, interest)
+            .map_err(|err| {
+                PtyError::io("register viewer fd", io::Error::other(err.to_string()))
+            })?;
+        self.token_map.insert(
+            token,
+            TokenOwner::Viewer {
+                session_key,
+                viewer_id,
+            },
+        );
+        if let Some(session) = self.sessions.get_mut(&session_key) {
+            session.viewers.insert(viewer_id, viewer);
+            session
+                .attached_viewers
+                .store(session.viewers.len(), Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn remove_session(&mut self, session_key: u64) {
+        let Some(mut session) = self.sessions.remove(&session_key) else {
+            return;
+        };
+        if let Some(master_fd) = session.master_fd.take() {
+            let _ = self.poller.deregister(master_fd.as_raw_fd());
+            drop(master_fd);
+        }
+        if session.idle_timer_armed {
+            let _ = self.poller.disarm_timer(session.idle_timer_token);
+        }
+        if session.reap_retries_left > 0 {
+            let _ = self.poller.disarm_timer(session.reap_timer_token);
+        }
+        self.token_map.remove(&session.master_token);
+        self.token_map.remove(&session.idle_timer_token);
+        self.token_map.remove(&session.reap_timer_token);
+
+        for (_, viewer) in session.viewers.drain() {
+            let _ = self.poller.deregister(viewer.fd.as_raw_fd());
+            self.token_map.remove(&viewer.token);
+            shutdown_fd_both(viewer.fd.as_raw_fd());
+            drop(viewer);
+        }
+        session.attached_viewers.store(0, Ordering::Release);
+    }
+
+    fn cleanup_all(&mut self) {
+        let keys: Vec<u64> = self.sessions.keys().copied().collect();
+        for key in keys {
+            self.remove_session(key);
+        }
+    }
+
+    fn handle_event(&mut self, ev: PollEvent) {
+        let Some(&owner) = self.token_map.get(&ev.token) else {
+            return;
+        };
+        match owner {
+            TokenOwner::Master { session_key } => {
+                if ev.writable {
+                    self.handle_master_write(session_key);
+                }
+                if ev.readable || ev.hangup {
+                    self.handle_master_read(session_key);
+                }
+            }
+            TokenOwner::Viewer {
+                session_key,
+                viewer_id,
+            } => {
+                if ev.writable {
+                    self.handle_viewer_write(session_key, viewer_id);
+                }
+                if ev.readable || ev.hangup {
+                    self.handle_viewer_read(session_key, viewer_id);
+                }
+            }
+            TokenOwner::IdleTimer { session_key } => {
+                self.handle_idle_timer(session_key);
+            }
+            TokenOwner::ReapTimer { session_key } => {
+                self.handle_reap_timer(session_key);
+            }
+        }
+    }
+
+    fn handle_master_read(&mut self, session_key: u64) {
+        let Some(raw_fd) = self
+            .sessions
+            .get(&session_key)
+            .and_then(|s| s.master_fd.as_ref().map(AsRawFd::as_raw_fd))
+        else {
+            return;
+        };
+
+        let mut hit_eof = false;
+        for _ in 0..MAX_MASTER_READS_PER_EVENT {
+            // SAFETY: `raw_fd` is owned by the session's `master_fd` and `read_buf` is writable.
+            let n = unsafe {
+                libc::read(
+                    raw_fd,
+                    self.read_buf.as_mut_ptr().cast::<libc::c_void>(),
+                    self.read_buf.len(),
+                )
+            };
+            if n > 0 {
+                let chunk = &self.read_buf[..(n as usize)];
+                let now = Instant::now();
+                self.dead_viewers.clear();
+                self.semantic_events.clear();
+                self.telemetry_updates.clear();
+
+                if let Some(session) = self.sessions.get_mut(&session_key) {
+                    if let Ok(mut ring) = session.ring.lock() {
+                        ring.push(chunk);
+                    }
+                    for viewer in session.viewers.values_mut() {
+                        match push_chunk_to_viewer(viewer, chunk) {
+                            PushViewerOutcome::Ok { need_write_arm } => {
+                                if need_write_arm && !viewer.write_armed {
+                                    if self
+                                        .poller
+                                        .modify(
+                                            viewer.fd.as_raw_fd(),
+                                            viewer.token,
+                                            PollInterest::ReadWrite,
+                                        )
+                                        .is_ok()
+                                    {
+                                        viewer.write_armed = true;
+                                    }
+                                } else if !need_write_arm
+                                    && viewer.write_armed
+                                    && self
+                                        .poller
+                                        .modify(
+                                            viewer.fd.as_raw_fd(),
+                                            viewer.token,
+                                            PollInterest::Readable,
+                                        )
+                                        .is_ok()
+                                {
+                                    viewer.write_armed = false;
+                                }
+                            }
+                            PushViewerOutcome::Evict => {
+                                self.dead_viewers.push(viewer.viewer_id);
+                            }
+                        }
+                    }
+                    session.extractor.feed_chunk(
+                        chunk,
+                        now,
+                        &mut self.semantic_events,
+                        &mut self.telemetry_updates,
+                    );
+                    for ev in self.semantic_events.drain(..) {
+                        session.log_sink.emit_event(ev.name, ev.payload);
+                    }
+                    for upd in self.telemetry_updates.drain(..) {
+                        session.telemetry_sink.emit(upd);
+                    }
+                }
+
+                if !self.dead_viewers.is_empty() {
+                    let to_evict = std::mem::take(&mut self.dead_viewers);
+                    for vid in to_evict {
+                        self.evict_viewer(session_key, vid, true);
+                    }
+                }
+            } else if n == 0 {
+                hit_eof = true;
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                // Darwin & Linux return `EIO` when the slave side of a PTY closes.
+                hit_eof = true;
+                break;
+            }
+        }
+
+        if hit_eof {
+            self.on_master_eof(session_key);
+        } else if let Some(session) = self.sessions.get_mut(&session_key) {
+            if session.extractor.is_busy() {
+                if !session.idle_timer_armed
+                    && self
+                        .poller
+                        .arm_timer(
+                            session.idle_timer_token,
+                            session.idle_timer_token,
+                            IDLE_QUIESCENCE,
+                        )
+                        .is_ok()
+                {
+                    session.idle_timer_armed = true;
+                }
+            } else if session.idle_timer_armed {
+                let _ = self.poller.disarm_timer(session.idle_timer_token);
+                session.idle_timer_armed = false;
+            }
+        }
+    }
+
+    fn on_master_eof(&mut self, session_key: u64) {
+        let Some(session) = self.sessions.get_mut(&session_key) else {
+            return;
+        };
+        if session.master_eof {
+            return;
+        }
+        session.master_eof = true;
+        session.alive.store(false, Ordering::Release);
+        session.master_in_buf.clear();
+        session.master_write_armed = false;
+        if let Some(master_fd) = session.master_fd.take() {
+            let _ = self.poller.deregister(master_fd.as_raw_fd());
+            drop(master_fd);
+        }
+        if session.idle_timer_armed {
+            let _ = self.poller.disarm_timer(session.idle_timer_token);
+            session.idle_timer_armed = false;
+        }
+
+        // Mark all viewers to close once any remaining buffered output flushes;
+        // drop already-empty viewers right away.
+        let mut ready_to_close = Vec::new();
+        for viewer in session.viewers.values_mut() {
+            viewer.close_after_flush = true;
+            if viewer.out_buf.is_empty() {
+                ready_to_close.push(viewer.viewer_id);
+            }
+        }
+        for vid in ready_to_close {
+            self.evict_viewer(session_key, vid, false);
+        }
+
+        self.try_reap_natural_exit(session_key);
+    }
+
+    fn try_reap_natural_exit(&mut self, session_key: u64) {
+        let Some(session) = self.sessions.get_mut(&session_key) else {
+            return;
+        };
+        if session.reap_emitted || session.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let mut exit_code = None;
+        let mut reaped = false;
+        if let Ok(mut ch) = session.child.lock() {
             match ch.try_wait() {
                 Ok(Some(status)) => {
                     exit_code = status.code();
-                    break;
+                    reaped = true;
                 }
-                Ok(None) if natural_exit && Instant::now() < reap_deadline => {}
-                _ => break,
+                Ok(None) => {}
+                Err(_) => reaped = true,
             }
         } else {
-            break;
+            reaped = true;
         }
-        thread::sleep(Duration::from_millis(5));
+
+        if reaped {
+            session.reap_retries_left = 0;
+            session.reap_emitted = true;
+            emit_natural_exit(session, exit_code);
+        } else {
+            session.reap_retries_left = NATURAL_REAP_MAX_RETRIES;
+            if self
+                .poller
+                .arm_timer(
+                    session.reap_timer_token,
+                    session.reap_timer_token,
+                    NATURAL_REAP_RETRY_INTERVAL,
+                )
+                .is_err()
+            {
+                session.reap_retries_left = 0;
+                session.reap_emitted = true;
+                emit_natural_exit(session, None);
+            }
+        }
     }
-    if natural_exit {
-        let payload = match exit_code {
-            Some(code) => json!({ "event": "session_exited", "exit_code": code }),
-            None => json!({ "event": "session_exited" }),
+
+    fn handle_reap_timer(&mut self, session_key: u64) {
+        let Some(session) = self.sessions.get_mut(&session_key) else {
+            return;
         };
-        log_sink.emit_event("session_exited", payload);
-        telemetry_sink.emit(PtyTelemetryUpdate::ChildExited);
-    }
-    if let Ok(mut guard) = output.lock() {
-        for viewer in guard.viewers.drain(..) {
-            viewer.queue.finish();
+        if session.reap_emitted || session.shutdown.load(Ordering::Acquire) {
+            session.reap_retries_left = 0;
+            return;
         }
+        let mut exit_code = None;
+        let mut done = false;
+        if let Ok(mut ch) = session.child.lock() {
+            match ch.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    done = true;
+                }
+                Ok(None) => {}
+                Err(_) => done = true,
+            }
+        } else {
+            done = true;
+        }
+        if done || session.reap_retries_left <= 1 {
+            session.reap_retries_left = 0;
+            session.reap_emitted = true;
+            emit_natural_exit(session, exit_code);
+        } else {
+            session.reap_retries_left -= 1;
+            if self
+                .poller
+                .arm_timer(
+                    session.reap_timer_token,
+                    session.reap_timer_token,
+                    NATURAL_REAP_RETRY_INTERVAL,
+                )
+                .is_err()
+            {
+                session.reap_retries_left = 0;
+                session.reap_emitted = true;
+                emit_natural_exit(session, None);
+            }
+        }
+    }
+
+    fn handle_idle_timer(&mut self, session_key: u64) {
+        let Some(session) = self.sessions.get_mut(&session_key) else {
+            return;
+        };
+        session.idle_timer_armed = false;
+        let now = Instant::now();
+        self.semantic_events.clear();
+        session.extractor.on_tick(now, &mut self.semantic_events);
+        for ev in self.semantic_events.drain(..) {
+            session.log_sink.emit_event(ev.name, ev.payload);
+        }
+        if let Some(remaining) = session.extractor.idle_remaining(now) {
+            let delay = remaining.max(Duration::from_millis(10));
+            if self
+                .poller
+                .arm_timer(session.idle_timer_token, session.idle_timer_token, delay)
+                .is_ok()
+            {
+                session.idle_timer_armed = true;
+            }
+        }
+    }
+
+    fn handle_master_write(&mut self, session_key: u64) {
+        let Some(session) = self.sessions.get_mut(&session_key) else {
+            return;
+        };
+        let Some(master_fd) = session.master_fd.as_ref().map(AsRawFd::as_raw_fd) else {
+            return;
+        };
+        match flush_deque_to_fd(master_fd, &mut session.master_in_buf) {
+            FlushOutcome::Emptied => {
+                if session.master_write_armed
+                    && self
+                        .poller
+                        .modify(master_fd, session.master_token, PollInterest::Readable)
+                        .is_ok()
+                {
+                    session.master_write_armed = false;
+                }
+            }
+            FlushOutcome::WouldBlock => {}
+            FlushOutcome::Closed => {
+                self.on_master_eof(session_key);
+            }
+        }
+    }
+
+    fn handle_viewer_write(&mut self, session_key: u64, viewer_id: u64) {
+        enum Action {
+            None,
+            Disarm { fd: RawFd, token: usize },
+            Close { shutdown_sock: bool },
+        }
+        let action = {
+            let Some(session) = self.sessions.get_mut(&session_key) else {
+                return;
+            };
+            let Some(viewer) = session.viewers.get_mut(&viewer_id) else {
+                return;
+            };
+            match flush_viewer_out(viewer) {
+                FlushOutcome::Emptied => {
+                    if viewer.close_after_flush {
+                        Action::Close {
+                            shutdown_sock: false,
+                        }
+                    } else if viewer.write_armed {
+                        viewer.write_armed = false;
+                        Action::Disarm {
+                            fd: viewer.fd.as_raw_fd(),
+                            token: viewer.token,
+                        }
+                    } else {
+                        Action::None
+                    }
+                }
+                FlushOutcome::WouldBlock => Action::None,
+                FlushOutcome::Closed => Action::Close {
+                    shutdown_sock: true,
+                },
+            }
+        };
+        match action {
+            Action::None => {}
+            Action::Disarm { fd, token } => {
+                let _ = self.poller.modify(fd, token, PollInterest::Readable);
+            }
+            Action::Close { shutdown_sock } => {
+                self.evict_viewer(session_key, viewer_id, shutdown_sock);
+            }
+        }
+    }
+
+    fn handle_viewer_read(&mut self, session_key: u64, viewer_id: u64) {
+        let Some(viewer_fd) = self
+            .sessions
+            .get(&session_key)
+            .and_then(|s| s.viewers.get(&viewer_id))
+            .map(|v| v.fd.as_raw_fd())
+        else {
+            return;
+        };
+
+        let mut buf = [0u8; 4096];
+        let mut close_viewer = false;
+        for _ in 0..MAX_VIEWER_READS_PER_EVENT {
+            // SAFETY: `viewer_fd` is owned by the active viewer and `buf` is writable.
+            let n = unsafe {
+                libc::read(
+                    viewer_fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                let bytes = &buf[..(n as usize)];
+                if !self.enqueue_master_input(session_key, bytes) {
+                    close_viewer = true;
+                    break;
+                }
+            } else if n == 0 {
+                close_viewer = true;
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                close_viewer = true;
+                break;
+            }
+        }
+        if close_viewer {
+            self.evict_viewer(session_key, viewer_id, false);
+        }
+    }
+
+    fn enqueue_master_input(&mut self, session_key: u64, bytes: &[u8]) -> bool {
+        let Some(session) = self.sessions.get_mut(&session_key) else {
+            return false;
+        };
+        if session.master_eof || session.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(master_fd) = session.master_fd.as_ref().map(AsRawFd::as_raw_fd) else {
+            return false;
+        };
+
+        if session.master_in_buf.is_empty() {
+            let mut offset = 0;
+            while offset < bytes.len() {
+                // SAFETY: `master_fd` is open and non-blocking; `&bytes[offset..]` is readable.
+                let n = unsafe {
+                    libc::write(
+                        master_fd,
+                        bytes[offset..].as_ptr().cast::<libc::c_void>(),
+                        bytes.len() - offset,
+                    )
+                };
+                if n > 0 {
+                    offset += n as usize;
+                } else if n == 0 {
+                    return false;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    return false;
+                }
+            }
+            if offset == bytes.len() {
+                return true;
+            }
+            let rem = &bytes[offset..];
+            if rem.len() > MASTER_IN_QUEUE_MAX_BYTES {
+                return false;
+            }
+            session.master_in_buf.extend(rem);
+        } else {
+            match flush_deque_to_fd(master_fd, &mut session.master_in_buf) {
+                FlushOutcome::Closed => return false,
+                FlushOutcome::Emptied | FlushOutcome::WouldBlock => {}
+            }
+            if session.master_in_buf.len().saturating_add(bytes.len()) > MASTER_IN_QUEUE_MAX_BYTES {
+                return false;
+            }
+            session.master_in_buf.extend(bytes);
+        }
+
+        if !session.master_in_buf.is_empty()
+            && !session.master_write_armed
+            && self
+                .poller
+                .modify(master_fd, session.master_token, PollInterest::ReadWrite)
+                .is_ok()
+        {
+            session.master_write_armed = true;
+        }
+        true
+    }
+
+    fn evict_viewer(&mut self, session_key: u64, viewer_id: u64, shutdown_sock: bool) {
+        let Some(session) = self.sessions.get_mut(&session_key) else {
+            return;
+        };
+        let Some(viewer) = session.viewers.remove(&viewer_id) else {
+            return;
+        };
+        let raw_fd = viewer.fd.as_raw_fd();
+        let _ = self.poller.deregister(raw_fd);
+        self.token_map.remove(&viewer.token);
+        if shutdown_sock {
+            shutdown_fd_both(raw_fd);
+        }
+        session
+            .attached_viewers
+            .store(session.viewers.len(), Ordering::Release);
+        drop(viewer);
     }
 }
 
-fn viewer_input_loop(
-    mut viewer_reader: UnixStream,
-    master_writer: Arc<Mutex<OwnedFd>>,
-    shutdown: Arc<AtomicBool>,
-    alive: Arc<AtomicBool>,
-) {
-    let mut buf = [0u8; 4096];
-    let raw_fd = viewer_reader.as_raw_fd();
+fn emit_natural_exit(session: &ShardSession, exit_code: Option<i32>) {
+    let payload = match exit_code {
+        Some(code) => json!({ "event": "session_exited", "exit_code": code }),
+        None => json!({ "event": "session_exited" }),
+    };
+    session.log_sink.emit_event("session_exited", payload);
+    session.telemetry_sink.emit(PtyTelemetryUpdate::ChildExited);
+}
 
-    while !shutdown.load(Ordering::Acquire) && alive.load(Ordering::Acquire) {
-        match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(50)) {
-            Ok(ready) if ready.readable || ready.hangup => {}
-            Ok(_) => continue,
-            Err(_) => break,
+enum PushViewerOutcome {
+    Ok { need_write_arm: bool },
+    Evict,
+}
+
+fn push_chunk_to_viewer(viewer: &mut ShardViewer, chunk: &[u8]) -> PushViewerOutcome {
+    if chunk.is_empty() {
+        return PushViewerOutcome::Ok {
+            need_write_arm: !viewer.out_buf.is_empty(),
+        };
+    }
+
+    if !viewer.out_buf.is_empty() {
+        match flush_viewer_out(viewer) {
+            FlushOutcome::Closed => return PushViewerOutcome::Evict,
+            FlushOutcome::Emptied | FlushOutcome::WouldBlock => {}
         }
+    }
 
-        match viewer_reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let write_res = {
-                    let Ok(guard) = master_writer.lock() else {
-                        break;
-                    };
-                    write_all_fd_timeout(guard.as_raw_fd(), &buf[..n], PTY_WRITE_TIMEOUT)
-                };
-                if write_res.is_err() {
+    if viewer.out_buf.is_empty() {
+        let fd = viewer.fd.as_raw_fd();
+        let mut offset = 0;
+        while offset < chunk.len() {
+            // SAFETY: `fd` is an open non-blocking viewer socketpair fd and `chunk` is readable.
+            let n = unsafe {
+                libc::write(
+                    fd,
+                    chunk[offset..].as_ptr().cast::<libc::c_void>(),
+                    chunk.len() - offset,
+                )
+            };
+            if n > 0 {
+                offset += n as usize;
+            } else if n == 0 {
+                return PushViewerOutcome::Evict;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
                     break;
                 }
+                return PushViewerOutcome::Evict;
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+        }
+        if offset == chunk.len() {
+            return PushViewerOutcome::Ok {
+                need_write_arm: false,
+            };
+        }
+        viewer.out_buf.extend(&chunk[offset..]);
+        return PushViewerOutcome::Ok {
+            need_write_arm: true,
+        };
+    }
+
+    let live_queued = viewer.out_buf.len().saturating_sub(viewer.replay_remaining);
+    if live_queued > 0 && live_queued.saturating_add(chunk.len()) > VIEWER_QUEUE_MAX_BYTES {
+        return PushViewerOutcome::Evict;
+    }
+    viewer.out_buf.extend(chunk);
+    PushViewerOutcome::Ok {
+        need_write_arm: true,
+    }
+}
+
+fn flush_viewer_out(viewer: &mut ShardViewer) -> FlushOutcome {
+    let fd = viewer.fd.as_raw_fd();
+    while !viewer.out_buf.is_empty() {
+        let (front, _) = viewer.out_buf.as_slices();
+        if front.is_empty() {
+            viewer.out_buf.make_contiguous();
+            continue;
+        }
+        // SAFETY: `fd` is an open non-blocking viewer socketpair fd and `front` is readable.
+        let n = unsafe { libc::write(fd, front.as_ptr().cast::<libc::c_void>(), front.len()) };
+        if n > 0 {
+            let written = n as usize;
+            viewer.out_buf.drain(..written);
+            viewer.replay_remaining = viewer.replay_remaining.saturating_sub(written);
+        } else if n == 0 {
+            return FlushOutcome::Closed;
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return FlushOutcome::WouldBlock;
+            }
+            return FlushOutcome::Closed;
+        }
+    }
+    if viewer.out_buf.capacity() > VIEWER_DRAIN_RETAIN_BYTES {
+        viewer.out_buf.shrink_to(VIEWER_DRAIN_RETAIN_BYTES);
+    }
+    FlushOutcome::Emptied
+}
+
+fn flush_deque_to_fd(fd: RawFd, buf: &mut VecDeque<u8>) -> FlushOutcome {
+    while !buf.is_empty() {
+        let (front, _) = buf.as_slices();
+        if front.is_empty() {
+            buf.make_contiguous();
+            continue;
+        }
+        // SAFETY: `fd` is an open non-blocking descriptor and `front` is readable.
+        let n = unsafe { libc::write(fd, front.as_ptr().cast::<libc::c_void>(), front.len()) };
+        if n > 0 {
+            buf.drain(..(n as usize));
+        } else if n == 0 {
+            return FlushOutcome::Closed;
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return FlushOutcome::WouldBlock;
+            }
+            return FlushOutcome::Closed;
+        }
+    }
+    FlushOutcome::Emptied
+}
+
+fn run_io_shard(poller: FdPoller, cmd_rx: Receiver<ShardCmd>, shutdown: Arc<AtomicBool>) {
+    let mut state = ShardState::new(poller);
+    let mut events: Vec<PollEvent> = Vec::with_capacity(64);
+    while !shutdown.load(Ordering::Acquire) {
+        state.drain_commands(&cmd_rx);
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        match state.poller.wait(&mut events, None) {
+            Ok(0) => continue,
+            Ok(_) => {
+                for &ev in &events {
+                    if ev.wake {
+                        state.drain_commands(&cmd_rx);
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    }
+                    state.handle_event(ev);
+                }
+            }
             Err(_) => break,
         }
     }
+    state.cleanup_all();
 }
 
 fn write_all_fd_timeout(fd: RawFd, mut data: &[u8], timeout: Duration) -> Result<(), PtyError> {
@@ -2286,55 +3091,105 @@ mod teardown {
     }
 
     #[test]
-    fn viewer_queue_delivers_losslessly_and_evicts_stalled_without_blocking()
+    fn pty_io_pool_multiplexes_concurrent_sessions_and_evicts_stalled_viewers()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 1. Non-blocking bounded queue delivers every byte in exact order and flushes
-        //    remaining bytes on `finish()` while staying below `max_bytes`.
-        let queue = Arc::new(ViewerQueue::new());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let q_prod = Arc::clone(&queue);
-        let s_prod = Arc::clone(&shutdown);
-        let producer = thread::spawn(move || {
-            for i in 0u32..500 {
-                let line = format!("{i:04}\n");
-                assert!(q_prod.try_push(line.as_bytes(), &s_prod, 4096));
-            }
-            q_prod.finish();
-        });
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
 
-        let mut received = Vec::new();
-        let mut drain = Vec::new();
-        loop {
-            match queue.take_into(&mut drain) {
-                ViewerTake::Data => received.extend_from_slice(&drain),
-                ViewerTake::Finished => break,
-                ViewerTake::Aborted => return Err("unexpected abort during active drain".into()),
+        let default_shards = PtyIoPool::default_shard_count();
+        assert!(
+            (PTY_IO_SHARD_MIN..=PTY_IO_SHARD_MAX).contains(&default_shards),
+            "default shard count {default_shards} out of [2, 4]"
+        );
+
+        let pool = PtyIoPool::new(2)?;
+        assert_eq!(pool.shard_count(), 2);
+
+        // Spawn 8 concurrent sessions on 2 shards (4 per shard), each with an attached viewer.
+        let mut sessions = Vec::new();
+        let mut viewers = Vec::new();
+        for idx in 0..8usize {
+            let cfg = PtySpawnConfig {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("for i in $(seq 1 80); do printf 'S{idx:02}-%03d\\n' \"$i\"; done; echo DONE_{idx}"),
+                ],
+                ..Default::default()
+            };
+            let sess = LivePtySession::spawn_in_pool(Arc::clone(&pool), format!("pool-s-{idx}"), &cfg)?;
+            let (client, pty_end) = UnixStream::pair()?;
+            client.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let _vid = sess.attach_stream(OwnedFd::from(pty_end), true)?;
+            sessions.push(sess);
+            viewers.push(client);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (idx, viewer) in viewers.iter_mut().enumerate() {
+            let marker = format!("DONE_{idx}");
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 4096];
+            while Instant::now() < deadline {
+                match viewer.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        acc.extend_from_slice(&buf[..n]);
+                        if String::from_utf8_lossy(&acc).contains(&marker) {
+                            break;
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            let text = String::from_utf8_lossy(&acc);
+            assert!(
+                text.contains(&marker),
+                "session {idx} viewer missed completion marker: {text:?}"
+            );
+            assert!(text.contains(&format!("S{idx:02}-001")));
+            assert!(text.contains(&format!("S{idx:02}-080")));
+        }
+
+        // Verify viewer->master bidirectional input on the same pool.
+        let echo_cfg = PtySpawnConfig {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "stty -echo; exec /bin/cat".into()],
+            ..Default::default()
+        };
+        let mut echo_sess = LivePtySession::spawn_in_pool(Arc::clone(&pool), "pool-echo", &echo_cfg)?;
+        thread::sleep(Duration::from_millis(50));
+        let (mut echo_client, echo_pty_end) = UnixStream::pair()?;
+        echo_client.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let _ = echo_sess.attach_stream(OwnedFd::from(echo_pty_end), false)?;
+        echo_client.write_all(b"POOL_BIDIR_OK\n")?;
+        let mut got = Vec::new();
+        let mut tmp = [0u8; 256];
+        let bidir_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < bidir_deadline {
+            match echo_client.read(&mut tmp) {
+                Ok(n) if n > 0 => {
+                    got.extend_from_slice(&tmp[..n]);
+                    if String::from_utf8_lossy(&got).contains("POOL_BIDIR_OK") {
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
-        producer
-            .join()
-            .map_err(|_| "producer thread panicked")?;
+        assert!(String::from_utf8_lossy(&got).contains("POOL_BIDIR_OK"));
+        echo_sess.terminate();
 
-        let expected: String = (0u32..500).map(|i| format!("{i:04}\n")).collect();
-        assert_eq!(String::from_utf8(received)?, expected);
-
-        // 2. Overflow past `max_bytes` evicts a stalled consumer immediately (zero blocking).
-        let stalled = ViewerQueue::new();
-        let no_shutdown = AtomicBool::new(false);
-        assert!(stalled.try_push(&[b'a'; 64], &no_shutdown, 64));
-        let started = Instant::now();
-        assert!(!stalled.try_push(&[b'b'; 16], &no_shutdown, 64));
-        assert!(
-            started.elapsed() < Duration::from_millis(50),
-            "try_push must never block on a full stalled viewer queue"
-        );
-        assert!(matches!(stalled.take_into(&mut drain), ViewerTake::Aborted));
-
-        // 3. Shutdown rejects new pushes immediately without blocking.
-        let shutting_down = ViewerQueue::new();
-        let flag = AtomicBool::new(true);
-        assert!(!shutting_down.try_push(b"ignored", &flag, 64));
-
+        for mut sess in sessions {
+            sess.terminate();
+        }
+        // Pool drops cleanly after all sessions drop (joins both shard threads without hang).
+        drop(pool);
         Ok(())
     }
 

@@ -235,7 +235,7 @@ pub use multibox::{
     OFFLINE_FAILURE_THRESHOLD, WAKE_GRACE_WINDOW_MS,
 };
 pub use pty::{
-    LivePtySession, PtyError, PtyLogChunk, PtyLogDirection, PtyMetrics, PtySpawnConfig,
+    LivePtySession, PtyError, PtyIoPool, PtyLogChunk, PtyLogDirection, PtyMetrics, PtySpawnConfig,
     PtyTelemetryEvent, PtyTelemetryUpdate, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
     MAX_PTY_LOG_CHUNK_BYTES,
 };
