@@ -312,7 +312,7 @@ fn v16_demo_sessions_render_distinct_buddies_badges_disconnected_pill_and_unique
     assert_eq!(rail.sessions()[5].name, "prod-api");
     assert_eq!(rail.sessions()[5].buddy_id, "spark");
     assert!(rail.sessions()[5].disconnected);
-    assert_eq!(rail.sessions()[5].kind, SessionKind::Agy);
+    assert_eq!(rail.sessions()[5].kind, SessionKind::agent("agy"));
 
     let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
     let mut scene = RenderScene::new(
@@ -1376,5 +1376,152 @@ fn ticket_134_left_rail_vertical_scroll_clipping_and_scrollbar() -> TestResult {
     let top = rail.scroll_by_px(-10_000.0, list_rect.height);
     assert_eq!(top, 0.0);
     assert_eq!(rail.scroll_offset_px(), 0.0);
+    Ok(())
+}
+
+#[test]
+fn ticket_479_open_session_kind_serde_and_registry_monograms() -> TestResult {
+    use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
+    use owo_mux::left_rail::{SessionItem, SessionLinkState, SessionStatus};
+    use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
+
+    // 1. Flat-string serde roundtrip + legacy `"open_code"` + unknown future slugs never fail.
+    let decoded_open_code: SessionKind = serde_json::from_str("\"open_code\"")?;
+    assert_eq!(decoded_open_code, SessionKind::agent("opencode"));
+    assert_eq!(serde_json::to_string(&decoded_open_code)?, "\"opencode\"");
+
+    let decoded_future: SessionKind = serde_json::from_str("\"future_coder_9000\"")?;
+    assert_eq!(decoded_future, SessionKind::agent("future_coder_9000"));
+    assert_eq!(
+        serde_json::to_string(&decoded_future)?,
+        "\"future_coder_9000\""
+    );
+
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"shell\"")?,
+        SessionKind::Shell
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"print\"")?,
+        SessionKind::Print
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"kimi\"")?,
+        SessionKind::agent("kimi")
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"grok\"")?,
+        SessionKind::agent("grok")
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"pi\"")?,
+        SessionKind::agent("pi")
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"print:x1c\"")?,
+        SessionKind::Print
+    );
+    // Malformed / secret strings fall back cleanly to Shell so persisted workspaces never fail to load.
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"../evil\\n\"")?,
+        SessionKind::Shell
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456\"")?,
+        SessionKind::Shell
+    );
+
+    // 2. Monograms via AgentRegistry fix `"opencode"` -> `"OPC"` (never `"OPE"`), plus kimi/grok/pi.
+    let pi_manifest = AgentManifest {
+        schema_version: 1,
+        id: "pi".into(),
+        name: "Pi Coding Agent".into(),
+        short_label: Some("Pi".into()),
+        monogram: Some("PI".into()),
+        command: Some("pi".into()),
+        args: Vec::new(),
+        process_aliases: vec!["pi".into()],
+        icon: Some("helper".into()),
+        auth_provider: None,
+        show_in_picker: true,
+    };
+    let registry = AgentRegistry::from_manifests([pi_manifest]);
+
+    let make_item = |id: &str, agent_type: &str, kind: SessionKind| SessionItem {
+        id: id.into(),
+        name: id.into(),
+        folder: String::new(),
+        host: "mbp".into(),
+        workspace: "demo".into(),
+        agent_type: agent_type.into(),
+        kind,
+        status: SessionStatus::Running,
+        link_state: SessionLinkState::Connected,
+        disconnected: false,
+        ctx_pct: None,
+        buddy_id: "neko".into(),
+        hat: BuddyHat::None,
+        accessory: BuddyAccessory::None,
+    };
+
+    let opc = make_item("s-opc", "opencode", SessionKind::from_agent_type("opencode"));
+    let kimi = make_item("s-kim", "kimi", SessionKind::from_agent_type("kimi"));
+    let grok = make_item("s-gro", "grok", SessionKind::from_agent_type("grok"));
+    let pi = make_item("s-pi", "pi", SessionKind::from_agent_type("pi"));
+    let sh = make_item("s-sh", "shell", SessionKind::Shell);
+    let prt = make_item("s-prt", "print", SessionKind::Print);
+
+    assert_eq!(opc.monogram_with_registry(&registry), "OPC");
+    assert_eq!(opc.monogram(), "OPC");
+    assert_eq!(kimi.monogram_with_registry(&registry), "KIM");
+    assert_eq!(grok.monogram_with_registry(&registry), "GRO");
+    assert_eq!(pi.monogram_with_registry(&registry), "PI");
+    assert_eq!(sh.monogram_with_registry(&registry), "SHE");
+    assert_eq!(prt.monogram_with_registry(&registry), "PRT");
+
+    // 3. Boring scene renders exact `"OPC"` / `"KIM"` / `"GRO"` / `"PI"` monograms.
+    let mut rail = LeftRailState::live_local("shell", "mbp", "demo");
+    rail.replace_sessions(
+        Vec::new(),
+        vec![opc, kimi, grok, pi],
+        Some("s-pi"),
+    );
+    assert!(!rail.set_session_agent_profile("s-pi", "pi"));
+    assert_eq!(
+        rail.sessions().iter().find(|s| s.id == "s-pi").map(|s| &s.kind),
+        Some(&SessionKind::agent("pi"))
+    );
+
+    let palettes = PaletteRegistry::new();
+    let boring_theme = palettes.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let mut boring_scene = RenderScene::new(
+        308,
+        900,
+        1.0,
+        boring_theme.tokens.bg,
+        "clean-studio",
+        DisplayMode::Boring,
+    );
+    let mut boring_hits = Vec::new();
+    rail.append_v16_left_rail_scene(
+        Rect::new(10.0, 10.0, 288.0, 860.0),
+        &boring_theme,
+        LeftRailRenderOptions::new(DisplayMode::Boring, true).with_agent_registry(&registry),
+        &mut boring_scene,
+        &mut boring_hits,
+    );
+    for (sid, expected_mono) in [
+        ("s-opc", "OPC"),
+        ("s-kim", "KIM"),
+        ("s-gro", "GRO"),
+        ("s-pi", "PI"),
+    ] {
+        let mono_txt = boring_scene
+            .texts
+            .iter()
+            .find(|t| t.id == format!("session_mono_{sid}"))
+            .ok_or_else(|| format!("missing monogram text for {sid}"))?;
+        assert_eq!(mono_txt.text, expected_mono);
+    }
     Ok(())
 }

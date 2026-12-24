@@ -497,8 +497,47 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
     )?;
     until(|| Ok(daemon.is_connected()))?;
 
+    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    observer.dispatch_dynamic(
+        "ptyd",
+        "session_create",
+        serde_json::from_value(json!({
+            "title": "Base",
+            "session_id": "local-1",
+            "program": "/bin/cat",
+            "cwd": root
+        }))?,
+        None,
+    )?;
+    until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
+
+    let mux = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(root.to_owned()),
+        )?
+        .with_owo_home(root.to_owned()),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let signal = stop.clone();
+        let sock = socket.clone();
+        let runtime = mux.clone();
+        thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
+    };
+
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        until(|| {
+            Ok(mux
+                .lock()
+                .map_err(|_| "mux lock")?
+                .shell()
+                .terminal()
+                .is_attached())
+        })?;
         observer.call_raw(
             "events.subscribe",
             serde_json::from_value(json!({"topics":["ptyd.session.changed"]}))?,
@@ -520,42 +559,168 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
             "icon": "helper",
             "show_in_picker": true
         });
-        let upserted = frontend("agent", json!({"op": "upsert", "agent": pi}))?;
-        assert_eq!(upserted["agent"]["id"], json!("pi"), "{upserted}");
-        assert_eq!(upserted["agents"].as_array().map(Vec::len), Some(10));
+        if matches!(entry, Entry::Simulator) {
+            let upserted = observer.dispatch_dynamic(
+                "ptyd",
+                "agent",
+                serde_json::from_value(json!({"op": "upsert", "agent": pi}))?,
+                None,
+            )?;
+            assert_eq!(upserted["agent"]["id"], json!("pi"));
+        } else {
+            let upserted = frontend("agent", json!({"op": "upsert", "agent": pi}))?;
+            assert_eq!(upserted["agent"]["id"], json!("pi"));
+            assert_eq!(upserted["agents"].as_array().map(Vec::len), Some(10));
 
-        let listed = frontend("agent", json!({"op": "list"}))?;
-        assert_eq!(listed["agents"].as_array().map(Vec::len), Some(10));
-        let got = frontend("agent", json!({"op": "get", "id": "pi"}))?;
-        assert_eq!(got["agent"]["monogram"], json!("PI"));
+            let listed = frontend("agent", json!({"op": "list"}))?;
+            assert_eq!(listed["agents"].as_array().map(Vec::len), Some(10));
+            let got = frontend("agent", json!({"op": "get", "id": "pi"}))?;
+            assert_eq!(got["agent"]["monogram"], json!("PI"));
 
-        // Reserved ID override fails closed without mutating disk.
-        let rejected = frontend(
-            "agent",
-            json!({"op": "upsert", "agent": {"schema_version": 1, "id": "shell", "name": "Bad"}}),
-        )?;
-        assert!(
-            rejected
+            // Reserved ID override fails closed without mutating disk.
+            let rejected = frontend(
+                "agent",
+                json!({"op": "upsert", "agent": {"schema_version": 1, "id": "shell", "name": "Bad"}}),
+            )?;
+            assert!(rejected
                 .as_str()
-                .is_some_and(|s| s.contains("reserved agent id")),
-            "{rejected}"
-        );
+                .is_some_and(|s| s.contains("reserved agent id")));
+        }
 
-        // Manifest-backed session_create sets agent_profile = "pi".
-        let created = frontend(
-            "session_create",
-            json!({"session_id": "pi-t5", "title": "Pi", "preset_id": "pi", "cwd": root}),
-        )?;
-        assert_eq!(created["agent_profile"], json!("pi"), "{created}");
+        // Live Mux bridge observes the upserted `pi` manifest via `ptyd.agent --op list` sync.
         until(|| {
-            Ok(fs::read_to_string(root.join("marker"))
-                .is_ok_and(|s| s.trim() == "PI_READY"))
+            Ok(mux
+                .lock()
+                .map_err(|_| "mux lock")?
+                .shell()
+                .agent_registry()
+                .get("pi")
+                .is_some())
         })?;
 
-        let removed = frontend("agent", json!({"op": "remove", "id": "pi"}))?;
+        // Preset creation parity referencing the `pi` manifest command.
+        let pi_preset = json!({
+            "id": "pi-preset",
+            "name": "Pi Preset",
+            "agent_kind": "pi",
+            "icon": "helper",
+            "workspace_mode": "current",
+            "command": "pi",
+            "args": ["--continue"]
+        });
+        if matches!(entry, Entry::Simulator) {
+            let select = InjectEvent::KeyTap {
+                key: "a".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            };
+            mux.lock().map_err(|_| "mux lock")?.inject(&batch(vec![
+                tap(2),
+                click("session_picker_new_preset"),
+                select.clone(),
+                InjectEvent::Text {
+                    text: "Pi Preset".into(),
+                },
+                click("session_picker_preset_cmd"),
+                select,
+                InjectEvent::Text {
+                    text: "pi --continue".into(),
+                },
+                click("session_picker_preset_icon_helper"),
+                click("session_picker_preset_save"),
+                InjectEvent::KeyTap {
+                    key: "Escape".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+            ]))?;
+        } else {
+            let saved = frontend("preset", json!({"op": "upsert", "preset": pi_preset}))?;
+            assert_eq!(saved["presets"], json!([pi_preset]));
+        }
+        until(|| {
+            let listed = observer.dispatch_dynamic(
+                "ptyd",
+                "preset",
+                serde_json::from_value(json!({"op": "list"}))?,
+                None,
+            )?;
+            Ok(listed["presets"] == json!([pi_preset]) && observed(&mux)? == json!([pi_preset]))
+        })?;
+
+        // Launch the `pi` manifest session across Mux UI (`⌘N×2` -> `session_picker_agent_pi`),
+        // CLI (`ptyd.session_create preset_id=pi`), and MCP (`ptyd.session_create preset_id=pi`).
+        if matches!(entry, Entry::Simulator) {
+            let mut rt = mux.lock().map_err(|_| "mux lock")?;
+            rt.inject(&batch(vec![tap(2)]))?;
+            let (_scene, hits) = rt.build_scene(1024, 768, 1.0)?;
+            assert!(
+                hits.iter().any(|r| r.id == "session_picker_agent_pi"),
+                "live Mux Session Picker must expose Pi manifest card"
+            );
+            rt.inject(&batch(vec![click("session_picker_agent_pi")]))?;
+        } else {
+            let created = frontend(
+                "session_create",
+                json!({"session_id": "pi-t5", "title": "Pi", "preset_id": "pi", "cwd": root}),
+            )?;
+            assert_eq!(created["agent_profile"], json!("pi"));
+        }
+        until(|| {
+            Ok(state(&mut observer)? == json!([2, 2])
+                && fs::read_to_string(root.join("marker"))
+                    .is_ok_and(|s| s.trim() == "PI_READY"))
+        })?;
+
+        // Wait for live Mux left rail to reflect the `pi` session with `"PI"` monogram in Boring mode.
+        until(|| {
+            let rt = mux.lock().map_err(|_| "mux lock")?;
+            let reg = rt.shell().agent_registry();
+            Ok(rt.shell().left_rail().sessions().iter().any(|s| {
+                s.kind == owo_mux::left_rail::SessionKind::agent("pi")
+                    && s.monogram_with_registry(reg) == "PI"
+            }))
+        })?;
+
+        let sessions_reply = observer.dispatch_dynamic(
+            "ptyd",
+            "session_list",
+            serde_json::from_value(json!({}))?,
+            None,
+        )?;
+        let pi_profile = sessions_reply["sessions"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find_map(|s| {
+                    let prof = s.get("agent_profile").and_then(Value::as_str)?;
+                    (prof == "pi").then_some(prof.to_owned())
+                })
+            })
+            .ok_or("missing live pi session in ptyd.session_list")?;
+
+        // Remove `pi` manifest and verify live Mux drops it from its synced AgentRegistry.
+        let removed: Value = if matches!(entry, Entry::Simulator) {
+            Value::Object(observer.dispatch_dynamic(
+                "ptyd",
+                "agent",
+                serde_json::from_value(json!({"op": "remove", "id": "pi"}))?,
+                None,
+            )?)
+        } else {
+            frontend("agent", json!({"op": "remove", "id": "pi"}))?
+        };
         assert_eq!(removed["removed"], json!("pi"));
         assert_eq!(removed["agents"].as_array().map(Vec::len), Some(9));
         assert!(!data.join("agents/pi.json").exists());
+        until(|| {
+            Ok(mux
+                .lock()
+                .map_err(|_| "mux lock")?
+                .shell()
+                .agent_registry()
+                .get("pi")
+                .is_none())
+        })?;
 
         thread::sleep(Duration::from_millis(100));
         let counts = state(&mut observer)?;
@@ -564,10 +729,11 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
             .iter()
             .filter(|m| m.as_str() == "event.emit")
             .count();
-        // 1 upsert + 1 session_create + 1 remove = 3 ptyd.session.changed events.
-        assert_eq!(events, 3);
+        // 1 agent upsert + 1 preset upsert + 1 session_create + 1 agent remove = 4 events.
+        assert_eq!(events, 4);
         Ok(json!({
-            "agent_profile": created["agent_profile"],
+            "agent_profile": pi_profile,
+            "preset_agent_kind": observed(&mux)?[0]["agent_kind"],
             "state": counts,
             "events": events,
             "marker": fs::read_to_string(root.join("marker"))?,
@@ -575,18 +741,33 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
         }))
     })();
 
+    stop.store(true, Ordering::SeqCst);
+    worker
+        .join()
+        .map_err(|_| "Mux worker panic")?
+        .map_err(|e| e.to_string())?;
     daemon.stop();
     result
 }
 
 pub(super) fn agent() -> Result {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     let mut baseline = None;
-    for (entry, label) in [(Entry::Cli, "CLI"), (Entry::Mcp, "MCP")] {
-        let root = std::env::temp_dir().join(format!("t5-agent-{}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise_agent(entry, &root);
-        fs::remove_dir_all(&root)?;
-        let trace = result?;
+    for (entry, label) in [
+        (Entry::Simulator, "Mux"),
+        (Entry::Cli, "CLI"),
+        (Entry::Mcp, "MCP"),
+    ] {
+        let root = TempDirGuard(
+            std::env::temp_dir().join(format!("t5-agent-{}-{label}", std::process::id())),
+        );
+        fs::DirBuilder::new().mode(0o700).create(&root.0)?;
+        let trace = exercise_agent(entry, &root.0)?;
         println!("{}", json!({"action":"ptyd.agent","entry":label,"trace":trace}));
         if let Some(expected) = &baseline {
             assert_eq!(expected, &trace);
@@ -599,7 +780,7 @@ pub(super) fn agent() -> Result {
     }
     println!(
         "{}",
-        json!({"action":"ptyd.agent","case":"upsert, list, get, reject reserved, manifest launch and remove","status":"verified"})
+        json!({"action":"ptyd.agent","case":"pi manifest, preset, launch, monogram and remove parity across Mux, CLI and MCP","status":"verified"})
     );
     Ok(())
 }

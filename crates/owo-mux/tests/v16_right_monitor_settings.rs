@@ -3844,3 +3844,168 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_collision() -> TestResult {
+    use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
+
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let clock = ManualClock::new(30_000);
+
+    // Register a custom agent declaring its own auth_provider to prove dynamic chip expansion.
+    let reg = AgentRegistry::from_manifests([AgentManifest {
+        schema_version: 1,
+        id: "pi".into(),
+        name: "Pi Coding Agent".into(),
+        short_label: Some("Pi".into()),
+        monogram: Some("PI".into()),
+        command: Some("pi".into()),
+        args: Vec::new(),
+        process_aliases: vec!["pi".into()],
+        icon: Some("helper".into()),
+        auth_provider: Some("pi_cloud".into()),
+        show_in_picker: true,
+    }]);
+    shell.set_agent_registry(reg);
+
+    // Must include `gemini`, all decoupled `ModelApi`/`CloudAuth` providers, and `pi_cloud`.
+    let provider_ids: Vec<&str> = shell
+        .settings()
+        .available_auth_providers()
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for expected in [
+        "gh",
+        "aws",
+        "tailscale",
+        "anthropic",
+        "openai",
+        "google",
+        "bedrock",
+        "vertex",
+        "openrouter",
+        "xai",
+        "kimi",
+        "local",
+        "agy",
+        "gemini",
+        "claude",
+        "codex",
+        "grok",
+        "pi_cloud",
+    ] {
+        assert!(
+            provider_ids.contains(&expected),
+            "available_auth_providers missing expected provider"
+        );
+    }
+
+    // Open Settings -> Auth category and verify dynamic card height > legacy 104px + every chip fits.
+    shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: ",".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("settings_cat_auth".into()),
+                    meta: false,
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let (scene, hits) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 30_100)?;
+    let card = scene
+        .quads
+        .iter()
+        .find(|q| q.id == "settings_row_auth.enabled_providers")
+        .ok_or("missing auth.enabled_providers card quad")?;
+    assert!(
+        card.height > 104.0,
+        "dynamic auth card height ({}) must grow beyond legacy 104.0px for 18 providers",
+        card.height
+    );
+    for pid in ["gemini", "agy", "anthropic", "openai", "openrouter", "pi_cloud"] {
+        let chip = find_rect(&hits, &format!("settings_auth_prov_{pid}"))
+            .ok_or_else(|| format!("missing chip hitbox for {pid}"))?;
+        assert!(
+            chip.y >= card.y && chip.y + chip.height <= card.y + card.height + 0.5,
+            "chip {pid} ({}..{}) overflowed card ({}..{})",
+            chip.y,
+            chip.y + chip.height,
+            card.y,
+            card.y + card.height
+        );
+    }
+
+    // Toggling `gemini` off must leave `agy` enabled; toggling `anthropic` on adds it cleanly.
+    shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("settings_auth_prov_gemini".into()),
+                    meta: false,
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("settings_auth_prov_anthropic".into()),
+                    meta: false,
+                },
+            ],
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    let enabled: Vec<String> = shell
+        .settings()
+        .entries()
+        .iter()
+        .find(|e| e.key == "auth.enabled_providers")
+        .and_then(|e| e.current_value.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(!enabled.iter().any(|p| p == "gemini"));
+    assert!(enabled.iter().any(|p| p == "agy"));
+    assert!(enabled.iter().any(|p| p == "anthropic"));
+
+    // Untrusted/unknown/secret provider click targets must fail closed without mutating config.
+    assert!(!shell
+        .settings_mut()
+        .apply_click("settings_auth_prov_unknown_rogue", 30_200));
+    assert!(!shell
+        .settings_mut()
+        .apply_click("settings_auth_prov_", 30_201));
+
+    // Removing the custom agent cleans up its custom auth chip from Settings.
+    shell.set_agent_registry(AgentRegistry::with_builtins());
+    assert!(!shell
+        .settings()
+        .available_auth_providers()
+        .iter()
+        .any(|(id, _)| id == "pi_cloud"));
+    Ok(())
+}

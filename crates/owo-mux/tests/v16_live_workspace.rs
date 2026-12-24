@@ -755,10 +755,11 @@ fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
     assert_eq!(cli_only[1].id, "github");
     assert_eq!(cli_only[2].id, "tailscale");
 
-    // authd with alias IDs ("gh", "agy") + extra provider ("claude") overrides without duplicates.
+    // authd with alias ID ("gh") + distinct providers ("agy", "claude") overrides matching CLI
+    // entries without colliding `agy` onto `gemini`.
     let now_ms = 1_700_000_000_000u64;
     let authd_json = json!({
-        "enabled_providers": ["gh", "agy", "claude"],
+        "enabled_providers": ["gh", "agy", "gemini", "claude"],
         "profiles": [
             {
                 "provider": "gh",
@@ -770,9 +771,9 @@ fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
             },
             {
                 "provider": "agy",
-                "profile": "team-gemini",
+                "profile": "team-agy",
                 "status": "expiring",
-                "tier": "tier2_resume",
+                "tier": "tier2_handoff",
                 "is_active": true,
                 "expires_at_unix_ms": now_ms + 600_000
             },
@@ -780,7 +781,7 @@ fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
                 "provider": "claude",
                 "profile": "personal",
                 "status": "fresh",
-                "tier": "tier2_resume",
+                "tier": "tier2_handoff",
                 "is_active": true,
                 "expires_at_unix_ms": now_ms + 7_200_000
             }
@@ -788,15 +789,16 @@ fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
     });
     let authd = map_auth_list_to_providers(authd_json.as_object().ok_or("obj")?, now_ms);
     let merged = merge_auth_providers(&cli, &authd);
-    assert_eq!(merged.len(), 4);
-    assert_eq!(merged[0].id, "agy");
-    assert_eq!(merged[0].profile, "team-gemini");
-    assert_eq!(merged[0].status, AuthProviderStatus::Expiring);
+    assert_eq!(merged.len(), 5);
+    assert_eq!(merged[0].id, "gemini");
     assert_eq!(merged[1].id, "gh");
     assert_eq!(merged[1].profile, "work-org");
     assert_eq!(merged[2].id, "tailscale");
     assert_eq!(merged[2].profile, "mbp");
-    assert_eq!(merged[3].id, "claude");
+    assert_eq!(merged[3].id, "agy");
+    assert_eq!(merged[3].profile, "team-agy");
+    assert_eq!(merged[3].status, AuthProviderStatus::Expiring);
+    assert_eq!(merged[4].id, "claude");
     Ok(())
 }
 
@@ -3159,8 +3161,12 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
 fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> TestResult {
     assert_eq!(canonical_auth_provider_key("gh"), "github");
     assert_eq!(canonical_auth_provider_key("GitHub"), "github");
-    assert_eq!(canonical_auth_provider_key("agy"), "gemini");
+    assert_eq!(canonical_auth_provider_key("agy"), "agy");
     assert_eq!(canonical_auth_provider_key("GEMINI"), "gemini");
+    assert_ne!(
+        canonical_auth_provider_key("agy"),
+        canonical_auth_provider_key("gemini")
+    );
     assert_eq!(canonical_auth_provider_key("ts"), "tailscale");
     assert_eq!(canonical_auth_provider_key("tailscale"), "tailscale");
 
@@ -3175,7 +3181,7 @@ fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> Test
 
     rt.apply_cli_auth_providers(sample_cli_auth_providers(true, true));
 
-    // Default Settings `auth.enabled_providers` uses ["gh", "aws", "tailscale", "agy", "claude", "codex"].
+    // Default Settings `auth.enabled_providers` includes both "agy" and "gemini" separately.
     // Syncing from Settings must match canonical keys so CLI-probed "gemini" and "github" stay enabled!
     rt.shell_mut().sync_shell_from_settings();
     assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (3, 3));
@@ -3223,19 +3229,27 @@ fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> Test
         .iter()
         .any(|p| p.id == "gemini"));
 
-    // `map_auth_list_to_providers` also matches canonical aliases in `enabled_providers`.
+    // `map_auth_list_to_providers` matches canonical aliases (`gh`/`github`, `ts`/`tailscale`)
+    // while keeping `agy` and `gemini` distinct.
     let now_ms = 1_700_000_000_000u64;
     let alias_list = json!({
-        "enabled_providers": ["gh", "agy", "ts"],
+        "enabled_providers": ["gh", "gemini", "ts"],
         "profiles": [
             { "provider": "github", "profile": "work", "status": "fresh", "tier": "tier1_instant", "is_active": true },
-            { "provider": "gemini", "profile": "team", "status": "fresh", "tier": "tier2_resume", "is_active": true },
+            { "provider": "gemini", "profile": "team", "status": "fresh", "tier": "tier2_handoff", "is_active": true },
+            { "provider": "agy", "profile": "antigrav", "status": "fresh", "tier": "tier2_handoff", "is_active": true },
             { "provider": "tailscale", "profile": "corp", "status": "fresh", "tier": "tier1_instant", "is_active": true }
         ]
     });
     let mapped = map_auth_list_to_providers(alias_list.as_object().ok_or("obj")?, now_ms);
-    assert_eq!(mapped.len(), 3);
-    assert!(mapped.iter().all(|p| p.enabled));
+    assert_eq!(mapped.len(), 4);
+    assert!(mapped.iter().find(|p| p.id == "github").is_some_and(|p| p.enabled));
+    assert!(mapped.iter().find(|p| p.id == "gemini").is_some_and(|p| p.enabled));
+    assert!(mapped.iter().find(|p| p.id == "tailscale").is_some_and(|p| p.enabled));
+    assert!(
+        mapped.iter().find(|p| p.id == "agy").is_some_and(|p| !p.enabled),
+        "enabling gemini must not silently enable agy"
+    );
     Ok(())
 }
 
@@ -8815,5 +8829,219 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         fun_capture.layout_rects, boring_capture.layout_rects,
         "Fun and Boring canonical_rects must stay bit-for-bit identical after adding habitat_hearts"
     );
+    Ok(())
+}
+
+#[test]
+fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace_and_capture_invariance(
+) -> TestResult {
+    use owo_mux::left_rail::SessionKind;
+    use owo_mux::shell::PersistedMuxWorkspace;
+
+    // 1. Legacy `mux.workspace` v1 JSON with `"open_code"` and unknown future slug deserializes cleanly.
+    let legacy_json = json!({
+        "version": 1,
+        "active_session_id": "s-pi",
+        "right_panel_open": true,
+        "right_panel_tab": "tickets",
+        "folders": [],
+        "sessions": [
+            {
+                "session_id": "s-opc",
+                "name": "opencode-sess",
+                "agent_type": "open_code",
+                "kind": "open_code"
+            },
+            {
+                "session_id": "s-future",
+                "name": "future-sess",
+                "agent_type": "future_coder",
+                "kind": "future_coder"
+            }
+        ]
+    });
+    let parsed_ws: PersistedMuxWorkspace = serde_json::from_value(legacy_json)?;
+    assert_eq!(parsed_ws.sessions[0].kind, Some(SessionKind::agent("opencode")));
+    assert_eq!(
+        parsed_ws.sessions[1].kind,
+        Some(SessionKind::agent("future_coder"))
+    );
+    let roundtrip = serde_json::to_value(&parsed_ws)?;
+    assert_eq!(roundtrip["sessions"][0]["kind"], json!("opencode"));
+    assert_eq!(roundtrip["sessions"][1]["kind"], json!("future_coder"));
+
+    // 2. Dropping `$OWO_HOME/agents/pi.json` loads immediately on `MuxRuntime::with_owo_home`,
+    //    and headless `mux.capture` preserves 26px Top-Bar pills + Boring/Fun layout invariance.
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp = TempDirGuard(make_temp_dir("ticket-479-owo-home-capture")?);
+    let agents_dir = tmp.0.join("agents");
+    fs::create_dir_all(&agents_dir)?;
+    fs::write(
+        agents_dir.join("pi.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "id": "pi",
+            "name": "Pi Coding Agent",
+            "short_label": "Pi",
+            "monogram": "PI",
+            "command": "pi",
+            "process_aliases": ["pi"],
+            "icon": "helper",
+            "show_in_picker": true
+        }))?,
+    )?;
+
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(1_000),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+        Some(tmp.0.clone()),
+    )?
+    .with_owo_home(tmp.0.clone());
+
+    assert!(rt.shell().agent_registry().get("pi").is_some());
+    assert!(rt.shell_mut().set_default_session_preset(Some("pi"), 1_010));
+    assert_eq!(rt.shell().effective_default_session_preset(), "pi");
+
+    rt.shell_mut().apply_persisted_workspace(parsed_ws);
+    rt.apply_live_ptyd_sessions(
+        json!({
+            "sessions": [
+                {
+                    "live": true,
+                    "agent_profile": "pi",
+                    "session": {
+                        "session_id": "s-pi",
+                        "title": "Pi Live",
+                        "cwd": tmp.0.to_string_lossy(),
+                        "host_id": "local"
+                    }
+                },
+                {
+                    "live": true,
+                    "agent_profile": "opencode",
+                    "session": {
+                        "session_id": "s-opc",
+                        "title": "OpenCode Live",
+                        "cwd": tmp.0.to_string_lossy(),
+                        "host_id": "local"
+                    }
+                },
+                {
+                    "live": true,
+                    "session": {
+                        "session_id": "s-future",
+                        "title": "Future Live",
+                        "cwd": tmp.0.to_string_lossy(),
+                        "host_id": "local"
+                    }
+                }
+            ]
+        })
+        .as_object()
+        .ok_or("sessions obj")?,
+    );
+    let pi_row = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "s-pi")
+        .ok_or("missing s-pi")?;
+    assert_eq!(pi_row.kind, SessionKind::agent("pi"));
+    assert_eq!(
+        pi_row.monogram_with_registry(rt.shell().agent_registry()),
+        "PI"
+    );
+    let future_row = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "s-future")
+        .ok_or("missing s-future")?;
+    assert_eq!(future_row.kind, SessionKind::agent("future_coder"));
+
+    // Layer B poller emitting `"generic_shell"` must NOT downgrade custom registered agent `pi`.
+    rt.apply_live_data_update(owo_mux::live_data::LiveDataUpdate::SessionAgentTelemetry {
+        session_id: "s-pi".to_owned(),
+        agent_profile: "generic_shell".to_owned(),
+        ctx_pct: None,
+        model: None,
+        quota: None,
+        live_cwd: None,
+    });
+    assert_eq!(
+        rt.shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "s-pi")
+            .map(|s| &s.kind),
+        Some(&SessionKind::agent("pi")),
+        "Layer B poller must never downgrade open custom agent pi back to Shell"
+    );
+
+    rt.shell_mut().set_buddy_installed(true);
+    rt.shell_mut().set_display_mode(owo_mux::DisplayMode::Fun);
+    let fun_cap = rt.capture(&owo_ctl::CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: Some(tmp.0.join("fun-479.png").to_string_lossy().into_owned()),
+        width: Some(DEFAULT_CAPTURE_WIDTH),
+        height: Some(DEFAULT_CAPTURE_HEIGHT),
+        scale: Some(1.0),
+        include_layout_rects: true,
+        host_id: None,
+        extra: Map::new(),
+    })?;
+    rt.shell_mut()
+        .set_display_mode(owo_mux::DisplayMode::Boring);
+    let boring_cap = rt.capture(&owo_ctl::CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: Some(tmp.0.join("boring-479.png").to_string_lossy().into_owned()),
+        width: Some(DEFAULT_CAPTURE_WIDTH),
+        height: Some(DEFAULT_CAPTURE_HEIGHT),
+        scale: Some(1.0),
+        include_layout_rects: true,
+        host_id: None,
+        extra: Map::new(),
+    })?;
+    assert_eq!(
+        fun_cap.layout_rects, boring_cap.layout_rects,
+        "Fun and Boring canonical layout_rects must stay bit-for-bit identical with Pi session"
+    );
+    let (boring_scene, _) =
+        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(boring_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "session_mono_s-pi" && t.text == "PI"));
+    assert!(boring_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "session_mono_s-opc" && t.text == "OPC"));
+    let top_bar_pills: Vec<_> = boring_scene
+        .quads
+        .iter()
+        .filter(|q| q.kind == "top_bar_item" && q.y < 44.0)
+        .collect();
+    assert!(
+        !top_bar_pills.is_empty(),
+        "expected >= 1 top_bar_item pill in Top Bar"
+    );
+    for pill in top_bar_pills {
+        assert!(
+            (pill.height - 26.0).abs() <= 0.5,
+            "Top-Bar pill violated 26px height invariant: {}",
+            pill.height
+        );
+    }
+
     Ok(())
 }

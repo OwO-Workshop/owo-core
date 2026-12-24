@@ -2,7 +2,10 @@
 //! inline session/folder rename, `Cmd+Shift+N` new folder, safe-ungroup folder delete,
 //! and consolidated `4x2` keybar with twin `3x2` pixel pips (`OwO-Workshop/owo-core-v2#10`).
 
-use owo_ctl::LayoutRect;
+use std::sync::OnceLock;
+
+use owo_ctl::agent_registry::AgentRegistry;
+use owo_ctl::{contains_raw_secret, LayoutRect};
 use serde::{Deserialize, Serialize};
 
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
@@ -172,69 +175,105 @@ pub struct BuddyAmbientProjection {
     pub fallback_reason: Option<String>,
 }
 
-/// Canonical session workload kind mapped to Boring `3`-char monograms
-/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`PRT`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+fn builtin_agent_registry() -> &'static AgentRegistry {
+    static BUILTIN: OnceLock<AgentRegistry> = OnceLock::new();
+    BUILTIN.get_or_init(AgentRegistry::with_builtins)
+}
+
+/// Open session workload kind mapped to Boring monograms via [`AgentRegistry`]
+/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`KIM`/`GRO`/`PRT`, plus custom manifests like `pi`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SessionKind {
     #[default]
     Shell,
-    Claude,
-    Codex,
-    Agy,
-    Gemini,
-    OpenCode,
-    Aider,
     Print,
+    Agent(String),
+}
+
+impl Serialize for SessionKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_slug())
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_wire_slug(&raw))
+    }
 }
 
 impl SessionKind {
-    /// Crisp 3-character Boring monogram (`SHE`, `CLA`, `COD`, `AGY`, `GEM`, `OPC`, `AID`, `PRT`).
+    /// Convenience constructor normalizing `slug` through [`Self::from_agent_type`].
     #[must_use]
-    pub const fn monogram(self) -> &'static str {
+    pub fn agent(slug: impl AsRef<str>) -> Self {
+        Self::from_agent_type(slug.as_ref())
+    }
+
+    /// Canonical flat wire slug (`"shell"`, `"print"`, or the open agent slug).
+    #[must_use]
+    pub fn as_slug(&self) -> &str {
         match self {
-            Self::Shell => "SHE",
-            Self::Claude => "CLA",
-            Self::Codex => "COD",
-            Self::Agy => "AGY",
-            Self::Gemini => "GEM",
-            Self::OpenCode => "OPC",
-            Self::Aider => "AID",
-            Self::Print => "PRT",
+            Self::Shell => "shell",
+            Self::Print => "print",
+            Self::Agent(slug) => slug.as_str(),
         }
     }
 
-    /// Infers [`SessionKind`] from a canonical agent type slug.
+    /// Returns `true` when this kind is [`Self::Agent`] matching `slug` case-insensitively.
+    #[must_use]
+    pub fn is_agent(&self, slug: &str) -> bool {
+        matches!(self, Self::Agent(s) if s.eq_ignore_ascii_case(slug))
+    }
+
+    /// Parses a persisted flat-string wire slug (`"open_code"` -> `Agent("opencode")`,
+    /// valid unknown future slugs -> `Agent(slug)`, invalid/secret strings -> `Shell` so
+    /// `PersistedMuxWorkspace` never fails to load).
+    #[must_use]
+    pub fn from_wire_slug(raw: &str) -> Self {
+        Self::from_agent_type(raw)
+    }
+
+    /// Resolves the Boring monogram through `registry` (`SHE`, `PRT`, `OPC`, `KIM`, `GRO`, …).
+    #[must_use]
+    pub fn monogram_with_registry(&self, registry: &AgentRegistry) -> String {
+        match self {
+            Self::Shell => "SHE".to_owned(),
+            Self::Print => "PRT".to_owned(),
+            Self::Agent(slug) => registry.monogram_for(slug),
+        }
+    }
+
+    /// Resolves the Boring monogram using the cached built-in [`AgentRegistry`] seed.
+    #[must_use]
+    pub fn monogram(&self) -> String {
+        self.monogram_with_registry(builtin_agent_registry())
+    }
+
+    /// Infers [`SessionKind`] from an open or canonical agent type slug.
     #[must_use]
     pub fn from_agent_type(agent_type: &str) -> Self {
-        match owo_ctl::agent_profile::canonical_profile_id(agent_type) {
-            "claude" => Self::Claude,
-            "codex" => Self::Codex,
-            "agy" => Self::Agy,
-            "gemini" => Self::Gemini,
-            "opencode" => Self::OpenCode,
-            "aider" => Self::Aider,
-            "print" => Self::Print,
-            _ => {
-                let lower = agent_type.trim().to_ascii_lowercase();
-                if lower.starts_with("cla") {
-                    Self::Claude
-                } else if lower.starts_with("cod") {
-                    Self::Codex
-                } else if lower.starts_with("agy") || lower.starts_with("antigravity") {
-                    Self::Agy
-                } else if lower.starts_with("gem") {
-                    Self::Gemini
-                } else if lower.starts_with("opc") || lower.starts_with("opencode") {
-                    Self::OpenCode
-                } else if lower.starts_with("aid") {
-                    Self::Aider
-                } else if lower == "print" || lower == "prt" || lower.starts_with("print") {
-                    Self::Print
-                } else {
-                    Self::Shell
-                }
-            }
+        let lower = agent_type.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower == "shell" || lower == "generic_shell" {
+            return Self::Shell;
+        }
+        if lower == "print" || lower == "prt" || lower.starts_with("print:") {
+            return Self::Print;
+        }
+        if contains_raw_secret(&lower) {
+            return Self::Shell;
+        }
+        let normalized = owo_ctl::agent_profile::normalize_agent_slug(&lower);
+        if normalized == "shell" {
+            Self::Shell
+        } else {
+            Self::Agent(normalized)
         }
     }
 }
@@ -752,21 +791,31 @@ impl SessionItem {
         }
     }
 
-    /// Crisp 3-character Boring monogram replacing Fun sprites inside the `38x38` tile slot.
+    /// Crisp Boring monogram replacing Fun sprites inside the `38x38` tile slot, resolved
+    /// through `registry` (`opencode`->`"OPC"`, `kimi`->`"KIM"`, `grok`->`"GRO"`, `pi`->`"PI"`).
+    #[must_use]
+    pub fn monogram_with_registry(&self, registry: &AgentRegistry) -> String {
+        match &self.kind {
+            SessionKind::Print => "PRT".to_owned(),
+            SessionKind::Agent(slug) => registry.monogram_for(slug),
+            SessionKind::Shell => {
+                let trimmed = self.agent_type.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("shell")
+                    || trimmed.eq_ignore_ascii_case("generic_shell")
+                {
+                    "SHE".to_owned()
+                } else {
+                    registry.monogram_for(trimmed)
+                }
+            }
+        }
+    }
+
+    /// Crisp Boring monogram replacing Fun sprites inside the `38x38` tile slot using cached built-ins.
     #[must_use]
     pub fn monogram(&self) -> String {
-        let from_agent: String = self
-            .agent_type
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .take(3)
-            .collect::<String>()
-            .to_ascii_uppercase();
-        if from_agent.is_empty() {
-            self.kind.monogram().to_owned()
-        } else {
-            from_agent
-        }
+        self.monogram_with_registry(builtin_agent_registry())
     }
 }
 
@@ -1076,6 +1125,7 @@ pub struct LeftRailRenderOptions<'a> {
     pub hold_delete: Option<(&'a str, u64)>,
     pub buddy_catalog: Option<&'a BuddyCatalog>,
     pub buddy_gear_enabled: bool,
+    pub agent_registry: Option<&'a AgentRegistry>,
 }
 
 impl<'a> LeftRailRenderOptions<'a> {
@@ -1101,6 +1151,7 @@ impl<'a> LeftRailRenderOptions<'a> {
             hold_delete: None,
             buddy_catalog: None,
             buddy_gear_enabled: true,
+            agent_registry: None,
         }
     }
 
@@ -1176,6 +1227,12 @@ impl<'a> LeftRailRenderOptions<'a> {
         self.buddy_catalog = Some(catalog);
         self
     }
+
+    #[must_use]
+    pub const fn with_agent_registry(mut self, registry: &'a AgentRegistry) -> Self {
+        self.agent_registry = Some(registry);
+        self
+    }
 }
 
 /// State for the Variant `#16` `288px` Left Rail.
@@ -1249,7 +1306,7 @@ impl LeftRailState {
                     host: "mbp".into(),
                     workspace: "owo-core-v2".into(),
                     agent_type: "claude".into(),
-                    kind: SessionKind::Claude,
+                    kind: SessionKind::agent("claude"),
                     status: SessionStatus::Running,
                     link_state: SessionLinkState::Connected,
                     disconnected: false,
@@ -1265,7 +1322,7 @@ impl LeftRailState {
                     host: "mini".into(),
                     workspace: "owo-spec".into(),
                     agent_type: "agy".into(),
-                    kind: SessionKind::Agy,
+                    kind: SessionKind::agent("agy"),
                     status: SessionStatus::NeedsAttention,
                     link_state: SessionLinkState::Connected,
                     disconnected: false,
@@ -1281,7 +1338,7 @@ impl LeftRailState {
                     host: "mbp".into(),
                     workspace: "hw-studio".into(),
                     agent_type: "codex".into(),
-                    kind: SessionKind::Codex,
+                    kind: SessionKind::agent("codex"),
                     status: SessionStatus::Idle,
                     link_state: SessionLinkState::Connected,
                     disconnected: false,
@@ -1337,7 +1394,7 @@ impl LeftRailState {
                     host: "mbp".into(),
                     workspace: "owo-core-v2".into(),
                     agent_type: "claude".into(),
-                    kind: SessionKind::Claude,
+                    kind: SessionKind::agent("claude"),
                     status: SessionStatus::Running,
                     link_state: SessionLinkState::Connected,
                     disconnected: false,
@@ -1369,7 +1426,7 @@ impl LeftRailState {
                     host: "mbp".into(),
                     workspace: "hw-studio".into(),
                     agent_type: "codex".into(),
-                    kind: SessionKind::Codex,
+                    kind: SessionKind::agent("codex"),
                     status: SessionStatus::Idle,
                     link_state: SessionLinkState::Connected,
                     disconnected: false,
@@ -1385,7 +1442,7 @@ impl LeftRailState {
                     host: "mini".into(),
                     workspace: "speak-local".into(),
                     agent_type: "claude".into(),
-                    kind: SessionKind::Claude,
+                    kind: SessionKind::agent("claude"),
                     status: SessionStatus::Idle,
                     link_state: SessionLinkState::Connected,
                     disconnected: false,
@@ -1417,7 +1474,7 @@ impl LeftRailState {
                     host: "aws-ssm".into(),
                     workspace: "prod-api".into(),
                     agent_type: "agy".into(),
-                    kind: SessionKind::Agy,
+                    kind: SessionKind::agent("agy"),
                     status: SessionStatus::NeedsAttention,
                     link_state: SessionLinkState::Disconnected,
                     disconnected: true,
@@ -2313,23 +2370,18 @@ impl LeftRailState {
         true
     }
 
-    /// Updates a session's detected canonical agent profile slug and [`SessionKind`] in place.
+    /// Updates a session's detected open/canonical agent profile slug and [`SessionKind`] in place.
     /// Returns `true` if either field changed.
     pub fn set_session_agent_profile(&mut self, session_id: &str, profile_id: &str) -> bool {
         let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
             return false;
         };
-        let canonical = owo_ctl::agent_profile::canonical_profile_id(profile_id);
-        let next_agent_type = if canonical == "generic_shell" {
-            "shell"
-        } else {
-            canonical
-        };
-        let next_kind = SessionKind::from_agent_type(canonical);
+        let next_agent_type = owo_ctl::agent_profile::normalize_agent_slug(profile_id);
+        let next_kind = SessionKind::from_agent_type(&next_agent_type);
         if sess.agent_type == next_agent_type && sess.kind == next_kind {
             return false;
         }
-        sess.agent_type = next_agent_type.to_owned();
+        sess.agent_type = next_agent_type;
         sess.kind = next_kind;
         true
     }
@@ -4545,6 +4597,9 @@ impl LeftRailState {
                 },
             );
         } else {
+            let mono = opts
+                .agent_registry
+                .map_or_else(|| sess.monogram(), |reg| sess.monogram_with_registry(reg));
             push_text(
                 scene,
                 format!("session_mono_{}", sess.id),
@@ -4552,7 +4607,7 @@ impl LeftRailState {
                 av_y + 11.0,
                 38.0,
                 16.0,
-                sess.monogram(),
+                mono,
                 10.0,
                 true,
                 t.accent,

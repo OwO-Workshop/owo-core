@@ -2497,36 +2497,75 @@ pub fn map_service_health_to_daemons_with_sampler(
     (rows, speak_online)
 }
 
-fn auth_provider_meta(id: &str) -> (&'static str, &'static str, AuthSwitchTier) {
-    let (label, desc) = match id {
-        "gh" | "github" => ("GH", "GitHub CLI & SSH signing"),
-        "aws" => ("AWS", "AWS SSO / STS session"),
-        "ts" | "tailscale" => ("TS", "Tailscale mesh identity"),
-        "agy" | "gemini" => ("AGY", "Antigravity agent OAuth"),
-        "claude" => ("Claude", "Claude Code CLI session"),
-        "codex" => ("Codex", "OpenAI Codex CLI token"),
-        "kimi" => ("Kimi", "Kimi agent CLI token"),
-        "grok" => ("Grok", "Grok agent CLI token"),
-        _ => ("Auth", "Fleet auth provider"),
+/// Formats an unknown auth provider slug into a readable title-cased chip label,
+/// falling back to `"Auth"` when no alphanumeric segments exist.
+#[must_use]
+pub(crate) fn title_case_provider_id(id: &str) -> String {
+    let label = id
+        .trim()
+        .to_ascii_lowercase()
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().to_string();
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if label.is_empty() {
+        "Auth".to_owned()
+    } else {
+        label
+    }
+}
+
+fn auth_provider_meta(id: &str) -> (String, &'static str, AuthSwitchTier) {
+    let lower = id.trim().to_ascii_lowercase();
+    let (label, desc): (String, &'static str) = match lower.as_str() {
+        "gh" | "github" => ("GH".to_owned(), "GitHub CLI & SSH signing"),
+        "aws" => ("AWS".to_owned(), "AWS SSO / STS session"),
+        "ts" | "tailscale" => ("TS".to_owned(), "Tailscale mesh identity"),
+        "anthropic" => ("Anthropic".to_owned(), "Anthropic API key"),
+        "openai" => ("OpenAI".to_owned(), "OpenAI API key"),
+        "google" => ("Google".to_owned(), "Google AI API key"),
+        "bedrock" => ("Bedrock".to_owned(), "AWS Bedrock IAM / SSO"),
+        "vertex" => ("Vertex".to_owned(), "Google Cloud Vertex ADC"),
+        "openrouter" => ("OpenRouter".to_owned(), "OpenRouter API key"),
+        "xai" => ("xAI".to_owned(), "xAI API key"),
+        "local" => ("Local".to_owned(), "Local OpenAI-compatible endpoint"),
+        "agy" => ("AGY".to_owned(), "Antigravity agent OAuth"),
+        "gemini" => ("Gemini".to_owned(), "Gemini CLI session"),
+        "claude" => ("Claude".to_owned(), "Claude Code CLI session"),
+        "codex" => ("Codex".to_owned(), "OpenAI Codex CLI token"),
+        "kimi" => ("Kimi".to_owned(), "Kimi agent CLI token"),
+        "grok" => ("Grok".to_owned(), "Grok agent CLI token"),
+        other => (title_case_provider_id(other), "Fleet auth provider"),
     };
     (label, desc, AuthSwitchTier::default_for_provider(id))
 }
 
-/// Normalizes fleet auth provider aliases (`gh`/`github`, `agy`/`gemini`, `ts`/`tailscale`)
-/// case-insensitively so owner projections, `owo-authd`, and Settings `auth.enabled_providers` match.
+/// Normalizes fleet auth provider aliases (`gh`/`github`, `ts`/`tailscale`) case-insensitively
+/// while keeping distinct providers (`agy` vs `gemini`, plus decoupled `ModelApi` providers)
+/// separate so owner projections, `owo-authd`, and Settings `auth.enabled_providers` never collide.
 #[must_use]
 pub fn canonical_auth_provider_key(id: &str) -> String {
     match id.trim().to_ascii_lowercase().as_str() {
         "gh" | "github" => "github".to_owned(),
-        "agy" | "gemini" => "gemini".to_owned(),
         "ts" | "tailscale" => "tailscale".to_owned(),
         other => other.to_owned(),
     }
 }
 
 /// Merges CLI-probed providers with `owo-authd` `auth.list` providers without duplicates.
-/// Matches canonical provider aliases (`gemini`/`agy`, `github`/`gh`, `tailscale`/`ts`) case-insensitively,
-/// letting `owo-authd` entries override matching CLI entries while keeping unmatched providers visible.
+/// Matches canonical provider aliases (`github`/`gh`, `tailscale`/`ts`) case-insensitively while
+/// keeping `agy` and `gemini` distinct, letting `owo-authd` entries override matching CLI entries.
 #[must_use]
 pub fn merge_auth_providers(
     cli_providers: &[AuthProviderSummary],
@@ -2995,7 +3034,25 @@ fn probe_sessions_agent_telemetry_with_probes(
                 args,
                 profile.capabilities().supports_ctx,
             ),
-            None => (None, "generic_shell".to_owned(), Vec::new(), false),
+            None => {
+                // Preserve open custom agent slugs (e.g. `pi`) reported by `ptyd` when no built-in
+                // adapter matches, instead of downgrading them to `"generic_shell"`.
+                let preserved = target
+                    .agent_profile
+                    .as_deref()
+                    .map(owo_ctl::agent_profile::normalize_agent_slug)
+                    .filter(|s| {
+                        s != "shell"
+                            && s != "print"
+                            && canonical_profile_id(s) == "generic_shell"
+                    });
+                (
+                    None,
+                    preserved.unwrap_or_else(|| "generic_shell".to_owned()),
+                    Vec::new(),
+                    false,
+                )
+            }
         };
 
         let has_layer_b_probe =
@@ -3177,10 +3234,14 @@ pub fn map_auth_list_to_providers(
         let Some(prov) = obj.get("provider").and_then(Value::as_str) else {
             continue;
         };
-        grouped
-            .entry(prov.to_ascii_lowercase())
-            .or_default()
-            .push(obj);
+        let prov_lower = prov.trim().to_ascii_lowercase();
+        if prov_lower == "shell"
+            || !owo_ctl::session_presets::is_valid_agent_kind(&prov_lower)
+            || owo_ctl::contains_raw_secret(&prov_lower)
+        {
+            continue;
+        }
+        grouped.entry(prov_lower).or_default().push(obj);
     }
 
     let mut out = Vec::with_capacity(grouped.len());
@@ -3224,7 +3285,7 @@ pub fn map_auth_list_to_providers(
             enabled_set.is_empty() || enabled_set.contains(&canonical_auth_provider_key(&prov_id));
         out.push(AuthProviderSummary {
             id: prov_id,
-            label: label.to_owned(),
+            label,
             description: desc.to_owned(),
             tier,
             profile: active_profile,
