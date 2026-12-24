@@ -13,6 +13,11 @@ SOURCES = {
     "macros": "Sources/OwoMacros/Core/MacroDispatcher.swift",
     "harness": "tools/mcp/src/tools.rs",
     "print": "src/service.rs",
+    "osrs": "src/service.rs",
+}
+RUST_MANIFESTS = {
+    "print": ("print_ability_manifest", "cmd"),
+    "osrs": ("osrs_ability_manifest", "command_spec"),
 }
 INVENTORY = Path(__file__).resolve().parents[1] / "spec/control-parity/inventory.json"
 
@@ -69,12 +74,13 @@ def _rust_fn_body(text, fn_name):
 
 
 def declarations(service, text):
-    if service == "print":
-        body = _rust_fn_body(text, "print_ability_manifest")
+    if service in RUST_MANIFESTS:
+        fn_name, helper = RUST_MANIFESTS[service]
+        body = _rust_fn_body(text, fn_name)
         if body is None or re.search(r"\bCommandSpec\s*\{", body):
             raise ValueError(f"{service}: inspect changed command declarations in {SOURCES[service]}")
-        constructor = r"(?<![.:])\bcmd\s*\("
-        pattern = constructor + r'\s*"print\.([a-z0-9_]+)"'
+        constructor = rf"(?<![.:])\b{re.escape(helper)}\s*\("
+        pattern = constructor + r'\s*"' + re.escape(service) + r'\.([a-z0-9_]+)"'
     else:
         harness = service == "harness"
         constructor = r"\bServiceToolDef\s*\{" if harness else r"\bCommandSpec\s*\("

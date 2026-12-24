@@ -267,6 +267,19 @@
         "print.slice",
         "print.start_job"
       ]
+    },
+    {
+      "service": "osrs",
+      "source": "0fc1525c33f69c1490249529aeeea3dd42aa8fab",
+      "human": "OwO Mux ⌘N×2 Old School RuneScape launch, docked RuneLite stage window, left-rail attention tab, and terminal/MCP OSRS control",
+      "observable": "Live osrs.session StateTable snapshot, managed RuneLite process-group lifecycle, docked window coordinates, attention alerts, and validated zero-TCC DrawManager PNG captures with sha256",
+      "actions": [
+        "osrs.capture",
+        "osrs.close",
+        "osrs.launch",
+        "osrs.screenshot",
+        "osrs.status"
+      ]
     }
   ],
   "gaps": [
@@ -299,6 +312,12 @@
       "human": "OwO Mux read-only Print view, physical Bambu Lab H2C LAN printer control, and live macOS Local Network TCC approval",
       "status": "blocked",
       "reason": "Offline conformance and loopback TLS fixtures exercise owod/owo/MCP registration, print.status StateTable, and OWOR SHM camera frames. Physical Bambu Lab H2C LAN MQTT/FTPS/RTSPS hardware, live macOS Sequoia Local Network TCC approval, and Pillar 5 physical-risk approval prompts remain unverified."
+    },
+    {
+      "product": "osrs",
+      "human": "Live Jagex Account login, docked RuneLite window, and live JVM GPU compositing in OwO Mux",
+      "status": "blocked",
+      "reason": "Hermetic owod/owo/MCP conformance and bridge-stdio fixtures in OwO-Workshop/owo-osrs verify registration, osrs.session StateTable, process-group lifecycle, and DrawManager PNG validation. Live Jagex Account login and live JVM GPU compositing require manual verification."
     },
     {
       "product": "owo-hardware",
