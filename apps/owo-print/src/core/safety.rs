@@ -193,7 +193,7 @@ impl GcodeFilter {
             if !letter.is_ascii_alphabetic() || matches!(letter, 'G' | 'M' | 'N') {
                 return Err(format!("parameter {param:?} is not allowed"));
             }
-            if heater_only_srt && !matches!(letter, 'S' | 'R' | 'T') {
+            if heater_only_srt && !matches!(letter, 'R'..='T') {
                 return Err(format!(
                     "heater command only takes S, R or T, not {param:?}"
                 ));
