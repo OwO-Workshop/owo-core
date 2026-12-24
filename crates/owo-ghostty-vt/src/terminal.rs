@@ -9,13 +9,17 @@ use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{self, NonNull};
 
-use owo_ctl::agent_profile::{parse_osc_agent_payload, AgentActivitySignal};
+use owo_ctl::agent_profile::{
+    parse_osc_program_status, AgentActivitySignal, MAX_OSC_APP_BYTES, MAX_OSC_TITLE_BYTES,
+    MAX_TELEMETRY_MESSAGE_BYTES, MAX_TELEMETRY_SHORT_FIELD_BYTES,
+};
 
 use crate::kitty_graphics::{KittyGraphics, KittySandboxStatus};
 use crate::osc::{
-    parse_osc7_cwd, DesktopNotification, ProgramStatus, ProgramStatusKind, ProgramStatusState,
-    ProgressReport, ProgressState, RowSemanticPrompt, SemanticPromptEvent, SemanticPromptKind,
-    SemanticPromptStyle, MAX_OSC_PAYLOAD_BYTES,
+    parse_osc7_cwd, parse_osc_session_resume, DesktopNotification, ProgramStatus,
+    ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState, RowSemanticPrompt,
+    SemanticPromptEvent, SemanticPromptKind, SemanticPromptStyle, SessionResume,
+    MAX_OSC_PAYLOAD_BYTES,
 };
 use crate::render_state::{
     cell_width_from_raw, decode_cell_attrs, read_graphemes_with, read_validated_hyperlink,
@@ -61,6 +65,7 @@ struct CallbackState {
     osc_agent_signal: Option<AgentActivitySignal>,
     last_program_status: Option<ProgramStatus>,
     last_progress: Option<ProgressReport>,
+    last_session_resume: Option<SessionResume>,
     bell_count: u64,
     sync_hold_started_ms: Option<u64>,
     cursor_shape: CursorShape,
@@ -82,12 +87,53 @@ impl CallbackState {
             osc_agent_signal: None,
             last_program_status: None,
             last_progress: None,
+            last_session_resume: None,
             bell_count: 0,
             sync_hold_started_ms: None,
             cursor_shape: CursorShape::Block,
             pending_events: Vec::new(),
         }
     }
+    fn record_program_status(&mut self, status: ProgramStatus) {
+        if status.state == ProgramStatusState::Clear {
+            self.osc_agent_signal = None;
+            self.last_program_status = None;
+        } else {
+            if let Some(sig) = status.to_agent_signal() {
+                self.osc_agent_signal = Some(sig);
+                self.pending_events.push(VtEvent::AgentActivity(sig));
+            }
+            self.last_program_status = Some(status.clone());
+        }
+        self.pending_events.push(VtEvent::ProgramStatus(status));
+    }
+}
+
+fn sanitize_osc_text_field(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        let mapped = if ch.is_whitespace() {
+            ' '
+        } else if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        } else {
+            ch
+        };
+        if out.len().saturating_add(mapped.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,6 +670,7 @@ impl GhosttyTerminal {
             cb.osc_agent_signal = None;
             cb.last_program_status = None;
             cb.last_progress = None;
+            cb.last_session_resume = None;
             cb.sync_hold_started_ms = None;
             cb.cursor_shape = CursorShape::Block;
             cb.pending_events.clear();
@@ -1121,6 +1168,11 @@ impl GhosttyTerminal {
     #[must_use]
     pub fn last_progress(&self) -> Option<ProgressReport> {
         self.cb().last_progress
+    }
+
+    #[must_use]
+    pub fn last_session_resume(&self) -> Option<&SessionResume> {
+        self.cb().last_session_resume.as_ref()
     }
 
     #[must_use]
@@ -2102,9 +2154,17 @@ unsafe extern "C" fn cb_unknown_sequence(
                 return;
             }
             let payload = ghostty_string_to_str(osc.content);
-            if let Some(sig) = parse_osc_agent_payload(payload) {
-                state.osc_agent_signal = Some(sig);
-                state.pending_events.push(VtEvent::AgentActivity(sig));
+            if let Some(resume) = parse_osc_session_resume(payload) {
+                if resume.clear {
+                    state.last_session_resume = None;
+                } else {
+                    state.last_session_resume = Some(resume.clone());
+                }
+                state.pending_events.push(VtEvent::SessionResume(resume));
+                return;
+            }
+            if let Some(parsed) = parse_osc_program_status(payload) {
+                state.record_program_status(ProgramStatus::from_osc(parsed));
             }
         });
     }
@@ -2271,22 +2331,21 @@ unsafe extern "C" fn cb_program_status(
                 state: pstate,
                 kind: ProgramStatusKind::from_raw(r.kind),
                 progress: u8::try_from(r.progress).ok().filter(|&p| p <= 100),
-                id: ghostty_string_to_str(r.id).to_owned(),
-                app: ghostty_string_to_str(r.app).to_owned(),
-                title: ghostty_string_to_str(r.title).to_owned(),
-                message: ghostty_string_to_str(r.message).to_owned(),
+                id: sanitize_osc_text_field(
+                    ghostty_string_to_str(r.id),
+                    MAX_TELEMETRY_SHORT_FIELD_BYTES,
+                ),
+                app: sanitize_osc_text_field(ghostty_string_to_str(r.app), MAX_OSC_APP_BYTES),
+                title: sanitize_osc_text_field(
+                    ghostty_string_to_str(r.title),
+                    MAX_OSC_TITLE_BYTES,
+                ),
+                message: sanitize_osc_text_field(
+                    ghostty_string_to_str(r.message),
+                    MAX_TELEMETRY_MESSAGE_BYTES,
+                ),
             };
-            if status.state == ProgramStatusState::Clear {
-                state.osc_agent_signal = None;
-                state.last_program_status = None;
-            } else {
-                if let Some(sig) = status.to_agent_signal() {
-                    state.osc_agent_signal = Some(sig);
-                    state.pending_events.push(VtEvent::AgentActivity(sig));
-                }
-                state.last_program_status = Some(status.clone());
-            }
-            state.pending_events.push(VtEvent::ProgramStatus(status));
+            state.record_program_status(status);
         });
     }
 }
@@ -2349,6 +2408,7 @@ unsafe extern "C" fn cb_reset(_terminal: sys::GhosttyTerminal, userdata: *mut c_
             state.osc_agent_signal = None;
             state.last_program_status = None;
             state.last_progress = None;
+            state.last_session_resume = None;
             state.sync_hold_started_ms = None;
             state.cursor_shape = CursorShape::Block;
             state.pending_events.push(VtEvent::TitleChanged(None));

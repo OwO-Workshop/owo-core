@@ -15,7 +15,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use owo_ctl::agent_profile::{normalize_agent_slug, ProviderQuotaReading};
+use owo_ctl::agent_profile::{
+    normalize_agent_slug, OscProgramStatusKind, OscProgramStatusState, ProviderQuotaReading,
+    SessionTelemetry,
+};
 use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 use owo_ctl::{
     CaptureRequest, CaptureResult, Clock, CtlError, InjectBatchParams, InjectEvent, LayoutRect,
@@ -44,7 +47,10 @@ use crate::left_rail::{
 use crate::live_data::{
     local_hostname, user_home_dir, workspace_name_from_cwd, LivePtyFolderMeta, LivePtySessionMeta,
 };
-use crate::monitor_wire::{MonitorAction, MonitorWireState};
+use crate::monitor_wire::{
+    format_attention_kind, format_cost_usd, format_token_breakdown, sanitize_telemetry_display,
+    MonitorAction, MonitorWireState,
+};
 use crate::pack_loader::{load_buddy_sheet_from_dir, load_runtime_packs, RuntimePackLoadReport};
 use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
 use crate::px_icon::{
@@ -1279,6 +1285,138 @@ pub(crate) enum SessionIntent {
     },
 }
 
+/// Lightweight per-session in-band VT OSC metadata (`OSC 7501`, `OSC 9;4`, `OSC 7577`)
+/// tracked orthogonally from explicit `ptyd.telemetry` so legacy Layer A/B fallback remains
+/// intact when only in-band VT status/progress/resume is present.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionVtTelemetry {
+    pub attention_kind: Option<OscProgramStatusKind>,
+    pub attention_message: Option<String>,
+    pub progress: Option<u8>,
+    pub resume_id: Option<String>,
+}
+
+impl SessionVtTelemetry {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.attention_kind.is_none()
+            && self.attention_message.is_none()
+            && self.progress.is_none()
+            && self.resume_id.is_none()
+    }
+}
+
+/// Maps an explicit `OSC 7501` / `ptyd.telemetry` status into a left-rail [`SessionStatus`].
+/// Returns `None` for [`OscProgramStatusState::Clear`] so callers fall back to live PTY activity.
+pub(crate) const fn explicit_status_to_session_status(
+    state: OscProgramStatusState,
+) -> Option<SessionStatus> {
+    match state {
+        OscProgramStatusState::Working => Some(SessionStatus::Running),
+        OscProgramStatusState::Blocked => Some(SessionStatus::NeedsAttention),
+        OscProgramStatusState::Error => Some(SessionStatus::Error),
+        OscProgramStatusState::Idle | OscProgramStatusState::Done => Some(SessionStatus::Idle),
+        OscProgramStatusState::Clear => None,
+    }
+}
+
+/// Formats truthful, sanitized tooltip lines for a hovered left-rail session card using explicit
+/// `ptyd.telemetry` and/or in-band VT `OSC 7501`/`9;4` metadata. Returns an empty `Vec` when no
+/// telemetry fields are present so plain shells never render an empty tooltip.
+#[must_use]
+pub fn format_session_telemetry_tooltip_lines(
+    session: &SessionItem,
+    explicit: Option<&SessionTelemetry>,
+    vt_meta: Option<&SessionVtTelemetry>,
+) -> Vec<String> {
+    let model = explicit
+        .and_then(|t| t.model.as_deref())
+        .map(|m| sanitize_telemetry_display(m, 44))
+        .filter(|m| !m.is_empty());
+    let ctx_pct = explicit
+        .and_then(SessionTelemetry::effective_ctx_pct)
+        .or_else(|| explicit.is_none().then_some(session.ctx_pct).flatten());
+    let cost = explicit
+        .and_then(|t| t.cost_usd)
+        .and_then(format_cost_usd);
+    let tokens = explicit
+        .and_then(|t| t.tokens.as_ref())
+        .and_then(format_token_breakdown);
+    let progress = vt_meta
+        .and_then(|v| v.progress)
+        .or_else(|| explicit.and_then(|t| t.progress));
+    let attention_kind = vt_meta
+        .and_then(|v| v.attention_kind)
+        .or_else(|| explicit.and_then(|t| t.attention_kind))
+        .and_then(format_attention_kind);
+    let attention_msg = vt_meta
+        .and_then(|v| v.attention_message.as_deref())
+        .or_else(|| explicit.and_then(|t| t.attention_message.as_deref()))
+        .map(|m| sanitize_telemetry_display(m, 56))
+        .filter(|m| !m.is_empty());
+
+    let has_any_value = model.is_some()
+        || ctx_pct.is_some()
+        || cost.is_some()
+        || tokens.is_some()
+        || progress.is_some()
+        || attention_kind.is_some()
+        || attention_msg.is_some();
+    if !has_any_value || (explicit.is_none() && vt_meta.is_none()) {
+        return Vec::new();
+    }
+
+    let mut lines = Vec::with_capacity(3);
+    let agent_tag = explicit
+        .and_then(|t| t.agent.as_deref())
+        .map(normalize_agent_slug)
+        .filter(|s| s != "shell")
+        .unwrap_or_else(|| normalize_agent_slug(&session.agent_type));
+    let title_head = if agent_tag != "shell" {
+        agent_tag.to_ascii_uppercase()
+    } else {
+        sanitize_telemetry_display(&session.name, 24)
+    };
+    let header = match model {
+        Some(m) if !title_head.is_empty() => format!("{title_head} · {m}"),
+        Some(m) => m,
+        None => title_head,
+    };
+    if !header.is_empty() {
+        lines.push(header);
+    }
+
+    let mut metrics = Vec::with_capacity(3);
+    if let Some(pct) = ctx_pct {
+        metrics.push(format!("CTX {}%", pct.min(100)));
+    }
+    if let Some(c) = cost {
+        metrics.push(c);
+    }
+    if let Some(tok) = tokens {
+        metrics.push(tok);
+    }
+    if !metrics.is_empty() {
+        lines.push(metrics.join(" · "));
+    }
+
+    let mut status_parts = Vec::with_capacity(2);
+    if let Some(p) = progress {
+        status_parts.push(format!("progress {}%", p.min(100)));
+    }
+    match (attention_kind, attention_msg) {
+        (Some(k), Some(m)) => status_parts.push(format!("[{k}] {m}")),
+        (Some(k), None) => status_parts.push(format!("[{k}]")),
+        (None, Some(m)) => status_parts.push(m),
+        (None, None) => {}
+    }
+    if !status_parts.is_empty() {
+        lines.push(status_parts.join(" · "));
+    }
+
+    lines
+}
+
 /// Native macOS cursor shape resolved from current shell/terminal hover state (`#350`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MuxCursorKind {
@@ -1408,6 +1546,8 @@ pub struct BoringShell {
     local_hostname: String,
     workspace_root_cwd: PathBuf,
     session_cwds: HashMap<String, PathBuf>,
+    session_telemetry: HashMap<String, SessionTelemetry>,
+    session_vt_telemetry: HashMap<String, SessionVtTelemetry>,
     provider_quotas: HashMap<String, ProviderQuotaReading>,
     authoritative_quota_providers: HashSet<String>,
     last_tap: Option<(String, Vec<String>, u64)>,
@@ -1592,6 +1732,8 @@ impl BoringShell {
             local_hostname: host,
             workspace_root_cwd: root_cwd,
             session_cwds,
+            session_telemetry: HashMap::new(),
+            session_vt_telemetry: HashMap::new(),
             provider_quotas: HashMap::new(),
             authoritative_quota_providers: HashSet::new(),
             last_tap: None,
@@ -1744,6 +1886,8 @@ impl BoringShell {
             local_hostname: "mbp".to_owned(),
             workspace_root_cwd: PathBuf::from("."),
             session_cwds: HashMap::new(),
+            session_telemetry: HashMap::new(),
+            session_vt_telemetry: HashMap::new(),
             provider_quotas: HashMap::new(),
             authoritative_quota_providers: HashSet::new(),
             last_tap: None,
@@ -1784,6 +1928,12 @@ impl BoringShell {
         }
         if let Some(cwd) = self.session_cwds.remove(old_id) {
             self.session_cwds.insert(new_id.to_owned(), cwd);
+        }
+        if let Some(tele) = self.session_telemetry.remove(old_id) {
+            self.session_telemetry.insert(new_id.to_owned(), tele);
+        }
+        if let Some(vt_tele) = self.session_vt_telemetry.remove(old_id) {
+            self.session_vt_telemetry.insert(new_id.to_owned(), vt_tele);
         }
         if let Some(mut term) = self.session_terminals.remove(old_id) {
             term.set_session_id(new_id);
@@ -3544,6 +3694,8 @@ impl BoringShell {
             self.anim_dirty = true;
             self.session_terminals.remove(sid);
             self.session_cwds.remove(sid);
+            self.session_telemetry.remove(sid);
+            self.session_vt_telemetry.remove(sid);
             if was_active {
                 self.terminal.detach_stream();
             }
@@ -5104,19 +5256,160 @@ impl BoringShell {
         self.provider_quotas.get(&slug)
     }
 
+    /// Returns explicit [`SessionTelemetry`] stored for `session_id`, if active.
+    #[must_use]
+    pub fn session_telemetry(&self, session_id: &str) -> Option<&SessionTelemetry> {
+        self.session_telemetry.get(session_id)
+    }
+
+    /// Returns `true` while explicit `ptyd.telemetry`/`ptyd.usage` owns `session_id`.
+    #[must_use]
+    pub fn has_explicit_session_telemetry(&self, session_id: &str) -> bool {
+        self.session_telemetry.contains_key(session_id)
+    }
+
+    /// Returns all session IDs currently holding explicit telemetry records.
+    #[must_use]
+    pub fn explicit_telemetry_session_ids(&self) -> Vec<String> {
+        self.session_telemetry.keys().cloned().collect()
+    }
+
+    /// Clears all explicit telemetry records (e.g. when `ptyd.telemetry` is removed).
+    pub fn clear_all_explicit_session_telemetry(&mut self) -> bool {
+        let ids = self.explicit_telemetry_session_ids();
+        let mut changed = false;
+        for sid in ids {
+            changed |= self.clear_session_explicit_telemetry(&sid);
+        }
+        changed
+    }
+
+    /// Returns in-band VT OSC metadata (`OSC 7501`/`9;4`/`7577`) stored for `session_id`.
+    #[must_use]
+    pub fn session_vt_telemetry(&self, session_id: &str) -> Option<&SessionVtTelemetry> {
+        self.session_vt_telemetry.get(session_id)
+    }
+
+    /// Stores validated explicit [`SessionTelemetry`] for `session_id`, atomically updating
+    /// `agent_type` (without clearing `ctx_pct`), `ctx_pct`, and active Monitor/strip projections.
+    pub fn set_session_explicit_telemetry(
+        &mut self,
+        session_id: &str,
+        telemetry: SessionTelemetry,
+    ) -> bool {
+        let mut changed = self.session_telemetry.get(session_id) != Some(&telemetry);
+        let eff_ctx = telemetry.effective_ctx_pct();
+        let explicit_agent = telemetry
+            .agent
+            .as_deref()
+            .map(normalize_agent_slug)
+            .filter(|s| s != "shell" && s != "print");
+        self.session_telemetry
+            .insert(session_id.to_owned(), telemetry);
+        if let Some(ref agent) = explicit_agent {
+            changed |= self
+                .left_rail
+                .set_session_agent_profile(session_id, agent);
+        }
+        if let Some(pct) = eff_ctx {
+            changed |= self.set_session_ctx_pct(session_id, pct);
+        } else {
+            changed |= self.clear_session_ctx_pct(session_id);
+        }
+        if self.left_rail.active_session_id() == session_id {
+            self.sync_active_agent_telemetry();
+        }
+        changed
+    }
+
+    /// Clears explicit [`SessionTelemetry`] for `session_id` (e.g. on `clear: true`), resetting
+    /// `ctx_pct` and active Monitor projections so legacy fallback can resume cleanly.
+    pub fn clear_session_explicit_telemetry(&mut self, session_id: &str) -> bool {
+        let removed = self.session_telemetry.remove(session_id).is_some();
+        let ctx_cleared = self.clear_session_ctx_pct(session_id);
+        if self.left_rail.active_session_id() == session_id {
+            if !self.live_workspace {
+                self.clear_monitor_explicit_detail_fields();
+            }
+            self.sync_active_agent_telemetry();
+        }
+        removed || ctx_cleared
+    }
+
+    /// Updates in-band VT OSC metadata (`OSC 7501` attention/progress, `OSC 9;4` progress,
+    /// `OSC 7577` resume token) for `session_id` without disabling legacy Layer B `ctx_pct` fallback.
+    pub fn set_session_vt_telemetry(
+        &mut self,
+        session_id: &str,
+        meta: SessionVtTelemetry,
+    ) -> bool {
+        let changed = if meta.is_empty() {
+            self.session_vt_telemetry.remove(session_id).is_some()
+        } else if self.session_vt_telemetry.get(session_id) != Some(&meta) {
+            self.session_vt_telemetry.insert(session_id.to_owned(), meta);
+            true
+        } else {
+            false
+        };
+        if changed && self.left_rail.active_session_id() == session_id {
+            if !self.live_workspace {
+                self.clear_monitor_explicit_detail_fields();
+            }
+            self.sync_active_agent_telemetry();
+        }
+        changed
+    }
+
+    fn clear_monitor_explicit_detail_fields(&mut self) {
+        let snap = self.monitor_wire.snapshot_mut();
+        snap.model = None;
+        snap.cost_usd = None;
+        snap.tokens = None;
+        snap.progress = None;
+        snap.attention_kind = None;
+        snap.attention_message = None;
+    }
+
     /// Projects ONLY the active session's canonical provider telemetry (`CTX`, `5H`, `7D`, `PACE`,
-    /// reset labels) onto the bottom bar and `⌘M` System Monitor. Plain shells and print tiles
-    /// strictly clear all four agent cells to `None`.
+    /// `model`, `cost_usd`, tokens, `progress`, attention metadata, reset labels) onto the bottom
+    /// bar and `⌘M` System Monitor. Plain shells without explicit telemetry and print tiles clear
+    /// all agent telemetry cells cleanly to `None`.
     pub fn sync_active_agent_telemetry(&mut self) {
-        if !self.live_workspace && self.provider_quotas.is_empty() {
+        if !self.live_workspace
+            && self.provider_quotas.is_empty()
+            && self.session_telemetry.is_empty()
+            && self.session_vt_telemetry.is_empty()
+        {
             return;
         }
-        let Some(active) = self.left_rail.active_session().cloned() else {
+        let Some(active) = self.left_rail.active_session() else {
+            let snap = self.monitor_wire.snapshot_mut();
+            snap.has_agent_telemetry = false;
+            snap.session_label.clear();
+            snap.ctx_pct = None;
+            snap.pace_5h_pct = None;
+            snap.pace_7d_pct = None;
+            snap.pace_delta_pct = None;
+            snap.pace_5h_reset = None;
+            snap.pace_7d_reset = None;
+            snap.model = None;
+            snap.cost_usd = None;
+            snap.tokens = None;
+            snap.progress = None;
+            snap.attention_kind = None;
+            snap.attention_message = None;
             return;
         };
-        let slug = normalize_agent_slug(&active.agent_type);
-        let is_plain_shell =
-            slug == "shell" || slug == "print" || active.kind == SessionKind::Print;
+        let explicit = self.session_telemetry.get(&active.id);
+        let vt_meta = self.session_vt_telemetry.get(&active.id);
+        let slug = explicit
+            .and_then(|t| t.agent.as_deref())
+            .map(normalize_agent_slug)
+            .filter(|s| s != "shell")
+            .unwrap_or_else(|| normalize_agent_slug(&active.agent_type));
+        let is_plain_shell = active.kind == SessionKind::Print
+            || slug == "print"
+            || (slug == "shell" && explicit.is_none() && vt_meta.is_none());
 
         let mut tele = *self.terminal.telemetry();
         if is_plain_shell {
@@ -5135,15 +5428,26 @@ impl BoringShell {
             snap.pace_delta_pct = None;
             snap.pace_5h_reset = None;
             snap.pace_7d_reset = None;
+            snap.model = None;
+            snap.cost_usd = None;
+            snap.tokens = None;
+            snap.progress = None;
+            snap.attention_kind = None;
+            snap.attention_message = None;
             return;
         }
 
-        let quota = self.provider_quotas.get(&slug).cloned();
-        let ctx_pct = active.ctx_pct;
+        let quota = explicit
+            .and_then(|t| t.quota.as_ref())
+            .or_else(|| self.provider_quotas.get(&slug));
+        let ctx_pct = match explicit {
+            Some(t) => t.effective_ctx_pct(),
+            None => active.ctx_pct,
+        };
         tele.ctx_pct = ctx_pct;
-        tele.five_h_pct = quota.as_ref().and_then(|q| q.five_h_pct);
-        tele.seven_d_pct = quota.as_ref().and_then(|q| q.seven_d_pct);
-        tele.pace_delta_pct = quota.as_ref().and_then(|q| q.pace_delta_pct);
+        tele.five_h_pct = quota.and_then(|q| q.five_h_pct);
+        tele.seven_d_pct = quota.and_then(|q| q.seven_d_pct);
+        tele.pace_delta_pct = quota.and_then(|q| q.pace_delta_pct);
         self.terminal.set_telemetry(tele);
 
         let snap = self.monitor_wire.snapshot_mut();
@@ -5151,12 +5455,21 @@ impl BoringShell {
         snap.pace_5h_pct = tele.five_h_pct;
         snap.pace_7d_pct = tele.seven_d_pct;
         snap.pace_delta_pct = tele.pace_delta_pct;
-        snap.pace_5h_reset = quota.as_ref().and_then(|q| q.five_h_reset_label.clone());
-        snap.pace_7d_reset = quota.as_ref().and_then(|q| q.seven_d_reset_label.clone());
-        let has_any = snap.ctx_pct.is_some()
-            || snap.pace_5h_pct.is_some()
-            || snap.pace_7d_pct.is_some()
-            || snap.pace_delta_pct.is_some();
+        snap.pace_5h_reset = quota.and_then(|q| q.five_h_reset_label.clone());
+        snap.pace_7d_reset = quota.and_then(|q| q.seven_d_reset_label.clone());
+        snap.model = explicit.and_then(|t| t.model.clone());
+        snap.cost_usd = explicit.and_then(|t| t.cost_usd);
+        snap.tokens = explicit.and_then(|t| t.tokens);
+        snap.progress = vt_meta
+            .and_then(|v| v.progress)
+            .or_else(|| explicit.and_then(|t| t.progress));
+        snap.attention_kind = vt_meta
+            .and_then(|v| v.attention_kind)
+            .or_else(|| explicit.and_then(|t| t.attention_kind));
+        snap.attention_message = vt_meta
+            .and_then(|v| v.attention_message.clone())
+            .or_else(|| explicit.and_then(|t| t.attention_message.clone()));
+        let has_any = snap.has_any_agent_telemetry();
         snap.has_agent_telemetry = has_any;
         if has_any {
             let prov_upper = slug.to_ascii_uppercase();
@@ -5369,6 +5682,8 @@ impl BoringShell {
         for sid in &print_ids {
             self.session_terminals.remove(sid);
             self.session_cwds.remove(sid);
+            self.session_telemetry.remove(sid);
+            self.session_vt_telemetry.remove(sid);
         }
         let was_active_print = self.is_active_session_print();
         self.left_rail.remove_print_sessions();
@@ -6047,7 +6362,7 @@ impl BoringShell {
                 .as_deref()
                 .map(normalize_agent_slug)
                 .filter(|p| p != "shell");
-            let agent_type = ptyd_profile
+            let mut agent_type = ptyd_profile
                 .or_else(|| {
                     persisted_meta
                         .and_then(|p| p.agent_type.as_deref())
@@ -6063,7 +6378,16 @@ impl BoringShell {
                 })
                 .unwrap_or_else(|| "shell".into());
 
-            let normalized_agent = normalize_agent_slug(&agent_type);
+            let explicit_tele = self.session_telemetry.get(&meta.session_id);
+            let mut normalized_agent = normalize_agent_slug(&agent_type);
+            if let Some(exp_agent) = explicit_tele
+                .and_then(|t| t.agent.as_deref())
+                .map(normalize_agent_slug)
+                .filter(|s| s != "shell" && s != "print")
+            {
+                agent_type = exp_agent.clone();
+                normalized_agent = exp_agent;
+            }
             let kind = if normalized_agent != "shell" {
                 SessionKind::from_agent_type(&normalized_agent)
             } else {
@@ -6085,12 +6409,19 @@ impl BoringShell {
             };
 
             let sort_order = persisted.map_or(usize::MAX, |(order, _)| order);
-            let carried_ctx_pct = prev
-                .filter(|p| {
-                    normalized_agent != "shell"
-                        && normalize_agent_slug(&p.agent_type) == normalized_agent
-                })
-                .and_then(|p| p.ctx_pct);
+            let carried_ctx_pct = match explicit_tele {
+                Some(t) => t.effective_ctx_pct(),
+                None => prev
+                    .filter(|p| {
+                        normalized_agent != "shell"
+                            && normalize_agent_slug(&p.agent_type) == normalized_agent
+                    })
+                    .and_then(|p| p.ctx_pct),
+            };
+            let initial_status = explicit_tele
+                .and_then(|t| t.status)
+                .and_then(explicit_status_to_session_status)
+                .unwrap_or(SessionStatus::Running);
             indexed_items.push((
                 sort_order,
                 idx,
@@ -6102,7 +6433,7 @@ impl BoringShell {
                     workspace: meta.workspace.clone(),
                     agent_type,
                     kind,
-                    status: SessionStatus::Running,
+                    status: initial_status,
                     link_state,
                     disconnected: meta.disconnected,
                     ctx_pct: carried_ctx_pct,
@@ -6167,6 +6498,8 @@ impl BoringShell {
                 false
             }
         });
+        self.session_vt_telemetry
+            .retain(|id, _| live_ids.contains(id.as_str()));
         self.session_selection_initialized |= !items.is_empty() || restored_active.is_some();
         self.session_cwds = cwds;
         self.left_rail
@@ -6858,6 +7191,8 @@ impl BoringShell {
             if self.left_rail.delete_session(&sid) {
                 self.session_terminals.remove(&sid);
                 self.session_cwds.remove(&sid);
+                self.session_telemetry.remove(&sid);
+                self.session_vt_telemetry.remove(&sid);
                 self.pending_pty_actions.push(PtyShellAction::CloseSession {
                     session_id: sid,
                 });
@@ -7940,6 +8275,12 @@ impl BoringShell {
         ) || self.right_panel.open_ticket_idx.is_some()
             || self.monitor_wire.mode() != MonitorOverlay::Closed
             || self.settings.is_open;
+        if !any_modal_open
+            && self.left_rail_context_menu().is_none()
+            && self.left_rail.dragged_session_id().is_none()
+        {
+            self.append_session_telemetry_tooltip(w, h, theme, scene, hit_rects);
+        }
         if any_modal_open {
             // Scrim hit target absorbs and dismisses clicks outside open centered modals.
             hit_rects.push(make_rect("modal_scrim", "modal_scrim", 0.0, 0.0, w, h));
@@ -7982,6 +8323,77 @@ impl BoringShell {
             (self.left_rail.dragged_session_id(), self.drag_cursor)
         {
             self.append_session_drag_ghost(drag_sid, (cx, cy), (w, h), theme, now_ms, scene);
+        }
+    }
+
+    fn append_session_telemetry_tooltip(
+        &self,
+        vw: f64,
+        vh: f64,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &[LayoutRect],
+    ) {
+        let Some(hovered) = self.hovered_id.as_deref() else {
+            return;
+        };
+        let Some(sid) = hovered
+            .strip_prefix("session_tile_")
+            .or_else(|| hovered.strip_prefix("session_avatar_"))
+        else {
+            return;
+        };
+        let Some(sess) = self.left_rail.sessions().iter().find(|s| s.id == sid) else {
+            return;
+        };
+        let lines = format_session_telemetry_tooltip_lines(
+            sess,
+            self.session_telemetry.get(sid),
+            self.session_vt_telemetry.get(sid),
+        );
+        if lines.is_empty() {
+            return;
+        }
+        let Some(tile) = hit_rects
+            .iter()
+            .rev()
+            .find(|r| r.id.strip_prefix("session_tile_") == Some(sid))
+        else {
+            return;
+        };
+        let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(16);
+        let tip_w = ((max_chars as f64) * 6.0 + 18.0).clamp(160.0, 340.0);
+        let tip_h = 12.0 + (lines.len() as f64) * 15.0;
+        let tip_x = (tile.x + tile.width + 8.0).min((vw - tip_w - 8.0).max(8.0));
+        let tip_y = tile.y.clamp(8.0, (vh - tip_h - 8.0).max(8.0));
+        let t = &theme.tokens;
+        scene.push_quad(
+            SceneQuad::new(
+                "session_telemetry_tooltip",
+                "decoration",
+                tip_x,
+                tip_y,
+                tip_w,
+                tip_h,
+                t.panel,
+            )
+            .with_border(t.border_hi, 1.0)
+            .with_z_layer(Z_POPOVER),
+        );
+        for (i, line) in lines.into_iter().enumerate() {
+            scene.push_text(SceneText {
+                id: format!("session_tooltip_line_{i}"),
+                x: tip_x + 9.0,
+                y: tip_y + 6.0 + (i as f64) * 15.0,
+                width: (tip_w - 18.0).max(24.0),
+                height: 14.0,
+                text: line,
+                font_size: if i == 0 { 9.5 } else { 8.5 },
+                bold: i == 0,
+                color: if i == 0 { t.text } else { t.muted },
+                align: TextAlign::Left,
+                z_layer: Z_POPOVER,
+            });
         }
     }
 
@@ -11683,20 +12095,29 @@ impl BoringShell {
             .filter(|q| !q.trim().is_empty());
         self.right_panel.is_focused = self.focused_panel == Some(PanelFocus::RightPanel);
 
-        // Keep System Monitor agent context & pace synced with live session telemetry.
+        // Keep System Monitor agent context & pace gauges synced with live session telemetry
+        // (explicit detail fields are already projected by `sync_active_agent_telemetry`).
         {
             let tele = *self.terminal.telemetry();
+            let is_print = self
+                .left_rail
+                .active_session()
+                .is_some_and(|s| s.kind == SessionKind::Print);
             let snap = self.monitor_wire.snapshot_mut();
             if self.live_workspace {
-                let has_any = tele.ctx_pct.is_some()
-                    || tele.five_h_pct.is_some()
-                    || tele.seven_d_pct.is_some()
-                    || tele.pace_delta_pct.is_some();
-                snap.has_agent_telemetry = has_any;
-                snap.ctx_pct = tele.ctx_pct;
-                snap.pace_5h_pct = tele.five_h_pct;
-                snap.pace_7d_pct = tele.seven_d_pct;
-                snap.pace_delta_pct = tele.pace_delta_pct;
+                if is_print {
+                    snap.ctx_pct = None;
+                    snap.pace_5h_pct = None;
+                    snap.pace_7d_pct = None;
+                    snap.pace_delta_pct = None;
+                    snap.has_agent_telemetry = false;
+                } else {
+                    snap.ctx_pct = tele.ctx_pct;
+                    snap.pace_5h_pct = tele.five_h_pct;
+                    snap.pace_7d_pct = tele.seven_d_pct;
+                    snap.pace_delta_pct = tele.pace_delta_pct;
+                    snap.has_agent_telemetry = snap.has_any_agent_telemetry();
+                }
             } else {
                 if let Some(c) = tele.ctx_pct {
                     snap.ctx_pct = Some(c);
@@ -11712,9 +12133,11 @@ impl BoringShell {
                 }
             }
             snap.ssd_used_pct = tele.ssd_pct;
-            if let Some(sess) = self.left_rail.active_session() {
-                snap.session_label =
-                    format!("{} · {}", sess.name, sess.agent_type).to_ascii_uppercase();
+            if snap.has_agent_telemetry && snap.session_label.is_empty() {
+                if let Some(sess) = self.left_rail.active_session() {
+                    snap.session_label =
+                        format!("{} · {}", sess.name, sess.agent_type).to_ascii_uppercase();
+                }
             }
         }
 

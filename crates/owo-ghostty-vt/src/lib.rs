@@ -39,9 +39,10 @@ pub use kitty_graphics::{
     KittyImageFormat, KittyPlacementKind, KittySandboxStatus, KittyStoragePlacement, PngDecoderFn,
 };
 pub use osc::{
-    parse_osc7_cwd, validate_hyperlink_uri, DesktopNotification, ProgramStatus, ProgramStatusKind,
-    ProgramStatusState, ProgressReport, ProgressState, RowSemanticPrompt, SemanticPromptEvent,
-    SemanticPromptKind, SemanticPromptStyle, MAX_OSC_PAYLOAD_BYTES,
+    parse_osc7_cwd, parse_osc_session_resume, validate_hyperlink_uri, DesktopNotification,
+    ProgramStatus, ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState,
+    RowSemanticPrompt, SemanticPromptEvent, SemanticPromptKind, SemanticPromptStyle, SessionResume,
+    MAX_OSC_PAYLOAD_BYTES,
 };
 pub use render_state::{
     CellIterator, GhosttyRenderState, RenderColors, RenderDirty, RenderImageIterator,
@@ -456,6 +457,7 @@ pub enum VtEvent {
     PtyWrite(Vec<u8>),
     AgentActivity(AgentActivitySignal),
     ProgramStatus(ProgramStatus),
+    SessionResume(SessionResume),
     SemanticPrompt(SemanticPromptEvent),
     ProgressReport(ProgressReport),
     DesktopNotification(DesktopNotification),

@@ -7613,6 +7613,7 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
             cwd: m.cwd.clone(),
             command: m.command.clone(),
             agent_profile: m.agent_profile.clone(),
+            explicit_telemetry_active: false,
         })
         .collect();
     let now_ms = parse_rfc3339_unix_ms("2026-12-16T16:12:42Z").ok_or("timestamp")?;

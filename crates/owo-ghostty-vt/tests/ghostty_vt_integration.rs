@@ -1451,3 +1451,189 @@ fn fetch_script_hardening_rejects_symlink_and_bad_version() -> Result<(), Box<dy
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn osc_7501_7577_and_9_4_full_roundtrip_and_clear() -> Result<(), Box<dyn std::error::Error>> {
+    let mut term = GhosttyTerminal::new(80, 24)?;
+    let mut events = Vec::new();
+
+    // 1. OSC 7501 blocked with kind=question, progress=40, base64 message ("Proceed?").
+    term.feed_bytes(
+        b"\x1b]7501;state=blocked:kind=question:progress=40:app=pi:msg=UHJvY2VlZD8=\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    let ps = term.last_program_status().ok_or("expected ProgramStatus")?;
+    assert_eq!(ps.state, ProgramStatusState::Blocked);
+    assert_eq!(ps.kind, ProgramStatusKind::Question);
+    assert_eq!(ps.progress, Some(40));
+    assert_eq!(ps.app, "pi");
+    assert_eq!(ps.message, "Proceed?");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::ProgramStatus(s) if s == ps)));
+
+    // 2. OSC 7501 error state is preserved as ProgramStatusState::Error (distinct from Blocked).
+    events.clear();
+    term.feed_bytes(
+        b"\x1b]7501;state=error:app=pi:msg=RmFpbGVk\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    let ps = term.last_program_status().ok_or("expected Error status")?;
+    assert_eq!(ps.state, ProgramStatusState::Error);
+    assert_eq!(ps.message, "Failed");
+
+    // 3. OSC 7501 done & idle states propagate cleanly without losing state identity.
+    events.clear();
+    term.feed_bytes(b"\x1b]7501;state=done:app=pi\x07", FeedMode::Live, &mut events);
+    assert_eq!(
+        term.last_program_status().map(|s| s.state),
+        Some(ProgramStatusState::Done)
+    );
+    term.feed_bytes(b"\x1b]7501;state=idle:app=pi\x07", FeedMode::Live, &mut events);
+    assert_eq!(
+        term.last_program_status().map(|s| s.state),
+        Some(ProgramStatusState::Idle)
+    );
+
+    // 4. OSC 7577 session resume parsed via cb_unknown_sequence, stored, and emitted.
+    events.clear();
+    term.feed_bytes(
+        b"\x1b]7577;app=pi:session_id=sess-480:resume=tok_abc-123\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    let res = term
+        .last_session_resume()
+        .ok_or("expected last_session_resume")?;
+    assert_eq!(res.app.as_deref(), Some("pi"));
+    assert_eq!(res.session_id.as_deref(), Some("sess-480"));
+    assert_eq!(res.resume.as_deref(), Some("tok_abc-123"));
+    assert!(!res.clear);
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::SessionResume(r) if r == res)));
+
+    // 5. Malformed OSC 7577 fails closed and preserves last valid resume token.
+    events.clear();
+    term.feed_bytes(
+        b"\x1b]7577;app=pi:resume=../evil;rm\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, VtEvent::SessionResume(_))),
+        "malformed OSC 7577 must fail closed"
+    );
+    assert_eq!(
+        term.last_session_resume()
+            .and_then(|r| r.resume.as_deref()),
+        Some("tok_abc-123")
+    );
+
+    // 6. OSC 7577 clear=1 clears last_session_resume and emits VtEvent::SessionResume { clear: true }.
+    events.clear();
+    term.feed_bytes(b"\x1b]7577;clear=1\x07", FeedMode::Live, &mut events);
+    assert!(term.last_session_resume().is_none());
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::SessionResume(r) if r.clear)));
+
+    // 7. OSC 9;4 progress set, pause (4), and remove (0) roundtrip cleanly.
+    events.clear();
+    term.feed_bytes(b"\x1b]9;4;1;64\x07", FeedMode::Live, &mut events);
+    assert_eq!(
+        term.last_progress(),
+        Some(owo_ghostty_vt::ProgressReport {
+            state: ProgressState::Set,
+            progress: Some(64),
+        })
+    );
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::ProgressReport(p) if p.progress == Some(64))));
+
+    events.clear();
+    term.feed_bytes(b"\x1b]9;4;4;55\x07", FeedMode::Live, &mut events);
+    assert_eq!(
+        term.last_progress(),
+        Some(owo_ghostty_vt::ProgressReport {
+            state: ProgressState::Pause,
+            progress: Some(55),
+        })
+    );
+
+    events.clear();
+    term.feed_bytes(b"\x1b]9;4;0\x07", FeedMode::Live, &mut events);
+    assert!(term.last_progress().is_none());
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::ProgressReport(p) if p.state == ProgressState::Remove)));
+
+    // 8. OSC 21337 error and clear flow through cb_unknown_sequence -> ProgramStatus::from_osc.
+    events.clear();
+    term.feed_bytes(
+        b"\x1b]21337;state=error;app=pi;msg=RmF0YWw=\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    let ps21 = term
+        .last_program_status()
+        .ok_or("expected OSC 21337 Error ProgramStatus")?;
+    assert_eq!(ps21.state, ProgramStatusState::Error);
+    assert_eq!(ps21.app, "pi");
+    assert_eq!(ps21.message, "Fatal");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::ProgramStatus(p) if p.state == ProgramStatusState::Error)));
+
+    events.clear();
+    term.feed_bytes(b"\x1b]21337;state=clear\x07", FeedMode::Live, &mut events);
+    assert!(term.last_program_status().is_none());
+    assert!(term.osc_agent_signal().is_none());
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::ProgramStatus(p) if p.state == ProgramStatusState::Clear)));
+
+    // 9. OSC 7501 bidi override characters in msg= are stripped at the FFI boundary.
+    // Base64("Hi\u{202E}there") = "SGnigK50aGVyZQ=="
+    events.clear();
+    term.feed_bytes(
+        b"\x1b]7501;state=blocked:kind=permission:app=pi:msg=SGnigK50aGVyZQ==\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    let clean_msg = term
+        .last_program_status()
+        .map(|p| p.message.as_str())
+        .unwrap_or("");
+    assert_eq!(clean_msg, "Hithere", "bidi chars must be stripped");
+
+    // 10. Both explicit term.reset() and in-band RIS (\x1bc -> cb_reset) clear all OSC state.
+    term.feed_bytes(
+        b"\x1b]7501;state=working:app=pi\x07\x1b]7577;app=pi:resume=tok_reset\x07\x1b]9;4;1;50\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    assert!(term.last_program_status().is_some());
+    assert!(term.last_session_resume().is_some());
+    assert!(term.last_progress().is_some());
+    term.feed_bytes(b"\x1bc", FeedMode::Live, &mut events);
+    assert!(term.last_program_status().is_none());
+    assert!(term.last_session_resume().is_none());
+    assert!(term.last_progress().is_none());
+
+    term.feed_bytes(
+        b"\x1b]7501;state=working:app=pi\x07\x1b]7577;app=pi:resume=tok_reset2\x07\x1b]9;4;1;50\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    term.reset();
+    assert!(term.last_program_status().is_none());
+    assert!(term.last_session_resume().is_none());
+    assert!(term.last_progress().is_none());
+    Ok(())
+}

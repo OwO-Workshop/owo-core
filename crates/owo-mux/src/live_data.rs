@@ -187,6 +187,9 @@ pub struct SessionPollTarget {
     pub cwd: Option<PathBuf>,
     pub command: Option<String>,
     pub agent_profile: Option<String>,
+    /// True while explicit telemetry (`ptyd.telemetry` / `ptyd.usage`) owns this session:
+    /// skips `ps` descendant unwrapping, open-FD inspection, and JSONL Layer B probing.
+    pub explicit_telemetry_active: bool,
 }
 
 /// Parsed single row from `ps -Ao pid=,ppid=,args=`.
@@ -2986,6 +2989,9 @@ fn probe_sessions_agent_telemetry_with_probes(
     let mut cwd_group_counts: HashMap<(String, PathBuf), usize> = HashMap::new();
 
     for target in targets {
+        if target.explicit_telemetry_active {
+            continue;
+        }
         let resolved: Option<(Option<u32>, &'static dyn AgentProfile, Vec<String>)> = target
             .child_pid
             .and_then(|pid| {
@@ -3157,7 +3163,9 @@ pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<Live
     if targets.is_empty() {
         return Vec::new();
     }
-    let has_pids = targets.iter().any(|t| t.child_pid.is_some());
+    let has_pids = targets
+        .iter()
+        .any(|t| !t.explicit_telemetry_active && t.child_pid.is_some());
     let ps_procs = if has_pids {
         let (ok, stdout, _err) = run_readonly_cli("ps", &["-Ao", "pid=,ppid=,args="]);
         if ok {
@@ -4245,6 +4253,7 @@ mod daemon_health_tests {
                 cwd: Some(repo_a.clone()),
                 command: Some("/bin/zsh".into()),
                 agent_profile: None,
+                explicit_telemetry_active: false,
             },
             SessionPollTarget {
                 session_id: "s-a2".into(),
@@ -4252,6 +4261,7 @@ mod daemon_health_tests {
                 cwd: Some(repo_a.clone()),
                 command: Some("/bin/zsh".into()),
                 agent_profile: None,
+                explicit_telemetry_active: false,
             },
             SessionPollTarget {
                 session_id: "s-b-cd".into(),
@@ -4260,6 +4270,7 @@ mod daemon_health_tests {
                 cwd: Some(repo_a.clone()),
                 command: Some("/bin/zsh".into()),
                 agent_profile: None,
+                explicit_telemetry_active: false,
             },
         ];
 
@@ -4347,6 +4358,7 @@ mod daemon_health_tests {
             cwd: Some(PathBuf::from("/")),
             command: Some("/bin/zsh".into()),
             agent_profile: None,
+            explicit_telemetry_active: false,
         }];
         let mut full_meta = |_pid: u32| -> ProcessRuntimeMeta {
             full_meta_calls += 1;
@@ -4383,6 +4395,116 @@ mod daemon_health_tests {
             }
             other => assert_eq!(format!("{other:?}"), "SessionAgentTelemetry"),
         }
+    }
+
+    #[test]
+    fn explicit_telemetry_skips_layer_b_ps_fd_and_jsonl_while_legacy_fallback_stays_intact(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-480-layer-b-skip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo)?;
+        let canon = fs::canonicalize(&repo)?;
+        let encoded: String = canon
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let proj = root.join(".claude").join("projects").join(encoded);
+        fs::create_dir_all(&proj)?;
+        fs::write(
+            proj.join("legacy.jsonl"),
+            "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":60000}}}\n",
+        )?;
+
+        let procs = parse_ps_table(
+            "200 1 /bin/zsh\n\
+             201 200 /usr/local/bin/claude\n\
+             300 1 /bin/zsh\n\
+             301 300 /usr/local/bin/claude\n",
+        );
+        let targets = vec![
+            SessionPollTarget {
+                session_id: "s-explicit".into(),
+                child_pid: Some(200),
+                // Placeholder CWD proves even cwd_only probe is skipped when explicit telemetry is active.
+                cwd: Some(PathBuf::from("/")),
+                command: Some("/bin/zsh".into()),
+                agent_profile: Some("pi".into()),
+                explicit_telemetry_active: true,
+            },
+            SessionPollTarget {
+                session_id: "s-legacy".into(),
+                child_pid: Some(300),
+                cwd: Some(repo.clone()),
+                command: Some("/bin/zsh".into()),
+                agent_profile: None,
+                explicit_telemetry_active: false,
+            },
+        ];
+
+        let mut full_meta_pids = Vec::new();
+        let mut cwd_only_pids = Vec::new();
+        let mut full_meta = |pid: u32| -> ProcessRuntimeMeta {
+            full_meta_pids.push(pid);
+            ProcessRuntimeMeta {
+                cwd: Some(repo.clone()),
+                start_time: Some(UNIX_EPOCH),
+                open_paths: Vec::new(),
+            }
+        };
+        let mut cwd_only = |pid: u32| -> Option<PathBuf> {
+            cwd_only_pids.push(pid);
+            Some(repo.clone())
+        };
+        let mut probes = TelemetryProbes {
+            full_meta: &mut full_meta,
+            cwd_only: Some(&mut cwd_only),
+        };
+
+        let updates = probe_sessions_agent_telemetry_with_probes(
+            &targets,
+            &procs,
+            Some(&root),
+            None,
+            None,
+            1_800_000_000_000,
+            &mut probes,
+        );
+
+        // Explicit session is completely skipped (zero PID/FD/JSONL probes, zero updates, and
+        // does not cause false shared-CWD ambiguity for the legacy session in the same repo!).
+        assert!(
+            !full_meta_pids.contains(&200)
+                && !full_meta_pids.contains(&201)
+                && !cwd_only_pids.contains(&200)
+                && !cwd_only_pids.contains(&201),
+            "explicit telemetry session must not run FD/CWD probes: full={full_meta_pids:?}, cwd={cwd_only_pids:?}"
+        );
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            LiveDataUpdate::SessionAgentTelemetry {
+                session_id,
+                agent_profile,
+                ctx_pct,
+                ..
+            } => {
+                assert_eq!(session_id, "s-legacy");
+                assert_eq!(agent_profile, "claude");
+                assert_eq!(*ctx_pct, Some(30));
+            }
+            other => return Err(format!("unexpected update: {other:?}").into()),
+        }
+
+        // Direct public entry point returns empty with zero `ps` spawns when all targets are explicit.
+        let explicit_only = probe_sessions_agent_telemetry(&targets[..1]);
+        assert!(explicit_only.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]

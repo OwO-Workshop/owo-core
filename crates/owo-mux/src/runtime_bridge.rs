@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use owo_ctl::agent_profile::{
     canonical_profile_id, normalize_agent_slug, parse_screen_quota_for_profile, profile_by_id,
-    ProviderQuotaReading,
+    OscProgramStatusKind, OscProgramStatusState, ProviderQuotaReading, SessionTelemetry,
+    TelemetrySource, TokenUsage, MAX_TELEMETRY_MESSAGE_BYTES, MAX_TELEMETRY_SHORT_FIELD_BYTES,
 };
 use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 pub use owo_ctl::agent_profile::{
@@ -62,8 +63,8 @@ use crate::live_data::{
     DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::monitor_wire::{
-    canonical_bundle_id_for_service, service_id_for_bundle, MonitorAction, MuxTccProbeEntry,
-    PermissionGuideState, PermissionHealthRow,
+    canonical_bundle_id_for_service, sanitize_telemetry_display, service_id_for_bundle,
+    MonitorAction, MuxTccProbeEntry, PermissionGuideState, PermissionHealthRow,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -75,18 +76,20 @@ use crate::render_target::{
 use crate::right_panel::{ArtifactEntry, TicketEntry};
 use crate::session_presets::{parse_presets_json, CustomSessionPreset};
 use crate::shell::{
-    load_buddy_sprite_sheet, sanitize_mux_event_summary, AuthShellAction, BoringShell,
-    BuddyAskPayload, BuddyShellAction, ConfigUndoAction, HelperAgentRequest, HelperAgentResponse,
-    HelperBrainSelection, LivePluginSlot, LiveRemoteHostSlot, MuxBuddyEvent, MuxSlotId,
-    PersistedMuxWorkspace, PtyShellAction, RefreshRequest, ShellInjectOutcome, SpeakShellAction,
-    WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
+    explicit_status_to_session_status, load_buddy_sprite_sheet, sanitize_mux_event_summary,
+    AuthShellAction, BoringShell, BuddyAskPayload, BuddyShellAction, ConfigUndoAction,
+    HelperAgentRequest, HelperAgentResponse, HelperBrainSelection, LivePluginSlot,
+    LiveRemoteHostSlot, MuxBuddyEvent, MuxSlotId, PersistedMuxWorkspace, PtyShellAction,
+    RefreshRequest, SessionVtTelemetry, ShellInjectOutcome, SpeakShellAction, WindowSurfaceSeam,
+    BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall,
 };
 use crate::terminal_pane::{
-    terminal_pixel_dims_with_metrics, ReplayFrameDecoder, TerminalError, Vt100Screen,
+    terminal_pixel_dims_with_metrics, ProgramStatusKind, ProgramStatusState, ReplayFrameDecoder,
+    TerminalError, Vt100Screen,
 };
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary, PendingHandoff};
 use crate::{DisplayMode, MonitorOverlay};
@@ -376,10 +379,147 @@ struct SessionPtyActivity {
     needs_attention: bool,
     pty_error: bool,
     activity_signal: AgentActivitySignal,
+    explicit_vt_status: Option<OscProgramStatusState>,
     layer_a_ctx_ms: Option<u64>,
     last_emitted_status: Option<SessionStatus>,
     last_output_reaction_ms: Option<u64>,
     last_output_reaction_hash: Option<u64>,
+}
+
+const fn map_vt_program_status_state(state: ProgramStatusState) -> OscProgramStatusState {
+    match state {
+        ProgramStatusState::Idle => OscProgramStatusState::Idle,
+        ProgramStatusState::Working => OscProgramStatusState::Working,
+        ProgramStatusState::Done => OscProgramStatusState::Done,
+        ProgramStatusState::Blocked => OscProgramStatusState::Blocked,
+        ProgramStatusState::Error => OscProgramStatusState::Error,
+        ProgramStatusState::Clear => OscProgramStatusState::Clear,
+    }
+}
+
+const fn map_vt_program_status_kind(kind: ProgramStatusKind) -> OscProgramStatusKind {
+    match kind {
+        ProgramStatusKind::None => OscProgramStatusKind::None,
+        ProgramStatusKind::Permission => OscProgramStatusKind::Permission,
+        ProgramStatusKind::Question => OscProgramStatusKind::Question,
+        ProgramStatusKind::Auth => OscProgramStatusKind::Auth,
+    }
+}
+
+const MAX_EXPLICIT_TELEMETRY_SESSIONS: usize = 128;
+
+fn is_valid_telemetry_session_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= MAX_TELEMETRY_SHORT_FIELD_BYTES
+        && !sid.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+}
+
+struct VtScreenFields<'a> {
+    explicit_status: Option<OscProgramStatusState>,
+    attention_kind: Option<OscProgramStatusKind>,
+    raw_msg: Option<&'a str>,
+    progress: Option<u8>,
+    resume_id: Option<&'a str>,
+}
+
+fn vt_screen_status_and_fields(screen: &Vt100Screen) -> VtScreenFields<'_> {
+    let ps = screen.last_program_status();
+    let explicit_status = ps
+        .map(|p| map_vt_program_status_state(p.state))
+        .filter(|s| *s != OscProgramStatusState::Clear);
+    let attention_kind = ps
+        .filter(|p| p.state == ProgramStatusState::Blocked)
+        .map(|p| map_vt_program_status_kind(p.kind))
+        .filter(|k| *k != OscProgramStatusKind::None);
+    let raw_msg = ps.map(|p| p.message.trim()).filter(|m| !m.is_empty());
+    let suppress_stale_progress = ps.is_some_and(|p| {
+        matches!(
+            p.state,
+            ProgramStatusState::Idle | ProgramStatusState::Done
+        )
+    });
+    let progress = if suppress_stale_progress {
+        None
+    } else {
+        ps.and_then(|p| p.progress)
+            .or_else(|| screen.last_progress().and_then(|r| r.progress))
+    };
+    let resume_id = screen
+        .last_session_resume()
+        .filter(|r| !r.clear)
+        .and_then(|r| r.resume.as_deref().or(r.session_id.as_deref()));
+    VtScreenFields {
+        explicit_status,
+        attention_kind,
+        raw_msg,
+        progress,
+        resume_id,
+    }
+}
+
+fn vt_telemetry_matches_screen(
+    cached: Option<&SessionVtTelemetry>,
+    screen: &Vt100Screen,
+) -> bool {
+    let f = vt_screen_status_and_fields(screen);
+    match cached {
+        None => {
+            f.attention_kind.is_none()
+                && f.raw_msg.is_none()
+                && f.progress.is_none()
+                && f.resume_id.is_none()
+        }
+        Some(c) => {
+            if c.attention_kind != f.attention_kind
+                || c.progress != f.progress
+                || c.resume_id.as_deref() != f.resume_id
+            {
+                return false;
+            }
+            match (c.attention_message.as_deref(), f.raw_msg) {
+                (None, None) => true,
+                (Some(cached_msg), Some(raw)) => {
+                    if cached_msg == raw {
+                        true
+                    } else {
+                        let clean = sanitize_telemetry_display(raw, MAX_TELEMETRY_MESSAGE_BYTES);
+                        !clean.is_empty() && cached_msg == clean
+                    }
+                }
+                (None, Some(raw)) => {
+                    sanitize_telemetry_display(raw, MAX_TELEMETRY_MESSAGE_BYTES).is_empty()
+                }
+                (Some(_), None) => false,
+            }
+        }
+    }
+}
+
+fn vt_telemetry_from_screen(screen: &Vt100Screen) -> (Option<OscProgramStatusState>, SessionVtTelemetry) {
+    let f = vt_screen_status_and_fields(screen);
+    let attention_message = f
+        .raw_msg
+        .map(|m| sanitize_telemetry_display(m, MAX_TELEMETRY_MESSAGE_BYTES))
+        .filter(|m| !m.is_empty());
+    (
+        f.explicit_status,
+        SessionVtTelemetry {
+            attention_kind: f.attention_kind,
+            attention_message,
+            progress: f.progress,
+            resume_id: f.resume_id.map(str::to_owned),
+        },
+    )
 }
 
 fn output_reaction_hash(topic: &str, summary: &str) -> u64 {
@@ -1043,6 +1183,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     ptyd_box_link_states: HashMap<String, SessionLinkState>,
     ptyd_session_hosts: HashMap<String, String>,
     ptyd_session_targets: Vec<SessionPollTarget>,
+    last_ptyd_usage_session: Option<String>,
     process_cwd_probe: Arc<dyn Fn(u32) -> Option<PathBuf> + Send + Sync>,
     live_probed_cwds: HashMap<String, PathBuf>,
     pulled_artifact_paths: HashMap<String, PathBuf>,
@@ -1450,6 +1591,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             ptyd_box_link_states: HashMap::new(),
             ptyd_session_hosts: HashMap::new(),
             ptyd_session_targets: Vec::new(),
+            last_ptyd_usage_session: None,
             process_cwd_probe: Arc::new(probe_process_cwd),
             live_probed_cwds: HashMap::new(),
             pulled_artifact_paths: HashMap::new(),
@@ -1610,6 +1752,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.session_activity.remove(pty_session_id);
         self.pending_replay_bytes.remove(ui_session_id);
         self.pending_replay_bytes.remove(pty_session_id);
+        if self.last_ptyd_usage_session.as_deref() == Some(ui_session_id)
+            || self.last_ptyd_usage_session.as_deref() == Some(pty_session_id)
+        {
+            self.last_ptyd_usage_session = None;
+        }
         if self.live_pty_session_id.as_deref() == Some(pty_session_id)
             || self.live_pty_session_id.as_deref() == Some(ui_session_id)
         {
@@ -1838,11 +1985,20 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 },
             );
         if let Some(pct) = parsed_ctx {
-            let _ = self.shell.set_session_ctx_pct(&key, pct);
+            if !self.shell.has_explicit_session_telemetry(&key) {
+                let _ = self.shell.set_session_ctx_pct(&key, pct);
+            }
         }
         if let Some(q) = screen_quota {
             let _ = self.shell.set_provider_quota(q, false);
         }
+        let (explicit_vt_status, vt_meta) = self
+            .shell
+            .terminal_for_session(&key)
+            .map_or((None, SessionVtTelemetry::default()), |t| {
+                vt_telemetry_from_screen(t.screen())
+            });
+        let _ = self.shell.set_session_vt_telemetry(&key, vt_meta);
         self.session_activity.insert(
             key,
             SessionPtyActivity {
@@ -1855,6 +2011,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 needs_attention: false,
                 pty_error: false,
                 activity_signal,
+                explicit_vt_status,
                 layer_a_ctx_ms: parsed_ctx.map(|_| now_ms),
                 last_emitted_status: None,
                 last_output_reaction_ms: None,
@@ -1894,49 +2051,68 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let mut any_output_attributed = false;
         let mut attached_tracked: Vec<String> = Vec::new();
         let mut ctx_updates: Vec<(String, u8)> = Vec::new();
+        let mut vt_meta_updates: Vec<(String, SessionVtTelemetry)> = Vec::new();
         let mut quota_updates: Vec<ProviderQuotaReading> = Vec::new();
         let mut output_reactions: Vec<(String, &'static str, String)> = Vec::new();
         let wall_unix_ms = current_unix_ms();
 
         for (sid, item_disconnected, agent_type) in &sessions {
             let term = self.shell.terminal_for_session(sid);
+            let has_explicit_tele = self.shell.has_explicit_session_telemetry(sid);
             if !self.session_activity.contains_key(sid) {
                 let should_track = term.is_some_and(|t| {
                     t.is_attached() || t.link_state() == SessionLinkState::Disconnected
                 });
                 if should_track {
-                    let (bell_count, screen_gen, attached, disconnected, signal, parsed_ctx, parsed_q) =
-                        term.map_or(
-                            (
-                                0,
-                                0,
+                    let (
+                        bell_count,
+                        screen_gen,
+                        attached,
+                        disconnected,
+                        signal,
+                        explicit_vt_status,
+                        vt_meta,
+                        parsed_ctx,
+                        parsed_q,
+                    ) = term.map_or(
+                        (
+                            0,
+                            0,
+                            false,
+                            *item_disconnected,
+                            AgentActivitySignal::Neutral,
+                            None,
+                            SessionVtTelemetry::default(),
+                            None,
+                            None,
+                        ),
+                        |t| {
+                            let snap = inspect_screen_telemetry(
+                                agent_type,
+                                t.screen(),
+                                wall_unix_ms,
                                 false,
-                                *item_disconnected,
-                                AgentActivitySignal::Neutral,
-                                None,
-                                None,
-                            ),
-                            |t| {
-                                let snap = inspect_screen_telemetry(
-                                    agent_type,
-                                    t.screen(),
-                                    wall_unix_ms,
-                                    false,
-                                );
-                                (
-                                    t.screen().bell_count(),
-                                    t.screen().generation(),
-                                    t.is_attached(),
-                                    t.link_state() == SessionLinkState::Disconnected,
-                                    snap.signal,
-                                    snap.ctx_pct,
-                                    snap.quota,
-                                )
-                            },
-                        );
-                    if let Some(pct) = parsed_ctx {
-                        ctx_updates.push((sid.clone(), pct));
+                            );
+                            let (ev_st, ev_meta) = vt_telemetry_from_screen(t.screen());
+                            (
+                                t.screen().bell_count(),
+                                t.screen().generation(),
+                                t.is_attached(),
+                                t.link_state() == SessionLinkState::Disconnected,
+                                snap.signal,
+                                ev_st,
+                                ev_meta,
+                                snap.ctx_pct,
+                                snap.quota,
+                            )
+                        },
+                    );
+                    if !has_explicit_tele {
+                        if let Some(pct) = parsed_ctx {
+                            ctx_updates.push((sid.clone(), pct));
+                        }
                     }
+                    vt_meta_updates.push((sid.clone(), vt_meta));
                     if let Some(q) = parsed_q {
                         quota_updates.push(q);
                     }
@@ -1952,6 +2128,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             needs_attention: false,
                             pty_error: disconnected,
                             activity_signal: signal,
+                            explicit_vt_status,
                             layer_a_ctx_ms: parsed_ctx.map(|_| now_ms),
                             last_emitted_status: None,
                             last_output_reaction_ms: None,
@@ -1997,10 +2174,23 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         act.needs_attention = true;
                     }
                 }
-                let mut osc_changed = false;
+                let next_vt_status = vt_screen_status_and_fields(t.screen()).explicit_status;
+                let vt_status_changed = next_vt_status != act.explicit_vt_status;
+                if vt_status_changed {
+                    act.explicit_vt_status = next_vt_status;
+                    // Refresh `act.activity_signal` immediately even on `polled_bytes == 0` ticks
+                    // (e.g. `OSC 7501;state=clear` observed during state-delta or timer sync).
+                    act.telemetry_scan_dirty = true;
+                }
+                if !vt_telemetry_matches_screen(self.shell.session_vt_telemetry(sid), t.screen()) {
+                    let (_, next_vt_meta) = vt_telemetry_from_screen(t.screen());
+                    vt_meta_updates.push((sid.clone(), next_vt_meta));
+                }
+
+                let mut osc_changed = vt_status_changed;
                 if polled_bytes > 0 {
                     let next_gen = t.screen().generation();
-                    osc_changed = t
+                    osc_changed |= t
                         .screen()
                         .osc_agent_signal()
                         .is_some_and(|s| s != act.activity_signal);
@@ -2028,9 +2218,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     act.telemetry_scan_dirty = false;
                     act.last_telemetry_scan_ms = Some(now_ms);
                     act.activity_signal = snap.signal;
-                    if let Some(pct) = snap.ctx_pct {
-                        act.layer_a_ctx_ms = Some(now_ms);
-                        ctx_updates.push((sid.clone(), pct));
+                    if !has_explicit_tele {
+                        if let Some(pct) = snap.ctx_pct {
+                            act.layer_a_ctx_ms = Some(now_ms);
+                            ctx_updates.push((sid.clone(), pct));
+                        }
                     }
                     if let Some(q) = snap.quota {
                         quota_updates.push(q);
@@ -2083,25 +2275,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         .map_or("", |(_, _, a)| a.as_str());
                     inspect_screen_telemetry(agent, t.screen(), wall_unix_ms, false)
                 });
-                if let Some(act) = self.session_activity.get_mut(&target) {
-                    if !act.pty_error {
-                        act.last_output_ms = now_ms;
-                        if let Some(snap) = scrolled_update {
-                            act.last_telemetry_scan_ms = Some(now_ms);
-                            act.telemetry_scan_dirty = false;
-                            act.activity_signal = snap.signal;
-                            if let Some(pct) = snap.ctx_pct {
-                                act.layer_a_ctx_ms = Some(now_ms);
-                                ctx_updates.push((target, pct));
+                    let target_has_explicit = self.shell.has_explicit_session_telemetry(&target);
+                    if let Some(act) = self.session_activity.get_mut(&target) {
+                        if !act.pty_error {
+                            act.last_output_ms = now_ms;
+                            if let Some(snap) = scrolled_update {
+                                act.last_telemetry_scan_ms = Some(now_ms);
+                                act.telemetry_scan_dirty = false;
+                                act.activity_signal = snap.signal;
+                                if !target_has_explicit {
+                                    if let Some(pct) = snap.ctx_pct {
+                                        act.layer_a_ctx_ms = Some(now_ms);
+                                        ctx_updates.push((target, pct));
+                                    }
+                                }
+                                if let Some(q) = snap.quota {
+                                    quota_updates.push(q);
+                                }
+                            } else if is_scrolled {
+                                act.telemetry_scan_dirty = true;
                             }
-                            if let Some(q) = snap.quota {
-                                quota_updates.push(q);
-                            }
-                        } else if is_scrolled {
-                            act.telemetry_scan_dirty = true;
                         }
                     }
-                }
             }
         }
 
@@ -2128,8 +2323,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 act.needs_attention = false;
             }
             let quiet_ms = now_ms.saturating_sub(act.last_output_ms);
+            let explicit_status = act
+                .explicit_vt_status
+                .or_else(|| self.shell.session_telemetry(sid).and_then(|t| t.status))
+                .and_then(explicit_status_to_session_status);
             let base_status = if act.pty_error {
                 SessionStatus::Error
+            } else if let Some(st) = explicit_status {
+                st
             } else if act.needs_attention
                 || act.activity_signal == AgentActivitySignal::NeedsAttention
             {
@@ -2199,6 +2400,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
 
         let mut changed = false;
+        for (sid, vt_meta) in vt_meta_updates {
+            if self.shell.set_session_vt_telemetry(&sid, vt_meta) {
+                changed = true;
+            }
+        }
         for (sid, pct) in ctx_updates {
             if self.shell.set_session_ctx_pct(&sid, pct) {
                 changed = true;
@@ -3442,6 +3648,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         }
                     }
                 }
+                if self.shell.has_explicit_session_telemetry(&session_id) {
+                    // Explicit telemetry (`ptyd.telemetry` / `ptyd.usage`) owns this session:
+                    // never clear `ctx_pct` or downgrade `agent_type` (`pi` -> `generic_shell`).
+                    return;
+                }
                 let prev_slug = self
                     .shell
                     .left_rail()
@@ -4081,6 +4292,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         needs_attention: false,
                         pty_error: false,
                         activity_signal: AgentActivitySignal::Neutral,
+                        explicit_vt_status: None,
                         layer_a_ctx_ms: None,
                         last_emitted_status: None,
                         last_output_reaction_ms: None,
@@ -4107,6 +4319,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     cwd: s.cwd.clone(),
                     command: s.command.clone(),
                     agent_profile: s.agent_profile.clone(),
+                    explicit_telemetry_active: self
+                        .shell
+                        .has_explicit_session_telemetry(&s.session_id),
                 }
             })
             .collect();
@@ -4472,6 +4687,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
                 let is_remote = host_id.is_some_and(|h| !h.eq_ignore_ascii_case("local"))
                     || self.ptyd_session_hosts.contains_key(sid);
+                let is_explicit = sobj
+                    .get("telemetry_source")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("explicit"));
+                let has_explicit_tele = self.shell.has_explicit_session_telemetry(sid);
                 let existing_slug = self
                     .shell
                     .left_rail()
@@ -4480,18 +4700,27 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .find(|s| s.id == sid)
                     .map(|s| normalize_agent_slug(&s.agent_type));
                 if let Some(profile) = sobj
-                    .get("agent_profile")
+                    .get("agent")
+                    .or_else(|| sobj.get("agent_profile"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
                     let incoming_slug = normalize_agent_slug(profile);
                     // Do not let `owo-ptyd` (which lacks descendant `ps` unwrapping for
-                    // wrapped node/bun/python agents) downgrade a Mux-detected agent profile.
+                    // wrapped node/bun/python agents) downgrade a Mux-detected or explicit agent profile.
                     let would_downgrade = incoming_slug == "shell"
-                        && existing_slug.as_deref().is_some_and(|prev| prev != "shell");
+                        && (has_explicit_tele
+                            || existing_slug.as_deref().is_some_and(|prev| prev != "shell"));
                     if !would_downgrade {
-                        let _ = self.shell.set_session_agent_profile(sid, profile);
+                        if has_explicit_tele {
+                            let _ = self
+                                .shell
+                                .left_rail_mut()
+                                .set_session_agent_profile(sid, profile);
+                        } else {
+                            let _ = self.shell.set_session_agent_profile(sid, profile);
+                        }
                         if incoming_slug == "shell"
                             || existing_slug
                                 .as_deref()
@@ -4503,10 +4732,21 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         }
                     }
                 }
-                // For local sessions, Mux's own Layer A footer scanner and guarded Layer B poller
-                // (with live PID/CWD/start_time/open-FD/shared-CWD checks) are authoritative.
-                // Accept `ptyd:overview` `ctx_pct` only for remote sessions when Layer A is stale.
-                if is_remote {
+                // Explicit telemetry (`telemetry_source == "explicit"`) applies for both local and
+                // remote sessions regardless of `GenericShellProfile`. Legacy non-explicit overview
+                // `ctx_pct` remains remote-only when Layer A is stale.
+                if is_explicit {
+                    if let Some(ctx) = sobj
+                        .get("ctx_pct")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v <= 100)
+                        .and_then(|v| u8::try_from(v).ok())
+                    {
+                        if !has_explicit_tele {
+                            let _ = self.shell.set_session_ctx_pct(sid, ctx);
+                        }
+                    }
+                } else if is_remote && !has_explicit_tele {
                     if let Some(ctx) = sobj
                         .get("ctx_pct")
                         .and_then(Value::as_u64)
@@ -4524,6 +4764,345 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
         self.apply_ptyd_link_states();
+    }
+
+    fn sync_poller_explicit_flags(&mut self) {
+        let mut changed = false;
+        for target in &mut self.ptyd_session_targets {
+            let active = self.shell.has_explicit_session_telemetry(&target.session_id);
+            if target.explicit_telemetry_active != active {
+                target.explicit_telemetry_active = active;
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(ref poller) = self.live_poller {
+                poller.set_session_targets(self.ptyd_session_targets.clone());
+            }
+        }
+    }
+
+    fn apply_explicit_status_to_rail(&mut self, sid: &str, status: SessionStatus) {
+        let current = self
+            .shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| (s.link_state, s.is_disconnected()));
+        if let Some((ls, disc)) = current {
+            if !disc
+                && self
+                    .shell
+                    .left_rail_mut()
+                    .set_session_live_status(sid, status, ls, false)
+            {
+                self.pending_session_status_dirty = true;
+            }
+        }
+    }
+
+    fn reset_untracked_session_status_on_clear(&mut self, sid: &str) {
+        if !self.session_activity.contains_key(sid) {
+            self.apply_explicit_status_to_rail(sid, SessionStatus::Idle);
+        }
+    }
+
+    fn can_store_explicit_telemetry_for(&self, sid: &str) -> bool {
+        self.shell.has_explicit_session_telemetry(sid)
+            || self.shell.explicit_telemetry_session_ids().len() < MAX_EXPLICIT_TELEMETRY_SESSIONS
+            || self
+                .shell
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == sid)
+    }
+
+    /// Applies an `owo-ptyd` `telemetry` (`ptyd.telemetry`) `StateTable` snapshot for both local
+    /// and remote sessions regardless of `GenericShellProfile`, failing closed on invalid entries
+    /// and reconciling explicit clears cleanly.
+    pub fn apply_ptyd_telemetry(&mut self, removed: bool, payload: Option<&Map<String, Value>>) {
+        if removed {
+            let prev_ids = self.shell.explicit_telemetry_session_ids();
+            if self.shell.clear_all_explicit_session_telemetry() {
+                self.pending_session_status_dirty = true;
+            }
+            for sid in prev_ids {
+                self.reset_untracked_session_status_on_clear(&sid);
+            }
+            self.last_ptyd_usage_session = None;
+            self.sync_poller_explicit_flags();
+            let _ = self.sync_live_session_statuses(0);
+            return;
+        }
+        let Some(obj) = payload else {
+            return;
+        };
+        let truncated = match obj.get("truncated") {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return,
+            },
+        };
+        let Some(sessions_map) = obj.get("sessions").and_then(Value::as_object) else {
+            return;
+        };
+        let session_count = obj.get("session_count").and_then(Value::as_u64);
+        let mut seen: HashSet<String> = HashSet::new();
+        for (sid, val) in sessions_map {
+            let sid_trimmed = sid.trim();
+            if !is_valid_telemetry_session_id(sid_trimmed) {
+                continue;
+            }
+            // Mark valid session IDs as present before entry validation so a malformed update
+            // fails closed without wiping prior valid telemetry for that session.
+            seen.insert(sid_trimmed.to_owned());
+            if !self.can_store_explicit_telemetry_for(sid_trimmed) {
+                continue;
+            }
+            let Ok(mut tele) = serde_json::from_value::<SessionTelemetry>(val.clone()) else {
+                continue;
+            };
+            tele.source = TelemetrySource::Explicit;
+            let Ok(valid) = tele.validate_and_normalize() else {
+                continue;
+            };
+            let status_opt = valid.status.and_then(explicit_status_to_session_status);
+            if self
+                .shell
+                .set_session_explicit_telemetry(sid_trimmed, valid)
+            {
+                self.pending_session_status_dirty = true;
+            }
+            if let Some(st) = status_opt {
+                self.apply_explicit_status_to_rail(sid_trimmed, st);
+            } else {
+                self.reset_untracked_session_status_on_clear(sid_trimmed);
+            }
+        }
+        if !truncated || session_count == Some(0) {
+            for existing_sid in self.shell.explicit_telemetry_session_ids() {
+                if !seen.contains(&existing_sid) {
+                    if self.shell.clear_session_explicit_telemetry(&existing_sid) {
+                        self.pending_session_status_dirty = true;
+                    }
+                    self.reset_untracked_session_status_on_clear(&existing_sid);
+                    if self.last_ptyd_usage_session.as_deref() == Some(existing_sid.as_str()) {
+                        self.last_ptyd_usage_session = None;
+                    }
+                }
+            }
+        }
+        self.sync_poller_explicit_flags();
+        let _ = self.sync_live_session_statuses(0);
+    }
+
+    /// Applies an `owo-ptyd` `usage` (`ptyd.usage`) `StateTable` summary for both local and remote
+    /// sessions regardless of `GenericShellProfile`, failing closed on malformed fields and
+    /// handling `clear: true` and `ctx_pct: null` cleanly.
+    pub fn apply_ptyd_usage(&mut self, removed: bool, payload: Option<&Map<String, Value>>) {
+        if removed {
+            if let Some(sid) = self.last_ptyd_usage_session.take() {
+                if self.shell.clear_session_explicit_telemetry(&sid) {
+                    self.pending_session_status_dirty = true;
+                }
+                self.reset_untracked_session_status_on_clear(&sid);
+                self.sync_poller_explicit_flags();
+                let _ = self.sync_live_session_statuses(0);
+            }
+            return;
+        }
+        let Some(obj) = payload else {
+            return;
+        };
+        let is_clear = match obj.get("clear") {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return,
+            },
+        };
+        let explicit_sid = match obj.get("session_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) if is_valid_telemetry_session_id(s) => Some(s),
+                _ => return,
+            },
+        };
+        if is_clear {
+            if let Some(sid) = explicit_sid {
+                if self.shell.clear_session_explicit_telemetry(sid) {
+                    self.pending_session_status_dirty = true;
+                }
+                self.reset_untracked_session_status_on_clear(sid);
+                if self.last_ptyd_usage_session.as_deref() == Some(sid) {
+                    self.last_ptyd_usage_session = None;
+                }
+            } else {
+                // `ptyd.usage` emits `{ clear: true, session_id: null }` only when ALL explicit
+                // telemetry has cleared — clear every tracked explicit session cleanly.
+                let prev_ids = self.shell.explicit_telemetry_session_ids();
+                self.last_ptyd_usage_session = None;
+                if self.shell.clear_all_explicit_session_telemetry() {
+                    self.pending_session_status_dirty = true;
+                }
+                for sid in prev_ids {
+                    self.reset_untracked_session_status_on_clear(&sid);
+                }
+            }
+            self.sync_poller_explicit_flags();
+            let _ = self.sync_live_session_statuses(0);
+            return;
+        }
+
+        let sid = explicit_sid
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.shell.left_rail().active_session_id().to_owned());
+        if !is_valid_telemetry_session_id(&sid) || !self.can_store_explicit_telemetry_for(&sid) {
+            return;
+        }
+        let incoming_ts = match obj.get("updated_unix_ms") {
+            None => 0,
+            Some(v) => match v.as_u64() {
+                Some(ts) => ts,
+                None => return,
+            },
+        };
+        if let Some(existing) = self.shell.session_telemetry(&sid) {
+            if existing.updated_unix_ms > 0
+                && incoming_ts > 0
+                && existing.updated_unix_ms >= incoming_ts
+            {
+                self.last_ptyd_usage_session = Some(sid);
+                return;
+            }
+        }
+
+        let parse_opt_str = |key: &str| -> Result<Option<String>, ()> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_str() {
+                    Some(s) => {
+                        let t = s.trim();
+                        Ok((!t.is_empty()).then(|| t.to_owned()))
+                    }
+                    None => Err(()),
+                },
+            }
+        };
+        let parse_opt_pct = |key: &str| -> Result<Option<u8>, ()> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| n <= 100)
+                    .and_then(|n| u8::try_from(n).ok())
+                    .map(Some)
+                    .ok_or(()),
+            }
+        };
+
+        let Ok(agent) = parse_opt_str("agent") else {
+            return;
+        };
+        let Ok(provider) = parse_opt_str("provider") else {
+            return;
+        };
+        let Ok(model) = parse_opt_str("model") else {
+            return;
+        };
+        let Ok(ctx_pct) = parse_opt_pct("ctx_pct") else {
+            return;
+        };
+        let Ok(five_h) = parse_opt_pct("window_5h_pct") else {
+            return;
+        };
+        let Ok(seven_d) = parse_opt_pct("window_7d_pct") else {
+            return;
+        };
+        let cost_usd = match obj.get("cost_usd") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_f64() {
+                Some(c) => Some(c),
+                None => return,
+            },
+        };
+        let tokens = match obj.get("tokens") {
+            None | Some(Value::Null) => None,
+            Some(v) => match serde_json::from_value::<TokenUsage>(v.clone()) {
+                Ok(tok) => Some(tok),
+                Err(_) => return,
+            },
+        };
+        let status = match obj.get("status") {
+            None | Some(Value::Null) => None,
+            Some(v) => match serde_json::from_value::<OscProgramStatusState>(v.clone()) {
+                Ok(st) => Some(st),
+                Err(_) => return,
+            },
+        };
+
+        // Preserve only non-usage fields from any prior `ptyd.telemetry` record; usage fields
+        // (`ctx_pct`, `tokens`, `cost_usd`, `status`, `window_*_pct`) follow the fresh projection
+        // so omitted fields clear cleanly and `ctx_pct: null` is never resurrected by stale tokens.
+        let prev = self.shell.session_telemetry(&sid);
+        let quota = if five_h.is_some() || seven_d.is_some() {
+            let prov = provider
+                .clone()
+                .or_else(|| agent.clone())
+                .unwrap_or_else(|| "explicit".to_owned());
+            let prev_q = prev.and_then(|p| p.quota.as_ref());
+            Some(ProviderQuotaReading {
+                provider: prov,
+                five_h_pct: five_h,
+                seven_d_pct: seven_d,
+                pace_delta_pct: prev_q.and_then(|q| q.pace_delta_pct),
+                five_h_resets_at_unix_ms: prev_q.and_then(|q| q.five_h_resets_at_unix_ms),
+                seven_d_resets_at_unix_ms: prev_q.and_then(|q| q.seven_d_resets_at_unix_ms),
+                five_h_reset_label: prev_q.and_then(|q| q.five_h_reset_label.clone()),
+                seven_d_reset_label: prev_q.and_then(|q| q.seven_d_reset_label.clone()),
+                updated_unix_ms: incoming_ts,
+            })
+        } else {
+            None
+        };
+
+        let tele = SessionTelemetry {
+            source: TelemetrySource::Explicit,
+            agent,
+            provider,
+            model,
+            ctx_pct,
+            tokens,
+            cost_usd,
+            status,
+            attention_kind: prev.and_then(|p| p.attention_kind),
+            attention_message: prev.and_then(|p| p.attention_message.clone()),
+            progress: prev.and_then(|p| p.progress),
+            resume_id: prev.and_then(|p| p.resume_id.clone()),
+            quota,
+            updated_unix_ms: incoming_ts,
+        };
+        let Ok(mut valid) = tele.validate_and_normalize() else {
+            return;
+        };
+        if obj.get("ctx_pct").is_some_and(Value::is_null) {
+            valid.ctx_pct = None;
+        }
+        let status_opt = valid.status.and_then(explicit_status_to_session_status);
+        if self.shell.set_session_explicit_telemetry(&sid, valid) {
+            self.pending_session_status_dirty = true;
+        }
+        if let Some(st) = status_opt {
+            self.apply_explicit_status_to_rail(&sid, st);
+        } else {
+            self.reset_untracked_session_status_on_clear(&sid);
+        }
+        self.last_ptyd_usage_session = Some(sid);
+        self.sync_poller_explicit_flags();
+        let _ = self.sync_live_session_statuses(0);
     }
 
     fn apply_ptyd_link_states(&mut self) {
@@ -5088,6 +5667,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 self.apply_ptyd_overview(obj);
             }
         }
+        if service_id == Some("ptyd") && matches!(key, "telemetry" | "ptyd.telemetry") {
+            self.apply_ptyd_telemetry(removed, payload);
+        }
+        if service_id == Some("ptyd") && matches!(key, "usage" | "ptyd.usage") {
+            self.apply_ptyd_usage(removed, payload);
+        }
         if key == "artifacts" || key.starts_with("artifact.") || key.starts_with("artifacts.") {
             let state_key = format!("{}:{key}", service_id.unwrap_or(""));
             let active_sid = self.shell.left_rail().active_session_id().to_owned();
@@ -5221,7 +5806,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .session_canonical_profile(&sid)
                 .and_then(profile_by_id)
                 .is_some_and(|p| p.capabilities().supports_ctx);
-            if supports_ctx && !self.is_layer_a_ctx_fresh(&sid) {
+            if supports_ctx
+                && !self.shell.has_explicit_session_telemetry(&sid)
+                && !self.is_layer_a_ctx_fresh(&sid)
+            {
                 let _ = self.shell.set_session_ctx_pct(&sid, v);
             }
         }
