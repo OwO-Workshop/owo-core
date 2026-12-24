@@ -3073,10 +3073,6 @@ fn probe_sessions_agent_telemetry_with_probes(
             .clone()
             .filter(|p| !is_placeholder_cwd(p))
             .or_else(|| {
-                let target_is_placeholder = target.cwd.as_deref().is_none_or(is_placeholder_cwd);
-                if !target_is_placeholder {
-                    return None;
-                }
                 let child_pid = target.child_pid?;
                 if has_layer_b_probe && agent_pid == Some(child_pid) {
                     return None;
@@ -4392,6 +4388,55 @@ mod daemon_health_tests {
             } => {
                 assert_eq!(session_id, "s-shell");
                 assert_eq!(live_cwd.as_deref(), Some(Path::new("/tmp/owo-410-shell-repo")));
+            }
+            other => assert_eq!(format!("{other:?}"), "SessionAgentTelemetry"),
+        }
+    }
+
+    #[test]
+    fn generic_shell_non_placeholder_home_cwd_still_probes_live_cwd_without_fd_scan() {
+        let mut full_meta_calls = 0usize;
+        let mut cwd_only_calls = 0usize;
+        let targets = vec![SessionPollTarget {
+            session_id: "s-home-shell".into(),
+            child_pid: Some(888),
+            cwd: Some(PathBuf::from("/tmp/fake-home-dir")),
+            command: Some("/bin/zsh -l".into()),
+            agent_profile: None,
+            explicit_telemetry_active: false,
+        }];
+        let mut full_meta = |_pid: u32| -> ProcessRuntimeMeta {
+            full_meta_calls += 1;
+            ProcessRuntimeMeta::default()
+        };
+        let mut cwd_only = |pid: u32| -> Option<PathBuf> {
+            cwd_only_calls += 1;
+            (pid == 888).then(|| PathBuf::from("/tmp/owo-453-cd-repo"))
+        };
+        let mut probes = TelemetryProbes {
+            full_meta: &mut full_meta,
+            cwd_only: Some(&mut cwd_only),
+        };
+        let updates = probe_sessions_agent_telemetry_with_probes(
+            &targets,
+            &[],
+            None,
+            None,
+            None,
+            0,
+            &mut probes,
+        );
+        assert_eq!(full_meta_calls, 0, "generic_shell must not run full 512-FD scan");
+        assert_eq!(cwd_only_calls, 1, "non-placeholder $HOME shell must still probe live CWD");
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            LiveDataUpdate::SessionAgentTelemetry {
+                session_id,
+                live_cwd,
+                ..
+            } => {
+                assert_eq!(session_id, "s-home-shell");
+                assert_eq!(live_cwd.as_deref(), Some(Path::new("/tmp/owo-453-cd-repo")));
             }
             other => assert_eq!(format!("{other:?}"), "SessionAgentTelemetry"),
         }

@@ -262,10 +262,11 @@ pub struct PtyLogChunk {
     pub payload: Value,
 }
 
-/// Explicit Open Telemetry update extracted from live PTY OSC sequences (`7501`/`7577`/`21337`)
+/// Explicit Open Telemetry update extracted from live PTY OSC sequences (`7`/`7501`/`7577`/`21337`)
 /// or natural child process exit.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PtyTelemetryUpdate {
+    Osc7Cwd { path: String, host: String },
     ProgramStatus(OscProgramStatus),
     SessionResume(OscSessionResume),
     CompactTelemetry(Box<SessionTelemetry>),
@@ -967,6 +968,15 @@ impl SemanticEventExtractor {
                     });
                 }
             }
+            "7" => {
+                if let Ok(strict) = std::str::from_utf8(&buf) {
+                    if let Some(raw_uri) = strict.strip_prefix("7;") {
+                        if let Some((path, host)) = parse_osc7_cwd(raw_uri) {
+                            telemetry_out.push(PtyTelemetryUpdate::Osc7Cwd { path, host });
+                        }
+                    }
+                }
+            }
             "7501" => {
                 if let Ok(strict) = std::str::from_utf8(&buf) {
                     if let Some(status) = parse_osc_program_status(strict) {
@@ -1346,6 +1356,31 @@ impl LivePtySession {
         probe_foreground_process_name(guard.as_raw_fd())
     }
 
+    /// Probes the live working directory of the foreground process group attached to this PTY
+    /// (`tcgetpgrp`), falling back to the spawned shell `child_pid`, via OS process inspection
+    /// (`PROC_PIDVNODEPATHINFO` on macOS, `/proc/<pid>/cwd` on Linux).
+    #[must_use]
+    pub fn live_cwd(&self) -> Option<PathBuf> {
+        if !self.is_alive() {
+            return None;
+        }
+        let fg_pid = self.master_writer.lock().ok().and_then(|guard| {
+            let fd = guard.as_raw_fd();
+            if fd < 0 {
+                return None;
+            }
+            // SAFETY: `tcgetpgrp` is a POSIX call on an open PTY master descriptor.
+            let pgrp = unsafe { libc::tcgetpgrp(fd) };
+            u32::try_from(pgrp).ok().filter(|&pid| pid > 0)
+        });
+        if let Some(pid) = fg_pid.filter(|&pid| pid != self.child_pid) {
+            if let Some(cwd) = probe_process_cwd(pid) {
+                return Some(cwd);
+            }
+        }
+        probe_process_cwd(self.child_pid)
+    }
+
     /// Writes raw input bytes to the non-blocking PTY master descriptor with a bounded timeout.
     pub fn write_input(&self, bytes: &[u8]) -> Result<usize, PtyError> {
         if bytes.is_empty() {
@@ -1548,6 +1583,129 @@ impl Drop for LivePtySession {
     fn drop(&mut self) {
         self.terminate();
     }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_osc7_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x20 || decoded == 0x7f {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b < 0x20 || b == 0x7f {
+                return None;
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parses an OSC 7 `file://host/path` URI (or bare absolute path) into `(decoded_path, host)`.
+pub(crate) fn parse_osc7_cwd(raw: &str) -> Option<(String, String)> {
+    if raw.is_empty() || raw.len() > MAX_OSC_BUF_BYTES {
+        return None;
+    }
+    let prefix = raw.get(..7);
+    if prefix.is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
+        let after_scheme = raw.get(7..)?;
+        let slash_idx = after_scheme.find('/')?;
+        let host = after_scheme.get(..slash_idx)?;
+        if host.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        let raw_path = after_scheme.get(slash_idx..)?;
+        let path = percent_decode_osc7_path(raw_path)?;
+        if !path.starts_with('/') {
+            return None;
+        }
+        return Some((path, host.to_owned()));
+    }
+    if raw.starts_with('/') && !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Some((raw.to_owned(), String::new()));
+    }
+    None
+}
+
+/// Queries a local process's live current working directory via OS process inspection
+/// (`PROC_PIDVNODEPATHINFO` on macOS, `/proc/<pid>/cwd` on Linux).
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
+    let pid_i32 = libc::c_int::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    // SAFETY: `libc::proc_vnodepathinfo` is a C POD struct; zero-initialization is valid.
+    let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let vnode_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
+    let vnode_ret = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<libc::c_void>(),
+            vnode_size,
+        )
+    };
+    if vnode_ret != vnode_size {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for chunk in &vnode_info.pvi_cdir.vip_path {
+        for &c in chunk {
+            if c == 0 {
+                break;
+            }
+            bytes.push(c as u8);
+        }
+        if chunk.contains(&0) {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes).ok()?;
+    let path = PathBuf::from(s);
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .filter(|p| p.is_absolute())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[must_use]
+pub fn probe_process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 fn shutdown_fd_both(fd: RawFd) {
@@ -3489,6 +3647,109 @@ mod teardown {
                 "expected malformed OSC 21337 to fail closed, got {telemetry:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_event_extractor_parses_osc7_cwd_and_rejects_malformed_uris()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ex = SemanticEventExtractor::new();
+        let mut events = Vec::new();
+        let mut telemetry = Vec::new();
+        let t0 = Instant::now();
+
+        // 1. Standard BEL-terminated file://host/path with percent-encoded spaces, split across chunks.
+        ex.feed_chunk(
+            b"\x1b]7;file://MacBook.local/tmp/my%20repo",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        ex.feed_chunk(b"/sub\x07", t0, &mut events, &mut telemetry);
+        assert_eq!(
+            telemetry,
+            vec![PtyTelemetryUpdate::Osc7Cwd {
+                path: "/tmp/my repo/sub".to_owned(),
+                host: "MacBook.local".to_owned(),
+            }]
+        );
+
+        // 2. ST-terminated file:///path (empty host) and bare absolute path.
+        telemetry.clear();
+        ex.feed_chunk(
+            b"\x1b]7;FILE:///tmp/plain\x1b\\\x1b]7;/tmp/bare\x07",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        assert_eq!(
+            telemetry,
+            vec![
+                PtyTelemetryUpdate::Osc7Cwd {
+                    path: "/tmp/plain".to_owned(),
+                    host: String::new(),
+                },
+                PtyTelemetryUpdate::Osc7Cwd {
+                    path: "/tmp/bare".to_owned(),
+                    host: String::new(),
+                },
+            ]
+        );
+
+        // 3. Missing slash, bad percent-escape, embedded NUL/control bytes, and http:// fail closed.
+        for bad in [
+            b"\x1b]7;file://localhost\x07".as_slice(),
+            b"\x1b]7;file://localhost/tmp/bad%ZZ\x07".as_slice(),
+            b"\x1b]7;file://localhost/tmp/nul%00dir\x07".as_slice(),
+            b"\x1b]7;http://example.com/tmp\x07".as_slice(),
+            b"\x1b]7;relative/path\x07".as_slice(),
+        ] {
+            telemetry.clear();
+            ex.feed_chunk(bad, t0, &mut events, &mut telemetry);
+            assert!(
+                telemetry.is_empty(),
+                "expected malformed OSC 7 to fail closed, got {telemetry:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_pty_session_probes_live_cwd_after_cd() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-ptyd-live-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("dir-a");
+        let dir_b = root.join("dir-b");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+
+        let cfg = PtySpawnConfig {
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: Some(dir_a.clone()),
+            ..Default::default()
+        };
+        let mut session = LivePtySession::spawn("live-cwd-test", &cfg)?;
+        let canon_b = std::fs::canonicalize(&dir_b)?;
+        let cmd = format!("cd '{}'; echo CD_READY\n", dir_b.display());
+        session.write_input(cmd.as_bytes())?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&session.scrollback_snapshot()?).contains("CD_READY") {
+            assert!(Instant::now() < deadline, "shell did not complete cd");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let probed = session.live_cwd().ok_or("expected live_cwd to resolve")?;
+            let canon_probed = std::fs::canonicalize(&probed).unwrap_or(probed);
+            assert_eq!(canon_probed, canon_b);
+        }
+        let _ = canon_b;
+
+        session.terminate();
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

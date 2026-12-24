@@ -1386,6 +1386,9 @@ pub struct PtydService {
     live_ptys: HashMap<String, LivePtySession>,
     io_pool: Arc<PtyIoPool>,
     spawn_configs: HashMap<String, PtySpawnConfig>,
+    local_hostname: String,
+    osc7_cwd_sessions: HashSet<String>,
+    explicit_set_cwd_baselines: HashMap<String, Option<PathBuf>>,
     telemetry: HashMap<String, SessionTelemetry>,
     exited_telemetry_cleared: HashSet<String>,
     telemetry_tx: SyncSender<PtyTelemetryEvent>,
@@ -1449,6 +1452,9 @@ impl PtydService {
             live_ptys: HashMap::new(),
             io_pool,
             spawn_configs: HashMap::new(),
+            local_hostname: local_hostname(),
+            osc7_cwd_sessions: HashSet::new(),
+            explicit_set_cwd_baselines: HashMap::new(),
             telemetry: HashMap::new(),
             exited_telemetry_cleared: HashSet::new(),
             telemetry_tx,
@@ -1756,6 +1762,8 @@ impl PtydService {
                     self.live_ptys.insert(canonical_id.clone(), live);
                     self.spawn_configs.insert(canonical_id.clone(), spawn_cfg);
                     self.exited_telemetry_cleared.remove(&canonical_id);
+                    self.osc7_cwd_sessions.remove(&canonical_id);
+                    self.explicit_set_cwd_baselines.remove(&canonical_id);
                 }
                 Err(err) => {
                     let _ = self.store.delete_session(&canonical_id);
@@ -1950,14 +1958,77 @@ impl PtydService {
         }
     }
 
+    fn sync_live_cwd_for_session_with_cache(
+        &mut self,
+        record: &mut SessionRecord,
+        canon_cache: &mut HashMap<PathBuf, PathBuf>,
+    ) {
+        if record.host_id != RESERVED_HOST_LOCAL {
+            return;
+        }
+        if record.cwd.as_deref().is_some_and(is_workspace_uri) {
+            return;
+        }
+        if self.osc7_cwd_sessions.contains(&record.session_id) {
+            return;
+        }
+        let Some(probed) = self
+            .live_ptys
+            .get(&record.session_id)
+            .and_then(LivePtySession::live_cwd)
+        else {
+            return;
+        };
+        if let Some(baseline) = self.explicit_set_cwd_baselines.get(&record.session_id) {
+            if baseline
+                .as_deref()
+                .is_some_and(|b| paths_same_dir_cached(b, &probed, canon_cache))
+            {
+                return;
+            }
+            self.explicit_set_cwd_baselines.remove(&record.session_id);
+        }
+        if record
+            .cwd
+            .as_deref()
+            .is_some_and(|raw| paths_same_dir_cached(Path::new(raw), &probed, canon_cache))
+        {
+            return;
+        }
+        let Some(probed_str) = probed.to_str().map(str::to_owned) else {
+            return;
+        };
+        if crate::db::validate_clean_abs_cwd(&probed_str).is_err()
+            || !std::fs::metadata(&probed).is_ok_and(|m| m.is_dir())
+        {
+            return;
+        }
+        if self
+            .store
+            .update_session_cwd(&record.session_id, &probed_str)
+            .is_ok()
+        {
+            if let Some(cfg) = self.spawn_configs.get_mut(&record.session_id) {
+                cfg.cwd = Some(probed);
+            }
+            record.cwd = Some(probed_str);
+        }
+    }
+
+    fn sync_live_cwd_for_session(&mut self, record: &mut SessionRecord) {
+        let mut canon_cache = HashMap::new();
+        self.sync_live_cwd_for_session_with_cache(record, &mut canon_cache);
+    }
+
     /// Returns a live [`SessionView`] for `session_id` without copying persisted scrollback BLOBs.
     pub fn session_view(&mut self, session_id: &str) -> Result<SessionView, PtydError> {
         self.drain_pty_telemetry();
         let trimmed = session_id.trim();
-        let record = self
+        let mut record = self
             .store
             .get_session(trimmed)?
             .ok_or_else(|| PtydError::NotFound(format!("session '{trimmed}' not found")))?;
+        self.sync_live_cwd_for_session(&mut record);
         let saved_len = if self.live_ptys.contains_key(&record.session_id) {
             0
         } else {
@@ -1973,7 +2044,11 @@ impl PtydService {
     /// in O(N) with a single SQL query (zero N+1 / O(N²) scans and zero 4 MiB BLOB reads).
     pub fn list_sessions(&mut self) -> Result<Vec<SessionView>, PtydError> {
         self.drain_pty_telemetry();
-        let rows = self.store.list_sessions_with_scrollback_len()?;
+        let mut rows = self.store.list_sessions_with_scrollback_len()?;
+        let mut canon_cache = HashMap::new();
+        for (rec, _) in &mut rows {
+            self.sync_live_cwd_for_session_with_cache(rec, &mut canon_cache);
+        }
         let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
         let batch = self.precompute_session_view_batch(&rows);
         let mut out = Vec::with_capacity(rows.len());
@@ -2200,6 +2275,8 @@ impl PtydService {
             .collect();
         for sid in newly_exited {
             self.exited_telemetry_cleared.insert(sid.clone());
+            self.osc7_cwd_sessions.remove(&sid);
+            self.explicit_set_cwd_baselines.remove(&sid);
             if self.telemetry.remove(&sid).is_some() {
                 self.ever_published_usage = true;
                 self.mark_telemetry_dirty(true, now);
@@ -2220,8 +2297,14 @@ impl PtydService {
             return false;
         }
         match ev.update {
+            PtyTelemetryUpdate::Osc7Cwd { path, host } => {
+                self.apply_osc7_cwd(&sid, &path, &host);
+                false
+            }
             PtyTelemetryUpdate::ChildExited => {
                 self.exited_telemetry_cleared.insert(sid.clone());
+                self.osc7_cwd_sessions.remove(&sid);
+                self.explicit_set_cwd_baselines.remove(&sid);
                 if self.telemetry.remove(&sid).is_some() {
                     self.ever_published_usage = true;
                     self.mark_telemetry_dirty(true, now);
@@ -2237,6 +2320,36 @@ impl PtydService {
             }
             PtyTelemetryUpdate::CompactTelemetry(incoming) => {
                 self.apply_osc_compact_telemetry(&sid, *incoming, now)
+            }
+        }
+    }
+
+    fn apply_osc7_cwd(&mut self, sid: &str, path: &str, host: &str) {
+        if !is_local_osc7_host(host, &self.local_hostname) {
+            return;
+        }
+        let Ok(clean_path) = crate::db::validate_clean_abs_cwd(path) else {
+            return;
+        };
+        if !std::fs::metadata(clean_path).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let Ok(Some(record)) = self.store.get_session(sid) else {
+            return;
+        };
+        if record.host_id != RESERVED_HOST_LOCAL
+            || record.cwd.as_deref().is_some_and(is_workspace_uri)
+        {
+            return;
+        }
+        self.osc7_cwd_sessions.insert(record.session_id.clone());
+        self.explicit_set_cwd_baselines.remove(&record.session_id);
+        if record.cwd.as_deref() == Some(path) {
+            return;
+        }
+        if self.store.update_session_cwd(&record.session_id, path).is_ok() {
+            if let Some(cfg) = self.spawn_configs.get_mut(&record.session_id) {
+                cfg.cwd = Some(PathBuf::from(path));
             }
         }
     }
@@ -2486,6 +2599,14 @@ impl PtydService {
         if let Some(cfg) = self.spawn_configs.get_mut(&updated.session_id) {
             cfg.cwd = Some(PathBuf::from(cwd));
         }
+        if !self.osc7_cwd_sessions.contains(&updated.session_id) {
+            let live_baseline = self
+                .live_ptys
+                .get(&updated.session_id)
+                .and_then(LivePtySession::live_cwd);
+            self.explicit_set_cwd_baselines
+                .insert(updated.session_id.clone(), live_baseline);
+        }
         self.session_view(&updated.session_id)
     }
 
@@ -2713,6 +2834,8 @@ impl PtydService {
         }
         self.spawn_configs.remove(sid);
         self.exited_telemetry_cleared.remove(sid);
+        self.osc7_cwd_sessions.remove(sid);
+        self.explicit_set_cwd_baselines.remove(sid);
         if self.telemetry.remove(sid).is_some() {
             self.ever_published_usage = true;
             self.mark_telemetry_dirty(true, Instant::now());
@@ -2942,6 +3065,8 @@ impl PtydService {
                     self.live_ptys.insert(sid.clone(), live);
                     self.spawn_configs.insert(sid.clone(), cfg);
                     self.exited_telemetry_cleared.remove(&sid);
+                    self.osc7_cwd_sessions.remove(&sid);
+                    self.explicit_set_cwd_baselines.remove(&sid);
                     let _ = self.store.update_session_status(&sid, "running");
                     respawned = respawned.saturating_add(1);
                 }
@@ -3134,6 +3259,8 @@ impl PtydService {
                         ) {
                             self.live_ptys.insert(sid.clone(), recovered);
                             self.exited_telemetry_cleared.remove(sid);
+                            self.osc7_cwd_sessions.remove(sid);
+                            self.explicit_set_cwd_baselines.remove(sid);
                             continue;
                         }
                     }
@@ -3232,6 +3359,8 @@ impl PtydService {
                         self.live_ptys.insert(sid.clone(), live);
                         self.spawn_configs.insert(sid.clone(), next_cfg);
                         self.exited_telemetry_cleared.remove(sid);
+                        self.osc7_cwd_sessions.remove(sid);
+                        self.explicit_set_cwd_baselines.remove(sid);
                         let _ = self.store.update_session_status(sid, "running");
                         restarted_sessions.push(sid.clone());
                     }
@@ -3478,15 +3607,17 @@ impl PtydService {
                     session_id: Option<String>,
                 }
                 let args: List = parse_args(val, action)?;
-                let home = &self.config.artifact_home;
                 let files = if let Some(ref id) = args.session_id {
-                    let record = self
+                    self.drain_pty_telemetry();
+                    let mut record = self
                         .store
                         .get_session(id)?
                         .ok_or_else(|| PtydError::NotFound("Unknown PTY session".into()))?;
+                    self.sync_live_cwd_for_session(&mut record);
+                    let home = &self.config.artifact_home;
                     let cwd = self
                         .spawn_configs
-                        .get(id)
+                        .get(&record.session_id)
                         .and_then(|cfg| cfg.cwd.clone())
                         .or_else(|| record.cwd.map(PathBuf::from).filter(|p| p.is_absolute()));
                     match cwd.filter(|_| record.host_id == RESERVED_HOST_LOCAL) {
@@ -3496,6 +3627,7 @@ impl PtydService {
                         None => crate::artifacts::session_history(home, id),
                     }
                 } else {
+                    let home = &self.config.artifact_home;
                     crate::artifacts::scan_artifacts_dir(&home.join("artifacts"), 25)
                 };
                 to_map(&json!({"session_id":args.session_id,"files":files}))
@@ -4925,6 +5057,57 @@ fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, PtydError> {
     }
 }
 
+fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid writable memory of length `buf.len()`.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    "localhost".to_owned()
+}
+
+fn strip_dot_local(host: &str) -> &str {
+    if host.len() >= 6 && host[host.len() - 6..].eq_ignore_ascii_case(".local") {
+        &host[..host.len() - 6]
+    } else {
+        host
+    }
+}
+
+fn is_local_osc7_host(host: &str, local_host: &str) -> bool {
+    let trimmed = host.trim();
+    let norm_host = strip_dot_local(trimmed);
+    let norm_local = strip_dot_local(local_host.trim());
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("local")
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || norm_host.eq_ignore_ascii_case(norm_local)
+}
+
+fn is_workspace_uri(raw: &str) -> bool {
+    raw.contains(':') && !raw.starts_with('/')
+}
+
+fn canonicalize_cached(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+    if let Some(existing) = cache.get(path) {
+        return existing.clone();
+    }
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    cache.insert(path.to_path_buf(), resolved.clone());
+    resolved
+}
+
+fn paths_same_dir_cached(a: &Path, b: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> bool {
+    a == b || canonicalize_cached(a, cache) == canonicalize_cached(b, cache)
+}
+
 #[cfg(test)]
 mod set_cwd_tests {
     use super::*;
@@ -5157,6 +5340,166 @@ mod set_cwd_tests {
         for id in ["c-shared-1", "c-shared-2", "x-shared-1", "c-unique-1"] {
             let _ = svc.close_session(id)?;
         }
+        drop(svc);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn live_cwd_tracks_cd_osc7_precedence_and_explicit_set_cwd_in_ptyd(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "owo-ptyd-453-live-cwd-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dir_home = root.join("fake-home");
+        let dir_repo_a = root.join("repo-a");
+        let dir_repo_b = root.join("repo-b");
+        let dir_osc7 = root.join("osc7-dir");
+        fs::create_dir_all(&dir_home)?;
+        fs::create_dir_all(dir_repo_a.join(".owo/artifacts"))?;
+        fs::create_dir_all(dir_repo_b.join(".owo/artifacts"))?;
+        fs::create_dir_all(&dir_osc7)?;
+        fs::write(dir_repo_a.join(".owo/artifacts/alpha.md"), "# alpha")?;
+        fs::write(dir_repo_b.join(".owo/artifacts/beta.md"), "# beta")?;
+
+        let mut svc = PtydService::open(PtydConfig::in_dir(&root.join("ptyd")))?;
+
+        // 1. Live shell seeded at fake-home without OSC 7 hooks: `cd repo-a` updates
+        //    session_list, session_view, and artifact_list via PROC_PIDVNODEPATHINFO.
+        let _ = svc.create_session(CreateSessionParams {
+            session_id: Some("shell-453".into()),
+            title: "Shell 453".into(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: Some(dir_home.to_string_lossy().into_owned()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
+            spawn_pty: true,
+        })?;
+
+        let cd_a = format!("cd '{}'; echo CD_A_OK\n", dir_repo_a.display());
+        let _ = svc.send_input("shell-453", cd_a.as_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&svc.read_scrollback("shell-453", None)?)
+            .contains("CD_A_OK")
+        {
+            assert!(Instant::now() < deadline, "shell did not complete cd repo-a");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let canon_a = fs::canonicalize(&dir_repo_a)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let views = svc.list_sessions()?;
+            let view = views
+                .iter()
+                .find(|v| v.session.session_id == "shell-453")
+                .ok_or("missing shell-453 in list_sessions")?;
+            let reported = PathBuf::from(view.session.cwd.as_deref().ok_or("missing cwd")?);
+            assert_eq!(fs::canonicalize(&reported)?, canon_a);
+
+            let arts = svc.dispatch_action(
+                "artifact_list",
+                json!({ "session_id": "shell-453" })
+                    .as_object()
+                    .cloned()
+                    .ok_or("obj")?,
+            )?;
+            let has_alpha = arts
+                .get("files")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|f| f["title"] == "alpha.md"));
+            assert!(has_alpha, "artifact_list must resolve live cwd repo-a: {arts:?}");
+
+            // 2. Explicit `set_session_cwd` to dir_osc7 stays preserved while shell remains in repo-a,
+            //    and yields once the shell genuinely `cd`s into repo-b!
+            let dir_osc7_str = dir_osc7.to_string_lossy().into_owned();
+            let set_view = svc.set_session_cwd("shell-453", &dir_osc7_str)?;
+            assert_eq!(set_view.session.cwd.as_deref(), Some(dir_osc7_str.as_str()));
+            assert_eq!(
+                svc.session_view("shell-453")?.session.cwd.as_deref(),
+                Some(dir_osc7_str.as_str()),
+                "explicit set_session_cwd must not be clobbered before process cd"
+            );
+
+            let cd_b = format!("cd '{}'; echo CD_B_OK\n", dir_repo_b.display());
+            let _ = svc.send_input("shell-453", cd_b.as_bytes())?;
+            let deadline_b = Instant::now() + Duration::from_secs(5);
+            while !String::from_utf8_lossy(&svc.read_scrollback("shell-453", None)?)
+                .contains("CD_B_OK")
+            {
+                assert!(Instant::now() < deadline_b, "shell did not complete cd repo-b");
+                thread::sleep(Duration::from_millis(15));
+            }
+            let canon_b = fs::canonicalize(&dir_repo_b)?;
+            let after_b = svc.session_view("shell-453")?;
+            let reported_b = PathBuf::from(after_b.session.cwd.as_deref().ok_or("missing cwd")?);
+            assert_eq!(fs::canonicalize(&reported_b)?, canon_b);
+        }
+        let _ = canon_a;
+
+        // 3. Explicit OSC 7 from PTY output updates CWD and takes precedence over PROC_PIDVNODEPATHINFO,
+        //    while foreign-host OSC 7 is ignored.
+        let _ = svc.create_session(CreateSessionParams {
+            session_id: Some("osc7-453".into()),
+            title: "OSC7 453".into(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: "/bin/cat".into(),
+            args: Vec::new(),
+            cwd: Some(dir_home.to_string_lossy().into_owned()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
+            spawn_pty: true,
+        })?;
+
+        let dir_osc7_str = dir_osc7.to_string_lossy().into_owned();
+        let osc7_seq = format!("\x1b]7;file://localhost{dir_osc7_str}\x07\n");
+        let _ = svc.send_input("osc7-453", osc7_seq.as_bytes())?;
+        let deadline_osc = Instant::now() + Duration::from_secs(5);
+        while svc.session_view("osc7-453")?.session.cwd.as_deref() != Some(dir_osc7_str.as_str()) {
+            assert!(
+                Instant::now() < deadline_osc,
+                "ptyd did not apply OSC 7 CWD update"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        // Foreign-host OSC 7 must be rejected without clobbering dir_osc7.
+        let foreign_seq = format!(
+            "\x1b]7;file://remote-prod-box{}\x07\n",
+            dir_repo_a.to_string_lossy()
+        );
+        let _ = svc.send_input("osc7-453", foreign_seq.as_bytes())?;
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            svc.session_view("osc7-453")?.session.cwd.as_deref(),
+            Some(dir_osc7_str.as_str()),
+            "foreign-host OSC 7 and OS proc_pidinfo must not clobber local OSC 7 CWD"
+        );
+
+        let _ = svc.close_session("shell-453")?;
+        let _ = svc.close_session("osc7-453")?;
         drop(svc);
         let _ = fs::remove_dir_all(&root);
         Ok(())

@@ -1186,6 +1186,11 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     last_ptyd_usage_session: Option<String>,
     process_cwd_probe: Arc<dyn Fn(u32) -> Option<PathBuf> + Send + Sync>,
     live_probed_cwds: HashMap<String, PathBuf>,
+    osc7_cwds: HashMap<String, PathBuf>,
+    ptyd_reported_cwds: HashMap<String, PathBuf>,
+    last_raw_probed_cwds: HashMap<String, PathBuf>,
+    explicit_ptyd_cwd_baselines: HashMap<String, PathBuf>,
+    pending_probed_set_cwds: HashMap<String, String>,
     pulled_artifact_paths: HashMap<String, PathBuf>,
     pending_ptyd_refresh: bool,
     helper_agent_runner: Arc<dyn HelperAgentRunner>,
@@ -1594,6 +1599,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             last_ptyd_usage_session: None,
             process_cwd_probe: Arc::new(probe_process_cwd),
             live_probed_cwds: HashMap::new(),
+            osc7_cwds: HashMap::new(),
+            ptyd_reported_cwds: HashMap::new(),
+            last_raw_probed_cwds: HashMap::new(),
+            explicit_ptyd_cwd_baselines: HashMap::new(),
+            pending_probed_set_cwds: HashMap::new(),
             pulled_artifact_paths: HashMap::new(),
             pending_ptyd_refresh: false,
             helper_agent_runner: Arc::new(ControlHelper::default()),
@@ -2436,11 +2446,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.host_polls_pty = true;
         let _ = self.sync_active_session_scope();
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
+        let cwds_before = self.snapshot_session_cwds();
         let bg = std::mem::take(&mut self.pending_background_terminal_bytes);
         let was_attached = self.shell.terminal().is_attached();
         let prev_active_gen = self.shell.terminal().screen().generation();
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
+                self.record_terminal_osc7_cwd_changes(&cwds_before);
                 if self.shell.terminal().is_attached() != was_attached {
                     self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
                     self.pending_terminal_dirty = true;
@@ -2458,6 +2470,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Ok(bytes.saturating_add(bg))
             }
             Err(err) => {
+                self.record_terminal_osc7_cwd_changes(&cwds_before);
                 let active_id = self.shell.left_rail().active_session_id().to_owned();
                 if let Some(act) = self.session_activity.get_mut(&active_id) {
                     act.pty_error = true;
@@ -2481,10 +2494,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub(crate) fn poll_active_terminal_from_bridge(&mut self) -> Result<usize, RenderError> {
         let _ = self.sync_active_session_scope();
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
+        let cwds_before = self.snapshot_session_cwds();
         let was_attached = self.shell.terminal().is_attached();
         let prev_generation = self.shell.terminal().screen().generation();
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
+                self.record_terminal_osc7_cwd_changes(&cwds_before);
                 let attach_changed = self.shell.terminal().is_attached() != was_attached;
                 if attach_changed {
                     self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
@@ -2512,6 +2527,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Ok(bytes)
             }
             Err(err) => {
+                self.record_terminal_osc7_cwd_changes(&cwds_before);
                 let active_id = self.shell.left_rail().active_session_id().to_owned();
                 if let Some(act) = self.session_activity.get_mut(&active_id) {
                     act.pty_error = true;
@@ -3189,17 +3205,103 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 != Some(&SessionLinkState::Disconnected)
     }
 
+    fn snapshot_session_cwds(&self) -> Vec<(String, Option<PathBuf>)> {
+        self.shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    self.shell.session_cwd(&s.id).map(Path::to_path_buf),
+                )
+            })
+            .collect()
+    }
+
+    fn record_terminal_osc7_cwd_changes(&mut self, before: &[(String, Option<PathBuf>)]) {
+        for (sid, prev) in before {
+            let after = self.shell.session_cwd(sid).map(Path::to_path_buf);
+            if after != *prev {
+                if let Some(next_cwd) = after.filter(|p| !is_placeholder_cwd(p)) {
+                    self.osc7_cwds.insert(sid.clone(), next_cwd);
+                    self.live_probed_cwds.remove(sid);
+                    self.explicit_ptyd_cwd_baselines.remove(sid);
+                    self.pending_probed_set_cwds.remove(sid);
+                }
+            }
+        }
+    }
+
+    fn queue_probed_set_session_cwd(&mut self, session_id: String, cwd: String) {
+        self.pending_probed_set_cwds.insert(session_id, cwd);
+    }
+
+    /// Drains shell-queued PTY actions merged with coalesced live-CWD `SetSessionCwd` actions
+    /// (giving authoritative shell OSC 7 `SetSessionCwd` actions precedence).
+    pub(crate) fn drain_pty_actions(&mut self) -> Vec<PtyShellAction> {
+        let mut actions = self.shell.take_pty_actions();
+        if self.pending_probed_set_cwds.is_empty() {
+            return actions;
+        }
+        let shell_cwd_ids: std::collections::HashSet<String> = actions
+            .iter()
+            .filter_map(|a| match a {
+                PtyShellAction::SetSessionCwd { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for (session_id, cwd) in self.pending_probed_set_cwds.drain() {
+            if !shell_cwd_ids.contains(&session_id) {
+                actions.push(PtyShellAction::SetSessionCwd { session_id, cwd });
+            }
+        }
+        actions
+    }
+
+    fn can_apply_live_cwd(&self, session_id: &str, current_cwd: Option<&Path>) -> bool {
+        if self.osc7_cwds.contains_key(session_id) {
+            return false;
+        }
+        if current_cwd.is_some_and(is_workspace_uri)
+            || self
+                .ptyd_reported_cwds
+                .get(session_id)
+                .is_some_and(|p| is_workspace_uri(p))
+        {
+            return false;
+        }
+        if current_cwd.is_none_or(is_placeholder_cwd) {
+            return true;
+        }
+        if let Some(prev_probed) = self.live_probed_cwds.get(session_id) {
+            return current_cwd.is_some_and(|cur| paths_same_dir(cur, prev_probed));
+        }
+        if let Some(ptyd_cwd) = self.ptyd_reported_cwds.get(session_id) {
+            return current_cwd.is_some_and(|cur| paths_same_dir(cur, ptyd_cwd));
+        }
+        false
+    }
+
     fn probe_local_session_cwd(
         &mut self,
         session_id: &str,
         child_pid: Option<u32>,
     ) -> Option<PathBuf> {
-        if !self.is_local_connected_session(session_id) {
+        if !self.is_local_connected_session(session_id) || self.osc7_cwds.contains_key(session_id) {
             return None;
         }
         if let Some(pid) = child_pid {
             match (self.process_cwd_probe)(pid) {
                 Some(path) if path.is_absolute() && !is_placeholder_cwd(&path) => {
+                    if let Some(baseline) = self.explicit_ptyd_cwd_baselines.get(session_id) {
+                        if paths_same_dir(baseline, &path) {
+                            return None;
+                        }
+                        self.explicit_ptyd_cwd_baselines.remove(session_id);
+                    }
+                    self.last_raw_probed_cwds
+                        .insert(session_id.to_owned(), path.clone());
                     self.live_probed_cwds
                         .insert(session_id.to_owned(), path.clone());
                     return Some(path);
@@ -3207,6 +3309,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Some(_) => {
                     // Process genuinely moved to `/`; clear any stale fallback cache.
                     self.live_probed_cwds.remove(session_id);
+                    self.last_raw_probed_cwds.remove(session_id);
+                    self.explicit_ptyd_cwd_baselines.remove(session_id);
                     return None;
                 }
                 None => {}
@@ -3227,20 +3331,32 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         let mut active_cwd = self.shell.active_session_cwd().to_path_buf();
         let session_changed = self.active_right_panel_session_id != active_sid;
-        if is_placeholder_cwd(&active_cwd) {
-            let fallback = if session_changed {
+        if session_changed {
+            if self.is_local_connected_session(&active_sid)
+                && self.can_apply_live_cwd(&active_sid, Some(&active_cwd))
+            {
                 let child_pid = self
                     .ptyd_session_targets
                     .iter()
                     .find(|t| t.session_id == active_sid)
                     .and_then(|t| t.child_pid);
-                self.probe_local_session_cwd(&active_sid, child_pid)
-            } else if self.is_local_connected_session(&active_sid) {
-                self.live_probed_cwds.get(&active_sid).cloned()
-            } else {
-                None
-            };
-            if let Some(probed) = fallback {
+                if let Some(probed) = self.probe_local_session_cwd(&active_sid, child_pid) {
+                    if is_placeholder_cwd(&active_cwd) || !paths_same_dir(&active_cwd, &probed) {
+                        let probed_str = probed.to_string_lossy().into_owned();
+                        self.shell.apply_session_cwd(&active_sid, &probed_str);
+                        self.queue_probed_set_session_cwd(active_sid.clone(), probed_str);
+                        active_cwd = probed;
+                    } else {
+                        self.live_probed_cwds
+                            .insert(active_sid.clone(), active_cwd.clone());
+                    }
+                }
+            }
+        } else if is_placeholder_cwd(&active_cwd)
+            && self.is_local_connected_session(&active_sid)
+            && !self.osc7_cwds.contains_key(&active_sid)
+        {
+            if let Some(probed) = self.live_probed_cwds.get(&active_sid).cloned() {
                 let probed_str = probed.to_string_lossy().into_owned();
                 self.shell.apply_session_cwd(&active_sid, &probed_str);
                 active_cwd = probed;
@@ -3628,23 +3744,59 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     live_cwd.filter(|p| p.is_absolute() && !is_placeholder_cwd(p))
                 {
                     if self.is_local_connected_session(&session_id) {
-                        let current_cwd = self.shell.session_cwd(&session_id).map(Path::to_path_buf);
-                        let prev_probed = self.live_probed_cwds.get(&session_id).cloned();
-                        let can_apply = current_cwd.as_deref().is_none_or(is_placeholder_cwd)
-                            || prev_probed.as_deref() == current_cwd.as_deref();
-                        if can_apply {
-                            self.live_probed_cwds
-                                .insert(session_id.clone(), probed.clone());
-                            if current_cwd.as_deref() != Some(probed.as_path()) {
-                                let probed_str = probed.to_string_lossy().into_owned();
-                                self.shell.apply_session_cwd(&session_id, &probed_str);
-                                if session_id == self.shell.left_rail().active_session_id() {
-                                    let _ = self.sync_active_session_scope();
+                        let baseline_matches = self
+                            .explicit_ptyd_cwd_baselines
+                            .get(&session_id)
+                            .is_some_and(|b| paths_same_dir(b, &probed));
+                        if !baseline_matches {
+                            self.explicit_ptyd_cwd_baselines.remove(&session_id);
+                            let current_cwd =
+                                self.shell.session_cwd(&session_id).map(Path::to_path_buf);
+                            if self.can_apply_live_cwd(&session_id, current_cwd.as_deref()) {
+                                self.last_raw_probed_cwds
+                                    .insert(session_id.clone(), probed.clone());
+                                if let Some(ref cur) = current_cwd {
+                                    if !is_placeholder_cwd(cur) && paths_same_dir(cur, &probed) {
+                                        self.live_probed_cwds
+                                            .insert(session_id.clone(), cur.clone());
+                                    } else {
+                                        self.live_probed_cwds
+                                            .insert(session_id.clone(), probed.clone());
+                                        let probed_str = probed.to_string_lossy().into_owned();
+                                        self.shell.apply_session_cwd(&session_id, &probed_str);
+                                        self.queue_probed_set_session_cwd(
+                                            session_id.clone(),
+                                            probed_str,
+                                        );
+                                        if session_id
+                                            == self.shell.left_rail().active_session_id()
+                                        {
+                                            let _ = self.sync_active_session_scope();
+                                        }
+                                    }
+                                } else {
+                                    self.live_probed_cwds
+                                        .insert(session_id.clone(), probed.clone());
+                                    let probed_str = probed.to_string_lossy().into_owned();
+                                    self.shell.apply_session_cwd(&session_id, &probed_str);
+                                    self.queue_probed_set_session_cwd(
+                                        session_id.clone(),
+                                        probed_str,
+                                    );
+                                    if session_id == self.shell.left_rail().active_session_id() {
+                                        let _ = self.sync_active_session_scope();
+                                    }
                                 }
+                            } else {
+                                // Explicit OSC 7 / external CWD owns this session; relinquish fallback.
+                                if let Some(cur) =
+                                    current_cwd.filter(|p| !is_placeholder_cwd(p))
+                                {
+                                    self.osc7_cwds.insert(session_id.clone(), cur);
+                                }
+                                self.live_probed_cwds.remove(&session_id);
+                                self.pending_probed_set_cwds.remove(&session_id);
                             }
-                        } else {
-                            // Explicit OSC 7 / ptyd CWD owns this session; relinquish fallback.
-                            self.live_probed_cwds.remove(&session_id);
                         }
                     }
                 }
@@ -4260,6 +4412,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .retain(|k, _| live_ids.contains(k.as_str()));
         self.live_probed_cwds
             .retain(|k, _| live_ids.contains(k.as_str()));
+        self.osc7_cwds
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.ptyd_reported_cwds
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.last_raw_probed_cwds
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.explicit_ptyd_cwd_baselines
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.pending_probed_set_cwds
+            .retain(|k, _| live_ids.contains(k.as_str()));
         if let Some(ref cur_live) = self.live_pty_session_id {
             if !live_ids.contains(cur_live.as_str()) {
                 self.live_pty_session_id = sessions.first().map(|s| s.session_id.clone());
@@ -4330,15 +4492,91 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             poller.set_session_targets(poll_targets);
         }
         for s in &mut sessions {
-            if s.live && !s.disconnected && s.cwd.as_deref().is_none_or(is_placeholder_cwd) {
-                if let Some(probed) = self.probe_local_session_cwd(&s.session_id, s.child_pid) {
+            let prev_ptyd_cwd = self.ptyd_reported_cwds.get(&s.session_id).cloned();
+            let raw_ptyd_cwd = s.cwd.clone();
+            if let Some(ref cwd) = raw_ptyd_cwd {
+                self.ptyd_reported_cwds
+                    .insert(s.session_id.clone(), cwd.clone());
+            } else {
+                self.ptyd_reported_cwds.remove(&s.session_id);
+            }
+            if !s.live
+                || s.disconnected
+                || !self.is_local_connected_session(&s.session_id)
+                || self.osc7_cwds.contains_key(&s.session_id)
+                || raw_ptyd_cwd.as_deref().is_some_and(is_workspace_uri)
+            {
+                continue;
+            }
+            let prev_raw_probed = self.last_raw_probed_cwds.get(&s.session_id).cloned();
+            let probed_raw = s.child_pid.and_then(|pid| (self.process_cwd_probe)(pid));
+            match probed_raw {
+                Some(path) if path.is_absolute() && !is_placeholder_cwd(&path) => {
+                    let ptyd_changed_independently = prev_raw_probed
+                        .as_deref()
+                        .is_some_and(|prev| paths_same_dir(prev, &path))
+                        && raw_ptyd_cwd.as_deref().is_some_and(|r| {
+                            !is_placeholder_cwd(r)
+                                && !paths_same_dir(r, &path)
+                                && prev_ptyd_cwd
+                                    .as_deref()
+                                    .is_some_and(|prev| !paths_same_dir(prev, r))
+                        });
+                    if ptyd_changed_independently {
+                        self.explicit_ptyd_cwd_baselines
+                            .insert(s.session_id.clone(), path);
+                        self.live_probed_cwds.remove(&s.session_id);
+                        continue;
+                    }
+                    if self
+                        .explicit_ptyd_cwd_baselines
+                        .get(&s.session_id)
+                        .is_some_and(|b| paths_same_dir(b, &path))
+                    {
+                        continue;
+                    }
+                    self.explicit_ptyd_cwd_baselines.remove(&s.session_id);
+                    self.last_raw_probed_cwds
+                        .insert(s.session_id.clone(), path.clone());
+                    if let Some(ref raw) = raw_ptyd_cwd {
+                        if !is_placeholder_cwd(raw) && paths_same_dir(raw, &path) {
+                            self.live_probed_cwds
+                                .insert(s.session_id.clone(), raw.clone());
+                            continue;
+                        }
+                    }
+                    let old_ws = raw_ptyd_cwd.as_deref().map(workspace_name_from_cwd);
                     if s.workspace.is_empty()
                         || s.workspace == "shell"
                         || s.workspace == "/"
+                        || old_ws.as_deref() == Some(s.workspace.as_str())
                     {
-                        s.workspace = workspace_name_from_cwd(&probed);
+                        s.workspace = workspace_name_from_cwd(&path);
                     }
-                    s.cwd = Some(probed);
+                    let probed_str = path.to_string_lossy().into_owned();
+                    self.live_probed_cwds
+                        .insert(s.session_id.clone(), path.clone());
+                    s.cwd = Some(path);
+                    self.queue_probed_set_session_cwd(s.session_id.clone(), probed_str);
+                }
+                Some(_) => {
+                    // Process genuinely moved to `/`; clear stale fallback cache.
+                    self.live_probed_cwds.remove(&s.session_id);
+                    self.last_raw_probed_cwds.remove(&s.session_id);
+                    self.explicit_ptyd_cwd_baselines.remove(&s.session_id);
+                }
+                None => {
+                    if raw_ptyd_cwd.as_deref().is_none_or(is_placeholder_cwd) {
+                        if let Some(cached) = self.live_probed_cwds.get(&s.session_id).cloned() {
+                            if s.workspace.is_empty()
+                                || s.workspace == "shell"
+                                || s.workspace == "/"
+                            {
+                                s.workspace = workspace_name_from_cwd(&cached);
+                            }
+                            s.cwd = Some(cached);
+                        }
+                    }
                 }
             }
         }
@@ -9725,7 +9963,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 .collect();
             let cols = guard.shell().terminal().screen().cols();
             let rows = guard.shell().terminal().screen().rows();
-            let actions = guard.shell_mut().take_pty_actions();
+            let actions = guard.drain_pty_actions();
             let auth_actions = guard.shell_mut().take_auth_actions();
             let buddy_actions = guard.shell_mut().take_buddy_actions();
             let monitor_actions = guard.shell_mut().take_monitor_actions();
@@ -13457,7 +13695,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
     }
     if let Ok(mut guard) = runtime.lock() {
         let pty_map = guard.pty_id_by_session.clone();
-        let final_actions = guard.shell_mut().take_pty_actions();
+        let final_actions = guard.drain_pty_actions();
         for action in final_actions {
             match action {
                 PtyShellAction::CloseSession { session_id } => {
@@ -14066,6 +14304,21 @@ fn render_err_to_wire(err: RenderError) -> (ErrorCode, String) {
             format!("invalid dimensions {width}x{height}@{scale}"),
         ),
         other => (ErrorCode::InternalError, other.to_string()),
+    }
+}
+
+fn is_workspace_uri(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|raw| raw.contains(':') && !raw.starts_with('/'))
+}
+
+fn paths_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
     }
 }
 
@@ -16302,6 +16555,198 @@ mod tests {
             probes_before_ticks,
             "repeated poll_live_data ticks while CWD stays '/' must not run proc_pidinfo per frame"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_453_home_seeded_session_cd_populates_active_tickets_and_preserves_osc7_precedence(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("owo-453-mux-cwd-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let repo_a = root.join("repo-alpha");
+        let repo_b = root.join("repo-beta");
+        let osc7_repo = root.join("repo-osc7");
+        std::fs::create_dir_all(&fake_home)?;
+        std::fs::create_dir_all(repo_a.join(".git"))?;
+        std::fs::create_dir_all(repo_a.join("tickets"))?;
+        std::fs::write(
+            repo_a.join("tickets/442.md"),
+            "# Alpha live ticket\nStatus: open\n",
+        )?;
+        std::fs::create_dir_all(repo_b.join(".git"))?;
+        std::fs::create_dir_all(repo_b.join("tickets"))?;
+        std::fs::write(
+            repo_b.join("tickets/443.md"),
+            "# Beta live ticket\nStatus: open\n",
+        )?;
+        std::fs::create_dir_all(osc7_repo.join(".git"))?;
+        std::fs::create_dir_all(osc7_repo.join("tickets"))?;
+        std::fs::write(
+            osc7_repo.join("tickets/900.md"),
+            "# Explicit OSC7 ticket\nStatus: open\n",
+        )?;
+
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(25_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(fake_home.clone()),
+        )?;
+
+        let pid_a_dir = Arc::new(Mutex::new(Some(fake_home.clone())));
+        let pid_b_dir = Arc::new(Mutex::new(Some(repo_b.clone())));
+        let pid_a_bg = Arc::clone(&pid_a_dir);
+        let pid_b_bg = Arc::clone(&pid_b_dir);
+        rt.set_process_cwd_probe(Arc::new(move |pid| match pid {
+            5001 => pid_a_bg.lock().ok().and_then(|g| g.clone()),
+            5002 => pid_b_bg.lock().ok().and_then(|g| g.clone()),
+            _ => None,
+        }));
+
+        // 1. Hydrate two local sessions BOTH seeded at `$HOME` (non-placeholder!).
+        //    sess-a starts in fake_home; sess-b has already `cd`'d into repo_b.
+        let ptyd_list = json!({
+            "sessions": [
+                {
+                    "session_id": "sess-a",
+                    "title": "shell-a",
+                    "host_id": "local",
+                    "cwd": fake_home,
+                    "child_pid": 5001,
+                    "live": true,
+                    "disconnected": false,
+                    "link_state": "connected"
+                },
+                {
+                    "session_id": "sess-b",
+                    "title": "shell-b",
+                    "host_id": "local",
+                    "cwd": fake_home,
+                    "child_pid": 5002,
+                    "live": true,
+                    "disconnected": false,
+                    "link_state": "connected"
+                }
+            ]
+        });
+        assert!(rt.apply_live_ptyd_sessions(ptyd_list.as_object().ok_or("obj")?));
+        assert_eq!(rt.shell().active_session_cwd(), fake_home.as_path());
+        assert_eq!(
+            rt.shell().session_cwd("sess-b"),
+            Some(repo_b.as_path()),
+            "local live session seeded at $HOME must pick up live process CWD"
+        );
+        // Initial hydration queued SetSessionCwd for sess-b (moved from fake_home -> repo_b).
+        let init_actions = rt.drain_pty_actions();
+        assert!(
+            init_actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::SetSessionCwd { session_id, cwd }
+                    if session_id == "sess-b" && Path::new(cwd) == repo_b.as_path()
+            )),
+            "expected SetSessionCwd for sess-b, got {init_actions:?}"
+        );
+
+        // 2. User runs `cd repo_a` inside sess-a (no OSC 7 hooks). Background LiveDataPoller
+        //    probes PID 5001 -> repo_a, updates session_cwds, queues SetSessionCwd, and
+        //    fetch_workspace_tickets populates Right Panel Active Tickets!
+        if let Ok(mut g) = pid_a_dir.lock() {
+            *g = Some(repo_a.clone());
+        }
+        let updates = crate::live_data::probe_sessions_agent_telemetry_with_meta(
+            &rt.ptyd_session_targets,
+            &[],
+            None,
+            None,
+            None,
+            0,
+            |pid| match pid {
+                5001 => crate::live_data::ProcessRuntimeMeta {
+                    cwd: Some(repo_a.clone()),
+                    start_time: None,
+                    open_paths: Vec::new(),
+                },
+                5002 => crate::live_data::ProcessRuntimeMeta {
+                    cwd: Some(repo_b.clone()),
+                    start_time: None,
+                    open_paths: Vec::new(),
+                },
+                _ => crate::live_data::ProcessRuntimeMeta::default(),
+            },
+        );
+        for upd in updates {
+            rt.apply_live_data_update(upd);
+        }
+        assert_eq!(rt.shell().active_session_cwd(), repo_a.as_path());
+        assert_eq!(rt.active_right_panel_cwd, repo_a);
+        let cd_actions = rt.drain_pty_actions();
+        assert!(
+            cd_actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::SetSessionCwd { session_id, cwd }
+                    if session_id == "sess-a" && Path::new(cwd) == repo_a.as_path()
+            )),
+            "cd from $HOME -> repo_a must queue SetSessionCwd, got {cd_actions:?}"
+        );
+        let refresh_a = crate::live_data::fetch_workspace_tickets(rt.shell().active_session_cwd());
+        assert_eq!(refresh_a.tickets.len(), 1);
+        assert_eq!(refresh_a.tickets[0].id, "#442");
+        rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
+            session_id: "sess-a".to_owned(),
+            cwd: repo_a.clone(),
+            refresh: refresh_a,
+            updated_unix_ms: 25_100,
+        });
+        assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+        assert_eq!(rt.shell().right_panel().tickets[0].title, "Alpha live ticket");
+
+        // 3. Switching active session from sess-a (repo_a) to sess-b (repo_b) updates Active
+        //    Tickets cleanly to repo_b's tickets, and switching back restores repo_a's tickets.
+        assert!(rt.shell_mut().select_session("sess-b"));
+        assert!(rt.sync_active_session_scope());
+        assert_eq!(rt.active_right_panel_cwd, repo_b);
+        let refresh_b = crate::live_data::fetch_workspace_tickets(rt.shell().active_session_cwd());
+        assert_eq!(refresh_b.tickets.len(), 1);
+        assert_eq!(refresh_b.tickets[0].id, "#443");
+        rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
+            session_id: "sess-b".to_owned(),
+            cwd: repo_b.clone(),
+            refresh: refresh_b,
+            updated_unix_ms: 25_200,
+        });
+        assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+        assert_eq!(rt.shell().right_panel().tickets[0].title, "Beta live ticket");
+
+        assert!(rt.shell_mut().select_session("sess-a"));
+        assert!(rt.sync_active_session_scope());
+        assert_eq!(rt.active_right_panel_cwd, repo_a);
+        assert_eq!(rt.shell().right_panel().tickets[0].title, "Alpha live ticket");
+
+        // 4. Explicit OSC 7 CWD update takes precedence over subsequent probe_process_cwd polls.
+        rt.shell_mut()
+            .apply_session_cwd("sess-a", &osc7_repo.to_string_lossy());
+        let _ = rt.sync_active_session_scope();
+        rt.apply_live_data_update(LiveDataUpdate::SessionAgentTelemetry {
+            session_id: "sess-a".to_owned(),
+            agent_profile: "generic_shell".to_owned(),
+            ctx_pct: None,
+            model: None,
+            quota: None,
+            live_cwd: Some(repo_a.clone()),
+        });
+        assert!(
+            rt.osc7_cwds.contains_key("sess-a"),
+            "explicit CWD change must record OSC 7 ownership"
+        );
+        assert_eq!(rt.shell().active_session_cwd(), osc7_repo.as_path());
+        assert_eq!(rt.active_right_panel_cwd, osc7_repo);
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 
