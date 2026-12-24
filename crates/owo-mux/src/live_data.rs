@@ -111,18 +111,18 @@ pub fn classify_ticket_status(raw_state: &str, labels: &[String]) -> TicketStatu
     TicketStatus::Open
 }
 
-/// Canonical OwO v2 daemon `(service_id, display_name)` table for the System Monitor fleet
-/// (including `owo-mux` self and `owo-printd`).
-pub const CANONICAL_DAEMONS: [(&str, &str); 9] = [
+/// Canonical OwO v2 baseline daemon `(service_id, display_name)` table for the System Monitor fleet.
+///
+/// Live fleet sampling ([`map_service_health_to_daemons_with_sampler`]) additionally appends
+/// `owo-mux` (self process) and `owo-printd` (`service_id = "print"`).
+pub const CANONICAL_DAEMONS: [(&str, &str); 7] = [
     ("owod", "owod"),
     ("ptyd", "owo-ptyd"),
-    ("mux", "owo-mux"),
     ("auth", "owo-authd"),
     ("buddy", "owo-buddyd"),
     ("hw", "owo-hw-broker"),
     ("speak", "owo-speak"),
     ("macros", "owo-macros"),
-    ("print", "owo-printd"),
 ];
 
 /// Per-core, Apple Silicon P/E cluster, and overall CPU utilization sample (`0..=100` percent).
@@ -2673,6 +2673,15 @@ pub fn verify_unlock_dr_audit(
     }
 }
 
+/// Normalizes legacy/daemon service-id aliases (`hw-broker` -> `hw`, `printd` -> `print`).
+fn normalize_daemon_service_id(raw: &str) -> &str {
+    match raw {
+        "hw-broker" => "hw",
+        "printd" => "print",
+        other => other,
+    }
+}
+
 /// Enriches daemon rows with `service.component.list` versions and `updater:status`
 /// `installed_commits`, adding any dynamically discovered components not in `CANONICAL_DAEMONS`
 /// and marking `version_mismatch` whenever an online service's `build_commit` differs from
@@ -2684,14 +2693,23 @@ pub fn reconcile_daemon_versions(
 ) {
     // Append any discovered component not already present in the daemon list.
     for meta in components.values() {
-        if !daemons.iter().any(|d| d.service_id == meta.service_id) {
+        let canonical_sid = normalize_daemon_service_id(&meta.service_id);
+        if !daemons
+            .iter()
+            .any(|d| normalize_daemon_service_id(&d.service_id) == canonical_sid)
+        {
             let online = meta
                 .state
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("running"));
+            let display = if canonical_sid == "print" {
+                "owo-printd".to_owned()
+            } else {
+                meta.display_name.clone()
+            };
             daemons.push(DaemonHealthRow {
-                service_id: meta.service_id.clone(),
-                name: meta.display_name.clone(),
+                service_id: canonical_sid.to_owned(),
+                name: display,
                 online,
                 cpu_pct: 0.0,
                 mem_mb: 0,
@@ -2704,7 +2722,12 @@ pub fn reconcile_daemon_versions(
 
     for row in daemons.iter_mut() {
         if row.version.is_none() {
-            if let Some(meta) = components.get(&row.service_id) {
+            if let Some(meta) = components.get(&row.service_id).or_else(|| {
+                let norm = normalize_daemon_service_id(&row.service_id);
+                components
+                    .values()
+                    .find(|m| normalize_daemon_service_id(&m.service_id) == norm)
+            }) {
                 row.version.clone_from(&meta.version);
             }
         }
@@ -2742,12 +2765,7 @@ pub fn map_service_health_to_daemons_with_sampler(
             else {
                 continue;
             };
-            // Normalize legacy/daemon aliases: `hw-broker` -> `hw`, `printd` -> `print`.
-            let sid = match raw_sid {
-                "hw-broker" => "hw",
-                "printd" => "print",
-                other => other,
-            };
+            let sid = normalize_daemon_service_id(raw_sid);
             let online = obj.get("online").and_then(Value::as_bool).unwrap_or(false);
             let cpu_pct = obj
                 .get("cpu_pct")
@@ -2881,29 +2899,6 @@ pub fn map_service_health_to_daemons_with_sampler(
                     )
                 },
             )
-        } else if sid == "mux" {
-            by_id.get("mux").cloned().map_or_else(
-                || {
-                    (
-                        true,
-                        0.0,
-                        0,
-                        self_pid,
-                        self_version.clone(),
-                        self_commit.clone(),
-                    )
-                },
-                |(_, c, m, p, v, bc)| {
-                    (
-                        true,
-                        c,
-                        m,
-                        p.or(self_pid),
-                        v.or_else(|| self_version.clone()),
-                        bc.or_else(|| self_commit.clone()),
-                    )
-                },
-            )
         } else {
             by_id
                 .get(sid)
@@ -2921,6 +2916,47 @@ pub fn map_service_health_to_daemons_with_sampler(
             build_commit,
         );
     }
+
+    // Always include live `owo-mux` self process and `owo-printd` in sampled fleet health.
+    seen_sids.insert("mux".to_owned());
+    let (mux_cpu, mux_mem, mux_pid, mux_ver, mux_commit) = by_id.get("mux").cloned().map_or_else(
+        || (0.0, 0, self_pid, self_version.clone(), self_commit.clone()),
+        |(_, c, m, p, v, bc)| {
+            (
+                c,
+                m,
+                p.or(self_pid),
+                v.or_else(|| self_version.clone()),
+                bc.or_else(|| self_commit.clone()),
+            )
+        },
+    );
+    sample_and_push(
+        "mux".to_owned(),
+        "owo-mux".to_owned(),
+        true,
+        mux_cpu,
+        mux_mem,
+        mux_pid,
+        mux_ver,
+        mux_commit,
+    );
+
+    seen_sids.insert("print".to_owned());
+    let (print_on, print_cpu, print_mem, print_pid, print_ver, print_commit) = by_id
+        .get("print")
+        .cloned()
+        .unwrap_or((false, 0.0, 0, None, None, None));
+    sample_and_push(
+        "print".to_owned(),
+        "owo-printd".to_owned(),
+        print_on,
+        print_cpu,
+        print_mem,
+        print_pid,
+        print_ver,
+        print_commit,
+    );
 
     // Include any dynamically registered non-canonical services (e.g. `updater`, `stats`, `harness`)
     // so `SYSTEM HEALTH & VERSIONS` reflects full live fleet state.
@@ -3614,8 +3650,11 @@ pub fn parse_kern_procargs2(buf: &[u8]) -> Option<(String, Vec<String>)> {
     }
     let max_args = usize::try_from(argc).ok()?.min(256);
 
-    // Skip `exec_path` up to its terminating NUL.
+    // Skip `exec_path` up to its terminating NUL; reject truncated/zeroed buffers (`buf[4] == 0`).
     let mut pos = 4usize;
+    if pos >= buf.len() || buf[pos] == 0 {
+        return None;
+    }
     while pos < buf.len() && buf[pos] != 0 {
         pos += 1;
     }
@@ -3672,10 +3711,13 @@ fn read_process_argv_sysctl(pid: u32) -> Option<(String, Vec<String>)> {
     {
         return None;
     }
-    // Bound allocation to 64 KiB per process.
-    let alloc_len = size.min(64 * 1024);
-    let mut buf = vec![0u8; alloc_len];
-    let mut out_len = alloc_len;
+    // Reject oversize buffers instead of clamping: XNU returns zeroed/tail envp when len < size.
+    const MAX_PROCARGS_BYTES: usize = 1024 * 1024;
+    if size > MAX_PROCARGS_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let mut out_len = size;
     // SAFETY: `buf` has `out_len` writable bytes matching `KERN_PROCARGS2`.
     if unsafe {
         libc::sysctl(
@@ -3724,15 +3766,13 @@ pub fn sample_descendant_proc_table(root_pids: &[u32]) -> Vec<PsProcEntry> {
     if root_pids.is_empty() {
         return Vec::new();
     }
-    // SAFETY: Query required PID count with NULL buffer.
-    let needed_bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if needed_bytes <= 0 {
+    // SAFETY: `proc_listallpids(NULL, 0)` returns the PID COUNT (not bytes).
+    let needed_pids = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if needed_pids <= 0 {
         return Vec::new();
     }
     let pid_size = std::mem::size_of::<libc::c_int>();
-    let cap = ((needed_bytes as usize) / pid_size)
-        .saturating_add(64)
-        .min(32_768);
+    let cap = (needed_pids as usize).saturating_add(64).min(32_768);
     let mut pids = vec![0 as libc::c_int; cap];
     let Ok(buf_bytes) = libc::c_int::try_from(pids.len().saturating_mul(pid_size)) else {
         return Vec::new();
@@ -5964,15 +6004,56 @@ mod daemon_health_tests {
         assert_eq!(args, vec!["--resume".to_owned(), "abc-123".to_owned()]);
         assert!(parse_kern_procargs2(&[]).is_none());
         assert!(parse_kern_procargs2(&0i32.to_ne_bytes()).is_none());
+        // Edge cases: zeroed exec_path (`buf[4] == 0`), negative argc, huge argc.
+        let mut zero_exec = Vec::new();
+        zero_exec.extend_from_slice(&1i32.to_ne_bytes());
+        zero_exec.extend_from_slice(b"\0\0claude\0");
+        assert!(parse_kern_procargs2(&zero_exec).is_none());
+        let mut neg_argc = Vec::new();
+        neg_argc.extend_from_slice(&(-1i32).to_ne_bytes());
+        neg_argc.extend_from_slice(b"/bin/sh\0sh\0");
+        assert!(parse_kern_procargs2(&neg_argc).is_none());
+        let mut huge_argc = Vec::new();
+        huge_argc.extend_from_slice(&100_000i32.to_ne_bytes());
+        huge_argc.extend_from_slice(b"/bin/sh\0sh\0-c\0");
+        let (huge_prog, huge_args) =
+            parse_kern_procargs2(&huge_argc).ok_or("expected clamped huge argc")?;
+        assert_eq!(huge_prog, "sh");
+        assert_eq!(huge_args, vec!["-c".to_owned()]);
 
         #[cfg(target_os = "macos")]
         {
+            struct ChildGuard(std::process::Child);
+            impl Drop for ChildGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
             let self_pid = std::process::id();
+            let child = ChildGuard(std::process::Command::new("/bin/sleep").arg("5").spawn()?);
+            let child_pid = child.0.id();
             let procs = sample_descendant_proc_table(&[self_pid]);
             assert!(
                 procs.iter().any(|p| p.pid == self_pid),
                 "proc_listallpids + PROC_PIDTBSDINFO must discover self pid without forking ps"
             );
+            assert!(
+                procs.iter().any(|p| p.pid == child_pid && p.ppid == self_pid),
+                "proc_listallpids must discover live child pid {child_pid} of {self_pid}"
+            );
+            // Also verify older same-user ancestor PID (`getppid()`) is not truncated by PID-count math.
+            // SAFETY: `getppid` is a read-only POSIX syscall with no preconditions.
+            let parent_pid = u32::try_from(unsafe { libc::getppid() }).unwrap_or(0);
+            if parent_pid > 1 {
+                let ancestor_procs = sample_descendant_proc_table(&[parent_pid]);
+                assert!(
+                    ancestor_procs.iter().any(|p| p.pid == parent_pid)
+                        && ancestor_procs.iter().any(|p| p.pid == self_pid)
+                        && ancestor_procs.iter().any(|p| p.pid == child_pid),
+                    "proc_listallpids must preserve older same-user ancestor pid {parent_pid} and descendants"
+                );
+            }
         }
 
         let live_src = include_str!("live_data.rs");
@@ -5981,7 +6062,8 @@ mod daemon_health_tests {
         assert!(!live_src.contains(forbidden_ps), "live_data.rs must not fork ps");
         assert!(!live_src.contains(forbidden_cmd_ps), "live_data.rs must not fork ps");
 
-        // 4. Fleet health includes `owo-mux` self (live PID sampled) and `owo-printd` (`print` & `printd`).
+        // 4. Fleet health includes `owo-mux` self (live PID sampled) and `owo-printd` (`print` & `printd`),
+        //    and `reconcile_daemon_versions` normalizes `"printd"` without duplicating `"print"`.
         let my_pid = std::process::id();
         let health = serde_json::json!({
             "hub_pid": my_pid,
@@ -5991,11 +6073,27 @@ mod daemon_health_tests {
         });
         let health_map = health.as_object().ok_or("health object")?;
         let mut sampler = DaemonProcessSampler::default();
-        let (rows, _) = map_service_health_to_daemons_with_sampler(
+        let (mut rows, _) = map_service_health_to_daemons_with_sampler(
             health_map,
             true,
             Some(&mut sampler),
             Instant::now(),
+        );
+        let mut components = BTreeMap::new();
+        components.insert(
+            "printd".to_owned(),
+            ComponentHealthMeta {
+                service_id: "printd".to_owned(),
+                display_name: "OwO Print".to_owned(),
+                version: Some("2.1.0".to_owned()),
+                state: Some("running".to_owned()),
+            },
+        );
+        reconcile_daemon_versions(&mut rows, &components, &BTreeMap::new());
+        assert_eq!(
+            rows.iter().filter(|r| r.service_id == "print").count(),
+            1,
+            "reconcile_daemon_versions must not duplicate print/printd rows"
         );
         let mux_row = rows
             .iter()
@@ -6007,6 +6105,7 @@ mod daemon_health_tests {
             .find(|r| r.service_id == "print" && r.name == "owo-printd")
             .ok_or("missing owo-printd row")?;
         assert!(print_row.online, "printd alias must normalize to owo-printd");
+        assert_eq!(print_row.version.as_deref(), Some("2.1.0"));
         #[cfg(target_os = "macos")]
         {
             assert!(mux_row.mem_mb > 0, "owo-mux self must sample live memory footprint");

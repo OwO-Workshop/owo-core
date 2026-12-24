@@ -709,6 +709,20 @@ pub(crate) mod macos_power_and_pressure {
     const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x2;
     const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x4;
 
+    #[repr(C)]
+    struct CfRunLoopSourceContext {
+        version: isize,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> u8>,
+        hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+        schedule: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        cancel: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        perform: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFRunLoopDefaultMode: *const c_void;
@@ -739,9 +753,16 @@ pub(crate) mod macos_power_and_pressure {
         fn CFArrayGetCount(the_array: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
         fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFRunLoopSourceCreate(
+            allocator: *const c_void,
+            order: isize,
+            context: *mut CfRunLoopSourceContext,
+        ) -> *mut c_void;
+        fn CFRunLoopSourceSignal(source: *mut c_void);
         fn CFRunLoopGetCurrent() -> *mut c_void;
         fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
         fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopWakeUp(rl: *mut c_void);
         fn CFRunLoopRun();
         fn CFRunLoopStop(rl: *mut c_void);
     }
@@ -772,6 +793,10 @@ pub(crate) mod macos_power_and_pressure {
         ) -> *mut c_void;
         fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
         fn dispatch_source_set_event_handler_f(
+            source: *mut c_void,
+            handler: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_source_set_cancel_handler_f(
             source: *mut c_void,
             handler: unsafe extern "C" fn(*mut c_void),
         );
@@ -927,19 +952,31 @@ pub(crate) mod macos_power_and_pressure {
         let _ = ctx.waker.wake();
     }
 
-    struct SendRunLoop(NonNull<c_void>);
-    // SAFETY: `CFRunLoopStop` is documented thread-safe on a retained `CFRunLoopRef`.
-    unsafe impl Send for SendRunLoop {}
+    unsafe extern "C" fn stop_runloop_perform(_info: *mut c_void) {
+        // SAFETY: Always executes on the watcher thread's active `CFRunLoopRun`.
+        unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+    }
+
+    struct SendPowerHandles {
+        run_loop: NonNull<c_void>,
+        stop_source: NonNull<c_void>,
+    }
+    // SAFETY: `CFRunLoopSourceSignal`, `CFRunLoopWakeUp`, and `CFRunLoopStop` are documented
+    // thread-safe on retained CoreFoundation `CFRunLoopRef` / `CFRunLoopSourceRef` handles.
+    unsafe impl Send for SendPowerHandles {}
 
     /// Event-driven IOKit `IOPSNotificationCreateRunLoopSource` watcher (`0 Hz` idle CPU).
+    ///
+    /// Uses a sticky version-0 `CFRunLoopSource` for shutdown so `Drop` never races with
+    /// `CFRunLoopRun` startup (unlike bare `CFRunLoopStop` which is a no-op before entry).
     pub(crate) struct PowerSourceWatcher {
-        run_loop: Option<SendRunLoop>,
+        handles: Option<SendPowerHandles>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl PowerSourceWatcher {
         pub(crate) fn start(waker: FdPollerWaker, dirty: Arc<AtomicBool>) -> Option<Self> {
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<SendRunLoop>>(1);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<SendPowerHandles>>(1);
             let thread = thread::Builder::new()
                 .name("owo-buddyd-power".to_owned())
                 .spawn(move || {
@@ -958,9 +995,21 @@ pub(crate) mod macos_power_and_pressure {
                         unsafe { drop(Box::from_raw(ctx_ptr)) };
                         return;
                     };
-                    // SAFETY: Gets and retains the thread's `CFRunLoopRef` for `Drop::CFRunLoopStop`.
-                    let rl_raw = unsafe { CFRunLoopGetCurrent() };
-                    let Some(rl_nn) = NonNull::new(rl_raw) else {
+                    let mut stop_ctx = CfRunLoopSourceContext {
+                        version: 0,
+                        info: ptr::null_mut(),
+                        retain: None,
+                        release: None,
+                        copy_description: None,
+                        equal: None,
+                        hash: None,
+                        schedule: None,
+                        cancel: None,
+                        perform: Some(stop_runloop_perform),
+                    };
+                    // SAFETY: Creates a sticky version-0 `CFRunLoopSource` whose perform stops the loop.
+                    let stop_raw = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &raw mut stop_ctx) };
+                    let Some(stop_nn) = NonNull::new(stop_raw) else {
                         let _ = ready_tx.send(None);
                         unsafe {
                             CFRelease(src_nn.as_ptr().cast_const());
@@ -968,36 +1017,64 @@ pub(crate) mod macos_power_and_pressure {
                         }
                         return;
                     };
+                    // SAFETY: Gets and retains the thread's `CFRunLoopRef` + `stop_nn` for `Drop`.
+                    let rl_raw = unsafe { CFRunLoopGetCurrent() };
+                    let Some(rl_nn) = NonNull::new(rl_raw) else {
+                        let _ = ready_tx.send(None);
+                        unsafe {
+                            CFRelease(stop_nn.as_ptr().cast_const());
+                            CFRelease(src_nn.as_ptr().cast_const());
+                            drop(Box::from_raw(ctx_ptr));
+                        }
+                        return;
+                    };
                     unsafe {
                         let _ = CFRetain(rl_nn.as_ptr().cast_const());
+                        let _ = CFRetain(stop_nn.as_ptr().cast_const());
                         CFRunLoopAddSource(
                             rl_nn.as_ptr(),
                             src_nn.as_ptr(),
                             kCFRunLoopDefaultMode,
                         );
+                        CFRunLoopAddSource(
+                            rl_nn.as_ptr(),
+                            stop_nn.as_ptr(),
+                            kCFRunLoopDefaultMode,
+                        );
                     }
-                    let _ = ready_tx.send(Some(SendRunLoop(rl_nn)));
-                    // Blocks indefinitely in kernel `mach_msg` (`0` timer wakeups) until `CFRunLoopStop`.
+                    let _ = ready_tx.send(Some(SendPowerHandles {
+                        run_loop: rl_nn,
+                        stop_source: stop_nn,
+                    }));
+                    // Blocks indefinitely in kernel `mach_msg` (`0` timer wakeups); if `Drop`
+                    // already signaled `stop_nn`, CoreFoundation invokes `stop_runloop_perform`
+                    // immediately on first entry with zero race.
                     unsafe {
                         CFRunLoopRun();
+                        CFRunLoopRemoveSource(
+                            rl_nn.as_ptr(),
+                            stop_nn.as_ptr(),
+                            kCFRunLoopDefaultMode,
+                        );
                         CFRunLoopRemoveSource(
                             rl_nn.as_ptr(),
                             src_nn.as_ptr(),
                             kCFRunLoopDefaultMode,
                         );
+                        CFRelease(stop_nn.as_ptr().cast_const());
                         CFRelease(src_nn.as_ptr().cast_const());
                         drop(Box::from_raw(ctx_ptr));
                     }
                 })
                 .ok()?;
 
-            let run_loop = ready_rx.recv().ok().flatten();
-            if run_loop.is_none() {
+            let handles = ready_rx.recv().ok().flatten();
+            if handles.is_none() {
                 let _ = thread.join();
                 return None;
             }
             Some(Self {
-                run_loop,
+                handles,
                 thread: Some(thread),
             })
         }
@@ -1005,14 +1082,22 @@ pub(crate) mod macos_power_and_pressure {
 
     impl Drop for PowerSourceWatcher {
         fn drop(&mut self) {
-            if let Some(rl) = self.run_loop.take() {
-                // SAFETY: `CFRunLoopStop` is thread-safe on a retained `CFRunLoopRef`.
-                unsafe { CFRunLoopStop(rl.0.as_ptr()) };
+            if let Some(h) = self.handles.take() {
+                // SAFETY: `CFRunLoopSourceSignal` is sticky before `CFRunLoopRun`; pairing it with
+                // `CFRunLoopWakeUp` + `CFRunLoopStop` guarantees prompt exit under every ordering.
+                unsafe {
+                    CFRunLoopSourceSignal(h.stop_source.as_ptr());
+                    CFRunLoopWakeUp(h.run_loop.as_ptr());
+                    CFRunLoopStop(h.run_loop.as_ptr());
+                }
                 if let Some(handle) = self.thread.take() {
                     let _ = handle.join();
                 }
-                // SAFETY: Releases the retain acquired before `CFRunLoopRun`.
-                unsafe { CFRelease(rl.0.as_ptr().cast_const()) };
+                // SAFETY: Releases the retains transferred into `SendPowerHandles`.
+                unsafe {
+                    CFRelease(h.stop_source.as_ptr().cast_const());
+                    CFRelease(h.run_loop.as_ptr().cast_const());
+                }
             } else if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
             }
@@ -1021,6 +1106,7 @@ pub(crate) mod macos_power_and_pressure {
 
     struct MemoryPressureCtx {
         cmd_tx: SyncSender<WorkerCommand>,
+        status: Arc<Mutex<super::LlmStatusSnapshot>>,
         waker: Arc<Mutex<Option<FdPollerWaker>>>,
     }
 
@@ -1028,9 +1114,14 @@ pub(crate) mod macos_power_and_pressure {
         if context.is_null() {
             return;
         }
-        // SAFETY: `context` stays valid until `MemoryPressureWatcher::drop` cancels the source
-        // and runs a `dispatch_sync_f` barrier on its serial queue.
+        // SAFETY: `context` stays valid until `memory_pressure_cancel_handler` frees it after
+        // libdispatch completes cancellation.
         let ctx = unsafe { &*context.cast::<MemoryPressureCtx>() };
+        // Ignore pressure events when no GGUF weights are resident so unrelated fallback states
+        // (`local_llm inactive`, `lazy standby`, `low battery`) are never overwritten or woken.
+        if !ctx.status.lock().is_ok_and(|s| s.model_loaded) {
+            return;
+        }
         let _ = ctx.cmd_tx.try_send(WorkerCommand::Unload {
             reason: MEMORY_PRESSURE_UNLOAD_REASON.to_owned(),
             ack: None,
@@ -1042,6 +1133,13 @@ pub(crate) mod macos_power_and_pressure {
         }
     }
 
+    unsafe extern "C" fn memory_pressure_cancel_handler(context: *mut c_void) {
+        if !context.is_null() {
+            // SAFETY: Reclaims the `Arc<MemoryPressureCtx>` transferred in `MemoryPressureWatcher::start`.
+            let _ = unsafe { Arc::from_raw(context.cast::<MemoryPressureCtx>()) };
+        }
+    }
+
     unsafe extern "C" fn gcd_noop_barrier(_ctx: *mut c_void) {}
 
     /// GCD `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (`WARN | CRITICAL`) watcher that evicts resident
@@ -1049,16 +1147,16 @@ pub(crate) mod macos_power_and_pressure {
     pub(super) struct MemoryPressureWatcher {
         source: NonNull<c_void>,
         queue: NonNull<c_void>,
-        ctx_raw: *const MemoryPressureCtx,
     }
 
     // SAFETY: GCD dispatch source & serial queue are exclusively owned; `Drop` cancels the source
-    // and synchronizes on `queue` via `dispatch_sync_f` before freeing `ctx_raw`.
+    // (which runs `memory_pressure_cancel_handler` on `queue`), barriers `queue`, then releases handles.
     unsafe impl Send for MemoryPressureWatcher {}
 
     impl MemoryPressureWatcher {
         pub(super) fn start(
             cmd_tx: SyncSender<WorkerCommand>,
+            status: Arc<Mutex<super::LlmStatusSnapshot>>,
             waker: Arc<Mutex<Option<FdPollerWaker>>>,
         ) -> Option<Self> {
             // SAFETY: Creates a private serial GCD queue (`attr = NULL`).
@@ -1079,31 +1177,34 @@ pub(crate) mod macos_power_and_pressure {
                 unsafe { dispatch_release(queue.as_ptr()) };
                 return None;
             };
-            let ctx_raw = Arc::into_raw(Arc::new(MemoryPressureCtx { cmd_tx, waker }));
-            // SAFETY: Installs context and C handler before resuming the dispatch source.
+            let ctx_raw = Arc::into_raw(Arc::new(MemoryPressureCtx {
+                cmd_tx,
+                status,
+                waker,
+            }));
+            // SAFETY: Installs context, event handler, and cancel handler before resuming.
             unsafe {
                 dispatch_set_context(source.as_ptr(), ctx_raw.cast_mut().cast::<c_void>());
                 dispatch_source_set_event_handler_f(source.as_ptr(), memory_pressure_handler);
+                dispatch_source_set_cancel_handler_f(
+                    source.as_ptr(),
+                    memory_pressure_cancel_handler,
+                );
                 dispatch_resume(source.as_ptr());
             }
-            Some(Self {
-                source,
-                queue,
-                ctx_raw,
-            })
+            Some(Self { source, queue })
         }
     }
 
     impl Drop for MemoryPressureWatcher {
         fn drop(&mut self) {
-            // SAFETY: Cancel prevents future events; `dispatch_sync_f` drains any in-flight
-            // handler before releasing handles and reclaiming `Arc<MemoryPressureCtx>`.
+            // SAFETY: Cancel schedules `memory_pressure_cancel_handler` on `self.queue`;
+            // `dispatch_sync_f` barriers until cancellation finishes before releasing handles.
             unsafe {
                 dispatch_source_cancel(self.source.as_ptr());
                 dispatch_sync_f(self.queue.as_ptr(), ptr::null_mut(), gcd_noop_barrier);
                 dispatch_release(self.source.as_ptr());
                 dispatch_release(self.queue.as_ptr());
-                let _ = Arc::from_raw(self.ctx_raw);
             }
         }
     }
@@ -1533,6 +1634,7 @@ impl LlmWorker {
         #[cfg(target_os = "macos")]
         let memory_pressure = macos_power_and_pressure::MemoryPressureWatcher::start(
             cmd_tx.clone(),
+            Arc::clone(&status),
             Arc::clone(&event_waker),
         );
 
@@ -1845,6 +1947,12 @@ impl LlmWorker {
                     }
                 }
             }
+        } else if self.pending_ambient.is_some()
+            && self.status().fallback_reason.as_deref() != Some("loading local_llm model")
+        {
+            // Clear pending ambient if lazy reload failed or weights were evicted asynchronously
+            // so `has_pending_ambient()` never pins the daemon to a 10 Hz poll loop.
+            self.pending_ambient = None;
         }
         self.ambient_out.lock().ok().and_then(|mut g| g.take())
     }
@@ -1969,16 +2077,23 @@ fn worker_loop(
                 wake_if_attached(&event_waker);
             }
             WorkerCommand::Unload { reason, ack } => {
+                let was_loaded = backend.is_loaded();
                 backend.unload();
+                let preserve_unloaded_reason =
+                    !was_loaded && reason == MEMORY_PRESSURE_UNLOAD_REASON;
                 if let Ok(mut snap) = status.lock() {
                     snap.model_loaded = false;
                     snap.inference_device = InferenceDevice::None;
-                    snap.fallback_reason = Some(reason);
+                    if !preserve_unloaded_reason {
+                        snap.fallback_reason = Some(reason);
+                    }
                 }
                 if let Some(a) = ack {
                     let _ = a.try_send(());
                 }
-                wake_if_attached(&event_waker);
+                if was_loaded {
+                    wake_if_attached(&event_waker);
+                }
             }
             WorkerCommand::Ambient { req, timeout } => {
                 if !backend.is_loaded() {
@@ -2403,12 +2518,21 @@ mod tests {
             }
         }
 
+        struct DirCleanup(PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_dir = std::env::temp_dir().join(format!(
-            "owo-buddyd-lazy-pressure-test-{}",
+            "owo-buddyd-lazy-pressure-test-{}-{seq}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir)?;
+        let _cleanup = DirCleanup(tmp_dir.clone());
         std::fs::write(tmp_dir.join("tiny.gguf"), b"GGUF")?;
         std::fs::write(tmp_dir.join("tokenizer.json"), b"{}")?;
 
@@ -2427,7 +2551,8 @@ mod tests {
             }),
         );
 
-        // 1. Enabling lazy worker must NOT eagerly load weights.
+        // 1. Enabling lazy worker must NOT eagerly load weights; Warn while unloaded is a no-op
+        //    and must preserve LAZY_UNLOADED_REASON.
         worker.set_enabled(true);
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(loads.load(Ordering::SeqCst), 0, "lazy worker must not eagerly load GGUF");
@@ -2437,6 +2562,15 @@ mod tests {
             Some(LAZY_UNLOADED_REASON)
         );
         assert!(worker.is_available_or_idle());
+        assert!(
+            !worker.handle_memory_pressure(MemoryPressureLevel::Warn),
+            "memory pressure while already unloaded must return false"
+        );
+        assert_eq!(
+            worker.status().fallback_reason.as_deref(),
+            Some(LAZY_UNLOADED_REASON),
+            "memory pressure while unloaded must not overwrite LAZY_UNLOADED_REASON"
+        );
 
         // 2. First `ask()` loads on demand and succeeds.
         let resp = worker.ask(AskLlmRequest {
@@ -2464,7 +2598,11 @@ mod tests {
         );
         assert!(worker.is_available_or_idle());
 
-        // 4. Subsequent ambient trigger transparently triggers lazy reload, then Critical evicts.
+        // 4. Subsequent ambient trigger transparently triggers lazy reload, wakes EventReactor on
+        //    both reload completion and ambient output completion, and Critical evicts cleanly.
+        let mut reactor = owo_ctl::EventReactor::new()?;
+        worker.set_event_waker(Some(reactor.waker()));
+        let wait_started = Instant::now();
         let _ = worker.submit_ambient(
             AmbientLlmRequest {
                 service: "owo-mux".to_owned(),
@@ -2476,18 +2614,103 @@ mod tests {
             },
             1_000,
         );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !worker.model_loaded() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let mut events = Vec::new();
+        // Wake 1: lazy reload completes -> poll_ambient dispatches coalesced ambient request.
+        let _ = reactor.wait(&mut events, Some(Duration::from_secs(2)))?;
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(1),
+            "LlmWorker must wake attached EventReactor promptly on lazy reload completion"
+        );
         assert!(worker.model_loaded(), "ambient trigger must lazily reload GGUF");
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert!(worker.poll_ambient(1_100).is_none());
+        assert!(!worker.has_pending_ambient());
+
+        // Wake 2: ambient generation completes -> poll_ambient returns the generated quip.
+        let wake2_started = Instant::now();
+        let _ = reactor.wait(&mut events, Some(Duration::from_secs(2)))?;
+        assert!(
+            wake2_started.elapsed() < Duration::from_secs(1),
+            "LlmWorker must wake attached EventReactor promptly on ambient completion"
+        );
+        assert!(worker.poll_ambient(1_200).is_some());
 
         assert!(worker.handle_memory_pressure(MemoryPressureLevel::Critical));
         assert!(!worker.model_loaded());
         assert_eq!(unloads.load(Ordering::SeqCst), 2);
 
-        // 5. Verify IOKit power-source evaluator & zero `/usr/bin/pmset` forks in source.
+        // 5. Failed lazy reload clears `pending_ambient` so reactor never spins at 10 Hz.
+        struct FailingBackend;
+        impl LlmBackend for FailingBackend {
+            fn load(&mut self, _model: &DiscoveredModel) -> Result<InferenceDevice, String> {
+                Err("simulated gguf load failure".to_owned())
+            }
+            fn unload(&mut self) {}
+            fn is_loaded(&self) -> bool {
+                false
+            }
+            fn device(&self) -> InferenceDevice {
+                InferenceDevice::None
+            }
+            fn generate(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _deadline: Instant,
+                _prefill_json_brace: bool,
+            ) -> Result<String, String> {
+                Err("not loaded".to_owned())
+            }
+        }
+        let mut fail_worker = LlmWorker::with_backend_lazy(
+            tmp_dir.clone(),
+            DEFAULT_MAX_MODEL_BYTES,
+            0,
+            Duration::from_millis(DEFAULT_AMBIENT_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
+            Box::new(FailingBackend),
+        );
+        fail_worker.set_enabled(true);
+        let _ = fail_worker.submit_ambient(
+            AmbientLlmRequest {
+                service: "owo-mux".to_owned(),
+                event_kind: "mux.output_ok".to_owned(),
+                message: "hello".to_owned(),
+                buddy_label: "OwO Bot".to_owned(),
+                voice_prompt: None,
+                base_pose: "happy".to_owned(),
+            },
+            2_000,
+        );
+        assert!(fail_worker.has_pending_ambient());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fail_worker.has_pending_ambient() && Instant::now() < deadline {
+            let _ = fail_worker.poll_ambient(2_100);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !fail_worker.has_pending_ambient(),
+            "failed lazy load must clear pending_ambient so reactor returns to 0 Hz"
+        );
+
+        // 6. Default `LlmWorker::new` starts lazy (does not eagerly load).
+        let default_worker = LlmWorker::new(tmp_dir.clone());
+        assert!(!default_worker.model_loaded());
+
+        // 7. Stress-test macOS `PowerSourceWatcher` immediate start/drop for zero CFRunLoopStop deadlock.
+        #[cfg(target_os = "macos")]
+        {
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for _ in 0..25 {
+                let watcher = macos_power_and_pressure::PowerSourceWatcher::start(
+                    reactor.waker(),
+                    Arc::clone(&flag),
+                );
+                drop(watcher);
+            }
+        }
+
+        // 8. Verify IOKit power-source evaluator & zero `/usr/bin/pmset` forks in source.
         assert!(evaluate_power_source_low_battery(true, false, 15, 100, 20));
         assert!(!evaluate_power_source_low_battery(true, false, 20, 100, 20));
         assert!(!evaluate_power_source_low_battery(true, true, 10, 100, 20));
@@ -2499,7 +2722,6 @@ mod tests {
             "llm_worker.rs must never fork /usr/bin/pmset"
         );
 
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
 }

@@ -266,27 +266,31 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             reactor.register_read(wfd, TOK_WAKE)?;
         }
 
-        // Indefinite wait when a wake FD is supplied (`0 Hz` idle); bounded fallback only for
-        // legacy `&AtomicBool`-only test harnesses that flip `shutdown` without closing the hub.
-        let idle_timeout = if wake_fd.is_some() {
-            None
-        } else {
-            Some(Duration::from_millis(100))
-        };
-
+        let mut active_wake_fd = wake_fd;
         let mut events: Vec<PollEvent> = Vec::with_capacity(8);
         let outcome = loop {
             if shutdown.load(Ordering::Acquire) {
                 break Ok(SessionExit::Shutdown);
             }
+            // Indefinite wait when a live wake FD is supplied (`0 Hz` idle); bounded fallback only
+            // for legacy `&AtomicBool`-only test harnesses (or if the wake pipe write end closed).
+            let idle_timeout = if active_wake_fd.is_some() {
+                None
+            } else {
+                Some(Duration::from_millis(100))
+            };
             if let Err(err) = reactor.wait(&mut events, idle_timeout) {
                 break Err(AuthError::Ctl(err));
             }
             let mut stream_ready = false;
             for ev in &events {
                 if ev.token == TOK_WAKE {
-                    if let Some(wfd) = wake_fd {
+                    if let Some(wfd) = active_wake_fd {
                         let _ = drain_wake_fd(wfd);
+                        if ev.hangup {
+                            let _ = reactor.deregister(wfd);
+                            active_wake_fd = None;
+                        }
                     }
                 } else if ev.token == TOK_STREAM && (ev.readable || ev.hangup) {
                     stream_ready = true;
@@ -312,7 +316,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
 
         self.last_session_wakeups = reactor.wakeups();
         let _ = reactor.deregister(stream_fd);
-        if let Some(wfd) = wake_fd {
+        if let Some(wfd) = active_wake_fd {
             let _ = reactor.deregister(wfd);
         }
         outcome

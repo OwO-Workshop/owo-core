@@ -282,15 +282,29 @@ fn set_fd_nonblocking(fd: RawFd) -> Result<(), CtlError> {
 
 /// Async-signal-safe 1-byte wake on a non-blocking [`WakePipe`] write descriptor.
 ///
-/// Safe to invoke from POSIX `SIGINT`/`SIGTERM` handlers because `libc::write` is async-signal-safe
-/// and no heap allocation or lock is touched. No-op when `fd < 0`.
+/// Safe to invoke from POSIX `SIGINT`/`SIGTERM` handlers: uses no heap allocation or locks,
+/// and preserves thread-local `errno` across `libc::write(2)`. No-op when `fd < 0`.
 pub fn wake_raw_fd(fd: RawFd) {
     if fd < 0 {
         return;
     }
+    #[cfg(target_os = "macos")]
+    let saved_errno = unsafe { *libc::__error() };
+    #[cfg(target_os = "linux")]
+    let saved_errno = unsafe { *libc::__errno_location() };
+
     let byte: u8 = 1;
     // SAFETY: `byte` is valid stack memory; a non-blocking 1-byte `write(2)` is async-signal-safe.
     let _ = unsafe { libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1) };
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = saved_errno;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = saved_errno;
+    }
 }
 
 /// Drains all pending bytes from a non-blocking [`WakePipe`] read descriptor.
@@ -307,6 +321,9 @@ pub fn drain_wake_fd(fd: RawFd) -> bool {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
         if n > 0 {
             drained = true;
+            continue;
+        }
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         break;
@@ -377,6 +394,12 @@ impl WakePipe {
         set_fd_cloexec(write_fd.as_raw_fd())?;
         set_fd_nonblocking(read_fd.as_raw_fd())?;
         set_fd_nonblocking(write_fd.as_raw_fd())?;
+        #[cfg(target_os = "macos")]
+        {
+            // Prevent SIGPIPE if a background thread wakes after the reader end closes.
+            // SAFETY: `write_fd` is a valid newly opened pipe descriptor.
+            let _ = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+        }
         Ok(Self {
             read_fd,
             write_fd: Arc::new(write_fd),
@@ -1525,7 +1548,19 @@ mod tests {
         assert!(!drain_wake_fd(wake_pipe.read_fd()));
         waker_thread.join().map_err(|_| "wake thread panicked")?;
 
-        // Negative fds are safe no-ops for raw wake/drain helpers.
+        // Negative fds are safe no-ops for raw wake/drain helpers, and wake_raw_fd preserves errno.
+        #[cfg(target_os = "macos")]
+        {
+            unsafe {
+                *libc::__error() = libc::EACCES;
+            }
+            wake_raw_fd(999_999);
+            assert_eq!(
+                unsafe { *libc::__error() },
+                libc::EACCES,
+                "wake_raw_fd must preserve thread-local errno in signal handlers"
+            );
+        }
         wake_raw_fd(-1);
         assert!(!drain_wake_fd(-1));
 
@@ -1534,15 +1569,21 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             use std::os::fd::{FromRawFd, OwnedFd};
+            use std::process::Stdio;
             let raw_inner = unsafe { libc::kqueue() };
             assert!(raw_inner >= 0);
             let inner_kq = unsafe { OwnedFd::from_raw_fd(raw_inner) };
             const TOK_INNER_KQ: usize = 202;
             reactor.register_read(inner_kq.as_raw_fd(), TOK_INNER_KQ)?;
 
-            let mut child = std::process::Command::new("/bin/sleep")
-                .arg("0.05")
+            // Use `/bin/cat` with piped stdin so the child stays alive deterministically until
+            // stdin is dropped (zero `ESRCH` race).
+            let mut child = std::process::Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn()?;
+            let child_stdin = child.stdin.take();
             let child_pid = child.id() as usize;
             let mut change: libc::kevent = unsafe { std::mem::zeroed() };
             change.ident = child_pid;
@@ -1559,12 +1600,11 @@ mod tests {
                     std::ptr::null(),
                 )
             };
-            // If child didn't already exit (`ESRCH`), reactor must wake on `TOK_INNER_KQ`.
-            if rc >= 0 {
-                let n = reactor.wait(&mut events, Some(Duration::from_secs(2)))?;
-                assert!(n >= 1);
-                assert!(events.iter().any(|e| e.token == TOK_INNER_KQ && e.readable));
-            }
+            assert!(rc >= 0, "EVFILT_PROC registration on live /bin/cat must succeed");
+            drop(child_stdin);
+            let n = reactor.wait(&mut events, Some(Duration::from_secs(2)))?;
+            assert!(n >= 1);
+            assert!(events.iter().any(|e| e.token == TOK_INNER_KQ && e.readable));
             let _ = child.wait();
             reactor.deregister(inner_kq.as_raw_fd())?;
         }

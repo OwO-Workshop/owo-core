@@ -1508,6 +1508,57 @@ fn cluster_aware_pe_cpu_activity_monitor_ram_and_cobs_card_budget() -> TestResul
     assert_eq!(compressed, 100 * 16_384);
     assert_eq!(used, 1_200 * 16_384);
 
+    // Edge cases: purgeable > internal saturates to 0; cluster math handles wraparound, empty,
+    // mismatched lengths, and mismatched topology counts; HostMetrics::sanitized clamps NaN/Inf;
+    // StatsSnapshot serde remains backward-compatible when p_cpu_pct/e_cpu_pct are omitted.
+    let (app_sat, _, _, used_sat) =
+        owo_stats::compute_activity_monitor_ram_bytes(100, 500, 50, 25, 16_384);
+    assert_eq!(app_sat, 0);
+    assert_eq!(used_sat, 75 * 16_384);
+
+    let wrap_prev = [[u32::MAX - 5, 0, 10, 0], [10, 0, u32::MAX - 5, 0]];
+    let wrap_curr = [[4, 0, 10, 0], [10, 0, 4, 0]];
+    let (wrap_all, wrap_p, wrap_e) =
+        owo_stats::compute_cluster_cpu_pcts(Some(&wrap_prev), &wrap_curr, 1, 1);
+    assert!((wrap_all - 50.0).abs() < 0.5);
+    assert_eq!(wrap_e, Some(100.0));
+    assert_eq!(wrap_p, Some(0.0));
+    assert_eq!(owo_stats::compute_cluster_cpu_pcts(None, &[], 4, 4), (0.0, None, None));
+    let (mm_all, mm_p, mm_e) =
+        owo_stats::compute_cluster_cpu_pcts(Some(&wrap_prev[..1]), &wrap_curr, 1, 1);
+    assert!((mm_all - 50.0).abs() < 0.5);
+    assert!(mm_p.is_some() && mm_e.is_some());
+    let (_, bad_p, bad_e) = owo_stats::compute_cluster_cpu_pcts(Some(&wrap_prev), &wrap_curr, 2, 2);
+    assert_eq!((bad_p, bad_e), (None, None));
+
+    let dirty = HostMetrics {
+        cpu_pct: f32::NAN,
+        p_cpu_pct: Some(f32::INFINITY),
+        e_cpu_pct: Some(-12.5),
+        ram_pct: 180.0,
+        ram_used_bytes: 10,
+        ram_total_bytes: 20,
+    }
+    .sanitized();
+    assert_eq!(dirty.cpu_pct, 0.0);
+    assert_eq!(dirty.p_cpu_pct, Some(0.0));
+    assert_eq!(dirty.e_cpu_pct, Some(0.0));
+    assert_eq!(dirty.ram_pct, 100.0);
+
+    let legacy_snap_json = json!({
+        "sampled_at_mono_ms": 123,
+        "cpu_pct": 11.0,
+        "ram_pct": 44.0,
+        "ram_used_bytes": 1024,
+        "ram_total_bytes": 2048,
+        "active_sessions": 0,
+        "total_sessions": 0,
+        "session_summary": "SESSIONS: 0 IDLE"
+    });
+    let legacy_snap: StatsSnapshot = serde_json::from_value(legacy_snap_json)?;
+    assert_eq!(legacy_snap.p_cpu_pct, None);
+    assert_eq!(legacy_snap.e_cpu_pct, None);
+
     // 3. Boring card renders P:0% E:100% cleanly within the strict < 2 KB COBS budget.
     let snap = StatsSnapshot::compose(
         1_000,

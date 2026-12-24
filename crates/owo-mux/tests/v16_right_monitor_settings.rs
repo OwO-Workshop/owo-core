@@ -390,15 +390,13 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
         [
             "owod",
             "owo-ptyd",
-            "owo-mux",
             "owo-authd",
             "owo-buddyd",
             "owo-hw-broker",
             "owo-speak",
             "owo-macros",
-            "owo-printd",
         ],
-        "MonitorSnapshot must match exact 9-daemon order (including owo-mux & owo-printd)"
+        "MonitorSnapshot must match exact 7-daemon baseline order"
     );
 
     mw.on_cmd_m(false);
@@ -449,7 +447,7 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
     assert!(scene.texts.iter().any(|t| t.text == "5H PACE"));
     assert!(scene.texts.iter().any(|t| t.text == "7D PACE"));
     assert!(scene.texts.iter().any(|t| t.text == "SYSTEM HEALTH & VERSIONS"));
-    assert!(scene.texts.iter().any(|t| t.text == "9 / 9 ONLINE"));
+    assert!(scene.texts.iter().any(|t| t.text == "7 / 7 ONLINE"));
     for name in &daemon_names {
         assert!(
             scene.texts.iter().any(|t| t.text == *name),

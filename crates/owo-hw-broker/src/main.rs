@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use owo_ctl::{
@@ -16,22 +16,16 @@ use owo_hw_broker::{
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static STOP_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static PROCESS_WAKE_PIPE: OnceLock<WakePipe> = OnceLock::new();
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
     wake_raw_fd(STOP_WAKE_FD.load(Ordering::Acquire));
 }
 
-struct SignalWakeGuard;
-
-impl Drop for SignalWakeGuard {
-    fn drop(&mut self) {
-        STOP_WAKE_FD.store(-1, Ordering::Release);
-    }
-}
-
 fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
+    // SAFETY: `handle_termination_signal` touches only lock-free atomics (`STOP_REQUESTED`,
+    // `STOP_WAKE_FD`) and `errno`-preserving `wake_raw_fd` on the process-lifetime `WakePipe`.
     unsafe {
         let _ = libc::signal(
             libc::SIGTERM,
@@ -264,15 +258,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let wake_pipe = match WakePipe::new() {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("owo-hw-broker wake pipe initialization error: {err}");
-            return ExitCode::FAILURE;
+    let wake_pipe = match PROCESS_WAKE_PIPE.get() {
+        Some(pipe) => pipe,
+        None => {
+            let created = match WakePipe::new() {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("owo-hw-broker wake pipe initialization error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let _ = PROCESS_WAKE_PIPE.set(created);
+            match PROCESS_WAKE_PIPE.get() {
+                Some(p) => p,
+                None => return ExitCode::FAILURE,
+            }
         }
     };
+    let _ = wake_pipe.drain();
     STOP_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::Release);
-    let _wake_guard = SignalWakeGuard;
 
     let broker_arc = Arc::new(Mutex::new(broker));
     match run_owod_service_loop_with_wake(

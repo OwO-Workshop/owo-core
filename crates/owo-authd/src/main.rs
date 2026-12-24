@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use owo_authd::{
@@ -13,22 +14,16 @@ use owo_ctl::{wake_raw_fd, WakePipe};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static STOP_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static PROCESS_WAKE_PIPE: OnceLock<WakePipe> = OnceLock::new();
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
     wake_raw_fd(STOP_WAKE_FD.load(Ordering::Acquire));
 }
 
-struct SignalWakeGuard;
-
-impl Drop for SignalWakeGuard {
-    fn drop(&mut self) {
-        STOP_WAKE_FD.store(-1, Ordering::Release);
-    }
-}
-
 fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
+    // SAFETY: `handle_termination_signal` touches only lock-free atomics (`STOP_REQUESTED`,
+    // `STOP_WAKE_FD`) and `errno`-preserving `wake_raw_fd` on the process-lifetime `WakePipe`.
     unsafe {
         let _ = libc::signal(
             libc::SIGTERM,
@@ -155,9 +150,18 @@ fn run() -> Result<(), String> {
             service.set_switch_executor(Box::new(SystemSwitchExecutor));
             let schedule = configure_probe_helper(&mut service, probe_helper, probe_interval);
             STOP_REQUESTED.store(false, Ordering::SeqCst);
-            let wake_pipe = WakePipe::new().map_err(|e| e.to_string())?;
+            let wake_pipe = match PROCESS_WAKE_PIPE.get() {
+                Some(pipe) => pipe,
+                None => {
+                    let created = WakePipe::new().map_err(|e| e.to_string())?;
+                    let _ = PROCESS_WAKE_PIPE.set(created);
+                    PROCESS_WAKE_PIPE
+                        .get()
+                        .ok_or_else(|| "process wake pipe unavailable".to_owned())?
+                }
+            };
+            let _ = wake_pipe.drain();
             STOP_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::Release);
-            let _wake_guard = SignalWakeGuard;
             install_signal_handlers();
             AuthDaemon::run_reconnecting_with_wake(
                 &sock,

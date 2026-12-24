@@ -485,13 +485,11 @@ impl MonitorSnapshot {
             daemons: vec![
                 mk("owod", "owod", 0.0, 11),
                 mk("ptyd", "owo-ptyd", 0.6, 24),
-                mk("mux", "owo-mux", 1.2, 42),
                 mk("auth", "owo-authd", 0.1, 14),
                 mk("buddy", "owo-buddyd", 0.4, 14),
                 mk("hw", "owo-hw-broker", 0.2, 18),
                 mk("speak", "owo-speak", 0.8, 64),
                 mk("macros", "owo-macros", 0.3, 19),
-                mk("print", "owo-printd", 0.1, 16),
             ],
             permissions: Vec::new(),
             active_permission_guide: None,
@@ -1939,8 +1937,10 @@ impl MonitorWireState {
             && self.snapshot.cpu_e_core_count > 0
         {
             (self.snapshot.cpu_p_core_count, self.snapshot.cpu_e_core_count)
-        } else {
+        } else if self.live_mode {
             crate::live_data::host_cpu_cluster_topology()
+        } else {
+            (0, 0)
         };
         let cluster_pcts = crate::live_data::compute_cluster_pcts_from_per_core(
             &self.snapshot.cpu_cores,

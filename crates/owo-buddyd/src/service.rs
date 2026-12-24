@@ -440,7 +440,6 @@ pub struct BuddyService {
     stats: TamagotchiStats,
     sleeping: bool,
     last_care_tick_ms: u64,
-    last_battery_check_ms: u64,
     last_observed_llm_state: (bool, InferenceDevice, Option<String>),
     props: BTreeMap<String, PropFsm>,
     active_minigame: Option<Box<dyn MiniGame>>,
@@ -535,7 +534,6 @@ impl BuddyService {
             stats: TamagotchiStats::default(),
             sleeping: false,
             last_care_tick_ms: now_ms,
-            last_battery_check_ms: now_ms,
             last_observed_llm_state,
             props: BTreeMap::new(),
             active_minigame: None,
@@ -812,7 +810,8 @@ impl BuddyService {
             effects.state_dirty = true;
             ambient_visual_dirty = true;
         }
-        if self.watcher.take_models_changed() {
+        if self.watcher.take_models_changed() && self.brain.model_loaded() {
+            // Refresh resident weights on model-dir updates without breaking lazy standby.
             self.brain.reload_models();
             effects.state_dirty = true;
         }
@@ -981,17 +980,7 @@ impl BuddyService {
 
     /// Queries macOS IOKit power-source status (`IOPSCopyPowerSourcesInfo`, zero `pmset` forks).
     pub fn refresh_battery_status(&mut self) {
-        self.last_battery_check_ms = self.clock.now_ms();
         self.brain.refresh_battery_status();
-    }
-
-    /// Forwards a macOS memory-pressure notification to `LlmWorker` (evicts resident GGUF on
-    /// `WARN | CRITICAL`).
-    pub fn handle_memory_pressure(
-        &mut self,
-        level: crate::llm_worker::MemoryPressureLevel,
-    ) -> bool {
-        self.brain.handle_memory_pressure(level)
     }
 
     /// Returns the number of reactor wait returns observed in the most recent live session.
@@ -3444,7 +3433,7 @@ fn serve_buddy_session_inner(
             let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
             guard.idle_poll_timeout()
         };
-        let effective_timeout = if wake_fd.is_some() {
+        let effective_timeout = if reactor_guard.wake_fd.is_some() {
             poll_timeout
         } else {
             let cap = Duration::from_millis(50);
@@ -3460,8 +3449,12 @@ fn serve_buddy_session_inner(
         let mut stream_hangup = false;
         for ev in &events {
             if ev.token == TOK_WAKE {
-                if let Some(wfd) = wake_fd {
+                if let Some(wfd) = reactor_guard.wake_fd {
                     let _ = drain_wake_fd(wfd);
+                    if ev.hangup {
+                        let _ = reactor_guard.reactor.deregister(wfd);
+                        reactor_guard.wake_fd = None;
+                    }
                 }
             } else if ev.token == TOK_STREAM {
                 if ev.readable {
@@ -4174,14 +4167,23 @@ mod tests {
     #[test]
     fn idle_poll_timeout_is_indefinite_when_idle_and_bounded_when_timer_active()
     -> Result<(), Box<dyn std::error::Error>> {
+        struct DirCleanup(PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_dir = std::env::temp_dir().join(format!(
-            "owo-buddyd-idle-poll-test-{}",
+            "owo-buddyd-idle-poll-test-{}-{seq}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir)?;
+        let _cleanup = DirCleanup(tmp_dir.clone());
         let clock = Arc::new(owo_ctl::UptimeClock::new());
-        let cfg = BuddyServiceConfig::new(tmp_dir.clone());
+        let cfg = BuddyServiceConfig::new(tmp_dir);
         let (mut svc, _) = BuddyService::new_manual(cfg, clock)?;
 
         assert_eq!(
@@ -4196,7 +4198,6 @@ mod tests {
             Some(Duration::from_millis(100)),
             "transient pose timer must use 100 ms poll"
         );
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
 }

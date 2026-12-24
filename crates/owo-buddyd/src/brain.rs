@@ -734,17 +734,6 @@ impl LocalLlmBrain {
         self.worker.set_event_waker(waker);
     }
 
-    pub fn set_lazy_load(&mut self, lazy: bool) {
-        self.worker.set_lazy_load(lazy);
-    }
-
-    pub fn handle_memory_pressure(
-        &mut self,
-        level: crate::llm_worker::MemoryPressureLevel,
-    ) -> bool {
-        self.worker.handle_memory_pressure(level)
-    }
-
     #[must_use]
     pub fn has_pending_ambient(&self) -> bool {
         self.worker.has_pending_ambient()
@@ -977,11 +966,9 @@ impl BuddyBrainRuntime {
         self.local_llm.set_event_waker(waker);
     }
 
-    pub fn handle_memory_pressure(
-        &mut self,
-        level: crate::llm_worker::MemoryPressureLevel,
-    ) -> bool {
-        self.local_llm.handle_memory_pressure(level)
+    #[must_use]
+    pub fn model_loaded(&self) -> bool {
+        self.kind == BrainKind::LocalLlm && self.local_llm.model_loaded()
     }
 
     #[must_use]

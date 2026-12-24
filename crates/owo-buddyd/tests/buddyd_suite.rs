@@ -3469,6 +3469,21 @@ fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
 #[test]
 fn zero_wakeup_buddy_event_reactor_idles_with_zero_timer_wakeups(
 ) -> Result<(), Box<dyn std::error::Error>> {
+    struct BuddyJoinGuard {
+        stop: Arc<AtomicBool>,
+        waker: owo_ctl::WakePipeWaker,
+        handle: Option<thread::JoinHandle<Result<owo_buddyd::DaemonExitReason, BuddyError>>>,
+    }
+    impl Drop for BuddyJoinGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.waker.wake();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     let tmp = TempDir::new("buddy-zero-wake");
     let sock_path = tmp.path().join("owod.sock");
     let buddy_root = tmp.path().join("buddy");
@@ -3493,9 +3508,13 @@ fn zero_wakeup_buddy_event_reactor_idles_with_zero_timer_wakeups(
     let svc_bg = Arc::clone(&shared_svc);
     let sock_bg = sock_path.clone();
 
-    let handle = thread::spawn(move || {
-        owo_buddyd::run_owod_service_loop_with_wake(&sock_bg, svc_bg, &stop_bg, Some(wake_fd))
-    });
+    let mut guard = BuddyJoinGuard {
+        stop: Arc::clone(&stop),
+        waker: waker.clone(),
+        handle: Some(thread::spawn(move || {
+            owo_buddyd::run_owod_service_loop_with_wake(&sock_bg, svc_bg, &stop_bg, Some(wake_fd))
+        })),
+    };
 
     // Wait for `buddy` registration on `owod`.
     let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))?;
@@ -3516,6 +3535,7 @@ fn zero_wakeup_buddy_event_reactor_idles_with_zero_timer_wakeups(
         features: Vec::new(),
         required_features: Vec::new(),
     })?;
+    let mut registered = false;
     for _ in 0..80 {
         let res = client.call("service.health", Map::new())?;
         if res
@@ -3528,27 +3548,36 @@ fn zero_wakeup_buddy_event_reactor_idles_with_zero_timer_wakeups(
                 })
             })
         {
+            registered = true;
             break;
         }
         thread::sleep(Duration::from_millis(15));
     }
+    assert!(registered, "buddy service must register online on owod");
 
-    // Idle 300ms and then wake explicitly; indefinite kqueue wait must record 0 idle timer wakeups.
-    thread::sleep(Duration::from_millis(300));
+    // Idle 800ms (a 10 Hz regression would trigger >= 8 timer wakeups); indefinite kqueue must
+    // perform 0 idle timer wakeups.
+    thread::sleep(Duration::from_millis(800));
     stop.store(true, Ordering::Release);
     waker.wake()?;
-    let exit_reason = handle.join().map_err(|_| "buddyd thread panicked")??;
+    let exit_reason = guard
+        .handle
+        .take()
+        .ok_or("missing buddy handle")?
+        .join()
+        .map_err(|_| "buddyd thread panicked")??;
     assert_eq!(exit_reason, owo_buddyd::DaemonExitReason::ShutdownSignal);
 
     let wakeups = shared_svc
         .lock()
         .map_err(|_| "buddy service lock poisoned")?
         .last_session_wakeups();
-    // Initial hub config.get reply / subscription may account for <= 2 frames on startup, then 0
-    // idle timer wakeups during the 300ms idle window plus 1 explicit wake on shutdown.
+    // Initial hub config.get / state.watch / events.subscribe handshake accounts for <= 3 frames
+    // on startup, then 0 idle timer wakeups across 800ms plus 1 explicit wake on shutdown (<= 5;
+    // a 10 Hz regression would produce >= 11 wakeups).
     assert!(
-        wakeups <= 4,
-        "idle owo-buddyd must perform 0 timer wakeups (expected <=4 total startup+shutdown wakes, got {wakeups})"
+        wakeups <= 5,
+        "idle owo-buddyd must perform 0 timer wakeups over 800ms (expected <=5 total, got {wakeups})"
     );
     drop(wake_pipe);
     drop(client);

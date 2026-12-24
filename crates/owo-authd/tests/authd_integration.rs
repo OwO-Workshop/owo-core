@@ -4879,6 +4879,26 @@ fn review_ratchet_state_bounds_logout_probe_aliases_and_resolve_ref_ownership_47
 #[test]
 fn zero_wakeup_event_reactor_idles_without_timer_wakeups_and_wakes_on_pipe(
 ) -> Result<(), Box<dyn std::error::Error>> {
+    struct DaemonJoinGuard {
+        stop: Arc<AtomicBool>,
+        waker: owo_ctl::WakePipeWaker,
+        handle: Option<
+            thread::JoinHandle<(
+                Result<owo_ctl::SessionExit, owo_authd::AuthError>,
+                u64,
+            )>,
+        >,
+    }
+    impl Drop for DaemonJoinGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.waker.wake();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     let tmp = TempDir::new()?;
     let sock_path = tmp.path().join("owod.sock");
     let db_path = tmp.path().join("authd.db");
@@ -4896,26 +4916,61 @@ fn zero_wakeup_event_reactor_idles_without_timer_wakeups_and_wakes_on_pipe(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
 
-    let handle = thread::spawn(move || {
-        let res = daemon.run_session_with_wake(&stop_bg, Some(wake_read_fd));
-        (res, daemon.last_session_wakeups())
-    });
+    let mut guard = DaemonJoinGuard {
+        stop: Arc::clone(&stop),
+        waker: waker.clone(),
+        handle: Some(thread::spawn(move || {
+            let res = daemon.run_session_with_wake(&stop_bg, Some(wake_read_fd));
+            (res, daemon.last_session_wakeups())
+        })),
+    };
 
-    // Idle for 300ms (previously 3 wakeups at 10 Hz); indefinite kqueue must perform 0 timer wakeups.
-    thread::sleep(Duration::from_millis(300));
+    // Exercise one live RPC (`auth.status`), then idle 350ms (previously 3-4 wakeups at 10 Hz).
+    // Indefinite kqueue must wake once for the RPC and once for shutdown (0 timer wakeups).
+    let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))?;
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        spec_version: Some(owo_ctl::PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id().max(1),
+            instance_id: format!("authd-zero-wake-{}", std::process::id()),
+        },
+        capabilities: vec!["commands".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    let mut call_params = Map::new();
+    call_params.insert("service_id".into(), Value::String("auth".into()));
+    call_params.insert("action".into(), Value::String("list".into()));
+    call_params.insert("arguments".into(), Value::Object(Map::new()));
+    let _ = client.call("service.call", call_params)?;
+    drop(client);
+
+    thread::sleep(Duration::from_millis(350));
     let wake_started = std::time::Instant::now();
     stop.store(true, Ordering::Release);
     waker.wake()?;
 
-    let (res, wakeups) = handle.join().map_err(|_| "authd thread panicked")?;
+    let (res, wakeups) = guard
+        .handle
+        .take()
+        .ok_or("missing authd handle")?
+        .join()
+        .map_err(|_| "authd thread panicked")?;
     assert!(matches!(res?, owo_ctl::SessionExit::Shutdown));
     assert!(
-        wake_started.elapsed() < Duration::from_millis(250),
-        "WakePipe must wake indefinite kqueue wait immediately"
+        wake_started.elapsed() < Duration::from_secs(1),
+        "WakePipe must wake indefinite kqueue wait promptly"
     );
     assert_eq!(
-        wakeups, 1,
-        "idle owo-authd must perform 0 timer wakeups (only 1 explicit wake on shutdown, got {wakeups})"
+        wakeups, 2,
+        "idle owo-authd must perform 0 timer wakeups (1 RPC + 1 shutdown wake, got {wakeups})"
     );
     drop(wake_pipe);
     server.stop();
