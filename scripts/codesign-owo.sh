@@ -19,12 +19,14 @@ Usage: scripts/codesign-owo.sh [OPTIONS] <target-path>
        scripts/codesign-owo.sh --heal-installed [OPTIONS]
 
 Options:
-  -i, --identifier <id>      Explicit canonical signing identifier (inferred for known OwO targets)
-  -s, --identity <id>        Explicit signing identity (overrides env & Keychain auto-detection)
-  -t, --team-id <team>       Explicit Apple Team ID (subject.OU) for disambiguation / DR stamping
-      --entitlements <path>  Apply explicit entitlements plist instead of preserving existing ones
-      --timestamp            Use Apple secure timestamp server (default: --timestamp=none for offline dev)
-      --allow-adhoc          Allow ad-hoc "-" signing when no Apple cert is present (CI smoke checks only)
+  -i, --identifier <id>             Explicit canonical signing identifier (inferred for known OwO targets)
+  -s, --identity <id>               Explicit signing identity (overrides env & Keychain auto-detection)
+  -t, --team-id <team>              Explicit Apple Team ID (subject.OU); falls back to OWO_TEAM_ID / OWO_DEVELOPMENT_TEAM / APPLE_TEAM_ID
+      --entitlements <path>         Apply explicit entitlements plist instead of preserving existing ones
+      --entitlements-if-missing <p> Preserve existing entitlements if present, else apply <p>
+      --timestamp                   Force Apple secure timestamp server (auto-enabled for Developer ID Application*)
+      --no-timestamp                Disable Apple secure timestamp server (--timestamp=none)
+      --allow-adhoc                 Allow ad-hoc "-" signing when no Apple cert is present (CI smoke checks only)
       --heal-installed       Safely re-sign legacy DR-mismatched OwO core binaries and .app bundles
                              (stop running OwO daemons/apps before healing and restart afterward)
       --owo-home <path>      OwO home root for --heal-installed (default: ${OWO_HOME:-$HOME/.owo})
@@ -68,15 +70,20 @@ canonical_identifier_for_basename() {
     "OwO Frame.app"|owo-frame)        printf '%s\n' "dev.owo.frame" ;;
     "OwO Print.app"|owo-printd)       printf '%s\n' "dev.owo.printd" ;;
     "OwO OSRS.app"|owo-osrsd)         printf '%s\n' "dev.owo.osrsd" ;;
+    "dev.owo-workshop.owo-core-xpc.xpc"|owo-core-xpc)
+                                      printf '%s\n' "dev.owo-workshop.owo-core-xpc" ;;
+    "dev.owo-workshop.owo-speak.camera-extension.systemextension"|dev.owo-workshop.owo-speak.camera-extension)
+                                      printf '%s\n' "dev.owo-workshop.owo-speak.camera-extension" ;;
     *)                                return 1 ;;
   esac
 }
 
 EXPLICIT_IDENTIFIER=""
 EXPLICIT_IDENTITY=""
-EXPLICIT_TEAM_ID="${OWO_TEAM_ID:-}"
+EXPLICIT_TEAM_ID="${OWO_TEAM_ID:-${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}}"
 ENTITLEMENTS_PATH=""
-USE_TIMESTAMP=0
+ENTITLEMENTS_IF_MISSING_PATH=""
+TIMESTAMP_MODE="auto"
 ALLOW_ADHOC=0
 HEAL_INSTALLED=0
 HEAL_OWO_HOME=""
@@ -106,8 +113,17 @@ while [ "$#" -gt 0 ]; do
       ENTITLEMENTS_PATH="$2"
       shift 2
       ;;
+    --entitlements-if-missing)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "missing value for --entitlements-if-missing" "entitlements path cannot be empty." "pass a valid .plist path after --entitlements-if-missing." 2
+      ENTITLEMENTS_IF_MISSING_PATH="$2"
+      shift 2
+      ;;
     --timestamp)
-      USE_TIMESTAMP=1
+      TIMESTAMP_MODE="on"
+      shift
+      ;;
+    --no-timestamp)
+      TIMESTAMP_MODE="off"
       shift
       ;;
     --allow-adhoc)
@@ -168,8 +184,8 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
   if [ -n "$EXPLICIT_IDENTIFIER" ]; then
     die "--identifier cannot be combined with --heal-installed" "each installed target uses its own canonical identifier." "omit --identifier when using --heal-installed." 2
   fi
-  if [ -n "$ENTITLEMENTS_PATH" ]; then
-    die "--entitlements cannot be combined with --heal-installed" "--heal-installed preserves each installed target's existing entitlements." "omit --entitlements when using --heal-installed." 2
+  if [ -n "$ENTITLEMENTS_PATH" ] || [ -n "$ENTITLEMENTS_IF_MISSING_PATH" ]; then
+    die "--entitlements and --entitlements-if-missing cannot be combined with --heal-installed" "--heal-installed preserves each installed target's existing entitlements." "omit --entitlements / --entitlements-if-missing when using --heal-installed." 2
   fi
 else
   if [ -n "$HEAL_OWO_HOME" ] || [ -n "$HEAL_APPS_DIR" ]; then
@@ -187,8 +203,14 @@ else
   fi
 fi
 
+if [ -n "$ENTITLEMENTS_PATH" ] && [ -n "$ENTITLEMENTS_IF_MISSING_PATH" ]; then
+  die "--entitlements and --entitlements-if-missing are mutually exclusive" "both explicit replacement and conditional fallback entitlements were passed." "pass either --entitlements or --entitlements-if-missing, not both." 2
+fi
 if [ -n "$ENTITLEMENTS_PATH" ] && [ ! -f "$ENTITLEMENTS_PATH" ]; then
   die "entitlements file not found: $ENTITLEMENTS_PATH" "explicit --entitlements path does not exist or is not a regular file." "provide a valid entitlements .plist file or omit --entitlements to preserve existing entitlements." 1
+fi
+if [ -n "$ENTITLEMENTS_IF_MISSING_PATH" ] && [ ! -f "$ENTITLEMENTS_IF_MISSING_PATH" ]; then
+  die "entitlements file not found: $ENTITLEMENTS_IF_MISSING_PATH" "explicit --entitlements-if-missing path does not exist or is not a regular file." "provide a valid entitlements .plist file or omit --entitlements-if-missing." 1
 fi
 
 command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools installed." 1
@@ -452,9 +474,19 @@ PY
 
 IFS=$'\x1f' read -r RESOLVED_IDENTITY RESOLVED_CN RESOLVED_TEAM_ID IS_ADHOC IS_APPLE <<< "$RESOLVED_FIELDS"
 
-TIMESTAMP_ARG="--timestamp=none"
-if [ "$USE_TIMESTAMP" -eq 1 ]; then
+if [ "$TIMESTAMP_MODE" = "on" ]; then
   TIMESTAMP_ARG="--timestamp"
+elif [ "$TIMESTAMP_MODE" = "off" ]; then
+  TIMESTAMP_ARG="--timestamp=none"
+else
+  case "$RESOLVED_CN" in
+    "Developer ID Application"|"Developer ID Application:"*)
+      TIMESTAMP_ARG="--timestamp"
+      ;;
+    *)
+      TIMESTAMP_ARG="--timestamp=none"
+      ;;
+  esac
 fi
 
 extract_dvv_team_id() {
@@ -477,14 +509,18 @@ while i < n:
     ch = dr[i]
     if ch == '"':
         i += 1
+        closed = False
         while i < n:
             if dr[i] == "\\" and i + 1 < n:
                 i += 2
                 continue
             if dr[i] == '"':
                 i += 1
+                closed = True
                 break
             i += 1
+        if not closed:
+            sys.exit(0)
         continue
     if ch == "/" and i + 1 < n and dr[i + 1] == "*":
         end = dr.find("*/", i + 2)
@@ -587,6 +623,12 @@ sign_and_verify_target() {
   )
   if [ -n "$ENTITLEMENTS_PATH" ]; then
     codesign_cmd+=(--entitlements "$ENTITLEMENTS_PATH")
+  elif [ -n "$ENTITLEMENTS_IF_MISSING_PATH" ]; then
+    if codesign -d --entitlements - --xml -- "$target_path" 2>/dev/null | grep -Fq "<plist"; then
+      codesign_cmd+=(--preserve-metadata=entitlements)
+    else
+      codesign_cmd+=(--entitlements "$ENTITLEMENTS_IF_MISSING_PATH")
+    fi
   else
     codesign_cmd+=(--preserve-metadata=entitlements)
   fi

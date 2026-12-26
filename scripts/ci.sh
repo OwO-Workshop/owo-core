@@ -4,19 +4,38 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+WITH_JAVA=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --with-java)
+      WITH_JAVA=1
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: bash scripts/ci.sh [--with-java]"
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown option '$1' (expected optional --with-java)" >&2
+      exit 2
+      ;;
+  esac
+done
+
 # Hermetic local CI isolation (#380): prevent host env leaks, LaunchAgents/app launches,
 # and /Applications/OwO *.app bundle contamination on developer Macs.
 # Preserve a staged offline libghostty-vt archive under custom OWO_HOME before unsetting OWO_HOME.
 if [ -z "${OWO_LIBGHOSTTY_VT_DIR:-}" ] && [ -n "${OWO_HOME:-}" ] && [ -f "$OWO_HOME/cache/libghostty-vt/1.1.0/libghostty-vt.a" ]; then
   export OWO_LIBGHOSTTY_VT_DIR="$OWO_HOME/cache/libghostty-vt/1.1.0"
 fi
-unset OWO_HOME OWO_CTL_SOCK OWO_PREFIX OWO_DEV_CERT OWO_CODESIGN_IDENTITY OWO_TEAM_ID HOMEBREW_PREFIX OWO_TEST_BIN_DIR OWO_MACROS_BIN
+unset OWO_HOME OWO_CTL_SOCK OWO_PREFIX OWO_DEV_CERT OWO_CODESIGN_IDENTITY OWO_TEAM_ID OWO_DEVELOPMENT_TEAM APPLE_TEAM_ID HOMEBREW_PREFIX OWO_TEST_BIN_DIR OWO_MACROS_BIN OWOD_BIN OWO_BIN
 export OWO_LAUNCHCTL=forbid
 export OWO_APP_LAUNCH=forbid
 export OWO_APP_BUNDLE_DIRS=""
 
 echo "==> [1/8] cargo test --workspace --locked --all-features (control_parity runs once in Tier 5)"
-cargo test --workspace --exclude owo-mux --locked --all-features
+cargo build --locked --bin owod --bin owo
+OWO_REQUIRE_OWOD_CONFORMANCE=1 cargo test --workspace --exclude owo-mux --locked --all-features
 MUX_TESTS=()
 while IFS= read -r test_name; do
   [ -n "$test_name" ] && MUX_TESTS+=(--test "$test_name")
@@ -55,11 +74,22 @@ python3 scripts/validate-schemas.py
 echo "==> [4/8] Micro-benchmark smoke gate (buddy_sprites_bench --test)"
 cargo test -p owo-mux --locked --all-features --bench buddy_sprites_bench -- --test
 
-echo "==> [5/8] OwO Mux & OwO Buddy .app bundle layout & runtime biome pack checks"
+echo "==> [5/8] OwO Mux, Buddy, Print & OSRS .app bundle layout & runtime biome pack checks"
 cargo build -p owo-mux --locked --bin owo-mux
 MUX_BIN_PATH="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/owo-mux"
 bash scripts/package-mux-app.sh --check --no-sign --binary "$MUX_BIN_PATH"
 bash scripts/package-buddy-app.sh --check --no-sign
+bash apps/owo-print/scripts/package-app.sh --check --no-sign
+bash apps/owo-osrs/scripts/package-app.sh --check --no-sign
+if [ "$WITH_JAVA" -eq 1 ]; then
+  echo "==> [5/8 +java] RuneLite plugin Java 11 tests, JAR build & OwO OSRS.app --plugin-jar check"
+  (
+    cd "$ROOT_DIR/apps/owo-osrs/runelite-plugin"
+    ./gradlew --no-daemon test jar
+  )
+  bash apps/owo-osrs/scripts/package-app.sh --check --no-sign \
+    --plugin-jar "$ROOT_DIR/apps/owo-osrs/runelite-plugin/build/libs/owo-osrs-bridge.jar"
+fi
 python3 -B scripts/test_codesign_owo.py
 # #297 / #537: embedded-fun-assets must stay deleted and all 14 built-in biome packs must validate strictly.
 for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watch.sh scripts/cutting_edge.py; do
@@ -104,7 +134,7 @@ if grep -Eq '\brusqlite\b' crates/owo-cli/Cargo.toml; then
   exit 1
 fi
 
-echo "==> [7/8] Boundary check: zero HTTP/network crates or std::net:: in Zone B1 crates"
+echo "==> [7/8] Boundary check: zero HTTP/network crates, std::net::, or forbidden shell/socket usage in Zone B1 crates"
 for pkg in owod owo-ctl owo-packs owo-buddyd owo-hw-broker owo-stats owo-mux owo-authd owo-ptyd owo-ghostty-vt; do
   PKG_TREE="$(cargo tree -p "$pkg" --locked --all-features --prefix none)"
   if printf '%s\n' "$PKG_TREE" | grep -Eq '^(reqwest|hyper|ureq|surf|isahc|awc)\b'; then
@@ -120,16 +150,47 @@ for pkg in owod owo-ctl owo-packs owo-buddyd owo-hw-broker owo-stats owo-mux owo
     exit 1
   fi
 done
+# Zone B1 app boundary: owo-osrsd (Rust) + RuneLite bridge plugin (Java). apps/owo-print remains Zone B2.
+OSRS_TREE="$(cargo tree -p owo-osrsd --locked --all-features --prefix none)"
+if printf '%s\n' "$OSRS_TREE" | grep -Eq '^(reqwest|hyper|ureq|surf|isahc|awc)\b'; then
+  echo "ERROR: Zone B1 app 'owo-osrsd' MUST NOT depend on HTTP/network crates (reqwest/hyper/ureq/surf/isahc/awc)" >&2
+  exit 1
+fi
+if [ ! -d "apps/owo-osrs/src" ]; then
+  echo "ERROR: expected source directory apps/owo-osrs/src not found" >&2
+  exit 1
+fi
+if grep -rnE '\bstd::net::' apps/owo-osrs/src; then
+  echo "ERROR: Zone B1 app 'owo-osrsd' MUST NOT use std::net:: in apps/owo-osrs/src" >&2
+  exit 1
+fi
+if grep -rnE '\bCommand::new\("(/bin/)?(sh|bash|zsh)"\)' apps/owo-osrs/src; then
+  echo "ERROR: Zone B1 app 'owo-osrsd' MUST NOT invoke shells via Command::new in apps/owo-osrs/src" >&2
+  exit 1
+fi
+if [ ! -d "apps/owo-osrs/runelite-plugin/src/main" ]; then
+  echo "ERROR: expected source directory apps/owo-osrs/runelite-plugin/src/main not found" >&2
+  exit 1
+fi
+if grep -rnE '\b(java\.net\.(Socket|ServerSocket|DatagramSocket|HttpURLConnection|URLConnection|URL)|java\.nio\.channels\.(SocketChannel|ServerSocketChannel)|java\.net\.http\.HttpClient|Runtime\.getRuntime\(\)\.exec)\b' apps/owo-osrs/runelite-plugin/src/main/; then
+  echo "ERROR: apps/owo-osrs/runelite-plugin/src/main MUST NOT open network sockets/HTTP or invoke Runtime.exec" >&2
+  exit 1
+fi
 
 echo "==> [8/8] ADR-0002 check: zero personal/machine paths in tracked files"
 # Build regex segments dynamically so this script itself never contains forbidden path literals.
 FORBIDDEN_REGEX="(/""Users/|/""Volumes/|/""opt/homebrew)"
-TRACKED_FILES="$(git ls-files -- ':!*.ttf' ':!*.png' ':!*.icns')"
-if [ -n "$TRACKED_FILES" ]; then
-  if printf '%s\n' "$TRACKED_FILES" | xargs grep -nE "$FORBIDDEN_REGEX"; then
-    echo "ERROR: ADR-0002 violation — personal or machine-specific path found in tracked files" >&2
-    exit 1
-  fi
+GATE8_RC=0
+GATE8_MATCHES="$(git ls-files -z -- ':!*.ttf' ':!*.png' ':!*.icns' ':!*.jar' ':!*.stl' | xargs -0 grep -nIE "$FORBIDDEN_REGEX")" || GATE8_RC=$?
+if [ -n "$GATE8_MATCHES" ]; then
+  printf '%s\n' "$GATE8_MATCHES"
+  echo "ERROR: ADR-0002 violation — personal or machine-specific path found in tracked files" >&2
+  exit 1
+fi
+# grep exits 1 (and BSD xargs exits 1 or 123) when no matches are found; any other status fails closed.
+if [ "$GATE8_RC" -ne 0 ] && [ "$GATE8_RC" -ne 1 ] && [ "$GATE8_RC" -ne 123 ]; then
+  echo "ERROR: ADR-0002 scan failed unexpectedly (exit $GATE8_RC)" >&2
+  exit 1
 fi
 
 echo "==> All CI checks passed!"
