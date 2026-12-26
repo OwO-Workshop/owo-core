@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import ctypes
 import errno
 import fcntl
+import functools
 import json
 import os
 import re
@@ -48,28 +49,24 @@ STAGED_APPS_DIRNAME = '.staged-apps'
 APPS_ARCHIVE_DIRNAME = 'apps-archive'
 PROC_PIDPATHINFO_MAXSIZE = 4096
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
-_LIBPROC = None
-_LIBPROC_LOADED = False
 
 
+@functools.lru_cache(maxsize=1)
 def _get_libproc():
-    global _LIBPROC, _LIBPROC_LOADED
-    if not _LIBPROC_LOADED:
-        _LIBPROC_LOADED = True
-        if sys.platform == 'darwin':
-            try:
-                lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
-                lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-                lib.proc_pidpath.restype = ctypes.c_int
-                _LIBPROC = lib
-            except (OSError, AttributeError):
-                _LIBPROC = None
-    return _LIBPROC
+    if sys.platform != 'darwin':
+        return None
+    try:
+        lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        return lib
+    except (OSError, AttributeError):
+        return None
 
 
 def _proc_pidpath(pid):
     """Return `(live_path, unlinked)` via Darwin `proc_pidpath`, or `(None, False)` if unavailable."""
-    if pid <= 0:
+    if pid <= 0 or pid > 2_147_483_647:
         return (None, False)
     lib = _get_libproc()
     if lib is None:
@@ -1174,64 +1171,66 @@ def _live_process_paths():
     ]
 
 
+def _norm_bases(path):
+    p = Path(path)
+    bases = {p, _normalize_proc_path(str(p))}
+    try:
+        bases.add(_normalize_proc_path(str(p.resolve())))
+    except OSError:
+        pass
+    return bases
+
+
 def _release_has_live_process(release_dir, proc_paths=None):
     if proc_paths is None:
         proc_paths = _live_process_paths()
-    cand_norm = _normalize_proc_path(str(release_dir))
-    cand_resolved = _normalize_proc_path(str(release_dir.resolve()))
-    return any(
-        release_dir in p.parents or cand_norm in p.parents or cand_resolved in p.parents
-        for p in proc_paths
-    )
+    bases = _norm_bases(release_dir)
+    return any(any(b in p.parents for b in bases) for p in proc_paths)
 
 
-def _is_archived_release_path(root, path):
+def _is_stale_release_path(root, path, active_release_name=None):
     if path is None:
         return False
     norm = _normalize_proc_path(str(path))
-    for base in (root, _normalize_proc_path(str(root)), _normalize_proc_path(str(root.resolve()))):
+    for base in _norm_bases(root):
         if base in norm.parents:
             rel_parts = norm.relative_to(base).parts
             if len(rel_parts) >= 2 and rel_parts[1] == APPS_ARCHIVE_DIRNAME:
                 return True
+            if (active_release_name is not None and rel_parts
+                    and rel_parts[0] not in ('current', active_release_name)):
+                return True
     return False
 
 
-def _is_managed_ptyd_comm(root, comm_path, app_dirs=None):
+def _is_managed_ptyd_comm(root, comm_path):
     if comm_path is None or comm_path.name != 'owo-ptyd':
         return False
     norm = _normalize_proc_path(str(comm_path))
-    for base in (root, _normalize_proc_path(str(root)), _normalize_proc_path(str(root.resolve()))):
-        if base in norm.parents:
-            return True
+    if any(base in norm.parents for base in _norm_bases(root)):
+        return True
     expected_rel = f'{HELPER_APPS["owo-ptyd"]}/Contents/MacOS/owo-ptyd'
-    for d in (default_app_dirs() if app_dirs is None else app_dirs):
-        try:
-            bases = (Path(d), _normalize_proc_path(str(d)), _normalize_proc_path(str(Path(d).resolve())))
-        except OSError:
-            continue
-        for base in bases:
+    for d in default_app_dirs():
+        for base in _norm_bases(d):
             if base in norm.parents and '/'.join(norm.relative_to(base).parts) == expected_rel:
                 return True
     return False
 
 
-def _maybe_finish_deferred_ptyd_restart(root, release, app_dirs=None):
-    """Kickstart `dev.owo.ptyd` if running from `apps-archive/` or unlinked with 0 live PTYs."""
-    stale_pid = None
+def _maybe_finish_deferred_ptyd_restart(root, release):
+    """Kickstart `dev.owo.ptyd` if running from `apps-archive/`, stale release, or unlinked with 0 live PTYs."""
+    stale_pids = set()
     for pid, comm_path, live_path, unlinked in _live_user_processes():
         if pid is None:
             continue
         is_ptyd = (comm_path.name == 'owo-ptyd') or (live_path is not None and live_path.name == 'owo-ptyd')
         if not is_ptyd:
             continue
-        if _is_archived_release_path(root, live_path):
-            stale_pid = pid
-            break
-        if unlinked and _is_managed_ptyd_comm(root, comm_path, app_dirs=app_dirs):
-            stale_pid = pid
-            break
-    if stale_pid is None:
+        if _is_stale_release_path(root, live_path, active_release_name=release.name):
+            stale_pids.add(pid)
+        elif unlinked and _is_managed_ptyd_comm(root, comm_path):
+            stale_pids.add(pid)
+    if not stale_pids:
         return False
     launchctl_env = os.environ.get('OWO_LAUNCHCTL', '')
     if launchctl_env == 'forbid':
@@ -1242,7 +1241,7 @@ def _maybe_finish_deferred_ptyd_restart(root, release, app_dirs=None):
         return False
     target = f'gui/{os.getuid()}/{LAUNCHD_LABELS["owo-ptyd"]}'
     result = subprocess.run(['launchctl', 'print', target], text=True, capture_output=True, timeout=5)
-    if result.returncode != 0 or f'pid = {stale_pid}\n' not in result.stdout:
+    if result.returncode != 0 or not any(f'pid = {pid}\n' in result.stdout for pid in stale_pids):
         return False
     query('launchctl', 'kickstart', '-k', target)
     ready(release, {'ptyd'})

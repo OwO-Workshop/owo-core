@@ -2911,7 +2911,7 @@ fn doctor_detects_unlinked_archived_and_symlink_stale_daemons_via_live_pidpath()
         assert!(find_check(&rep.checks, "version.alignment.stale_pid.owo-ptyd").is_none());
     }
 
-    // 4. Direct macOS proc_pidpath sanity check: self resolves to a real path; nonexistent PID is Unavailable (not Unlinked).
+    // 4. Direct proc_pidpath sanity check: macOS resolves self + ESRCH -> Unavailable; non-macOS -> Unavailable.
     #[cfg(target_os = "macos")]
     {
         match resolve_live_pid_executable(std::process::id()) {
@@ -2922,6 +2922,13 @@ fn doctor_detects_unlinked_archived_and_symlink_stale_daemons_via_live_pidpath()
             resolve_live_pid_executable(2_147_483_647),
             LiveExecutablePath::Unavailable,
             "ESRCH must map to Unavailable, never Unlinked"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(
+            resolve_live_pid_executable(std::process::id()),
+            LiveExecutablePath::Unavailable
         );
     }
 

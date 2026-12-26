@@ -294,10 +294,8 @@ pub enum LiveExecutablePath {
 const DARWIN_PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
 #[cfg(target_os = "macos")]
-const DARWIN_PROC_PIDPATHINFO_MAXSIZE_U32: u32 = 4096;
-
-#[cfg(target_os = "macos")]
 unsafe extern "C" {
+    fn __error() -> *mut core::ffi::c_int;
     fn proc_pidpath(pid: i32, buffer: *mut core::ffi::c_void, buffersize: u32) -> i32;
 }
 
@@ -316,14 +314,16 @@ pub fn resolve_live_pid_executable(pid: u32) -> LiveExecutablePath {
             return LiveExecutablePath::Unavailable;
         }
         let mut buf = [0u8; DARWIN_PROC_PIDPATHINFO_MAXSIZE];
-        // SAFETY: `buf` is a writable `4096`-byte stack buffer valid for the duration of
-        // `proc_pidpath`; `DARWIN_PROC_PIDPATHINFO_MAXSIZE_U32` matches `buf.len()`.
+        let buf_len = u32::try_from(buf.len()).unwrap_or(4096);
+        // SAFETY: `__error()` returns a valid thread-local `errno` pointer on macOS; clearing it
+        // prevents a prior `ENOENT` from leaking if `proc_pidpath` returns `0` without setting it.
+        // `buf` is a writable `4096`-byte stack buffer matching `buf_len`.
         let rc = unsafe {
-            proc_pidpath(
-                pid_i32,
-                buf.as_mut_ptr().cast::<core::ffi::c_void>(),
-                DARWIN_PROC_PIDPATHINFO_MAXSIZE_U32,
-            )
+            let err_ptr = __error();
+            if !err_ptr.is_null() {
+                *err_ptr = 0;
+            }
+            proc_pidpath(pid_i32, buf.as_mut_ptr().cast::<core::ffi::c_void>(), buf_len)
         };
         if rc > 0 {
             let len = usize::try_from(rc).unwrap_or(0).min(buf.len());
@@ -2846,10 +2846,8 @@ fn check_processes_and_version_alignment(
                 let mut by_name: BTreeMap<String, Vec<&RunningProcess>> = BTreeMap::new();
                 for proc_rec in &procs {
                     let Some(base) = proc_rec
-                        .live_executable
-                        .as_deref()
-                        .and_then(|p| p.file_name())
-                        .or_else(|| proc_rec.executable.file_name())
+                        .effective_executable()
+                        .file_name()
                         .and_then(|n| n.to_str())
                     else {
                         continue;
@@ -2914,9 +2912,8 @@ fn check_processes_and_version_alignment(
                 for (name, list) in &by_name {
                     for proc_rec in list {
                         let effective = proc_rec.effective_executable();
-                        if proc_rec.executable_unlinked {
-                            alignment_issues += 1;
-                            let message = if name == "owo-ptyd" {
+                        let stale_msg = if proc_rec.executable_unlinked {
+                            Some(if name == "owo-ptyd" {
                                 format!(
                                     "PID {} ('owo-ptyd') is running from an unlinked executable ({}); macOS TCC/Sandbox fails proc_pidpath with ENOENT and denies ~/Documents reads in OwO Mux shells",
                                     proc_rec.pid,
@@ -2929,7 +2926,47 @@ fn check_processes_and_version_alignment(
                                     name,
                                     effective.display()
                                 )
-                            };
+                            })
+                        } else if let Some(rel_tail) =
+                            strip_releases_rel_tail(effective, &releases_dir, &canonical_releases)
+                        {
+                            let mut comps = rel_tail.components();
+                            match comps.next() {
+                                Some(Component::Normal(rev_os)) => {
+                                    let rev = rev_os.to_string_lossy();
+                                    if matches!(
+                                        comps.next(),
+                                        Some(Component::Normal(sub))
+                                            if sub == crate::lifecycle::APPS_ARCHIVE_DIRNAME
+                                    ) {
+                                        Some(format!(
+                                            "PID {} ('{}') is running from archived bundle under releases/{}/{} ({})",
+                                            proc_rec.pid,
+                                            name,
+                                            rev,
+                                            crate::lifecycle::APPS_ARCHIVE_DIRNAME,
+                                            effective.display()
+                                        ))
+                                    } else if let Some(active) = active_rev
+                                        .as_deref()
+                                        .filter(|&a| rev != "current" && rev != a)
+                                    {
+                                        Some(format!(
+                                            "PID {} ('{}') is running stale release '{}' while current is '{}'",
+                                            proc_rec.pid, name, rev, active
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some(message) = stale_msg {
+                            alignment_issues += 1;
                             checks.push(DoctorCheckResult {
                                 id: format!(
                                     "version.alignment.stale_pid.{}",
@@ -2940,58 +2977,6 @@ fn check_processes_and_version_alignment(
                                 message,
                                 fix_hint: Some(stale_pid_fix_hint(name)),
                             });
-                            continue;
-                        }
-
-                        if let Some(rel_tail) =
-                            strip_releases_rel_tail(effective, &releases_dir, &canonical_releases)
-                        {
-                            let mut comps = rel_tail.components();
-                            if let Some(Component::Normal(rev_os)) = comps.next() {
-                                let rev = rev_os.to_string_lossy();
-                                if matches!(
-                                    comps.next(),
-                                    Some(Component::Normal(sub))
-                                        if sub == crate::lifecycle::APPS_ARCHIVE_DIRNAME
-                                ) {
-                                    alignment_issues += 1;
-                                    checks.push(DoctorCheckResult {
-                                        id: format!(
-                                            "version.alignment.stale_pid.{}",
-                                            sanitize_check_token(name)
-                                        ),
-                                        status: "failed".to_owned(),
-                                        target: Some(effective.display().to_string()),
-                                        message: format!(
-                                            "PID {} ('{}') is running from archived bundle under releases/{}/{} ({})",
-                                            proc_rec.pid,
-                                            name,
-                                            rev,
-                                            crate::lifecycle::APPS_ARCHIVE_DIRNAME,
-                                            effective.display()
-                                        ),
-                                        fix_hint: Some(stale_pid_fix_hint(name)),
-                                    });
-                                } else if rev != "current"
-                                    && active_rev.as_deref().is_some_and(|active| rev != active)
-                                {
-                                    let active = active_rev.as_deref().unwrap_or("");
-                                    alignment_issues += 1;
-                                    checks.push(DoctorCheckResult {
-                                        id: format!(
-                                            "version.alignment.stale_pid.{}",
-                                            sanitize_check_token(name)
-                                        ),
-                                        status: "failed".to_owned(),
-                                        target: Some(effective.display().to_string()),
-                                        message: format!(
-                                            "PID {} ('{}') is running stale release '{}' while current is '{}'",
-                                            proc_rec.pid, name, rev, active
-                                        ),
-                                        fix_hint: Some(stale_pid_fix_hint(name)),
-                                    });
-                                }
-                            }
                         }
                     }
                 }
@@ -3149,14 +3134,13 @@ fn stale_pid_fix_hint(name: &str) -> String {
     match name {
         "owo-ptyd" => "When safe to close live PTY sessions, restart owo-ptyd via `launchctl kickstart -k gui/$UID/dev.owo.ptyd` (or close all OwO Mux tabs and run `owo updater check`)".to_owned(),
         "owod" => "Restart owod via `owo daemon restart` or `launchctl kickstart -k gui/$UID/dev.owo.owod`".to_owned(),
-        "owo-authd" => "Restart owo-authd via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.authd`".to_owned(),
-        "owo-buddyd" => "Restart owo-buddyd via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.buddyd`".to_owned(),
-        "owo-hw-broker" => "Restart owo-hw-broker via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.hw-broker`".to_owned(),
-        "owo-stats" => "Restart owo-stats via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.stats`".to_owned(),
-        "owo-updater" => "Restart owo-updater via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.updater`".to_owned(),
-        "owo-printd" => "Restart owo-printd via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.printd`".to_owned(),
-        "owo-osrsd" => "Restart owo-osrsd via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.osrsd`".to_owned(),
-        "owo-frame" => "Restart owo-frame via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.frame`".to_owned(),
+        "owo-authd" | "owo-buddyd" | "owo-hw-broker" | "owo-stats" | "owo-updater"
+        | "owo-printd" | "owo-osrsd" | "owo-frame" => {
+            let suffix = name.strip_prefix("owo-").unwrap_or(name);
+            format!(
+                "Restart {name} via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.{suffix}`"
+            )
+        }
         other => format!(
             "Quit and relaunch '{other}' (or run `owo daemon install` for LaunchAgent-managed daemons)"
         ),

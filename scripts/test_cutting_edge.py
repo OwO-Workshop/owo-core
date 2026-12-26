@@ -40,7 +40,7 @@ class Worker(unittest.TestCase):
             mock = patch.object(edge, name, value)
             mock.start()
             self.addCleanup(mock.stop)
-        env_patch = patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': ''})
+        env_patch = patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': '', 'OWO_LAUNCHCTL': 'forbid'})
         env_patch.start()
         self.addCleanup(env_patch.stop)
 
@@ -113,7 +113,7 @@ class Activation(unittest.TestCase):
         self.current = self.root / 'current'
         self.old.mkdir(parents=True)
         self.current.symlink_to('before')
-        env_patch = patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': ''})
+        env_patch = patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': '', 'OWO_LAUNCHCTL': 'forbid'})
         env_patch.start()
         self.addCleanup(env_patch.stop)
 
@@ -1740,19 +1740,11 @@ class Activation(unittest.TestCase):
         apps_dir = self.home / 'Applications'
         ptyd_app_exe = apps_dir / 'OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd'
         ptyd_app_exe.parent.mkdir(parents=True, exist_ok=True)
-        fake_ps_unlinked = f'555 {ptyd_app_exe}\n'
-
-        def fake_query_unlinked(*args, **kwargs):
-            if args[:2] == ('ps', '-ww'):
-                return fake_ps_unlinked
-            if args[:3] == ('launchctl', 'kickstart', '-k'):
-                kickstarts.append(args)
-                return ''
-            raise AssertionError(f'unexpected query: {args}')
+        fake_ps = f'555 {ptyd_app_exe}\n'
 
         with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_BUNDLE_DIRS': str(apps_dir)}), \
                 patch.object(edge, 'head', return_value=sha), \
-                patch.object(edge, 'query', side_effect=fake_query_unlinked), \
+                patch.object(edge, 'query', side_effect=fake_query), \
                 patch.object(edge, '_proc_pidpath', return_value=(None, True)), \
                 patch.object(edge, 'control', return_value={'sessions': []}), \
                 patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
