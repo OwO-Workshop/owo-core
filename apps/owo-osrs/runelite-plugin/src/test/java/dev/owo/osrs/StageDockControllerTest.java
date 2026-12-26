@@ -125,12 +125,15 @@ final class StageDockControllerTest {
             assertTrue(frame.alwaysOnTop);
             assertTrue(frame.calls.contains("toFront"));
 
-            // 2. RELEASE_TOP via modalOverlayOpen & nativeFullscreen
+            // 2. PARK_BACK via modalOverlayOpen (when muxVisible) & RELEASE_TOP via nativeFullscreen
+            frame.calls.clear();
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, true, true,
                 100, 120, 900, 650, "top_left_logical", null
             ));
             assertFalse(frame.alwaysOnTop);
+            assertFalse(ctrl.isDocked());
+            assertTrue(frame.calls.contains("toBack"));
 
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, true,
@@ -138,11 +141,13 @@ final class StageDockControllerTest {
             ));
             assertTrue(frame.alwaysOnTop);
 
+            frame.calls.clear();
             ctrl.applyStageNow(new StageSnapshot(
                 true, true, true, true, false, true,
                 100, 120, 900, 650, "top_left_logical", null
             ));
             assertFalse(frame.alwaysOnTop);
+            assertFalse(frame.calls.contains("toBack"));
 
             // 3. PARK_BACK (!selected): releases alwaysOnTop and calls toBack()
             ctrl.applyStageNow(new StageSnapshot(
@@ -150,6 +155,7 @@ final class StageDockControllerTest {
                 100, 120, 900, 650, "top_left_logical", null
             ));
             assertTrue(frame.alwaysOnTop);
+            frame.calls.clear();
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, false,
                 100, 120, 900, 650, "top_left_logical", null
@@ -242,6 +248,163 @@ final class StageDockControllerTest {
             manualEdt.get(0).run();
             assertFalse(frame.alwaysOnTop, "stale flush runnable after onStageRemoved must not re-dock");
             assertFalse(guarded.isDocked());
+        } finally {
+            sched.shutdownNow();
+        }
+    }
+
+    @Test
+    void firstNavAwayWhileMuxNotFrontmostParksBackImmediately() {
+        MockFrameAdapter frame = new MockFrameAdapter();
+        AtomicBoolean reportedDocked = new AtomicBoolean(false);
+        ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
+        try {
+            StageDockController ctrl = new StageDockController(
+                () -> frame,
+                Runnable::run,
+                sched,
+                () -> 1080,
+                reportedDocked::set,
+                0L
+            );
+
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, true, false, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            assertTrue(ctrl.isDocked());
+            assertTrue(frame.alwaysOnTop);
+
+            frame.calls.clear();
+            // User clicks another session while RuneLite is frontmost (muxFrontmost == false)
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, false, true, false, false,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            assertFalse(frame.alwaysOnTop);
+            assertFalse(ctrl.isDocked());
+            assertFalse(reportedDocked.get());
+            int releaseIdx = frame.calls.indexOf("setAlwaysOnTop:false");
+            int toBackIdx = frame.calls.indexOf("toBack");
+            assertTrue(releaseIdx >= 0, "expected setAlwaysOnTop(false)");
+            assertTrue(toBackIdx > releaseIdx, "expected toBack() after clearing alwaysOnTop");
+            assertEquals(ContainableFrame.Mode.NEVER, frame.containedMode);
+        } finally {
+            sched.shutdownNow();
+        }
+    }
+
+    @Test
+    void modalOverlayWhileSelectedAndMuxVisibleParksBack() {
+        MockFrameAdapter frame = new MockFrameAdapter();
+        AtomicBoolean reportedDocked = new AtomicBoolean(false);
+        ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
+        try {
+            StageDockController ctrl = new StageDockController(
+                () -> frame,
+                Runnable::run,
+                sched,
+                () -> 1080,
+                reportedDocked::set,
+                0L
+            );
+
+            // Docked on OSRS, then modal overlay opens while Mux is frontmost & visible
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, true, false, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            frame.calls.clear();
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, true, true, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            assertFalse(frame.alwaysOnTop);
+            assertFalse(ctrl.isDocked());
+            assertFalse(reportedDocked.get());
+            assertTrue(frame.calls.contains("setAlwaysOnTop:false"));
+            assertTrue(frame.calls.contains("toBack"));
+
+            // Re-dock, then modal overlay opens while RuneLite is still frontmost (muxFrontmost == false)
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, true, false, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            frame.calls.clear();
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, false, true, true, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            assertFalse(frame.alwaysOnTop);
+            assertFalse(ctrl.isDocked());
+            assertFalse(reportedDocked.get());
+            assertTrue(frame.calls.contains("setAlwaysOnTop:false"));
+            assertTrue(frame.calls.contains("toBack"));
+
+            // Re-dock, then modalOverlayOpen with muxVisible == false stays in RELEASE_TOP (no toBack)
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, true, false, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            frame.calls.clear();
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, false, true, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            assertFalse(frame.alwaysOnTop);
+            assertFalse(frame.calls.contains("toBack"));
+        } finally {
+            sched.shutdownNow();
+        }
+    }
+
+    @Test
+    void cmdTabAwayAndDockDisabledRespectReleaseTopAndRestoreMode() {
+        MockFrameAdapter frame = new MockFrameAdapter();
+        AtomicBoolean reportedDocked = new AtomicBoolean(false);
+        ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
+        try {
+            StageDockController ctrl = new StageDockController(
+                () -> frame,
+                Runnable::run,
+                sched,
+                () -> 1080,
+                reportedDocked::set,
+                0L
+            );
+
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, true, false, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            assertTrue(ctrl.isDocked());
+
+            // Cmd-Tabbing away while OSRS stays selected releases alwaysOnTop without calling toBack()
+            frame.calls.clear();
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, false, true, false, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            assertFalse(frame.alwaysOnTop);
+            assertTrue(frame.calls.contains("setAlwaysOnTop:false"));
+            assertFalse(frame.calls.contains("toBack"));
+            assertTrue(ctrl.isDocked());
+
+            // Re-dock, then disabling docking releases alwaysOnTop & restores mode without calling toBack()
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, true, false, true,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            frame.calls.clear();
+            ctrl.applyStageNow(new StageSnapshot(
+                false, false, false, true, false, false,
+                100, 120, 900, 650, "top_left_logical", null
+            ));
+            assertFalse(frame.alwaysOnTop);
+            assertFalse(frame.calls.contains("toBack"));
+            assertFalse(ctrl.isDocked());
+            assertFalse(reportedDocked.get());
+            assertEquals(ContainableFrame.Mode.ALWAYS, frame.containedMode);
         } finally {
             sched.shutdownNow();
         }
