@@ -13,23 +13,186 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Apple Silicon Workspace CI
+  changes:
+    name: Detect Path Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      core: ${{ steps.filter.outputs.core }}
+      ctl: ${{ steps.filter.outputs.ctl }}
+      print: ${{ steps.filter.outputs.print }}
+      osrs_rust: ${{ steps.filter.outputs.osrs_rust }}
+      osrs_java: ${{ steps.filter.outputs.osrs_java }}
+      swift_shared: ${{ steps.filter.outputs.swift_shared }}
+      macros: ${{ steps.filter.outputs.macros }}
+      speak: ${{ steps.filter.outputs.speak }}
+      frame: ${{ steps.filter.outputs.frame }}
+      signing: ${{ steps.filter.outputs.signing }}
+      spec: ${{ steps.filter.outputs.spec }}
+      ci_meta: ${{ steps.filter.outputs.ci_meta }}
+    steps:
+      - name: Checkout repository for push diff
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed paths
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          predicate-quantifier: 'some-with-excludes'
+          filters: |
+            core:
+              - 'crates/**'
+              - '!crates/owo-ctl/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'tests/**'
+              - 'scripts/**'
+              - '!scripts/codesign-owo.sh'
+              - '!scripts/test_codesign_owo.py'
+            ctl:
+              - 'crates/owo-ctl/**'
+              - 'protocols/owo-ctl/**'
+            print:
+              - 'apps/owo-print/**'
+            osrs_rust:
+              - 'apps/owo-osrs/**'
+              - '!apps/owo-osrs/runelite-plugin/**'
+            osrs_java:
+              - 'apps/owo-osrs/runelite-plugin/**'
+              - 'apps/owo-osrs/scripts/package-app.sh'
+            swift_shared:
+              - 'swift/owo-macros/Sources/OwoCtlSwift/**'
+              - 'swift/owo-macros/Sources/OwoKit/**'
+              - 'swift/owo-macros/Package.swift'
+            macros:
+              - 'swift/owo-macros/**'
+            speak:
+              - 'swift/owo-speak/**'
+            frame:
+              - 'swift/owo-frame/**'
+            signing:
+              - 'scripts/codesign-owo.sh'
+              - 'scripts/test_codesign_owo.py'
+            spec:
+              - 'spec/**'
+            ci_meta:
+              - '.github/workflows/ci.yml'
+
+  hygiene:
+    name: Hygiene (ADR-0002 & Zone B1)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: ADR-0002 path leak check
+        run: |
+          set -euo pipefail
+          # Construct regex dynamically so this workflow contains no forbidden path literals.
+          FORBIDDEN_REGEX="(/""Users/|/""Volumes/|/""opt/homebrew)"
+          GATE8_RC=0
+          GATE8_MATCHES="$(git ls-files -z -- ':!*.ttf' ':!*.png' ':!*.icns' ':!*.jar' ':!*.stl' | xargs -0 grep -nIE "$FORBIDDEN_REGEX")" || GATE8_RC=$?
+          if [ -n "$GATE8_MATCHES" ]; then
+            printf '%s\n' "$GATE8_MATCHES"
+            echo "ERROR: ADR-0002 violation — personal or machine-specific path found in tracked files" >&2
+            exit 1
+          fi
+          if [ "$GATE8_RC" -ne 0 ] && [ "$GATE8_RC" -ne 1 ] && [ "$GATE8_RC" -ne 123 ]; then
+            echo "ERROR: ADR-0002 scan failed unexpectedly (exit $GATE8_RC)" >&2
+            exit 1
+          fi
+          echo "ADR-0002 check passed."
+
+      - name: Zone B1 static greps (Rust, Swift, Java)
+        run: |
+          set -euo pipefail
+
+          # Rust: owo-cli zero-rusqlite check + 10 Zone B1 core crates + owo-osrsd
+          if grep -Eq '\brusqlite\b' crates/owo-cli/Cargo.toml; then
+            echo "ERROR: rusqlite found in crates/owo-cli/Cargo.toml" >&2
+            exit 1
+          fi
+          for pkg in owod owo-ctl owo-packs owo-buddyd owo-hw-broker owo-stats owo-mux owo-authd owo-ptyd owo-ghostty-vt; do
+            if [ ! -d "crates/$pkg/src" ]; then
+              echo "ERROR: expected source directory crates/$pkg/src not found" >&2
+              exit 1
+            fi
+            if grep -rnE '\bstd::net::' "crates/$pkg/src"; then
+              echo "ERROR: Zone B1 crate '$pkg' MUST NOT use std::net:: in crates/$pkg/src" >&2
+              exit 1
+            fi
+          done
+          if [ ! -d "apps/owo-osrs/src" ]; then
+            echo "ERROR: expected source directory apps/owo-osrs/src not found" >&2
+            exit 1
+          fi
+          if grep -rnE '\bstd::net::' apps/owo-osrs/src; then
+            echo "ERROR: Zone B1 app 'owo-osrsd' MUST NOT use std::net:: in apps/owo-osrs/src" >&2
+            exit 1
+          fi
+          if grep -rnE '\bCommand::new\("(/bin/)?(sh|bash|zsh)"\)' apps/owo-osrs/src; then
+            echo "ERROR: Zone B1 app 'owo-osrsd' MUST NOT invoke shells via Command::new in apps/owo-osrs/src" >&2
+            exit 1
+          fi
+
+          # Swift: Zone B1 zero-network guard across all Swift package sources
+          for swift_dir in swift/owo-macros/Sources swift/owo-speak/Sources swift/owo-frame/Sources; do
+            if [ ! -d "$swift_dir" ]; then
+              echo "ERROR: expected Swift source directory $swift_dir not found" >&2
+              exit 1
+            fi
+          done
+          if grep -rnE '(URLSession|NWConnection|(^|[[:space:]])import[[:space:]]+Network($|[[:space:];])|CFStreamCreatePairWithSocketToHost)' swift/*/Sources; then
+            echo "ERROR: Zone B1 violation — network client usage detected in swift/*/Sources" >&2
+            exit 1
+          fi
+
+          # Java: Zone B1 RuneLite bridge plugin zero-network / zero-Runtime.exec guard
+          if [ ! -d "apps/owo-osrs/runelite-plugin/src/main" ]; then
+            echo "ERROR: expected Java source directory apps/owo-osrs/runelite-plugin/src/main not found" >&2
+            exit 1
+          fi
+          if grep -rnE '\b(java\.net\.(Socket|ServerSocket|DatagramSocket|HttpURLConnection|URLConnection|URL)|java\.nio\.channels\.(SocketChannel|ServerSocketChannel)|java\.net\.http\.HttpClient|Runtime\.getRuntime\(\)\.exec)\b' apps/owo-osrs/runelite-plugin/src/main; then
+            echo "ERROR: apps/owo-osrs/runelite-plugin/src/main MUST NOT open network sockets/HTTP or invoke Runtime.exec" >&2
+            exit 1
+          fi
+
+          echo "Zone B1 static greps passed (Rust, Swift, Java)."
+
+      - name: Schema & workspace component manifest validation
+        run: python3 scripts/validate-schemas.py
+
+  rust-core:
+    name: Rust Core Workspace (macOS)
+    needs: changes
+    if: >-
+      needs.changes.outputs.core == 'true' ||
+      needs.changes.outputs.ctl == 'true' ||
+      needs.changes.outputs.spec == 'true' ||
+      needs.changes.outputs.signing == 'true' ||
+      needs.changes.outputs.ci_meta == 'true'
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-core
 
       - name: Cache libghostty-vt v1.1.0
-        uses: actions/cache@v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.owo/cache/libghostty-vt/1.1.0
           key: libghostty-vt-${{ runner.os }}-${{ hashFiles('scripts/fetch-libghostty-vt.sh') }}
@@ -39,3 +202,283 @@ jobs:
 
       - name: Run scripts/ci.sh
         run: bash scripts/ci.sh
+
+  rust-print:
+    name: Rust OwO Print (macOS)
+    needs: changes
+    if: >-
+      needs.changes.outputs.print == 'true' ||
+      needs.changes.outputs.ctl == 'true' ||
+      needs.changes.outputs.signing == 'true' ||
+      needs.changes.outputs.ci_meta == 'true'
+    runs-on: macos-15
+    env:
+      OWO_LAUNCHCTL: forbid
+      OWO_APP_LAUNCH: forbid
+      OWO_APP_BUNDLE_DIRS: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-print
+
+      - name: Test owo-printd
+        run: cargo test --locked --all-features -p owo-printd
+
+      - name: Clippy owo-printd
+        run: cargo clippy --locked -p owo-printd --all-targets --all-features -- -D warnings
+
+      - name: Check OwO Print.app bundle layout
+        run: bash apps/owo-print/scripts/package-app.sh --check --no-sign
+
+  rust-osrs:
+    name: Rust OwO OSRS (macOS)
+    needs: changes
+    if: >-
+      needs.changes.outputs.osrs_rust == 'true' ||
+      needs.changes.outputs.ctl == 'true' ||
+      needs.changes.outputs.signing == 'true' ||
+      needs.changes.outputs.ci_meta == 'true'
+    runs-on: macos-15
+    env:
+      OWO_LAUNCHCTL: forbid
+      OWO_APP_LAUNCH: forbid
+      OWO_APP_BUNDLE_DIRS: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-osrs
+
+      - name: Test owo-osrsd
+        run: cargo test --locked --all-features -p owo-osrsd
+
+      - name: Clippy owo-osrsd
+        run: cargo clippy --locked -p owo-osrsd --all-targets --all-features -- -D warnings
+
+      - name: Zone B1 dependency tree check (owo-osrsd)
+        run: |
+          set -euo pipefail
+          OSRS_TREE="$(cargo tree -p owo-osrsd --locked --all-features --prefix none)"
+          if printf '%s\n' "$OSRS_TREE" | grep -Eq '^(reqwest|hyper|ureq|surf|isahc|awc)\b'; then
+            echo "ERROR: Zone B1 app 'owo-osrsd' MUST NOT depend on HTTP/network crates" >&2
+            exit 1
+          fi
+
+      - name: Check OwO OSRS.app bundle layout
+        run: bash apps/owo-osrs/scripts/package-app.sh --check --no-sign
+
+  osrs-java:
+    name: OSRS RuneLite Plugin (Java 11 on Linux)
+    needs: changes
+    if: >-
+      needs.changes.outputs.osrs_java == 'true' ||
+      needs.changes.outputs.ci_meta == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Java 17 (compiles Java 11 bytecode via --release 11)
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            apps/owo-osrs/runelite-plugin/build.gradle
+            apps/owo-osrs/runelite-plugin/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Build and test RuneLite bridge JAR
+        working-directory: apps/owo-osrs/runelite-plugin
+        run: ./gradlew --no-daemon test jar
+
+      - name: Verify Java 11 JAR hygiene and bundle packaging
+        run: >-
+          bash apps/owo-osrs/scripts/package-app.sh --check --no-sign
+          --plugin-jar apps/owo-osrs/runelite-plugin/build/libs/owo-osrs-bridge.jar
+
+  swift-macros:
+    name: Swift OwO Macros (macOS)
+    needs: changes
+    if: >-
+      needs.changes.outputs.macros == 'true' ||
+      needs.changes.outputs.swift_shared == 'true' ||
+      needs.changes.outputs.signing == 'true' ||
+      needs.changes.outputs.ci_meta == 'true'
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: swift/owo-macros
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Build (debug, warnings as errors)
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Test (debug)
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Test (NATIVE_MINIMAL_ONLY)
+        run: swift test -Xswiftc -DNATIVE_MINIMAL_ONLY -Xswiftc -warnings-as-errors
+
+      - name: Build (release, warnings as errors)
+        run: swift build -c release -Xswiftc -warnings-as-errors
+
+      - name: Test (release — enforces strict < 150 us p99 budget)
+        run: swift test -c release -Xswiftc -warnings-as-errors
+
+      - name: Assemble OwO Macros.app, validate manifest, and self-check
+        run: |
+          set -euo pipefail
+          bash scripts/bundle-app.sh --no-sign .build/release/owo-macrosd .build/release
+          ".build/release/OwO Macros.app/Contents/MacOS/owo-macrosd" --validate-manifest ".build/release/OwO Macros.app/Contents/Resources/owo-component.json"
+          ".build/release/OwO Macros.app/Contents/MacOS/owo-macrosd" --self-check
+
+  swift-speak:
+    name: Swift OwO Speak (macOS)
+    needs: changes
+    if: >-
+      needs.changes.outputs.speak == 'true' ||
+      needs.changes.outputs.swift_shared == 'true' ||
+      needs.changes.outputs.signing == 'true' ||
+      needs.changes.outputs.ci_meta == 'true'
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: swift/owo-speak
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Build (debug, warnings as errors)
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Test (debug)
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Test (NATIVE_MINIMAL_ONLY)
+        run: swift test -Xswiftc -DNATIVE_MINIMAL_ONLY -Xswiftc -warnings-as-errors
+
+      - name: Build release binaries, assemble OwO Speak.app, and check signing plan
+        run: |
+          set -euo pipefail
+          swift build -c release --product owo-speak -Xswiftc -warnings-as-errors
+          swift build -c release --product owo-core-xpc -Xswiftc -warnings-as-errors
+          bash scripts/bundle-app.sh --no-sign
+          bash scripts/bundle-app.sh --print-signing-plan --allow-adhoc
+
+  swift-frame:
+    name: Swift OwO Frame (macOS)
+    needs: changes
+    if: >-
+      needs.changes.outputs.frame == 'true' ||
+      needs.changes.outputs.swift_shared == 'true' ||
+      needs.changes.outputs.signing == 'true' ||
+      needs.changes.outputs.ci_meta == 'true'
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: swift/owo-frame
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Build (debug, warnings as errors)
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Test (debug)
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Build release binary and assemble OwO Frame.app
+        run: |
+          set -euo pipefail
+          swift build -c release --product owo-frame -Xswiftc -warnings-as-errors
+          bash scripts/bundle-app.sh --no-sign
+
+  ci-gate:
+    name: ci-gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - changes
+      - hygiene
+      - rust-core
+      - rust-print
+      - rust-osrs
+      - osrs-java
+      - swift-macros
+      - swift-speak
+      - swift-frame
+    env:
+      RESULT_CHANGES: ${{ needs.changes.result }}
+      RESULT_HYGIENE: ${{ needs.hygiene.result }}
+      RESULT_RUST_CORE: ${{ needs.rust-core.result }}
+      RESULT_RUST_PRINT: ${{ needs.rust-print.result }}
+      RESULT_RUST_OSRS: ${{ needs.rust-osrs.result }}
+      RESULT_OSRS_JAVA: ${{ needs.osrs-java.result }}
+      RESULT_SWIFT_MACROS: ${{ needs.swift-macros.result }}
+      RESULT_SWIFT_SPEAK: ${{ needs.swift-speak.result }}
+      RESULT_SWIFT_FRAME: ${{ needs.swift-frame.result }}
+    steps:
+      - name: Aggregate CI job results
+        run: |
+          set -euo pipefail
+          FAILED=0
+
+          check_required() {
+            local job="$1"
+            local res="$2"
+            echo "  [required] ${job}: ${res}"
+            if [ "$res" != "success" ]; then
+              echo "ERROR: required job '${job}' ended with '${res}' (expected 'success')" >&2
+              FAILED=1
+            fi
+          }
+
+          check_conditional() {
+            local job="$1"
+            local res="$2"
+            echo "  [targeted] ${job}: ${res}"
+            case "$res" in
+              success|skipped) ;;
+              *)
+                echo "ERROR: targeted job '${job}' ended with '${res}' (expected 'success' or 'skipped')" >&2
+                FAILED=1
+                ;;
+            esac
+          }
+
+          echo "CI Gate summary:"
+          check_required "changes" "$RESULT_CHANGES"
+          check_required "hygiene" "$RESULT_HYGIENE"
+          check_conditional "rust-core" "$RESULT_RUST_CORE"
+          check_conditional "rust-print" "$RESULT_RUST_PRINT"
+          check_conditional "rust-osrs" "$RESULT_RUST_OSRS"
+          check_conditional "osrs-java" "$RESULT_OSRS_JAVA"
+          check_conditional "swift-macros" "$RESULT_SWIFT_MACROS"
+          check_conditional "swift-speak" "$RESULT_SWIFT_SPEAK"
+          check_conditional "swift-frame" "$RESULT_SWIFT_FRAME"
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "CI Gate FAILED." >&2
+            exit 1
+          fi
+          echo "CI Gate PASSED."
