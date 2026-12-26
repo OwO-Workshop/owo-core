@@ -239,6 +239,7 @@ fn has_telemetry_keys(print_obj: &Map<String, Value>) -> bool {
         "cooling_fan_speed",
         "big_fan1_speed",
         "big_fan2_speed",
+        "print_error",
         "hms",
         "filament_runout",
         "spaghetti_detected",
@@ -307,6 +308,9 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
     }
     if let Some(wifi) = print.get("wifi_signal").and_then(parse_wifi_dbm) {
         state.wifi_signal_dbm = Some(wifi);
+    }
+    if let Some(err_code) = print.get("print_error").and_then(parse_print_error) {
+        state.print_error = Some(err_code);
     }
 
     let mut explicit_active_extruder = print.get("active_extruder").and_then(parse_uint::<u8>);
@@ -896,6 +900,26 @@ fn parse_string_or_num(val: &Value) -> Option<String> {
     }
 }
 
+fn parse_print_error(val: &Value) -> Option<u32> {
+    if let Some(n) = val.as_u64() {
+        u32::try_from(n).ok()
+    } else if let Some(n) = val.as_i64() {
+        i32::try_from(n).ok().map(|v| v as u32)
+    } else if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            trimmed.parse::<u32>().ok()
+        }
+    } else {
+        None
+    }
+}
+
 fn parse_uint<T>(val: &Value) -> Option<T>
 where
     T: TryFrom<u64> + FromStr,
@@ -1006,6 +1030,43 @@ mod tests {
             apply_report_patch(Some(&t2), acs),
             Err(PrintError::DeveloperModeRequired(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_print_error_across_sparse_deltas_and_clears_on_zero() -> Result<(), PrintError> {
+        let paused = br#"{"print":{"command":"push_status","gcode_state":"PAUSE","print_error":83918929}}"#;
+        let ReportOutcome::TelemetryUpdated(t1) = apply_report_patch(None, paused)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t1.print_error, Some(0x0500_8051));
+
+        // Sparse delta omitting print_error must preserve the existing error code.
+        let delta = br#"{"print":{"command":"push_status","mc_percent":12}}"#;
+        let ReportOutcome::TelemetryUpdated(t2) = apply_report_patch(Some(&t1), delta)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t2.print_error, Some(0x0500_8051));
+
+        // Sparse delta carrying only print_error=0 must be treated as telemetry and clear it.
+        let cleared = br#"{"print":{"print_error":0}}"#;
+        let ReportOutcome::TelemetryUpdated(t3) = apply_report_patch(Some(&t2), cleared)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t3.print_error, Some(0));
+
+        // Hex string and signed 32-bit negative encoding parse into exact u32 bit patterns.
+        let hex_err = br#"{"print":{"print_error":"0x05008051"}}"#;
+        let ReportOutcome::TelemetryUpdated(t4) = apply_report_patch(Some(&t3), hex_err)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t4.print_error, Some(0x0500_8051));
+
+        let neg_err = br#"{"print":{"print_error":-2147483648}}"#;
+        let ReportOutcome::TelemetryUpdated(t5) = apply_report_patch(Some(&t4), neg_err)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t5.print_error, Some(0x8000_0000));
         Ok(())
     }
 }

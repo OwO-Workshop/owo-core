@@ -20,7 +20,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use owo_printd::core::backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 use owo_printd::core::domain::{
-    GcodeState, PrinterCommand, PrinterTelemetry, UploadTarget, UploadedProjectFile,
+    GcodeState, HmsAlert, HmsSeverity, PrinterCommand, PrinterTelemetry, UploadTarget,
+    UploadedProjectFile,
 };
 use owo_printd::core::error::PrintError;
 use owo_printd::daemon::{
@@ -710,6 +711,62 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
         "duplicate service CONFLICT must exit cleanly without retry, got: {conflict_res:?}"
     );
     let _ = server.await;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_status_and_state_publish_surface_print_error_and_hms_alerts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = TempDirGuard::new("owo-print-status-err")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let mut service = PrintService::new(models);
+    let backend = Arc::new(WatchOnlyBackend::new(PrinterTelemetry {
+        gcode_state: GcodeState::Pause,
+        print_error: Some(0x0500_8051),
+        hms_alerts: vec![HmsAlert {
+            attr: 0x0500_0500,
+            code: 0x0002_0051,
+            severity: HmsSeverity::Serious,
+            message: Some("Build plate mismatch".to_owned()),
+        }],
+        ..PrinterTelemetry::default()
+    }));
+    let _rx = backend.telemetry_receiver();
+    service.register_printer(PrinterEntry {
+        id: "h2c-main".to_owned(),
+        name: "Bambu H2C".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&backend) as Arc<dyn PrinterBackend>,
+    });
+
+    let res = service
+        .handle_call("print.get_status", &serde_json::Map::new())
+        .await?;
+    assert_eq!(res.get("state"), Some(&json!("paused")));
+    assert_eq!(res.get("print_error"), Some(&json!("05008051")));
+    let alerts = res
+        .get("hms_alerts")
+        .and_then(Value::as_array)
+        .ok_or("expected hms_alerts array in get_status")?;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0]["code"], json!("0500-0500-0002-0051"));
+    assert_eq!(alerts[0]["severity"], json!("serious"));
+    assert_eq!(alerts[0]["message"], json!("Build plate mismatch"));
+
+    // Clearing print_error to 0 and hms_alerts to empty omits both keys.
+    backend.push_telemetry(PrinterTelemetry {
+        gcode_state: GcodeState::Running,
+        print_error: Some(0),
+        hms_alerts: Vec::new(),
+        ..PrinterTelemetry::default()
+    });
+    let cleared = service
+        .handle_call("print.get_status", &serde_json::Map::new())
+        .await?;
+    assert_eq!(cleared.get("state"), Some(&json!("printing")));
+    assert!(cleared.get("print_error").is_none());
+    assert!(cleared.get("hms_alerts").is_none());
 
     Ok(())
 }

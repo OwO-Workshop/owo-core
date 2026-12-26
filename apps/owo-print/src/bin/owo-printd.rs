@@ -8,6 +8,7 @@
 //!   and auto-discovered `OrcaSlicer`/`BambuStudio` CLI into `PrintService`.
 //! - Connects outbound-only to `owod.sock` over `AF_UNIX`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +17,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use owo_printd::bambu::{
     BambuLanBackend, MqttSessionError, PinnedLanCertVerifier, build_lan_tls_config,
     parse_sha256_hex,
@@ -34,14 +36,18 @@ use owo_printd::core::credentials::{
 #[cfg(not(target_os = "macos"))]
 use owo_printd::core::InMemoryCredentialStore;
 use owo_printd::core::{
-    DEFAULT_PREFLIGHT_TIMEOUT, LanGuard, LanSocketAddr, LocalNetworkStatus, PrintError,
-    PrinterBackend, PrinterId, PrinterModel, preflight_local_network,
+    CameraFrameStream, DEFAULT_PREFLIGHT_TIMEOUT, LanGuard, LanSocketAddr, LocalNetworkStatus,
+    PrintError, PrinterBackend, PrinterId, PrinterModel, preflight_local_network,
     preflight_local_network_blocking, report_local_network_permission_best_effort,
     translate_print_error,
 };
-use owo_printd::daemon::{connect_and_run, default_peer_auth_policy, resolve_socket_path};
+use owo_printd::daemon::{
+    CameraStreamProvider, connect_and_run_with_camera, default_peer_auth_policy,
+    resolve_socket_path,
+};
 use owo_printd::models::{ModelLibrary, STARTER_BENCHY_FILENAME, default_models_dir};
 use owo_printd::service::{PrintService, PrinterEntry};
+use owo_printd::shm_camera::ShmCameraWriter;
 use owo_printd::slicer::{
     CliSlicerBackend, SlicerError, SlicerKind, default_h2c_profiles_dir, discover_slicer,
     load_preset, seed_default_h2c_presets,
@@ -1061,6 +1067,76 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+struct BambuCameraStreamProvider {
+    printers: BTreeMap<String, Arc<BambuLanBackend>>,
+    default_printer_id: Option<String>,
+}
+
+impl BambuCameraStreamProvider {
+    fn new(
+        configured_backends: &[(String, String, Arc<BambuLanBackend>)],
+        default_printer: Option<&str>,
+    ) -> Self {
+        let mut printers = BTreeMap::new();
+        let mut first_id: Option<String> = None;
+        for (id, _, backend) in configured_backends {
+            if first_id.is_none() {
+                first_id = Some(id.clone());
+            }
+            printers.insert(id.clone(), Arc::clone(backend));
+        }
+        let default_printer_id = default_printer
+            .filter(|id| printers.contains_key(*id))
+            .map(str::to_owned)
+            .or(first_id);
+        Self {
+            printers,
+            default_printer_id,
+        }
+    }
+
+    fn resolve_backend(
+        &self,
+        printer_id: Option<&str>,
+    ) -> Result<Arc<BambuLanBackend>, PrintError> {
+        if let Some(id) = printer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .printers
+                .get(id)
+                .map(Arc::clone)
+                .ok_or_else(|| PrintError::ConfigError(format!("unknown printer_id '{id}'")));
+        }
+        self.default_printer_id
+            .as_deref()
+            .and_then(|id| self.printers.get(id))
+            .or_else(|| self.printers.values().next())
+            .map(Arc::clone)
+            .ok_or_else(|| {
+                PrintError::ConfigError("no printers configured for camera streaming".to_owned())
+            })
+    }
+}
+
+#[async_trait]
+impl CameraStreamProvider for BambuCameraStreamProvider {
+    async fn start_camera_stream(
+        &self,
+        printer_id: Option<&str>,
+    ) -> Result<CameraFrameStream, PrintError> {
+        self.resolve_backend(printer_id)?.start_camera_stream().await
+    }
+
+    async fn start_camera_stream_to_shm(
+        &self,
+        printer_id: Option<&str>,
+        writer: Arc<ShmCameraWriter>,
+    ) -> Result<CameraFrameStream, PrintError> {
+        self.resolve_backend(printer_id)?
+            .start_camera_stream_to_shm(writer)
+            .await
+    }
+}
+
 fn ordered_printers(config: &FleetConfig) -> Vec<&PrinterProfile> {
     let mut ordered = Vec::with_capacity(config.printers.len());
     if let Some(ref default_id) = config.default_printer
@@ -1375,6 +1451,10 @@ fn main() -> ExitCode {
     }
 
     let service = Arc::new(service);
+    let camera_provider: Arc<dyn CameraStreamProvider> = Arc::new(BambuCameraStreamProvider::new(
+        &configured_backends,
+        config.default_printer.as_ref().map(PrinterId::as_str),
+    ));
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1426,7 +1506,8 @@ fn main() -> ExitCode {
             })
         });
 
-        let daemon_res = connect_and_run(&socket_path, service).await;
+        let daemon_res =
+            connect_and_run_with_camera(&socket_path, service, Some(camera_provider)).await;
 
         if let Some(handle) = startup_task {
             handle.abort();
@@ -1631,6 +1712,98 @@ mod tests {
         assert_eq!(captured, expected_fp);
 
         let _ = server_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn camera_stream_provider_resolves_explicit_default_fallback_and_delegates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+        let fleet = FleetConfig::from_toml(
+            "schema_version = 1\n\
+             default_printer = \"h2c-b\"\n\
+             [printers.h2c-a]\n\
+             lan_ip = \"192.168.1.50\"\n\
+             serial = \"01P00A450100001\"\n\
+             model = \"bambu-h2c\"\n\
+             backend = \"bambu-lan\"\n\
+             [printers.h2c-b]\n\
+             lan_ip = \"192.168.1.51\"\n\
+             serial = \"01P00A450100002\"\n\
+             model = \"bambu-h2c\"\n\
+             backend = \"bambu-lan\"\n",
+        )?;
+
+        let mut backends = Vec::new();
+        for profile in ordered_printers(&fleet) {
+            let backend = Arc::new(BambuLanBackend::from_profile(
+                profile,
+                Arc::clone(&store),
+            )?);
+            backends.push((
+                profile.id.to_string(),
+                format!("{}:{}", profile.lan_ip, profile.mqtt_port),
+                backend,
+            ));
+        }
+
+        let provider = BambuCameraStreamProvider::new(
+            &backends,
+            fleet.default_printer.as_ref().map(PrinterId::as_str),
+        );
+
+        let resolved_default = provider.resolve_backend(None)?;
+        assert!(
+            format!("{resolved_default:?}").contains("192.168.1.51"),
+            "default resolution must pick configured default_printer h2c-b"
+        );
+        let resolved_blank = provider.resolve_backend(Some("   "))?;
+        assert!(format!("{resolved_blank:?}").contains("192.168.1.51"));
+
+        let resolved_explicit = provider.resolve_backend(Some("h2c-a"))?;
+        assert!(format!("{resolved_explicit:?}").contains("192.168.1.50"));
+
+        let unknown = provider.resolve_backend(Some("no-such-printer"));
+        assert!(matches!(unknown, Err(PrintError::ConfigError(_))));
+
+        // Without an explicit default, resolution falls back to the first configured printer.
+        let fallback_provider = BambuCameraStreamProvider::new(&backends, None);
+        let resolved_first = fallback_provider.resolve_backend(None)?;
+        assert!(format!("{resolved_first:?}").contains("192.168.1.51"));
+
+        // Empty fleet fails closed with ConfigError.
+        let empty_provider = BambuCameraStreamProvider::new(&[], None);
+        assert!(matches!(
+            empty_provider.start_camera_stream(None).await,
+            Err(PrintError::ConfigError(_))
+        ));
+
+        // Delegation through CameraStreamProvider reaches BambuLanBackend (which checks credentials
+        // before attempting any LAN socket connect).
+        let shm_dir = temp_dir("cam-provider-shm")?;
+        let writer = Arc::new(ShmCameraWriter::create_in(&shm_dir, 4096)?);
+        assert!(matches!(
+            provider.start_camera_stream(Some("missing")).await,
+            Err(PrintError::ConfigError(_))
+        ));
+        assert!(matches!(
+            provider
+                .start_camera_stream_to_shm(Some("missing"), Arc::clone(&writer))
+                .await,
+            Err(PrintError::ConfigError(_))
+        ));
+        assert!(matches!(
+            provider.start_camera_stream(None).await,
+            Err(PrintError::KeychainError(_))
+        ));
+        assert!(matches!(
+            provider
+                .start_camera_stream_to_shm(Some("h2c-a"), writer)
+                .await,
+            Err(PrintError::KeychainError(_))
+        ));
+
+        let _ = fs::remove_dir_all(&shm_dir);
         Ok(())
     }
 }
