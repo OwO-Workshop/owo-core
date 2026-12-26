@@ -9148,6 +9148,101 @@ impl ConnectedSessionState {
         })
     }
 
+    /// Performs a single user-initiated `read_dir` probe off-lock when explicit `⌘R` hits a
+    /// `PermissionUnapproved` protected folder, submitting `auth.perm_report` (`granted` or
+    /// `denied`) and syncing the local gate. Never called on background ticks.
+    fn try_cmd_r_tcc_unlock<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+        &mut self,
+        stream: &mut UnixStream,
+        runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
+        active_ui_id: &str,
+        effective_ws_cwd: &str,
+        folder: TccProtectedFolder,
+    ) -> TccGateDecision {
+        let Some((slug, probe_fn)) = runtime.lock().ok().and_then(|g| {
+            folder
+                .permission_slug()
+                .map(|slug| (slug, g.tcc_folder_probe()))
+        }) else {
+            return TccGateDecision::Paused {
+                folder,
+                reason: TccGateBlockReason::PermissionUnapproved,
+            };
+        };
+        let probe_path = Path::new(effective_ws_cwd);
+        let read_res = probe_fn(probe_path);
+        let outcome = if let Ok(mut guard) = runtime.lock() {
+            match read_res {
+                Ok(()) => {
+                    if guard.unlock_tcc_scope(folder) {
+                        guard.tcc_gate.observe_success(probe_path);
+                        guard.trigger_live_refresh();
+                        let mut entries = guard.mux_tcc_report_entries();
+                        entries.retain(|e| e.permission != slug);
+                        entries.push(MuxTccProbeEntry {
+                            permission: slug.to_owned(),
+                            status: "granted".to_owned(),
+                        });
+                        Some((true, entries))
+                    } else {
+                        None
+                    }
+                }
+                Err(err) if is_permission_denied_io_error(&err) => {
+                    guard.tcc_gate.latch_eperm(folder);
+                    guard.record_tcc_scope_paused(
+                        active_ui_id,
+                        probe_path,
+                        folder,
+                        TccGateBlockReason::EpermLatched,
+                    );
+                    guard.notify_host_wake();
+                    let mut entries = guard.mux_tcc_report_entries();
+                    entries.retain(|e| e.permission != slug);
+                    entries.push(MuxTccProbeEntry {
+                        permission: slug.to_owned(),
+                        status: "denied".to_owned(),
+                    });
+                    Some((false, entries))
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some((granted, report_entries)) = outcome {
+            if let Err(err) = send_mux_perm_report(
+                stream,
+                &mut self.next_req_id,
+                &mut self.pending,
+                self.max_frame_bytes,
+                report_entries,
+            ) {
+                eprintln!("owo-mux cmd+r auth.perm_report dispatch failed: {err}");
+            }
+            if granted {
+                self.workspace_tcc_paused_key = None;
+                self.workspace_last = None;
+                self.listed_session = None;
+                return TccGateDecision::Allowed;
+            }
+            self.workspace_tcc_paused_key = Some((
+                active_ui_id.to_owned(),
+                effective_ws_cwd.to_owned(),
+                folder,
+                TccGateBlockReason::EpermLatched,
+            ));
+            return TccGateDecision::Paused {
+                folder,
+                reason: TccGateBlockReason::EpermLatched,
+            };
+        }
+        TccGateDecision::Paused {
+            folder,
+            reason: TccGateBlockReason::PermissionUnapproved,
+        }
+    }
+
     fn dispatch_outbound<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         &mut self,
         stream: &mut UnixStream,
@@ -9818,97 +9913,19 @@ impl ConnectedSessionState {
             } else {
                 TccGateDecision::Allowed
             };
-            // Explicit user Cmd+R (`workspace_refresh`) on a `PermissionUnapproved` protected
-            // folder performs a single user-initiated `read_dir` probe off-lock (same mechanism as
-            // Health -> Unlock Documents Access), reports `auth.perm_report`, syncs the local gate,
-            // and dispatches `auth.workspace_refresh` when granted. Background ticks never probe.
             if is_live_ws && workspace_refresh.is_some() {
                 if let TccGateDecision::Paused {
                     folder,
                     reason: TccGateBlockReason::PermissionUnapproved,
                 } = ws_tcc_decision
                 {
-                    let probe_target = runtime
-                        .lock()
-                        .ok()
-                        .and_then(|g| {
-                            folder
-                                .permission_slug()
-                                .map(|slug| (slug, g.tcc_folder_probe()))
-                        });
-                    if let Some((slug, probe_fn)) = probe_target {
-                        let probe_path = Path::new(effective_ws_cwd);
-                        let read_res = probe_fn(probe_path);
-                        let outcome = if let Ok(mut guard) = runtime.lock() {
-                            match read_res {
-                                Ok(()) => {
-                                    if guard.unlock_tcc_scope(folder) {
-                                        guard.tcc_gate.observe_success(probe_path);
-                                        guard.trigger_live_refresh();
-                                        let mut entries = guard.mux_tcc_report_entries();
-                                        entries.retain(|e| e.permission != slug);
-                                        entries.push(MuxTccProbeEntry {
-                                            permission: slug.to_owned(),
-                                            status: "granted".to_owned(),
-                                        });
-                                        Some((true, entries))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Err(err) if is_permission_denied_io_error(&err) => {
-                                    guard.tcc_gate.latch_eperm(folder);
-                                    guard.record_tcc_scope_paused(
-                                        &active_ui_id,
-                                        probe_path,
-                                        folder,
-                                        TccGateBlockReason::EpermLatched,
-                                    );
-                                    guard.notify_host_wake();
-                                    let mut entries = guard.mux_tcc_report_entries();
-                                    entries.retain(|e| e.permission != slug);
-                                    entries.push(MuxTccProbeEntry {
-                                        permission: slug.to_owned(),
-                                        status: "denied".to_owned(),
-                                    });
-                                    Some((false, entries))
-                                }
-                                Err(_) => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some((granted, report_entries)) = outcome {
-                            if let Err(err) = send_mux_perm_report(
-                                stream,
-                                &mut self.next_req_id,
-                                &mut self.pending,
-                                self.max_frame_bytes,
-                                report_entries,
-                            ) {
-                                eprintln!(
-                                    "owo-mux cmd+r auth.perm_report dispatch failed: {err}"
-                                );
-                            }
-                            if granted {
-                                self.workspace_tcc_paused_key = None;
-                                self.workspace_last = None;
-                                self.listed_session = None;
-                                ws_tcc_decision = TccGateDecision::Allowed;
-                            } else {
-                                ws_tcc_decision = TccGateDecision::Paused {
-                                    folder,
-                                    reason: TccGateBlockReason::EpermLatched,
-                                };
-                                self.workspace_tcc_paused_key = Some((
-                                    active_ui_id.clone(),
-                                    effective_ws_cwd.to_owned(),
-                                    folder,
-                                    TccGateBlockReason::EpermLatched,
-                                ));
-                            }
-                        }
-                    }
+                    ws_tcc_decision = self.try_cmd_r_tcc_unlock(
+                        stream,
+                        runtime,
+                        &active_ui_id,
+                        effective_ws_cwd,
+                        folder,
+                    );
                 }
             }
             if let TccGateDecision::Paused { folder, reason } = ws_tcc_decision {

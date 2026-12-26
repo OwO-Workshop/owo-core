@@ -118,6 +118,9 @@ fn workspace(providers: &[String], executor: &dyn CliProbeExecutor) -> Result<Va
     workspace_in_dir(&cwd, providers, executor)
 }
 
+const MAX_LOCAL_TICKET_BYTES: u64 = 256 * 1024;
+const MAX_LOCAL_TICKETS: usize = 50;
+
 fn is_placeholder_cwd(path: &Path) -> bool {
     path.as_os_str().is_empty() || path == Path::new("/")
 }
@@ -238,6 +241,9 @@ fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> Vec<Value> {
             let state = classify_local_ticket_state(raw_state, &labels);
             let number = parse_ticket_number(&id, next_seq);
             next_seq = next_seq.saturating_add(1);
+            if issues.len() >= MAX_LOCAL_TICKETS {
+                break;
+            }
             issues.push(local_issue_json(
                 id,
                 number,
@@ -279,6 +285,9 @@ fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> Vec<Value> {
             let number = parse_ticket_number(&id, next_seq);
             next_seq = next_seq.saturating_add(1);
             let state = classify_local_ticket_state(raw_state, &[]);
+            if issues.len() >= MAX_LOCAL_TICKETS {
+                break;
+            }
             issues.push(local_issue_json(
                 id,
                 number,
@@ -401,7 +410,7 @@ fn scan_local_tickets_in_dir(
     for &base in &bases {
         let tracker = base.join("docs").join("agents").join("issue-tracker.md");
         match std::fs::symlink_metadata(&tracker) {
-            Ok(meta) if meta.is_file() => {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_LOCAL_TICKET_BYTES => {
                 let content = std::fs::read_to_string(&tracker).map_err(|err| {
                     if owo_ctl::is_permission_denied_io_error(&err) {
                         format!("Operation not permitted: {err}")
@@ -433,13 +442,16 @@ fn scan_local_tickets_in_dir(
                     .flatten()
                     .map(|e| e.path())
                     .filter(|p| {
-                        p.is_file()
-                            && p.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                            && std::fs::symlink_metadata(p).is_ok_and(|m| {
+                                m.is_file() && m.len() <= MAX_LOCAL_TICKET_BYTES
+                            })
                     })
                     .collect();
                 md_paths.sort();
+                md_paths.truncate(MAX_LOCAL_TICKETS);
                 let mut tickets = Vec::with_capacity(md_paths.len());
                 for (idx, path) in md_paths.iter().enumerate() {
                     let seq = u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX);
