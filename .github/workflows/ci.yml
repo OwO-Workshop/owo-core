@@ -43,6 +43,7 @@ jobs:
         id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
+          predicate-quantifier: 'some-with-excludes'
           filters: |
             core:
               - 'crates/**'
@@ -163,6 +164,9 @@ jobs:
 
           echo "Zone B1 static greps passed (Rust, Swift, Java)."
 
+      - name: Schema & workspace component manifest validation
+        run: python3 scripts/validate-schemas.py
+
   rust-core:
     name: Rust Core Workspace (macOS)
     needs: changes
@@ -227,7 +231,7 @@ jobs:
           shared-key: rust-print
 
       - name: Test owo-printd
-        run: cargo test --locked -p owo-printd
+        run: cargo test --locked --all-features -p owo-printd
 
       - name: Clippy owo-printd
         run: cargo clippy --locked -p owo-printd --all-targets --all-features -- -D warnings
@@ -263,7 +267,7 @@ jobs:
           shared-key: rust-osrs
 
       - name: Test owo-osrsd
-        run: cargo test --locked -p owo-osrsd
+        run: cargo test --locked --all-features -p owo-osrsd
 
       - name: Clippy owo-osrsd
         run: cargo clippy --locked -p owo-osrsd --all-targets --all-features -- -D warnings
