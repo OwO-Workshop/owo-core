@@ -19,7 +19,15 @@ RUST_MANIFESTS = {
     "print": ("print_ability_manifest", "cmd"),
     "osrs": ("osrs_ability_manifest", "command_spec"),
 }
-INVENTORY = Path(__file__).resolve().parents[1] / "spec/control-parity/inventory.json"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+INVENTORY = REPO_ROOT / "spec/control-parity/inventory.json"
+MONOREPO_ROOTS = {
+    "speak": "swift/owo-speak",
+    "macros": "swift/owo-macros",
+    "print": "apps/owo-print",
+    "osrs": "apps/owo-osrs",
+}
+EXTERNAL_SERVICES = ("harness",)
 
 
 def _rust_fn_body(text, fn_name):
@@ -108,26 +116,55 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True)
 
 
+def _read_monorepo_source(subdir, rel_path):
+    root_resolved = REPO_ROOT.resolve()
+    parts = (*Path(subdir).parts, *Path(rel_path).parts)
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"invalid monorepo source path: {subdir}/{rel_path}")
+    cur = REPO_ROOT
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlinked monorepo source path: {subdir}/{rel_path}")
+    if not cur.is_file():
+        raise ValueError(f"missing monorepo source: {subdir}/{rel_path}")
+    if cur.resolve() != root_resolved.joinpath(*parts):
+        raise ValueError(f"monorepo source resolves unexpectedly: {subdir}/{rel_path}")
+    return cur.read_text(encoding="utf-8")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for service in SOURCES:
+    parser.add_argument(
+        "--monorepo",
+        action="store_true",
+        help="validate all in-repo monorepo products directly against their workspace paths",
+    )
+    for service in EXTERNAL_SERVICES:
         parser.add_argument("--" + service, type=Path)
     args = parser.parse_args(argv)
-    selected = [
-        (service, path, getattr(args, service))
-        for service, path in SOURCES.items()
+    external_selected = [
+        (service, SOURCES[service], getattr(args, service))
+        for service in EXTERNAL_SERVICES
         if getattr(args, service) is not None
     ]
-    if not selected:
-        parser.error("pass at least one companion repo flag: " + ", ".join("--" + s for s in SOURCES))
-    services = json.loads(INVENTORY.read_text())["services"]
-    failed = False
-    for service, path, repo in selected:
-        snapshot, = (entry for entry in services if entry["service"] == service)
+    if not args.monorepo and not external_selected:
+        flags = ", ".join(["--monorepo", *("--" + s for s in EXTERNAL_SERVICES)])
+        parser.error("pass --monorepo and/or an external companion repo flag: " + flags)
+    services = json.loads(INVENTORY.read_text(encoding="utf-8"))["services"]
+    checks = []
+    if args.monorepo:
+        for service, subdir in MONOREPO_ROOTS.items():
+            checks.append((service, subdir, _read_monorepo_source(subdir, SOURCES[service])))
+    for service, path, repo in external_selected:
         revision = git(repo, "rev-parse", "--verify", "HEAD").strip()
-        actions = declarations(service, git(repo, "show", f"{revision}:{path}"))
-        errors = compare(snapshot, revision, actions)
-        print(f"{service} {revision} {len(actions)} declared-only")
+        checks.append((service, revision, git(repo, "show", f"{revision}:{path}")))
+    failed = False
+    for service, source_ref, text in checks:
+        snapshot, = (entry for entry in services if entry["service"] == service)
+        actions = declarations(service, text)
+        errors = compare(snapshot, source_ref, actions)
+        print(f"{service} {source_ref} {len(actions)} declared-only")
         for error in errors:
             print(f"{service}: {error}", file=sys.stderr)
             failed = True

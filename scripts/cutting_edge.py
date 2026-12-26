@@ -32,13 +32,13 @@ BINARY_APPS = {
 HELPER_APPS = {
     'owo-ptyd': 'OwO Mux.app/Contents/Helpers/OwO Pty.app',
 }
-PRODUCT_REPOS = {
-    'core': 'OwO-Workshop/owo-core.git',
-    'speak': 'OwO-Workshop/owo-speak.git',
-    'macros': 'OwO-Workshop/owo-macros.git',
-    'print': 'OwO-Workshop/owo-print-v2.git',
-    'osrs': 'OwO-Workshop/owo-osrs.git',
-    'frame': 'OwO-Workshop/owo-frame.git',
+MONOREPO_REPO = 'OwO-Workshop/owo-core.git'
+PRODUCT_SUBDIRS = {
+    'print': 'apps/owo-print',
+    'osrs': 'apps/owo-osrs',
+    'speak': 'swift/owo-speak',
+    'macros': 'swift/owo-macros',
+    'frame': 'swift/owo-frame',
 }
 GUI_BINARIES = frozenset(BINARY_APPS.keys())
 BIN_DIR_BINARIES = frozenset({'owo', 'owod'})
@@ -48,6 +48,10 @@ RELEASE_METADATA_FILENAME = 'release.json'
 STAGED_APPS_DIRNAME = '.staged-apps'
 APPS_ARCHIVE_DIRNAME = 'apps-archive'
 PROC_PIDPATHINFO_MAXSIZE = 4096
+class _RetainCandidateError(RuntimeError):
+    """Activation failed with unrestored app archives; retain candidate/apps-archive."""
+
+
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
@@ -133,21 +137,20 @@ def query(*args, cwd=None, timeout=30):
     return result.stdout.strip()
 
 
-def remote(product):
-    repo = PRODUCT_REPOS.get(product, f'OwO-Workshop/owo-{product}.git')
-    return f'https://github.com/{repo}'
+def remote():
+    return f'https://github.com/{MONOREPO_REPO}'
 
 
-def head(product):
-    match = re.fullmatch(r'([a-f0-9]{40})\s+HEAD', query('git', 'ls-remote', remote(product), 'HEAD'))
+def head():
+    match = re.fullmatch(r'([a-f0-9]{40})\s+HEAD', query('git', 'ls-remote', remote(), 'HEAD'))
     if not match:
         raise RuntimeError('invalid default branch response')
     return match[1]
 
 
-def fetch(product, revision, source):
+def fetch(revision, source):
     query('git', 'init', '-q', source)
-    query('git', 'fetch', '--no-tags', '--depth=1', remote(product), revision, cwd=source, timeout=180)
+    query('git', 'fetch', '--no-tags', '--depth=1', remote(), revision, cwd=source, timeout=180)
     query('git', 'checkout', '-q', '--detach', 'FETCH_HEAD', cwd=source)
     if query('git', 'rev-parse', 'HEAD', cwd=source) != revision:
         raise RuntimeError('unexpected checkout')
@@ -419,13 +422,22 @@ def _bundle_script_supports_bundle_version(source):
     return bool(re.search(r'(?m)^\s*(?:[^#\n]*\|)?--bundle-version(?:\)|=|\|)', text))
 
 
-def stage(product, source, destination):
-    """Build inside the disposable checkout and stage canonical layout + .staged-apps/."""
+def _has_system_extension(app_name, *extra_dirs):
+    for container in (*default_app_dirs(), *extra_dirs):
+        if container is not None and (Path(container) / app_name / 'Contents/Library/SystemExtensions').exists():
+            return True
+    return False
+
+
+def stage(products, source, destination):
+    """Build inside the disposable monorepo checkout and stage canonical layout + .staged-apps/."""
+    product_list = [products] if isinstance(products, str) else list(products)
     identity = resolve_identity()
     log_path = _build_log_path(source)
+    shared_cargo_target = str(source / 'target')
 
     def run(*args, cwd=None):
-        env = dict(os.environ, CARGO_TARGET_DIR=str(source / 'target'))
+        env = dict(os.environ, CARGO_TARGET_DIR=shared_cargo_target)
         if identity:
             env['OWO_CODESIGN_IDENTITY'] = identity
         with log_path.open('ab') as log:
@@ -447,26 +459,30 @@ def stage(product, source, destination):
             run('codesign', '--verify', '--deep', '--strict', str(path))
 
     staged_apps_dir = _ensure_safe_dir(destination, (STAGED_APPS_DIRNAME,))
-    app_names = CORE_APPS if product == 'core' else (APPS[product],)
-    for app_name in app_names:
-        # Fail fast before running expensive cargo/swift builds if any canonical or staged copy
-        # holds a macOS SystemExtension (e.g., Speak Camera Extension).
-        for installed_dir in default_app_dirs():
-            if (installed_dir / app_name / 'Contents/Library/SystemExtensions').exists():
+    active_products = []
+    for product in product_list:
+        if product == 'speak' and _has_system_extension(APPS['speak'], destination, staged_apps_dir):
+            print('speak skipped: OwO Speak.app contains SystemExtensions')
+            continue
+        app_names = CORE_APPS if product == 'core' else (APPS[product],)
+        for app_name in app_names:
+            # Fail fast before running expensive cargo/swift builds if any non-Speak app holds a SystemExtension.
+            if _has_system_extension(app_name, destination, staged_apps_dir):
                 raise RuntimeError('development builds cannot replace a system extension')
-        for container in (destination, staged_apps_dir):
-            app = container / app_name
-            if app.exists():
-                if (app / 'Contents/Library/SystemExtensions').exists():
-                    raise RuntimeError('development builds cannot replace a system extension')
-                shutil.rmtree(app)
+            for container in (destination, staged_apps_dir):
+                app = container / app_name
+                if app.exists():
+                    shutil.rmtree(app)
+        active_products.append(product)
 
     bundle_version = f'2.0.0.{int(time.time())}'
+    workspace_cargo_built = False
 
-    if product == 'core':
+    if 'core' in active_products:
         if (source / 'scripts/fetch-libghostty-vt.sh').is_file():
             run('bash', 'scripts/fetch-libghostty-vt.sh')
         run('cargo', 'build', '--workspace', '--locked', '--release', '--bins')
+        workspace_cargo_built = True
         for name in CORE_REQUIRED_BINS:
             if not os.access(source / 'target/release' / name, os.X_OK):
                 raise RuntimeError('missing core executable')
@@ -509,43 +525,49 @@ def stage(product, source, destination):
             '--binary', source / 'target/release/owo-mux', '--out', staged_apps_dir)
         run('bash', 'scripts/package-buddy-app.sh', '--sign', '--bundle-version', bundle_version,
             '--binary', source / 'target/release/owo-buddy-app', '--out', staged_apps_dir)
-        return
 
-    app = staged_apps_dir / APPS[product]
-    binary = PRODUCTS[product]
-    if product in ('print', 'osrs'):
-        run('cargo', 'build', '--locked', '--release', '--bin', binary)
-        rust_bin = source / 'target/release' / binary
-        if not (rust_bin.is_file() and os.access(rust_bin, os.X_OK)):
-            raise RuntimeError(f'missing {product} executable')
-        pkg_cmd = [
-            'bash', 'scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
-            '--binary', rust_bin,
-        ]
-        if product == 'osrs':
-            plugin_dir = source / 'runelite-plugin'
-            run('./gradlew', '--no-daemon', 'jar', cwd=plugin_dir)
-            plugin_jar = plugin_dir / 'build/libs/owo-osrs-bridge.jar'
-            if not plugin_jar.is_file() or plugin_jar.is_symlink():
-                raise RuntimeError('missing osrs plugin jar')
-            pkg_cmd.extend(['--plugin-jar', plugin_jar])
-        pkg_cmd.extend(['--out', staged_apps_dir])
-        run(*pkg_cmd)
-    else:
-        targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
-        for name in targets:
-            run('swift', 'build', '-c', 'release', '--product', name)
-        bundle_cmd = ['bash', 'scripts/bundle-app.sh']
-        if _bundle_script_supports_bundle_version(source):
-            bundle_cmd.extend(['--bundle-version', bundle_version])
-        bundle_cmd.extend(source / '.build/release' / name for name in targets)
-        bundle_cmd.append(staged_apps_dir)
-        run(*bundle_cmd)
-    # Companion packaging scripts sign with Hardened Runtime, unified Dev<->Prod DR, and
-    # entitlements; never re-sign and strip them. Verify with `-v` so DRs are checked too.
-    run('codesign', '--verify', '--deep', '--strict', '-v', '--', app)
-    (destination / binary).unlink(missing_ok=True)
-    (destination / 'libexec' / binary).unlink(missing_ok=True)
+    for product in active_products:
+        if product == 'core':
+            continue
+        app = staged_apps_dir / APPS[product]
+        binary = PRODUCTS[product]
+        subdir = PRODUCT_SUBDIRS[product]
+        if product in ('print', 'osrs'):
+            if not workspace_cargo_built:
+                run('cargo', 'build', '--locked', '--release', '--bin', binary)
+            rust_bin = source / 'target/release' / binary
+            if not (rust_bin.is_file() and os.access(rust_bin, os.X_OK)):
+                raise RuntimeError(f'missing {product} executable')
+            pkg_cmd = [
+                'bash', f'{subdir}/scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
+                '--binary', rust_bin,
+            ]
+            if product == 'osrs':
+                plugin_dir = source / subdir / 'runelite-plugin'
+                run('./gradlew', '--no-daemon', 'jar', cwd=plugin_dir)
+                plugin_jar = plugin_dir / 'build/libs/owo-osrs-bridge.jar'
+                if not plugin_jar.is_file() or plugin_jar.is_symlink():
+                    raise RuntimeError('missing osrs plugin jar')
+                pkg_cmd.extend(['--plugin-jar', plugin_jar])
+            pkg_cmd.extend(['--out', staged_apps_dir])
+            run(*pkg_cmd)
+        else:
+            pkg_dir = source / subdir
+            targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
+            for name in targets:
+                run('swift', 'build', '-c', 'release', '--product', name, cwd=pkg_dir)
+            bundle_cmd = ['bash', 'scripts/bundle-app.sh']
+            if _bundle_script_supports_bundle_version(pkg_dir):
+                bundle_cmd.extend(['--bundle-version', bundle_version])
+            bundle_cmd.extend(pkg_dir / '.build/release' / name for name in targets)
+            bundle_cmd.append(staged_apps_dir)
+            run(*bundle_cmd, cwd=pkg_dir)
+        # Companion packaging scripts sign with Hardened Runtime, unified Dev<->Prod DR, and
+        # entitlements; never re-sign and strip them. Verify with `-v` so DRs are checked too.
+        run('codesign', '--verify', '--deep', '--strict', '-v', '--', app)
+        (destination / binary).unlink(missing_ok=True)
+        (destination / 'libexec' / binary).unlink(missing_ok=True)
+    return active_products
 
 
 CORE_SERVICES = {
@@ -903,28 +925,35 @@ def restore_archived_apps(release, swapped_apps):
     if not swapped_apps:
         return
     owo = owo_bin_path(release)
+    first_error = None
     for app_name, info in reversed(list(swapped_apps.items())):
         if not isinstance(info, dict):
             continue
-        canonical_raw = info.get('canonical_path')
-        archive_raw = info.get('archive_path')
-        if archive_raw and canonical_raw:
-            archive_path = Path(archive_raw)
-            if archive_path.is_dir():
-                apps_dir = Path(canonical_raw).parent
-                # Pass archive_path directly with --name (swap_app_bundle validates --name, not source suffix).
-                query(
-                    str(owo), 'activate', '--swap-app', str(archive_path),
-                    '--name', app_name,
-                    '--apps-dir', str(apps_dir),
-                    '--no-dr-check',
-                    '--lock-held',
-                    timeout=60,
-                )
-        elif info.get('swapped_existing') is False and canonical_raw:
-            canonical_path = Path(canonical_raw)
-            if canonical_path.is_dir() and not canonical_path.is_symlink():
-                shutil.rmtree(canonical_path, ignore_errors=True)
+        try:
+            canonical_raw = info.get('canonical_path')
+            archive_raw = info.get('archive_path')
+            if archive_raw and canonical_raw:
+                archive_path = Path(archive_raw)
+                if archive_path.is_dir():
+                    apps_dir = Path(canonical_raw).parent
+                    # Pass archive_path directly with --name (swap_app_bundle validates --name, not source suffix).
+                    query(
+                        str(owo), 'activate', '--swap-app', str(archive_path),
+                        '--name', app_name,
+                        '--apps-dir', str(apps_dir),
+                        '--no-dr-check',
+                        '--lock-held',
+                        timeout=60,
+                    )
+            elif info.get('swapped_existing') is False and canonical_raw:
+                canonical_path = Path(canonical_raw)
+                if canonical_path.is_dir() and not canonical_path.is_symlink():
+                    shutil.rmtree(canonical_path, ignore_errors=True)
+        except ERRORS as err:
+            if first_error is None:
+                first_error = err
+    if first_error is not None:
+        raise first_error
 
 
 def _resolve_target_exe(new, binary, relative, swapped_apps=None):
@@ -966,36 +995,42 @@ def _check_launchd_program_exists_in_new(stdout, releases_root, new_release, bin
                     raise RuntimeError(f'legacy LaunchAgent path for {binary}; run owo daemon install')
 
 
-def restart(product, old, new, swapped_apps=None):
-    services = dict(CORE_SERVICES) if product == 'core' else {PRODUCTS[product]: product}
+def restart(products, old, new, swapped_apps=None):
+    product_list = [products] if isinstance(products, str) else list(products)
+    services = {}
+    if 'core' in product_list:
+        services.update(CORE_SERVICES)
+    for product in product_list:
+        if product != 'core':
+            services[PRODUCTS[product]] = product
     active = running(old.parent, services)
     required = {services[name] for name in active if services[name]}
-    if product == 'core' and 'owod' not in active:
+    if 'core' in product_list and 'owod' not in active:
         raise RuntimeError('hub is outside the managed release')
     online = set()
-    if product == 'core':
+    if 'core' in product_list:
         online = {s['service_id'] for s in control(old, '--discover')['services']}
-    if (product == 'speak' and active) or 'speak' in online:
+    if ('speak' in product_list and 'owo-speak' in active) or 'speak' in online:
         status = control(old, 'speak', 'status')
         if status.get('state') not in ('idle', 'error') or status.get('active_meeting_id'):
             raise RuntimeError('Speak is busy')
-    if (product == 'macros' and active) or 'macros' in online:
+    if ('macros' in product_list and 'owo-macrosd' in active) or 'macros' in online:
         if control(old, 'macros', 'status').get('capturing') is not False:
             raise RuntimeError('Macros is capturing')
-    if (product == 'print' and active) or 'print' in online:
+    if ('print' in product_list and 'owo-printd' in active) or 'print' in online:
         printers = control(old, 'print', 'list_printers').get('printers')
         if not isinstance(printers, list) or any(
             not isinstance(p, dict) or p.get('state') not in ('idle', 'finish', 'failed', 'offline')
             for p in printers
         ):
             raise RuntimeError('Print is busy')
-    if (product == 'osrs' and active) or 'osrs' in online:
+    if ('osrs' in product_list and 'owo-osrsd' in active) or 'osrs' in online:
         status = control(old, 'osrs', 'status')
         if status.get('running') is not False or status.get('state') not in ('stopped', 'error'):
             raise RuntimeError('OSRS is busy')
 
     # Auto-restart owo-ptyd only when strictly 0 live PTY sessions exist.
-    if product == 'core' and 'ptyd' in online and _ptyd_has_zero_live_sessions(old):
+    if 'core' in product_list and 'ptyd' in online and _ptyd_has_zero_live_sessions(old):
         ptyd_active = running(old.parent, {'owo-ptyd': 'ptyd'})
         if 'owo-ptyd' in ptyd_active:
             services['owo-ptyd'] = 'ptyd'
@@ -1079,8 +1114,9 @@ def restart(product, old, new, swapped_apps=None):
             if 'owod' not in managed:
                 _, _, relative, flags = active['owod']
                 started.append(start(_resolve_target_exe(new, 'owod', relative, swapped_apps), flags))
-            ready(new, online & {'ptyd', 'speak', 'macros', 'print', 'osrs', 'frame'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
-                  previous_hub_identity=pre_hub_identity)
+            restarting_services = {services[b] for b in active if b != 'owod' and services.get(b)}
+            preserved_online = (online & {'ptyd', 'speak', 'macros', 'print', 'osrs', 'frame'}) - restarting_services
+            ready(new, preserved_online, previous_hub_identity=pre_hub_identity)
 
         # Start non-GUI daemons before GUI apps so buddy is registered before OwO Buddy.app opens.
         non_gui = [b for b in services if b != 'owod' and b not in GUI_BINARIES]
@@ -1108,27 +1144,31 @@ def restart(product, old, new, swapped_apps=None):
             ready(new, required)
             if any(proc.poll() is not None for proc in started):
                 raise RuntimeError('updated service exited')
-    except ERRORS:
+    except ERRORS as error:
         if switched:
             switch(current, old)
         for child in reversed(started):
-            if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=10)
+            try:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=10)
+            except ERRORS:
+                pass
         # Restore archived `.app` bundles STRICTLY BEFORE relaunching previous GUI apps.
+        restore_failed = False
         if swapped_this_pass:
             try:
                 restore_archived_apps(new, swapped_this_pass)
             except ERRORS:
-                pass
+                restore_failed = True
         if 'owod' in kicked:
             query('launchctl', 'kickstart', '-k', managed['owod'])
         if 'owod' in stopped:
             _, exe, _, flags = active['owod']
             start(exe, flags)
-        for binary in services:
-            if binary == 'owod':
-                continue
+        non_gui_rb = [b for b in services if b != 'owod' and b not in GUI_BINARIES]
+        gui_apps_rb = [b for b in services if b in GUI_BINARIES]
+        for binary in (*non_gui_rb, *gui_apps_rb):
             if binary in kicked:
                 query('launchctl', 'kickstart', '-k', managed[binary])
             elif binary in stopped:
@@ -1136,6 +1176,8 @@ def restart(product, old, new, swapped_apps=None):
                 start(exe, flags)
         if stopped or kicked:
             ready(old, required)
+        if restore_failed:
+            raise _RetainCandidateError(f'{error} (archived app restore incomplete)') from error
         raise
 
 
@@ -1305,75 +1347,100 @@ def _product_installed(release_dir, product, binary):
 
 def update(root):
     current = root / 'current'
-    ok = True
+    old = current.resolve(strict=True)
+    if not current.is_symlink() or old.parent != root or not owod_bin_path(old).is_file():
+        raise RuntimeError('expected a managed development release')
+
+    installed = []
     for product, binary in PRODUCTS.items():
-        old = current.resolve(strict=True)
-        if not current.is_symlink() or old.parent != root or not owod_bin_path(old).is_file():
-            raise RuntimeError('expected a managed development release')
-        if not _product_installed(old, product, binary):
+        if _product_installed(old, product, binary):
+            installed.append(product)
+        else:
             print(product, 'not installed')
+
+    updatable = []
+    for product in installed:
+        if product == 'speak' and _has_system_extension(APPS['speak'], old):
+            print('speak skipped: OwO Speak.app contains SystemExtensions')
             continue
-        phase = 'checking GitHub'
-        candidate = None
-        try:
-            revision = head(product)
-            commits = _installed_commits_from_release(old)
-            marker = f'.cutting-edge-{product}'
-            if commits.get(product) == revision:
-                if product == 'core':
-                    phase = 'completing deferred owo-ptyd restart'
-                    if _maybe_finish_deferred_ptyd_restart(root, old):
-                        print('core', 'restarted deferred owo-ptyd', revision[:12])
+        updatable.append(product)
+
+    ok = True
+    phase = 'checking GitHub'
+    candidate = None
+    try:
+        revision = head()
+        commits = _installed_commits_from_release(old)
+        old_meta = read_release_metadata(old)
+        needs_upgrade = old_meta is None or any(commits.get(p) != revision for p in updatable)
+        if not needs_upgrade:
+            phase = 'completing deferred owo-ptyd restart'
+            if _maybe_finish_deferred_ptyd_restart(root, old):
+                print('core', 'restarted deferred owo-ptyd', revision[:12])
+            for product in updatable:
                 print(product, 'unchanged', revision[:12])
-                continue
+        else:
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 source = Path(tmp) / 'source'
                 phase = 'fetching revision'
-                fetch(product, revision, source)
+                fetch(revision, source)
                 phase = 'building and signing'
                 rel_id = next_chronological_release_id(root, revision)
                 candidate = root / rel_id
                 candidate.mkdir(mode=0o700)
-                shutil.copytree(old, candidate, symlinks=True, dirs_exist_ok=True,
-                                ignore=shutil.ignore_patterns(APPS_ARCHIVE_DIRNAME, STAGED_APPS_DIRNAME))
-                stage(product, source, candidate)
-                (candidate / marker).unlink(missing_ok=True)
+                shutil.copytree(
+                    old, candidate, symlinks=True, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(APPS_ARCHIVE_DIRNAME, STAGED_APPS_DIRNAME),
+                )
+                staged_products = stage(updatable, source, candidate)
+                for product in PRODUCTS:
+                    (candidate / f'.cutting-edge-{product}').unlink(missing_ok=True)
 
-            next_commits = dict(commits)
-            next_commits[product] = revision
-            old_meta = read_release_metadata(old) or {}
+            prior_commits = {p: commits[p] for p in installed if p in commits}
+            next_commits = dict(prior_commits)
+            for product in staged_products:
+                next_commits[product] = revision
+            # Write prior commits pre-activation; commit `next_commits` only after activation + pack sync succeed.
             write_release_metadata(candidate, {
                 'schema_version': 1,
                 'release_id': candidate.name,
                 'created_unix_ms': int(time.time() * 1000),
                 'source': 'cutting-edge',
                 'previous_release_id': old.name,
-                'commits': next_commits,
-                'apps': dict(old_meta.get('apps') or {}),
+                'commits': prior_commits,
+                'apps': dict((old_meta or {}).get('apps') or {}),
             })
 
             phase = 'activating'
-            restart(product, old, candidate)
-            if product == 'core' and root.name == 'releases' and root.parent.name == 'global':
+            restart(staged_products, old, candidate)
+            if 'core' in staged_products and root.name == 'releases' and root.parent.name == 'global':
                 phase = 'syncing runtime packs'
                 sync_live_packs(candidate, root.parent.parent)
             phase = 'recording verified revision'
-            (candidate / marker).write_text(revision + '\n', encoding='utf-8')
-            print(product, 'updated', revision[:12])
-        except ERRORS as error:
-            ok = False
-            if candidate and candidate != current.resolve():
-                can_remove = phase != 'activating'
-                if not can_remove:
-                    try:
-                        can_remove = not _release_has_live_process(candidate)
-                    except ERRORS:
-                        can_remove = False
-                if can_remove:
-                    shutil.rmtree(candidate, ignore_errors=True)
-            # Never send compiler output, git messages or environment values to Control.
-            reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
-            print(product, 'failed', phase, reason)
+            final_meta = read_release_metadata(candidate) or {}
+            final_meta['commits'] = next_commits
+            write_release_metadata(candidate, final_meta)
+            for product in installed:
+                if product in next_commits:
+                    (candidate / f'.cutting-edge-{product}').write_text(
+                        next_commits[product] + '\n', encoding='utf-8'
+                    )
+            for product in staged_products:
+                print(product, 'updated', revision[:12])
+    except ERRORS as error:
+        ok = False
+        if candidate and candidate != current.resolve() and not isinstance(error, _RetainCandidateError):
+            can_remove = phase != 'activating'
+            if not can_remove:
+                try:
+                    can_remove = not _release_has_live_process(candidate)
+                except ERRORS:
+                    can_remove = False
+            if can_remove:
+                shutil.rmtree(candidate, ignore_errors=True)
+        # Never send compiler output, git messages or environment values to Control.
+        reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        print('update', 'failed', phase, reason)
     try:
         prune(root)
     except ERRORS:
