@@ -144,12 +144,12 @@ public extension OwoSpeakRPCTransport {
 /// `events.subscribe`, `service.call`, and `WireCodec` framing directly to `OwoCtlSwift`.
 public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTransport, @unchecked Sendable {
     private let ioLock = NSLock()
-    private let shutdownLock = NSLock()
-    private var unixShutdownFD: Int32
     private let client: OwoCtlClient<Transport>
     private let rawTransport: Transport
     private var bufferedFrames: [WireFrame] = []
     private var isClosed = false
+    private var onPoisoned: (@Sendable () -> Void)?
+    private var didNotifyPoisoned = false
     private let closeWakePipe: WakePipe?
 
     public init(
@@ -159,7 +159,6 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         reverifyPeer: OwoCtlClient<Transport>.PeerReverifyHandler? = nil
     ) {
         self.rawTransport = transport
-        self.unixShutdownFD = (transport as? UnixSocketStream)?.fd ?? -1
         self.client = OwoCtlClient(
             transport: transport,
             peer: peer,
@@ -172,14 +171,12 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
     public init(client: OwoCtlClient<Transport>, transport: Transport) {
         self.client = client
         self.rawTransport = transport
-        self.unixShutdownFD = (transport as? UnixSocketStream)?.fd ?? -1
         self.closeWakePipe = Self.makeCloseWakePipeIfUnix()
     }
 
     fileprivate init(client: OwoCtlClient<Transport>, transport: Transport, closeWakePipe: WakePipe?) {
         self.client = client
         self.rawTransport = transport
-        self.unixShutdownFD = (transport as? UnixSocketStream)?.fd ?? -1
         self.closeWakePipe = closeWakePipe
     }
 
@@ -209,66 +206,92 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         ioLock.withLock { client.negotiatedFeatures }
     }
 
+    public var isPoisoned: Bool {
+        ioLock.withLock { client.isPoisoned }
+    }
+
+    public var abandonedRequestCount: Int {
+        ioLock.withLock { client.abandonedRequestCount }
+    }
+
+    /// Registers a one-shot callback invoked outside `ioLock` when the underlying transport
+    /// poisons/closes due to a fatal framing, response-ID correlation, or I/O failure.
+    public func setOnPoisoned(_ handler: (@Sendable () -> Void)?) {
+        let fireImmediately: Bool = ioLock.withLock {
+            if client.isPoisoned {
+                guard !didNotifyPoisoned, handler != nil else {
+                    onPoisoned = nil
+                    return false
+                }
+                didNotifyPoisoned = true
+                onPoisoned = nil
+                return true
+            }
+            onPoisoned = handler
+            return false
+        }
+        if fireImmediately {
+            handler?()
+        }
+    }
+
+    private func runLocked<T>(_ body: () throws -> T) throws -> T {
+        var poisonedHandler: (@Sendable () -> Void)?
+        let result: Result<T, Error> = ioLock.withLock {
+            defer {
+                let pending = client.drainPendingIncoming()
+                if !pending.isEmpty {
+                    bufferedFrames.append(contentsOf: pending)
+                }
+                if client.isPoisoned {
+                    isClosed = true
+                    closeWakePipe?.signal()
+                    if !didNotifyPoisoned {
+                        didNotifyPoisoned = true
+                        poisonedHandler = onPoisoned
+                        onPoisoned = nil
+                    }
+                }
+            }
+            return Result { try body() }
+        }
+        poisonedHandler?()
+        return try result.get()
+    }
+
     public func handshake(_ params: HelloParams = .speakDefault()) throws -> HelloResult {
-        try ioLock.withLock {
+        try runLocked {
             try client.handshake(params)
         }
     }
 
     public func register(_ params: RegisterParams) throws -> RegisterResult {
-        try ioLock.withLock {
+        try runLocked {
             try client.register(params)
         }
     }
 
     @discardableResult
     public func subscribeEvents(_ params: EventSubscribeParams) throws -> EventSubscribeResult {
-        try ioLock.withLock {
+        try runLocked {
             try client.subscribeEvents(params)
         }
     }
 
     public func callService(_ params: ServiceCallParams) throws -> [String: JSONValue] {
-        try ioLock.withLock {
+        try runLocked {
             try client.callService(params)
         }
     }
 
     public func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
-        try ioLock.withLock {
-            let reqId = client.allocateRequestId()
-            try client.sendEnvelope(.req(id: reqId, method: method, params: params))
-            // Drain any previously buffered frames from OwoCtlClient into our FIFO before reading.
-            let pre = client.drainPendingIncoming()
-            if !pre.isEmpty {
-                bufferedFrames.append(contentsOf: pre)
-            }
-            var skipped = 0
-            while skipped < 64 {
-                let incoming = try client.nextWireFrame()
-                switch incoming {
-                case .control(.resOk(let id, let result)) where id == reqId:
-                    return result
-                case .control(.resErr(let id, let errorObj)) where id == reqId:
-                    throw OwoCtlError.remoteError(errorObj)
-                case .control(.ping(let tsMs)):
-                    try client.sendEnvelope(.pong(tsMs: tsMs))
-                    skipped += 1
-                case .control(.pong):
-                    skipped += 1
-                case .control(.notify), .control(.req), .inband:
-                    bufferedFrames.append(incoming)
-                    skipped += 1
-                case .control(.resOk(let id, _)), .control(.resErr(let id, _)):
-                    throw OwoCtlError.invalidFrame("mismatched response id \(id) (expected \(reqId))")
-                }
-            }
-            throw OwoCtlError.invalidFrame("exceeded interleaved frame limit awaiting '\(method)'")
+        try runLocked {
+            try client.sendRequest(method: method, params: params)
         }
     }
 
     public func sendEnvelope(_ envelope: WireEnvelope) throws {
-        try ioLock.withLock {
+        try runLocked {
             try client.sendEnvelope(envelope)
         }
     }
@@ -308,7 +331,7 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
             }
         }
 
-        return try ioLock.withLock {
+        return try runLocked {
             if isClosed {
                 throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
             }
@@ -355,20 +378,17 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
 
     public func close() {
         // Wake any thread blocked inside `ioLock` (e.g. an in-flight outbound RPC) before taking `ioLock`.
-        let fdToShutdown: Int32 = shutdownLock.withLock {
-            let current = unixShutdownFD
-            unixShutdownFD = -1
-            return current
-        }
-        if fdToShutdown >= 0 {
-            _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        if let unix = rawTransport as? UnixSocketStream {
+            unix.shutdown()
         }
         ioLock.withLock {
             isClosed = true
+            onPoisoned = nil
+            didNotifyPoisoned = true
             // Signal without closing so any in-flight `pollSocketOrWake` wakes with POLLIN without FD reuse; `WakePipe.deinit` closes FDs.
             closeWakePipe?.signal()
-            if let unix = rawTransport as? UnixSocketStream, unix.fd >= 0 {
-                _ = Darwin.shutdown(unix.fd, SHUT_RDWR)
+            if let unix = rawTransport as? UnixSocketStream {
+                unix.shutdown()
             }
             client.close()
         }

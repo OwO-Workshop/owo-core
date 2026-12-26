@@ -229,6 +229,9 @@ public enum SpeakHardwareOledRenderer {
 /// `StandaloneHardwareOverlayBroker` for the local lease while STILL publishing `speak.audio_mute` to `owod` StateTable.
 /// Explicit denials from an online `owo-hw-broker` (`CONFLICT`, `POLICY_DENIED`, `FORBIDDEN`, etc.) remain fail-closed.
 public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
+    /// Explicit per-call `owod` RPC timeout for `hw.*` actions, kept strictly below outbound socket `SO_RCVTIMEO`.
+    public static let hardwareRPCTimeoutMs: UInt64 = 3_000
+
     private let lock = NSLock()
     private let transport: any OwoSpeakRPCTransport
     private let stateTransport: any OwoSpeakRPCTransport
@@ -301,6 +304,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             serviceId: "hw",
             action: "lease_acquire",
             arguments: args,
+            timeoutMs: Self.hardwareRPCTimeoutMs,
             callStack: context?.callStack ?? [],
             deadlineUnixMs: context?.deadlineUnixMs
         )
@@ -353,6 +357,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
                 "ttl_ms": JSONValue.fromUInt64(config.ttlMs),
                 "audio_policy": .string(config.audioPolicy),
             ],
+            timeoutMs: Self.hardwareRPCTimeoutMs,
             callStack: context?.callStack ?? [],
             deadlineUnixMs: context?.deadlineUnixMs
         )
@@ -448,7 +453,8 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             arguments: [
                 "lease_id": .string(leaseId),
                 "owner_id": .string(owner),
-            ]
+            ],
+            timeoutMs: Self.hardwareRPCTimeoutMs
         )
         _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
     }
@@ -463,7 +469,8 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             arguments: [
                 "lease_id": .string(leaseId),
                 "commands": .array(commands.map { .object($0) }),
-            ]
+            ],
+            timeoutMs: Self.hardwareRPCTimeoutMs
         )
         _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
     }

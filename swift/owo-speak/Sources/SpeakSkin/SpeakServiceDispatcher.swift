@@ -1365,6 +1365,9 @@ public final class SpeakDaemonStack: @unchecked Sendable {
 /// Defaults `--window` to live on-device audio (`AVAudioEngineCaptureSource` + `AppleOnDeviceASREngine`) unless
 /// `--fixture-audio` or `--xpc-asr` is passed, while keeping `--headless` deterministic on fixture audio + XPC.
 public enum SpeakDaemonBootstrap {
+    /// Outbound socket timeout strictly above all `owod` RPC timeouts (`auth.perm_report`: 2s, `hw.*`: 3s).
+    public static let outboundSocketTimeoutMs: UInt64 = 10_000
+
     fileprivate struct ConnectedSessions {
         let inbound: OwoSpeakCtlSession<UnixSocketStream>
         let outbound: OwoSpeakCtlSession<UnixSocketStream>
@@ -1442,7 +1445,10 @@ public enum SpeakDaemonBootstrap {
 
             // Dedicated role=client outbound write socket keeps `hw.*`, `config.get`, and `config.set`
             // (including global `display.biome` and `speak.*`) strictly off the inbound serve loop.
-            let outbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: socketPath)
+            let outbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(
+                path: socketPath,
+                timeoutMs: Self.outboundSocketTimeoutMs
+            )
             do {
                 let outboundIdentity = ClientIdentity(
                     serviceId: nil,
@@ -1454,6 +1460,10 @@ public enum SpeakDaemonBootstrap {
             } catch {
                 outbound.close()
                 throw error
+            }
+            // Close inbound when outbound poisons/closes so `runOwodReconnectLoop` heals both sessions.
+            outbound.setOnPoisoned { [weak inbound] in
+                inbound?.close()
             }
 
             return ConnectedSessions(
