@@ -274,11 +274,15 @@ public func ensureSocketDir(_ dir: String) throws {
 
 /// Hardened Darwin `AF_UNIX` stream transport with `FD_CLOEXEC`, `SO_NOSIGPIPE`, and `LOCAL_PEERTOKEN`.
 public final class UnixSocketStream: OwoCtlTransport {
-    public private(set) var fd: Int32
+    private let fdLock = NSLock()
+    private var _fd: Int32
+    public var fd: Int32 {
+        fdLock.withLock { _fd }
+    }
     public let peer: VerifiedPeer
 
     init(fd: Int32, peer: VerifiedPeer) {
-        self.fd = fd
+        self._fd = fd
         self.peer = peer
     }
 
@@ -336,10 +340,11 @@ public final class UnixSocketStream: OwoCtlTransport {
 
     /// Re-verifies `LOCAL_PEERTOKEN` on the connected socket (used after cold `launchd` handoff).
     public func reverifyPeer(policy: PeerAuthPolicy = .clientDefault) throws -> VerifiedPeer {
-        guard fd >= 0 else {
+        let currentFd = fd
+        guard currentFd >= 0 else {
             throw OwoCtlError.ioError(context: "reverifyPeer", code: EBADF, message: "socket is closed")
         }
-        return try PeerAuthenticator.verifyClientPeer(fd: fd, policy: policy)
+        return try PeerAuthenticator.verifyClientPeer(fd: currentFd, policy: policy)
     }
 
     public func readExact(count: Int) throws -> Data {
@@ -347,7 +352,8 @@ public final class UnixSocketStream: OwoCtlTransport {
             throw OwoCtlError.invalidParams("readExact count must be >= 0, got \(count)")
         }
         if count == 0 { return Data() }
-        guard fd >= 0 else {
+        let currentFd = fd
+        guard currentFd >= 0 else {
             throw OwoCtlError.ioError(context: "readExact", code: EBADF, message: "socket is closed")
         }
         var buffer = Data(count: count)
@@ -355,11 +361,12 @@ public final class UnixSocketStream: OwoCtlTransport {
         while filled < count {
             let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
                 guard let base = rawBuf.baseAddress else { return -1 }
-                return Darwin.read(fd, base.advanced(by: filled), count - filled)
+                return Darwin.read(currentFd, base.advanced(by: filled), count - filled)
             }
             if n > 0 {
                 filled += n
             } else if n == 0 {
+                close()
                 throw OwoCtlError.invalidFrame(
                     "unexpected EOF while reading socket (\(filled)/\(count) bytes)"
                 )
@@ -367,8 +374,15 @@ public final class UnixSocketStream: OwoCtlTransport {
                 let code = errno
                 if code == EINTR { continue }
                 if code == EAGAIN || code == EWOULDBLOCK {
-                    throw OwoCtlError.timeout("timed out reading from Unix socket")
+                    if filled == 0 {
+                        throw OwoCtlError.timeout("timed out reading from Unix socket")
+                    }
+                    close()
+                    throw OwoCtlError.invalidFrame(
+                        "mid-frame timeout while reading socket (\(filled)/\(count) bytes)"
+                    )
                 }
+                close()
                 throw OwoCtlError.ioError(
                     context: "read",
                     code: code,
@@ -381,7 +395,8 @@ public final class UnixSocketStream: OwoCtlTransport {
 
     public func writeAll(_ data: Data) throws {
         if data.isEmpty { return }
-        guard fd >= 0 else {
+        let currentFd = fd
+        guard currentFd >= 0 else {
             throw OwoCtlError.ioError(context: "writeAll", code: EBADF, message: "socket is closed")
         }
         var written = 0
@@ -389,18 +404,26 @@ public final class UnixSocketStream: OwoCtlTransport {
         while written < total {
             let n = data.withUnsafeBytes { rawBuf -> Int in
                 guard let base = rawBuf.baseAddress else { return -1 }
-                return Darwin.write(fd, base.advanced(by: written), total - written)
+                return Darwin.write(currentFd, base.advanced(by: written), total - written)
             }
             if n > 0 {
                 written += n
             } else if n == 0 {
+                close()
                 throw OwoCtlError.ioError(context: "write", code: EPIPE, message: "zero-byte write on Unix socket")
             } else {
                 let code = errno
                 if code == EINTR { continue }
                 if code == EAGAIN || code == EWOULDBLOCK {
-                    throw OwoCtlError.timeout("timed out writing to Unix socket")
+                    if written == 0 {
+                        throw OwoCtlError.timeout("timed out writing to Unix socket")
+                    }
+                    close()
+                    throw OwoCtlError.invalidFrame(
+                        "mid-frame timeout while writing socket (\(written)/\(total) bytes)"
+                    )
                 }
+                close()
                 throw OwoCtlError.ioError(
                     context: "write",
                     code: code,
@@ -414,10 +437,11 @@ public final class UnixSocketStream: OwoCtlTransport {
         guard timeoutMs >= 0 else {
             throw OwoCtlError.invalidParams("pollReadable timeoutMs must be >= 0, got \(timeoutMs)")
         }
-        guard fd >= 0 else {
+        let currentFd = fd
+        guard currentFd >= 0 else {
             throw OwoCtlError.ioError(context: "pollReadable", code: EBADF, message: "socket is closed")
         }
-        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var pfd = pollfd(fd: currentFd, events: Int16(POLLIN), revents: 0)
         while true {
             let rc = Darwin.poll(&pfd, 1, timeoutMs)
             if rc > 0 {
@@ -443,10 +467,23 @@ public final class UnixSocketStream: OwoCtlTransport {
         }
     }
 
+    /// Shuts down read/write halves under `fdLock` so blocked readers wake safely without racing `close()` FD reuse.
+    public func shutdown() {
+        fdLock.withLock {
+            if _fd >= 0 {
+                _ = Darwin.shutdown(_fd, SHUT_RDWR)
+            }
+        }
+    }
+
     public func close() {
-        if fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
+        let toClose: Int32 = fdLock.withLock {
+            let current = _fd
+            _fd = -1
+            return current
+        }
+        if toClose >= 0 {
+            Darwin.close(toClose)
         }
     }
 }

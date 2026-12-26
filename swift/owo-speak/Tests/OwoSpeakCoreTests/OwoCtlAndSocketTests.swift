@@ -1256,6 +1256,260 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertThrowsError(try session3.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: closedWakePipe))
     }
 
+    func testSpeakSessionCleanTimeoutLateRepliesUnknownMismatchMidFrameTimeoutAndInterleavedRecovery() throws {
+        let daemonUID = Darwin.geteuid()
+        let daemonToken = try AuditToken(words: [0, daemonUID, Darwin.getegid(), 0, 0, 4242, 0, 9])
+        let daemonPeer = VerifiedPeer(
+            euid: daemonUID,
+            egid: Darwin.getegid(),
+            pid: 4242,
+            pidversion: 9,
+            auditToken: daemonToken
+        )
+
+        func makeHelloOkFrame(id: UInt64) throws -> Data {
+            try WireCodec.encodeEnvelope(.resOk(id: id, result: [
+                "protocol": .string("owo-ctl"),
+                "negotiated_protocol_version": .string("2.0.0"),
+                "server_protocol_version": .string("2.0.0"),
+                "server_min_protocol_version": .string("2.0.0"),
+                "daemon_version": .string("2.0.0"),
+                "session_id": .string("ses_0123456789abcdef"),
+                "max_frame_bytes": .int(262_144),
+                "ping_interval_ms": .int(0),
+                "idle_timeout_ms": .int(45_000),
+                "capabilities": .array([.string("commands"), .string("state")]),
+                "snapshot": .object(["theme_preset": .string("owo_brass"), "config_rev": .int(1)]),
+                "features": .array([]),
+                "hub_epoch": .int(1),
+            ]))
+        }
+
+        // 1. Clean frame-boundary timeout on callService (id=3), followed by late resOk(3) + resOk(5) on sendRequest.
+        // Proves callService and sendRequest share one abandonedRequestIds set (exact #570 auth.perm_report -> hw.lease_acquire sequence).
+        let scripted = ScriptedCtlTransport(actions: [
+            .frame(try makeHelloOkFrame(id: 1)),
+            .headerTimeout,
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["late": .bool(true)]))),
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 5, result: ["lease_id": .string("lease_t3_000001")]))),
+            // Next: clean timeout on sendRequest (id=7), followed by late resErr(7) + resOk(9).
+            .headerTimeout,
+            .frame(try WireCodec.encodeEnvelope(.resErr(
+                id: 7,
+                error: ErrorObject(code: .timeout, message: "late timeout error", retryable: true)
+            ))),
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 9, result: ["recovered": .bool(true)]))),
+        ])
+        let session = OwoSpeakCtlSession(transport: scripted, peer: daemonPeer)
+        _ = try session.handshake(.speakDefault())
+
+        XCTAssertThrowsError(try session.callService(ServiceCallParams(serviceId: "auth", action: "perm_report", timeoutMs: 2_000))) { err in
+            guard case OwoCtlError.timeout = err else {
+                return XCTFail("expected clean timeout on id 3, got \(err)")
+            }
+        }
+        XCTAssertFalse(scripted.isClosed, "clean frame-boundary timeout must keep transport open")
+
+        let leaseRes = try session.sendRequest(method: "service.call", params: ["service_id": .string("hw"), "action": .string("lease_acquire")])
+        XCTAssertEqual(leaseRes["lease_id"]?.stringValue, "lease_t3_000001")
+        XCTAssertFalse(scripted.isClosed)
+
+        XCTAssertThrowsError(try session.sendRequest(method: "service.call", params: ["service_id": .string("hw"), "action": .string("draw")])) { err in
+            guard case OwoCtlError.timeout = err else {
+                return XCTFail("expected clean timeout on id 7, got \(err)")
+            }
+        }
+        let recoveredRes = try session.sendRequest(method: "config.get", params: [:])
+        XCTAssertEqual(recoveredRes["recovered"]?.boolValue, true)
+        XCTAssertFalse(scripted.isClosed)
+        XCTAssertFalse(session.isPoisoned)
+
+        // 2. Unknown mismatched ID fails closed, poisons & closes transport, and fires onPoisoned once.
+        let mismatchTransport = ScriptedCtlTransport(actions: [
+            .frame(try makeHelloOkFrame(id: 1)),
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 77, result: [:]))),
+        ])
+        let mismatchSession = OwoSpeakCtlSession(transport: mismatchTransport, peer: daemonPeer)
+        let mismatchPoisonCount = LockedCounter()
+        mismatchSession.setOnPoisoned { mismatchPoisonCount.increment() }
+        _ = try mismatchSession.handshake(.speakDefault())
+
+        XCTAssertThrowsError(try mismatchSession.sendRequest(method: "config.get", params: [:])) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("expected invalidFrame on unknown mismatch, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("77"))
+        }
+        XCTAssertTrue(mismatchSession.isPoisoned)
+        XCTAssertTrue(mismatchTransport.isClosed)
+        XCTAssertEqual(mismatchPoisonCount.value, 1)
+        // Subsequent call fails closed with EBADF and does not re-fire onPoisoned.
+        XCTAssertThrowsError(try mismatchSession.sendRequest(method: "config.get", params: [:])) { err in
+            guard case OwoCtlError.ioError(_, let code, _) = err else {
+                return XCTFail("expected EBADF on poisoned session, got \(err)")
+            }
+            XCTAssertEqual(code, EBADF)
+        }
+        XCTAssertEqual(mismatchPoisonCount.value, 1)
+
+        // 3. Mid-frame partial-read timeout (header consumed, payload timed out) fails closed + closes + fires onPoisoned.
+        let sampleFrame = try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["ok": .bool(true)]))
+        let midFrameTransport = ScriptedCtlTransport(actions: [
+            .frame(try makeHelloOkFrame(id: 1)),
+            .payloadTimeout(header: Data(sampleFrame.prefix(FRAME_HEADER_LEN))),
+        ])
+        let midFrameSession = OwoSpeakCtlSession(transport: midFrameTransport, peer: daemonPeer)
+        let midPoisonCount = LockedCounter()
+        midFrameSession.setOnPoisoned { midPoisonCount.increment() }
+        _ = try midFrameSession.handshake(.speakDefault())
+
+        XCTAssertThrowsError(try midFrameSession.sendRequest(method: "config.get", params: [:])) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("expected invalidFrame on mid-frame payload timeout, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("mid-frame timeout"))
+        }
+        XCTAssertTrue(midFrameSession.isPoisoned)
+        XCTAssertTrue(midFrameTransport.isClosed)
+        XCTAssertEqual(midPoisonCount.value, 1)
+
+        // 4. Interleaved frame cap (1024): >64 succeeds directly, 1024 records abandoned ID & recovers on next request.
+        var interleavedActions: [ScriptedCtlTransport.ReadAction] = [.frame(try makeHelloOkFrame(id: 1))]
+        for i in 0..<100 {
+            interleavedActions.append(.frame(try WireCodec.encodeEnvelope(.notify(
+                method: "events.event",
+                seq: UInt64(i + 1),
+                tsMs: 1_000,
+                params: ["n": .int(Int64(i))]
+            ))))
+        }
+        interleavedActions.append(.frame(try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["batch": .int(100)]))))
+        for i in 0..<1_024 {
+            interleavedActions.append(.frame(try WireCodec.encodeEnvelope(.notify(
+                method: "events.event",
+                seq: UInt64(101 + i),
+                tsMs: 2_000,
+                params: ["n": .int(Int64(i))]
+            ))))
+        }
+        interleavedActions.append(.frame(try WireCodec.encodeEnvelope(.resOk(id: 5, result: ["stale": .bool(true)]))))
+        interleavedActions.append(.frame(try WireCodec.encodeEnvelope(.resOk(id: 7, result: ["after_cap": .bool(true)]))))
+
+        let interleavedTransport = ScriptedCtlTransport(actions: interleavedActions)
+        let interleavedSession = OwoSpeakCtlSession(transport: interleavedTransport, peer: daemonPeer)
+        _ = try interleavedSession.handshake(.speakDefault())
+
+        let res100 = try interleavedSession.sendRequest(method: "config.get", params: [:])
+        XCTAssertEqual(res100["batch"]?.intValue, 100)
+        XCTAssertFalse(interleavedSession.isPoisoned)
+
+        XCTAssertThrowsError(try interleavedSession.sendRequest(method: "config.get", params: [:])) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("expected invalidFrame at 1024 interleaved cap, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("interleaved frame limit"))
+        }
+        XCTAssertFalse(interleavedSession.isPoisoned)
+        XCTAssertEqual(interleavedSession.abandonedRequestCount, 1)
+
+        let resAfterCap = try interleavedSession.sendRequest(method: "config.get", params: [:])
+        XCTAssertEqual(resAfterCap["after_cap"]?.boolValue, true)
+        XCTAssertEqual(interleavedSession.abandonedRequestCount, 0)
+    }
+
+    func testHardwareOverlayBrokerSetsExplicit3000msTimeoutOnAllHwCalls() throws {
+        let recorder = RecordingRPCTransport()
+        let broker = OwoCtlHardwareOverlayBroker(transport: recorder)
+        let cfg = try OverlayLeaseConfig(ttlMs: 30_000)
+
+        let lease = try broker.acquireOverlayLease(config: cfg, title: "Listening", activeTarget: nil, nowMs: 1_000)
+        _ = try broker.renewOverlayLease(leaseId: lease.leaseId, config: cfg, nowMs: 26_000)
+        try broker.drawOverlay(leaseId: lease.leaseId, commands: [["op": .string("present")]])
+        try broker.releaseOverlayLease(leaseId: lease.leaseId, owner: cfg.owner)
+
+        let calls = recorder.capturedCalls
+        XCTAssertEqual(calls.count, 4)
+        let expectedActions = ["lease_acquire", "lease_acquire", "draw", "lease_release"]
+        for (idx, call) in calls.enumerated() {
+            XCTAssertEqual(call.method, "service.call")
+            XCTAssertEqual(call.params["service_id"]?.stringValue, "hw")
+            XCTAssertEqual(call.params["action"]?.stringValue, expectedActions[idx])
+            XCTAssertEqual(call.params["timeout_ms"]?.uint64Value, 3_000)
+        }
+    }
+
+    func testOutboundPoisonClosesInboundAndUnblocksInfiniteWaitForReconnect() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-poison-rec-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let serverReady = DispatchSemaphore(value: 0)
+        let serverDone = expectation(description: "server accepted inbound and poisoned outbound")
+        let serverErr = LockedErrorBox()
+
+        DispatchQueue.global().async {
+            do {
+                let inboundServer = try server.acceptVerified(timeoutMs: 5_000)
+                defer { inboundServer.close() }
+                let outboundServer = try server.acceptVerified(timeoutMs: 5_000)
+                defer { outboundServer.close() }
+                serverReady.signal()
+
+                // Read outbound request id=1 and reply with an unknown mismatched id=99 to poison outbound.
+                _ = try Self.readEnvelope(from: outboundServer)
+                try Self.writeEnvelope(.resOk(id: 99, result: [:]), to: outboundServer)
+                // Keep inbound open on the server side so only outbound's onPoisoned -> inbound.close() wakes it.
+                Thread.sleep(forTimeInterval: 0.25)
+            } catch {
+                serverErr.set(error)
+                serverReady.signal()
+            }
+            serverDone.fulfill()
+        }
+
+        let inbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath, timeoutMs: 2_000)
+        defer { inbound.close() }
+        let outbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath, timeoutMs: 2_000)
+        defer { outbound.close() }
+        XCTAssertEqual(serverReady.wait(timeout: .now() + 5.0), .success)
+
+        // Exact recovery link wired in SpeakDaemonBootstrap.connectSessions.
+        outbound.setOnPoisoned { [weak inbound] in
+            inbound?.close()
+        }
+
+        let inboundUnblocked = expectation(description: "inbound waitForNextFrameOrWake(-1) unblocked when outbound poisoned")
+        let inboundErr = LockedErrorBox()
+        DispatchQueue.global().async {
+            do {
+                _ = try inbound.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: nil)
+            } catch {
+                inboundErr.set(error)
+            }
+            inboundUnblocked.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.04)
+
+        XCTAssertThrowsError(try outbound.sendRequest(method: "config.get", params: [:])) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("expected invalidFrame on unknown mismatch, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("99"))
+        }
+        XCTAssertTrue(outbound.isPoisoned)
+
+        wait(for: [inboundUnblocked], timeout: 2.0)
+        XCTAssertNotNil(inboundErr.get(), "poisoning outbound must close inbound and wake serve loop for reconnect")
+        wait(for: [serverDone], timeout: 5.0)
+        if let err = serverErr.get() {
+            XCTFail("server error: \(err)")
+        }
+    }
+
     private static func readEnvelope(from stream: UnixSocketStream) throws -> WireEnvelope {
         let hdr = try stream.readExact(count: FRAME_HEADER_LEN)
         let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])
@@ -1300,6 +1554,120 @@ private final class InMemoryCtlTransport: OwoCtlTransport {
 
     func close() {
         readBuffer.removeAll()
+    }
+}
+
+private final class ScriptedCtlTransport: OwoCtlTransport {
+    enum ReadAction {
+        case frame(Data)
+        case headerTimeout
+        case payloadTimeout(header: Data)
+    }
+
+    private var actions: [ReadAction]
+    private var pendingPayload: Data?
+    private var pendingPayloadTimeout = false
+    private(set) var writtenFrames: [Data] = []
+    private(set) var isClosed = false
+
+    init(actions: [ReadAction]) {
+        self.actions = actions
+    }
+
+    func readExact(count: Int) throws -> Data {
+        guard !isClosed else {
+            throw OwoCtlError.ioError(context: "readExact", code: EBADF, message: "transport is closed")
+        }
+        if pendingPayloadTimeout {
+            pendingPayloadTimeout = false
+            throw OwoCtlError.timeout("simulated mid-frame payload timeout")
+        }
+        if let payload = pendingPayload {
+            guard payload.count >= count else {
+                throw OwoCtlError.invalidFrame("short scripted payload")
+            }
+            let chunk = Data(payload.prefix(count))
+            let rem = Data(payload.dropFirst(count))
+            pendingPayload = rem.isEmpty ? nil : rem
+            return chunk
+        }
+        guard !actions.isEmpty else {
+            throw OwoCtlError.invalidFrame("unexpected EOF in ScriptedCtlTransport")
+        }
+        let next = actions.removeFirst()
+        switch next {
+        case .headerTimeout:
+            throw OwoCtlError.timeout("simulated clean frame-boundary timeout")
+        case .payloadTimeout(let header):
+            precondition(header.count == count)
+            pendingPayloadTimeout = true
+            return header
+        case .frame(let frame):
+            guard frame.count >= count else {
+                throw OwoCtlError.invalidFrame("short scripted frame")
+            }
+            let chunk = Data(frame.prefix(count))
+            let rem = Data(frame.dropFirst(count))
+            pendingPayload = rem.isEmpty ? nil : rem
+            return chunk
+        }
+    }
+
+    func writeAll(_ data: Data) throws {
+        guard !isClosed else {
+            throw OwoCtlError.ioError(context: "writeAll", code: EBADF, message: "transport is closed")
+        }
+        writtenFrames.append(data)
+    }
+
+    func pollReadable(timeoutMs: Int32) throws -> Bool {
+        !isClosed && (pendingPayload != nil || !actions.isEmpty)
+    }
+
+    func close() {
+        isClosed = true
+        actions.removeAll()
+        pendingPayload = nil
+        pendingPayloadTimeout = false
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() {
+        lock.withLock { count += 1 }
+    }
+
+    var value: Int {
+        lock.withLock { count }
+    }
+}
+
+private final class RecordingRPCTransport: OwoSpeakRPCTransport, @unchecked Sendable {
+    struct Call: Sendable {
+        let method: String
+        let params: [String: JSONValue]
+    }
+
+    private let lock = NSLock()
+    private var calls: [Call] = []
+
+    var capturedCalls: [Call] {
+        lock.withLock { calls }
+    }
+
+    func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
+        lock.withLock { calls.append(Call(method: method, params: params)) }
+        return [
+            "lease_id": .string("lease_t3_000001"),
+            "tier": .int(3),
+            "tier_name": .string("overlay"),
+            "audio_policy": .string("mute"),
+            "audio_muted": .bool(true),
+            "ttl_ms": .int(30_000),
+        ]
     }
 }
 

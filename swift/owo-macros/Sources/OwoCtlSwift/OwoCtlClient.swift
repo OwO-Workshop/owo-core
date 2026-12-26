@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Bidirectional `owo-ctl` v2 Swift client using odd request IDs (`1, 3, 5, ...`),
@@ -6,6 +7,13 @@ import Foundation
 /// and fail-closed `u32 BE` JSON framing.
 public final class OwoCtlClient<Transport: OwoCtlTransport> {
     public typealias PeerReverifyHandler = (Transport, PeerAuthPolicy) throws -> VerifiedPeer
+
+    /// Maximum timed-out or interleaved-capped request IDs tracked for one-shot late-reply draining
+    /// before poisoning and closing the transport fail-closed.
+    public static var maxAbandonedRequestIds: Int { 16 }
+
+    /// Maximum non-matching interleaved frames tolerated while awaiting one RPC response.
+    public static var maxInterleavedFramesPerRequest: Int { 1_024 }
 
     private let transport: Transport
     public private(set) var peer: VerifiedPeer
@@ -18,8 +26,19 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     public private(set) var hubEpoch: UInt64?
     public private(set) var clientId: String?
 
+    /// Set `true` when framing or response-ID correlation fails closed and the transport is closed.
+    public private(set) var isPoisoned: Bool = false
+
     /// Interleaved server pushes received while waiting for a correlated `res` frame.
     private var pendingIncoming: [WireFrame] = []
+
+    /// Request IDs whose awaits stopped cleanly at a frame boundary (0-byte header timeout or interleaved cap).
+    private var abandonedRequestIds: Set<UInt64> = []
+
+    /// Count of abandoned request IDs currently tracked for late-reply draining.
+    public var abandonedRequestCount: Int {
+        abandonedRequestIds.count
+    }
 
     public init(
         transport: Transport,
@@ -141,6 +160,7 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     /// Invokes a target service action via `service.call` (zero-reflection JSON encode + `call_stack` guard).
     public func callService(_ params: ServiceCallParams) throws -> [String: JSONValue] {
         try requireHandshaken()
+        try requireNotPoisoned()
         try params.validate()
         let reqId = allocateRequestId()
         let frame = try WireCodec.encodeServiceCallRequest(
@@ -148,18 +168,36 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
             params: params,
             maxFrameBytes: maxFrameBytes
         )
-        return try sendAndAwaitResponse(reqId: reqId, frame: frame)
+        return try sendAndAwaitResponse(
+            reqId: reqId,
+            frame: frame,
+            methodLabel: "service.call(\(params.serviceId).\(params.action))"
+        )
+    }
+
+    /// Sends one raw JSON-object `req` and reads until its correlated `res(id:)` arrives.
+    /// Shares bounded `abandonedRequestIds`, interleaved buffering, and fail-closed poison handling
+    /// with `callService` and all other typed RPCs on this client.
+    public func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
+        try requireNotPoisoned()
+        let reqId = allocateRequestId()
+        let frame = try WireCodec.encodeEnvelope(
+            .req(id: reqId, method: method, params: params),
+            maxFrameBytes: maxFrameBytes
+        )
+        return try sendAndAwaitResponse(reqId: reqId, frame: frame, methodLabel: method)
     }
 
     /// Emits a non-blocking observation log frame via `notify` `"log.emit"` (zero-reflection JSON encode).
     public func emitLog(_ params: LogEmitParams) throws {
         try requireHandshaken()
+        try requireNotPoisoned()
         try params.validate()
         let frame = try WireCodec.encodeLogEmitNotify(
             params: params,
             maxFrameBytes: maxFrameBytes
         )
-        try transport.writeAll(frame)
+        try writeFrameFailClosed(frame)
     }
 
     /// Watches retained `StateTable` entries via `state.watch`.
@@ -201,8 +239,9 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
 
     /// Sends a response envelope back to `owod` (e.g. replying to an incoming `service.call`).
     public func sendEnvelope(_ envelope: WireEnvelope) throws {
+        try requireNotPoisoned()
         let bytes = try WireCodec.encodeEnvelope(envelope, maxFrameBytes: maxFrameBytes)
-        try transport.writeAll(bytes)
+        try writeFrameFailClosed(bytes)
     }
 
     /// Drains any interleaved server push frames (`notify`, server `req`, `inband`) buffered during RPCs.
@@ -219,10 +258,13 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
 
     /// Reads the next incoming `WireFrame` (returning any buffered push frame first).
     public func nextWireFrame() throws -> WireFrame {
+        try requireNotPoisoned()
         if !pendingIncoming.isEmpty {
             return pendingIncoming.removeFirst()
         }
-        return try readWireFrameFromTransport()
+        let frame = try readWireFrameFromTransport()
+        consumeAbandonedReplyIfPresent(frame)
+        return frame
     }
 
     /// Polls up to `timeoutMs` ms for the next incoming `WireFrame` without blocking on `SO_RCVTIMEO`.
@@ -231,13 +273,23 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         guard timeoutMs >= 0 else {
             throw OwoCtlError.invalidParams("waitForNextFrame timeoutMs must be >= 0, got \(timeoutMs)")
         }
+        try requireNotPoisoned()
         if !pendingIncoming.isEmpty {
             return pendingIncoming.removeFirst()
         }
-        guard try transport.pollReadable(timeoutMs: timeoutMs) else {
+        let readable: Bool
+        do {
+            readable = try transport.pollReadable(timeoutMs: timeoutMs)
+        } catch {
+            poisonAndClose()
+            throw error
+        }
+        guard readable else {
             return nil
         }
-        return try readWireFrameFromTransport()
+        let frame = try readWireFrameFromTransport()
+        consumeAbandonedReplyIfPresent(frame)
+        return frame
     }
 
     public func close() {
@@ -250,19 +302,94 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         }
     }
 
+    private func requireNotPoisoned() throws {
+        if isPoisoned {
+            throw OwoCtlError.ioError(
+                context: "OwoCtlClient",
+                code: EBADF,
+                message: "transport closed after protocol desync"
+            )
+        }
+    }
+
+    private func poisonAndClose() {
+        isPoisoned = true
+        abandonedRequestIds.removeAll(keepingCapacity: false)
+        transport.close()
+    }
+
+    private func writeFrameFailClosed(_ data: Data) throws {
+        do {
+            try transport.writeAll(data)
+        } catch let err as OwoCtlError {
+            if case .timeout = err {
+                // Clean 0-byte write timeout leaves outbound framing aligned (partial writes throw invalidFrame).
+                throw err
+            }
+            poisonAndClose()
+            throw err
+        } catch {
+            poisonAndClose()
+            throw error
+        }
+    }
+
+    private func consumeAbandonedReplyIfPresent(_ frame: WireFrame) {
+        switch frame {
+        case .control(.resOk(let id, _)), .control(.resErr(let id, _)):
+            abandonedRequestIds.remove(id)
+        default:
+            break
+        }
+    }
+
+    private func recordAbandonedRequestIdOrPoison(_ reqId: UInt64, reason: String) throws {
+        if abandonedRequestIds.count >= Self.maxAbandonedRequestIds {
+            poisonAndClose()
+            throw OwoCtlError.invalidFrame(
+                "exceeded abandoned request limit (\(Self.maxAbandonedRequestIds)); \(reason)"
+            )
+        }
+        abandonedRequestIds.insert(reqId)
+    }
+
     private func readWireFrameFromTransport() throws -> WireFrame {
-        let headerBytes = try transport.readExact(count: FRAME_HEADER_LEN)
-        let word = try WireCodec.readHeaderWord(headerBytes)
-        let kind = try WireCodec.parseWireHeader(word, maxFrameBytes: maxFrameBytes)
-        switch kind {
-        case .json(let payloadLen):
-            let payloadBytes = try transport.readExact(count: payloadLen)
-            return .control(try WireCodec.decodePayload(payloadBytes))
-        case .inband(let payloadLen):
-            let bodyBytes = try transport.readExact(count: payloadLen)
-            let streamId = WireCodec.readBigEndianUInt32(bodyBytes, offset: 0)
-            let payload = Data(bodyBytes.dropFirst(INBAND_STREAM_ID_LEN))
-            return .inband(InbandFrame(streamId: streamId, payload: payload))
+        try requireNotPoisoned()
+        let headerBytes: Data
+        do {
+            headerBytes = try transport.readExact(count: FRAME_HEADER_LEN)
+        } catch let err as OwoCtlError {
+            if case .timeout = err {
+                // Clean frame-boundary timeout (0 bytes read of next header); partial header timeouts throw invalidFrame.
+                throw err
+            }
+            poisonAndClose()
+            throw err
+        } catch {
+            poisonAndClose()
+            throw error
+        }
+
+        // Once the 4-byte header is consumed, any payload timeout/EOF/framing error desyncs the stream -> fail closed.
+        do {
+            let word = try WireCodec.readHeaderWord(headerBytes)
+            let kind = try WireCodec.parseWireHeader(word, maxFrameBytes: maxFrameBytes)
+            switch kind {
+            case .json(let payloadLen):
+                let payloadBytes = try transport.readExact(count: payloadLen)
+                return .control(try WireCodec.decodePayload(payloadBytes))
+            case .inband(let payloadLen):
+                let bodyBytes = try transport.readExact(count: payloadLen)
+                let streamId = WireCodec.readBigEndianUInt32(bodyBytes, offset: 0)
+                let payload = Data(bodyBytes.dropFirst(INBAND_STREAM_ID_LEN))
+                return .inband(InbandFrame(streamId: streamId, payload: payload))
+            }
+        } catch OwoCtlError.timeout(let msg) {
+            poisonAndClose()
+            throw OwoCtlError.invalidFrame("mid-frame timeout while reading payload: \(msg)")
+        } catch {
+            poisonAndClose()
+            throw error
         }
     }
 
@@ -273,6 +400,7 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         method: String,
         params: P
     ) throws -> [String: JSONValue] {
+        try requireNotPoisoned()
         let reqId = allocateRequestId()
         let frame = try WireCodec.encodeTypedRequest(
             id: reqId,
@@ -280,34 +408,86 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
             params: params,
             maxFrameBytes: maxFrameBytes
         )
-        return try sendAndAwaitResponse(reqId: reqId, frame: frame)
+        return try sendAndAwaitResponse(reqId: reqId, frame: frame, methodLabel: method)
     }
 
-    private func sendAndAwaitResponse(reqId: UInt64, frame: Data) throws -> [String: JSONValue] {
-        try transport.writeAll(frame)
+    private func sendAndAwaitResponse(
+        reqId: UInt64,
+        frame: Data,
+        methodLabel: String
+    ) throws -> [String: JSONValue] {
+        try requireNotPoisoned()
+        try writeFrameFailClosed(frame)
 
-        while true {
-            let incoming = try readWireFrameFromTransport()
+        var skipped = 0
+        while skipped < Self.maxInterleavedFramesPerRequest {
+            let incoming: WireFrame
+            do {
+                incoming = try readWireFrameFromTransport()
+            } catch let err as OwoCtlError {
+                if case .timeout = err {
+                    try recordAbandonedRequestIdOrPoison(
+                        reqId,
+                        reason: "timed out awaiting '\(methodLabel)'"
+                    )
+                }
+                throw err
+            }
+
             switch incoming {
             case .control(.resOk(let id, let result)):
-                guard id == reqId else {
-                    throw OwoCtlError.invalidFrame("mismatched response id \(id) (expected \(reqId))")
+                if id == reqId {
+                    return result
                 }
-                return result
+                if abandonedRequestIds.remove(id) != nil {
+                    skipped += 1
+                    continue
+                }
+                poisonAndClose()
+                throw OwoCtlError.invalidFrame("mismatched response id \(id) (expected \(reqId))")
+
             case .control(.resErr(let id, let errorObj)):
-                guard id == reqId else {
-                    throw OwoCtlError.invalidFrame("mismatched error response id \(id) (expected \(reqId))")
+                if id == reqId {
+                    throw OwoCtlError.remoteError(errorObj)
                 }
-                throw OwoCtlError.remoteError(errorObj)
+                if abandonedRequestIds.remove(id) != nil {
+                    skipped += 1
+                    continue
+                }
+                poisonAndClose()
+                throw OwoCtlError.invalidFrame("mismatched error response id \(id) (expected \(reqId))")
+
             case .control(.ping(let tsMs)):
                 let pongBytes = try WireCodec.encodeEnvelope(.pong(tsMs: tsMs), maxFrameBytes: maxFrameBytes)
-                try transport.writeAll(pongBytes)
+                do {
+                    try writeFrameFailClosed(pongBytes)
+                } catch let err as OwoCtlError {
+                    if case .timeout = err {
+                        try recordAbandonedRequestIdOrPoison(
+                            reqId,
+                            reason: "timed out replying pong while awaiting '\(methodLabel)'"
+                        )
+                    }
+                    throw err
+                }
+                skipped += 1
+
             case .control(.pong):
-                continue
+                skipped += 1
+
             case .control(.notify), .control(.req), .inband:
                 pendingIncoming.append(incoming)
+                skipped += 1
             }
         }
+
+        try recordAbandonedRequestIdOrPoison(
+            reqId,
+            reason: "exceeded interleaved frame limit (\(Self.maxInterleavedFramesPerRequest)) awaiting '\(methodLabel)'"
+        )
+        throw OwoCtlError.invalidFrame(
+            "exceeded interleaved frame limit (\(Self.maxInterleavedFramesPerRequest)) awaiting '\(methodLabel)'"
+        )
     }
 }
 

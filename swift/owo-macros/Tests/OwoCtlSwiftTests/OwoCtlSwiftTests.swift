@@ -1264,4 +1264,413 @@ final class OwoCtlSwiftTests: XCTestCase {
         ))
         XCTAssertEqual(pubRes["service_id"]?.stringValue, "macros")
     }
+
+    func testCleanTimeoutLateResOkResErrAndDuplicateIdFailClosed() throws {
+        let token = try AuditToken(words: [0, 501, 20, 501, 20, 4242, 0, 1])
+        let peer = VerifiedPeer(euid: 501, egid: 20, pid: 4242, pidversion: 1, auditToken: token)
+
+        let transport = ScriptedTransport(actions: [
+            .frame(try Self.makeHelloOkFrame(id: 1)),
+            // id=3 times out cleanly at frame boundary
+            .headerTimeout,
+            // id=5 receives late resOk(3) then resOk(5)
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["stale": .bool(true)]))),
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 5, result: ["seq": .int(5)]))),
+            // id=7 times out cleanly at frame boundary
+            .headerTimeout,
+            // id=9 receives late resErr(7) then resOk(9)
+            .frame(try WireCodec.encodeEnvelope(.resErr(
+                id: 7,
+                error: ErrorObject(code: .timeout, message: "late timeout", retryable: true)
+            ))),
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 9, result: ["seq": .int(9)]))),
+            // id=11 receives duplicate resOk(3) after id=3 was already consumed -> MUST fail closed + close
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["dup": .bool(true)]))),
+        ])
+        let client = OwoCtlClient(transport: transport, peer: peer)
+        _ = try client.handshake(HelloParams(
+            role: .client,
+            client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: 4242, instanceId: "timeout-test")
+        ))
+
+        XCTAssertThrowsError(try client.getConfig()) { err in
+            guard case OwoCtlError.timeout = err else {
+                return XCTFail("Expected OwoCtlError.timeout on id=3, got \(err)")
+            }
+        }
+        XCTAssertFalse(client.isPoisoned)
+        XCTAssertFalse(transport.isClosed)
+        XCTAssertEqual(client.abandonedRequestCount, 1)
+
+        let res5 = try client.getConfig()
+        XCTAssertEqual(res5["seq"]?.intValue, 5)
+        XCTAssertEqual(client.abandonedRequestCount, 0)
+        XCTAssertFalse(client.isPoisoned)
+
+        XCTAssertThrowsError(try client.sendRequest(method: "config.get", params: [:])) { err in
+            guard case OwoCtlError.timeout = err else {
+                return XCTFail("Expected OwoCtlError.timeout on id=7, got \(err)")
+            }
+        }
+        XCTAssertEqual(client.abandonedRequestCount, 1)
+
+        let res9 = try client.sendRequest(method: "config.get", params: [:])
+        XCTAssertEqual(res9["seq"]?.intValue, 9)
+        XCTAssertEqual(client.abandonedRequestCount, 0)
+
+        // Duplicate late reply for already-drained id=3 must fail closed and close transport.
+        XCTAssertThrowsError(try client.getConfig()) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("Expected OwoCtlError.invalidFrame on duplicate id=3, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("mismatched response id 3"))
+        }
+        XCTAssertTrue(client.isPoisoned)
+        XCTAssertTrue(transport.isClosed)
+    }
+
+    func testUnknownMismatchedIdAndAbandonedOverflowFailClosedAndClose() throws {
+        let token = try AuditToken(words: [0, 501, 20, 501, 20, 4242, 0, 1])
+        let peer = VerifiedPeer(euid: 501, egid: 20, pid: 4242, pidversion: 1, auditToken: token)
+
+        // 1. Unknown mismatched resOk closes & poisons transport; subsequent call fails closed without writing.
+        let t1 = ScriptedTransport(actions: [
+            .frame(try Self.makeHelloOkFrame(id: 1)),
+            .frame(try WireCodec.encodeEnvelope(.resOk(id: 999, result: [:]))),
+        ])
+        let c1 = OwoCtlClient(transport: t1, peer: peer)
+        _ = try c1.handshake(HelloParams(role: .client, client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: 4242, instanceId: "m1")))
+        XCTAssertThrowsError(try c1.getConfig()) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("Expected invalidFrame, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("999"))
+        }
+        XCTAssertTrue(c1.isPoisoned)
+        XCTAssertTrue(t1.isClosed)
+        let bytesAfterPoison = t1.writtenBytes.count
+        XCTAssertThrowsError(try c1.getConfig()) { err in
+            guard case OwoCtlError.ioError(_, let code, _) = err else {
+                return XCTFail("Expected ioError(EBADF) on poisoned client, got \(err)")
+            }
+            XCTAssertEqual(code, EBADF)
+        }
+        XCTAssertEqual(t1.writtenBytes.count, bytesAfterPoison)
+
+        // 2. Unknown mismatched resErr closes & poisons transport.
+        let t2 = ScriptedTransport(actions: [
+            .frame(try Self.makeHelloOkFrame(id: 1)),
+            .frame(try WireCodec.encodeEnvelope(.resErr(id: 777, error: ErrorObject(code: .internalError, message: "boom")))),
+        ])
+        let c2 = OwoCtlClient(transport: t2, peer: peer)
+        _ = try c2.handshake(HelloParams(role: .client, client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: 4242, instanceId: "m2")))
+        XCTAssertThrowsError(try c2.getConfig()) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("Expected invalidFrame, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("777"))
+        }
+        XCTAssertTrue(c2.isPoisoned)
+        XCTAssertTrue(t2.isClosed)
+
+        // 3. >16 abandoned request IDs fail closed and close transport.
+        var overflowActions: [ScriptedTransport.Action] = [.frame(try Self.makeHelloOkFrame(id: 1))]
+        overflowActions.append(contentsOf: Array(repeating: .headerTimeout, count: OwoCtlClient<ScriptedTransport>.maxAbandonedRequestIds + 1))
+        let t3 = ScriptedTransport(actions: overflowActions)
+        let c3 = OwoCtlClient(transport: t3, peer: peer)
+        _ = try c3.handshake(HelloParams(role: .client, client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: 4242, instanceId: "m3")))
+        for idx in 1...OwoCtlClient<ScriptedTransport>.maxAbandonedRequestIds {
+            XCTAssertThrowsError(try c3.getConfig()) { err in
+                guard case OwoCtlError.timeout = err else {
+                    return XCTFail("Expected timeout on attempt \(idx), got \(err)")
+                }
+            }
+            XCTAssertFalse(c3.isPoisoned)
+            XCTAssertFalse(t3.isClosed)
+            XCTAssertEqual(c3.abandonedRequestCount, idx)
+        }
+        XCTAssertThrowsError(try c3.getConfig()) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("Expected invalidFrame on 17th abandoned request, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("abandoned request limit"))
+        }
+        XCTAssertTrue(c3.isPoisoned)
+        XCTAssertTrue(t3.isClosed)
+    }
+
+    func testMidFramePartialReadTimeoutAndRealUnixSocketCleanVsPartialTimeout() throws {
+        let token = try AuditToken(words: [0, 501, 20, 501, 20, 4242, 0, 1])
+        let peer = VerifiedPeer(euid: 501, egid: 20, pid: 4242, pidversion: 1, auditToken: token)
+
+        // 1. Mock payload timeout after 4-byte header consumed -> must poison + close fail-closed.
+        let validFrame = try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["ok": .bool(true)]))
+        let headerOnly = Data(validFrame.prefix(FRAME_HEADER_LEN))
+        let mockTransport = ScriptedTransport(actions: [
+            .frame(try Self.makeHelloOkFrame(id: 1)),
+            .payloadTimeout(header: headerOnly),
+        ])
+        let mockClient = OwoCtlClient(transport: mockTransport, peer: peer)
+        _ = try mockClient.handshake(HelloParams(role: .client, client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: 4242, instanceId: "mid1")))
+        XCTAssertThrowsError(try mockClient.getConfig()) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("Expected invalidFrame on mid-frame payload timeout, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("mid-frame timeout"))
+        }
+        XCTAssertTrue(mockClient.isPoisoned)
+        XCTAssertTrue(mockTransport.isClosed)
+
+        // 2. Real AF_UNIX socket: partial 2-byte header timeout closes socket & poisons client fail-closed.
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-mid-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+        let listener = try UnixSocketListener.bind(path: sockPath)
+        defer { listener.close() }
+
+        let partialDone = expectation(description: "server sent partial header then waited")
+        DispatchQueue.global().async {
+            if let conn = try? listener.acceptVerified(timeoutMs: 3_000) {
+                defer { conn.close() }
+                if let hdr = try? conn.readExact(count: FRAME_HEADER_LEN),
+                   let word = try? WireCodec.readHeaderWord(hdr),
+                   case .json(let len) = try? WireCodec.parseWireHeader(word),
+                   (try? conn.readExact(count: len)) != nil
+                {
+                    if let helloReply = try? Self.makeHelloOkFrame(id: 1) {
+                        try? conn.writeAll(helloReply)
+                    }
+                    // Read request id=3, then write ONLY 2 bytes of the 4-byte header and stall past 150ms.
+                    if let hdr2 = try? conn.readExact(count: FRAME_HEADER_LEN),
+                       let word2 = try? WireCodec.readHeaderWord(hdr2),
+                       case .json(let len2) = try? WireCodec.parseWireHeader(word2),
+                       (try? conn.readExact(count: len2)) != nil
+                    {
+                        try? conn.writeAll(Data([0x00, 0x00]))
+                        Thread.sleep(forTimeInterval: 0.30)
+                    }
+                }
+            }
+            partialDone.fulfill()
+        }
+
+        let partialClient = try OwoCtlClient.connect(path: sockPath, timeoutMs: 150)
+        defer { partialClient.close() }
+        _ = try partialClient.handshake(HelloParams(
+            role: .client,
+            client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: UInt32(getpid()), instanceId: "partial-unix")
+        ))
+        XCTAssertThrowsError(try partialClient.getConfig()) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("Expected invalidFrame on partial 2/4 header timeout, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("mid-frame timeout"))
+        }
+        XCTAssertTrue(partialClient.isPoisoned)
+        XCTAssertEqual(partialClient.socketFileDescriptor, -1)
+        wait(for: [partialDone], timeout: 5.0)
+
+        // 3. Real AF_UNIX socket: clean 0-byte timeout stays open and discards late resOk(3) on id=5.
+        let cleanDone = expectation(description: "server sent late reply after clean 0-byte timeout")
+        DispatchQueue.global().async {
+            if let conn = try? listener.acceptVerified(timeoutMs: 3_000) {
+                defer { conn.close() }
+                func readOne() -> WireEnvelope? {
+                    guard let hdr = try? conn.readExact(count: FRAME_HEADER_LEN),
+                          let word = try? WireCodec.readHeaderWord(hdr),
+                          case .json(let len) = try? WireCodec.parseWireHeader(word),
+                          let body = try? conn.readExact(count: len)
+                    else { return nil }
+                    return try? WireCodec.decodePayload(body)
+                }
+                if case .req(let id1, "hello", _) = readOne(), let helloReply = try? Self.makeHelloOkFrame(id: id1) {
+                    try? conn.writeAll(helloReply)
+                }
+                if case .req(let id3, _, _) = readOne() {
+                    // Delay past client's 150ms SO_RCVTIMEO, then send late resOk(id3).
+                    Thread.sleep(forTimeInterval: 0.25)
+                    if let late = try? WireCodec.encodeEnvelope(.resOk(id: id3, result: ["late": .bool(true)])) {
+                        try? conn.writeAll(late)
+                    }
+                }
+                if case .req(let id5, _, _) = readOne(),
+                   let ok5 = try? WireCodec.encodeEnvelope(.resOk(id: id5, result: ["fresh": .bool(true)]))
+                {
+                    try? conn.writeAll(ok5)
+                }
+            }
+            cleanDone.fulfill()
+        }
+
+        let cleanClient = try OwoCtlClient.connect(path: sockPath, timeoutMs: 150)
+        defer { cleanClient.close() }
+        _ = try cleanClient.handshake(HelloParams(
+            role: .client,
+            client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: UInt32(getpid()), instanceId: "clean-unix")
+        ))
+        XCTAssertThrowsError(try cleanClient.getConfig()) { err in
+            guard case OwoCtlError.timeout = err else {
+                return XCTFail("Expected clean OwoCtlError.timeout, got \(err)")
+            }
+        }
+        XCTAssertFalse(cleanClient.isPoisoned)
+        XCTAssertGreaterThanOrEqual(cleanClient.socketFileDescriptor, 0)
+        XCTAssertEqual(cleanClient.abandonedRequestCount, 1)
+
+        // Wait briefly for server's late reply to land, then issue id=5 and verify seamless recovery.
+        Thread.sleep(forTimeInterval: 0.15)
+        let fresh = try cleanClient.getConfig()
+        XCTAssertEqual(fresh["fresh"]?.boolValue, true)
+        XCTAssertEqual(cleanClient.abandonedRequestCount, 0)
+        XCTAssertFalse(cleanClient.isPoisoned)
+        wait(for: [cleanDone], timeout: 5.0)
+    }
+
+    func testInterleavedFrameCap1024Recovery() throws {
+        let token = try AuditToken(words: [0, 501, 20, 501, 20, 4242, 0, 1])
+        let peer = VerifiedPeer(euid: 501, egid: 20, pid: 4242, pidversion: 1, auditToken: token)
+
+        // 1. 100 interleaved notifications (> old 64 cap) succeed directly.
+        var frames100: [ScriptedTransport.Action] = [.frame(try Self.makeHelloOkFrame(id: 1))]
+        for i in 0..<100 {
+            frames100.append(.frame(try WireCodec.encodeEnvelope(.notify(
+                method: "events.event",
+                seq: UInt64(i + 1),
+                tsMs: 1_000,
+                params: ["idx": .int(Int64(i))]
+            ))))
+        }
+        frames100.append(.frame(try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["ok": .bool(true)]))))
+        let t100 = ScriptedTransport(actions: frames100)
+        let c100 = OwoCtlClient(transport: t100, peer: peer)
+        _ = try c100.handshake(HelloParams(role: .client, client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: 4242, instanceId: "i100")))
+        let res100 = try c100.getConfig()
+        XCTAssertEqual(res100["ok"]?.boolValue, true)
+        XCTAssertEqual(c100.drainPendingIncoming().count, 100)
+
+        // 2. 1024 interleaved notifications hit cap -> records id=3 abandoned (stays open),
+        // then id=5 discards late resOk(3) and returns resOk(5) cleanly.
+        let cap = OwoCtlClient<ScriptedTransport>.maxInterleavedFramesPerRequest
+        XCTAssertEqual(cap, 1_024)
+        var framesCap: [ScriptedTransport.Action] = [.frame(try Self.makeHelloOkFrame(id: 1))]
+        for i in 0..<cap {
+            framesCap.append(.frame(try WireCodec.encodeEnvelope(.notify(
+                method: "events.event",
+                seq: UInt64(i + 1),
+                tsMs: 2_000,
+                params: ["idx": .int(Int64(i))]
+            ))))
+        }
+        framesCap.append(.frame(try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["late": .bool(true)]))))
+        framesCap.append(.frame(try WireCodec.encodeEnvelope(.resOk(id: 5, result: ["recovered": .bool(true)]))))
+
+        let tCap = ScriptedTransport(actions: framesCap)
+        let cCap = OwoCtlClient(transport: tCap, peer: peer)
+        _ = try cCap.handshake(HelloParams(role: .client, client: ClientIdentity(serviceId: nil, version: "2.0.0", pid: 4242, instanceId: "icap")))
+        XCTAssertThrowsError(try cCap.getConfig()) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                return XCTFail("Expected invalidFrame on interleaved cap, got \(err)")
+            }
+            XCTAssertTrue(msg.contains("interleaved frame limit"))
+        }
+        XCTAssertFalse(cCap.isPoisoned)
+        XCTAssertFalse(tCap.isClosed)
+        XCTAssertEqual(cCap.abandonedRequestCount, 1)
+        XCTAssertEqual(cCap.drainPendingIncoming().count, cap)
+
+        let resCap = try cCap.getConfig()
+        XCTAssertEqual(resCap["recovered"]?.boolValue, true)
+        XCTAssertEqual(cCap.abandonedRequestCount, 0)
+    }
+
+    private static func makeHelloOkFrame(id: UInt64) throws -> Data {
+        let helloResult = HelloResult(
+            daemonVersion: "2.0.0",
+            sessionId: "ses_1122334455667788",
+            maxFrameBytes: UInt32(MAX_FRAME_BYTES),
+            pingIntervalMs: 0,
+            idleTimeoutMs: 45_000,
+            capabilities: ["registry", "config.get", "config.set", "state.publish"],
+            snapshot: HelloSnapshot(themePreset: "owo_brass", configRev: 1),
+            features: [],
+            clientId: "cli_test",
+            hubEpoch: 1
+        )
+        return try WireCodec.encodeEnvelope(.resOk(id: id, result: try encodeToJSONObject(helloResult)))
+    }
+}
+
+private final class ScriptedTransport: OwoCtlTransport {
+    enum Action {
+        case frame(Data)
+        case headerTimeout
+        case payloadTimeout(header: Data)
+    }
+
+    private var actions: [Action]
+    private var pendingPayload: Data?
+    private var failNextReadWithTimeout = false
+    private(set) var writtenBytes = Data()
+    private(set) var isClosed = false
+
+    init(actions: [Action]) {
+        self.actions = actions
+    }
+
+    func readExact(count: Int) throws -> Data {
+        guard !isClosed else {
+            throw OwoCtlError.ioError(context: "readExact", code: EBADF, message: "closed")
+        }
+        if failNextReadWithTimeout {
+            failNextReadWithTimeout = false
+            throw OwoCtlError.timeout("simulated payload timeout")
+        }
+        if let payload = pendingPayload {
+            guard payload.count >= count else {
+                throw OwoCtlError.invalidFrame("short payload")
+            }
+            let chunk = Data(payload.prefix(count))
+            let rem = Data(payload.dropFirst(count))
+            pendingPayload = rem.isEmpty ? nil : rem
+            return chunk
+        }
+        guard !actions.isEmpty else {
+            throw OwoCtlError.invalidFrame("unexpected EOF")
+        }
+        switch actions.removeFirst() {
+        case .headerTimeout:
+            throw OwoCtlError.timeout("simulated clean header timeout")
+        case .payloadTimeout(let header):
+            precondition(header.count == count)
+            failNextReadWithTimeout = true
+            return header
+        case .frame(let data):
+            guard data.count >= count else {
+                throw OwoCtlError.invalidFrame("short frame")
+            }
+            let chunk = Data(data.prefix(count))
+            let rem = Data(data.dropFirst(count))
+            pendingPayload = rem.isEmpty ? nil : rem
+            return chunk
+        }
+    }
+
+    func writeAll(_ data: Data) throws {
+        guard !isClosed else {
+            throw OwoCtlError.ioError(context: "writeAll", code: EBADF, message: "closed")
+        }
+        writtenBytes.append(data)
+    }
+
+    func pollReadable(timeoutMs: Int32) throws -> Bool {
+        !isClosed && (pendingPayload != nil || !actions.isEmpty)
+    }
+
+    func close() {
+        isClosed = true
+        actions.removeAll()
+        pendingPayload = nil
+        failNextReadWithTimeout = false
+    }
 }
