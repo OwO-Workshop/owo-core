@@ -189,6 +189,30 @@ mod tests {
                     self.assertRaises(ValueError):
                 check_companions.main(["--monorepo"])
 
+            # Symlinked intermediate directory inside REPO_ROOT must also fail closed.
+            print_src.unlink()
+            print_src.write_text(fixtures["print"][1], encoding="utf-8")
+            src_dir = root / "apps/owo-print/src"
+            alt_dir = root / "apps/owo-print/alt_src"
+            src_dir.rename(alt_dir)
+            src_dir.symlink_to(alt_dir)
+            with patch.object(check_companions, "REPO_ROOT", root), \
+                    patch.object(check_companions, "INVENTORY", inv), \
+                    redirect_stdout(io.StringIO()), \
+                    self.assertRaises(ValueError):
+                check_companions.main(["--monorepo"])
+            src_dir.unlink()
+            alt_dir.rename(src_dir)
+
+            # Duplicate service entry in inventory.json must fail closed.
+            dup_services = [*services, dict(services[0])]
+            inv.write_text(json.dumps({"services": dup_services}), encoding="utf-8")
+            with patch.object(check_companions, "REPO_ROOT", root), \
+                    patch.object(check_companions, "INVENTORY", inv), \
+                    redirect_stdout(io.StringIO()), \
+                    self.assertRaises(ValueError):
+                check_companions.main(["--monorepo"])
+
     def test_cli_external_harness_flag_drift_and_empty_args_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

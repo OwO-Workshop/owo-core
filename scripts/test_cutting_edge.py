@@ -1872,6 +1872,140 @@ class Activation(unittest.TestCase):
         # Final ready waits for all restarted + preserved services.
         self.assertEqual(ready_calls[-1], ({'auth', 'speak', 'osrs', 'frame', 'ptyd'}, None))
 
+    def test_restore_archived_apps_continues_on_error_and_update_retains_candidate(self):
+        archive_a = self.new / edge.APPS_ARCHIVE_DIRNAME / 'OwO Buddy.archive'
+        archive_b = self.new / edge.APPS_ARCHIVE_DIRNAME / 'OwO Mux.archive'
+        archive_a.mkdir(parents=True)
+        archive_b.mkdir(parents=True)
+        swapped = {
+            'OwO Buddy.app': {
+                'bundle_name': 'OwO Buddy.app',
+                'canonical_path': str(self.home / 'Applications/OwO Buddy.app'),
+                'archive_path': str(archive_a),
+                'swapped_existing': True,
+            },
+            'OwO Mux.app': {
+                'bundle_name': 'OwO Mux.app',
+                'canonical_path': str(self.home / 'Applications/OwO Mux.app'),
+                'archive_path': str(archive_b),
+                'swapped_existing': True,
+            },
+        }
+        restored = []
+
+        def fake_query(*args, **kwargs):
+            name = args[args.index('--name') + 1]
+            restored.append(name)
+            if name == 'OwO Mux.app':
+                raise RuntimeError('injected restore failure')
+            return '{}'
+
+        with patch.object(edge, 'query', side_effect=fake_query):
+            with self.assertRaisesRegex(RuntimeError, 'injected restore failure'):
+                edge.restore_archived_apps(self.new, swapped)
+        # Even though the first reversed restore (OwO Mux.app) failed, OwO Buddy.app was still restored.
+        self.assertEqual(restored, ['OwO Mux.app', 'OwO Buddy.app'])
+
+        # Rollback with a timed-out child still restores apps and retains candidate on incomplete restore.
+        (self.old / 'bin').mkdir(parents=True, exist_ok=True)
+        (self.old / 'bin/owod').write_text('#!/bin/sh\n')
+        (self.old / 'bin/owo').write_text('#!/bin/sh\n')
+        created = []
+
+        def fake_stage(products, source, destination):
+            created.append(destination)
+            (destination / edge.STAGED_APPS_DIRNAME / 'OwO Mux.app').mkdir(parents=True)
+            return list(products)
+
+        wedged = MagicMock()
+        wedged.poll.return_value = None
+        wedged.wait.side_effect = subprocess.TimeoutExpired(cmd=['owod'], timeout=10)
+        relaunch_order = []
+
+        def fake_start(exe, flags):
+            relaunch_order.append(Path(exe).name)
+            return wedged if len(relaunch_order) == 1 else MagicMock(poll=MagicMock(return_value=None))
+
+        active = {
+            'owod': (100, self.old / 'bin/owod', 'bin/owod', ['serve']),
+            'owo-mux': (101, self.old / 'OwO Mux.app/Contents/MacOS/owo-mux', 'OwO Mux.app/Contents/MacOS/owo-mux', []),
+            'owo-ptyd': (102, self.old / 'libexec/owo-ptyd', 'libexec/owo-ptyd', ['serve']),
+        }
+
+        def fake_control(release, *args):
+            if args == ('--discover',):
+                return {'services': [{'service_id': 'ptyd'}, {'service_id': 'mux'}]}
+            if args == ('ptyd', 'session_list'):
+                return {'sessions': []}
+            return {}
+
+        def fake_running(root, services, app_dirs=None):
+            return {k: v for k, v in active.items() if k in services}
+
+        with patch.object(edge, 'head', return_value='d' * 40), \
+                patch.object(edge, 'fetch'), \
+                patch.object(edge, 'stage', side_effect=fake_stage), \
+                patch.object(edge, 'running', side_effect=fake_running), \
+                patch.object(edge, 'control', side_effect=fake_control), \
+                patch.object(edge, 'probe_hub_identity', return_value=None), \
+                patch.object(edge, 'stop'), \
+                patch.object(edge, 'swap_staged_apps', return_value=swapped), \
+                patch.object(edge, 'restore_archived_apps', side_effect=RuntimeError('restore failed')), \
+                patch.object(edge, 'start', side_effect=fake_start), \
+                patch.object(edge, 'ready', side_effect=[RuntimeError('boot failed'), None]):
+            self.assertFalse(edge.update(self.root))
+
+        # Candidate is retained because archived app restore failed; rollback launched non-GUI owo-ptyd before GUI owo-mux.
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].exists())
+        rollback_starts = relaunch_order[1:]
+        self.assertLess(rollback_starts.index('owo-ptyd'), rollback_starts.index('owo-mux'))
+
+    def test_failed_pack_sync_keeps_prior_commits_so_next_update_retries(self):
+        sha = 'e' * 40
+        (self.old / 'bin').mkdir(parents=True, exist_ok=True)
+        (self.old / 'bin/owod').write_text('#!/bin/sh\n')
+        (self.old / 'bin/owo').write_text('#!/bin/sh\n')
+        edge.write_release_metadata(self.old, {
+            'schema_version': 1,
+            'release_id': self.old.name,
+            'created_unix_ms': 1_700_000_000_000,
+            'source': 'cutting-edge',
+            'previous_release_id': None,
+            'commits': {'core': '1' * 40},
+            'apps': {},
+        })
+
+        def fake_stage(products, source, destination):
+            return list(products)
+
+        def fake_restart(products, old, new):
+            edge.switch(self.current, new)
+
+        with patch.object(edge, 'head', return_value=sha), \
+                patch.object(edge, 'fetch'), \
+                patch.object(edge, 'stage', side_effect=fake_stage), \
+                patch.object(edge, 'restart', side_effect=fake_restart), \
+                patch.object(edge, 'sync_live_packs', side_effect=RuntimeError('disk full')):
+            self.assertFalse(edge.update(self.root))
+
+        # Current switched to candidate, but release.json still holds prior commit so retry isn't suppressed.
+        activated = self.current.resolve()
+        self.assertNotEqual(activated, self.old)
+        self.assertEqual(edge.read_release_metadata(activated)['commits'], {'core': '1' * 40})
+        self.assertFalse((activated / '.cutting-edge-core').exists())
+
+        # Next update retries and commits the verified revision cleanly.
+        with patch.object(edge, 'head', return_value=sha), \
+                patch.object(edge, 'fetch'), \
+                patch.object(edge, 'stage', side_effect=fake_stage), \
+                patch.object(edge, 'restart', side_effect=fake_restart), \
+                patch.object(edge, 'sync_live_packs'):
+            self.assertTrue(edge.update(self.root))
+        final_rel = self.current.resolve()
+        self.assertEqual(edge.read_release_metadata(final_rel)['commits'], {'core': sha})
+        self.assertEqual((final_rel / '.cutting-edge-core').read_text().strip(), sha)
+
     def test_running_tracks_frame_app_bundle_and_restart_kickstarts_launchd(self):
         apps_dir = self.home / 'Applications'
         _, frame_exe = self._make_app_bundle(apps_dir, 'OwO Frame.app', 'owo-frame')

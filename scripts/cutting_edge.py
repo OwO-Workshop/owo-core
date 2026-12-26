@@ -48,6 +48,10 @@ RELEASE_METADATA_FILENAME = 'release.json'
 STAGED_APPS_DIRNAME = '.staged-apps'
 APPS_ARCHIVE_DIRNAME = 'apps-archive'
 PROC_PIDPATHINFO_MAXSIZE = 4096
+class _RetainCandidateError(RuntimeError):
+    """Activation failed with unrestored app archives; retain candidate/apps-archive."""
+
+
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
@@ -921,28 +925,35 @@ def restore_archived_apps(release, swapped_apps):
     if not swapped_apps:
         return
     owo = owo_bin_path(release)
+    first_error = None
     for app_name, info in reversed(list(swapped_apps.items())):
         if not isinstance(info, dict):
             continue
-        canonical_raw = info.get('canonical_path')
-        archive_raw = info.get('archive_path')
-        if archive_raw and canonical_raw:
-            archive_path = Path(archive_raw)
-            if archive_path.is_dir():
-                apps_dir = Path(canonical_raw).parent
-                # Pass archive_path directly with --name (swap_app_bundle validates --name, not source suffix).
-                query(
-                    str(owo), 'activate', '--swap-app', str(archive_path),
-                    '--name', app_name,
-                    '--apps-dir', str(apps_dir),
-                    '--no-dr-check',
-                    '--lock-held',
-                    timeout=60,
-                )
-        elif info.get('swapped_existing') is False and canonical_raw:
-            canonical_path = Path(canonical_raw)
-            if canonical_path.is_dir() and not canonical_path.is_symlink():
-                shutil.rmtree(canonical_path, ignore_errors=True)
+        try:
+            canonical_raw = info.get('canonical_path')
+            archive_raw = info.get('archive_path')
+            if archive_raw and canonical_raw:
+                archive_path = Path(archive_raw)
+                if archive_path.is_dir():
+                    apps_dir = Path(canonical_raw).parent
+                    # Pass archive_path directly with --name (swap_app_bundle validates --name, not source suffix).
+                    query(
+                        str(owo), 'activate', '--swap-app', str(archive_path),
+                        '--name', app_name,
+                        '--apps-dir', str(apps_dir),
+                        '--no-dr-check',
+                        '--lock-held',
+                        timeout=60,
+                    )
+            elif info.get('swapped_existing') is False and canonical_raw:
+                canonical_path = Path(canonical_raw)
+                if canonical_path.is_dir() and not canonical_path.is_symlink():
+                    shutil.rmtree(canonical_path, ignore_errors=True)
+        except ERRORS as err:
+            if first_error is None:
+                first_error = err
+    if first_error is not None:
+        raise first_error
 
 
 def _resolve_target_exe(new, binary, relative, swapped_apps=None):
@@ -1133,27 +1144,31 @@ def restart(products, old, new, swapped_apps=None):
             ready(new, required)
             if any(proc.poll() is not None for proc in started):
                 raise RuntimeError('updated service exited')
-    except ERRORS:
+    except ERRORS as error:
         if switched:
             switch(current, old)
         for child in reversed(started):
-            if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=10)
+            try:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=10)
+            except ERRORS:
+                pass
         # Restore archived `.app` bundles STRICTLY BEFORE relaunching previous GUI apps.
+        restore_failed = False
         if swapped_this_pass:
             try:
                 restore_archived_apps(new, swapped_this_pass)
             except ERRORS:
-                pass
+                restore_failed = True
         if 'owod' in kicked:
             query('launchctl', 'kickstart', '-k', managed['owod'])
         if 'owod' in stopped:
             _, exe, _, flags = active['owod']
             start(exe, flags)
-        for binary in services:
-            if binary == 'owod':
-                continue
+        non_gui_rb = [b for b in services if b != 'owod' and b not in GUI_BINARIES]
+        gui_apps_rb = [b for b in services if b in GUI_BINARIES]
+        for binary in (*non_gui_rb, *gui_apps_rb):
             if binary in kicked:
                 query('launchctl', 'kickstart', '-k', managed[binary])
             elif binary in stopped:
@@ -1161,6 +1176,8 @@ def restart(products, old, new, swapped_apps=None):
                 start(exe, flags)
         if stopped or kicked:
             ready(old, required)
+        if restore_failed:
+            raise _RetainCandidateError(f'{error} (archived app restore incomplete)') from error
         raise
 
 
@@ -1376,21 +1393,21 @@ def update(root):
                     ignore=shutil.ignore_patterns(APPS_ARCHIVE_DIRNAME, STAGED_APPS_DIRNAME),
                 )
                 staged_products = stage(updatable, source, candidate)
-                if staged_products is None:
-                    staged_products = list(updatable)
                 for product in PRODUCTS:
                     (candidate / f'.cutting-edge-{product}').unlink(missing_ok=True)
 
-            next_commits = {p: commits[p] for p in installed if p in commits}
+            prior_commits = {p: commits[p] for p in installed if p in commits}
+            next_commits = dict(prior_commits)
             for product in staged_products:
                 next_commits[product] = revision
+            # Write prior commits pre-activation; commit `next_commits` only after activation + pack sync succeed.
             write_release_metadata(candidate, {
                 'schema_version': 1,
                 'release_id': candidate.name,
                 'created_unix_ms': int(time.time() * 1000),
                 'source': 'cutting-edge',
                 'previous_release_id': old.name,
-                'commits': next_commits,
+                'commits': prior_commits,
                 'apps': dict((old_meta or {}).get('apps') or {}),
             })
 
@@ -1400,6 +1417,9 @@ def update(root):
                 phase = 'syncing runtime packs'
                 sync_live_packs(candidate, root.parent.parent)
             phase = 'recording verified revision'
+            final_meta = read_release_metadata(candidate) or {}
+            final_meta['commits'] = next_commits
+            write_release_metadata(candidate, final_meta)
             for product in installed:
                 if product in next_commits:
                     (candidate / f'.cutting-edge-{product}').write_text(
@@ -1409,7 +1429,7 @@ def update(root):
                 print(product, 'updated', revision[:12])
     except ERRORS as error:
         ok = False
-        if candidate and candidate != current.resolve():
+        if candidate and candidate != current.resolve() and not isinstance(error, _RetainCandidateError):
             can_remove = phase != 'activating'
             if not can_remove:
                 try:

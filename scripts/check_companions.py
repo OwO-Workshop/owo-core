@@ -118,14 +118,19 @@ def git(repo, *args):
 
 def _read_monorepo_source(subdir, rel_path):
     root_resolved = REPO_ROOT.resolve()
-    source_file = REPO_ROOT / subdir / rel_path
-    if source_file.is_symlink() or not source_file.is_file():
-        raise ValueError(f"missing or symlinked monorepo source: {subdir}/{rel_path}")
-    try:
-        source_file.resolve().relative_to(root_resolved)
-    except ValueError as err:
-        raise ValueError(f"monorepo source escapes repo root: {subdir}/{rel_path}") from err
-    return source_file.read_text(encoding="utf-8")
+    parts = (*Path(subdir).parts, *Path(rel_path).parts)
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"invalid monorepo source path: {subdir}/{rel_path}")
+    cur = REPO_ROOT
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlinked monorepo source path: {subdir}/{rel_path}")
+    if not cur.is_file():
+        raise ValueError(f"missing monorepo source: {subdir}/{rel_path}")
+    if cur.resolve() != root_resolved.joinpath(*parts):
+        raise ValueError(f"monorepo source resolves unexpectedly: {subdir}/{rel_path}")
+    return cur.read_text(encoding="utf-8")
 
 
 def main(argv=None):
@@ -147,23 +152,19 @@ def main(argv=None):
         flags = ", ".join(["--monorepo", *("--" + s for s in EXTERNAL_SERVICES)])
         parser.error("pass --monorepo and/or an external companion repo flag: " + flags)
     services = json.loads(INVENTORY.read_text(encoding="utf-8"))["services"]
-    by_service = {entry["service"]: entry for entry in services}
-    failed = False
+    checks = []
     if args.monorepo:
         for service, subdir in MONOREPO_ROOTS.items():
-            snapshot = by_service[service]
-            actions = declarations(service, _read_monorepo_source(subdir, SOURCES[service]))
-            errors = compare(snapshot, subdir, actions)
-            print(f"{service} {subdir} {len(actions)} declared-only")
-            for error in errors:
-                print(f"{service}: {error}", file=sys.stderr)
-                failed = True
+            checks.append((service, subdir, _read_monorepo_source(subdir, SOURCES[service])))
     for service, path, repo in external_selected:
-        snapshot = by_service[service]
         revision = git(repo, "rev-parse", "--verify", "HEAD").strip()
-        actions = declarations(service, git(repo, "show", f"{revision}:{path}"))
-        errors = compare(snapshot, revision, actions)
-        print(f"{service} {revision} {len(actions)} declared-only")
+        checks.append((service, revision, git(repo, "show", f"{revision}:{path}")))
+    failed = False
+    for service, source_ref, text in checks:
+        snapshot, = (entry for entry in services if entry["service"] == service)
+        actions = declarations(service, text)
+        errors = compare(snapshot, source_ref, actions)
+        print(f"{service} {source_ref} {len(actions)} declared-only")
         for error in errors:
             print(f"{service}: {error}", file=sys.stderr)
             failed = True
