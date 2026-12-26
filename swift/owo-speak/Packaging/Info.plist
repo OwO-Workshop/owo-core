@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>OwO Speak</string>
+	<key>CFBundleExecutable</key>
+	<string>owo-speak</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.owo-workshop.owo-speak</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>OwO Speak</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>2.0.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>OwO Speak captures local camera frames only while a video call app actively subscribes to OwO Speak Camera, with zero network traffic.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>OwO Speak captures microphone audio locally on your Mac for 100% on-device voice dictation.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>OwO Speak transcribes speech locally on your Mac using on-device Apple Silicon speech recognition with zero network traffic.</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>OwO Speak installs a sandboxed, zero-network virtual camera extension so video call apps can display optional local recording overlays.</string>
+</dict>
+</plist>

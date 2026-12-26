@@ -198,7 +198,7 @@ else
     TARGET_PATH="${TARGET_PATH%/}"
   done
 
-  if [ ! -e "$TARGET_PATH" ]; then
+  if [ "$DRY_RUN" -eq 0 ] && [ ! -e "$TARGET_PATH" ]; then
     die "signing target not found: $TARGET_PATH" "path does not exist on disk." "build or stage the binary/.app bundle before invoking scripts/codesign-owo.sh." 1
   fi
 fi
@@ -335,8 +335,49 @@ def extract_team_id_from_cert(sha1: str, cn: str) -> str:
     if subj.returncode != 0:
         return ""
     subj_line = re.sub(r"^subject\s*=\s*", "", subj.stdout.strip())
-    m = re.search(r"(?:^|[/,;\s])OU\s*=\s*([A-Z0-9]{10})(?:$|[/,;\s])", subj_line)
-    return m.group(1) if m else ""
+    parts: list[str] = []
+    if subj_line.startswith("/"):
+        # LibreSSL slash-delimited RDN list: split on unescaped '/'.
+        buf: list[str] = []
+        esc = False
+        for ch in subj_line[1:]:
+            if esc:
+                buf.append(ch)
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "/":
+                parts.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            parts.append("".join(buf).strip())
+    else:
+        # OpenSSL 3 comma-delimited RDN list: split on commas outside quotes/escapes.
+        buf = []
+        in_quotes = False
+        esc = False
+        for ch in subj_line:
+            if esc:
+                buf.append(ch)
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quotes = not in_quotes
+            elif ch == "," and not in_quotes:
+                parts.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            parts.append("".join(buf).strip())
+    for rdn in parts:
+        m = re.fullmatch(r"OU\s*=\s*([A-Z0-9]{10})", rdn)
+        if m:
+            return m.group(1)
+    return ""
 
 
 def list_keychain_identities() -> list[tuple[str, str]]:
@@ -624,7 +665,7 @@ sign_and_verify_target() {
   if [ -n "$ENTITLEMENTS_PATH" ]; then
     codesign_cmd+=(--entitlements "$ENTITLEMENTS_PATH")
   elif [ -n "$ENTITLEMENTS_IF_MISSING_PATH" ]; then
-    if codesign -d --entitlements - --xml -- "$target_path" 2>/dev/null | grep -Fq "<plist"; then
+    if [ -e "$target_path" ] && codesign -d --entitlements - --xml -- "$target_path" 2>/dev/null | grep -Fq "<plist"; then
       codesign_cmd+=(--preserve-metadata=entitlements)
     else
       codesign_cmd+=(--entitlements "$ENTITLEMENTS_IF_MISSING_PATH")
@@ -685,6 +726,9 @@ sign_and_verify_target() {
     if ! missing_tok="$(missing_unified_dr_token "$dr_out" "$RESOLVED_TEAM_ID")"; then
       die "Designated Requirement missing unified Dev <-> Prod token '$missing_tok' on '$target_path'" "codesign -d -r- output: $dr_out" "re-sign via scripts/codesign-owo.sh with a valid Apple Team ID." 1
     fi
+    if printf '%s\n' "$dr_out" | grep -Eiq '\bcdhash\b'; then
+      die "Designated Requirement unexpectedly pins cdhash on '$target_path'" "codesign -d -r- output: $dr_out" "re-sign via scripts/codesign-owo.sh with a valid Apple signing certificate." 1
+    fi
 
     dvv_team_id="$(extract_dvv_team_id "$dvv_out")"
     if [ -z "$dvv_team_id" ] || [ "$dvv_team_id" = "not set" ]; then
@@ -731,11 +775,26 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
       die "refusing to heal symlink directory '$sub'" "OwO Mux.app bundle structure must not contain symlinks." "reinstall OwO Mux.app via scripts/package-mux-app.sh." 1
     fi
   done
+  # Guard OwO Speak.app structure & SystemExtensions before healing nested XPC inside-out.
+  for sub in "$heal_apps/OwO Speak.app/Contents" "$heal_apps/OwO Speak.app/Contents/XPCServices"; do
+    if [ -L "$sub" ]; then
+      die "refusing to heal symlink directory '$sub'" "OwO Speak.app bundle structure must not contain symlinks." "reinstall OwO Speak.app via swift/owo-speak/scripts/build-release-app.sh." 1
+    fi
+  done
+  if [ ! -L "$heal_apps/OwO Speak.app" ] && [ -d "$heal_apps/OwO Speak.app/Contents/Library/SystemExtensions" ]; then
+    die "refusing to heal bundle containing SystemExtensions: '$heal_apps/OwO Speak.app'" "in-place re-signing of SystemExtension bundles is disallowed." "rebuild and install via the official signed bundle pipeline." 1
+  fi
 
   candidates=(
     "$heal_apps/OwO Mux.app/Contents/Helpers/OwO Pty.app"
     "$heal_apps/OwO Mux.app"
     "$heal_apps/OwO Buddy.app"
+    "$heal_apps/OwO Macros.app"
+    "$heal_apps/OwO Speak.app/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc"
+    "$heal_apps/OwO Speak.app"
+    "$heal_apps/OwO Frame.app"
+    "$heal_apps/OwO Print.app"
+    "$heal_apps/OwO OSRS.app"
     "$current_rel/bin/owo"
     "$current_rel/bin/owod"
     "$current_rel/libexec/owo-ptyd"
