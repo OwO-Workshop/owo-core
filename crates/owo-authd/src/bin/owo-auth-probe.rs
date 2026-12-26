@@ -118,6 +118,388 @@ fn workspace(providers: &[String], executor: &dyn CliProbeExecutor) -> Result<Va
     workspace_in_dir(&cwd, providers, executor)
 }
 
+const MAX_LOCAL_TICKET_BYTES: u64 = 256 * 1024;
+const MAX_LOCAL_TICKETS: usize = 50;
+
+fn is_placeholder_cwd(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path == Path::new("/")
+}
+
+fn classify_local_ticket_state(raw_state: &str, labels: &[String]) -> &'static str {
+    let state = raw_state.trim().to_ascii_lowercase();
+    if matches!(state.as_str(), "closed" | "done") {
+        return "closed";
+    }
+    if matches!(state.as_str(), "blocked" | "needs-human" | "needs_human") {
+        return "blocked";
+    }
+    if matches!(
+        state.as_str(),
+        "in_progress" | "in-progress" | "wip" | "working"
+    ) {
+        return "in_progress";
+    }
+    if labels.iter().any(|l| {
+        matches!(
+            l.trim().to_ascii_lowercase().as_str(),
+            "blocked" | "needs-human" | "needs_human"
+        )
+    }) {
+        return "blocked";
+    }
+    if labels.iter().any(|l| {
+        let low = l.trim().to_ascii_lowercase();
+        low.starts_with("runbook:")
+            || matches!(
+                low.as_str(),
+                "in_progress" | "in-progress" | "wip" | "working"
+            )
+    }) {
+        return "in_progress";
+    }
+    "open"
+}
+
+fn parse_ticket_number(id: &str, fallback_seq: u64) -> u64 {
+    id.trim()
+        .strip_prefix('#')
+        .unwrap_or(id.trim())
+        .parse::<u64>()
+        .unwrap_or(fallback_seq)
+}
+
+fn local_issue_json(
+    id: String,
+    number: u64,
+    title: String,
+    state: &str,
+    labels: Vec<String>,
+    body: &str,
+    repo_label: &str,
+) -> Value {
+    let label_values: Vec<Value> = labels
+        .into_iter()
+        .map(|name| serde_json::json!({ "name": name }))
+        .collect();
+    let capped_body: String = body.chars().take(1024).collect();
+    serde_json::json!({
+        "number": number,
+        "id": id,
+        "title": title,
+        "state": state,
+        "labels": label_values,
+        "body": capped_body,
+        "repo": repo_label,
+        "url": Value::Null,
+    })
+}
+
+/// Parses `docs/agents/issue-tracker.md` tables (`| ID | Title | Status | Labels |`) and
+/// checklists (`- [ ] #12 Title`) into `gh issue list`-compatible JSON rows.
+fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> Vec<Value> {
+    let mut issues = Vec::new();
+    let mut next_seq = 1u64;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('|') && line.ends_with('|') {
+            let cells: Vec<&str> = line
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            if cells.iter().all(|c| {
+                !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+            }) {
+                continue;
+            }
+            let first_low = cells[0].to_ascii_lowercase();
+            if matches!(first_low.as_str(), "id" | "#" | "ticket" | "issue") {
+                continue;
+            }
+            let id = cells[0].trim_matches('`').to_owned();
+            let title = cells[1].to_owned();
+            if id.is_empty() || title.is_empty() {
+                continue;
+            }
+            let raw_state = cells.get(2).copied().unwrap_or("open");
+            let labels: Vec<String> = cells
+                .get(3)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().trim_matches('`').to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let state = classify_local_ticket_state(raw_state, &labels);
+            let number = parse_ticket_number(&id, next_seq);
+            next_seq = next_seq.saturating_add(1);
+            if issues.len() >= MAX_LOCAL_TICKETS {
+                break;
+            }
+            issues.push(local_issue_json(
+                id,
+                number,
+                title,
+                state,
+                labels,
+                "Local ticket from issue-tracker.md",
+                repo_label,
+            ));
+            continue;
+        }
+
+        let checklist = line
+            .strip_prefix("- [ ] ")
+            .or_else(|| line.strip_prefix("* [ ] "))
+            .map(|rest| ("open", rest))
+            .or_else(|| {
+                line.strip_prefix("- [x] ")
+                    .or_else(|| line.strip_prefix("- [X] "))
+                    .or_else(|| line.strip_prefix("* [x] "))
+                    .or_else(|| line.strip_prefix("* [X] "))
+                    .map(|rest| ("closed", rest))
+            });
+        if let Some((raw_state, rest)) = checklist {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (id, title) = match trimmed.split_once(char::is_whitespace) {
+                Some((first, tail)) if first.starts_with('#') || first.contains('-') => (
+                    first.trim_matches('*').trim_matches('`').to_owned(),
+                    tail.trim().to_owned(),
+                ),
+                _ => (format!("#{next_seq}"), trimmed.to_owned()),
+            };
+            if title.is_empty() {
+                continue;
+            }
+            let number = parse_ticket_number(&id, next_seq);
+            next_seq = next_seq.saturating_add(1);
+            let state = classify_local_ticket_state(raw_state, &[]);
+            if issues.len() >= MAX_LOCAL_TICKETS {
+                break;
+            }
+            issues.push(local_issue_json(
+                id,
+                number,
+                title,
+                state,
+                Vec::new(),
+                "Local ticket from issue-tracker.md",
+                repo_label,
+            ));
+        }
+    }
+
+    issues
+}
+
+fn parse_local_ticket_file(
+    path: &Path,
+    repo_label: &str,
+    fallback_seq: u64,
+) -> Result<Option<Value>, String> {
+    let Some(stem) = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('.'))
+    else {
+        return Ok(None);
+    };
+    let content = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if owo_ctl::is_permission_denied_io_error(&err) => {
+            return Err(format!("Operation not permitted: {err}"));
+        }
+        Err(_) => return Ok(None),
+    };
+    let mut title: Option<String> = None;
+    let mut raw_state = "open".to_owned();
+    let mut labels: Vec<String> = Vec::new();
+    for line in content.lines().take(24) {
+        let trimmed = line.trim();
+        if title.is_none() {
+            if let Some(h) = trimmed.strip_prefix("# ") {
+                let t = h.trim();
+                if !t.is_empty() {
+                    title = Some(t.to_owned());
+                    continue;
+                }
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(val) = lower
+            .strip_prefix("status:")
+            .or_else(|| lower.strip_prefix("state:"))
+        {
+            let v = val.trim();
+            if !v.is_empty() {
+                raw_state = v.to_owned();
+            }
+        } else if lower.starts_with("labels:") {
+            if let Some((_, raw_labels)) = trimmed.split_once(':') {
+                labels = raw_labels
+                    .trim()
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .split(',')
+                    .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+    }
+    let id = if stem.chars().all(|c| c.is_ascii_digit()) {
+        format!("#{stem}")
+    } else {
+        stem.to_owned()
+    };
+    let number = parse_ticket_number(&id, fallback_seq);
+    let state = classify_local_ticket_state(&raw_state, &labels);
+    let body = content.trim();
+    let body = if body.is_empty() {
+        "No description provided."
+    } else {
+        body
+    };
+    Ok(Some(local_issue_json(
+        id,
+        number,
+        title.unwrap_or_else(|| stem.to_owned()),
+        state,
+        labels,
+        body,
+        repo_label,
+    )))
+}
+
+/// Scans `cwd` (and its enclosing git root if different) for local markdown tickets in
+/// `docs/agents/issue-tracker.md` or `tickets/*.md`, propagating macOS TCC `EPERM` errors.
+fn scan_local_tickets_in_dir(
+    cwd: &Path,
+    git_root: Option<&Path>,
+) -> Result<Option<Vec<Value>>, String> {
+    if is_placeholder_cwd(cwd) {
+        return Ok(None);
+    }
+    let root = git_root.unwrap_or(cwd);
+    let repo_label = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_owned();
+
+    let mut bases: Vec<&Path> = vec![cwd];
+    if let Some(gr) = git_root {
+        if gr != cwd {
+            bases.push(gr);
+        }
+    }
+
+    for &base in &bases {
+        let tracker = base.join("docs").join("agents").join("issue-tracker.md");
+        match std::fs::symlink_metadata(&tracker) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_LOCAL_TICKET_BYTES => {
+                let content = std::fs::read_to_string(&tracker).map_err(|err| {
+                    if owo_ctl::is_permission_denied_io_error(&err) {
+                        format!("Operation not permitted: {err}")
+                    } else {
+                        err.to_string()
+                    }
+                })?;
+                return Ok(Some(parse_issue_tracker_markdown(&content, &repo_label)));
+            }
+            Err(err) if owo_ctl::is_permission_denied_io_error(&err) => {
+                return Err(format!("Operation not permitted: {err}"));
+            }
+            _ => {}
+        }
+    }
+
+    for &base in &bases {
+        let tickets_dir = base.join("tickets");
+        match std::fs::symlink_metadata(&tickets_dir) {
+            Ok(meta) if meta.is_dir() => {
+                let rd = std::fs::read_dir(&tickets_dir).map_err(|err| {
+                    if owo_ctl::is_permission_denied_io_error(&err) {
+                        format!("Operation not permitted: {err}")
+                    } else {
+                        err.to_string()
+                    }
+                })?;
+                let mut md_paths: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                            && std::fs::symlink_metadata(p).is_ok_and(|m| {
+                                m.is_file() && m.len() <= MAX_LOCAL_TICKET_BYTES
+                            })
+                    })
+                    .collect();
+                md_paths.sort();
+                md_paths.truncate(MAX_LOCAL_TICKETS);
+                let mut tickets = Vec::with_capacity(md_paths.len());
+                for (idx, path) in md_paths.iter().enumerate() {
+                    let seq = u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX);
+                    if let Some(issue) = parse_local_ticket_file(path, &repo_label, seq)? {
+                        tickets.push(issue);
+                    }
+                }
+                return Ok(Some(tickets));
+            }
+            Err(err) if owo_ctl::is_permission_denied_io_error(&err) => {
+                return Err(format!("Operation not permitted: {err}"));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(None)
+}
+
+fn issue_dedup_key(row: &Value) -> Option<String> {
+    row.get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            row.get("number")
+                .and_then(Value::as_u64)
+                .map(|n| format!("#{n}"))
+        })
+}
+
+fn merge_gh_and_local_issues(mut gh_rows: Vec<Value>, local_rows: Vec<Value>) -> Vec<Value> {
+    let mut seen = std::collections::BTreeSet::new();
+    for row in &gh_rows {
+        if let Some(key) = issue_dedup_key(row) {
+            seen.insert(key);
+        }
+    }
+    for row in local_rows {
+        let is_new = issue_dedup_key(&row).is_none_or(|key| seen.insert(key));
+        if is_new {
+            gh_rows.push(row);
+        }
+    }
+    gh_rows
+}
+
 fn workspace_in_dir(
     cwd: &Path,
     providers: &[String],
@@ -128,11 +510,11 @@ fn workspace_in_dir(
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis() as u64;
-    let mut in_git_repo = false;
+    let mut git_root: Option<PathBuf> = None;
     for dir in cwd.ancestors() {
         match std::fs::symlink_metadata(dir.join(".git")) {
             Ok(_) => {
-                in_git_repo = true;
+                git_root = Some(dir.to_path_buf());
                 break;
             }
             Err(err) if owo_ctl::is_permission_denied_io_error(&err) => {
@@ -141,7 +523,8 @@ fn workspace_in_dir(
             Err(_) => {}
         }
     }
-    let issues = if enabled(AuthProvider::Gh) && in_git_repo {
+    let local_issues = scan_local_tickets_in_dir(cwd, git_root.as_deref())?;
+    let issues = if enabled(AuthProvider::Gh) && git_root.is_some() {
         let output = executor.run_probe(
             "gh",
             &[
@@ -156,7 +539,7 @@ fn workspace_in_dir(
             ],
         );
         if output.exit_ok {
-            serde_json::from_str::<Vec<Value>>(&output.stdout)
+            let gh_rows = serde_json::from_str::<Vec<Value>>(&output.stdout)
                 .ok()
                 .map(|mut rows| {
                     for row in &mut rows {
@@ -165,15 +548,22 @@ fn workspace_in_dir(
                         }
                     }
                     rows
-                })
+                });
+            match (gh_rows, local_issues) {
+                (Some(gh), Some(local)) => Some(merge_gh_and_local_issues(gh, local)),
+                (Some(gh), None) => Some(gh),
+                (None, Some(local)) => Some(local),
+                (None, None) => None,
+            }
         } else if owo_ctl::is_permission_denied_message(&output.stderr) {
             return Err("Operation not permitted".to_owned());
         } else {
-            None
+            local_issues
         }
     } else {
-        // Non-git workspace or `gh` disabled: emit empty issues so Cache::apply clears failed/stale.
-        Some(Vec::new())
+        // Non-git workspace or `gh` disabled: emit local markdown tickets if present,
+        // else empty issues so Cache::apply clears failed/stale.
+        Some(local_issues.unwrap_or_default())
     };
     let profiles = [AuthProvider::Gh, AuthProvider::Agy, AuthProvider::Tailscale]
         .into_iter()
@@ -579,5 +969,167 @@ mod tests {
         assert!(parse_args(["owo-auth-probe".into(), "--host-id".into(), "all".into()]).is_err());
         assert!(parse_args(["owo-auth-probe".into(), "--profile".into(), "../bad".into()]).is_err());
         assert!(parse_args(["owo-auth-probe".into(), "--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn workspace_scans_local_issue_tracker_and_tickets_dir_without_git() -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!(
+            "owo-probe-local-tickets-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. docs/agents/issue-tracker.md (table + checklist) in a non-git directory.
+        let tracker_ws = base.join("alpha-project");
+        std::fs::create_dir_all(tracker_ws.join("docs").join("agents"))
+            .map_err(|e| e.to_string())?;
+        std::fs::write(
+            tracker_ws
+                .join("docs")
+                .join("agents")
+                .join("issue-tracker.md"),
+            "\
+| ID | Title | Status | Labels |
+|---|---|---|---|
+| #101 | Ship local tracker parity | in_progress | `mux`, `authd` |
+| T-2 | Handle blocked task | open | blocked |
+- [ ] #103 Checklist open item
+- [x] T-4 Checklist done item
+",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let report = workspace_in_dir(&tracker_ws, &[], &MockProbeExecutor)?;
+        let issues = report["issues"]
+            .as_array()
+            .ok_or_else(|| "expected issues array".to_owned())?;
+        assert_eq!(issues.len(), 4);
+        assert_eq!(issues[0]["id"], "#101");
+        assert_eq!(issues[0]["number"], 101);
+        assert_eq!(issues[0]["state"], "in_progress");
+        assert_eq!(issues[0]["repo"], "alpha-project");
+        assert_eq!(issues[1]["id"], "T-2");
+        assert_eq!(issues[1]["state"], "blocked");
+        assert_eq!(issues[2]["id"], "#103");
+        assert_eq!(issues[2]["state"], "open");
+        assert_eq!(issues[3]["id"], "T-4");
+        assert_eq!(issues[3]["state"], "closed");
+
+        // 2. tickets/*.md directory with heading, status, labels, and >1024-char body cap.
+        let dir_ws = base.join("beta-project");
+        std::fs::create_dir_all(dir_ws.join("tickets")).map_err(|e| e.to_string())?;
+        let long_desc = "x".repeat(2000);
+        std::fs::write(
+            dir_ws.join("tickets").join("007.md"),
+            format!("# Fix TCC refresh\nstatus: in-progress\nlabels: [tcc, mux]\n\n{long_desc}\n"),
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(
+            dir_ws.join("tickets").join("t-next.md"),
+            "# Second ticket\nstate: blocked\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let dir_report = workspace_in_dir(&dir_ws, &["gh".to_owned()], &MockProbeExecutor)?;
+        let dir_issues = dir_report["issues"]
+            .as_array()
+            .ok_or_else(|| "expected dir issues array".to_owned())?;
+        assert_eq!(dir_issues.len(), 2);
+        assert_eq!(dir_issues[0]["id"], "#007");
+        assert_eq!(dir_issues[0]["number"], 7);
+        assert_eq!(dir_issues[0]["title"], "Fix TCC refresh");
+        assert_eq!(dir_issues[0]["state"], "in_progress");
+        assert_eq!(dir_issues[0]["repo"], "beta-project");
+        assert_eq!(
+            dir_issues[0]["body"].as_str().map(|s| s.chars().count()),
+            Some(1024)
+        );
+        assert_eq!(dir_issues[1]["id"], "t-next");
+        assert_eq!(dir_issues[1]["state"], "blocked");
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_merges_gh_and_local_tickets_and_falls_back_when_gh_fails() -> Result<(), String> {
+        struct GhIssuesFixture {
+            fail_issues: bool,
+        }
+        impl CliProbeExecutor for GhIssuesFixture {
+            fn run_probe(&self, program: &str, args: &[&str]) -> CliProbeOutput {
+                if program == "gh" && args.starts_with(&["issue", "list"]) {
+                    if self.fail_issues {
+                        return CliProbeOutput {
+                            exit_ok: false,
+                            stdout: String::new(),
+                            stderr: "no github remotes found".to_owned(),
+                        };
+                    }
+                    return CliProbeOutput {
+                        exit_ok: true,
+                        stdout: serde_json::json!([
+                            {
+                                "number": 42,
+                                "title": "Remote GH issue",
+                                "state": "OPEN",
+                                "labels": [{"name": "bug"}],
+                                "body": "from github",
+                                "url": "https://github.com/OwO-Workshop/owo-core/issues/42"
+                            }
+                        ])
+                        .to_string(),
+                        stderr: String::new(),
+                    };
+                }
+                MockProbeExecutor.run_probe(program, args)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "owo-probe-merge-local-gh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("hybrid-repo");
+        let sub = repo.join("crates").join("sub");
+        std::fs::create_dir_all(repo.join(".git")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(repo.join("docs").join("agents")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        std::fs::write(
+            repo.join("docs").join("agents").join("issue-tracker.md"),
+            "| ID | Title | Status | Labels |\n|---|---|---|---|\n| #42 | Duplicate of GH #42 | open | |\n| L-9 | Local-only ticket | open | local |\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Merging GH + local from a subdirectory deduplicates #42 and keeps L-9.
+        let merged = workspace_in_dir(
+            &sub,
+            &["gh".to_owned()],
+            &GhIssuesFixture { fail_issues: false },
+        )?;
+        let merged_issues = merged["issues"]
+            .as_array()
+            .ok_or_else(|| "expected merged issues".to_owned())?;
+        assert_eq!(merged_issues.len(), 2);
+        assert_eq!(merged_issues[0]["number"], 42);
+        assert_eq!(merged_issues[0]["title"], "Remote GH issue");
+        assert_eq!(merged_issues[1]["id"], "L-9");
+        assert_eq!(merged_issues[1]["title"], "Local-only ticket");
+
+        // When `gh issue list` fails in a git repo with local tickets, fall back to local tickets.
+        let fallback = workspace_in_dir(
+            &sub,
+            &["gh".to_owned()],
+            &GhIssuesFixture { fail_issues: true },
+        )?;
+        let fallback_issues = fallback["issues"]
+            .as_array()
+            .ok_or_else(|| "expected local fallback issues".to_owned())?;
+        assert_eq!(fallback_issues.len(), 2);
+        assert_eq!(fallback_issues[1]["id"], "L-9");
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }

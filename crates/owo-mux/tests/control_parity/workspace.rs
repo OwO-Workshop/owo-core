@@ -85,7 +85,7 @@ echo '{"issues":[{"number":7,"title":"Offline demo","state":"OPEN"}],"profiles":
                     .right_panel()
                     .tickets_empty_reason
                     .as_deref()
-                    == Some("Press ⌘R to refresh issues."))
+                    == Some("No git repository or local tickets in this folder."))
             })?;
         } else {
             let reply = call("workspace_status")?;
