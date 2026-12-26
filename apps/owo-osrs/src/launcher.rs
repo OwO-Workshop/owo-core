@@ -567,6 +567,7 @@ pub fn build_launch_plan(config: &LauncherConfig) -> Result<LaunchPlan, OsrsErro
         "--add-opens=java.desktop/com.apple.eawt=ALL-UNNAMED".to_owned(),
         "--add-exports=java.desktop/com.apple.eawt=ALL-UNNAMED".to_owned(),
         "-Xdock:name=Old School RuneScape".to_owned(),
+        "-ea".to_owned(),
         "-cp".to_owned(),
         classpath,
         RUNELITE_MAIN_CLASS.to_owned(),
@@ -831,8 +832,27 @@ mod tests {
         assert!(cp_val.contains("b.jar"));
         assert!(cp_val.contains("play-kit.jar"));
         assert!(!cp_val.contains("ignored.txt"));
-        assert!(plan.args.iter().any(|a| a == RUNELITE_MAIN_CLASS));
-        assert!(plan.args.iter().any(|a| a == "--developer-mode"));
+        let main_idx = plan
+            .args
+            .iter()
+            .position(|a| a == RUNELITE_MAIN_CLASS)
+            .ok_or("missing RuneLite main class arg")?;
+        let dev_mode_idx = plan
+            .args
+            .iter()
+            .position(|a| a == "--developer-mode")
+            .ok_or("missing --developer-mode arg")?;
+        let ea_idx = plan
+            .args
+            .iter()
+            .position(|a| a == "-ea")
+            .ok_or("missing -ea JVM flag required for --developer-mode")?;
+        assert!(ea_idx < cp_idx, "-ea must precede -cp");
+        assert!(cp_idx < main_idx, "-cp must precede RuneLite main class");
+        assert!(
+            main_idx < dev_mode_idx,
+            "RuneLite main class must precede --developer-mode"
+        );
 
         let staged = rl_home
             .join("sideloaded-plugins")
