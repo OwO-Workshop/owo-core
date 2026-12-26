@@ -2947,16 +2947,16 @@ fn check_processes_and_version_alignment(
                                             crate::lifecycle::APPS_ARCHIVE_DIRNAME,
                                             effective.display()
                                         ))
-                                    } else if let Some(active) = active_rev
-                                        .as_deref()
-                                        .filter(|&a| rev != "current" && rev != a)
-                                    {
-                                        Some(format!(
-                                            "PID {} ('{}') is running stale release '{}' while current is '{}'",
-                                            proc_rec.pid, name, rev, active
-                                        ))
                                     } else {
-                                        None
+                                        active_rev
+                                            .as_deref()
+                                            .filter(|&a| rev != "current" && rev != a)
+                                            .map(|active| {
+                                                format!(
+                                                    "PID {} ('{}') is running stale release '{}' while current is '{}'",
+                                                    proc_rec.pid, name, rev, active
+                                                )
+                                            })
                                     }
                                 }
                                 _ => None,
