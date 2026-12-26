@@ -690,6 +690,16 @@ mod rtsps_loopback {
         session_header: &'static str,
         stall_after_play: bool,
     ) -> TestResult<(u16, mpsc::Receiver<String>, tokio::task::JoinHandle<()>)> {
+        spawn_mock_rtsps_server_with_pre_play(acceptor, session_header, stall_after_play, Vec::new())
+            .await
+    }
+
+    async fn spawn_mock_rtsps_server_with_pre_play(
+        acceptor: TlsAcceptor,
+        session_header: &'static str,
+        stall_after_play: bool,
+        pre_play_interleaved: Vec<Vec<u8>>,
+    ) -> TestResult<(u16, mpsc::Receiver<String>, tokio::task::JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let (method_tx, method_rx) = mpsc::channel(32);
@@ -711,6 +721,14 @@ mod rtsps_loopback {
                 };
                 let cseq = find_header(&headers, "cseq").unwrap_or("1");
                 let _ = method_tx.send(method.clone()).await;
+
+                if method == "PLAY" {
+                    for frame in &pre_play_interleaved {
+                        if reader.get_mut().write_all(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                }
 
                 let resp = match method.as_str() {
                     "OPTIONS" => format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n"),
@@ -888,6 +906,57 @@ mod rtsps_loopback {
         }
         assert!(saw_teardown, "expected TEARDOWN after stall timeout");
 
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rtsps_client_skips_leading_rtcp_interleaved_frame_before_play_ok() -> TestResult {
+        let tls = generate_loopback_tls()?;
+        // Real Bambu H2C LIVE555 wire bytes: channel 1, 44-byte (0x002C == ',') RTCP SR.
+        let mut rtcp = Vec::with_capacity(4 + 44);
+        rtcp.extend_from_slice(b"$\x01\x00,");
+        rtcp.extend_from_slice(&[0x80, 0xC8, 0x00, 0x06, 0xFF, 0xFE, 0x0A, 0x0D]);
+        rtcp.resize(4 + 44, 0xAB);
+
+        let (port, mut methods, server_task) = spawn_mock_rtsps_server_with_pre_play(
+            tls.acceptor,
+            "LIVE555;timeout=60",
+            false,
+            vec![rtcp],
+        )
+        .await?;
+
+        let guard = LanGuard::allow_loopback_for_tests();
+        let addr = guard.parse_socket_addr(&format!("127.0.0.1:{port}"))?;
+        let mut cfg = BambuCameraConfig::new(
+            addr,
+            TEST_SERIAL,
+            PrinterModel::H2C,
+            CameraProtocol::Rtsps322,
+            Some(tls.cert_sha256),
+        )?;
+        cfg.decoder_mode = RtspsDecoderMode::RawAnnexB;
+        cfg.stream_read_timeout = Duration::from_secs(3);
+
+        let streamer = BambuCameraStreamer::new(cfg, test_credentials()?)?;
+        let mut stream = streamer.start_stream().await?;
+
+        let mut handshake = Vec::new();
+        for _ in 0..4 {
+            if let Some(m) = timeout(Duration::from_secs(2), methods.recv()).await? {
+                handshake.push(m);
+            }
+        }
+        assert_eq!(handshake, vec!["OPTIONS", "DESCRIBE", "SETUP", "PLAY"]);
+
+        let frame = timeout(Duration::from_secs(2), stream.recv())
+            .await?
+            .ok_or("expected H.264 frame after pre-PLAY RTCP frame")??;
+        assert_eq!(frame.format, CameraFrameFormat::H264AnnexB);
+        assert!(!frame.bytes.is_empty());
+
+        drop(stream);
         server_task.abort();
         Ok(())
     }
