@@ -165,7 +165,7 @@
     },
     {
       "service": "speak",
-      "source": "7e9a60d8907008efb83fc1404d88f899043c19c3",
+      "source": "swift/owo-speak",
       "human": "Speak Studio, pill, menu, hotkeys and Mux ⌘M permissions",
       "observable": "Recording, transcript, preferences, permissions and camera readiness",
       "actions": [
@@ -201,7 +201,7 @@
     },
     {
       "service": "macros",
-      "source": "ab8cd5612540d8f70aaf3b4806f986dad96bb40c",
+      "source": "swift/owo-macros",
       "human": "Macros Studio and Mux ⌘M permissions",
       "observable": "Bindings, pause state, default preset, permissions, relaunch and emitted input",
       "actions": [
@@ -249,7 +249,7 @@
     },
     {
       "service": "print",
-      "source": "aeb0509c8a72d9ba2f8cbf8a22badbfb5a47f1e5",
+      "source": "apps/owo-print",
       "human": "OwO Mux read-only Print view (camera and telemetry strip), CLI onboarding/doctor, and terminal/MCP printer control",
       "observable": "Live print.status StateTable snapshot, OWOR SHM camera frames, model and profile catalogs, sliced .gcode.3mf archives, job state, temperatures, speed, and auxiliary peripherals",
       "actions": [
@@ -270,7 +270,7 @@
     },
     {
       "service": "osrs",
-      "source": "0fc1525c33f69c1490249529aeeea3dd42aa8fab",
+      "source": "apps/owo-osrs",
       "human": "OwO Mux ⌘N×2 Old School RuneScape launch, docked RuneLite stage window, left-rail attention tab, and terminal/MCP OSRS control",
       "observable": "Live osrs.session StateTable snapshot, managed RuneLite process-group lifecycle, docked window coordinates, attention alerts, and validated zero-TCC DrawManager PNG captures with sha256",
       "actions": [

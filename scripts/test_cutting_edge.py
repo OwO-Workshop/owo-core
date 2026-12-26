@@ -1,4 +1,5 @@
 """Offline development installs only. No test invokes the user's services."""
+import io
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
@@ -35,7 +37,7 @@ class Worker(unittest.TestCase):
         self.git('init', '-q')
         self.commit()
         for name, value in (
-                ('remote', lambda product: self.root / '.git'),
+                ('remote', lambda: str(self.root / '.git')),
                 ('stage', self.build), ('restart', self.restart)):
             mock = patch.object(edge, name, value)
             mock.start()
@@ -52,41 +54,153 @@ class Worker(unittest.TestCase):
                  '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture', '--allow-empty')
         self.sha = self.git('rev-parse', 'HEAD')
 
-    def build(self, product, source, destination):
-        self.builds.append(product)
+    def build(self, products, source, destination):
+        self.builds.append(list(products))
         self.assertEqual(self.git('-C', source, 'rev-parse', 'HEAD'), self.sha)
-        if product == self.fail:
+        if self.fail in products:
             raise RuntimeError('injected build failure')
-        (destination / ('owo' if product == 'core' else 'owo-macrosd')).write_text(self.sha)
+        for product in products:
+            (destination / ('owo' if product == 'core' else edge.PRODUCTS[product])).write_text(self.sha)
+        return list(products)
 
-    def restart(self, product, old, new):
+    def restart(self, products, old, new):
         self.assertEqual(self.current.resolve(), old)
-        self.restarts.append(product)
-        if self.fail == 'restart' and product == 'macros':
+        self.restarts.append(list(products))
+        if self.fail == 'restart':
             raise RuntimeError('injected restart failure')
         edge.switch(self.current, new)
 
     def test_install_noop_change_and_retry(self):
+        # Build failure aborts the entire atomic pass: neither core nor macros mutates current.
         self.fail = 'macros'
         self.assertFalse(edge.update(self.root))
-        self.assertEqual(self.builds, ['core', 'macros'])
-        self.assertEqual(self.restarts, ['core'])
-        self.assertEqual((self.old / 'owo').read_text(), 'original')
+        self.assertEqual(self.builds, [['core', 'macros']])
+        self.assertEqual(self.restarts, [])
+        self.assertEqual((self.current / 'owo').read_text(), 'original')
         self.assertEqual((self.current / 'owo-macrosd').read_text(), 'original')
+
+        # Retrying cleanly updates both atomically in 1 candidate, then subsequent check is a no-op.
         self.fail = None
         self.assertTrue(edge.update(self.root))
         self.assertTrue(edge.update(self.root))
-        self.assertEqual(self.builds, ['core', 'macros', 'macros'])
-        self.assertEqual(self.restarts, ['core', 'macros'])
+        self.assertEqual(self.builds, [['core', 'macros'], ['core', 'macros']])
+        self.assertEqual(self.restarts, [['core', 'macros']])
+        meta = edge.read_release_metadata(self.current.resolve())
+        self.assertEqual(meta['commits'], {'core': self.sha, 'macros': self.sha})
+
+        # Activation failure leaves both products at previous atomic SHA until retry succeeds.
         old_sha = self.sha
         self.commit()
         self.fail = 'restart'
         self.assertFalse(edge.update(self.root))
-        self.assertEqual((self.current / 'owo').read_text(), self.sha)
+        self.assertEqual((self.current / 'owo').read_text(), old_sha)
         self.assertEqual((self.current / 'owo-macrosd').read_text(), old_sha)
         self.fail = None
         self.assertTrue(edge.update(self.root))
+        self.assertEqual((self.current / 'owo').read_text(), self.sha)
         self.assertEqual((self.current / 'owo-macrosd').read_text(), self.sha)
+        meta = edge.read_release_metadata(self.current.resolve())
+        self.assertEqual(meta['commits'], {'core': self.sha, 'macros': self.sha})
+
+    def test_single_ls_remote_single_fetch_and_single_candidate_across_all_products(self):
+        for binary in ('owo-speak', 'owo-printd', 'owo-osrsd', 'owo-frame'):
+            (self.old / binary).write_text('original')
+        orig_query = edge.query
+        ls_remotes = []
+        fetches = []
+
+        def spy_query(*args, **kwargs):
+            if args[:2] == ('git', 'ls-remote'):
+                ls_remotes.append(args)
+            elif args[:2] == ('git', 'fetch'):
+                fetches.append((args, kwargs.get('cwd')))
+            return orig_query(*args, **kwargs)
+
+        with patch.object(edge, 'query', side_effect=spy_query):
+            self.assertTrue(edge.update(self.root))
+
+        self.assertEqual(len(ls_remotes), 1)
+        self.assertEqual(len(fetches), 1)
+        self.assertIn('--depth=1', fetches[0][0])
+        self.assertEqual(self.builds, [['core', 'speak', 'macros', 'print', 'osrs', 'frame']])
+        self.assertEqual(self.restarts, [['core', 'speak', 'macros', 'print', 'osrs', 'frame']])
+        meta = edge.read_release_metadata(self.current.resolve())
+        self.assertEqual(
+            meta['commits'],
+            {prod: self.sha for prod in ('core', 'speak', 'macros', 'print', 'osrs', 'frame')},
+        )
+
+    def test_legacy_pre_monorepo_receipt_upgrades_atomically(self):
+        for binary in ('owo-osrsd', 'owo-frame'):
+            (self.old / binary).write_text('original')
+        # Simulate pre-monorepo release with divergent per-repo .cutting-edge-* receipts and no release.json.
+        (self.old / '.cutting-edge-core').write_text('1' * 40 + '\n')
+        (self.old / '.cutting-edge-macros').write_text('2' * 40 + '\n')
+        (self.old / '.cutting-edge-osrs').write_text('3' * 40 + '\n')
+        (self.old / '.cutting-edge-frame').write_text('4' * 40 + '\n')
+        self.assertIsNone(edge.read_release_metadata(self.old))
+
+        self.assertTrue(edge.update(self.root))
+        upgraded = self.current.resolve()
+        self.assertNotEqual(upgraded, self.old)
+        meta = edge.read_release_metadata(upgraded)
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta['source'], 'cutting-edge')
+        self.assertEqual(meta['previous_release_id'], self.old.name)
+        expected = {p: self.sha for p in ('core', 'macros', 'osrs', 'frame')}
+        self.assertEqual(meta['commits'], expected)
+        for prod in expected:
+            self.assertEqual((upgraded / f'.cutting-edge-{prod}').read_text().strip(), self.sha)
+
+        # Also verify legacy release.json with divergent multi-repo SHAs upgrades cleanly on next commit.
+        self.commit()
+        edge.write_release_metadata(upgraded, {
+            'schema_version': 1,
+            'release_id': upgraded.name,
+            'created_unix_ms': 1_700_000_000_000,
+            'source': 'cutting-edge',
+            'previous_release_id': self.old.name,
+            'commits': {'core': 'a' * 40, 'macros': 'b' * 40, 'osrs': 'c' * 40, 'frame': 'd' * 40},
+            'apps': {},
+        })
+        self.assertTrue(edge.update(self.root))
+        second = self.current.resolve()
+        self.assertEqual(
+            edge.read_release_metadata(second)['commits'],
+            {p: self.sha for p in ('core', 'macros', 'osrs', 'frame')},
+        )
+
+    def test_speak_system_extension_skips_speak_with_log_and_updates_remaining_products(self):
+        apps_dir = self.root / 'Applications'
+        sys_ext = apps_dir / 'OwO Speak.app/Contents/Library/SystemExtensions/dev.owo.cam.systemextension'
+        sys_ext.mkdir(parents=True)
+        for binary in ('owo-osrsd', 'owo-frame'):
+            (self.old / binary).write_text('original')
+        prior_speak_sha = '9' * 40
+        (self.old / '.cutting-edge-speak').write_text(prior_speak_sha + '\n')
+
+        buf = io.StringIO()
+        with patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': str(apps_dir)}), redirect_stdout(buf):
+            self.assertTrue(edge.update(self.root))
+        output = buf.getvalue()
+        self.assertIn('speak skipped', output)
+        self.assertIn('SystemExtensions', output)
+        self.assertEqual(self.builds, [['core', 'macros', 'osrs', 'frame']])
+        self.assertEqual(self.restarts, [['core', 'macros', 'osrs', 'frame']])
+        self.assertTrue(sys_ext.exists())
+        meta = edge.read_release_metadata(self.current.resolve())
+        self.assertEqual(meta['commits']['core'], self.sha)
+        self.assertEqual(meta['commits']['macros'], self.sha)
+        self.assertEqual(meta['commits']['osrs'], self.sha)
+        self.assertEqual(meta['commits']['frame'], self.sha)
+        self.assertEqual(meta['commits']['speak'], prior_speak_sha)
+
+        # Next check at the same SHA must be a no-op (no rebuild loop because speak was skipped).
+        buf2 = io.StringIO()
+        with patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': str(apps_dir)}), redirect_stdout(buf2):
+            self.assertTrue(edge.update(self.root))
+        self.assertEqual(len(self.builds), 1)
+        self.assertIn('speak skipped', buf2.getvalue())
 
     def test_unsafe_head_never_builds(self):
         for output in ['', 'a'*40, 'zz\tHEAD', 'f'*39+'\tHEAD', '0'*40+'\trefs/pull/1/head']:
@@ -995,22 +1109,27 @@ class Activation(unittest.TestCase):
     def test_stage_macros_preserves_bundle_app_signature_without_resigning(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             source = Path(tmp) / 'source'
-            (source / '.build/release').mkdir(parents=True)
-            (source / '.build/release/owo-macrosd').write_text('bin')
+            pkg = source / 'swift/owo-macros'
+            (pkg / '.build/release').mkdir(parents=True)
+            (pkg / '.build/release/owo-macrosd').write_text('bin')
             dest = self.root / 'staged-macros'
             dest.mkdir()
             (dest / 'libexec').mkdir()
             (dest / 'libexec/owo-macrosd').write_text('stale-gui')
 
             commands = []
+            cwds = []
 
             def fake_run(args, **kwargs):
                 commands.append(tuple(str(a) for a in args))
+                cwds.append(kwargs.get('cwd'))
                 return MagicMock(returncode=0)
 
             with patch.object(edge.subprocess, 'run', side_effect=fake_run):
                 edge.stage('macros', source, dest)
 
+            self.assertEqual(commands[0], ('swift', 'build', '-c', 'release', '--product', 'owo-macrosd'))
+            self.assertEqual(cwds[0], pkg)
             # Must NOT re-sign OwO Macros.app (bundle-app.sh already signs with runtime + DR + entitlements).
             self.assertFalse(any(c[:2] == ('codesign', '--force') for c in commands))
             verify_cmds = [c for c in commands if c[:4] == ('codesign', '--verify', '--deep', '--strict')]
@@ -1018,16 +1137,19 @@ class Activation(unittest.TestCase):
             self.assertTrue(verify_cmds[0][-1].endswith(f'{edge.STAGED_APPS_DIRNAME}/OwO Macros.app'))
             self.assertFalse((dest / 'libexec/owo-macrosd').exists())
 
-    def test_print_product_registration_and_remote(self):
-        self.assertEqual(edge.PRODUCT_REPOS['print'], 'OwO-Workshop/owo-print-v2.git')
-        self.assertEqual(edge.remote('print'), 'https://github.com/OwO-Workshop/owo-print-v2.git')
-        self.assertEqual(edge.PRODUCT_REPOS['osrs'], 'OwO-Workshop/owo-osrs.git')
-        self.assertEqual(edge.remote('osrs'), 'https://github.com/OwO-Workshop/owo-osrs.git')
+    def test_monorepo_product_registration_and_single_remote(self):
+        self.assertEqual(edge.MONOREPO_REPO, 'OwO-Workshop/owo-core.git')
+        self.assertEqual(edge.remote(), 'https://github.com/OwO-Workshop/owo-core.git')
+        self.assertFalse(hasattr(edge, 'PRODUCT_REPOS'))
+        self.assertEqual(edge.PRODUCT_SUBDIRS['print'], 'apps/owo-print')
+        self.assertEqual(edge.PRODUCT_SUBDIRS['osrs'], 'apps/owo-osrs')
+        self.assertEqual(edge.PRODUCT_SUBDIRS['speak'], 'swift/owo-speak')
+        self.assertEqual(edge.PRODUCT_SUBDIRS['macros'], 'swift/owo-macros')
+        self.assertEqual(edge.PRODUCT_SUBDIRS['frame'], 'swift/owo-frame')
         self.assertEqual(edge.PRODUCTS['osrs'], 'owo-osrsd')
         self.assertEqual(edge.APPS['osrs'], 'OwO OSRS.app')
         self.assertEqual(edge.BINARY_APPS['owo-osrsd'], 'OwO OSRS.app')
         self.assertEqual(edge.LAUNCHD_LABELS['owo-osrsd'], 'dev.owo.osrsd')
-        self.assertEqual(edge.remote('core'), 'https://github.com/OwO-Workshop/owo-core.git')
 
     def test_stage_osrs_builds_rust_binary_packages_and_verifies_without_resigning(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
@@ -1037,7 +1159,7 @@ class Activation(unittest.TestCase):
             osrsd = release_bins / 'owo-osrsd'
             osrsd.write_text('bin-osrsd')
             osrsd.chmod(0o755)
-            plugin_dir = source / 'runelite-plugin'
+            plugin_dir = source / 'apps/owo-osrs/runelite-plugin'
             plugin_jar = plugin_dir / 'build/libs/owo-osrs-bridge.jar'
             plugin_jar.parent.mkdir(parents=True)
             plugin_jar.write_bytes(b'PK\x03\x04fake-jar')
@@ -1063,7 +1185,7 @@ class Activation(unittest.TestCase):
             self.assertEqual(commands[1], ('./gradlew', '--no-daemon', 'jar'))
             self.assertEqual(cwds[1], plugin_dir)
             self.assertFalse(any(c[0] == 'swift' for c in commands))
-            pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-app.sh']
+            pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'apps/owo-osrs/scripts/package-app.sh']
             self.assertEqual(len(pkg_cmds), 1)
             self.assertIn('--sign', pkg_cmds[0])
             self.assertIn('--bundle-version', pkg_cmds[0])
@@ -1133,7 +1255,7 @@ class Activation(unittest.TestCase):
 
             self.assertEqual(commands[0], ('cargo', 'build', '--locked', '--release', '--bin', 'owo-printd'))
             self.assertFalse(any(c[0] == 'swift' for c in commands))
-            pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-app.sh']
+            pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'apps/owo-print/scripts/package-app.sh']
             self.assertEqual(len(pkg_cmds), 1)
             self.assertIn('--sign', pkg_cmds[0])
             self.assertIn('--bundle-version', pkg_cmds[0])
@@ -1445,22 +1567,23 @@ class Activation(unittest.TestCase):
         self.assertEqual(found['owo-ptyd'][3], ['serve'])
         self.assertIsNone(edge.app_bundle(ptyd_exe))
 
-    def test_frame_product_registration_and_remote(self):
+    def test_frame_product_registration_and_subdir(self):
         self.assertEqual(edge.PRODUCTS['frame'], 'owo-frame')
         self.assertEqual(edge.APPS['frame'], 'OwO Frame.app')
         self.assertEqual(edge.BINARY_APPS['owo-frame'], 'OwO Frame.app')
         self.assertIn('owo-frame', edge.GUI_BINARIES)
-        self.assertEqual(edge.PRODUCT_REPOS['frame'], 'OwO-Workshop/owo-frame.git')
-        self.assertEqual(edge.remote('frame'), 'https://github.com/OwO-Workshop/owo-frame.git')
+        self.assertEqual(edge.PRODUCT_SUBDIRS['frame'], 'swift/owo-frame')
+        self.assertEqual(edge.remote(), 'https://github.com/OwO-Workshop/owo-core.git')
         self.assertEqual(edge.LAUNCHD_LABELS['owo-frame'], 'dev.owo.frame')
 
     def test_stage_frame_builds_swift_passes_bundle_version_and_verifies_without_resigning(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             source = Path(tmp) / 'source'
-            (source / '.build/release').mkdir(parents=True)
-            (source / '.build/release/owo-frame').write_text('bin-frame')
-            (source / 'scripts').mkdir()
-            (source / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
+            pkg = source / 'swift/owo-frame'
+            (pkg / '.build/release').mkdir(parents=True)
+            (pkg / '.build/release/owo-frame').write_text('bin-frame')
+            (pkg / 'scripts').mkdir()
+            (pkg / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
 
             dest = self.root / 'staged-frame'
             dest.mkdir()
@@ -1469,20 +1592,23 @@ class Activation(unittest.TestCase):
             (dest / 'libexec/owo-frame').write_text('stale-libexec')
 
             commands = []
+            cwds = []
 
             def fake_run(args, **kwargs):
                 commands.append(tuple(str(a) for a in args))
+                cwds.append(kwargs.get('cwd'))
                 return MagicMock(returncode=0)
 
             with patch.object(edge.subprocess, 'run', side_effect=fake_run):
                 edge.stage('frame', source, dest)
 
             self.assertEqual(commands[0], ('swift', 'build', '-c', 'release', '--product', 'owo-frame'))
+            self.assertEqual(cwds[0], pkg)
             bundle_cmds = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh']
             self.assertEqual(len(bundle_cmds), 1)
             self.assertEqual(bundle_cmds[0][:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
             self.assertTrue(bundle_cmds[0][3].startswith('2.0.0.'))
-            self.assertEqual(bundle_cmds[0][4], str(source / '.build/release/owo-frame'))
+            self.assertEqual(bundle_cmds[0][4], str(pkg / '.build/release/owo-frame'))
             self.assertEqual(bundle_cmds[0][5], str(dest / edge.STAGED_APPS_DIRNAME))
             self.assertFalse(any(c[:2] == ('codesign', '--force') for c in commands))
             verify_cmds = [c for c in commands if c[:6] == ('codesign', '--verify', '--deep', '--strict', '-v', '--')]
@@ -1494,11 +1620,12 @@ class Activation(unittest.TestCase):
     def test_stage_swift_bundle_version_gating_for_macros_and_speak(self):
         # Macros receives --bundle-version when declared, and fails closed on symlinked bundle-app.sh.
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-            source = Path(tmp) / 'macros-src'
-            (source / '.build/release').mkdir(parents=True)
-            (source / '.build/release/owo-macrosd').write_text('bin')
-            (source / 'scripts').mkdir()
-            (source / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
+            source = Path(tmp) / 'monorepo-src'
+            pkg = source / 'swift/owo-macros'
+            (pkg / '.build/release').mkdir(parents=True)
+            (pkg / '.build/release/owo-macrosd').write_text('bin')
+            (pkg / 'scripts').mkdir()
+            (pkg / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
             dest = self.root / 'staged-macros-bv'
             dest.mkdir()
             commands = []
@@ -1509,8 +1636,8 @@ class Activation(unittest.TestCase):
 
             real_script = Path(tmp) / 'outside-bundle.sh'
             real_script.write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
-            (source / 'scripts/bundle-app.sh').unlink()
-            (source / 'scripts/bundle-app.sh').symlink_to(real_script)
+            (pkg / 'scripts/bundle-app.sh').unlink()
+            (pkg / 'scripts/bundle-app.sh').symlink_to(real_script)
             commands.clear()
             with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
                 edge.stage('macros', source, dest)
@@ -1525,12 +1652,13 @@ class Activation(unittest.TestCase):
         ]
         for label, script_body, supports_bv in cases:
             with self.subTest(speak_case=label), tempfile.TemporaryDirectory(dir=self.root) as tmp:
-                source = Path(tmp) / 'speak-src'
-                (source / '.build/release').mkdir(parents=True)
-                (source / '.build/release/owo-speak').write_text('bin')
-                (source / '.build/release/owo-core-xpc').write_text('xpc')
-                (source / 'scripts').mkdir()
-                (source / 'scripts/bundle-app.sh').write_text(script_body)
+                source = Path(tmp) / 'monorepo-speak-src'
+                pkg = source / 'swift/owo-speak'
+                (pkg / '.build/release').mkdir(parents=True)
+                (pkg / '.build/release/owo-speak').write_text('bin')
+                (pkg / '.build/release/owo-core-xpc').write_text('xpc')
+                (pkg / 'scripts').mkdir()
+                (pkg / 'scripts/bundle-app.sh').write_text(script_body)
                 dest = self.root / f'staged-speak-{label}'
                 dest.mkdir()
                 commands = []
@@ -1539,12 +1667,210 @@ class Activation(unittest.TestCase):
                 bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
                 if supports_bv:
                     self.assertEqual(bundle_cmd[:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
-                    self.assertEqual(bundle_cmd[4], str(source / '.build/release/owo-speak'))
-                    self.assertEqual(bundle_cmd[5], str(source / '.build/release/owo-core-xpc'))
+                    self.assertEqual(bundle_cmd[4], str(pkg / '.build/release/owo-speak'))
+                    self.assertEqual(bundle_cmd[5], str(pkg / '.build/release/owo-core-xpc'))
                 else:
                     self.assertNotIn('--bundle-version', bundle_cmd)
-                    self.assertEqual(bundle_cmd[2], str(source / '.build/release/owo-speak'))
-                    self.assertEqual(bundle_cmd[3], str(source / '.build/release/owo-core-xpc'))
+                    self.assertEqual(bundle_cmd[2], str(pkg / '.build/release/owo-speak'))
+                    self.assertEqual(bundle_cmd[3], str(pkg / '.build/release/owo-core-xpc'))
+
+    def test_stage_all_products_shares_one_cargo_target_and_one_bundle_version(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'monorepo'
+            release_bins = source / 'target/release'
+            release_bins.mkdir(parents=True)
+            for name in ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd', 'owo-buddy-app',
+                         'owo-authd', 'owo-printd', 'owo-osrsd'):
+                p = release_bins / name
+                p.write_text(f'bin-{name}')
+                p.chmod(0o755)
+            scripts_dir = source / 'scripts'
+            scripts_dir.mkdir()
+            for helper in ('cutting-edge-worker.sh', 'cutting_edge.py', 'codesign-owo.sh'):
+                h = scripts_dir / helper
+                h.write_text('#!/bin/sh\n')
+                h.chmod(0o755)
+            cdir = source / 'crates/owo-mux'
+            cdir.mkdir(parents=True)
+            (cdir / 'owo-component.json').write_text(json.dumps({'schema_version': 2, 'service_id': 'mux', 'version': '2.0.0'}))
+            jar = source / 'apps/owo-osrs/runelite-plugin/build/libs/owo-osrs-bridge.jar'
+            jar.parent.mkdir(parents=True)
+            jar.write_bytes(b'PK\x03\x04jar')
+            for subdir, bins in (
+                ('swift/owo-speak', ('owo-speak', 'owo-core-xpc')),
+                ('swift/owo-macros', ('owo-macrosd',)),
+                ('swift/owo-frame', ('owo-frame',)),
+            ):
+                pkg = source / subdir
+                (pkg / '.build/release').mkdir(parents=True)
+                for b in bins:
+                    (pkg / '.build/release' / b).write_text('bin')
+                (pkg / 'scripts').mkdir()
+                (pkg / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
+
+            dest = self.root / 'staged-all'
+            dest.mkdir()
+            commands = []
+            cargo_targets = set()
+
+            def fake_run(args, **kwargs):
+                commands.append(tuple(str(a) for a in args))
+                cargo_targets.add(kwargs['env']['CARGO_TARGET_DIR'])
+                return MagicMock(returncode=0)
+
+            all_prods = ['core', 'speak', 'macros', 'print', 'osrs', 'frame']
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                staged = edge.stage(all_prods, source, dest)
+
+            self.assertEqual(staged, all_prods)
+            self.assertEqual(cargo_targets, {str(source / 'target')})
+            # Exactly ONE cargo build invocation builds core + print + osrs together.
+            cargo_cmds = [c for c in commands if c[0] == 'cargo']
+            self.assertEqual(cargo_cmds, [('cargo', 'build', '--workspace', '--locked', '--release', '--bins')])
+            # Every packaged app uses the exact same single bundle_version.
+            bundle_versions = set()
+            for cmd in commands:
+                if '--bundle-version' in cmd:
+                    bundle_versions.add(cmd[cmd.index('--bundle-version') + 1])
+            self.assertEqual(len(bundle_versions), 1)
+            self.assertTrue(next(iter(bundle_versions)).startswith('2.0.0.'))
+            # GUI binaries from workspace cargo build stay out of libexec/ and root.
+            self.assertFalse((dest / 'libexec/owo-printd').exists())
+            self.assertFalse((dest / 'libexec/owo-osrsd').exists())
+
+    def test_atomic_restart_aborts_before_any_mutation_when_any_service_is_busy(self):
+        staged = self.new / edge.STAGED_APPS_DIRNAME
+        for app_name in ('OwO Mux.app', 'OwO Speak.app', 'OwO Macros.app', 'OwO Print.app', 'OwO OSRS.app', 'OwO Frame.app'):
+            (staged / app_name).mkdir(parents=True)
+        owod_exe = self.old / 'bin/owod'
+        active = {
+            'owod': (100, owod_exe, 'bin/owod', ['serve']),
+            'owo-speak': (101, self.old / 'owo-speak', 'owo-speak', []),
+            'owo-macrosd': (102, self.old / 'owo-macrosd', 'owo-macrosd', []),
+            'owo-printd': (103, self.old / 'owo-printd', 'owo-printd', []),
+            'owo-osrsd': (104, self.old / 'owo-osrsd', 'owo-osrsd', []),
+            'owo-frame': (105, self.old / 'owo-frame', 'owo-frame', []),
+        }
+        all_prods = ['core', 'speak', 'macros', 'print', 'osrs', 'frame']
+        busy_cases = [
+            ('speak', {'speak': {'state': 'recording'}}, 'Speak is busy'),
+            ('macros', {'macros': {'capturing': True}}, 'Macros is capturing'),
+            ('print', {'print': {'printers': [{'id': 'h2c', 'state': 'running'}]}}, 'Print is busy'),
+            ('osrs', {'osrs': {'running': True, 'state': 'running'}}, 'OSRS is busy'),
+        ]
+        for label, overrides, expected_err in busy_cases:
+            with self.subTest(busy=label):
+                def fake_control(release, *args):
+                    if args == ('--discover',):
+                        return {'services': [
+                            {'service_id': 'speak'}, {'service_id': 'macros'},
+                            {'service_id': 'print'}, {'service_id': 'osrs'},
+                            {'service_id': 'frame'}, {'service_id': 'ptyd'},
+                        ]}
+                    if args == ('speak', 'status'):
+                        return overrides.get('speak', {'state': 'idle'})
+                    if args == ('macros', 'status'):
+                        return overrides.get('macros', {'capturing': False})
+                    if args == ('print', 'list_printers'):
+                        return overrides.get('print', {'printers': [{'id': 'h2c', 'state': 'idle'}]})
+                    if args == ('osrs', 'status'):
+                        return overrides.get('osrs', {'running': False, 'state': 'stopped'})
+                    if args == ('ptyd', 'session_list'):
+                        return {'sessions': [{'live': True}]}
+                    return {}
+
+                with patch.object(edge, 'running', return_value=dict(active)), \
+                        patch.object(edge, 'control', side_effect=fake_control), \
+                        patch.object(edge, 'stop') as stop_mock, \
+                        patch.object(edge, 'swap_staged_apps') as swap_mock:
+                    with self.assertRaisesRegex(RuntimeError, expected_err):
+                        edge.restart(all_prods, self.old, self.new)
+                stop_mock.assert_not_called()
+                swap_mock.assert_not_called()
+                self.assertEqual(self.current.resolve(), self.old)
+
+    def test_stage_skips_speak_on_system_extension_without_failing_other_products(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'monorepo'
+            pkg = source / 'swift/owo-frame'
+            (pkg / '.build/release').mkdir(parents=True)
+            (pkg / '.build/release/owo-frame').write_text('bin-frame')
+            (pkg / 'scripts').mkdir()
+            (pkg / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
+
+            apps_dir = self.root / 'Applications'
+            sys_ext = apps_dir / 'OwO Speak.app/Contents/Library/SystemExtensions/dev.owo.cam.systemextension'
+            sys_ext.mkdir(parents=True)
+            dest = self.root / 'staged-sysext'
+            dest.mkdir()
+
+            commands = []
+            buf = io.StringIO()
+            with patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': str(apps_dir)}), \
+                    patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)), \
+                    redirect_stdout(buf):
+                staged = edge.stage(['speak', 'frame'], source, dest)
+
+            self.assertEqual(staged, ['frame'])
+            self.assertIn('speak skipped', buf.getvalue())
+            self.assertTrue(sys_ext.exists())
+            self.assertFalse(any('owo-speak' in c for c in commands))
+            self.assertTrue(any('owo-frame' in c for c in commands))
+
+    def test_atomic_multi_product_restart_waits_only_for_preserved_online_then_all_required(self):
+        owod_exe = self.old / 'bin/owod'
+        auth_exe = self.old / 'libexec/owo-authd'
+        speak_exe = self.old / 'OwO Speak.app/Contents/MacOS/owo-speak'
+        osrs_exe = self.old / 'OwO OSRS.app/Contents/MacOS/owo-osrsd'
+        frame_exe = self.old / 'OwO Frame.app/Contents/MacOS/owo-frame'
+        active = {
+            'owod': (100, owod_exe, 'bin/owod', ['serve']),
+            'owo-authd': (101, auth_exe, 'libexec/owo-authd', []),
+            'owo-speak': (102, speak_exe, 'OwO Speak.app/Contents/MacOS/owo-speak', []),
+            'owo-osrsd': (103, osrs_exe, 'OwO OSRS.app/Contents/MacOS/owo-osrsd', []),
+            'owo-frame': (104, frame_exe, 'OwO Frame.app/Contents/MacOS/owo-frame', []),
+        }
+        ready_calls = []
+        stopped = []
+        started = []
+
+        def fake_control(release, *args):
+            if args == ('--discover',):
+                return {'services': [
+                    {'service_id': 'auth'}, {'service_id': 'speak'},
+                    {'service_id': 'osrs'}, {'service_id': 'frame'},
+                    {'service_id': 'ptyd'},
+                ]}
+            if args == ('speak', 'status'):
+                return {'state': 'idle'}
+            if args == ('osrs', 'status'):
+                return {'running': False, 'state': 'stopped'}
+            if args == ('ptyd', 'session_list'):
+                return {'sessions': [{'live': True}]}
+            return {}
+
+        def fake_start(exe, flags):
+            started.append(Path(exe).name)
+            m = MagicMock()
+            m.poll.return_value = None
+            return m
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': 'forbid'}), \
+                patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', side_effect=fake_control), \
+                patch.object(edge, 'probe_hub_identity', return_value=(100, 1)), \
+                patch.object(edge, 'stop', side_effect=lambda pid, exe: stopped.append(Path(exe).name)), \
+                patch.object(edge, 'start', side_effect=fake_start), \
+                patch.object(edge, 'ready', side_effect=lambda rel, req, **kw: ready_calls.append((set(req), kw.get('previous_hub_identity')))):
+            edge.restart(['core', 'speak', 'osrs', 'frame'], self.old, self.new)
+
+        self.assertEqual(self.current.resolve(), self.new)
+        self.assertEqual(stopped[-1], 'owod')
+        self.assertEqual(started[0], 'owod')
+        # First ready waits ONLY for preserved ptyd (not stopped speak/osrs/frame) + hub identity.
+        self.assertEqual(ready_calls[0], ({'ptyd'}, (100, 1)))
+        # Final ready waits for all restarted + preserved services.
+        self.assertEqual(ready_calls[-1], ({'auth', 'speak', 'osrs', 'frame', 'ptyd'}, None))
 
     def test_running_tracks_frame_app_bundle_and_restart_kickstarts_launchd(self):
         apps_dir = self.home / 'Applications'
@@ -1760,10 +2086,11 @@ class Activation(unittest.TestCase):
         (self.old / 'bin/owo').write_text('#!/bin/sh\n')
         created = []
 
-        def fake_stage(product, source, destination):
+        def fake_stage(products, source, destination):
             created.append(destination)
+            return list(products)
 
-        def fake_restart(product, old, new):
+        def fake_restart(products, old, new):
             raise RuntimeError('injected activation failure')
 
         def fake_query(*args, **kwargs):
