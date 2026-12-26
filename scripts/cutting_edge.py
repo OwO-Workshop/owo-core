@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """One update pass for the opt-in development channel. The Control service owns scheduling."""
 from datetime import datetime, timezone
+import ctypes
+import errno
 import fcntl
+import functools
 import json
 import os
 import re
@@ -44,7 +47,39 @@ ACTIVATE_LOCK_FILENAME = '.activate.lock'
 RELEASE_METADATA_FILENAME = 'release.json'
 STAGED_APPS_DIRNAME = '.staged-apps'
 APPS_ARCHIVE_DIRNAME = 'apps-archive'
+PROC_PIDPATHINFO_MAXSIZE = 4096
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+@functools.lru_cache(maxsize=1)
+def _get_libproc():
+    if sys.platform != 'darwin':
+        return None
+    try:
+        lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        return lib
+    except (OSError, AttributeError):
+        return None
+
+
+def _proc_pidpath(pid):
+    """Return `(live_path, unlinked)` via Darwin `proc_pidpath`, or `(None, False)` if unavailable."""
+    if pid <= 0 or pid > 2_147_483_647:
+        return (None, False)
+    lib = _get_libproc()
+    if lib is None:
+        return (None, False)
+    buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
+    ctypes.set_errno(0)
+    rc = lib.proc_pidpath(int(pid), buf, PROC_PIDPATHINFO_MAXSIZE)
+    if rc > 0:
+        raw = buf.value.decode('utf-8', 'surrogateescape')
+        return (raw or None, False)
+    if ctypes.get_errno() == errno.ENOENT:
+        return (None, True)
+    return (None, False)
 
 
 def resolve_identity(env=None):
@@ -1110,6 +1145,109 @@ def _normalize_proc_path(raw):
     return Path(raw)
 
 
+def _live_user_processes():
+    """Return `(pid_or_none, comm_path, live_path, unlinked)` tuples for the current user."""
+    entries = []
+    for line in query('ps', '-ww', '-U', str(os.getuid()), '-o', 'pid=,comm=').splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            pid = int(parts[0])
+            comm_path = _normalize_proc_path(parts[1])
+            live_raw, unlinked = _proc_pidpath(pid)
+            live_path = _normalize_proc_path(live_raw) if live_raw else None
+            entries.append((pid, comm_path, live_path, unlinked))
+        else:
+            entries.append((None, _normalize_proc_path(stripped), None, False))
+    return entries
+
+
+def _live_process_paths():
+    return [
+        live_path if live_path is not None else comm_path
+        for _, comm_path, live_path, _ in _live_user_processes()
+    ]
+
+
+def _norm_bases(path):
+    p = Path(path)
+    bases = {p, _normalize_proc_path(str(p))}
+    try:
+        bases.add(_normalize_proc_path(str(p.resolve())))
+    except OSError:
+        pass
+    return bases
+
+
+def _release_has_live_process(release_dir, proc_paths=None):
+    if proc_paths is None:
+        proc_paths = _live_process_paths()
+    bases = _norm_bases(release_dir)
+    return any(any(b in p.parents for b in bases) for p in proc_paths)
+
+
+def _is_stale_release_path(root, path, active_release_name=None):
+    if path is None:
+        return False
+    norm = _normalize_proc_path(str(path))
+    for base in _norm_bases(root):
+        if base in norm.parents:
+            rel_parts = norm.relative_to(base).parts
+            if len(rel_parts) >= 2 and rel_parts[1] == APPS_ARCHIVE_DIRNAME:
+                return True
+            if (active_release_name is not None and rel_parts
+                    and rel_parts[0] not in ('current', active_release_name)):
+                return True
+    return False
+
+
+def _is_managed_ptyd_comm(root, comm_path):
+    if comm_path is None or comm_path.name != 'owo-ptyd':
+        return False
+    norm = _normalize_proc_path(str(comm_path))
+    if any(base in norm.parents for base in _norm_bases(root)):
+        return True
+    expected_rel = f'{HELPER_APPS["owo-ptyd"]}/Contents/MacOS/owo-ptyd'
+    for d in default_app_dirs():
+        for base in _norm_bases(d):
+            if base in norm.parents and '/'.join(norm.relative_to(base).parts) == expected_rel:
+                return True
+    return False
+
+
+def _maybe_finish_deferred_ptyd_restart(root, release):
+    """Kickstart `dev.owo.ptyd` if running from `apps-archive/`, stale release, or unlinked with 0 live PTYs."""
+    stale_pids = set()
+    for pid, comm_path, live_path, unlinked in _live_user_processes():
+        if pid is None:
+            continue
+        is_ptyd = (comm_path.name == 'owo-ptyd') or (live_path is not None and live_path.name == 'owo-ptyd')
+        if not is_ptyd:
+            continue
+        if _is_stale_release_path(root, live_path, active_release_name=release.name):
+            stale_pids.add(pid)
+        elif unlinked and _is_managed_ptyd_comm(root, comm_path):
+            stale_pids.add(pid)
+    if not stale_pids:
+        return False
+    launchctl_env = os.environ.get('OWO_LAUNCHCTL', '')
+    if launchctl_env == 'forbid':
+        return False
+    if launchctl_env:
+        check_launchctl_allowed()
+    if not _ptyd_has_zero_live_sessions(release):
+        return False
+    target = f'gui/{os.getuid()}/{LAUNCHD_LABELS["owo-ptyd"]}'
+    result = subprocess.run(['launchctl', 'print', target], text=True, capture_output=True, timeout=5)
+    if result.returncode != 0 or not any(f'pid = {pid}\n' in result.stdout for pid in stale_pids):
+        return False
+    query('launchctl', 'kickstart', '-k', target)
+    ready(release, {'ptyd'})
+    return True
+
+
 def prune(root):
     """Prune old cutting-edge releases (keeping 3 newest previous plus any active paths)."""
     current = (root / 'current').resolve(strict=True)
@@ -1128,10 +1266,9 @@ def prune(root):
                 owned.append(directory)
     if len(owned) <= 3:
         return
-    proc_paths = [_normalize_proc_path(exe) for exe in query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=').splitlines()]
+    proc_paths = _live_process_paths()
     for candidate in sorted(owned, key=lambda d: (d.stat().st_mtime_ns, d.name), reverse=True)[3:]:
-        cand_resolved = candidate.resolve()
-        if not any(candidate in p.parents or cand_resolved in p.parents for p in proc_paths):
+        if not _release_has_live_process(candidate, proc_paths):
             shutil.rmtree(candidate)
 
 
@@ -1183,6 +1320,10 @@ def update(root):
             commits = _installed_commits_from_release(old)
             marker = f'.cutting-edge-{product}'
             if commits.get(product) == revision:
+                if product == 'core':
+                    phase = 'completing deferred owo-ptyd restart'
+                    if _maybe_finish_deferred_ptyd_restart(root, old):
+                        print('core', 'restarted deferred owo-ptyd', revision[:12])
                 print(product, 'unchanged', revision[:12])
                 continue
             with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -1222,8 +1363,13 @@ def update(root):
         except ERRORS as error:
             ok = False
             if candidate and candidate != current.resolve():
-                if (phase != 'activating' or str(candidate) not in
-                        query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=')):
+                can_remove = phase != 'activating'
+                if not can_remove:
+                    try:
+                        can_remove = not _release_has_live_process(candidate)
+                    except ERRORS:
+                        can_remove = False
+                if can_remove:
                     shutil.rmtree(candidate, ignore_errors=True)
             # Never send compiler output, git messages or environment values to Control.
             reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__

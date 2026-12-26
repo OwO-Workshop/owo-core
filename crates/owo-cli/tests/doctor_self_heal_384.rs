@@ -21,10 +21,10 @@ use owo_cli::daemon_cmd::{
 };
 use owo_cli::doctor_backup::{
     check_app_launch_env, discover_component_manifests_in_roots, extract_dr_subject_ou,
-    is_valid_settings_url, parse_codesign_output, parse_ps_output, run_command_probe_bounded,
-    run_doctor_with_host, run_doctor_with_roots, CodesignInfo, CommandProbeOutput,
-    DoctorCheckResult, DoctorHostContext, HostInspector, ManifestDiscoveryRoots, ProcessType,
-    RunningProcess,
+    is_valid_settings_url, parse_codesign_output, parse_ps_output, resolve_live_pid_executable,
+    run_command_probe_bounded, run_doctor_with_host, run_doctor_with_roots, CodesignInfo,
+    CommandProbeOutput, DoctorCheckResult, DoctorHostContext, HostInspector, LiveExecutablePath,
+    ManifestDiscoveryRoots, ProcessType, RunningProcess,
 };
 use owo_cli::rpc_client::RpcError;
 use owo_ctl::{
@@ -941,22 +941,27 @@ fn doctor_detects_duplicate_processes_stale_release_pids_and_dual_bundles() -> T
             RunningProcess {
                 pid: 1001,
                 executable: new_rel.join("libexec/owo-ptyd"),
+                ..Default::default()
             },
             RunningProcess {
                 pid: 1002,
                 executable: new_rel.join("libexec/owo-ptyd"),
+                ..Default::default()
             },
             RunningProcess {
                 pid: 1003,
                 executable: old_rel.join("libexec/owo-authd"),
+                ..Default::default()
             },
             RunningProcess {
                 pid: 1004,
                 executable: PathBuf::from("/Applications/OwO Frame.app/Contents/MacOS/owo-frame"),
+                ..Default::default()
             },
             RunningProcess {
                 pid: 1005,
                 executable: PathBuf::from("/Applications/OwO Frame.app/Contents/MacOS/owo-frame"),
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -2694,6 +2699,238 @@ fn doctor_command_probe_resolves_shadowed_owo_print_app_bundle_fail_closed() -> 
         sym_dir_check.status, "failed",
         "symlinked Contents/MacOS dir must fail closed: {sym_dir_check:?}"
     );
+
+    Ok(())
+}
+
+#[test]
+fn doctor_detects_unlinked_archived_and_symlink_stale_daemons_via_live_pidpath() -> TestResult {
+    let tmp = ScopedDir::new("pidpath-563")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_owo_home(&owo_home)?;
+
+    let old_rel = owo_home.join("global/releases/rev-old");
+    let active_rel = owo_home.join("global/releases/rev-active");
+    fs::create_dir_all(old_rel.join("libexec"))?;
+    fs::create_dir_all(active_rel.join("apps-archive/OwO Mux.archive"))?;
+    symlink("rev-active", owo_home.join("global/releases/current"))?;
+
+    let roots = ManifestDiscoveryRoots {
+        install_prefix: Some(owo_home.join("global/releases/current")),
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: Vec::new(),
+        legacy_toml_path: None,
+    };
+    let sock = owo_home.join("global/run/owod.sock");
+
+    // 1. Unlinked owo-ptyd (proc_pidpath returned ENOENT) -> failed with TCC/Sandbox detail + launchctl hint.
+    {
+        let mut inspector = FakeHostInspector {
+            processes: vec![RunningProcess {
+                pid: 2001,
+                executable: PathBuf::from(
+                    "/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd",
+                ),
+                live_executable: None,
+                executable_unlinked: true,
+            }],
+            ..Default::default()
+        };
+        let mut ctx = DoctorHostContext {
+            home: None,
+            homebrew_prefix: None,
+            daemon_env: None,
+            launchctl: None,
+            check_launchd_loaded: false,
+            inspect_live_processes: true,
+            run_codesign: false,
+            inspector: &mut inspector,
+        };
+        let rep = run_doctor_with_host(&roots, &sock, false, false, &mut ctx)?;
+        let check = find_check(&rep.checks, "version.alignment.stale_pid.owo-ptyd")
+            .ok_or("missing version.alignment.stale_pid.owo-ptyd for unlinked ptyd")?;
+        assert_eq!(check.status, "failed");
+        assert!(
+            check.message.contains("unlinked") && check.message.contains("TCC/Sandbox"),
+            "expected unlinked TCC/Sandbox explanation, got: {}",
+            check.message
+        );
+        let hint = check.fix_hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("launchctl kickstart -k gui/$UID/dev.owo.ptyd"),
+            "expected dev.owo.ptyd kickstart hint, got: {hint}"
+        );
+        assert!(
+            !hint.contains("owo daemon restart"),
+            "fix_hint must never mislead with owo daemon restart for owo-ptyd: {hint}"
+        );
+        assert!(!rep.ok);
+    }
+
+    // 2. Archived OwO Mux.archive/.../owo-ptyd inside active_rev + stale releases/current/...-launched owo-authd.
+    {
+        let archived_ptyd = active_rel.join(
+            "apps-archive/OwO Mux.archive/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd",
+        );
+        let current_authd_comm = owo_home.join("global/releases/current/libexec/owo-authd");
+        let stale_authd_live = old_rel.join("libexec/owo-authd");
+        let mut inspector = FakeHostInspector {
+            processes: vec![
+                RunningProcess {
+                    pid: 2002,
+                    executable: PathBuf::from(
+                        "/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd",
+                    ),
+                    live_executable: Some(archived_ptyd.clone()),
+                    executable_unlinked: false,
+                },
+                RunningProcess {
+                    pid: 2003,
+                    executable: current_authd_comm,
+                    live_executable: Some(stale_authd_live.clone()),
+                    executable_unlinked: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut ctx = DoctorHostContext {
+            home: None,
+            homebrew_prefix: None,
+            daemon_env: None,
+            launchctl: None,
+            check_launchd_loaded: false,
+            inspect_live_processes: true,
+            run_codesign: false,
+            inspector: &mut inspector,
+        };
+        let rep = run_doctor_with_host(&roots, &sock, false, false, &mut ctx)?;
+
+        let ptyd_check = find_check(&rep.checks, "version.alignment.stale_pid.owo-ptyd")
+            .ok_or("missing version.alignment.stale_pid.owo-ptyd for archived active_rev ptyd")?;
+        assert_eq!(ptyd_check.status, "failed");
+        assert!(
+            ptyd_check.message.contains("apps-archive"),
+            "expected apps-archive message, got: {}",
+            ptyd_check.message
+        );
+        assert_eq!(
+            ptyd_check.target.as_deref(),
+            Some(archived_ptyd.to_string_lossy().as_ref())
+        );
+        let ptyd_hint = ptyd_check.fix_hint.as_deref().unwrap_or("");
+        assert!(ptyd_hint.contains("launchctl kickstart -k gui/$UID/dev.owo.ptyd"));
+        assert!(!ptyd_hint.contains("owo daemon restart"));
+
+        let authd_check = find_check(&rep.checks, "version.alignment.stale_pid.owo-authd")
+            .ok_or("missing version.alignment.stale_pid.owo-authd for stale current symlink daemon")?;
+        assert_eq!(authd_check.status, "failed");
+        assert!(
+            authd_check.message.contains("rev-old") && authd_check.message.contains("rev-active"),
+            "expected stale release mismatch detail, got: {}",
+            authd_check.message
+        );
+        assert_eq!(
+            authd_check.target.as_deref(),
+            Some(stale_authd_live.to_string_lossy().as_ref())
+        );
+        let authd_hint = authd_check.fix_hint.as_deref().unwrap_or("");
+        assert!(
+            authd_hint.contains("owo daemon install")
+                && authd_hint.contains("launchctl kickstart -k"),
+            "expected daemon install / kickstart hint, got: {authd_hint}"
+        );
+        assert!(
+            !authd_hint.contains("owo daemon restart"),
+            "fix_hint must never suggest owo daemon restart for owo-authd: {authd_hint}"
+        );
+        assert!(!rep.ok);
+
+        // Even under `--fix`, doctor must report stale_pid.owo-ptyd without running launchctl bootout/kickstart.
+        let mut no_launchctl = FakeLaunchctl::new(Vec::new());
+        let mut ctx_fix = DoctorHostContext {
+            home: None,
+            homebrew_prefix: None,
+            daemon_env: None,
+            launchctl: Some(&mut no_launchctl),
+            check_launchd_loaded: false,
+            inspect_live_processes: true,
+            run_codesign: false,
+            inspector: &mut inspector,
+        };
+        let fix_rep = run_doctor_with_host(&roots, &sock, true, false, &mut ctx_fix)?;
+        assert_eq!(
+            find_check(&fix_rep.checks, "version.alignment.stale_pid.owo-ptyd")
+                .map(|c| c.status.as_str()),
+            Some("failed")
+        );
+        assert!(
+            no_launchctl.calls.is_empty(),
+            "owo doctor --fix must never forcibly boot out or kickstart live dev.owo.ptyd"
+        );
+    }
+
+    // 3. Healthy active_rev processes (including releases/current -> rev-active) pass version.alignment.
+    {
+        let mut inspector = FakeHostInspector {
+            processes: vec![
+                RunningProcess {
+                    pid: 2004,
+                    executable: owo_home.join("global/releases/current/libexec/owo-authd"),
+                    live_executable: Some(active_rel.join("libexec/owo-authd")),
+                    executable_unlinked: false,
+                },
+                RunningProcess {
+                    pid: 2005,
+                    executable: PathBuf::from(
+                        "/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd",
+                    ),
+                    live_executable: Some(PathBuf::from(
+                        "/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd",
+                    )),
+                    executable_unlinked: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut ctx = DoctorHostContext {
+            home: None,
+            homebrew_prefix: None,
+            daemon_env: None,
+            launchctl: None,
+            check_launchd_loaded: false,
+            inspect_live_processes: true,
+            run_codesign: false,
+            inspector: &mut inspector,
+        };
+        let rep = run_doctor_with_host(&roots, &sock, false, false, &mut ctx)?;
+        assert_eq!(
+            find_check(&rep.checks, "version.alignment").map(|c| c.status.as_str()),
+            Some("ok")
+        );
+        assert!(find_check(&rep.checks, "version.alignment.stale_pid.owo-authd").is_none());
+        assert!(find_check(&rep.checks, "version.alignment.stale_pid.owo-ptyd").is_none());
+    }
+
+    // 4. Direct proc_pidpath sanity check: macOS resolves self + ESRCH -> Unavailable; non-macOS -> Unavailable.
+    #[cfg(target_os = "macos")]
+    {
+        match resolve_live_pid_executable(std::process::id()) {
+            LiveExecutablePath::Path(p) => assert!(p.is_absolute(), "expected absolute path: {p:?}"),
+            other => return Err(format!("expected Path for current pid, got {other:?}").into()),
+        }
+        assert_eq!(
+            resolve_live_pid_executable(2_147_483_647),
+            LiveExecutablePath::Unavailable,
+            "ESRCH must map to Unavailable, never Unlinked"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(
+            resolve_live_pid_executable(std::process::id()),
+            LiveExecutablePath::Unavailable
+        );
+    }
 
     Ok(())
 }
