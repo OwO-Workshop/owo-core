@@ -1467,8 +1467,65 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertFalse(machine.isMeetingActive)
 
+        // 6b. Interleaved keyDown or non-Fn modifier after Tap 2 clears triple-tap eligibility (3rd Fn stops dictation).
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_700),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_750),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_820),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_870),
+            .none
+        )
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: 49, modifiers: [], isRepeat: false, nowMs: 8_910),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_950),
+            .stopDictation
+        )
+        XCTAssertFalse(machine.isMeetingActive)
+
         // 7. External state sync transitions cleanly into and out of meeting mode.
         machine.syncExternalState(isListening: true, isMeetingActive: true)
+        XCTAssertTrue(machine.isMeetingActive)
+        // Standalone modifier between meeting taps resets in-progress tap count.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_960),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_970),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: 56, modifiers: [.shift], nowMs: 8_980),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_985),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_990),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_992),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_995),
+            .none
+        )
         XCTAssertTrue(machine.isMeetingActive)
         XCTAssertEqual(
             machine.evaluateKeyDown(
@@ -1520,6 +1577,16 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertTrue(monitor.isMeetingActive)
 
+        // In-flight meeting toggle ignores intermediate dictation syncState / failed startDictation until finishMeetingToggle reconciles.
+        monitor.beginStart()
+        monitor.beginMeetingToggle()
+        monitor.syncState(.listening(rmsBands: [], elapsedMs: 50, activeTarget: "hotkey:fn_hold"), isMeetingActive: false)
+        XCTAssertTrue(monitor.isMeetingActive)
+        monitor.finishStart(isListening: false)
+        XCTAssertTrue(monitor.isMeetingActive)
+        monitor.finishMeetingToggle(isListening: true, isMeetingActive: true)
+        XCTAssertTrue(monitor.isMeetingActive)
+
         // Tap 3 release + external meeting state sync + Esc/Cmd+Shift+D ignored without consuming.
         clock.advance(byMs: 60)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
@@ -1528,7 +1595,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertFalse(monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false))
         XCTAssertEqual(actions.count, 2)
 
-        // Meeting -> 3x short Fn stops meeting cleanly even across periodic syncState ticks.
+        // Meeting -> 3x short Fn stops meeting cleanly even across periodic syncState ticks,
+        // and in-flight meeting stop resists stale meeting ticks until finishMeetingToggle reconciles.
         actions.removeAll()
         for _ in 0..<3 {
             clock.advance(byMs: 100)
@@ -1538,6 +1606,11 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
         }
         XCTAssertEqual(actions, [.toggleMeeting(trigger: "hotkey:fn_triple")])
+        XCTAssertFalse(monitor.isMeetingActive)
+        monitor.beginMeetingToggle()
+        monitor.syncState(.listening(rmsBands: [], elapsedMs: 550, activeTarget: "meeting:Local Meeting"), isMeetingActive: true)
+        XCTAssertFalse(monitor.isMeetingActive)
+        monitor.finishMeetingToggle(isListening: false, isMeetingActive: false)
         XCTAssertFalse(monitor.isMeetingActive)
 
         // Syncing into meeting mode while pending Fn double-tap cancels pending timer.

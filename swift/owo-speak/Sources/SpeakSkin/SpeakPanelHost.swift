@@ -1053,7 +1053,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
             startedAtMs: UInt64?,
             lockedHandsFree: Bool,
             fnSecondTapPressedAtMs: UInt64? = nil,
-            fnTripleTapEligibleUntilMs: UInt64? = nil
+            fnSecondTapReleasedAtMs: UInt64? = nil
         )
         case meetingActive(fnTapCount: Int, fnPressedAtMs: UInt64?, lastTapReleasedAtMs: UInt64?)
     }
@@ -1172,24 +1172,18 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
                 return .stopDictation
             case .dictationChordToggle(let startedAtMs, let lockedHandsFree, let secondTapPressedAtMs?, _):
                 let heldMs = nowMs >= secondTapPressedAtMs ? (nowMs - secondTapPressedAtMs) : 0
-                let tripleTapEligibleUntilMs: UInt64?
-                if heldMs < minHoldDurationMs && doubleTapWindowMs > 0 {
-                    tripleTapEligibleUntilMs = nowMs <= UInt64.max - doubleTapWindowMs
-                        ? (nowMs + doubleTapWindowMs)
-                        : UInt64.max
-                } else {
-                    tripleTapEligibleUntilMs = nil
-                }
+                let secondTapReleasedAtMs: UInt64? =
+                    (masked.isEmpty && heldMs < minHoldDurationMs && doubleTapWindowMs > 0) ? nowMs : nil
                 mode = .dictationChordToggle(
                     startedAtMs: startedAtMs,
                     lockedHandsFree: lockedHandsFree,
                     fnSecondTapPressedAtMs: nil,
-                    fnTripleTapEligibleUntilMs: tripleTapEligibleUntilMs
+                    fnSecondTapReleasedAtMs: secondTapReleasedAtMs
                 )
                 return .none
             case .meetingActive(let tapCount, let pressedAtMs?, _):
                 let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
-                if heldMs < minHoldDurationMs && doubleTapWindowMs > 0 {
+                if masked.isEmpty && heldMs < minHoldDurationMs && doubleTapWindowMs > 0 {
                     let nextCount = tapCount + 1
                     if nextCount >= 3 {
                         mode = .idle
@@ -1208,8 +1202,15 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
                 break
             }
         }
-        if masked.contains(.function), masked != .function, case .meetingActive = mode {
-            mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
+        if !masked.isEmpty && masked != .function {
+            switch mode {
+            case .meetingActive:
+                mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
+            case .dictationChordToggle(let startedAtMs, let lockedHandsFree, _, _):
+                mode = .dictationChordToggle(startedAtMs: startedAtMs, lockedHandsFree: lockedHandsFree)
+            case .idle, .holdFn, .pendingFnDoubleTap:
+                break
+            }
             return .none
         }
         guard keyCode == Self.fnKeyCode else { return .none }
@@ -1224,16 +1225,19 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
                         startedAtMs: nowMs,
                         lockedHandsFree: true,
                         fnSecondTapPressedAtMs: nowMs,
-                        fnTripleTapEligibleUntilMs: nil
+                        fnSecondTapReleasedAtMs: nil
                     )
                     return .none
                 }
                 mode = .holdFn(pressedAtMs: nowMs)
                 return .none
-            case .dictationChordToggle(_, let lockedHandsFree, let secondTapPressedAtMs, let tripleTapEligibleUntilMs)
+            case .dictationChordToggle(_, let lockedHandsFree, let secondTapPressedAtMs, let secondTapReleasedAtMs)
                 where lockedHandsFree:
                 guard secondTapPressedAtMs == nil else { return .none }
-                if let untilMs = tripleTapEligibleUntilMs, nowMs <= untilMs {
+                if let releasedAtMs = secondTapReleasedAtMs,
+                   nowMs >= releasedAtMs,
+                   (nowMs - releasedAtMs) <= doubleTapWindowMs
+                {
                     mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
                     return .toggleMeeting(trigger: "hotkey:fn_triple")
                 }
@@ -1293,6 +1297,9 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         let isDictationChord = (keyCode == Self.dictationKeyCode)
             && (masked == dictationModifiers || (isHoldingFn && masked == dictationModifiers.union(.function)))
         guard isDictationChord else {
+            if case .dictationChordToggle(let startedAtMs, let lockedHandsFree, _, _) = mode {
+                mode = .dictationChordToggle(startedAtMs: startedAtMs, lockedHandsFree: lockedHandsFree)
+            }
             return LiveHotkeyDecision(action: .none, shouldConsume: false)
         }
 
@@ -1351,6 +1358,7 @@ public final class LiveHotkeyMonitor {
 
     private var machine = LiveHotkeyStateMachine()
     private var pendingStarts = 0
+    private var pendingMeetingToggles = 0
     private var clock: (any SpeakClock)?
     private var onAction: (@MainActor (LiveHotkeyAction) -> Void)?
     private let timerFactory: DoneAutoResetScheduler.TimerFactory
@@ -1391,6 +1399,7 @@ public final class LiveHotkeyMonitor {
     }
 
     public func syncState(_ state: SpeakState, isMeetingActive: Bool = false) {
+        guard pendingMeetingToggles == 0 else { return }
         if isMeetingActive {
             machine.syncExternalState(isListening: state.isListening, isMeetingActive: true)
             cancelPendingFnDoubleTapTimer()
@@ -1413,9 +1422,23 @@ public final class LiveHotkeyMonitor {
 
     public func finishStart(isListening: Bool) {
         pendingStarts = max(0, pendingStarts - 1)
-        if !isListening && pendingStarts == 0 {
+        if !isListening && pendingStarts == 0 && pendingMeetingToggles == 0 {
             machine.syncExternalState(isListening: false)
             cancelPendingFnDoubleTapTimer()
+        }
+    }
+
+    public func beginMeetingToggle() {
+        pendingMeetingToggles += 1
+    }
+
+    public func finishMeetingToggle(isListening: Bool, isMeetingActive: Bool) {
+        pendingMeetingToggles = max(0, pendingMeetingToggles - 1)
+        if pendingMeetingToggles == 0 {
+            machine.syncExternalState(isListening: isListening, isMeetingActive: isMeetingActive)
+            if !isListening || isMeetingActive {
+                cancelPendingFnDoubleTapTimer()
+            }
         }
     }
 
@@ -1482,6 +1505,8 @@ public final class LiveHotkeyMonitor {
 
     public func stop() {
         cancelPendingFnDoubleTapTimer()
+        pendingStarts = 0
+        pendingMeetingToggles = 0
         machine.reset()
         if let port = tapPort {
             CGEvent.tapEnable(tap: port, enable: false)
