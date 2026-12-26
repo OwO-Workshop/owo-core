@@ -263,10 +263,93 @@ pub struct CodesignInfo {
 }
 
 /// Running host process record returned by [`HostInspector::list_processes`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunningProcess {
     pub pid: u32,
     pub executable: PathBuf,
+    pub live_executable: Option<PathBuf>,
+    pub executable_unlinked: bool,
+}
+
+impl RunningProcess {
+    /// Returns the kernel-resolved live executable path when available, falling back to `ps` `comm`.
+    #[must_use]
+    pub fn effective_executable(&self) -> &Path {
+        self.live_executable.as_deref().unwrap_or(&self.executable)
+    }
+}
+
+/// Kernel-resolved live executable path state returned by [`resolve_live_pid_executable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveExecutablePath {
+    /// Kernel returned a live path for the process executable vnode.
+    Path(PathBuf),
+    /// `proc_pidpath` failed with `ENOENT`: the executable (or an ancestor) was unlinked.
+    Unlinked,
+    /// Non-macOS or transient/inaccessible error (`ESRCH`, `EPERM`, `EACCES`, invalid PID).
+    Unavailable,
+}
+
+#[cfg(target_os = "macos")]
+const DARWIN_PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+#[cfg(target_os = "macos")]
+const DARWIN_PROC_PIDPATHINFO_MAXSIZE_U32: u32 = 4096;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_pidpath(pid: i32, buffer: *mut core::ffi::c_void, buffersize: u32) -> i32;
+}
+
+/// Resolves the live kernel executable path for `pid` via Darwin `proc_pidpath` (zero dependencies).
+#[must_use]
+pub fn resolve_live_pid_executable(pid: u32) -> LiveExecutablePath {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return LiveExecutablePath::Unavailable;
+        };
+        if pid_i32 <= 0 {
+            return LiveExecutablePath::Unavailable;
+        }
+        let mut buf = [0u8; DARWIN_PROC_PIDPATHINFO_MAXSIZE];
+        // SAFETY: `buf` is a writable `4096`-byte stack buffer valid for the duration of
+        // `proc_pidpath`; `DARWIN_PROC_PIDPATHINFO_MAXSIZE_U32` matches `buf.len()`.
+        let rc = unsafe {
+            proc_pidpath(
+                pid_i32,
+                buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                DARWIN_PROC_PIDPATHINFO_MAXSIZE_U32,
+            )
+        };
+        if rc > 0 {
+            let len = usize::try_from(rc).unwrap_or(0).min(buf.len());
+            let slice = &buf[..len];
+            let trimmed = slice
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(slice, |nul| &slice[..nul]);
+            if !trimmed.is_empty() {
+                return LiveExecutablePath::Path(PathBuf::from(OsString::from_vec(
+                    trimmed.to_vec(),
+                )));
+            }
+            return LiveExecutablePath::Unavailable;
+        }
+        if io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+            LiveExecutablePath::Unlinked
+        } else {
+            LiveExecutablePath::Unavailable
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        LiveExecutablePath::Unavailable
+    }
 }
 
 /// Bounded output from executing a component `kind: "command"` doctor probe.
@@ -368,7 +451,19 @@ impl HostInspector for SystemHostInspector {
                 out.status.code().unwrap_or(1)
             )));
         }
-        Ok(parse_ps_output(&String::from_utf8_lossy(&out.stdout)))
+        let mut procs = parse_ps_output(&String::from_utf8_lossy(&out.stdout));
+        for proc_rec in &mut procs {
+            match resolve_live_pid_executable(proc_rec.pid) {
+                LiveExecutablePath::Path(live) => {
+                    proc_rec.live_executable = Some(live);
+                }
+                LiveExecutablePath::Unlinked => {
+                    proc_rec.executable_unlinked = true;
+                }
+                LiveExecutablePath::Unavailable => {}
+            }
+        }
+        Ok(procs)
     }
 
     fn read_bundle_version(&mut self, app_bundle: &Path) -> Result<Option<String>, RpcError> {
@@ -740,6 +835,8 @@ pub fn parse_ps_output(raw: &str) -> Vec<RunningProcess> {
         out.push(RunningProcess {
             pid,
             executable: PathBuf::from(exe_str),
+            live_executable: None,
+            executable_unlinked: false,
         });
     }
     out
@@ -2748,7 +2845,12 @@ fn check_processes_and_version_alignment(
             Ok(procs) => {
                 let mut by_name: BTreeMap<String, Vec<&RunningProcess>> = BTreeMap::new();
                 for proc_rec in &procs {
-                    let Some(base) = proc_rec.executable.file_name().and_then(|n| n.to_str())
+                    let Some(base) = proc_rec
+                        .live_executable
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .or_else(|| proc_rec.executable.file_name())
+                        .and_then(|n| n.to_str())
                     else {
                         continue;
                     };
@@ -2763,7 +2865,7 @@ fn check_processes_and_version_alignment(
                         dupes_found = true;
                         let pids: Vec<String> = list
                             .iter()
-                            .map(|p| format!("{} ({})", p.pid, p.executable.display()))
+                            .map(|p| format!("{} ({})", p.pid, p.effective_executable().display()))
                             .collect();
                         checks.push(DoctorCheckResult {
                             id: format!("process.duplicates.{}", sanitize_check_token(name)),
@@ -2792,58 +2894,102 @@ fn check_processes_and_version_alignment(
                     });
                 }
 
-                // Stale release PID detection against `$OWO_HOME/global/releases/current`.
+                // Stale, archived, and unlinked PID detection via live kernel executable paths.
                 let releases_dir = owo_home.join("global").join("releases");
                 let current_link = releases_dir.join("current");
-                if let Ok(active_target) = fs::read_link(&current_link) {
+                let active_rev = fs::read_link(&current_link).ok().and_then(|active_target| {
                     let active_dir = if active_target.is_absolute() {
                         active_target
                     } else {
                         releases_dir.join(active_target)
                     };
-                    let active_rev = active_dir
+                    active_dir
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .map(ToOwned::to_owned);
-                    let canonical_releases = fs::canonicalize(&releases_dir).unwrap_or(releases_dir);
-                    if let Some(active_rev) = active_rev {
-                        for (name, list) in &by_name {
-                            for proc_rec in list {
-                                let proc_rel = proc_rec
-                                    .executable
-                                    .strip_prefix(&canonical_releases)
-                                    .or_else(|_| {
-                                        proc_rec
-                                            .executable
-                                            .strip_prefix(owo_home.join("global/releases"))
+                        .map(ToOwned::to_owned)
+                });
+                let canonical_releases =
+                    fs::canonicalize(&releases_dir).unwrap_or_else(|_| releases_dir.clone());
+
+                for (name, list) in &by_name {
+                    for proc_rec in list {
+                        let effective = proc_rec.effective_executable();
+                        if proc_rec.executable_unlinked {
+                            alignment_issues += 1;
+                            let message = if name == "owo-ptyd" {
+                                format!(
+                                    "PID {} ('owo-ptyd') is running from an unlinked executable ({}); macOS TCC/Sandbox fails proc_pidpath with ENOENT and denies ~/Documents reads in OwO Mux shells",
+                                    proc_rec.pid,
+                                    effective.display()
+                                )
+                            } else {
+                                format!(
+                                    "PID {} ('{}') is running from an unlinked executable ({})",
+                                    proc_rec.pid,
+                                    name,
+                                    effective.display()
+                                )
+                            };
+                            checks.push(DoctorCheckResult {
+                                id: format!(
+                                    "version.alignment.stale_pid.{}",
+                                    sanitize_check_token(name)
+                                ),
+                                status: "failed".to_owned(),
+                                target: Some(effective.display().to_string()),
+                                message,
+                                fix_hint: Some(stale_pid_fix_hint(name)),
+                            });
+                            continue;
+                        }
+
+                        if let Some(rel_tail) =
+                            strip_releases_rel_tail(effective, &releases_dir, &canonical_releases)
+                        {
+                            let mut comps = rel_tail.components();
+                            if let Some(Component::Normal(rev_os)) = comps.next() {
+                                let rev = rev_os.to_string_lossy();
+                                if matches!(
+                                    comps.next(),
+                                    Some(Component::Normal(sub))
+                                        if sub == crate::lifecycle::APPS_ARCHIVE_DIRNAME
+                                ) {
+                                    alignment_issues += 1;
+                                    checks.push(DoctorCheckResult {
+                                        id: format!(
+                                            "version.alignment.stale_pid.{}",
+                                            sanitize_check_token(name)
+                                        ),
+                                        status: "failed".to_owned(),
+                                        target: Some(effective.display().to_string()),
+                                        message: format!(
+                                            "PID {} ('{}') is running from archived bundle under releases/{}/{} ({})",
+                                            proc_rec.pid,
+                                            name,
+                                            rev,
+                                            crate::lifecycle::APPS_ARCHIVE_DIRNAME,
+                                            effective.display()
+                                        ),
+                                        fix_hint: Some(stale_pid_fix_hint(name)),
                                     });
-                                if let Ok(rel_tail) = proc_rel {
-                                    if let Some(Component::Normal(rev_os)) =
-                                        rel_tail.components().next()
-                                    {
-                                        let rev = rev_os.to_string_lossy();
-                                        if rev != "current" && rev != active_rev {
-                                            alignment_issues += 1;
-                                            checks.push(DoctorCheckResult {
-                                                id: format!(
-                                                    "version.alignment.stale_pid.{}",
-                                                    sanitize_check_token(name)
-                                                ),
-                                                status: "failed".to_owned(),
-                                                target: Some(
-                                                    proc_rec.executable.display().to_string(),
-                                                ),
-                                                message: format!(
-                                                    "PID {} ('{}') is running stale release '{}' while current is '{}'",
-                                                    proc_rec.pid, name, rev, active_rev
-                                                ),
-                                                fix_hint: Some(
-                                                    "Restart daemons via `owo daemon restart` or `owo daemon install`"
-                                                        .to_owned(),
-                                                ),
-                                            });
-                                        }
-                                    }
+                                } else if rev != "current"
+                                    && active_rev.as_deref().is_some_and(|active| rev != active)
+                                {
+                                    let active = active_rev.as_deref().unwrap_or("");
+                                    alignment_issues += 1;
+                                    checks.push(DoctorCheckResult {
+                                        id: format!(
+                                            "version.alignment.stale_pid.{}",
+                                            sanitize_check_token(name)
+                                        ),
+                                        status: "failed".to_owned(),
+                                        target: Some(effective.display().to_string()),
+                                        message: format!(
+                                            "PID {} ('{}') is running stale release '{}' while current is '{}'",
+                                            proc_rec.pid, name, rev, active
+                                        ),
+                                        fix_hint: Some(stale_pid_fix_hint(name)),
+                                    });
                                 }
                             }
                         }
@@ -2970,6 +3116,50 @@ fn check_processes_and_version_alignment(
             message: "installed bundles and running services are version-aligned".to_owned(),
             fix_hint: None,
         });
+    }
+}
+
+fn strip_releases_rel_tail(
+    path: &Path,
+    releases_dir: &Path,
+    canonical_releases: &Path,
+) -> Option<PathBuf> {
+    if let Ok(tail) = path.strip_prefix(canonical_releases) {
+        return Some(tail.to_path_buf());
+    }
+    if let Ok(tail) = path.strip_prefix(releases_dir) {
+        return Some(tail.to_path_buf());
+    }
+    if let Ok(without_private) = path.strip_prefix("/private") {
+        let rooted = Path::new("/").join(without_private);
+        if let Ok(tail) = rooted.strip_prefix(releases_dir) {
+            return Some(tail.to_path_buf());
+        }
+    }
+    if let Ok(without_private) = canonical_releases.strip_prefix("/private") {
+        let rooted_releases = Path::new("/").join(without_private);
+        if let Ok(tail) = path.strip_prefix(&rooted_releases) {
+            return Some(tail.to_path_buf());
+        }
+    }
+    None
+}
+
+fn stale_pid_fix_hint(name: &str) -> String {
+    match name {
+        "owo-ptyd" => "When safe to close live PTY sessions, restart owo-ptyd via `launchctl kickstart -k gui/$UID/dev.owo.ptyd` (or close all OwO Mux tabs and run `owo updater check`)".to_owned(),
+        "owod" => "Restart owod via `owo daemon restart` or `launchctl kickstart -k gui/$UID/dev.owo.owod`".to_owned(),
+        "owo-authd" => "Restart owo-authd via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.authd`".to_owned(),
+        "owo-buddyd" => "Restart owo-buddyd via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.buddyd`".to_owned(),
+        "owo-hw-broker" => "Restart owo-hw-broker via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.hw-broker`".to_owned(),
+        "owo-stats" => "Restart owo-stats via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.stats`".to_owned(),
+        "owo-updater" => "Restart owo-updater via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.updater`".to_owned(),
+        "owo-printd" => "Restart owo-printd via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.printd`".to_owned(),
+        "owo-osrsd" => "Restart owo-osrsd via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.osrsd`".to_owned(),
+        "owo-frame" => "Restart owo-frame via `owo daemon install` or `launchctl kickstart -k gui/$UID/dev.owo.frame`".to_owned(),
+        other => format!(
+            "Quit and relaunch '{other}' (or run `owo daemon install` for LaunchAgent-managed daemons)"
+        ),
     }
 }
 

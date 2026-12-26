@@ -1627,6 +1627,185 @@ class Activation(unittest.TestCase):
             edge.prune(self.root)
         self.assertEqual([d.exists() for d in legacy_frames], [False, True, True, True])
 
+    def test_prune_retains_release_hosting_live_archived_ptyd_and_symlink_libexec(self):
+        releases = []
+        for i in range(5):
+            rel_id = edge.next_chronological_release_id(self.root, f'{i + 10:012x}')
+            d = self.root / rel_id
+            d.mkdir()
+            edge.write_release_metadata(d, {
+                'schema_version': 1,
+                'release_id': rel_id,
+                'created_unix_ms': 1_700_000_000_000 + i * 1000,
+                'source': 'cutting-edge',
+                'previous_release_id': None,
+                'commits': {'core': f'{i + 10:040x}'},
+                'apps': {},
+            })
+            os.utime(d, (3000 + i, 3000 + i))
+            releases.append(d)
+
+        # releases[0] holds an archived OwO Mux.archive whose owo-ptyd is still live (ps comm still shows /Applications/...).
+        # releases[1] holds a live owo-authd originally launched via releases/current/libexec/owo-authd.
+        archived_ptyd = (
+            releases[0]
+            / 'apps-archive/OwO Mux.archive/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd'
+        )
+        stale_authd = releases[1] / 'libexec/owo-authd'
+        fake_ps = (
+            '401 /Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd\n'
+            f'402 {self.root}/current/libexec/owo-authd\n'
+        )
+        pid_map = {
+            401: (str(archived_ptyd), False),
+            402: (str(stale_authd), False),
+        }
+
+        with patch.object(edge, 'query', return_value=fake_ps), \
+                patch.object(edge, '_proc_pidpath', side_effect=lambda pid: pid_map.get(pid, (None, False))):
+            edge.prune(self.root)
+
+        self.assertEqual([d.exists() for d in releases], [True, True, True, True, True])
+
+        # Once owo-ptyd restarts out of apps-archive/, releases[0] is pruned while releases[1] stays.
+        pid_map[401] = ('/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd', False)
+        with patch.object(edge, 'query', return_value=fake_ps), \
+                patch.object(edge, '_proc_pidpath', side_effect=lambda pid: pid_map.get(pid, (None, False))):
+            edge.prune(self.root)
+
+        self.assertEqual([d.exists() for d in releases], [False, True, True, True, True])
+
+    def test_update_completes_deferred_ptyd_restart_when_core_unchanged_and_zero_sessions(self):
+        uid = os.getuid()
+        sha = 'a' * 40
+        (self.old / 'bin').mkdir(parents=True, exist_ok=True)
+        (self.old / 'bin/owod').write_text('#!/bin/sh\n')
+        (self.old / 'bin/owo').write_text('#!/bin/sh\n')
+        edge.write_release_metadata(self.old, {
+            'schema_version': 1,
+            'release_id': self.old.name,
+            'created_unix_ms': 1_700_000_000_000,
+            'source': 'cutting-edge',
+            'previous_release_id': None,
+            'commits': {'core': sha},
+            'apps': {},
+        })
+
+        archived_ptyd = (
+            self.old
+            / 'apps-archive/OwO Mux.archive/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd'
+        )
+        fake_ps = '555 /Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd\n'
+        kickstarts = []
+
+        def fake_query(*args, **kwargs):
+            if args[:2] == ('ps', '-ww'):
+                return fake_ps
+            if args[:3] == ('launchctl', 'kickstart', '-k'):
+                kickstarts.append(args)
+                return ''
+            raise AssertionError(f'unexpected query: {args}')
+
+        def fake_launchctl_print(cmd, **kwargs):
+            if cmd == ['launchctl', 'print', f'gui/{uid}/dev.owo.ptyd']:
+                return MagicMock(returncode=0, stdout='\tpid = 555\n')
+            return MagicMock(returncode=113, stdout='')
+
+        # Case 1: Live PTY session exists -> MUST NOT kickstart dev.owo.ptyd.
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_BUNDLE_DIRS': ''}), \
+                patch.object(edge, 'head', return_value=sha), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge, '_proc_pidpath', return_value=(str(archived_ptyd), False)), \
+                patch.object(edge, 'control', return_value={'sessions': [{'live': True}]}), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
+                patch.object(edge, 'ready') as ready_mock:
+            self.assertTrue(edge.update(self.root))
+        self.assertEqual(kickstarts, [])
+        ready_mock.assert_not_called()
+
+        # Case 2: Zero live PTY sessions + archived owo-ptyd -> kickstarts dev.owo.ptyd even when core unchanged.
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_BUNDLE_DIRS': ''}), \
+                patch.object(edge, 'head', return_value=sha), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge, '_proc_pidpath', return_value=(str(archived_ptyd), False)), \
+                patch.object(edge, 'control', return_value={'sessions': [{'live': False}]}), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
+                patch.object(edge, 'ready') as ready_mock:
+            self.assertTrue(edge.update(self.root))
+        self.assertEqual(kickstarts, [('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.ptyd')])
+        ready_mock.assert_called_once_with(self.old, {'ptyd'})
+
+        # Case 3: Zero live PTY sessions + unlinked owo-ptyd -> also kickstarts dev.owo.ptyd.
+        kickstarts.clear()
+        apps_dir = self.home / 'Applications'
+        ptyd_app_exe = apps_dir / 'OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd'
+        ptyd_app_exe.parent.mkdir(parents=True, exist_ok=True)
+        fake_ps_unlinked = f'555 {ptyd_app_exe}\n'
+
+        def fake_query_unlinked(*args, **kwargs):
+            if args[:2] == ('ps', '-ww'):
+                return fake_ps_unlinked
+            if args[:3] == ('launchctl', 'kickstart', '-k'):
+                kickstarts.append(args)
+                return ''
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_BUNDLE_DIRS': str(apps_dir)}), \
+                patch.object(edge, 'head', return_value=sha), \
+                patch.object(edge, 'query', side_effect=fake_query_unlinked), \
+                patch.object(edge, '_proc_pidpath', return_value=(None, True)), \
+                patch.object(edge, 'control', return_value={'sessions': []}), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
+                patch.object(edge, 'ready') as ready_mock:
+            self.assertTrue(edge.update(self.root))
+        self.assertEqual(kickstarts, [('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.ptyd')])
+        ready_mock.assert_called_once_with(self.old, {'ptyd'})
+
+    def test_update_error_cleanup_retains_candidate_with_live_archived_ptyd_and_darwin_proc_pidpath(self):
+        sha = 'c' * 40
+        (self.old / 'bin').mkdir(parents=True, exist_ok=True)
+        (self.old / 'bin/owod').write_text('#!/bin/sh\n')
+        (self.old / 'bin/owo').write_text('#!/bin/sh\n')
+        created = []
+
+        def fake_stage(product, source, destination):
+            created.append(destination)
+
+        def fake_restart(product, old, new):
+            raise RuntimeError('injected activation failure')
+
+        def fake_query(*args, **kwargs):
+            if args[:2] == ('ps', '-ww'):
+                return '601 /Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd\n'
+            raise AssertionError(f'unexpected query: {args}')
+
+        def fake_pidpath(pid):
+            if pid == 601 and created:
+                return (
+                    str(created[0] / 'apps-archive/OwO Mux.archive/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd'),
+                    False,
+                )
+            return (None, False)
+
+        with patch.object(edge, 'head', return_value=sha), \
+                patch.object(edge, 'fetch'), \
+                patch.object(edge, 'stage', side_effect=fake_stage), \
+                patch.object(edge, 'restart', side_effect=fake_restart), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge, '_proc_pidpath', side_effect=fake_pidpath):
+            self.assertFalse(edge.update(self.root))
+
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].exists(), 'candidate release hosting live archived owo-ptyd must not be rmtreed')
+
+        if sys.platform == 'darwin':
+            live_self, unlinked_self = edge._proc_pidpath(os.getpid())
+            self.assertIsNotNone(live_self)
+            self.assertFalse(unlinked_self)
+            live_missing, unlinked_missing = edge._proc_pidpath(2_147_483_647)
+            self.assertIsNone(live_missing)
+            self.assertFalse(unlinked_missing)
+
 
 if __name__ == '__main__':
     unittest.main()
