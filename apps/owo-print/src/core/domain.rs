@@ -511,6 +511,8 @@ pub struct PrinterTelemetry {
     pub cooling_fan_percent: Option<u8>,
     pub aux_fan_percent: Option<u8>,
     pub chamber_fan_percent: Option<u8>,
+    #[serde(default)]
+    pub print_error: Option<u32>,
     pub hms_alerts: Vec<HmsAlert>,
     #[serde(default)]
     pub filament_runout: bool,

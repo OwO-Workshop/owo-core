@@ -115,6 +115,11 @@ fn embedded_h2c_presets_seed_without_clobber_and_match_compatible_printers()
             .any(|v| v.as_str() == Some("OwO H2C 0.4 nozzle")),
         "process preset must be compatible with OwO H2C 0.4 nozzle"
     );
+    assert_eq!(
+        process_json["curr_bed_type"].as_str(),
+        Some("Textured PEI Plate"),
+        "starter H2C process preset must default curr_bed_type to Textured PEI Plate"
+    );
 
     let filament = load_preset(&seeded.filament)?;
     assert_eq!(filament.kind, PresetKind::Filament);
@@ -547,6 +552,14 @@ fn bambustudio_slices_real_calibration_benchy_twice_consecutively()
         let out = backend.slice(&req)?;
         assert_eq!(out.slicer_kind, SlicerKind::BambuStudio);
         assert!(out.output_path.is_file());
+        assert_eq!(
+            out.manifest
+                .project_settings
+                .as_ref()
+                .and_then(|s| s.curr_bed_type.as_deref()),
+            Some("Textured PEI Plate"),
+            "BambuStudio H2C slice must inherit Textured PEI Plate from starter process preset"
+        );
         assert!(
             !out.manifest.plates.is_empty(),
             "sliced archive must have at least one plate"
