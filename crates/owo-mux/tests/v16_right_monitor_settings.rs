@@ -4034,3 +4034,609 @@ fn monitor_renders_pe_cluster_cpu_header_core_labels_and_activity_monitor_ram_le
     assert!(scene.texts.iter().any(|t| t.text == "Compressed 3.5 GB"));
     Ok(())
 }
+
+#[test]
+fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::print_view::PrintViewState;
+    use owo_mux::right_panel::AgentLogKind;
+    use owo_mux::shell::HelperAgentResponse;
+
+    let clock = ManualClock::new(50_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let term_sid = shell.left_rail().active_session_id().to_owned();
+
+    // 1. Baseline terminal session renders Tickets | Speak | Artifacts tabs (no ctx_agent).
+    let (term_scene, term_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    assert!(find_rect(&term_hits, "right_tab_tickets").is_some());
+    assert!(find_rect(&term_hits, "right_tab_speak").is_some());
+    assert!(find_rect(&term_hits, "right_tab_files").is_some());
+    assert!(find_rect(&term_hits, "ctx_agent_input").is_none());
+    assert!(term_scene.texts.iter().any(|t| t.text == "ACTIVE TICKETS"));
+    assert!(!shell.right_panel().is_contextual_agent_active());
+
+    // 2. Register and focus a `print:h2c` session grounded in live PrintViewState.
+    let payload = json!({
+        "device_id": "h2c",
+        "device_name": "Bambu H2C",
+        "state": "printing",
+        "stage": "Printing",
+        "progress_pct": 64,
+        "layer_current": 96,
+        "layer_total": 150,
+        "remaining_mins": 22,
+        "nozzle_c": 220.0,
+        "nozzle_target_c": 220.0,
+        "bed_c": 60.0,
+        "bed_target_c": 60.0,
+        "active_job": "benchy.3mf",
+        "ams": [
+            {"slot": 1, "material": "PLA", "color": "#FF5500"},
+            {"slot": 2, "material": "PETG", "color": "#00AAFF"}
+        ]
+    });
+    let obj = payload.as_object().ok_or("print payload object")?;
+    let pv = PrintViewState::from_state_payload(obj).ok_or("valid print view")?;
+    shell.print_views.insert("h2c".to_owned(), pv);
+    shell
+        .left_rail_mut()
+        .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(shell.is_active_session_print());
+
+    let (print_scene, print_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    assert!(shell.right_panel().is_contextual_agent_active());
+    assert!(
+        find_rect(&print_hits, "right_tab_tickets").is_none(),
+        "print:* must NOT render Tickets tab"
+    );
+    assert!(
+        find_rect(&print_hits, "right_tab_speak").is_none(),
+        "print:* must NOT render Speak tab"
+    );
+    assert!(
+        find_rect(&print_hits, "right_tab_files").is_none(),
+        "print:* must NOT render Artifacts tab"
+    );
+    assert!(
+        !print_scene.texts.iter().any(|t| t.text == "ACTIVE TICKETS"),
+        "print:* must NOT render ACTIVE TICKETS header"
+    );
+    let input_rect = find_rect(&print_hits, "ctx_agent_input")
+        .ok_or("print:* must render ctx_agent_input composer")?
+        .clone();
+    assert!(print_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "right_ctx_agent_title" && t.text == "Bambu H2C Agent"));
+    assert!(print_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "right_ctx_agent_badge_txt" && t.text == "PRINTING"));
+    assert!(print_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "right_ctx_agent_context_hdr" && t.text == "LIVE CONTEXT · Bambu H2C"));
+    assert!(print_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "right_ctx_agent_context_status"
+            && t.text.contains("Printing 64%")
+            && t.text.contains("benchy.3mf")));
+    assert!(print_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "right_ctx_agent_context_temps"
+            && t.text == "Nozzle 220/220C · Bed 60/60C"));
+    assert!(print_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "right_ctx_agent_ams_swatch_1"));
+
+    // 3. Unfocused typing on print:* stays strictly read-only.
+    let ro_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::Text {
+                text: "noop".into(),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(ro_res.dispatched[0].action, "text:print_readonly");
+
+    // 4. Click ctx_agent_input, type a prompt, submit, and receive agent reply.
+    let click_x = input_rect.x + 24.0;
+    let click_y = input_rect.y + 18.0;
+    let submit_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: click_x,
+                    y: click_y,
+                    button: Some("left".into()),
+                    count: 1,
+                    meta: false,
+                    target_id: None,
+                },
+                InjectEvent::Text {
+                    text: "Why is layer 96 slow?".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(submit_res.dispatched[0].action, "click:ctx_agent_input");
+    assert_eq!(submit_res.dispatched[1].action, "text:ctx_agent_input");
+    assert_eq!(
+        submit_res.dispatched[2].action,
+        "key_tap:enter->ctx_agent_submit"
+    );
+
+    let reqs = shell.take_helper_agent_requests();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "ctx_agent submit must queue a real HelperAgentRequest"
+    );
+    assert_eq!(reqs[0].prompt, "Why is layer 96 slow?");
+    assert!(
+        reqs[0].workspace_summary.contains("print_device=Bambu H2C"),
+        "workspace_summary must include active printer context: {}",
+        reqs[0].workspace_summary
+    );
+
+    assert!(shell.apply_helper_agent_response(HelperAgentResponse {
+        request_id: reqs[0].request_id,
+        agent_label: Some("claude".into()),
+        reply: Ok("Minimum layer time cooling is active on benchy.3mf.".into()),
+    }));
+    let agent = shell
+        .right_panel()
+        .ctx_agent
+        .as_ref()
+        .ok_or("active ctx_agent")?;
+    assert_eq!(agent.logs.len(), 2);
+    assert_eq!(agent.logs[0].kind, AgentLogKind::User);
+    assert_eq!(agent.logs[1].kind, AgentLogKind::Agent);
+    assert!(agent.logs[1].text.contains("Minimum layer time cooling"));
+
+    // File drop onto ctx_agent_input populates the composer draft.
+    let drop_res = shell.handle_dropped_files(
+        &["/tmp/benchy.3mf".to_owned()],
+        (click_x, click_y),
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+    );
+    assert_eq!(drop_res, "drop_files:ctx_agent_input:1");
+    assert!(shell
+        .right_panel()
+        .ctx_agent
+        .as_ref()
+        .is_some_and(|a| a.draft.text().contains("benchy.3mf")));
+
+    // 5. Switching back to the terminal session restores Tickets | Speak | Artifacts tabs,
+    //    and switching back to print:h2c preserves conversation logs and draft.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some(format!("session_tile_{term_sid}")),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let (restored_term_scene, restored_term_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    assert!(!shell.right_panel().is_contextual_agent_active());
+    assert!(find_rect(&restored_term_hits, "right_tab_tickets").is_some());
+    assert!(find_rect(&restored_term_hits, "right_tab_speak").is_some());
+    assert!(find_rect(&restored_term_hits, "right_tab_files").is_some());
+    assert!(find_rect(&restored_term_hits, "ctx_agent_input").is_none());
+    assert!(restored_term_scene
+        .texts
+        .iter()
+        .any(|t| t.text == "ACTIVE TICKETS"));
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let (returned_print_scene, returned_print_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    assert!(find_rect(&returned_print_hits, "ctx_agent_input").is_some());
+    assert!(find_rect(&returned_print_hits, "right_tab_tickets").is_none());
+    assert!(returned_print_scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Minimum layer time cooling")));
+    assert!(shell
+        .right_panel()
+        .ctx_agent
+        .as_ref()
+        .is_some_and(|a| a.draft.text().contains("benchy.3mf")));
+
+    Ok(())
+}
+
+#[test]
+fn ticket_577_step4_ratchet_regressions_isolation_focus_tab_drop_and_buddy() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::print_view::PrintViewState;
+    use owo_mux::right_panel::{AgentLogKind, RightPanelTab};
+    use owo_mux::shell::{BuddyAskPayload, BuddyShellAction, HelperAgentResponse};
+
+    let clock = ManualClock::new(60_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let payload = json!({
+        "device_id": "h2c",
+        "device_name": "Bambu H2C",
+        "state": "printing",
+        "stage": "Printing",
+        "progress_pct": 50,
+        "layer_current": 50,
+        "layer_total": 100,
+        "remaining_mins": 15,
+        "nozzle_c": 220.0,
+        "nozzle_target_c": 220.0,
+        "bed_c": 60.0,
+        "bed_target_c": 60.0,
+        "active_job": "benchy.3mf",
+        "ams": [{"slot": 1, "material": "PLA", "color": "#FF5500"}]
+    });
+    let obj = payload.as_object().ok_or("payload obj")?;
+    let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
+    shell.print_views.insert("h2c".to_owned(), pv);
+    shell
+        .left_rail_mut()
+        .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let (_, hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    let input_rect = find_rect(&hits, "ctx_agent_input")
+        .ok_or("ctx_agent_input")?
+        .clone();
+    let click_x = input_rect.x + 20.0;
+    let click_y = input_rect.y + 16.0;
+
+    // 1. Focus ctx_agent_input: Tab stays on print:h2c, Cmd+Enter inserts newline,
+    //    and file drop outside composer rect still routes into focused ctx_agent.draft.
+    let res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: click_x,
+                    y: click_y,
+                    button: Some("left".into()),
+                    count: 1,
+                    meta: false,
+                    target_id: None,
+                },
+                InjectEvent::Text {
+                    text: "line1".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::Text {
+                    text: "line2".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "tab".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(res.dispatched[2].action, "chord:cmd+enter->ctx_agent_newline");
+    assert_eq!(res.dispatched[4].action, "key_tap:tab->ctx_agent_noop");
+    assert!(shell.is_active_session_print(), "Tab must not cycle away from print:*");
+    assert_eq!(
+        shell.right_panel().ctx_agent.as_ref().map(|a| a.draft.text()),
+        Some("line1\nline2")
+    );
+    let outside_drop = shell.handle_dropped_files(
+        &["/tmp/part.stl".to_owned()],
+        (500.0, 300.0),
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+    );
+    assert_eq!(outside_drop, "drop_files:ctx_agent_input:1");
+
+    // 2. Overlapping submits strip prior thinking line & drop superseded responses cleanly,
+    //    and /clear never bleeds late replies into Cmd+K helper_lines.
+    let helper_lines_before = shell.helper_lines().len();
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::Text {
+                    text: "second prompt".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let reqs = shell.take_helper_agent_requests();
+    assert_eq!(reqs.len(), 2);
+    // Stale first response must be ignored (neither in ctx_agent nor in Cmd+K helper_lines).
+    assert!(!shell.apply_helper_agent_response(HelperAgentResponse {
+        request_id: reqs[0].request_id,
+        agent_label: Some("claude".into()),
+        reply: Ok("stale first reply".into()),
+    }));
+    assert_eq!(shell.helper_lines().len(), helper_lines_before);
+    // Second response succeeds with zero stranded thinking lines.
+    assert!(shell.apply_helper_agent_response(HelperAgentResponse {
+        request_id: reqs[1].request_id,
+        agent_label: Some("claude".into()),
+        reply: Ok("fresh second reply".into()),
+    }));
+    let logs = &shell
+        .right_panel()
+        .ctx_agent
+        .as_ref()
+        .ok_or("ctx_agent")?
+        .logs;
+    assert_eq!(
+        logs.iter().filter(|l| l.kind == AgentLogKind::Sys).count(),
+        0,
+        "no thinking line may remain stranded"
+    );
+    assert!(logs.iter().any(|l| l.text == "fresh second reply"));
+
+    // Submit third prompt, run /clear, then deliver late response -> must NOT bleed to Cmd+K!
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::Text {
+                    text: "third prompt".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::Text {
+                    text: "/clear".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let late_reqs = shell.take_helper_agent_requests();
+    assert_eq!(late_reqs.len(), 1);
+    assert!(!shell.apply_helper_agent_response(HelperAgentResponse {
+        request_id: late_reqs[0].request_id,
+        agent_label: Some("claude".into()),
+        reply: Ok("late cancelled reply".into()),
+    }));
+    assert_eq!(
+        shell.helper_lines().len(),
+        helper_lines_before,
+        "cancelled ctx_agent reply must never bleed into Cmd+K helper_lines"
+    );
+    assert!(shell
+        .right_panel()
+        .ctx_agent
+        .as_ref()
+        .is_some_and(|a| a.logs.is_empty()));
+
+    // 3. Cmd+B close -> reopen clears ctx_agent_focused cleanly.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "b".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "b".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(shell.right_panel().is_open);
+    assert!(
+        !shell.right_panel().ctx_agent_focused,
+        "Cmd+B close/reopen must not leave ctx_agent_focused stuck true"
+    );
+
+    // 4. RightPanel focus + Cmd+Up/Down never mutates hidden Tickets | Speak | Artifacts tabs.
+    let tab_before = shell.right_panel().active_tab;
+    assert_eq!(tab_before, RightPanelTab::Tickets);
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "right".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 2,
+                },
+                InjectEvent::KeyTap {
+                    key: "down".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "right".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(shell.right_panel().active_tab, tab_before);
+    assert_eq!(shell.right_panel().focused_item_idx, None);
+
+    // 5. Buddy brain path emits BuddyShellAction::Ask with temps/layers in workspace_context
+    //    and routes apply_buddy_ask_response back to ctx_agent.
+    shell.set_helper_brain_selection(owo_mux::shell::HelperBrainSelection::Buddy);
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: click_x,
+                    y: click_y,
+                    button: Some("left".into()),
+                    count: 1,
+                    meta: false,
+                    target_id: None,
+                },
+                InjectEvent::Text {
+                    text: "Check nozzle temp".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let actions = shell.take_buddy_actions();
+    let (req_id, ws_ctx) = actions
+        .into_iter()
+        .find_map(|a| match a {
+            BuddyShellAction::Ask {
+                request_id,
+                workspace_context,
+                ..
+            } => Some((request_id, workspace_context)),
+            _ => None,
+        })
+        .ok_or("expected BuddyShellAction::Ask from ctx_agent")?;
+    assert_eq!(ws_ctx["print"]["nozzle_c"], json!(220.0));
+    assert_eq!(ws_ctx["print"]["bed_c"], json!(60.0));
+    assert_eq!(ws_ctx["print"]["layer_current"], json!(50));
+    assert!(shell.apply_buddy_ask_response(
+        req_id,
+        Ok(BuddyAskPayload {
+            reply: "Nozzle is steady at 220C.".into(),
+            pose: "happy".into(),
+            quip: "Warm and steady!".into(),
+            brain_used: "local_llm".into(),
+            latency_ms: 42,
+            action: None,
+        }),
+        clock.now_ms(),
+    ));
+    assert!(shell.right_panel().ctx_agent.as_ref().is_some_and(|a| {
+        a.logs
+            .iter()
+            .any(|l| l.kind == AgentLogKind::Agent && l.text.contains("Nozzle is steady at 220C."))
+    }));
+
+    Ok(())
+}
