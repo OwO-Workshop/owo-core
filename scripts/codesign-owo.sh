@@ -198,7 +198,7 @@ else
     TARGET_PATH="${TARGET_PATH%/}"
   done
 
-  if [ ! -e "$TARGET_PATH" ]; then
+  if [ "$DRY_RUN" -eq 0 ] && [ ! -e "$TARGET_PATH" ]; then
     die "signing target not found: $TARGET_PATH" "path does not exist on disk." "build or stage the binary/.app bundle before invoking scripts/codesign-owo.sh." 1
   fi
 fi
@@ -327,7 +327,7 @@ def extract_team_id_from_cert(sha1: str, cn: str) -> str:
     if not pem_for_sha:
         return ""
     subj = subprocess.run(
-        ["openssl", "x509", "-noout", "-subject"],
+        ["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253"],
         input=pem_for_sha,
         capture_output=True,
         text=True,
@@ -335,8 +335,32 @@ def extract_team_id_from_cert(sha1: str, cn: str) -> str:
     if subj.returncode != 0:
         return ""
     subj_line = re.sub(r"^subject\s*=\s*", "", subj.stdout.strip())
-    m = re.search(r"(?:^|[/,;\s])OU\s*=\s*([A-Z0-9]{10})(?:$|[/,;\s])", subj_line)
-    return m.group(1) if m else ""
+    delim = "/" if subj_line.startswith("/") else ","
+    raw = subj_line[1:] if delim == "/" else subj_line
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    esc = False
+    for ch in raw:
+        if esc:
+            buf.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif delim == "," and ch == '"':
+            in_quotes = not in_quotes
+        elif not in_quotes and (ch == delim or (delim == "," and ch == "+")):
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+    for rdn in parts:
+        m = re.fullmatch(r"OU\s*=\s*([A-Z0-9]{10})", rdn)
+        if m:
+            return m.group(1)
+    return ""
 
 
 def list_keychain_identities() -> list[tuple[str, str]]:
@@ -460,6 +484,12 @@ else:
             )
 
 is_apple = is_apple_signing_cn(cn)
+if cn == "OwO Dev" and not allow_adhoc:
+    fail(
+        "self-signed identity 'OwO Dev' is disallowed by default",
+        "self-signed certificates break macOS TCC and Keychain grant stability across rebuilds.",
+        "use a Developer ID Application or Apple Development certificate, or pass --allow-adhoc explicitly for local smoke checks.",
+    )
 team_id = team_override or extract_team_id_from_cert(sha1, cn) or extract_team_id_from_cn(cn)
 if is_apple and not team_id:
     fail(
@@ -624,7 +654,7 @@ sign_and_verify_target() {
   if [ -n "$ENTITLEMENTS_PATH" ]; then
     codesign_cmd+=(--entitlements "$ENTITLEMENTS_PATH")
   elif [ -n "$ENTITLEMENTS_IF_MISSING_PATH" ]; then
-    if codesign -d --entitlements - --xml -- "$target_path" 2>/dev/null | grep -Fq "<plist"; then
+    if [ -e "$target_path" ] && codesign -d --entitlements - --xml -- "$target_path" 2>/dev/null | grep -Fq "<plist"; then
       codesign_cmd+=(--preserve-metadata=entitlements)
     else
       codesign_cmd+=(--entitlements "$ENTITLEMENTS_IF_MISSING_PATH")
@@ -685,6 +715,9 @@ sign_and_verify_target() {
     if ! missing_tok="$(missing_unified_dr_token "$dr_out" "$RESOLVED_TEAM_ID")"; then
       die "Designated Requirement missing unified Dev <-> Prod token '$missing_tok' on '$target_path'" "codesign -d -r- output: $dr_out" "re-sign via scripts/codesign-owo.sh with a valid Apple Team ID." 1
     fi
+    if printf '%s\n' "$dr_out" | grep -Eiq '\bcdhash\b'; then
+      die "Designated Requirement unexpectedly pins cdhash on '$target_path'" "codesign -d -r- output: $dr_out" "re-sign via scripts/codesign-owo.sh with a valid Apple signing certificate." 1
+    fi
 
     dvv_team_id="$(extract_dvv_team_id "$dvv_out")"
     if [ -z "$dvv_team_id" ] || [ "$dvv_team_id" = "not set" ]; then
@@ -725,10 +758,20 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
     done
   fi
 
-  # Heal nested OwO Pty.app strictly inside-out before outer OwO Mux.app.
-  for sub in "$heal_apps/OwO Mux.app/Contents" "$heal_apps/OwO Mux.app/Contents/Helpers"; do
+  # Preflight symlink & SystemExtensions checks across all parent/nested paths BEFORE mutating any bundle.
+  for sub in \
+    "$heal_apps/OwO Mux.app" \
+    "$heal_apps/OwO Mux.app/Contents" \
+    "$heal_apps/OwO Mux.app/Contents/Helpers" \
+    "$heal_apps/OwO Mux.app/Contents/Library" \
+    "$heal_apps/OwO Mux.app/Contents/Library/SystemExtensions" \
+    "$heal_apps/OwO Speak.app" \
+    "$heal_apps/OwO Speak.app/Contents" \
+    "$heal_apps/OwO Speak.app/Contents/XPCServices" \
+    "$heal_apps/OwO Speak.app/Contents/Library" \
+    "$heal_apps/OwO Speak.app/Contents/Library/SystemExtensions"; do
     if [ -L "$sub" ]; then
-      die "refusing to heal symlink directory '$sub'" "OwO Mux.app bundle structure must not contain symlinks." "reinstall OwO Mux.app via scripts/package-mux-app.sh." 1
+      die "refusing to heal symlink target '$sub'" "installed OwO bundle structure must not contain symlinks." "reinstall the OwO .app bundle cleanly before healing." 1
     fi
   done
 
@@ -736,6 +779,12 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
     "$heal_apps/OwO Mux.app/Contents/Helpers/OwO Pty.app"
     "$heal_apps/OwO Mux.app"
     "$heal_apps/OwO Buddy.app"
+    "$heal_apps/OwO Macros.app"
+    "$heal_apps/OwO Speak.app/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc"
+    "$heal_apps/OwO Speak.app"
+    "$heal_apps/OwO Frame.app"
+    "$heal_apps/OwO Print.app"
+    "$heal_apps/OwO OSRS.app"
     "$current_rel/bin/owo"
     "$current_rel/bin/owod"
     "$current_rel/libexec/owo-ptyd"
@@ -748,20 +797,23 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
     "$current_rel/libexec/owo-auth-probe"
   )
 
+  for cand in "${candidates[@]}"; do
+    if [ -L "$cand" ]; then
+      die "refusing to heal symlink target '$cand'" "installed OwO artifacts must be real files or .app directories." "reinstall or re-activate the canonical OwO release before healing." 1
+    fi
+    if [ -e "$cand" ] && [ -d "$cand/Contents/Library/SystemExtensions" ]; then
+      die "refusing to heal bundle containing SystemExtensions: '$cand'" "in-place re-signing of SystemExtension bundles is disallowed." "rebuild and install via the official signed bundle pipeline." 1
+    fi
+  done
+
   healed=0
   already_ok=0
   skipped=0
 
   for cand in "${candidates[@]}"; do
-    if [ -L "$cand" ]; then
-      die "refusing to heal symlink target '$cand'" "installed OwO artifacts must be real files or .app directories." "reinstall or re-activate the canonical OwO release before healing." 1
-    fi
     if [ ! -e "$cand" ]; then
       skipped=$((skipped + 1))
       continue
-    fi
-    if [ -d "$cand/Contents/Library/SystemExtensions" ]; then
-      die "refusing to heal bundle containing SystemExtensions: '$cand'" "in-place re-signing of SystemExtension bundles is disallowed." "rebuild and install via the official signed bundle pipeline." 1
     fi
 
     cand_base="$(basename -- "$cand")"
@@ -778,7 +830,8 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
       && [ "$existing_team" = "$RESOLVED_TEAM_ID" ] \
       && [ -n "$existing_dr_ou" ] \
       && [ "$existing_dr_ou" = "$RESOLVED_TEAM_ID" ] \
-      && missing_unified_dr_token "$dr_existing" "$RESOLVED_TEAM_ID" >/dev/null; then
+      && missing_unified_dr_token "$dr_existing" "$RESOLVED_TEAM_ID" >/dev/null \
+      && ! printf '%s\n' "$dr_existing" | grep -Eiq '\bcdhash\b'; then
       already_ok=$((already_ok + 1))
       continue
     fi

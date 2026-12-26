@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "service_id": "frame",
+  "version": "2.0.0",
+  "name": "OwO Frame",
+  "description": "Native macOS window snapping menu-bar app with Carbon global hotkeys, AXUIElement bounds control, and OwO Control parity over owod.",
+  "transport": "owod",
+  "bundle_name": "OwO Frame.app",
+  "executable_rel": "Contents/MacOS/owo-frame",
+  "launch": {
+    "bundle_name": "OwO Frame.app",
+    "executable_rel": "Contents/MacOS/owo-frame",
+    "label": "dev.owo.frame",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": true,
+    "run_at_load": true,
+    "associated_bundle_identifiers": [
+      "dev.owo.frame"
+    ]
+  },
+  "doctor": {
+    "bin_rel": "Contents/MacOS/owo-frame",
+    "args": [
+      "--doctor"
+    ],
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "owod-socket-dial",
+        "kind": "socket_dial",
+        "fix_hint": "Start owod via launchctl or owo doctor --fix so ~/.owo/global/run/owod.sock is listening."
+      },
+      {
+        "id": "frame-binary-present",
+        "kind": "path_exists",
+        "target_rel": "Contents/MacOS/owo-frame",
+        "fix_hint": "Reinstall OwO Frame.app so Contents/MacOS/owo-frame exists inside the bundle prefix."
+      }
+    ]
+  },
+  "host_id": "local",
+  "settings_meta": {
+    "category": "Window Management",
+    "order": 35,
+    "x-owo-scope": "product"
+  }
+}

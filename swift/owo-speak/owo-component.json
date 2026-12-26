@@ -1,0 +1,108 @@
+{
+  "schema_version": 2,
+  "service_id": "speak",
+  "version": "2.0.0",
+  "name": "OwO Speak",
+  "display_name": "OwO Speak",
+  "description": "100% local Apple Silicon voice dictation and meeting transcription over owod.",
+  "transport": "owod",
+  "bundle_name": "OwO Speak.app",
+  "executable_rel": "Contents/MacOS/owo-speak",
+  "launch": {
+    "bundle_name": "OwO Speak.app",
+    "executable_rel": "Contents/MacOS/owo-speak",
+    "args": ["--window"],
+    "label": "dev.owo-workshop.owo-speak",
+    "keep_alive": false,
+    "on_demand": true
+  },
+  "doctor": {
+    "bin_rel": "Contents/MacOS/owo-speak",
+    "args": ["--doctor"],
+    "supports_fix": true,
+    "checks": [
+      {
+        "id": "owod_socket_reachability",
+        "kind": "socket_dial",
+        "fix_hint": "Start owod via launchctl or run owo doctor --fix."
+      },
+      {
+        "id": "vault_dir_mode",
+        "kind": "mode_check",
+        "target_rel": "products/speak",
+        "fix_hint": "Tighten permissions on ~/.owo/products/speak to 0700."
+      }
+    ]
+  },
+  "settings_meta": {
+    "category": "Speak",
+    "order": 20,
+    "x-owo-scope": "product",
+    "properties": {
+      "speak.position": {
+        "type": "string",
+        "enum": ["bottom", "top"],
+        "default": "bottom",
+        "x-owo-scope": "product",
+        "x-owo-widget": "select"
+      },
+      "speak.encrypt": {
+        "type": "boolean",
+        "default": false,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      },
+      "speak.compute_units": {
+        "type": "string",
+        "enum": ["cpuAndNeuralEngine", "cpuAndGPU"],
+        "default": "cpuAndNeuralEngine",
+        "x-owo-scope": "product",
+        "x-owo-widget": "select"
+      },
+      "speak.overlay_ttl_ms": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 60000,
+        "default": 30000,
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      },
+      "speak.native_minimal_only": {
+        "type": "boolean",
+        "default": false,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      },
+      "speak.auto_paste": {
+        "type": "boolean",
+        "default": true,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      },
+      "speak.language": {
+        "type": "string",
+        "default": "en-US",
+        "x-owo-scope": "product",
+        "x-owo-widget": "text"
+      },
+      "speak.camera_overlay": {
+        "type": "boolean",
+        "default": false,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      },
+      "speak.normalize_contractions": {
+        "type": "boolean",
+        "default": false,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      },
+      "speak.filter_disfluencies": {
+        "type": "boolean",
+        "default": false,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      }
+    }
+  }
+}

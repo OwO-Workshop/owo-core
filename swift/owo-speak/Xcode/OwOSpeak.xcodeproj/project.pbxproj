@@ -1,0 +1,510 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000010000000000000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* main.swift */; };
+		A10000020000000000000001 /* CameraBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000020000000000000001 /* CameraBridge.swift */; };
+		A10000030000000000000001 /* owo-component.json in Resources */ = {isa = PBXBuildFile; fileRef = A20000030000000000000001 /* owo-component.json */; };
+		A10000040000000000000001 /* OwoSpeakCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000010000000000000001 /* OwoSpeakCore */; };
+		A10000050000000000000001 /* OwoSpeakXPC in Frameworks */ = {isa = PBXBuildFile; productRef = A90000020000000000000001 /* OwoSpeakXPC */; };
+		A10000060000000000000001 /* SpeakSkin in Frameworks */ = {isa = PBXBuildFile; productRef = A90000030000000000000001 /* SpeakSkin */; };
+		A10000070000000000000001 /* dev.owo-workshop.owo-core-xpc.xpc in Embed XPC Services */ = {isa = PBXBuildFile; fileRef = A20000110000000000000001 /* dev.owo-workshop.owo-core-xpc.xpc */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		A10000080000000000000001 /* dev.owo-workshop.owo-speak.camera-extension.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = A20000120000000000000001 /* dev.owo-workshop.owo-speak.camera-extension.systemextension */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		A10000090000000000000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000040000000000000001 /* main.swift */; };
+		A10000100000000000000001 /* OwoSpeakCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000040000000000000001 /* OwoSpeakCore */; };
+		A10000110000000000000001 /* OwoSpeakXPC in Frameworks */ = {isa = PBXBuildFile; productRef = A90000050000000000000001 /* OwoSpeakXPC */; };
+		A10000120000000000000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* main.swift */; };
+		A10000130000000000000001 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = A20000130000000000000001 /* AppIcon.icns */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A30000010000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A80000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A60000020000000000000001;
+			remoteInfo = "OwO Speak Core XPC";
+		};
+		A30000020000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A80000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A60000030000000000000001;
+			remoteInfo = "OwO Speak Camera Extension";
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A40000010000000000000001 /* Embed XPC Services */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/XPCServices;
+			dstSubfolderSpec = 1;
+			files = (
+				A10000070000000000000001 /* dev.owo-workshop.owo-core-xpc.xpc in Embed XPC Services */,
+			);
+			name = "Embed XPC Services";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A40000020000000000000001 /* Embed System Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Library/SystemExtensions;
+			dstSubfolderSpec = 1;
+			files = (
+				A10000080000000000000001 /* dev.owo-workshop.owo-speak.camera-extension.systemextension in Embed System Extensions */,
+			);
+			name = "Embed System Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		A20000010000000000000001 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = main.swift; path = ../Sources/OwoSpeakApp/main.swift; sourceTree = "<group>"; };
+		A20000020000000000000001 /* CameraBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CameraBridge.swift; path = ../Sources/OwoSpeakApp/CameraBridge.swift; sourceTree = "<group>"; };
+		A20000030000000000000001 /* owo-component.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = "owo-component.json"; path = "../owo-component.json"; sourceTree = "<group>"; };
+		A20000040000000000000001 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = main.swift; path = ../Sources/OwoSpeakXPC/Service/main.swift; sourceTree = "<group>"; };
+		A20000050000000000000001 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = main.swift; path = ../Sources/OwoSpeakCameraExtension/main.swift; sourceTree = "<group>"; };
+		A20000060000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = ../Packaging/Info.plist; sourceTree = "<group>"; };
+		A20000070000000000000001 /* XPC-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "XPC-Info.plist"; path = "../Packaging/XPC-Info.plist"; sourceTree = "<group>"; };
+		A20000080000000000000001 /* CameraExtension-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "CameraExtension-Info.plist"; path = "../Packaging/CameraExtension-Info.plist"; sourceTree = "<group>"; };
+		A20000090000000000000001 /* OwOSpeak.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = OwOSpeak.entitlements; path = ../Packaging/OwOSpeak.entitlements; sourceTree = "<group>"; };
+		A20000100000000000000001 /* OwOSpeakCameraExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = OwOSpeakCameraExtension.entitlements; path = ../Packaging/OwOSpeakCameraExtension.entitlements; sourceTree = "<group>"; };
+		A20000100000000000000002 /* OwO Speak.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "OwO Speak.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000110000000000000001 /* dev.owo-workshop.owo-core-xpc.xpc */ = {isa = PBXFileReference; explicitFileType = "wrapper.xpc-service"; includeInIndex = 0; path = "dev.owo-workshop.owo-core-xpc.xpc"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000120000000000000001 /* dev.owo-workshop.owo-speak.camera-extension.systemextension */ = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; includeInIndex = 0; path = "dev.owo-workshop.owo-speak.camera-extension.systemextension"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000130000000000000001 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; name = AppIcon.icns; path = ../Packaging/AppIcon.icns; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A50000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000040000000000000001 /* OwoSpeakCore in Frameworks */,
+				A10000050000000000000001 /* OwoSpeakXPC in Frameworks */,
+				A10000060000000000000001 /* SpeakSkin in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A50000020000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000100000000000000001 /* OwoSpeakCore in Frameworks */,
+				A10000110000000000000001 /* OwoSpeakXPC in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A50000030000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A70000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A70000020000000000000001 /* Sources */,
+				A70000030000000000000001 /* Packaging */,
+				A70000040000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A70000020000000000000001 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				A20000010000000000000001 /* main.swift */,
+				A20000020000000000000001 /* CameraBridge.swift */,
+				A20000040000000000000001 /* main.swift */,
+				A20000050000000000000001 /* main.swift */,
+			);
+			name = Sources;
+			sourceTree = "<group>";
+		};
+		A70000030000000000000001 /* Packaging */ = {
+			isa = PBXGroup;
+			children = (
+				A20000030000000000000001 /* owo-component.json */,
+				A20000130000000000000001 /* AppIcon.icns */,
+				A20000060000000000000001 /* Info.plist */,
+				A20000070000000000000001 /* XPC-Info.plist */,
+				A20000080000000000000001 /* CameraExtension-Info.plist */,
+				A20000090000000000000001 /* OwOSpeak.entitlements */,
+				A20000100000000000000001 /* OwOSpeakCameraExtension.entitlements */,
+			);
+			name = Packaging;
+			sourceTree = "<group>";
+		};
+		A70000040000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A20000100000000000000002 /* OwO Speak.app */,
+				A20000110000000000000001 /* dev.owo-workshop.owo-core-xpc.xpc */,
+				A20000120000000000000001 /* dev.owo-workshop.owo-speak.camera-extension.systemextension */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A60000010000000000000001 /* OwO Speak */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000020000000000000001 /* Build configuration list for PBXNativeTarget "OwO Speak" */;
+			buildPhases = (
+				AB0000010000000000000001 /* Sources */,
+				A50000010000000000000001 /* Frameworks */,
+				AC0000010000000000000001 /* Resources */,
+				A40000010000000000000001 /* Embed XPC Services */,
+				A40000020000000000000001 /* Embed System Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AD0000010000000000000001 /* PBXTargetDependency */,
+				AD0000020000000000000001 /* PBXTargetDependency */,
+			);
+			name = "OwO Speak";
+			packageProductDependencies = (
+				A90000010000000000000001 /* OwoSpeakCore */,
+				A90000020000000000000001 /* OwoSpeakXPC */,
+				A90000030000000000000001 /* SpeakSkin */,
+			);
+			productName = "OwO Speak";
+			productReference = A20000100000000000000002 /* OwO Speak.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A60000020000000000000001 /* OwO Speak Core XPC */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000030000000000000001 /* Build configuration list for PBXNativeTarget "OwO Speak Core XPC" */;
+			buildPhases = (
+				AB0000020000000000000001 /* Sources */,
+				A50000020000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "OwO Speak Core XPC";
+			packageProductDependencies = (
+				A90000040000000000000001 /* OwoSpeakCore */,
+				A90000050000000000000001 /* OwoSpeakXPC */,
+			);
+			productName = "dev.owo-workshop.owo-core-xpc";
+			productReference = A20000110000000000000001 /* dev.owo-workshop.owo-core-xpc.xpc */;
+			productType = "com.apple.product-type.xpc-service";
+		};
+		A60000030000000000000001 /* OwO Speak Camera Extension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000040000000000000001 /* Build configuration list for PBXNativeTarget "OwO Speak Camera Extension" */;
+			buildPhases = (
+				AB0000030000000000000001 /* Sources */,
+				A50000030000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "OwO Speak Camera Extension";
+			productName = "dev.owo-workshop.owo-speak.camera-extension";
+			productReference = A20000120000000000000001 /* dev.owo-workshop.owo-speak.camera-extension.systemextension */;
+			productType = "com.apple.product-type.system-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A80000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = AA0000010000000000000001 /* Build configuration list for PBXProject "OwOSpeak" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+			);
+			mainGroup = A70000010000000000000001;
+			packageReferences = (
+				AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */,
+			);
+			productRefGroup = A70000040000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A60000010000000000000001 /* OwO Speak */,
+				A60000020000000000000001 /* OwO Speak Core XPC */,
+				A60000030000000000000001 /* OwO Speak Camera Extension */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AC0000010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000030000000000000001 /* owo-component.json in Resources */,
+				A10000130000000000000001 /* AppIcon.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AB0000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000001 /* main.swift in Sources */,
+				A10000020000000000000001 /* CameraBridge.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AB0000020000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000090000000000000001 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AB0000030000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000120000000000000001 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AD0000010000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A60000020000000000000001 /* OwO Speak Core XPC */;
+			targetProxy = A30000010000000000000001 /* PBXContainerItemProxy */;
+		};
+		AD0000020000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A60000030000000000000001 /* OwO Speak Camera Extension */;
+			targetProxy = A30000020000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AF0000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 2.0.0;
+				DEVELOPMENT_TEAM = "$(OWO_DEVELOPMENT_TEAM)";
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 2.0.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		AF0000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 2.0.0;
+				DEVELOPMENT_TEAM = "$(OWO_DEVELOPMENT_TEAM)";
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 2.0.0;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		AF0000030000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "../Packaging/OwOSpeak.entitlements";
+				EXECUTABLE_NAME = "owo-speak";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "../Packaging/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.owo-workshop.owo-speak";
+				PRODUCT_NAME = "OwO Speak";
+			};
+			name = Debug;
+		};
+		AF0000040000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "../Packaging/OwOSpeak.entitlements";
+				EXECUTABLE_NAME = "owo-speak";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "../Packaging/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.owo-workshop.owo-speak";
+				PRODUCT_NAME = "OwO Speak";
+			};
+			name = Release;
+		};
+		AF0000050000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				EXECUTABLE_NAME = "owo-core-xpc";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "../Packaging/XPC-Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.owo-workshop.owo-core-xpc";
+				PRODUCT_NAME = "dev.owo-workshop.owo-core-xpc";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		AF0000060000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				EXECUTABLE_NAME = "owo-core-xpc";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "../Packaging/XPC-Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.owo-workshop.owo-core-xpc";
+				PRODUCT_NAME = "dev.owo-workshop.owo-core-xpc";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		AF0000070000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "../Packaging/OwOSpeakCameraExtension.entitlements";
+				EXECUTABLE_NAME = "dev.owo-workshop.owo-speak.camera-extension";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "../Packaging/CameraExtension-Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.owo-workshop.owo-speak.camera-extension";
+				PRODUCT_NAME = "dev.owo-workshop.owo-speak.camera-extension";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		AF0000080000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "../Packaging/OwOSpeakCameraExtension.entitlements";
+				EXECUTABLE_NAME = "dev.owo-workshop.owo-speak.camera-extension";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "../Packaging/CameraExtension-Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.owo-workshop.owo-speak.camera-extension";
+				PRODUCT_NAME = "dev.owo-workshop.owo-speak.camera-extension";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA0000010000000000000001 /* Build configuration list for PBXProject "OwOSpeak" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AF0000010000000000000001 /* Debug */,
+				AF0000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0000020000000000000001 /* Build configuration list for PBXNativeTarget "OwO Speak" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AF0000030000000000000001 /* Debug */,
+				AF0000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0000030000000000000001 /* Build configuration list for PBXNativeTarget "OwO Speak Core XPC" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AF0000050000000000000001 /* Debug */,
+				AF0000060000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0000040000000000000001 /* Build configuration list for PBXNativeTarget "OwO Speak Camera Extension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AF0000070000000000000001 /* Debug */,
+				AF0000080000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "..";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A90000010000000000000001 /* OwoSpeakCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = OwoSpeakCore;
+		};
+		A90000020000000000000001 /* OwoSpeakXPC */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = OwoSpeakXPC;
+		};
+		A90000030000000000000001 /* SpeakSkin */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = SpeakSkin;
+		};
+		A90000040000000000000001 /* OwoSpeakCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = OwoSpeakCore;
+		};
+		A90000050000000000000001 /* OwoSpeakXPC */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = OwoSpeakXPC;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A80000010000000000000001 /* Project object */;
+}

@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "service_id": "macros",
+  "version": "2.0.0",
+  "name": "OwO Macros",
+  "description": "Native macOS Wooting UwU HID keypad, global hotkey, and owod macro router with a menu-bar NSStatusItem and Variant C Studio Window.",
+  "transport": "owod",
+  "bundle_name": "OwO Macros.app",
+  "executable_rel": "Contents/MacOS/owo-macrosd",
+  "launch": {
+    "bundle_name": "OwO Macros.app",
+    "executable_rel": "Contents/MacOS/owo-macrosd",
+    "label": "dev.owo.macrosd",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": true,
+    "run_at_load": true
+  },
+  "doctor": {
+    "bin_rel": "Contents/MacOS/owo-macrosd",
+    "args": [
+      "--doctor"
+    ],
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "owod-socket-dial",
+        "kind": "socket_dial",
+        "fix_hint": "Start owod via launchctl or owo doctor --fix so ~/.owo/global/run/owod.sock is listening."
+      },
+      {
+        "id": "macros-binary-present",
+        "kind": "path_exists",
+        "target_rel": "Contents/MacOS/owo-macrosd",
+        "fix_hint": "Reinstall OwO Macros.app so Contents/MacOS/owo-macrosd exists inside the bundle prefix."
+      }
+    ]
+  },
+  "host_id": "local",
+  "settings_meta": {
+    "category": "Input & Macros",
+    "order": 30,
+    "x-owo-scope": "product",
+    "properties": {
+      "macros.chord_window_ms": {
+        "type": "integer",
+        "minimum": 10,
+        "maximum": 200,
+        "default": 60,
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      },
+      "macros.double_tap_window_ms": {
+        "type": "integer",
+        "minimum": 100,
+        "maximum": 600,
+        "default": 280,
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      },
+      "macros.hold_threshold_ms": {
+        "type": "integer",
+        "minimum": 200,
+        "maximum": 2000,
+        "default": 600,
+        "x-owo-scope": "product",
+        "x-owo-widget": "slider"
+      },
+      "macros.seize_wooting_uwu": {
+        "type": "boolean",
+        "default": false,
+        "title": "Exclusive Wooting UwU Seize",
+        "description": "Exclusively seize the Wooting UwU keypad via IOHIDManager so bound keys trigger macros without typing stray letters into focused apps.",
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      }
+    }
+  }
+}

@@ -428,10 +428,18 @@ class CodesignOwoTests(unittest.TestCase):
             "ad-hoc signature must never receive anchor apple generic or subject.OU",
         )
 
-        # 8. Explicit non-Apple cert + --team-id never stamps Apple unified DR.
+        # 8. Explicit "OwO Dev" fails closed without --allow-adhoc; with --allow-adhoc + --team-id it never stamps Apple unified DR.
         self.log_path.unlink()
-        res = subprocess.run(
+        res_owodev_reject = subprocess.run(
             ["bash", str(CODESIGN_SCRIPT), "--identity", OWO_DEV_NAME, "--team-id", TEAM_ID, str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_owodev_reject.returncode, 0, "OwO Dev must fail closed without --allow-adhoc")
+        self.assertIn("--allow-adhoc", res_owodev_reject.stderr)
+        res = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), "--allow-adhoc", "--identity", OWO_DEV_NAME, "--team-id", TEAM_ID, str(target)],
             env=clean_env(self.bin_dir),
             capture_output=True,
             text=True,
@@ -1730,6 +1738,302 @@ sys.exit(1)
         )
         self.assertEqual(res_heal.returncode, 0, msg=f"stdout={res_heal.stdout}\nstderr={res_heal.stderr}")
         self.assertIn("healed=0 already_ok=1", res_heal.stdout)
+
+    def test_heal_installed_covers_all_7_apps_and_refuses_speak_sysx_before_xpc(self) -> None:
+        real_team_ou = TEAM_ID
+        wrong_ou = "USER654321"
+        owo_home = self.tmp / "heal-7apps-home"
+        (owo_home / "global" / "releases").mkdir(parents=True)
+        apps_dir = self.tmp / "heal-7apps-dir"
+        apps_dir.mkdir()
+
+        def make_app(rel_path: str, exe_name: str) -> Path:
+            bundle = apps_dir / rel_path
+            (bundle / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+            write_executable(bundle / "Contents" / "MacOS" / exe_name, "#!/bin/sh\nexit 0\n")
+            return bundle
+
+        app_specs = [
+            ("OwO Mux.app/Contents/Helpers/OwO Pty.app", "owo-ptyd", "dev.owo.ptyd"),
+            ("OwO Mux.app", "owo-mux", "dev.owo.mux"),
+            ("OwO Buddy.app", "owo-buddy-app", "dev.owo.buddy"),
+            ("OwO Macros.app", "owo-macrosd", "dev.owo.macrosd"),
+            ("OwO Speak.app/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc", "owo-core-xpc", "dev.owo-workshop.owo-core-xpc"),
+            ("OwO Speak.app", "owo-speak", "dev.owo-workshop.owo-speak"),
+            ("OwO Frame.app", "owo-frame", "dev.owo.frame"),
+            ("OwO Print.app", "owo-printd", "dev.owo.printd"),
+            ("OwO OSRS.app", "owo-osrsd", "dev.owo.osrsd"),
+        ]
+
+        preexisting: dict[str, dict[str, object]] = {}
+        created: dict[str, Path] = {}
+        for rel, exe, ident in app_specs:
+            p = make_app(rel, exe)
+            created[ident] = p
+            preexisting[str(p)] = {
+                "identifier": ident,
+                "team_id": real_team_ou,
+                "requirements": (
+                    f'=designated => identifier "{ident}" and anchor apple generic and '
+                    f'certificate leaf[subject.OU] = "{wrong_ou}" and '
+                    f'(certificate 1[field.1.2.840.113635.100.6.2.6] and '
+                    f'certificate leaf[field.1.2.840.113635.100.6.1.13] or '
+                    f'certificate 1[field.1.2.840.113635.100.6.2.1] and '
+                    f'certificate leaf[field.1.2.840.113635.100.6.1.2])'
+                ),
+                "verify_v_fail": True,
+            }
+
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(APPLE_DEV_HASH, f"Apple Development: Test ({wrong_ou})")],
+            cert_ous={APPLE_DEV_HASH: real_team_ou},
+            preexisting_state=preexisting,
+        )
+
+        # 1. All 7 apps (+ nested Pty & Speak XPC) heal cleanly strictly inside-out.
+        res_all = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_all.returncode, 0, msg=f"stdout={res_all.stdout}\nstderr={res_all.stderr}")
+        self.assertIn("healed=9 already_ok=0", res_all.stdout)
+        signed_order = [str(Path(c[-1]).resolve()) for c in self.read_codesign_calls() if "--sign" in c]
+        self.assertLess(
+            signed_order.index(str(created["dev.owo.ptyd"].resolve())),
+            signed_order.index(str(created["dev.owo.mux"].resolve())),
+        )
+        self.assertLess(
+            signed_order.index(str(created["dev.owo-workshop.owo-core-xpc"].resolve())),
+            signed_order.index(str(created["dev.owo-workshop.owo-speak"].resolve())),
+        )
+
+        # 2. OwO Speak.app containing SystemExtensions MUST fail closed BEFORE signing nested XPC.
+        self.log_path.unlink(missing_ok=True)
+        (created["dev.owo-workshop.owo-speak"] / "Contents" / "Library" / "SystemExtensions").mkdir(parents=True)
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(APPLE_DEV_HASH, f"Apple Development: Test ({wrong_ou})")],
+            cert_ous={APPLE_DEV_HASH: real_team_ou},
+            preexisting_state=preexisting,
+        )
+        res_sysx = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_sysx.returncode, 0, "SystemExtension bundle must fail closed")
+        self.assertIn("SystemExtensions", res_sysx.stderr)
+        self.assertEqual(
+            [c for c in self.read_codesign_calls() if "--sign" in c],
+            [],
+            "must refuse before mutating any bundle when OwO Speak.app contains SystemExtensions",
+        )
+
+    def test_dry_run_accepts_unstaged_target_and_cdhash_dr_fails_closed(self) -> None:
+        unstaged = self.tmp / "does-not-exist-yet" / "OwO Frame.app"
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: TEAM_ID},
+        )
+        res_dry = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), "--dry-run", str(unstaged)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
+        self.assertIn("identifier=dev.owo.frame", res_dry.stdout)
+
+        target = self.make_target("OwO Macros.app")
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: TEAM_ID},
+            dr_override=(
+                f'designated => cdhash H"deadbeef" and identifier "dev.owo.macrosd" and anchor apple generic and '
+                f'certificate leaf[subject.OU] = "{TEAM_ID}" and '
+                f'(certificate 1[field.1.2.840.113635.100.6.2.6] and '
+                f'certificate leaf[field.1.2.840.113635.100.6.1.13] or '
+                f'certificate 1[field.1.2.840.113635.100.6.2.1] and '
+                f'certificate leaf[field.1.2.840.113635.100.6.1.2])'
+            ),
+        )
+        res_cdhash = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_cdhash.returncode, 0, "cdhash in unified DR must fail closed")
+        self.assertIn("cdhash", res_cdhash.stderr)
+
+    def test_heal_installed_rejects_symlinked_outer_app_and_heals_cdhash_dr(self) -> None:
+        real_team_ou = TEAM_ID
+        owo_home = self.tmp / "heal-edge-home"
+        rel_dir = owo_home / "global" / "releases" / "20261225T000000Z"
+        (rel_dir / "bin").mkdir(parents=True)
+        (owo_home / "global" / "releases" / "current").symlink_to(rel_dir.name)
+        apps_dir = self.tmp / "heal-edge-apps"
+        apps_dir.mkdir()
+
+        # 1. Symlinked outer OwO Speak.app MUST abort in preflight BEFORE signing nested XPC.
+        real_speak = self.tmp / "real-speak-target"
+        xpc = real_speak / "Contents" / "XPCServices" / "dev.owo-workshop.owo-core-xpc.xpc"
+        (xpc / "Contents" / "MacOS").mkdir(parents=True)
+        write_executable(xpc / "Contents" / "MacOS" / "owo-core-xpc", "#!/bin/sh\nexit 0\n")
+        (apps_dir / "OwO Speak.app").symlink_to(real_speak)
+
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: real_team_ou},
+            preexisting_state={
+                str(xpc): {
+                    "identifier": "dev.owo-workshop.owo-core-xpc",
+                    "team_id": real_team_ou,
+                    "requirements": '=designated => identifier "dev.owo-workshop.owo-core-xpc"',
+                    "verify_v_fail": True,
+                },
+            },
+        )
+        res_sym = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_sym.returncode, 0, "symlinked outer OwO Speak.app must fail closed")
+        self.assertEqual(
+            [c for c in self.read_codesign_calls() if "--sign" in c],
+            [],
+            "must not mutate nested XPC when outer OwO Speak.app is a symlink",
+        )
+        (apps_dir / "OwO Speak.app").unlink()
+
+        # 2. Installed binary with cdhash-pinned DR is NOT treated as already_ok and gets healed.
+        cdhash_bin = rel_dir / "bin" / "owod"
+        write_executable(cdhash_bin, "#!/bin/sh\nexit 0\n")
+        self.log_path.unlink(missing_ok=True)
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: real_team_ou},
+            preexisting_state={
+                str(cdhash_bin): {
+                    "identifier": "dev.owo.owod",
+                    "team_id": real_team_ou,
+                    "requirements": (
+                        f'=designated => cdhash H"deadbeef" and identifier "dev.owo.owod" and anchor apple generic and '
+                        f'certificate leaf[subject.OU] = "{real_team_ou}" and '
+                        f'(certificate 1[field.1.2.840.113635.100.6.2.6] and '
+                        f'certificate leaf[field.1.2.840.113635.100.6.1.13] or '
+                        f'certificate 1[field.1.2.840.113635.100.6.2.1] and '
+                        f'certificate leaf[field.1.2.840.113635.100.6.1.2])'
+                    ),
+                    "verify_v_fail": False,
+                },
+            },
+        )
+        res_cdhash = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_cdhash.returncode, 0, msg=f"stdout={res_cdhash.stdout}\nstderr={res_cdhash.stderr}")
+        self.assertIn("healed=1 already_ok=0", res_cdhash.stdout)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl required for RFC2253 subject.OU test")
+    def test_extract_team_id_ignores_decoy_ou_in_comma_or_slash_org_name(self) -> None:
+        target = self.make_target("owo-mux")
+        apple_cn = "Apple Development: Test User (USERID9999)"
+        for label, subj in [
+            ("comma_in_org", f"/CN={apple_cn}/O=Acme,OU=ORGFAKE123/OU={TEAM_ID}"),
+            ("slash_in_org", f"/CN={apple_cn}/O=Acme\\/OU=ORGFAKE123/OU={TEAM_ID}"),
+        ]:
+            with self.subTest(case=label):
+                key_file = self.tmp / f"{label}.key"
+                cert_file = self.tmp / f"{label}.crt"
+                subprocess.run(
+                    ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key_file)],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["openssl", "req", "-new", "-x509", "-key", str(key_file), "-out", str(cert_file), "-days", "1", "-subj", subj],
+                    check=True,
+                    capture_output=True,
+                )
+                cert_pem = cert_file.read_text(encoding="utf-8")
+                case_bin = self.tmp / f"bin-{label}"
+                case_bin.mkdir()
+                write_executable(
+                    case_bin / "security",
+                    f"""#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+if args[:3] == ["find-identity", "-v", "-p"]:
+    print('  1) {APPLE_DEV_HASH} "{apple_cn}"')
+    sys.exit(0)
+if args[:1] == ["find-certificate"]:
+    print("SHA-1 hash: {APPLE_DEV_HASH}")
+    print({cert_pem!r})
+    sys.exit(0)
+sys.exit(1)
+""",
+                )
+                res = subprocess.run(
+                    ["bash", str(CODESIGN_SCRIPT), "--dry-run", str(target)],
+                    env=clean_env(case_bin),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+                self.assertIn(f"team_id={TEAM_ID}", res.stdout)
+                self.assertNotIn("ORGFAKE123", res.stdout)
 
 
 if __name__ == "__main__":
