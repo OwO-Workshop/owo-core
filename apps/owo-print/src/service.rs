@@ -47,6 +47,9 @@ pub const PRINT_STATE_MAX_BYTES: usize = owo_ctl::MAX_STATE_PAYLOAD_BYTES;
 
 const MAX_STATUS_HMS_ALERTS: usize = 8;
 const MAX_STATUS_HMS_MESSAGE_BYTES: usize = 128;
+const MAX_STATUS_ID_BYTES: usize = 64;
+const MAX_STATUS_TEXT_BYTES: usize = 128;
+const MAX_STATUS_STATE_BYTES: usize = 64;
 
 /// Canonical list of all 13 lean OwO Print v2 ability command names.
 pub const PRINT_TOOL_NAMES: [&str; 13] = [
@@ -327,10 +330,13 @@ pub fn build_print_view_state_payload(
     telemetry: Option<&PrinterTelemetry>,
 ) -> Map<String, Value> {
     let mut map = Map::new();
-    map.insert("device_id".to_owned(), Value::String(device_id.to_owned()));
+    map.insert(
+        "device_id".to_owned(),
+        Value::String(truncate_utf8_bytes(device_id, MAX_STATUS_ID_BYTES).to_owned()),
+    );
     map.insert(
         "device_name".to_owned(),
-        Value::String(device_name.to_owned()),
+        Value::String(truncate_utf8_bytes(device_name, MAX_STATUS_TEXT_BYTES).to_owned()),
     );
 
     let Some(t) = telemetry else {
@@ -339,15 +345,20 @@ pub fn build_print_view_state_payload(
         return map;
     };
 
-    let state = match t.gcode_state.as_str() {
+    let raw_state = match t.gcode_state.as_str() {
         "running" => "printing",
         "pause" => "paused",
         other => other,
     };
-    map.insert("state".to_owned(), Value::String(state.to_owned()));
+    map.insert(
+        "state".to_owned(),
+        Value::String(truncate_utf8_bytes(raw_state, MAX_STATUS_STATE_BYTES).to_owned()),
+    );
     map.insert(
         "stage".to_owned(),
-        Value::String(t.gcode_state.as_str().to_owned()),
+        Value::String(
+            truncate_utf8_bytes(t.gcode_state.as_str(), MAX_STATUS_STATE_BYTES).to_owned(),
+        ),
     );
     if let Some(pct) = t.print_percent {
         map.insert("progress_pct".to_owned(), json!(pct.min(100)));
@@ -374,8 +385,10 @@ pub fn build_print_view_state_payload(
     if let Some(job) = t.subtask_name.as_deref().or(t.gcode_file.as_deref()) {
         let trimmed = job.trim();
         if !trimmed.is_empty() {
-            let capped: String = trimmed.chars().take(128).collect();
-            map.insert("active_job".to_owned(), Value::String(capped));
+            map.insert(
+                "active_job".to_owned(),
+                Value::String(truncate_utf8_bytes(trimmed, MAX_STATUS_TEXT_BYTES).to_owned()),
+            );
         }
     }
 
@@ -435,34 +448,34 @@ pub fn build_print_view_state_payload(
         map.insert("hms_alerts".to_owned(), Value::Array(alerts));
     }
 
-    // Enforce the <= 4_096 B StateTable cap defensively, preserving fault codes first.
-    if serde_json::to_vec(&map).map_or(true, |v| v.len() > PRINT_STATE_MAX_BYTES) {
+    // Enforce the <= 4_096 B StateTable cap (serializing once on the fast path, shedding progressively).
+    if exceeds_state_budget(&map) {
         map.insert("ams".to_owned(), Value::Array(Vec::new()));
-    }
-    if serde_json::to_vec(&map).map_or(true, |v| v.len() > PRINT_STATE_MAX_BYTES)
-        && let Some(Value::Array(alerts)) = map.get_mut("hms_alerts")
-    {
-        for entry in alerts.iter_mut() {
-            if let Some(obj) = entry.as_object_mut() {
-                obj.remove("message");
+        if exceeds_state_budget(&map) {
+            if let Some(Value::Array(alerts)) = map.get_mut("hms_alerts") {
+                for entry in alerts.iter_mut() {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.remove("message");
+                    }
+                }
+            }
+            if exceeds_state_budget(&map) {
+                map.remove("hms_alerts");
+                if exceeds_state_budget(&map) {
+                    map.remove("active_job");
+                }
             }
         }
-    }
-    if serde_json::to_vec(&map).map_or(true, |v| v.len() > PRINT_STATE_MAX_BYTES) {
-        map.remove("hms_alerts");
     }
     map
 }
 
+fn exceeds_state_budget(map: &Map<String, Value>) -> bool {
+    serde_json::to_vec(map).map_or(true, |v| v.len() > PRINT_STATE_MAX_BYTES)
+}
+
 fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
-    if raw.len() <= max_bytes {
-        return raw;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    &raw[..end]
+    &raw[..raw.floor_char_boundary(max_bytes)]
 }
 
 fn normalize_hex_color(raw: &str) -> String {
@@ -1760,7 +1773,9 @@ mod tests {
         let paused_bytes = serde_json::to_vec(&paused_payload)?;
         assert!(paused_bytes.len() <= PRINT_STATE_MAX_BYTES);
 
-        // Adversarial 16-tray AMS + 20 multi-byte UTF-8 HMS alerts must still stay <= 4,096 B.
+        // Adversarial 16-tray AMS + 20 HMS alerts with JSON-escaped control chars (\u0001 -> 6 B each,
+        // 8 * 768 B = 6,144 B > 4,096 B) + oversized Unknown state and device_name must trigger
+        // progressive budget shedding while preserving print_error and alert codes.
         let mut heavy_ams = Vec::new();
         for unit_id in 0..4u8 {
             let trays = (0..4u8)
@@ -1787,17 +1802,18 @@ mod tests {
                 attr: 0x0500_0000 + i,
                 code: 0x0001_0000 + i,
                 severity: HmsSeverity::Fatal,
-                message: Some("🔥".repeat(200)),
+                message: Some("\u{0001}".repeat(200)),
             })
             .collect();
         let adversarial = PrinterTelemetry {
-            gcode_state: GcodeState::Pause,
+            gcode_state: GcodeState::Unknown("X".repeat(5_000)),
             print_error: Some(0x0500_8051),
             ams_units: heavy_ams,
             hms_alerts: heavy_alerts,
             ..PrinterTelemetry::default()
         };
-        let heavy_payload = build_print_view_state_payload("h2c", "H2C", Some(&adversarial));
+        let huge_name = "N".repeat(5_000);
+        let heavy_payload = build_print_view_state_payload(&huge_name, &huge_name, Some(&adversarial));
         let heavy_bytes = serde_json::to_vec(&heavy_payload)?;
         assert!(
             heavy_bytes.len() <= PRINT_STATE_MAX_BYTES,
@@ -1805,6 +1821,19 @@ mod tests {
             heavy_bytes.len()
         );
         assert_eq!(heavy_payload.get("print_error"), Some(&json!("05008051")));
+        // Progressive shedding must have cleared ams and stripped verbose messages while keeping codes.
+        assert_eq!(heavy_payload.get("ams"), Some(&json!([])));
+        let shed_alerts = heavy_payload
+            .get("hms_alerts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(shed_alerts.len(), MAX_STATUS_HMS_ALERTS);
+        assert!(shed_alerts.iter().all(|a| a.get("message").is_none()));
+
+        // Offline payload with oversized device_id/device_name must also stay <= 4,096 B.
+        let offline_huge = build_print_view_state_payload(&huge_name, &huge_name, None);
+        assert!(serde_json::to_vec(&offline_huge)?.len() <= PRINT_STATE_MAX_BYTES);
         Ok(())
     }
 }

@@ -309,8 +309,12 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
     if let Some(wifi) = print.get("wifi_signal").and_then(parse_wifi_dbm) {
         state.wifi_signal_dbm = Some(wifi);
     }
-    if let Some(err_code) = print.get("print_error").and_then(parse_print_error) {
-        state.print_error = Some(err_code);
+    if let Some(raw_err) = print.get("print_error") {
+        if raw_err.is_null() {
+            state.print_error = None;
+        } else if let Some(err_code) = parse_print_error(raw_err) {
+            state.print_error = Some(err_code);
+        }
     }
 
     let mut explicit_active_extruder = print.get("active_extruder").and_then(parse_uint::<u8>);
@@ -913,7 +917,10 @@ fn parse_print_error(val: &Value) -> Option<u32> {
         {
             u32::from_str_radix(hex, 16).ok()
         } else {
-            trimmed.parse::<u32>().ok()
+            trimmed
+                .parse::<u32>()
+                .ok()
+                .or_else(|| trimmed.parse::<i32>().ok().map(|v| v as u32))
         }
     } else {
         None
@@ -1067,6 +1074,31 @@ mod tests {
             return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
         };
         assert_eq!(t5.print_error, Some(0x8000_0000));
+
+        let neg_str = br#"{"print":{"print_error":"-2147483648"}}"#;
+        let ReportOutcome::TelemetryUpdated(t6) = apply_report_patch(Some(&t3), neg_str)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t6.print_error, Some(0x8000_0000));
+
+        // Explicit null clears stale print_error; out-of-range/float values are ignored.
+        let nulled = br#"{"print":{"print_error":null}}"#;
+        let ReportOutcome::TelemetryUpdated(t7) = apply_report_patch(Some(&t6), nulled)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t7.print_error, None);
+
+        for invalid in [
+            br#"{"print":{"print_error":4294967296}}"#.as_slice(),
+            br#"{"print":{"print_error":-2147483649}}"#.as_slice(),
+            br#"{"print":{"print_error":1.5}}"#.as_slice(),
+        ] {
+            let ReportOutcome::TelemetryUpdated(t_inv) = apply_report_patch(Some(&t4), invalid)?
+            else {
+                return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+            };
+            assert_eq!(t_inv.print_error, Some(0x0500_8051));
+        }
         Ok(())
     }
 }

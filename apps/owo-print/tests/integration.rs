@@ -732,7 +732,6 @@ async fn get_status_and_state_publish_surface_print_error_and_hms_alerts()
         }],
         ..PrinterTelemetry::default()
     }));
-    let _rx = backend.telemetry_receiver();
     service.register_printer(PrinterEntry {
         id: "h2c-main".to_owned(),
         name: "Bambu H2C".to_owned(),
@@ -740,33 +739,81 @@ async fn get_status_and_state_publish_surface_print_error_and_hms_alerts()
         backend: Arc::clone(&backend) as Arc<dyn PrinterBackend>,
     });
 
-    let res = service
-        .handle_call("print.get_status", &serde_json::Map::new())
-        .await?;
-    assert_eq!(res.get("state"), Some(&json!("paused")));
-    assert_eq!(res.get("print_error"), Some(&json!("05008051")));
-    let alerts = res
-        .get("hms_alerts")
-        .and_then(Value::as_array)
-        .ok_or("expected hms_alerts array in get_status")?;
-    assert_eq!(alerts.len(), 1);
-    assert_eq!(alerts[0]["code"], json!("0500-0500-0002-0051"));
-    assert_eq!(alerts[0]["severity"], json!("serious"));
-    assert_eq!(alerts[0]["message"], json!("Build plate mismatch"));
+    let (mut hub, daemon_sock) = UnixStream::pair()?;
+    let daemon = tokio::spawn(run_daemon_session(daemon_sock, Arc::new(service)));
 
-    // Clearing print_error to 0 and hms_alerts to empty omits both keys.
+    // Complete hello + service.register handshake and verify initial state.publish frame.
+    let hello = read_json_frame(&mut hub).await?.ok_or("missing hello")?;
+    write_json_frame(
+        &mut hub,
+        &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
+    )
+    .await?;
+    let reg = read_json_frame(&mut hub)
+        .await?
+        .ok_or("missing service.register")?;
+    write_json_frame(
+        &mut hub,
+        &json!({ "type": "res", "id": reg["id"], "ok": true, "result": {} }),
+    )
+    .await?;
+
+    let initial_pub = read_json_frame(&mut hub)
+        .await?
+        .ok_or("missing initial state.publish")?;
+    assert_eq!(initial_pub["method"], json!("state.publish"));
+    assert_eq!(initial_pub["params"]["key"], json!(PRINT_STATUS_STATE_KEY));
+    let init_payload = &initial_pub["params"]["payload"];
+    assert_eq!(init_payload["state"], json!("paused"));
+    assert_eq!(init_payload["print_error"], json!("05008051"));
+    assert_eq!(
+        init_payload["hms_alerts"][0]["code"],
+        json!("0500-0500-0002-0051")
+    );
+    assert_eq!(init_payload["hms_alerts"][0]["severity"], json!("serious"));
+    assert_eq!(
+        init_payload["hms_alerts"][0]["message"],
+        json!("Build plate mismatch")
+    );
+
+    // Invoke print.get_status via service.call over the live daemon session.
+    write_json_frame(
+        &mut hub,
+        &json!({
+            "type": "req",
+            "id": 2,
+            "method": "service.call",
+            "params": { "action": "print.get_status", "arguments": {} }
+        }),
+    )
+    .await?;
+    let status_res = read_json_frame(&mut hub)
+        .await?
+        .ok_or("missing get_status response")?;
+    assert_eq!(status_res["ok"], json!(true));
+    assert_eq!(status_res["result"]["print_error"], json!("05008051"));
+    assert_eq!(
+        status_res["result"]["hms_alerts"][0]["code"],
+        json!("0500-0500-0002-0051")
+    );
+
+    // Clearing print_error to 0 and hms_alerts to empty emits a reactive state.publish without them.
     backend.push_telemetry(PrinterTelemetry {
         gcode_state: GcodeState::Running,
         print_error: Some(0),
         hms_alerts: Vec::new(),
         ..PrinterTelemetry::default()
     });
-    let cleared = service
-        .handle_call("print.get_status", &serde_json::Map::new())
-        .await?;
-    assert_eq!(cleared.get("state"), Some(&json!("printing")));
-    assert!(cleared.get("print_error").is_none());
-    assert!(cleared.get("hms_alerts").is_none());
+    let cleared_pub = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing cleared state.publish")?;
+    assert_eq!(cleared_pub["method"], json!("state.publish"));
+    let cleared_payload = &cleared_pub["params"]["payload"];
+    assert_eq!(cleared_payload["state"], json!("printing"));
+    assert!(cleared_payload.get("print_error").is_none());
+    assert!(cleared_payload.get("hms_alerts").is_none());
 
+    drop(hub);
+    tokio::time::timeout(Duration::from_secs(2), daemon).await???;
     Ok(())
 }

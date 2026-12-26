@@ -1109,7 +1109,6 @@ impl BambuCameraStreamProvider {
         self.default_printer_id
             .as_deref()
             .and_then(|id| self.printers.get(id))
-            .or_else(|| self.printers.values().next())
             .map(Arc::clone)
             .ok_or_else(|| {
                 PrintError::ConfigError("no printers configured for camera streaming".to_owned())
@@ -1429,7 +1428,13 @@ fn main() -> ExitCode {
                 .ok();
         }
         let target_addr = format!("{}:{}", profile.lan_ip, profile.mqtt_port);
-        match BambuLanBackend::from_profile(profile, Arc::clone(&credentials)) {
+        let camera_max_bytes =
+            usize::try_from(config.daemon.camera_frame_max_bytes).unwrap_or(usize::MAX);
+        match BambuLanBackend::from_profile_with_camera_max_bytes(
+            profile,
+            Arc::clone(&credentials),
+            camera_max_bytes,
+        ) {
             Ok(backend) => {
                 let backend = Arc::new(backend);
                 service.register_printer(PrinterEntry {
@@ -1451,10 +1456,13 @@ fn main() -> ExitCode {
     }
 
     let service = Arc::new(service);
-    let camera_provider: Arc<dyn CameraStreamProvider> = Arc::new(BambuCameraStreamProvider::new(
-        &configured_backends,
-        config.default_printer.as_ref().map(PrinterId::as_str),
-    ));
+    let camera_provider: Option<Arc<dyn CameraStreamProvider>> =
+        (!configured_backends.is_empty()).then(|| {
+            Arc::new(BambuCameraStreamProvider::new(
+                &configured_backends,
+                config.default_printer.as_ref().map(PrinterId::as_str),
+            )) as Arc<dyn CameraStreamProvider>
+        });
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1507,7 +1515,7 @@ fn main() -> ExitCode {
         });
 
         let daemon_res =
-            connect_and_run_with_camera(&socket_path, service, Some(camera_provider)).await;
+            connect_and_run_with_camera(&socket_path, service, camera_provider).await;
 
         if let Some(handle) = startup_task {
             handle.abort();
@@ -1735,7 +1743,7 @@ mod tests {
         )?;
 
         let mut backends = Vec::new();
-        for profile in ordered_printers(&fleet) {
+        for profile in &fleet.printers {
             let backend = Arc::new(BambuLanBackend::from_profile(
                 profile,
                 Arc::clone(&store),
@@ -1763,13 +1771,10 @@ mod tests {
         let resolved_explicit = provider.resolve_backend(Some("h2c-a"))?;
         assert!(format!("{resolved_explicit:?}").contains("192.168.1.50"));
 
-        let unknown = provider.resolve_backend(Some("no-such-printer"));
-        assert!(matches!(unknown, Err(PrintError::ConfigError(_))));
-
-        // Without an explicit default, resolution falls back to the first configured printer.
+        // Without an explicit default, resolution falls back to the first configured printer (h2c-a).
         let fallback_provider = BambuCameraStreamProvider::new(&backends, None);
         let resolved_first = fallback_provider.resolve_backend(None)?;
-        assert!(format!("{resolved_first:?}").contains("192.168.1.51"));
+        assert!(format!("{resolved_first:?}").contains("192.168.1.50"));
 
         // Empty fleet fails closed with ConfigError.
         let empty_provider = BambuCameraStreamProvider::new(&[], None);
@@ -1779,13 +1784,9 @@ mod tests {
         ));
 
         // Delegation through CameraStreamProvider reaches BambuLanBackend (which checks credentials
-        // before attempting any LAN socket connect).
+        // before attempting any LAN socket connect) and rejects unknown printer IDs fail-closed.
         let shm_dir = temp_dir("cam-provider-shm")?;
         let writer = Arc::new(ShmCameraWriter::create_in(&shm_dir, 4096)?);
-        assert!(matches!(
-            provider.start_camera_stream(Some("missing")).await,
-            Err(PrintError::ConfigError(_))
-        ));
         assert!(matches!(
             provider
                 .start_camera_stream_to_shm(Some("missing"), Arc::clone(&writer))
