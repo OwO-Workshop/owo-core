@@ -2438,6 +2438,11 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             envOverrides: relDevEnv
         )
         XCTAssertEqual(relDevSt, 0, "build-release-app.sh Developer ID live path failed: \(relDevErr)")
+        let devXcodeArgs = try String(contentsOf: xcodeArgsLog, encoding: .utf8)
+        XCTAssertTrue(
+            devXcodeArgs.contains("CODE_SIGN_IDENTITY=Developer ID Application: Test Org (AB12CD34EF)"),
+            "env OWO_CODESIGN_IDENTITY must be forwarded to xcodebuild: \(devXcodeArgs)"
+        )
         for plistRel in [
             "OwO Speak.app/Contents/Info.plist",
             "OwO Speak.app/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc/Contents/Info.plist",

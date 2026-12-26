@@ -84,7 +84,6 @@ while [ "$#" -gt 0 ]; do
         echo "ERROR: --team-id requires a non-empty Apple Team ID" >&2
         exit 2
       fi
-      validate_team_id "$2"
       TEAM_ID="$2"
       shift 2
       ;;
@@ -158,12 +157,6 @@ preflight_signing() {
   [ -f "$DEV_ENTITLEMENTS" ] || { echo "ERROR: missing dev entitlements at $DEV_ENTITLEMENTS" >&2; exit 1; }
   build_helper_args "$APP_IDENTIFIER" "$DEV_ENTITLEMENTS"
   DRY_OUT="$("${HELPER_ARGS[@]}" --dry-run -- "$target_bundle")"
-  local dry_cn
-  dry_cn="$(printf '%s\n' "$DRY_OUT" | sed -n 's/^dry-run: identity=[^ ]* cn=\(.*\) team_id=[^ ]* identifier=[^ ]*$/\1/p' | head -n 1)"
-  if [ "$ALLOW_ADHOC" -eq 0 ] && [ "$dry_cn" = "OwO Dev" ]; then
-    echo "ERROR: signing identity 'OwO Dev' is self-signed and rejected unless --allow-adhoc is passed explicitly." >&2
-    exit 1
-  fi
 }
 
 BINARY_PATH="${POSITIONAL[0]:-$ROOT_DIR/.build/release/owo-speak}"

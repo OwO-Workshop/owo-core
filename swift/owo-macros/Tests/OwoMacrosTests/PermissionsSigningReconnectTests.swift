@@ -1209,10 +1209,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSecurity.path)
         let testPath = "\(fakeBinDir.path):/usr/bin:/bin"
 
-        // 2. Developer ID dry-run: --sign strictly precedes --options runtime, includes --timestamp, --identifier dev.owo.macrosd,
-        //    and passes normalized leading '=' DR via --requirements (no double '==').
+        // 2. Developer ID dry-run: works without a built binary, does NOT wipe an existing bundle, puts --sign before
+        //    --options runtime, includes --timestamp, --identifier dev.owo.macrosd, and passes normalized leading '=' DR.
+        let keepSentinel = bundleURL.appendingPathComponent("keep-sentinel.txt")
+        try "preserved".write(to: keepSentinel, atomically: true, encoding: .utf8)
+        let missingBin = tmpRoot.appendingPathComponent("does-not-exist-yet")
         let (devIdRc, devIdOut) = try runBundle(
-            args: ["--dry-run-sign", fakeBin.path, tmpRoot.path],
+            args: ["--dry-run-sign", missingBin.path, tmpRoot.path],
             env: [
                 "PATH": testPath,
                 "OWO_CODESIGN_IDENTITY": "Developer ID Application: Example Corp (TEAM123456)",
@@ -1220,6 +1223,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             ]
         )
         XCTAssertEqual(devIdRc, 0, devIdOut)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keepSentinel.path), "--dry-run-sign must not wipe existing bundle")
         let signRange = try XCTUnwrap(devIdOut.range(of: "--sign "))
         let runtimeRange = try XCTUnwrap(devIdOut.range(of: "--options runtime"))
         XCTAssertLessThan(signRange.lowerBound, runtimeRange.lowerBound, "--sign MUST come before --options runtime")

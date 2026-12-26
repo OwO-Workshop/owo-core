@@ -133,12 +133,6 @@ preflight_signing() {
   [ -f "$CODESIGN_SCRIPT" ] || { echo "ERROR: root codesign helper not found at $CODESIGN_SCRIPT" >&2; exit 1; }
   build_helper_args
   DRY_OUT="$("${HELPER_ARGS[@]}" --dry-run -- "$BUNDLE_DIR")"
-  local dry_cn
-  dry_cn="$(printf '%s\n' "$DRY_OUT" | sed -n 's/^dry-run: identity=[^ ]* cn=\(.*\) team_id=[^ ]* identifier=[^ ]*$/\1/p' | head -n 1)"
-  if [ "$ALLOW_ADHOC" -eq 0 ] && [ "$dry_cn" = "OwO Dev" ]; then
-    echo "ERROR: refusing self-signed identity 'OwO Dev' without --allow-adhoc (breaks macOS TCC/PeerAuth stability)." >&2
-    exit 1
-  fi
 }
 
 if [ ! -s "$ENTITLEMENTS_FILE" ]; then
@@ -189,12 +183,10 @@ if [ -n "$BUNDLE_VERSION_OVERRIDE" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUNDLE_VERSION_OVERRIDE" "$BUNDLE_DIR/Contents/Info.plist"
 fi
 
-# Enforce non-group/world-writable 0755/0644 permissions and clear extended attributes.
+# Enforce non-group/world-writable 0755/0644 permissions across the bundle.
 find "$BUNDLE_DIR" -type d -exec chmod 0755 {} +
 find "$BUNDLE_DIR" -type f ! -path "$BUNDLE_DIR/Contents/MacOS/*" -exec chmod 0644 {} +
 chmod 0755 "$BUNDLE_DIR/Contents/MacOS/owo-frame"
-chmod -R go-w "$BUNDLE_DIR"
-xattr -crs "$BUNDLE_DIR"
 
 if [ ! -s "$BUNDLE_DIR/Contents/Resources/AppIcon.icns" ]; then
   echo "ERROR: bundled icon missing at $BUNDLE_DIR/Contents/Resources/AppIcon.icns" >&2
@@ -226,7 +218,6 @@ dot_clean -m "$BUNDLE_DIR" >/dev/null 2>&1 || true
 xattr -crs "$BUNDLE_DIR"
 
 if [ "$NO_SIGN" -eq 0 ]; then
-  build_helper_args
   "${HELPER_ARGS[@]}" -- "$BUNDLE_DIR"
 else
   echo "Skipped codesigning (--no-sign)"

@@ -133,29 +133,13 @@ preflight_signing() {
   [ -f "$CODESIGN_SCRIPT" ] || { echo "ERROR: root codesign helper not found at $CODESIGN_SCRIPT" >&2; exit 1; }
   build_codesign_helper_args
   DRY_OUT="$("${HELPER_ARGS[@]}" --dry-run -- "$BUNDLE_DIR")"
-  local dry_cn
-  dry_cn="$(printf '%s\n' "$DRY_OUT" | sed -n 's/^dry-run: identity=[^ ]* cn=\(.*\) team_id=[^ ]* identifier=[^ ]*$/\1/p' | head -n 1)"
-  if [ "$ALLOW_ADHOC" -eq 0 ] && [ "$dry_cn" = "OwO Dev" ]; then
-    echo "ERROR: refusing self-signed identity 'OwO Dev' without --allow-adhoc (breaks macOS TCC/PeerAuth stability)." >&2
-    exit 1
-  fi
 }
-
-if [ ! -x "$BINARY_PATH" ]; then
-  echo "ERROR: executable binary not found at $BINARY_PATH" >&2
-  exit 1
-fi
-
-if [ ! -s "$ROOT_DIR/Packaging/AppIcon.icns" ]; then
-  echo "ERROR: app icon not found at $ROOT_DIR/Packaging/AppIcon.icns" >&2
-  exit 1
-fi
 
 if [ ! -s "$ENTITLEMENTS_FILE" ]; then
   echo "ERROR: Hardened Runtime entitlements missing at $ENTITLEMENTS_FILE (required for com.apple.security.device.audio-input and com.apple.security.automation.apple-events)" >&2
   exit 1
 fi
-plutil -lint "$ENTITLEMENTS_FILE"
+plutil -lint "$ENTITLEMENTS_FILE" >/dev/null
 AUDIO_INPUT_ENTITLEMENT="$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.device.audio-input" "$ENTITLEMENTS_FILE" 2>/dev/null || true)"
 if [ "$AUDIO_INPUT_ENTITLEMENT" != "true" ]; then
   echo "ERROR: $ENTITLEMENTS_FILE must set com.apple.security.device.audio-input=true (Hardened Runtime silently denies kTCCServiceMicrophone without it), got '$AUDIO_INPUT_ENTITLEMENT'" >&2
@@ -164,6 +148,22 @@ fi
 APPLE_EVENTS_ENTITLEMENT="$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.automation.apple-events" "$ENTITLEMENTS_FILE" 2>/dev/null || true)"
 if [ "$APPLE_EVENTS_ENTITLEMENT" != "true" ]; then
   echo "ERROR: $ENTITLEMENTS_FILE must set com.apple.security.automation.apple-events=true (Hardened Runtime denies AppleEvents with -1743 without it), got '$APPLE_EVENTS_ENTITLEMENT'" >&2
+  exit 1
+fi
+
+if [ "$DRY_RUN_SIGN" -eq 1 ]; then
+  preflight_signing
+  printf '%s\n' "$DRY_OUT"
+  exit 0
+fi
+
+if [ ! -x "$BINARY_PATH" ]; then
+  echo "ERROR: executable binary not found at $BINARY_PATH" >&2
+  exit 1
+fi
+
+if [ ! -s "$ROOT_DIR/Packaging/AppIcon.icns" ]; then
+  echo "ERROR: app icon not found at $ROOT_DIR/Packaging/AppIcon.icns" >&2
   exit 1
 fi
 
@@ -225,17 +225,11 @@ fi
 
 plutil -lint "$BUNDLE_DIR/Contents/Info.plist"
 
-# Strip extended attributes (quarantine/FinderInfo/detritus) and remove group/other write bits pre-sign.
-chmod -R go-w "$BUNDLE_DIR"
+# Strip extended attributes (quarantine/FinderInfo/detritus) pre-sign.
 xattr -crs "$BUNDLE_DIR"
 
 if [ "$NO_SIGN" -eq 0 ]; then
-  if [ "$DRY_RUN_SIGN" -eq 1 ]; then
-    printf '%s\n' "$DRY_OUT"
-  else
-    build_codesign_helper_args
-    "${HELPER_ARGS[@]}" -- "$BUNDLE_DIR"
-  fi
+  "${HELPER_ARGS[@]}" -- "$BUNDLE_DIR"
 else
   echo "Skipped codesigning (--no-sign)"
 fi

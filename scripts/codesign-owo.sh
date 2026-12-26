@@ -327,7 +327,7 @@ def extract_team_id_from_cert(sha1: str, cn: str) -> str:
     if not pem_for_sha:
         return ""
     subj = subprocess.run(
-        ["openssl", "x509", "-noout", "-subject"],
+        ["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253"],
         input=pem_for_sha,
         capture_output=True,
         text=True,
@@ -335,44 +335,27 @@ def extract_team_id_from_cert(sha1: str, cn: str) -> str:
     if subj.returncode != 0:
         return ""
     subj_line = re.sub(r"^subject\s*=\s*", "", subj.stdout.strip())
+    delim = "/" if subj_line.startswith("/") else ","
+    raw = subj_line[1:] if delim == "/" else subj_line
     parts: list[str] = []
-    if subj_line.startswith("/"):
-        # LibreSSL slash-delimited RDN list: split on unescaped '/'.
-        buf: list[str] = []
-        esc = False
-        for ch in subj_line[1:]:
-            if esc:
-                buf.append(ch)
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == "/":
-                parts.append("".join(buf).strip())
-                buf = []
-            else:
-                buf.append(ch)
-        if buf:
+    buf: list[str] = []
+    in_quotes = False
+    esc = False
+    for ch in raw:
+        if esc:
+            buf.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif delim == "," and ch == '"':
+            in_quotes = not in_quotes
+        elif not in_quotes and (ch == delim or (delim == "," and ch == "+")):
             parts.append("".join(buf).strip())
-    else:
-        # OpenSSL 3 comma-delimited RDN list: split on commas outside quotes/escapes.
-        buf = []
-        in_quotes = False
-        esc = False
-        for ch in subj_line:
-            if esc:
-                buf.append(ch)
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_quotes = not in_quotes
-            elif ch == "," and not in_quotes:
-                parts.append("".join(buf).strip())
-                buf = []
-            else:
-                buf.append(ch)
-        if buf:
-            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
     for rdn in parts:
         m = re.fullmatch(r"OU\s*=\s*([A-Z0-9]{10})", rdn)
         if m:
@@ -501,6 +484,12 @@ else:
             )
 
 is_apple = is_apple_signing_cn(cn)
+if cn == "OwO Dev" and not allow_adhoc:
+    fail(
+        "self-signed identity 'OwO Dev' is disallowed by default",
+        "self-signed certificates break macOS TCC and Keychain grant stability across rebuilds.",
+        "use a Developer ID Application or Apple Development certificate, or pass --allow-adhoc explicitly for local smoke checks.",
+    )
 team_id = team_override or extract_team_id_from_cert(sha1, cn) or extract_team_id_from_cn(cn)
 if is_apple and not team_id:
     fail(
@@ -769,21 +758,22 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
     done
   fi
 
-  # Heal nested OwO Pty.app strictly inside-out before outer OwO Mux.app.
-  for sub in "$heal_apps/OwO Mux.app/Contents" "$heal_apps/OwO Mux.app/Contents/Helpers"; do
+  # Preflight symlink & SystemExtensions checks across all parent/nested paths BEFORE mutating any bundle.
+  for sub in \
+    "$heal_apps/OwO Mux.app" \
+    "$heal_apps/OwO Mux.app/Contents" \
+    "$heal_apps/OwO Mux.app/Contents/Helpers" \
+    "$heal_apps/OwO Mux.app/Contents/Library" \
+    "$heal_apps/OwO Mux.app/Contents/Library/SystemExtensions" \
+    "$heal_apps/OwO Speak.app" \
+    "$heal_apps/OwO Speak.app/Contents" \
+    "$heal_apps/OwO Speak.app/Contents/XPCServices" \
+    "$heal_apps/OwO Speak.app/Contents/Library" \
+    "$heal_apps/OwO Speak.app/Contents/Library/SystemExtensions"; do
     if [ -L "$sub" ]; then
-      die "refusing to heal symlink directory '$sub'" "OwO Mux.app bundle structure must not contain symlinks." "reinstall OwO Mux.app via scripts/package-mux-app.sh." 1
+      die "refusing to heal symlink target '$sub'" "installed OwO bundle structure must not contain symlinks." "reinstall the OwO .app bundle cleanly before healing." 1
     fi
   done
-  # Guard OwO Speak.app structure & SystemExtensions before healing nested XPC inside-out.
-  for sub in "$heal_apps/OwO Speak.app/Contents" "$heal_apps/OwO Speak.app/Contents/XPCServices"; do
-    if [ -L "$sub" ]; then
-      die "refusing to heal symlink directory '$sub'" "OwO Speak.app bundle structure must not contain symlinks." "reinstall OwO Speak.app via swift/owo-speak/scripts/build-release-app.sh." 1
-    fi
-  done
-  if [ ! -L "$heal_apps/OwO Speak.app" ] && [ -d "$heal_apps/OwO Speak.app/Contents/Library/SystemExtensions" ]; then
-    die "refusing to heal bundle containing SystemExtensions: '$heal_apps/OwO Speak.app'" "in-place re-signing of SystemExtension bundles is disallowed." "rebuild and install via the official signed bundle pipeline." 1
-  fi
 
   candidates=(
     "$heal_apps/OwO Mux.app/Contents/Helpers/OwO Pty.app"
@@ -807,20 +797,23 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
     "$current_rel/libexec/owo-auth-probe"
   )
 
+  for cand in "${candidates[@]}"; do
+    if [ -L "$cand" ]; then
+      die "refusing to heal symlink target '$cand'" "installed OwO artifacts must be real files or .app directories." "reinstall or re-activate the canonical OwO release before healing." 1
+    fi
+    if [ -e "$cand" ] && [ -d "$cand/Contents/Library/SystemExtensions" ]; then
+      die "refusing to heal bundle containing SystemExtensions: '$cand'" "in-place re-signing of SystemExtension bundles is disallowed." "rebuild and install via the official signed bundle pipeline." 1
+    fi
+  done
+
   healed=0
   already_ok=0
   skipped=0
 
   for cand in "${candidates[@]}"; do
-    if [ -L "$cand" ]; then
-      die "refusing to heal symlink target '$cand'" "installed OwO artifacts must be real files or .app directories." "reinstall or re-activate the canonical OwO release before healing." 1
-    fi
     if [ ! -e "$cand" ]; then
       skipped=$((skipped + 1))
       continue
-    fi
-    if [ -d "$cand/Contents/Library/SystemExtensions" ]; then
-      die "refusing to heal bundle containing SystemExtensions: '$cand'" "in-place re-signing of SystemExtension bundles is disallowed." "rebuild and install via the official signed bundle pipeline." 1
     fi
 
     cand_base="$(basename -- "$cand")"
@@ -837,7 +830,8 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
       && [ "$existing_team" = "$RESOLVED_TEAM_ID" ] \
       && [ -n "$existing_dr_ou" ] \
       && [ "$existing_dr_ou" = "$RESOLVED_TEAM_ID" ] \
-      && missing_unified_dr_token "$dr_existing" "$RESOLVED_TEAM_ID" >/dev/null; then
+      && missing_unified_dr_token "$dr_existing" "$RESOLVED_TEAM_ID" >/dev/null \
+      && ! printf '%s\n' "$dr_existing" | grep -Eiq '\bcdhash\b'; then
       already_ok=$((already_ok + 1))
       continue
     fi

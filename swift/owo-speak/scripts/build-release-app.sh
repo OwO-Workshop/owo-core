@@ -20,7 +20,7 @@ DERIVED_DATA=""
 BUNDLE_VERSION="${OWO_RELEASE_VERSION:-}"
 BUNDLE_BUILD_VERSION=""
 TEAM_ID="${OWO_TEAM_ID:-${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}}"
-EXPLICIT_SIGN_IDENTITY=""
+EXPLICIT_SIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-}}"
 NOTARIZE_PROFILE="${OWO_NOTARIZE_PROFILE:-}"
 LINT_ENTITLEMENTS_PATH=""
 RUN_LINT=0
@@ -137,7 +137,6 @@ while [ "$#" -gt 0 ]; do
         echo "ERROR: --team-id requires a non-empty Apple Team ID" >&2
         exit 2
       fi
-      validate_team_id "$2"
       TEAM_ID="$2"
       shift 2
       ;;
@@ -219,8 +218,6 @@ build_helper_args() {
   fi
 }
 
-RESOLVED_IDENTITY=""
-RESOLVED_CN=""
 RESOLVED_TEAM=""
 IS_ADHOC_OR_NON_APPLE=0
 
@@ -229,20 +226,14 @@ preflight_signing() {
   [ -f "$CODESIGN_SCRIPT" ] || { echo "ERROR: root codesign helper not found at $CODESIGN_SCRIPT" >&2; exit 1; }
   build_helper_args "$APP_ID" "$ROOT_DIR/Packaging/OwOSpeak.entitlements"
   DRY_OUT="$("${HELPER_ARGS[@]}" --dry-run -- "$target_bundle")"
-  RESOLVED_IDENTITY="$(printf '%s\n' "$DRY_OUT" | sed -n 's/^dry-run: identity=\([^ ]*\) cn=.*$/\1/p' | head -n 1)"
-  RESOLVED_CN="$(printf '%s\n' "$DRY_OUT" | sed -n 's/^dry-run: identity=[^ ]* cn=\(.*\) team_id=[^ ]* identifier=[^ ]*$/\1/p' | head -n 1)"
   RESOLVED_TEAM="$(printf '%s\n' "$DRY_OUT" | sed -n 's/^dry-run: .* team_id=\([^ ]*\) identifier=[^ ]*$/\1/p' | head -n 1)"
   if [ "$RESOLVED_TEAM" = "none" ]; then
     RESOLVED_TEAM=""
   fi
-  if [ "$ALLOW_ADHOC" -eq 0 ] && [ "$RESOLVED_CN" = "OwO Dev" ]; then
-    echo "ERROR: signing identity 'OwO Dev' is self-signed and rejected unless --allow-adhoc is passed explicitly." >&2
-    exit 1
-  fi
-  if [ "$RESOLVED_IDENTITY" = "-" ] || [ "$RESOLVED_CN" = "OwO Dev" ] || [ -z "$RESOLVED_TEAM" ]; then
-    IS_ADHOC_OR_NON_APPLE=1
-  else
+  if printf '%s\n' "$DRY_OUT" | grep -Fq "anchor apple generic"; then
     IS_ADHOC_OR_NON_APPLE=0
+  else
+    IS_ADHOC_OR_NON_APPLE=1
   fi
 }
 
@@ -265,7 +256,7 @@ if [ -n "$NOTARIZE_PROFILE" ]; then
     exit 2
   fi
   if [ "$IS_ADHOC_OR_NON_APPLE" -eq 1 ]; then
-    echo "ERROR: cannot notarize an ad-hoc/self-signed build ('$RESOLVED_CN')" >&2
+    echo "ERROR: cannot notarize an ad-hoc/non-Apple signed build" >&2
     exit 2
   fi
 fi
@@ -381,10 +372,8 @@ fi
 if [ "$RUN_LINT" -eq 1 ]; then
   if [ -z "$LINT_ENTITLEMENTS_PATH" ]; then
     for candidate in \
-      "$ROOT_DIR/../../../homebrew-owo/scripts/lint-entitlements.sh" \
-      "$ROOT_DIR/../../../homebrew-owo-v2/scripts/lint-entitlements.sh" \
-      "$ROOT_DIR/../homebrew-owo/scripts/lint-entitlements.sh" \
-      "$ROOT_DIR/../homebrew-owo-v2/scripts/lint-entitlements.sh"; do
+      "$WS_ROOT/../homebrew-owo/scripts/lint-entitlements.sh" \
+      "$WS_ROOT/../homebrew-owo-v2/scripts/lint-entitlements.sh"; do
       if [ -f "$candidate" ]; then
         LINT_ENTITLEMENTS_PATH="$candidate"
         break
