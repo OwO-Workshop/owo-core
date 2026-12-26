@@ -864,9 +864,15 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             if actions.hasMeeting {
                 enqueueToggleMeeting(on: actionQueue, actions: actions, language: language)
             } else if let permissionGuard {
-                _ = permissionGuard.runOrRequestAudioPermissions(
-                    for: .startMeeting(title: "Local Meeting", language: language)
-                )
+                let snap = SpeakPermissionsSnapshot.current()
+                if !snap.micGranted || !snap.speechGranted {
+                    _ = permissionGuard.runOrRequestAudioPermissions(
+                        for: .startMeeting(title: "Local Meeting", language: language)
+                    )
+                } else {
+                    // Dispatch directly once permissions are granted so triple-Fn promotes speculative dictation to a meeting.
+                    enqueueToggleMeeting(on: actionQueue, actions: actions, language: language)
+                }
             } else {
                 enqueueToggleMeeting(on: actionQueue, actions: actions, language: language)
             }
@@ -1039,7 +1045,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                         _ = permissionGuard.runOrRequestAudioPermissions(
                             for: .startDictation(activeTarget: trigger, language: language)
                         )
-                        hotkeyMonitor.syncState(controller.currentState)
+                        hotkeyMonitor.syncState(
+                            controller.currentState,
+                            isMeetingActive: controller.currentMeeting != nil
+                        )
                         return
                     }
                 }
@@ -1056,6 +1065,17 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 enqueueStopDictation(on: actionQueue, actions: actions)
             case .cancelDictation:
                 enqueueCancelDictation(on: actionQueue, actions: actions)
+            case .toggleMeeting:
+                triggerToggleMeeting()
+                if !actions.hasMeeting, permissionGuard != nil {
+                    let snap = SpeakPermissionsSnapshot.current()
+                    if !snap.micGranted || !snap.speechGranted {
+                        hotkeyMonitor.syncState(
+                            controller.currentState,
+                            isMeetingActive: controller.currentMeeting != nil
+                        )
+                    }
+                }
             }
         }
 
@@ -1088,7 +1108,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             statusItemController?.apply(state: latest, activeMeeting: meeting)
             studioHost?.apply(state: latest, activeMeeting: meeting)
             pushCameraOverlayState()
-            hotkeyMonitor.syncState(latest)
+            hotkeyMonitor.syncState(latest, isMeetingActive: meeting != nil)
             if opts.useLiveAudio {
                 doneAutoReset.handleStateChange(latest) { [weak controller] in
                     guard let controller else { return }
@@ -1134,7 +1154,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 onFallbackWarning: { msg in logStderr(msg) }
             )
             let backend = usingTap ? "CGEventTap" : "NSEvent fallback"
-            logStderr("owo-speak live-audio: hotkeys armed via \(backend) (⌘⇧D / double-tap ⌘⇧D, hold Fn / double-tap Fn, Esc cancel, or click pill)")
+            logStderr("owo-speak live-audio: hotkeys armed via \(backend) (⌘⇧D / double-tap ⌘⇧D, hold Fn / double-tap Fn / triple-tap Fn meeting, Esc cancel, or click pill)")
         }
 
         var didStop = false

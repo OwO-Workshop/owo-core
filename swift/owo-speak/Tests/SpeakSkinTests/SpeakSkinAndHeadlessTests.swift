@@ -1278,6 +1278,326 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         syncMonitor.stop()
     }
 
+    func testLiveHotkeyStateMachineTripleFnMeetingToggleAndProtection() {
+        var machine = LiveHotkeyStateMachine(minHoldDurationMs: 180, doubleTapWindowMs: 350)
+
+        // 1. Idle -> 3x short Fn starts meeting and ignores Tap 3 release.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_070),
+            .none
+        )
+        XCTAssertTrue(machine.isPendingFnDoubleTap)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_170),
+            .none
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+        XCTAssertFalse(machine.isMeetingActive)
+
+        // Periodic external listening sync must not wipe tap-2 hold or triple-tap eligibility.
+        machine.syncExternalState(isListening: true, isMeetingActive: false)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_240),
+            .none
+        )
+        machine.syncExternalState(isListening: true, isMeetingActive: false)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_350),
+            .toggleMeeting(trigger: "hotkey:fn_triple")
+        )
+        XCTAssertTrue(machine.isMeetingActive)
+        XCTAssertFalse(machine.isLockedHandsFree)
+
+        // Releasing Tap 3 does not count as the first stop tap.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_410),
+            .none
+        )
+        XCTAssertTrue(machine.isMeetingActive)
+
+        // 2. Single Fn, Cmd+Shift+D, Esc, and modifier chords are ignored while meeting is active (Esc not swallowed).
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 2_000),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 2_060),
+            .none
+        )
+        XCTAssertTrue(machine.isMeetingActive)
+
+        XCTAssertEqual(
+            machine.evaluateKeyDown(
+                keyCode: LiveHotkeyStateMachine.escKeyCode,
+                modifiers: [],
+                isRepeat: false,
+                nowMs: 2_100
+            ),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
+        XCTAssertEqual(
+            machine.evaluateKeyDown(
+                keyCode: LiveHotkeyStateMachine.dictationKeyCode,
+                modifiers: [.command, .shift],
+                isRepeat: false,
+                nowMs: 2_150
+            ),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
+        XCTAssertTrue(machine.isMeetingActive)
+
+        // 3. Stale gap (>350ms) and long hold (>=180ms) reset meeting tap count.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 4_000),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 4_060),
+            .none
+        )
+        // Gap 440ms (>350ms) resets previous tap; this becomes tap 1 of a fresh sequence.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 4_500),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 4_560),
+            .none
+        )
+        // Tap 2 of the fresh sequence must not stop the meeting.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 4_660),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 4_720),
+            .none
+        )
+        // Long hold (200ms >= 180ms) on tap 3 resets progress instead of stopping.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 4_820),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 5_020),
+            .none
+        )
+        XCTAssertTrue(machine.isMeetingActive)
+
+        // 4. Meeting active -> 3x short Fn (including exact 350ms gap and periodic 50ms sync ticks) stops meeting.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 6_000),
+            .none
+        )
+        machine.syncExternalState(isListening: true, isMeetingActive: true)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 6_060),
+            .none
+        )
+        machine.syncExternalState(isListening: true, isMeetingActive: true)
+        // Exact boundary: 6_410 - 6_060 == 350ms.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 6_410),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 6_470),
+            .none
+        )
+        machine.syncExternalState(isListening: true, isMeetingActive: true)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 6_600),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 6_660),
+            .toggleMeeting(trigger: "hotkey:fn_triple")
+        )
+        XCTAssertFalse(machine.isMeetingActive)
+
+        // 5. Double-Fn where Tap 2 is held >= 180ms (400ms) does NOT arm triple-tap; 3rd tap stops dictation.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 7_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 7_060),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 7_160),
+            .none
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 7_560),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 7_660),
+            .stopDictation
+        )
+        XCTAssertFalse(machine.isLockedHandsFree)
+        XCTAssertFalse(machine.isMeetingActive)
+
+        // 6. Double-Fn short Tap 2 followed by stale Tap 3 (>350ms) stops dictation instead of starting meeting.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_060),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_160),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_220),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_600),
+            .stopDictation
+        )
+        XCTAssertFalse(machine.isMeetingActive)
+
+        // 7. External state sync transitions cleanly into and out of meeting mode.
+        machine.syncExternalState(isListening: true, isMeetingActive: true)
+        XCTAssertTrue(machine.isMeetingActive)
+        XCTAssertEqual(
+            machine.evaluateKeyDown(
+                keyCode: LiveHotkeyStateMachine.escKeyCode,
+                modifiers: [],
+                isRepeat: false,
+                nowMs: 9_000
+            ),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
+        machine.syncExternalState(isListening: true, isMeetingActive: false)
+        XCTAssertFalse(machine.isMeetingActive)
+        XCTAssertTrue(machine.isLockedHandsFree)
+        machine.syncExternalState(isListening: false, isMeetingActive: false)
+        XCTAssertFalse(machine.isLockedHandsFree)
+        XCTAssertFalse(machine.isMeetingActive)
+    }
+
+    @MainActor
+    func testLiveHotkeyMonitorTripleFnMeetingAndControlPromotion() throws {
+        var cancelCount = 0
+        let monitor = LiveHotkeyMonitor(
+            trustChecker: { true },
+            eventTapInstaller: { true },
+            timerFactory: { _, _ in
+                return { cancelCount += 1 }
+            }
+        )
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        var actions: [LiveHotkeyAction] = []
+        XCTAssertTrue(monitor.start(clock: clock, onAction: { actions.append($0) }))
+
+        // Idle -> 3x short Fn starts meeting and cancels the pending double-tap timer.
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        XCTAssertTrue(monitor.hasPendingFnDoubleTapTimer)
+        clock.advance(byMs: 100)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
+        XCTAssertEqual(cancelCount, 1)
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        clock.advance(byMs: 100)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        XCTAssertEqual(
+            actions,
+            [.startDictation(trigger: "hotkey:fn_hold"), .toggleMeeting(trigger: "hotkey:fn_triple")]
+        )
+        XCTAssertTrue(monitor.isMeetingActive)
+
+        // Tap 3 release + external meeting state sync + Esc/Cmd+Shift+D ignored without consuming.
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        monitor.syncState(.listening(rmsBands: [], elapsedMs: 100, activeTarget: "meeting:Local Meeting"), isMeetingActive: true)
+        XCTAssertFalse(monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false))
+        XCTAssertFalse(monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false))
+        XCTAssertEqual(actions.count, 2)
+
+        // Meeting -> 3x short Fn stops meeting cleanly even across periodic syncState ticks.
+        actions.removeAll()
+        for _ in 0..<3 {
+            clock.advance(byMs: 100)
+            monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+            monitor.syncState(.listening(rmsBands: [], elapsedMs: 500, activeTarget: "meeting:Local Meeting"), isMeetingActive: true)
+            clock.advance(byMs: 60)
+            monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        }
+        XCTAssertEqual(actions, [.toggleMeeting(trigger: "hotkey:fn_triple")])
+        XCTAssertFalse(monitor.isMeetingActive)
+
+        // Syncing into meeting mode while pending Fn double-tap cancels pending timer.
+        clock.advance(byMs: 500)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        XCTAssertTrue(monitor.hasPendingFnDoubleTapTimer)
+        monitor.syncState(.listening(rmsBands: [], elapsedMs: 0, activeTarget: "meeting:Local Meeting"), isMeetingActive: true)
+        XCTAssertTrue(monitor.isMeetingActive)
+        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
+        monitor.stop()
+
+        // Verify Tier 5 Control action reuse: speculative dictation -> speak.meeting_start promotion -> speak.meeting_stop
+        // saves one meeting record, leaks zero dictation records, and keeps hard-mute continuous until stop.
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-triple-fn-mtg-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let ctrlClock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: ctrlClock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(
+            rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
+            encrypt: false,
+            keyStore: InMemoryKeyStore()
+        )
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: hardMute,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(),
+            clock: ctrlClock
+        )
+        _ = try controller.handleServiceCall(
+            command: "speak.dictation_start",
+            arguments: ["active_target": .string("hotkey:fn_hold"), "language": .string("en")]
+        )
+        XCTAssertTrue(controller.currentState.isListening)
+        XCTAssertNil(controller.currentMeeting)
+        XCTAssertTrue(hardMute.snapshot.isMuted)
+
+        _ = try controller.handleServiceCall(
+            command: "speak.meeting_start",
+            arguments: ["title": .string("Local Meeting"), "language": .string("en")]
+        )
+        XCTAssertTrue(controller.currentState.isListening)
+        XCTAssertNotNil(controller.currentMeeting)
+        XCTAssertTrue(hardMute.snapshot.isMuted)
+        XCTAssertEqual(vault.countRecords(kind: .dictation), 0)
+
+        audio.feed(frame: AudioFrame(samples: [0.2, -0.3, 0.4, -0.2], sampleRateHz: 16_000))
+        _ = try controller.handleServiceCall(command: "speak.meeting_stop", arguments: [:])
+        XCTAssertNil(controller.currentMeeting)
+        XCTAssertFalse(hardMute.snapshot.isMuted)
+        XCTAssertEqual(vault.countRecords(kind: .dictation), 0)
+        XCTAssertEqual(vault.countRecords(kind: .meeting), 1)
+    }
+
     @MainActor
     func testDoneAutoResetSchedulerAndCopiedLabelRendering() {
         var scheduledDelays: [TimeInterval] = []
