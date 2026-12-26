@@ -304,6 +304,13 @@ impl PrintViewState {
             "state": self.state,
             "stage": self.stage,
             "progress_pct": self.progress_pct,
+            "layer_current": self.layer_current,
+            "layer_total": self.layer_total,
+            "remaining_mins": self.remaining_mins,
+            "nozzle_c": self.nozzle_c.filter(|v| v.is_finite()),
+            "nozzle_target_c": self.nozzle_target_c.filter(|v| v.is_finite()),
+            "bed_c": self.bed_c.filter(|v| v.is_finite()),
+            "bed_target_c": self.bed_target_c.filter(|v| v.is_finite()),
             "active_job": self.active_job,
             "ams": ams,
         })

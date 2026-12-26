@@ -16,6 +16,7 @@ use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
 use crate::biome_art;
 use crate::palette::ResolvedTheme;
+use crate::print_view::PrintAmsSlot;
 use crate::px_icon::{
     push_px_icon, px_icon_rgba, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
 };
@@ -132,14 +133,6 @@ pub struct AgentLogLine {
     pub text: String,
 }
 
-/// Compact AMS filament slot snapshot rendered inside the Contextual Agent `LIVE CONTEXT` card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextAmsSlot {
-    pub slot: u8,
-    pub material: String,
-    pub color: ColorRgba,
-}
-
 const CTX_AGENT_HDR_H: f64 = 40.0;
 const CTX_AGENT_SECTION_GAP: f64 = 10.0;
 const CTX_AGENT_FONT_SIZE: f64 = 10.5;
@@ -159,13 +152,14 @@ const CTX_AGENT_MAX_LOG_LINES: usize = 12;
 pub struct ContextualAgentState {
     pub device_id: String,
     pub session_name: String,
-    pub buddy_id: String,
     pub status_badge: String,
     pub context_status_line: String,
     pub context_temps_line: Option<String>,
-    pub ams_slots: Vec<ContextAmsSlot>,
+    pub ams_slots: Vec<PrintAmsSlot>,
     pub draft: TextEditor,
     pub logs: Vec<AgentLogLine>,
+    /// Latest in-flight request ID for this printer (supersedes older responses).
+    pub latest_request_id: Option<u64>,
     /// Vertical scroll offset in logical pixels for the message feed.
     pub scroll_offset_px: f64,
     /// When `true`, pins the message feed viewport to the latest message.
@@ -178,21 +172,44 @@ impl ContextualAgentState {
     pub fn for_print(
         device_id: impl Into<String>,
         session_name: impl Into<String>,
-        buddy_id: impl Into<String>,
     ) -> Self {
         Self {
             device_id: device_id.into(),
             session_name: session_name.into(),
-            buddy_id: buddy_id.into(),
             status_badge: "OFFLINE".to_owned(),
             context_status_line: "Offline · waiting for owo-printd".to_owned(),
             context_temps_line: None,
             ams_slots: Vec::new(),
             draft: TextEditor::new(),
             logs: Vec::new(),
+            latest_request_id: None,
             scroll_offset_px: 0.0,
             follow_latest: true,
         }
+    }
+
+    /// Removes any trailing `thinking_text` system status line before appending a new turn or reply.
+    pub fn strip_trailing_thinking(&mut self, thinking_text: &str) {
+        if self
+            .logs
+            .last()
+            .is_some_and(|l| l.kind == AgentLogKind::Sys && l.text == thinking_text)
+        {
+            self.logs.pop();
+        }
+    }
+
+    /// Appends a log card while enforcing `capacity` and pinning the feed to the latest message.
+    pub fn push_log(&mut self, kind: AgentLogKind, text: impl Into<String>, capacity: usize) {
+        self.logs.push(AgentLogLine {
+            kind,
+            text: text.into(),
+        });
+        if capacity > 0 && self.logs.len() > capacity {
+            let overflow = self.logs.len() - capacity;
+            self.logs.drain(0..overflow);
+        }
+        self.follow_latest = true;
     }
 
     fn context_card_height(&self, has_quip: bool) -> f64 {
@@ -214,10 +231,20 @@ impl ContextualAgentState {
     }
 
     /// Computes `(composer_rect, text_rect, rule_y, max_cols)` for `ctx_agent_input`.
-    #[must_use]
-    pub fn input_geometry(&self, bounds: Rect) -> (Rect, Rect, f64, usize) {
-        let input_w = bounds.width.max(24.0);
-        let text_w = (input_w - 20.0).max(16.0);
+    fn input_geometry(&self, bounds: Rect) -> (Rect, Rect, f64, usize) {
+        let safe_w = if bounds.width.is_finite() {
+            bounds.width.max(24.0)
+        } else {
+            24.0
+        };
+        let safe_h = if bounds.height.is_finite() {
+            bounds.height.max(24.0)
+        } else {
+            24.0
+        };
+        let safe_x = if bounds.x.is_finite() { bounds.x } else { 0.0 };
+        let safe_y = if bounds.y.is_finite() { bounds.y } else { 0.0 };
+        let text_w = (safe_w - 20.0).max(16.0);
         let max_cols = ((text_w / CTX_AGENT_CELL_WIDTH).floor() as usize).max(1);
         let lines = self
             .draft
@@ -225,10 +252,11 @@ impl ContextualAgentState {
             .line_count()
             .clamp(1, CTX_AGENT_MAX_LINES);
         let desired_h = (lines as f64) * CTX_AGENT_LINE_HEIGHT + CTX_AGENT_FOOTER_H + 34.0;
-        let max_h = (bounds.height - CTX_AGENT_HDR_H - 96.0).clamp(72.0, 140.0);
-        let composer_h = desired_h.clamp(78.0, max_h);
-        let composer_y = (bounds.bottom() - composer_h).max(bounds.y + CTX_AGENT_HDR_H + 12.0);
-        let composer_rect = Rect::new(bounds.x, composer_y, input_w, composer_h);
+        let max_h = (safe_h - CTX_AGENT_HDR_H - 96.0).clamp(48.0, 140.0);
+        let min_h = 78.0_f64.min(max_h);
+        let composer_h = desired_h.clamp(min_h, max_h);
+        let composer_y = (safe_y + safe_h - composer_h).max(safe_y + CTX_AGENT_HDR_H + 8.0);
+        let composer_rect = Rect::new(safe_x, composer_y, safe_w, composer_h);
         let rule_y = composer_rect.bottom() - CTX_AGENT_FOOTER_H;
         let text_rect = Rect::new(
             composer_rect.x + 10.0,
@@ -239,7 +267,14 @@ impl ContextualAgentState {
         (composer_rect, text_rect, rule_y, max_cols)
     }
 
-    fn feed_message_height(&self, text: &str, content_w: f64) -> f64 {
+    fn empty_intro_text(&self) -> String {
+        format!(
+            "Ready for {}. Ask to check status, slice a model, pause/resume, or adjust temperatures.",
+            self.session_name
+        )
+    }
+
+    fn feed_message_height(text: &str, content_w: f64) -> f64 {
         let max_chars = ((content_w - 20.0) / 6.3).floor().max(12.0) as usize;
         let lines = wrap_multiline_text(text, max_chars, CTX_AGENT_MAX_LOG_LINES);
         26.0 + (lines.len().max(1) as f64) * CTX_AGENT_MSG_LINE_H + 10.0
@@ -248,31 +283,27 @@ impl ContextualAgentState {
     fn feed_content_height(&self, content_w: f64) -> f64 {
         if self.logs.is_empty() {
             let intro = self.empty_intro_text();
-            return self.feed_message_height(&intro, content_w);
+            return Self::feed_message_height(&intro, content_w);
         }
         let mut virtual_y = 0.0;
         let mut last_bottom = 0.0;
         for entry in &self.logs {
-            let h = self.feed_message_height(&entry.text, content_w);
+            let h = Self::feed_message_height(&entry.text, content_w);
             last_bottom = virtual_y + h;
             virtual_y += h + CTX_AGENT_MSG_GAP;
         }
         last_bottom
     }
 
-    fn empty_intro_text(&self) -> String {
-        format!(
-            "Ready for {}. Ask to check status, slice a model, pause/resume, or adjust temperatures.",
-            self.session_name
-        )
-    }
-
-    fn compute_feed_scroll_layout(&self, bounds: Rect, has_quip: bool) -> RightTabScrollLayout {
-        let (composer_rect, _, _, _) = self.input_geometry(bounds);
+    fn compute_feed_scroll_layout(
+        &self,
+        bounds: Rect,
+        composer_y: f64,
+        ctx_h: f64,
+    ) -> RightTabScrollLayout {
         let ctx_y = bounds.y + CTX_AGENT_HDR_H + CTX_AGENT_SECTION_GAP;
-        let ctx_h = self.context_card_height(has_quip);
         let list_top = ctx_y + ctx_h + CTX_AGENT_SECTION_GAP;
-        let list_bottom = (composer_rect.y - CTX_AGENT_SECTION_GAP).max(list_top);
+        let list_bottom = (composer_y - CTX_AGENT_SECTION_GAP).max(list_top);
         let viewport_h = (list_bottom - list_top).max(0.0);
         let raw_content_h = self.feed_content_height(bounds.width);
         let scrollable = raw_content_h > viewport_h && viewport_h > 8.0;
@@ -287,10 +318,15 @@ impl ContextualAgentState {
             raw_content_h
         };
         let max_scroll = (content_h - viewport_h).max(0.0);
+        let safe_offset = if self.scroll_offset_px.is_finite() {
+            self.scroll_offset_px.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
         let effective_scroll = if self.follow_latest {
             max_scroll
         } else {
-            self.scroll_offset_px.clamp(0.0, max_scroll)
+            safe_offset
         };
         RightTabScrollLayout {
             content_w,
@@ -304,6 +340,24 @@ impl ContextualAgentState {
             preview_y: None,
         }
     }
+}
+
+fn ctx_agent_inner_bounds(panel_rect: Rect) -> Option<Rect> {
+    if !panel_rect.x.is_finite()
+        || !panel_rect.y.is_finite()
+        || !panel_rect.width.is_finite()
+        || !panel_rect.height.is_finite()
+        || panel_rect.width < 44.0
+        || panel_rect.height < 64.0
+    {
+        return None;
+    }
+    Some(Rect::new(
+        panel_rect.x + RIGHT_PANEL_PAD,
+        panel_rect.y + RIGHT_PANEL_PAD,
+        (panel_rect.width - RIGHT_PANEL_PAD * 2.0).max(24.0),
+        (panel_rect.height - RIGHT_PANEL_PAD * 2.0).max(24.0),
+    ))
 }
 
 const RIGHT_PANEL_SCROLLBAR_GUTTER: f64 = 10.0;
@@ -384,8 +438,10 @@ pub struct RightPanelState {
     pub speak_bars: [u8; 8],
     /// Whether `speak.encrypt` (`.owoe · keychain`) is enabled vs `0600 · local`.
     pub speak_encrypted: bool,
-    /// Buddy species slug shown inside the Fun Speak Floating Pill (`"owo_bot"` default).
+    /// Buddy species slug shown inside the Right Panel buddy header / Speak pill (`"owo_bot"` default).
     pub speak_buddy_id: String,
+    /// Mirrors `buddy.enabled` so World (`display.biome`) and Actor (`buddy.enabled`) stay composable.
+    pub show_buddy_avatar: bool,
     /// Live reactive pose mirrored from the active session & habitat buddy.
     pub buddy_pose: BuddyPose,
     /// Live reactive badge mirrored from the active session & habitat buddy.
@@ -517,6 +573,7 @@ impl RightPanelState {
             speak_bars: [22, 34, 48, 30, 56, 40, 26, 32],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
+            show_buddy_avatar: true,
             buddy_pose: BuddyPose::Typing,
             buddy_badge: BuddyBadge::None,
             buddy_quip: None,
@@ -555,6 +612,7 @@ impl RightPanelState {
             speak_bars: [16, 16, 16, 16, 16, 16, 16, 16],
             speak_encrypted: false,
             speak_buddy_id: "owo_bot".into(),
+            show_buddy_avatar: true,
             buddy_pose: BuddyPose::Typing,
             buddy_badge: BuddyBadge::None,
             buddy_quip: None,
@@ -583,12 +641,7 @@ impl RightPanelState {
         pt: (f64, f64),
     ) -> Option<(usize, usize, usize)> {
         let agent = self.ctx_agent.as_ref()?;
-        let bounds = Rect::new(
-            panel_rect.x + RIGHT_PANEL_PAD,
-            panel_rect.y + RIGHT_PANEL_PAD,
-            (panel_rect.width - RIGHT_PANEL_PAD * 2.0).max(0.0),
-            (panel_rect.height - RIGHT_PANEL_PAD * 2.0).max(24.0),
-        );
+        let bounds = ctx_agent_inner_bounds(panel_rect)?;
         let (_, text_rect, _, _) = agent.input_geometry(bounds);
         Some(text_editor_point_to_visual(
             &agent.draft,
@@ -606,12 +659,9 @@ impl RightPanelState {
         let Some(agent) = self.ctx_agent.as_ref() else {
             return 28;
         };
-        let bounds = Rect::new(
-            panel_rect.x + RIGHT_PANEL_PAD,
-            panel_rect.y + RIGHT_PANEL_PAD,
-            (panel_rect.width - RIGHT_PANEL_PAD * 2.0).max(0.0),
-            (panel_rect.height - RIGHT_PANEL_PAD * 2.0).max(24.0),
-        );
+        let Some(bounds) = ctx_agent_inner_bounds(panel_rect) else {
+            return 28;
+        };
         agent.input_geometry(bounds).3
     }
 
@@ -638,10 +688,17 @@ impl RightPanelState {
         self.scroll_offsets_px[Self::tab_scroll_index(tab)]
     }
 
-    /// Sets vertical scroll offset in logical pixels for the active tab (clamped non-negative).
+    /// Sets vertical scroll offset in logical pixels for the active tab (or Contextual Agent feed).
     pub fn set_scroll_offset_px(&mut self, offset_px: f64) {
-        if offset_px.is_finite() {
-            self.scroll_offsets_px[Self::tab_scroll_index(self.active_tab)] = offset_px.max(0.0);
+        if !offset_px.is_finite() {
+            return;
+        }
+        let clamped = offset_px.max(0.0);
+        if let Some(agent) = self.ctx_agent.as_mut() {
+            agent.scroll_offset_px = clamped;
+            agent.follow_latest = false;
+        } else {
+            self.scroll_offsets_px[Self::tab_scroll_index(self.active_tab)] = clamped;
         }
     }
 
@@ -650,27 +707,21 @@ impl RightPanelState {
     #[must_use]
     pub fn max_scroll_px(&self, panel_bounds: Rect) -> f64 {
         if let Some(agent) = self.ctx_agent.as_ref() {
-            if !self.is_open
-                || !panel_bounds.x.is_finite()
-                || !panel_bounds.y.is_finite()
-                || !panel_bounds.width.is_finite()
-                || !panel_bounds.height.is_finite()
-                || panel_bounds.width < 44.0
-                || panel_bounds.height < 64.0
-            {
+            if !self.is_open {
                 return 0.0;
             }
-            let bounds = Rect::new(
-                panel_bounds.x + RIGHT_PANEL_PAD,
-                panel_bounds.y + RIGHT_PANEL_PAD,
-                (panel_bounds.width - RIGHT_PANEL_PAD * 2.0).max(24.0),
-                (panel_bounds.height - RIGHT_PANEL_PAD * 2.0).max(24.0),
-            );
+            let Some(bounds) = ctx_agent_inner_bounds(panel_bounds) else {
+                return 0.0;
+            };
             let has_quip = self
                 .buddy_quip
                 .as_deref()
                 .is_some_and(|q| !q.trim().is_empty());
-            return agent.compute_feed_scroll_layout(bounds, has_quip).max_scroll;
+            let (composer_rect, _, _, _) = agent.input_geometry(bounds);
+            let ctx_h = agent.context_card_height(has_quip);
+            return agent
+                .compute_feed_scroll_layout(bounds, composer_rect.y, ctx_h)
+                .max_scroll;
         }
         let Some((_, list_top, inner_w, max_y)) =
             self.panel_list_region(self.active_tab, panel_bounds)
@@ -686,17 +737,22 @@ impl RightPanelState {
     pub fn scroll_by_px(&mut self, delta_px: f64, panel_bounds: Rect) -> f64 {
         if self.ctx_agent.is_some() {
             if !delta_px.is_finite() {
-                return self
-                    .ctx_agent
-                    .as_ref()
-                    .map_or(0.0, |a| a.scroll_offset_px);
+                return self.ctx_agent.as_ref().map_or(0.0, |a| {
+                    if a.scroll_offset_px.is_finite() {
+                        a.scroll_offset_px.max(0.0)
+                    } else {
+                        0.0
+                    }
+                });
             }
             let max_scroll = self.max_scroll_px(panel_bounds);
             if let Some(agent) = self.ctx_agent.as_mut() {
                 let base = if agent.follow_latest {
                     max_scroll
-                } else {
+                } else if agent.scroll_offset_px.is_finite() {
                     agent.scroll_offset_px.clamp(0.0, max_scroll)
+                } else {
+                    0.0
                 };
                 let next = (base + delta_px).clamp(0.0, max_scroll);
                 agent.scroll_offset_px = next;
@@ -1201,17 +1257,14 @@ impl RightPanelState {
         }
 
         if let Some(agent) = &self.ctx_agent {
-            let mut sink = SceneSink {
-                theme,
-                scene,
-                hit_rects,
-            };
-            self.append_contextual_agent(
-                agent,
-                Rect::new(x + pad, y + pad, inner_w, (height - pad * 2.0).max(24.0)),
-                buddy_catalog,
-                &mut sink,
-            );
+            if let Some(bounds) = ctx_agent_inner_bounds(Rect::new(x, y, width, height)) {
+                let mut sink = SceneSink {
+                    theme,
+                    scene,
+                    hit_rects,
+                };
+                self.append_contextual_agent(agent, bounds, buddy_catalog, &mut sink);
+            }
             return;
         }
 
@@ -2601,7 +2654,7 @@ impl RightPanelState {
             .with_z_layer(Z_PANEL),
         );
 
-        let title_x = if is_pixel {
+        let title_x = if is_pixel && self.show_buddy_avatar {
             let pose = self.buddy_pose;
             let ctx_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
             let ctx_seed = derive_anim_seed(sink.scene.anim_seed, "ctx_agent_buddy");
@@ -2610,7 +2663,7 @@ impl RightPanelState {
             buddy_catalog.push_buddy_composite(
                 sink.scene,
                 "right_ctx_agent_buddy",
-                &agent.buddy_id,
+                &self.speak_buddy_id,
                 (pose, frame_idx),
                 Rect::new(rx + 8.0, hdr_y + 9.0, 22.0, 22.0),
                 BuddyStyle {
@@ -2801,7 +2854,8 @@ impl RightPanelState {
                         .with_z_layer(Z_PANEL),
                     );
                     sx += swatch_sz + 4.0;
-                    let lbl = format!("{}:{}", slot.slot, slot.material);
+                    let lbl_raw = format!("{}:{}", slot.slot, slot.material);
+                    let lbl = truncate_single_line(&lbl_raw, 9);
                     let lbl_w = (lbl.chars().count() as f64 * 5.6).clamp(24.0, 56.0);
                     if sx + lbl_w <= max_sx {
                         sink.scene.push_text(SceneText {
@@ -2843,123 +2897,75 @@ impl RightPanelState {
         }
 
         // 3. Scrollable conversation cards (`Figma 6:597` USER & `6:600` CONTEXT AGENT)
-        let scroll = agent.compute_feed_scroll_layout(bounds, quip_opt.is_some());
+        let scroll = agent.compute_feed_scroll_layout(bounds, composer_rect.y, ctx_h);
         let content_w = scroll.content_w;
         let max_body_chars = ((content_w - 20.0) / 6.3).floor().max(12.0) as usize;
+        let fallback_entry = agent.logs.is_empty().then(|| AgentLogLine {
+            kind: AgentLogKind::Agent,
+            text: agent.empty_intro_text(),
+        });
+        let entries: &[AgentLogLine] = match fallback_entry.as_ref() {
+            Some(entry) => std::slice::from_ref(entry),
+            None => &agent.logs,
+        };
+        let is_empty_intro = fallback_entry.is_some();
         let mut virtual_y = 0.0;
-
-        if agent.logs.is_empty() {
-            let intro = agent.empty_intro_text();
-            let lines = wrap_multiline_text(&intro, max_body_chars, CTX_AGENT_MAX_LOG_LINES);
+        for (idx, entry) in entries.iter().enumerate() {
+            let lines = wrap_multiline_text(&entry.text, max_body_chars, CTX_AGENT_MAX_LOG_LINES);
             let card_h = 26.0 + (lines.len().max(1) as f64) * CTX_AGENT_MSG_LINE_H + 10.0;
-            let draw_y = scroll.list_top;
-            if draw_y + card_h <= scroll.list_bottom {
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        "right_ctx_agent_empty",
-                        "panel_item",
-                        rx,
-                        draw_y,
-                        content_w,
-                        card_h,
-                        card_bg(theme),
-                    )
-                    .with_border(t.accent, 1.0)
+            let draw_y = scroll.list_top + virtual_y - scroll.effective_scroll;
+            virtual_y += card_h + CTX_AGENT_MSG_GAP;
+            let Some(row_y) = clamped_visible_y(draw_y, card_h, scroll.list_top, scroll.list_bottom)
+            else {
+                continue;
+            };
+            let (role_label, role_col, bg_col, border_col, body_col) = match entry.kind {
+                AgentLogKind::User => ("USER", t.muted, t.panel_2, t.border, t.text),
+                AgentLogKind::Agent => ("CONTEXT AGENT", t.accent, card_bg(theme), t.accent, t.text),
+                AgentLogKind::Err => ("CONTEXT AGENT · ERROR", t.err, card_bg(theme), t.err, t.err),
+                AgentLogKind::Sys => ("SYSTEM", t.muted, card_bg(theme), t.border, t.muted),
+            };
+            let card_id = if is_empty_intro {
+                "right_ctx_agent_empty".to_owned()
+            } else {
+                format!("right_ctx_agent_msg_{idx}")
+            };
+            sink.scene.push_quad(
+                SceneQuad::new(&card_id, "panel_item", rx, row_y, content_w, card_h, bg_col)
+                    .with_border(border_col, 1.0)
                     .with_z_layer(Z_PANEL),
-                );
+            );
+            sink.scene.push_text(SceneText {
+                id: format!("{card_id}_hdr"),
+                x: rx + 10.0,
+                y: row_y + 8.0,
+                width: (content_w - 20.0).max(20.0),
+                height: 14.0,
+                text: role_label.into(),
+                font_size: 9.0,
+                bold: true,
+                color: role_col,
+                align: TextAlign::Left,
+                z_layer: Z_PANEL,
+            });
+            for (li, line) in lines.into_iter().enumerate() {
                 sink.scene.push_text(SceneText {
-                    id: "right_ctx_agent_empty_hdr".into(),
+                    id: format!("{card_id}_line_{li}"),
                     x: rx + 10.0,
-                    y: draw_y + 8.0,
+                    y: row_y + 25.0 + (li as f64) * CTX_AGENT_MSG_LINE_H,
                     width: (content_w - 20.0).max(20.0),
-                    height: 14.0,
-                    text: "CONTEXT AGENT".into(),
-                    font_size: 9.0,
-                    bold: true,
-                    color: t.accent,
+                    height: CTX_AGENT_MSG_LINE_H,
+                    text: line,
+                    font_size: 10.0,
+                    bold: false,
+                    color: body_col,
                     align: TextAlign::Left,
                     z_layer: Z_PANEL,
                 });
-                for (li, line) in lines.into_iter().enumerate() {
-                    sink.scene.push_text(SceneText {
-                        id: format!("right_ctx_agent_empty_line_{li}"),
-                        x: rx + 10.0,
-                        y: draw_y + 25.0 + (li as f64) * CTX_AGENT_MSG_LINE_H,
-                        width: (content_w - 20.0).max(20.0),
-                        height: CTX_AGENT_MSG_LINE_H,
-                        text: line,
-                        font_size: 10.0,
-                        bold: false,
-                        color: t.text,
-                        align: TextAlign::Left,
-                        z_layer: Z_PANEL,
-                    });
-                }
             }
-        } else {
-            for (idx, entry) in agent.logs.iter().enumerate() {
-                let lines =
-                    wrap_multiline_text(&entry.text, max_body_chars, CTX_AGENT_MAX_LOG_LINES);
-                let card_h = 26.0 + (lines.len().max(1) as f64) * CTX_AGENT_MSG_LINE_H + 10.0;
-                let draw_y = scroll.list_top + virtual_y - scroll.effective_scroll;
-                virtual_y += card_h + CTX_AGENT_MSG_GAP;
-                let Some(row_y) =
-                    clamped_visible_y(draw_y, card_h, scroll.list_top, scroll.list_bottom)
-                else {
-                    continue;
-                };
-                let (role_label, role_col, bg_col, border_col, body_col) = match entry.kind {
-                    AgentLogKind::User => ("USER", t.muted, t.panel_2, t.border, t.text),
-                    AgentLogKind::Agent => {
-                        ("CONTEXT AGENT", t.accent, card_bg(theme), t.accent, t.text)
-                    }
-                    AgentLogKind::Err => (
-                        "CONTEXT AGENT · ERROR",
-                        t.err,
-                        card_bg(theme),
-                        t.err,
-                        t.err,
-                    ),
-                    AgentLogKind::Sys => ("SYSTEM", t.muted, card_bg(theme), t.border, t.muted),
-                };
-                let card_id = format!("right_ctx_agent_msg_{idx}");
-                sink.scene.push_quad(
-                    SceneQuad::new(&card_id, "panel_item", rx, row_y, content_w, card_h, bg_col)
-                        .with_border(border_col, 1.0)
-                        .with_z_layer(Z_PANEL),
-                );
-                sink.scene.push_text(SceneText {
-                    id: format!("{card_id}_hdr"),
-                    x: rx + 10.0,
-                    y: row_y + 8.0,
-                    width: (content_w - 20.0).max(20.0),
-                    height: 14.0,
-                    text: role_label.into(),
-                    font_size: 9.0,
-                    bold: true,
-                    color: role_col,
-                    align: TextAlign::Left,
-                    z_layer: Z_PANEL,
-                });
-                for (li, line) in lines.into_iter().enumerate() {
-                    sink.scene.push_text(SceneText {
-                        id: format!("{card_id}_line_{li}"),
-                        x: rx + 10.0,
-                        y: row_y + 25.0 + (li as f64) * CTX_AGENT_MSG_LINE_H,
-                        width: (content_w - 20.0).max(20.0),
-                        height: CTX_AGENT_MSG_LINE_H,
-                        text: line,
-                        font_size: 10.0,
-                        bold: false,
-                        color: body_col,
-                        align: TextAlign::Left,
-                        z_layer: Z_PANEL,
-                    });
-                }
-            }
-            if scroll.scrollable {
-                append_right_scrollbar(sink, rx + inner_w, scroll);
-            }
+        }
+        if scroll.scrollable {
+            append_right_scrollbar(sink, rx + inner_w, scroll);
         }
 
         // 4. Bottom multi-line composer (`Figma 6:603`, `ctx_agent_input`)
@@ -3450,28 +3456,31 @@ mod tests {
 
     #[test]
     fn contextual_agent_replaces_workspace_tabs_and_scrolls() {
-        use super::{
-            AgentLogKind, AgentLogLine, ContextAmsSlot, ContextualAgentState, RightPanelState,
-        };
+        use super::{AgentLogKind, AgentLogLine, ContextualAgentState, RightPanelState};
+        use crate::print_view::PrintAmsSlot;
         use crate::render_target::{ColorRgba, Rect, RenderScene};
 
         let reg = PaletteRegistry::new();
         let theme = reg.resolve("slate-dark");
         let mut panel = RightPanelState::empty_live();
-        let mut agent = ContextualAgentState::for_print("h2c", "Bambu H2C", "owo_bot");
+        let mut agent = ContextualAgentState::for_print("h2c", "Bambu H2C");
         agent.status_badge = "PRINTING".to_owned();
         agent.context_status_line = "Printing 42% · L48/120 · benchy.3mf".to_owned();
         agent.context_temps_line = Some("Nozzle 220/220C · Bed 60/60C".to_owned());
         agent.ams_slots = vec![
-            ContextAmsSlot {
+            PrintAmsSlot {
                 slot: 1,
                 material: "PLA".to_owned(),
+                color_hex: "#FF5500".to_owned(),
                 color: ColorRgba::rgb(0xff, 0x55, 0x00),
+                remaining_pct: None,
             },
-            ContextAmsSlot {
+            PrintAmsSlot {
                 slot: 2,
                 material: "PETG".to_owned(),
+                color_hex: "#00AAFF".to_owned(),
                 color: ColorRgba::rgb(0x00, 0xaa, 0xff),
+                remaining_pct: None,
             },
         ];
         for i in 0..10 {
@@ -3546,9 +3555,35 @@ mod tests {
             .ctx_agent
             .as_ref()
             .is_some_and(|a| a.follow_latest));
+        panel.set_scroll_offset_px(24.0);
+        assert!((panel.scroll_offset_px() - 24.0).abs() < 1e-6);
         let back_bottom = panel.scroll_by_px(500.0, bounds);
         assert!((back_bottom - max_scroll).abs() < 1e-6);
         assert!(panel.ctx_agent.as_ref().is_some_and(|a| a.follow_latest));
         assert!(!panel.has_blinking_pip());
+
+        // Compact & non-finite panel heights must never panic (ratchet for f64::clamp min > max).
+        for h in [64.0_f64, 160.0, 210.0, f64::NAN] {
+            let mut compact_scene = RenderScene::new(
+                340,
+                260,
+                1.0,
+                theme.tokens.bg,
+                theme.skin.clone(),
+                theme.chrome_style,
+            );
+            let mut compact_hits = Vec::new();
+            panel.append_right_panel_scene(
+                8.0,
+                8.0,
+                316.0,
+                h,
+                &theme,
+                &mut compact_scene,
+                &mut compact_hits,
+            );
+            let _ = panel.max_scroll_px(Rect::new(8.0, 8.0, 316.0, h));
+            let _ = panel.ctx_agent_point_to_visual(Rect::new(8.0, 8.0, 316.0, h), (40.0, 40.0));
+        }
     }
 }
