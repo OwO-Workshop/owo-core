@@ -59,9 +59,9 @@ use crate::live_data::{
     probe_mux_tcc_permissions, probe_process_cwd, reconcile_daemon_versions,
     reconcile_mux_tcc_revocations, resolve_workspace_root, sample_cpu_cores, sample_memory,
     sample_volumes, sync_tcc_gate_from_permissions, validate_system_settings_url,
-    verify_unlock_dr_audit, workspace_name_from_cwd, ComponentHealthMeta, DaemonProcessSampler,
-    IssuesRefresh, LiveDataPoller, LiveDataUpdate, MetricsProbe, SessionPollTarget,
-    DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS,
+    verify_unlock_dr_audit, workspace_has_ticket_source, workspace_name_from_cwd,
+    ComponentHealthMeta, DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataUpdate,
+    MetricsProbe, SessionPollTarget, DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::monitor_wire::{
     canonical_bundle_id_for_service, sanitize_telemetry_display, service_id_for_bundle,
@@ -1097,6 +1097,16 @@ struct SyncedSkinKey {
     reduce_motion: bool,
 }
 
+/// Empty-state hint shown when an `ExternalApp` tab has no repo CWD and no prior PTY workspace.
+const EXTERNAL_APP_NO_REPO_TICKETS_MSG: &str = "Select a repo shell to view tickets.";
+
+/// Empty-state hint shown when the active folder has neither a git repository nor local tickets.
+const NON_GIT_NO_TICKETS_MSG: &str = "No git repository or local tickets in this folder.";
+
+/// Injectable single-directory TCC folder probe seam (`std::fs::read_dir` in production; mocked
+/// in tests so unit tests never trigger real macOS TCC popups).
+pub type TccFolderProbe = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
 /// Complete display-layer coordinator shared identically by windowed (`--window`) and
 /// headless (`--headless`, `--headless-capture`) `owo-mux` modes.
 pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
@@ -1158,6 +1168,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     authd_online: bool,
     active_right_panel_session_id: String,
     active_right_panel_cwd: PathBuf,
+    last_valid_pty_workspace_cwd: Option<PathBuf>,
     session_tickets_cache: HashMap<String, CachedSessionTickets>,
     session_artifacts_cache: HashMap<String, CachedSessionArtifacts>,
     artifact_opens: std::collections::VecDeque<(String, PathBuf)>,
@@ -1175,6 +1186,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     auth_permissions_local: Vec<PermissionHealthRow>,
     tcc_gate: TccScopeGate,
     local_tcc_paused_scopes: BTreeMap<TccProtectedFolder, TccGateBlockReason>,
+    tcc_folder_probe: TccFolderProbe,
     permission_url_opener: Option<LinkOpener>,
     mux_tcc_probe_override: Option<Vec<MuxTccProbeEntry>>,
     ptyd_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
@@ -1545,7 +1557,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             authd_providers: Vec::new(),
             authd_online: false,
             active_right_panel_session_id: initial_active_sid,
-            active_right_panel_cwd: initial_active_cwd,
+            active_right_panel_cwd: initial_active_cwd.clone(),
+            last_valid_pty_workspace_cwd: None,
             session_tickets_cache: HashMap::new(),
             session_artifacts_cache: HashMap::new(),
             artifact_opens: Default::default(),
@@ -1563,6 +1576,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             auth_permissions_local: Vec::new(),
             tcc_gate: TccScopeGate::new(),
             local_tcc_paused_scopes: BTreeMap::new(),
+            tcc_folder_probe: Arc::new(|path: &Path| std::fs::read_dir(path).map(|_| ())),
             permission_url_opener: None,
             mux_tcc_probe_override: None,
             ptyd_remote_hosts: BTreeMap::new(),
@@ -1583,6 +1597,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             host_polls_pty: false,
             pty_attachment_epoch: 0,
         };
+        runtime.record_valid_pty_workspace_cwd(&initial_active_cwd);
         runtime.sync_helper_agent_badge();
         Ok(runtime)
     }
@@ -3373,12 +3388,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
             }
         }
+        if !self.shell.is_active_session_non_pty() {
+            self.record_valid_pty_workspace_cwd(&active_cwd);
+        }
+        let tickets_cwd = self.effective_tickets_cwd();
+        let effective_panel_cwd = tickets_cwd.clone().unwrap_or_else(|| active_cwd.clone());
         let same_session_cwd_changed =
-            !session_changed && self.active_right_panel_cwd != active_cwd;
+            !session_changed && self.active_right_panel_cwd != effective_panel_cwd;
         let stale_cache_cwd = self
             .session_tickets_cache
             .get(&active_sid)
-            .is_some_and(|cached| cached.cwd != active_cwd);
+            .is_some_and(|cached| cached.cwd != effective_panel_cwd);
         if stale_cache_cwd {
             self.session_tickets_cache.remove(&active_sid);
         }
@@ -3386,16 +3406,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if self.shell.is_live_workspace()
                 && self.shell.right_panel().active_workspace_label.is_none()
             {
-                let label = self.derive_session_scope_label(&active_sid, &active_cwd);
+                let label = self.derive_session_scope_label(&active_sid, &effective_panel_cwd);
                 self.shell.right_panel_mut().active_workspace_label = label;
+            }
+            if self.shell.is_live_workspace()
+                && tickets_cwd.is_none()
+                && self.shell.right_panel().tickets.is_empty()
+                && self.shell.right_panel().tickets_empty_reason.as_deref()
+                    != Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG)
+            {
+                self.shell.right_panel_mut().tickets_empty_reason =
+                    Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
+                return true;
             }
             return false;
         }
 
         self.active_right_panel_session_id = active_sid.clone();
-        self.active_right_panel_cwd = active_cwd.clone();
-        if let Some(ref poller) = self.live_poller {
-            poller.set_active_workspace(active_sid.clone(), active_cwd.clone());
+        self.active_right_panel_cwd = effective_panel_cwd.clone();
+        if let Some(ref eff_cwd) = tickets_cwd {
+            if let Some(ref poller) = self.live_poller {
+                poller.set_active_workspace(active_sid.clone(), eff_cwd.clone());
+            }
         }
         let live_ids: std::collections::HashSet<&str> = self
             .shell
@@ -3415,10 +3447,33 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return false;
         }
 
-        if let Some(cached) = self.session_tickets_cache.get(&active_sid).cloned() {
+        if tickets_cwd.is_none() {
+            let scope_label = self.derive_session_scope_label(&active_sid, &active_cwd);
+            let rp = self.shell.right_panel_mut();
+            rp.tickets.clear();
+            rp.tickets_updated_unix_ms = None;
+            rp.tickets_empty_reason = Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
+            rp.active_workspace_label = scope_label;
+            rp.open_ticket_idx = None;
+            self.last_tickets_updated_label = Some(rp.tickets_updated_label());
+            self.sync_live_artifacts_for_active_session(true);
+            return true;
+        }
+
+        let cached_tickets = self
+            .session_tickets_cache
+            .get(&active_sid)
+            .filter(|c| c.cwd == effective_panel_cwd)
+            .or_else(|| {
+                self.session_tickets_cache
+                    .values()
+                    .find(|c| c.cwd == effective_panel_cwd)
+            })
+            .cloned();
+        if let Some(cached) = cached_tickets {
             self.apply_tickets_cache_to_right_panel(&cached, true);
         } else {
-            let scope_label = self.derive_session_scope_label(&active_sid, &active_cwd);
+            let scope_label = self.derive_session_scope_label(&active_sid, &effective_panel_cwd);
             let empty_msg = if self.live_poller.is_some() {
                 "Refreshing issues…".to_owned()
             } else {
@@ -3535,13 +3590,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         };
         if req == RefreshRequest::LiveRefresh {
             // Only an explicit user action may start the external probe.
-            self.workspace_refresh = Some((
-                self.shell.left_rail().active_session_id().to_owned(),
-                self.shell
-                    .active_session_cwd()
-                    .to_string_lossy()
-                    .into_owned(),
-            ));
+            let active_sid = self.shell.left_rail().active_session_id().to_owned();
+            if let Some(eff_cwd) = self.effective_tickets_cwd() {
+                self.workspace_refresh = Some((
+                    active_sid,
+                    eff_cwd.to_string_lossy().into_owned(),
+                ));
+            } else {
+                self.workspace_refresh = None;
+                self.shell.right_panel_mut().tickets_empty_reason =
+                    Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
+            }
             self.trigger_live_refresh();
         }
     }
@@ -3840,6 +3899,50 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
+    /// Overrides the single-directory TCC unlock probe (`std::fs::read_dir`) for deterministic
+    /// tests without triggering real macOS TCC popups.
+    pub fn set_tcc_folder_probe(&mut self, probe: TccFolderProbe) {
+        self.tcc_folder_probe = probe;
+    }
+
+    fn tcc_folder_probe(&self) -> TccFolderProbe {
+        Arc::clone(&self.tcc_folder_probe)
+    }
+
+    /// Returns `true` if `cwd` can provide tickets (either TCC-paused protected folder that may
+    /// contain a repo once unlocked, or an accessible git repository / local ticket directory).
+    fn is_valid_workspace_cwd(&self, cwd: &Path) -> bool {
+        if is_placeholder_cwd(cwd) || is_workspace_uri(cwd) {
+            return false;
+        }
+        if !self.tcc_gate.check_path(cwd).is_allowed() {
+            return true;
+        }
+        workspace_has_ticket_source(cwd)
+    }
+
+    fn record_valid_pty_workspace_cwd(&mut self, cwd: &Path) {
+        if !self.shell.is_active_session_non_pty() && self.is_valid_workspace_cwd(cwd) {
+            self.last_valid_pty_workspace_cwd = Some(cwd.to_path_buf());
+        }
+    }
+
+    /// Resolves the effective workspace directory for ticket polling/display.
+    /// For `SessionKind::ExternalApp` with no repo CWD, falls back to the last valid PTY workspace
+    /// CWD if one exists, or returns `None` so the UI shows an actionable empty state.
+    pub(crate) fn effective_tickets_cwd(&self) -> Option<PathBuf> {
+        if self.shell.is_active_session_external_app() {
+            let active_sid = self.shell.left_rail().active_session_id();
+            if let Some(own_cwd) = self.shell.session_cwd(active_sid) {
+                if self.is_valid_workspace_cwd(own_cwd) {
+                    return Some(own_cwd.to_path_buf());
+                }
+            }
+            return self.last_valid_pty_workspace_cwd.clone();
+        }
+        Some(self.shell.active_session_cwd().to_path_buf())
+    }
+
     /// Returns a read-only view of this runtime's macOS TCC scope circuit breaker.
     #[must_use]
     pub fn tcc_gate(&self) -> &TccScopeGate {
@@ -3894,9 +3997,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         let changed = self.local_tcc_paused_scopes.insert(folder, reason) != Some(reason);
         let msg = format_tcc_paused_status(folder, reason);
-        if session_id == self.shell.left_rail().active_session_id()
-            && self.shell.active_session_cwd() == cwd
-        {
+        let matches_active_cwd = self.shell.active_session_cwd() == cwd
+            || self.effective_tickets_cwd().as_deref() == Some(cwd);
+        if session_id == self.shell.left_rail().active_session_id() && matches_active_cwd {
             let rp = self.shell.right_panel_mut();
             if rp.tickets.is_empty() {
                 rp.tickets_empty_reason = Some(msg.clone());
@@ -4236,9 +4339,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         cwd: &str,
         result: Option<&Map<String, Value>>,
     ) {
-        if self.shell.left_rail().active_session_id() != sid
-            || self.shell.active_session_cwd() != Path::new(cwd)
-        {
+        if self.shell.left_rail().active_session_id() != sid {
+            return;
+        }
+        let Some(eff_cwd) = self.effective_tickets_cwd() else {
+            self.shell.right_panel_mut().tickets_empty_reason =
+                Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
+            return;
+        };
+        if eff_cwd != Path::new(cwd) {
             return;
         }
         let Some(data) = result else {
@@ -4261,12 +4370,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let _ = self.record_tcc_paused_reply(&sid, Path::new(cwd), data);
             return;
         }
+        let missing_ticket_source = self.tcc_gate.check_path(Path::new(cwd)).is_allowed()
+            && !workspace_has_ticket_source(Path::new(cwd));
         let failed = data.get("failed") == Some(&Value::Bool(true));
         let Some(updated) = data.get("updated_unix_ms").and_then(Value::as_u64) else {
             let message = if data.get("refreshing") == Some(&Value::Bool(true)) {
                 "Refreshing issues…"
             } else if failed {
                 "Refresh failed. Check gh and retry with ⌘R."
+            } else if missing_ticket_source {
+                NON_GIT_NO_TICKETS_MSG
             } else {
                 "Press ⌘R to refresh issues."
             };
@@ -4278,6 +4391,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Ok(tickets) => {
                     let empty_message = if failed {
                         "Refresh failed. Showing cached issues."
+                    } else if tickets.is_empty() && missing_ticket_source {
+                        NON_GIT_NO_TICKETS_MSG
                     } else if data.get("stale") == Some(&Value::Bool(true)) {
                         "Cached issues. Refresh with ⌘R."
                     } else if tickets.is_empty() {
@@ -8277,7 +8392,7 @@ fn should_auto_prime_workspace(
     {
         return false;
     }
-    if crate::live_data::resolve_git_repo_root(cwd).is_none() {
+    if !workspace_has_ticket_source(cwd) {
         return false;
     }
     let key = canonical_workspace_key(cwd);
@@ -8482,6 +8597,7 @@ struct TickSnapshot {
     is_live_ws: bool,
     active_ui_id: String,
     active_cwd: String,
+    active_tickets_cwd: Option<String>,
     live_pty_id: Option<String>,
     pty_map_snapshot: HashMap<String, String>,
     stale_pty_streams: Vec<(String, u32)>,
@@ -8936,6 +9052,9 @@ impl ConnectedSessionState {
             .active_session_cwd()
             .to_string_lossy()
             .into_owned();
+        let active_tickets_cwd = guard
+            .effective_tickets_cwd()
+            .map(|p| p.to_string_lossy().into_owned());
         let live_pty_id = guard
             .pty_id_for_session(&active_ui_id)
             .map(ToOwned::to_owned);
@@ -9000,6 +9119,7 @@ impl ConnectedSessionState {
             is_live_ws,
             active_ui_id,
             active_cwd,
+            active_tickets_cwd,
             live_pty_id,
             pty_map_snapshot,
             stale_pty_streams,
@@ -9050,6 +9170,7 @@ impl ConnectedSessionState {
             is_live_ws,
             active_ui_id,
             active_cwd,
+            active_tickets_cwd,
             live_pty_id,
             pty_map_snapshot,
             stale_pty_streams,
@@ -9683,103 +9804,214 @@ impl ConnectedSessionState {
                 Err(err) => eprintln!("owo-mux service.health dispatch failed: {err}"),
             }
         }
-        let effective_ws_cwd = workspace_refresh
+        let effective_ws_cwd: Option<String> = workspace_refresh
             .as_ref()
-            .map(|(_, cwd)| cwd.as_str())
-            .unwrap_or(active_cwd.as_str());
-        let ws_tcc_decision = if is_live_ws {
-            runtime
-                .lock()
-                .ok()
-                .map(|mut g| g.gate_workspace_path(Path::new(effective_ws_cwd)))
-                .unwrap_or_else(|| fail_closed_mux_gate_decision(Path::new(effective_ws_cwd)))
-        } else {
-            TccGateDecision::Allowed
-        };
-        if let TccGateDecision::Paused { folder, reason } = ws_tcc_decision {
-            let key = (
-                active_ui_id.clone(),
-                effective_ws_cwd.to_owned(),
-                folder,
-                reason,
-            );
-            if self.workspace_tcc_paused_key.as_ref() != Some(&key) {
-                self.workspace_tcc_paused_key = Some(key);
-                if let Ok(mut guard) = runtime.lock() {
-                    guard.record_tcc_scope_paused(
-                        &active_ui_id,
-                        Path::new(effective_ws_cwd),
-                        folder,
-                        reason,
-                    );
-                    guard.notify_host_wake();
+            .map(|(_, cwd)| cwd.clone())
+            .or(active_tickets_cwd);
+        if let Some(ref effective_ws_cwd) = effective_ws_cwd {
+            let mut ws_tcc_decision = if is_live_ws {
+                runtime
+                    .lock()
+                    .ok()
+                    .map(|mut g| g.gate_workspace_path(Path::new(effective_ws_cwd)))
+                    .unwrap_or_else(|| fail_closed_mux_gate_decision(Path::new(effective_ws_cwd)))
+            } else {
+                TccGateDecision::Allowed
+            };
+            // Explicit user Cmd+R (`workspace_refresh`) on a `PermissionUnapproved` protected
+            // folder performs a single user-initiated `read_dir` probe off-lock (same mechanism as
+            // Health -> Unlock Documents Access), reports `auth.perm_report`, syncs the local gate,
+            // and dispatches `auth.workspace_refresh` when granted. Background ticks never probe.
+            if is_live_ws && workspace_refresh.is_some() {
+                if let TccGateDecision::Paused {
+                    folder,
+                    reason: TccGateBlockReason::PermissionUnapproved,
+                } = ws_tcc_decision
+                {
+                    let probe_target = runtime
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            folder
+                                .permission_slug()
+                                .map(|slug| (slug, g.tcc_folder_probe()))
+                        });
+                    if let Some((slug, probe_fn)) = probe_target {
+                        let probe_path = Path::new(effective_ws_cwd);
+                        let read_res = probe_fn(probe_path);
+                        let outcome = if let Ok(mut guard) = runtime.lock() {
+                            match read_res {
+                                Ok(()) => {
+                                    if guard.unlock_tcc_scope(folder) {
+                                        guard.tcc_gate.observe_success(probe_path);
+                                        guard.trigger_live_refresh();
+                                        let mut entries = guard.mux_tcc_report_entries();
+                                        entries.retain(|e| e.permission != slug);
+                                        entries.push(MuxTccProbeEntry {
+                                            permission: slug.to_owned(),
+                                            status: "granted".to_owned(),
+                                        });
+                                        Some((true, entries))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(err) if is_permission_denied_io_error(&err) => {
+                                    guard.tcc_gate.latch_eperm(folder);
+                                    guard.record_tcc_scope_paused(
+                                        &active_ui_id,
+                                        probe_path,
+                                        folder,
+                                        TccGateBlockReason::EpermLatched,
+                                    );
+                                    guard.notify_host_wake();
+                                    let mut entries = guard.mux_tcc_report_entries();
+                                    entries.retain(|e| e.permission != slug);
+                                    entries.push(MuxTccProbeEntry {
+                                        permission: slug.to_owned(),
+                                        status: "denied".to_owned(),
+                                    });
+                                    Some((false, entries))
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((granted, report_entries)) = outcome {
+                            if let Err(err) = send_mux_perm_report(
+                                stream,
+                                &mut self.next_req_id,
+                                &mut self.pending,
+                                self.max_frame_bytes,
+                                report_entries,
+                            ) {
+                                eprintln!(
+                                    "owo-mux cmd+r auth.perm_report dispatch failed: {err}"
+                                );
+                            }
+                            if granted {
+                                self.workspace_tcc_paused_key = None;
+                                self.workspace_last = None;
+                                self.listed_session = None;
+                                ws_tcc_decision = TccGateDecision::Allowed;
+                            } else {
+                                ws_tcc_decision = TccGateDecision::Paused {
+                                    folder,
+                                    reason: TccGateBlockReason::EpermLatched,
+                                };
+                                self.workspace_tcc_paused_key = Some((
+                                    active_ui_id.clone(),
+                                    effective_ws_cwd.to_owned(),
+                                    folder,
+                                    TccGateBlockReason::EpermLatched,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if let TccGateDecision::Paused { folder, reason } = ws_tcc_decision {
+                let key = (
+                    active_ui_id.clone(),
+                    effective_ws_cwd.to_owned(),
+                    folder,
+                    reason,
+                );
+                if self.workspace_tcc_paused_key.as_ref() != Some(&key) {
+                    self.workspace_tcc_paused_key = Some(key);
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.record_tcc_scope_paused(
+                            &active_ui_id,
+                            Path::new(effective_ws_cwd),
+                            folder,
+                            reason,
+                        );
+                        guard.notify_host_wake();
+                    }
+                }
+            } else {
+                self.workspace_tcc_paused_key = None;
+                let auto_prime = if self.auth_online && !self.flags.workspace_pending {
+                    self.workspace_auto_prime
+                        .take()
+                        .filter(|(sid, cwd)| sid == &active_ui_id && cwd == effective_ws_cwd)
+                } else {
+                    None
+                };
+                let refresh_req = workspace_refresh.or(auto_prime);
+                let changed = self.workspace_target.as_ref().is_none_or(|(sid, cwd)| {
+                    sid != &active_ui_id || cwd != effective_ws_cwd
+                });
+                if is_live_ws
+                    && (refresh_req.is_some()
+                        || (self.auth_online
+                            && !self.flags.workspace_pending
+                            && (changed
+                                || self.workspace_last.is_none_or(|t| {
+                                    now_inst.saturating_duration_since(t) >= self.workspace_delay
+                                }))))
+                {
+                    let is_refresh = refresh_req.is_some();
+                    let action = if is_refresh {
+                        "workspace_refresh"
+                    } else {
+                        "workspace_status"
+                    };
+                    let (sid, cwd) = refresh_req
+                        .unwrap_or_else(|| (active_ui_id.clone(), effective_ws_cwd.clone()));
+                    let canonical_key = canonical_workspace_key(Path::new(&cwd));
+                    if is_refresh {
+                        if self.workspace_auto_primed.len() >= 64 {
+                            self.workspace_auto_primed.retain(|_, t| {
+                                now_inst.saturating_duration_since(*t)
+                                    < WORKSPACE_AUTO_PRIME_COOLDOWN
+                            });
+                        }
+                        self.workspace_auto_primed
+                            .insert(canonical_key.clone(), now_inst);
+                    }
+                    let mut params = Map::new();
+                    params.insert("service_id".into(), json!("auth"));
+                    params.insert("action".into(), json!(action));
+                    params.insert("arguments".into(), json!({"cwd": cwd}));
+                    self.workspace_target = Some((sid.clone(), cwd.clone()));
+                    self.workspace_last = Some(now_inst);
+                    match send_req(
+                        stream,
+                        &mut self.next_req_id,
+                        &mut self.pending,
+                        self.max_frame_bytes,
+                        "service.call",
+                        params,
+                        PendingMuxReq::Workspace {
+                            sid,
+                            cwd,
+                            is_refresh,
+                        },
+                    ) {
+                        Ok(()) => self.flags.workspace_pending = true,
+                        Err(err) => {
+                            self.flags.workspace_pending = false;
+                            if is_refresh {
+                                self.workspace_auto_primed.remove(&canonical_key);
+                            }
+                            eprintln!("owo-mux auth.{action} dispatch failed: {err}");
+                        }
+                    }
                 }
             }
         } else {
             self.workspace_tcc_paused_key = None;
-            let auto_prime = if self.auth_online && !self.flags.workspace_pending {
-                self.workspace_auto_prime
-                    .take()
-                    .filter(|(sid, cwd)| sid == &active_ui_id && cwd == &active_cwd)
-            } else {
-                None
-            };
-            let refresh_req = workspace_refresh.or(auto_prime);
-            let changed = self.workspace_target
-                .as_ref()
-                .is_none_or(|(sid, cwd)| sid != &active_ui_id || cwd != &active_cwd);
-            if is_live_ws
-                && (refresh_req.is_some()
-                    || (self.auth_online
-                        && !self.flags.workspace_pending
-                        && (changed
-                            || self.workspace_last.is_none_or(|t| {
-                                now_inst.saturating_duration_since(t) >= self.workspace_delay
-                            }))))
-            {
-                let is_refresh = refresh_req.is_some();
-                let action = if is_refresh {
-                    "workspace_refresh"
-                } else {
-                    "workspace_status"
-                };
-                let (sid, cwd) =
-                    refresh_req.unwrap_or_else(|| (active_ui_id.clone(), active_cwd.clone()));
-                let canonical_key = canonical_workspace_key(Path::new(&cwd));
-                if is_refresh {
-                    if self.workspace_auto_primed.len() >= 64 {
-                        self.workspace_auto_primed.retain(|_, t| {
-                            now_inst.saturating_duration_since(*t) < WORKSPACE_AUTO_PRIME_COOLDOWN
-                        });
-                    }
-                    self.workspace_auto_primed.insert(canonical_key.clone(), now_inst);
-                }
-                let mut params = Map::new();
-                params.insert("service_id".into(), json!("auth"));
-                params.insert("action".into(), json!(action));
-                params.insert("arguments".into(), json!({"cwd": cwd}));
-                self.workspace_target = Some((sid.clone(), cwd.clone()));
-                self.workspace_last = Some(now_inst);
-                match send_req(
-                    stream,
-                    &mut self.next_req_id,
-                    &mut self.pending,
-                    self.max_frame_bytes,
-                    "service.call",
-                    params,
-                    PendingMuxReq::Workspace {
-                        sid,
-                        cwd,
-                        is_refresh,
-                    },
-                ) {
-                    Ok(()) => self.flags.workspace_pending = true,
-                    Err(err) => {
-                        self.flags.workspace_pending = false;
-                        if is_refresh {
-                            self.workspace_auto_primed.remove(&canonical_key);
-                        }
-                        eprintln!("owo-mux auth.{action} dispatch failed: {err}");
+            if is_live_ws {
+                if let Ok(mut guard) = runtime.lock() {
+                    if guard.shell().right_panel().tickets.is_empty()
+                        && guard.shell().right_panel().tickets_empty_reason.as_deref()
+                            != Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG)
+                    {
+                        guard.shell_mut().right_panel_mut().tickets_empty_reason =
+                            Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
+                        guard.notify_host_wake();
                     }
                 }
             }
@@ -10312,7 +10544,7 @@ impl ConnectedSessionState {
                                 folder
                                     .permission_slug()
                                     .filter(|_| guard.tcc_gate.classify_path(probe_path) == folder)
-                                    .map(|slug| (folder, slug))
+                                    .map(|slug| (folder, slug, guard.tcc_folder_probe()))
                             } else {
                                 None
                             }
@@ -10322,9 +10554,9 @@ impl ConnectedSessionState {
                     } else {
                         None
                     };
-                    let probe_outcome = recheck_target.map(|(folder, slug)| {
+                    let probe_outcome = recheck_target.map(|(folder, slug, probe_fn)| {
                         let probe_path = Path::new(active_cwd);
-                        (folder, slug, std::fs::read_dir(probe_path))
+                        (folder, slug, probe_fn(probe_path))
                     });
                     let report_entries = if let Ok(mut guard) = runtime.lock() {
                         let mut folder_recheck_entry: Option<MuxTccProbeEntry> = None;
@@ -19680,6 +19912,372 @@ mod tests {
             rt2.lock().map_err(|_| "lock")?.hub_connection_state,
             HubConnectionState::SecurityHalted
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cmd_r_unlocks_permission_unapproved_documents_scope_while_background_ticks_never_probe(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-572-cmdr-tcc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let docs_repo = fake_home.join("Documents").join("workspace").join("repo");
+        std::fs::create_dir_all(docs_repo.join(".git"))?;
+
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=Ok, 1=EPERM
+        let calls_ref = Arc::clone(&probe_calls);
+        let mode_ref = Arc::clone(&probe_mode);
+
+        let rt = Arc::new(Mutex::new(MuxRuntime::new_live(
+            ManualClock::new(20_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(docs_repo.clone()),
+        )?));
+        let stable_dr_payload = json!({
+            "items": [
+                {
+                    "bundle_id": "dev.owo.mux",
+                    "id": "code_signing",
+                    "status": "granted",
+                    "dr_stable": true
+                }
+            ]
+        });
+        let unstable_dr_payload = json!({
+            "items": [
+                {
+                    "bundle_id": "dev.owo.mux",
+                    "id": "code_signing",
+                    "status": "unknown",
+                    "dr_stable": false
+                }
+            ]
+        });
+        {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.set_tcc_home_override(Some(fake_home.clone()));
+            guard.apply_auth_permissions_payload(
+                stable_dr_payload.as_object().ok_or("stable payload")?,
+            );
+            guard.set_mux_tcc_probe_override(Vec::new());
+            guard.set_tcc_folder_probe(Arc::new(move |_path| {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if mode_ref.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Operation not permitted",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }));
+        }
+
+        let (mut mux_stream, mut hub_stream) = UnixStream::pair()?;
+        mux_stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let (mut state, _cfg_rx) = ConnectedSessionState::new_for_test(
+            root.join("nonexistent.sock"),
+            MAX_FRAME_BYTES,
+        );
+        state.auth_online = true;
+        state.mux_perms_bootstrapped = true;
+        state.last_health_at = Some(Instant::now());
+        state.last_auth_at = Some(Instant::now());
+        state.ptyd_seen = true;
+        state.pty_list_checked = true;
+        state.bootstrapped_initial_pty = true;
+        state.agents_loaded = true;
+        state.box_status_checked = true;
+        state.preset_sync.loaded = true;
+
+        // 1. Background tick while PermissionUnapproved must NEVER call read_dir probe or emit workspace RPCs.
+        let bg_snap = state.drain_tick_snapshot(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, bg_snap)?;
+        let bg_frames = drain_envelopes_from_stream(&mut hub_stream)?;
+        assert_eq!(
+            probe_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "background ticks must never probe TCC folders"
+        );
+        assert!(
+            !bg_frames.iter().any(|env| matches!(
+                env,
+                Envelope::Req { method, params, .. }
+                    if method == "service.call"
+                        && params.get("service_id").and_then(Value::as_str) == Some("auth")
+                        && matches!(
+                            params.get("action").and_then(Value::as_str),
+                            Some("perm_report" | "workspace_status" | "workspace_refresh")
+                        )
+            )),
+            "background ticks on PermissionUnapproved must not send perm_report or workspace RPCs"
+        );
+
+        // 2. Explicit Cmd+R when probe returns Ok(()) unlocks Documents, reports granted, and dispatches workspace_refresh.
+        {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
+        }
+        let cmdr_snap = state.drain_tick_snapshot(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, cmdr_snap)?;
+        let cmdr_frames = drain_envelopes_from_stream(&mut hub_stream)?;
+        assert_eq!(
+            probe_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "explicit Cmd+R must perform exactly one user-initiated folder probe"
+        );
+        let auth_calls: Vec<(&str, &Map<String, Value>)> = cmdr_frames
+            .iter()
+            .filter_map(|env| match env {
+                Envelope::Req { method, params, .. }
+                    if method == "service.call"
+                        && params.get("service_id").and_then(Value::as_str) == Some("auth") =>
+                {
+                    Some((params.get("action").and_then(Value::as_str)?, params))
+                }
+                _ => None,
+            })
+            .collect();
+        let perm_idx = auth_calls
+            .iter()
+            .position(|(action, params)| {
+                *action == "perm_report"
+                    && params
+                        .get("arguments")
+                        .and_then(|a| a.get("permissions"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|entries| {
+                            entries.iter().any(|e| {
+                                e.get("permission").and_then(Value::as_str)
+                                    == Some("documents_folder")
+                                    && e.get("status").and_then(Value::as_str) == Some("granted")
+                            })
+                        })
+            })
+            .ok_or("expected auth.perm_report(documents_folder=granted) on Cmd+R unlock")?;
+        let refresh_idx = auth_calls
+            .iter()
+            .position(|(action, _)| *action == "workspace_refresh")
+            .ok_or("expected auth.workspace_refresh immediately after Cmd+R unlock")?;
+        assert!(
+            perm_idx < refresh_idx,
+            "auth.perm_report must be dispatched before auth.workspace_refresh"
+        );
+        assert!(
+            rt.lock()
+                .map_err(|_| "lock")?
+                .tcc_gate()
+                .check_path(&docs_repo)
+                .is_allowed(),
+            "local TccScopeGate must be synced to Allowed after granted Cmd+R probe"
+        );
+
+        // 3. Explicit Cmd+R when probe returns EPERM reports denied, latches EpermLatched, and sends 0 workspace_refresh.
+        probe_mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.tcc_gate = TccScopeGate::with_home(Some(fake_home.clone()));
+            guard.apply_auth_permissions_payload(
+                stable_dr_payload.as_object().ok_or("stable payload")?,
+            );
+            guard.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
+        }
+        state.flags.workspace_pending = false;
+        let denied_snap = state.drain_tick_snapshot(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, denied_snap)?;
+        let denied_frames = drain_envelopes_from_stream(&mut hub_stream)?;
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let reported_denied = denied_frames.iter().any(|env| match env {
+            Envelope::Req { method, params, .. }
+                if method == "service.call"
+                    && params.get("service_id").and_then(Value::as_str) == Some("auth")
+                    && params.get("action").and_then(Value::as_str) == Some("perm_report") =>
+            {
+                params
+                    .get("arguments")
+                    .and_then(|a| a.get("permissions"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| {
+                        entries.iter().any(|e| {
+                            e.get("permission").and_then(Value::as_str) == Some("documents_folder")
+                                && e.get("status").and_then(Value::as_str) == Some("denied")
+                        })
+                    })
+            }
+            _ => false,
+        });
+        assert!(reported_denied, "EPERM on Cmd+R must report denied");
+        assert!(
+            !denied_frames.iter().any(|env| matches!(
+                env,
+                Envelope::Req { method, params, .. }
+                    if method == "service.call"
+                        && params.get("action").and_then(Value::as_str) == Some("workspace_refresh")
+            )),
+            "EPERM on Cmd+R must NOT dispatch workspace_refresh"
+        );
+        assert_eq!(
+            rt.lock()
+                .map_err(|_| "lock")?
+                .tcc_gate()
+                .check_path(&docs_repo),
+            TccGateDecision::Paused {
+                folder: TccProtectedFolder::Documents,
+                reason: TccGateBlockReason::EpermLatched,
+            }
+        );
+
+        // 4. Explicit Cmd+R while EpermLatched or DrUnstable must perform 0 additional probes.
+        {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
+        }
+        let latched_snap = state.drain_tick_snapshot(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, latched_snap)?;
+        let _ = drain_envelopes_from_stream(&mut hub_stream)?;
+        assert_eq!(
+            probe_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "Cmd+R while EpermLatched must NOT re-probe"
+        );
+        {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.tcc_gate = TccScopeGate::with_home(Some(fake_home));
+            guard.apply_auth_permissions_payload(
+                unstable_dr_payload.as_object().ok_or("unstable payload")?,
+            );
+            guard.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
+        }
+        let dr_snap = state.drain_tick_snapshot(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, dr_snap)?;
+        let _ = drain_envelopes_from_stream(&mut hub_stream)?;
+        assert_eq!(
+            probe_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "Cmd+R while DrUnstable must NOT probe"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn external_app_and_non_git_empty_states_and_local_ticket_auto_prime(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-572-empty-states-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plain_dir = root.join("plain-parent");
+        let git_repo = root.join("real-repo");
+        let local_tickets_dir = root.join("local-only-proj");
+        std::fs::create_dir_all(&plain_dir)?;
+        std::fs::create_dir_all(git_repo.join(".git"))?;
+        std::fs::create_dir_all(local_tickets_dir.join("tickets"))?;
+        std::fs::write(
+            local_tickets_dir.join("tickets").join("001.md"),
+            "# Local task\n",
+        )?;
+
+        // 1. Non-git directory without local tickets gets actionable empty-state message (not "Press ⌘R").
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(25_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(plain_dir.clone()),
+        )?;
+        let sid = rt.shell().left_rail().active_session_id().to_owned();
+        let plain_str = plain_dir.to_string_lossy().into_owned();
+        let unprimed = json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": true,
+            "tickets": null
+        });
+        rt.apply_workspace_status(sid.clone(), &plain_str, unprimed.as_object());
+        assert_eq!(
+            rt.shell().right_panel().tickets_empty_reason.as_deref(),
+            Some(NON_GIT_NO_TICKETS_MSG)
+        );
+        let empty_cached = json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": false,
+            "updated_unix_ms": 25_000,
+            "tickets": []
+        });
+        rt.apply_workspace_status(sid.clone(), &plain_str, empty_cached.as_object());
+        assert_eq!(
+            rt.shell().right_panel().tickets_empty_reason.as_deref(),
+            Some(NON_GIT_NO_TICKETS_MSG)
+        );
+
+        // 2. Local-ticket non-git directory DOES auto-prime, while plain non-git dir does not.
+        let unprimed_map: Map<String, Value> = serde_json::from_value(unprimed)?;
+        let primed = HashMap::new();
+        let now = Instant::now();
+        assert!(should_auto_prime_workspace(
+            &unprimed_map,
+            &local_tickets_dir,
+            &primed,
+            now
+        ));
+        assert!(!should_auto_prime_workspace(
+            &unprimed_map,
+            &plain_dir,
+            &primed,
+            now
+        ));
+
+        // 3. ExternalApp with no prior valid PTY workspace CWD shows "Select a repo shell to view tickets."
+        //    and skips workspace polling.
+        rt.shell_mut().left_rail_mut().upsert_external_session(
+            "osrs:main",
+            "osrs",
+            "OSRS",
+            "RuneLite",
+            "running",
+        );
+        assert!(rt.shell_mut().left_rail_mut().select_session("osrs:main"));
+        assert!(rt.sync_active_session_scope());
+        assert_eq!(rt.effective_tickets_cwd(), None);
+        assert_eq!(
+            rt.shell().right_panel().tickets_empty_reason.as_deref(),
+            Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG)
+        );
+        rt.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
+        assert!(
+            rt.workspace_refresh.is_none(),
+            "Cmd+R on ExternalApp without a repo CWD must not enqueue workspace_refresh"
+        );
+        assert_eq!(
+            rt.shell().right_panel().tickets_empty_reason.as_deref(),
+            Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG)
+        );
+
+        // 4. Visiting a valid PTY git repo records last_valid_pty_workspace_cwd, so switching back
+        //    to ExternalApp reuses that repo CWD and displays its cached tickets.
+        assert!(rt.shell_mut().left_rail_mut().select_session(&sid));
+        let repo_str = git_repo.to_string_lossy().into_owned();
+        rt.shell_mut().apply_session_cwd(&sid, &repo_str);
+        assert!(rt.sync_active_session_scope());
+        let repo_resp = json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": false,
+            "updated_unix_ms": 26_000,
+            "tickets": [{"number": 572, "title": "Fix tickets UX"}]
+        });
+        rt.apply_workspace_status(sid.clone(), &repo_str, repo_resp.as_object());
+        assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+
+        assert!(rt.shell_mut().left_rail_mut().select_session("osrs:main"));
+        assert!(rt.sync_active_session_scope());
+        assert_eq!(rt.effective_tickets_cwd(), Some(git_repo));
+        assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+        assert_eq!(rt.shell().right_panel().tickets[0].id, "#572");
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

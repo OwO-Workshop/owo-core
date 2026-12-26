@@ -291,6 +291,9 @@ pub fn format_tcc_paused_status(
         TccGateBlockReason::DrUnstable => format!(
             "{label} access paused (unstable code signature). Open ⌘M Health to re-audit & unlock."
         ),
+        TccGateBlockReason::PermissionUnapproved => format!(
+            "{label} access paused. Press ⌘R or open ⌘M Health to unlock {label} Access."
+        ),
         _ => format!("{label} access paused. Open ⌘M Health to unlock {label} Access."),
     }
 }
@@ -978,7 +981,18 @@ pub fn parse_gh_issues_json(
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let Some(num) = obj.get("number").and_then(Value::as_u64) else {
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                obj.get("number")
+                    .and_then(Value::as_u64)
+                    .map(|num| format!("#{num}"))
+            })
+        else {
             continue;
         };
         let title = obj
@@ -1022,6 +1036,13 @@ pub fn parse_gh_issues_json(
         let repo = url
             .as_deref()
             .and_then(extract_repo_from_github_url)
+            .or_else(|| {
+                obj.get("repo")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
             .or_else(|| fallback_repo.map(ToOwned::to_owned))
             .unwrap_or_default();
         let body = obj
@@ -1032,7 +1053,7 @@ pub fn parse_gh_issues_json(
             .unwrap_or("No description provided.")
             .to_owned();
         out.push(TicketEntry {
-            id: format!("#{num}"),
+            id,
             title,
             status,
             repo,
@@ -1455,6 +1476,46 @@ fn parse_local_ticket_file(path: &Path, repo_label: &str) -> Option<TicketEntry>
         labels,
         url: None,
     })
+}
+
+/// Returns `true` when `cwd` (or its enclosing git workspace root) contains a local markdown
+/// ticket source (`docs/agents/issue-tracker.md` or a `tickets/` directory with at least one
+/// `.md` file). Callers MUST ensure `cwd` is cleared by [`TccScopeGate`] first.
+#[must_use]
+pub fn has_local_ticket_source(cwd: &Path) -> bool {
+    if is_placeholder_cwd(cwd) {
+        return false;
+    }
+    let root = resolve_workspace_root(cwd);
+    for base in [cwd, root.as_path()] {
+        if base.join("docs").join("agents").join("issue-tracker.md").is_file() {
+            return true;
+        }
+        let tickets_dir = base.join("tickets");
+        if tickets_dir.is_dir() {
+            if let Ok(rd) = fs::read_dir(&tickets_dir) {
+                let has_md = rd.flatten().any(|e| {
+                    let p = e.path();
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                });
+                if has_md {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `cwd` is inside a git repository or contains local markdown tickets.
+/// Callers MUST ensure `cwd` is cleared by [`TccScopeGate`] before invoking.
+#[must_use]
+pub fn workspace_has_ticket_source(cwd: &Path) -> bool {
+    !is_placeholder_cwd(cwd)
+        && (resolve_git_repo_root(cwd).is_some() || has_local_ticket_source(cwd))
 }
 
 /// Scans `cwd` (and its enclosing git workspace root) for local tickets in
@@ -6137,6 +6198,74 @@ mod daemon_health_tests {
         }
         assert_eq!(product_key_for_service("print"), "print");
         assert_eq!(product_key_for_service("printd"), "print");
+        Ok(())
+    }
+
+    #[test]
+    fn parse_gh_issues_json_preserves_local_ticket_id_and_repo_and_detects_ticket_sources(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let raw = serde_json::json!([
+            {
+                "number": 1,
+                "id": "T-17",
+                "title": "Local markdown ticket",
+                "state": "in_progress",
+                "labels": [{"name": "local"}],
+                "body": "Body preview",
+                "repo": "my-local-repo",
+                "url": null
+            },
+            {
+                "number": 572,
+                "title": "GitHub ticket",
+                "state": "OPEN",
+                "labels": [{"name": "bug"}],
+                "body": "GH body",
+                "url": "https://github.com/OwO-Workshop/owo-core/issues/572"
+            }
+        ])
+        .to_string();
+        let tickets = parse_gh_issues_json(&raw, None)?;
+        assert_eq!(tickets.len(), 2);
+        assert_eq!(tickets[0].id, "T-17");
+        assert_eq!(tickets[0].repo, "my-local-repo");
+        assert_eq!(tickets[0].status, "in_progress");
+        assert_eq!(tickets[0].url, None);
+        assert_eq!(tickets[1].id, "#572");
+        assert_eq!(tickets[1].repo, "OwO-Workshop/owo-core");
+
+        let base = std::env::temp_dir().join(format!(
+            "owo-mux-ticket-source-572-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let plain = base.join("plain");
+        let with_tracker = base.join("with-tracker");
+        let with_tickets_dir = base.join("with-tickets-dir");
+        fs::create_dir_all(&plain)?;
+        fs::create_dir_all(with_tracker.join("docs").join("agents"))?;
+        fs::write(
+            with_tracker
+                .join("docs")
+                .join("agents")
+                .join("issue-tracker.md"),
+            "- [ ] #1 Item\n",
+        )?;
+        fs::create_dir_all(with_tickets_dir.join("tickets"))?;
+        fs::write(with_tickets_dir.join("tickets").join("001.md"), "# Item\n")?;
+
+        assert!(!workspace_has_ticket_source(&plain));
+        assert!(workspace_has_ticket_source(&with_tracker));
+        assert!(workspace_has_ticket_source(&with_tickets_dir));
+        assert!(
+            format_tcc_paused_status(
+                TccProtectedFolder::Documents,
+                TccGateBlockReason::PermissionUnapproved
+            )
+            .contains("⌘R")
+        );
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }
