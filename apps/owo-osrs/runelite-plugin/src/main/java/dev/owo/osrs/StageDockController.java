@@ -110,21 +110,28 @@ public final class StageDockController {
             }
             nextDocked = this.docked;
 
-            // 1. RELEASE_TOP: !dockEnabled || nativeFullscreen || !muxFrontmost || !muxVisible || modalOverlayOpen
-            if (!snap.dockEnabled
-                || snap.nativeFullscreen
-                || !snap.muxFrontmost
-                || !snap.muxVisible
-                || snap.modalOverlayOpen) {
+            // 1. Dock disabled: release alwaysOnTop and restore saved ContainableFrame.Mode.
+            if (!snap.dockEnabled) {
                 if (frame.isAlwaysOnTop()) {
                     frame.setAlwaysOnTop(false);
                 }
-                if (!snap.dockEnabled) {
-                    restoreContainedModeLocked(frame);
-                    nextDocked = false;
+                restoreContainedModeLocked(frame);
+                nextDocked = false;
+            } else if (!snap.selected || (snap.modalOverlayOpen && snap.muxVisible)) {
+                // 2. PARK_BACK: immediately park behind OwO Mux on deselection (even while
+                // muxFrontmost is still false during click handoff) or visible Mux modal overlays.
+                if (frame.isAlwaysOnTop()) {
+                    frame.setAlwaysOnTop(false);
                 }
-            } else if (snap.selected && snap.width > 0 && snap.height > 0) {
-                // 2. DOCK_FRONT(rect)
+                frame.toBack();
+                nextDocked = false;
+            } else if (snap.nativeFullscreen || !snap.muxFrontmost || !snap.muxVisible) {
+                // 3. RELEASE_TOP: let other apps or native fullscreen rise above RuneLite without toBack().
+                if (frame.isAlwaysOnTop()) {
+                    frame.setAlwaysOnTop(false);
+                }
+            } else if (snap.width > 0 && snap.height > 0) {
+                // 4. DOCK_FRONT(rect)
                 if (savedContainedMode == null) {
                     ContainableFrame.Mode currentMode = frame.getContainedInScreen();
                     savedContainedMode = currentMode != null ? currentMode : ContainableFrame.Mode.RESIZING;
@@ -156,13 +163,6 @@ public final class StageDockController {
                 }
                 frame.toFront();
                 nextDocked = true;
-            } else if (!snap.selected) {
-                // 3. PARK_BACK: keeps OSRS rendering at full speed for instant switches & DrawManager captures.
-                if (frame.isAlwaysOnTop()) {
-                    frame.setAlwaysOnTop(false);
-                }
-                frame.toBack();
-                nextDocked = false;
             } else {
                 // Selected with non-positive dimensions: release alwaysOnTop safely without zero-sizing.
                 if (frame.isAlwaysOnTop()) {
