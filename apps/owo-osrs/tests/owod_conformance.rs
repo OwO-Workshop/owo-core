@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use owo_osrsd::capture::{MAX_PNG_BYTES, PNG_MAGIC, synthetic_png};
+use owo_osrsd::capture::{
+    MAX_PNG_BYTES, PNG_MAGIC, synthetic_png, validate_jailed_capture_path,
+};
 use owo_osrsd::daemon::{ReconnectConfig, connect_and_run_with_shutdown};
 use owo_osrsd::launcher::{BRIDGE_PLUGIN_JAR_NAME, LauncherConfig};
 use owo_osrsd::service::{OSRS_TOOL_NAMES, OsrsService};
@@ -575,89 +577,6 @@ where
     Err(format!("timed out waiting for osrs.session predicate; last={last}").into())
 }
 
-/// Mirrors Java `ScreenshotCaptureHandler.validateOutPath` so `FakeBridgeClient` enforces the
-/// exact `<OWO_HOME>/global/captures/` jail contract in integration & Tier 5 tests.
-fn validate_fake_bridge_jailed_out_path(raw_out_path: &str, captures_root: &Path) -> Result<PathBuf, String> {
-    if raw_out_path.trim().is_empty() {
-        return Err("out_path is required".to_owned());
-    }
-    if raw_out_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("out_path must not contain control characters".to_owned());
-    }
-    let raw_path = Path::new(raw_out_path);
-    if !raw_path.is_absolute() {
-        return Err(format!("out_path must be absolute: {raw_out_path}"));
-    }
-    if raw_path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "out_path must not contain '..' traversal: {raw_out_path}"
-        ));
-    }
-    let file_name = raw_path
-        .file_name()
-        .ok_or_else(|| format!("out_path missing filename: {raw_out_path}"))?;
-    if !file_name
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .ends_with(".png")
-    {
-        return Err(format!("out_path must end with .png: {raw_out_path}"));
-    }
-    let root_meta = fs::symlink_metadata(captures_root)
-        .map_err(|err| format!("captures root unavailable: {err}"))?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(format!(
-            "captures root must be a regular non-symlink directory: {}",
-            captures_root.display()
-        ));
-    }
-    let real_root = fs::canonicalize(captures_root)
-        .map_err(|err| format!("failed canonicalizing captures root: {err}"))?;
-    let parent = raw_path
-        .parent()
-        .ok_or_else(|| format!("out_path missing parent: {raw_out_path}"))?;
-    let parent_meta = fs::symlink_metadata(parent)
-        .map_err(|err| format!("out_path parent unavailable: {err}"))?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(format!(
-            "out_path parent must be an existing non-symlink directory: {raw_out_path}"
-        ));
-    }
-    let real_parent = fs::canonicalize(parent)
-        .map_err(|err| format!("failed canonicalizing out_path parent: {err}"))?;
-    if !real_parent.starts_with(&real_root) {
-        return Err(format!(
-            "out_path escapes captures root '{}': {raw_out_path}",
-            real_root.display()
-        ));
-    }
-    let mut cursor = Some(parent);
-    while let Some(dir) = cursor {
-        if let Ok(meta) = fs::symlink_metadata(dir)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!("out_path traverses symlink directory: {}", dir.display()));
-        }
-        if dir == captures_root
-            || fs::canonicalize(dir).is_ok_and(|canon| canon == real_root)
-        {
-            break;
-        }
-        cursor = dir.parent();
-    }
-    if let Ok(target_meta) = fs::symlink_metadata(raw_path)
-        && (target_meta.file_type().is_symlink() || !target_meta.is_file())
-    {
-        return Err(format!(
-            "out_path target must be a regular non-symlink file: {raw_out_path}"
-        ));
-    }
-    Ok(real_parent.join(file_name))
-}
-
 fn write_sync_u32_json(writer: &mut impl Write, val: &Value) -> TestResult {
     let bytes = serde_json::to_vec(val)?;
     let len = u32::try_from(bytes.len())?;
@@ -831,7 +750,7 @@ impl FakeBridgeClient {
                         let id = next_id;
                         next_id += 2;
                         let validated_target =
-                            match validate_fake_bridge_jailed_out_path(out_path, &captures_root) {
+                            match validate_jailed_capture_path(out_path, &captures_root) {
                                 Ok(path) => path,
                                 Err(err) => {
                                     let _ = tx_req.send(json!({

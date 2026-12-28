@@ -273,21 +273,21 @@ impl CaptureCoordinator {
             )));
         }
 
-        let final_path = if let Some(target) = requested_target {
+        let final_path = requested_target
+            .as_deref()
+            .unwrap_or(staged_path.as_path());
+        let mut result = build_capture_result(final_path, &validated, docked, 0)?;
+
+        if let Some(target) = requested_target {
             let staged_for_promote = staged_path.clone();
-            let target_for_promote = target.clone();
             tokio::task::spawn_blocking(move || {
-                promote_staged_png(&staged_for_promote, &target_for_promote, &png_bytes)
+                promote_staged_png(&staged_for_promote, &target, &png_bytes)
             })
             .await
             .map_err(|err| OsrsError::Internal(format!("capture promote task failed: {err}")))??;
-            target
-        } else {
-            staged_path
-        };
+        }
 
-        let render_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let result = build_capture_result(&final_path, &validated, docked, render_ms)?;
+        result.render_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         staged_guard.disarm();
         Ok(result)
     }
@@ -1107,69 +1107,101 @@ pub fn synthetic_png(width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+/// Mirrors Java `ScreenshotCaptureHandler.validateOutPath` so unit and integration test
+/// doubles enforce the exact `<OWO_HOME>/global/captures/` jail contract without drifting.
+#[doc(hidden)]
+pub fn validate_jailed_capture_path(
+    raw_out_path: &str,
+    captures_root: &Path,
+) -> Result<PathBuf, String> {
+    if raw_out_path.trim().is_empty() {
+        return Err("out_path is required".to_owned());
+    }
+    if raw_out_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("out_path must not contain control characters".to_owned());
+    }
+    let raw_path = Path::new(raw_out_path);
+    if !raw_path.is_absolute() {
+        return Err(format!("out_path must be absolute: {raw_out_path}"));
+    }
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "out_path must not contain '..' traversal: {raw_out_path}"
+        ));
+    }
+    let file_name = raw_path
+        .file_name()
+        .ok_or_else(|| format!("out_path missing filename: {raw_out_path}"))?;
+    if !file_name
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".png")
+    {
+        return Err(format!("out_path must end with .png: {raw_out_path}"));
+    }
+    let root_meta = fs::symlink_metadata(captures_root)
+        .map_err(|err| format!("captures root unavailable: {err}"))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!(
+            "captures root must be a regular non-symlink directory: {}",
+            captures_root.display()
+        ));
+    }
+    let real_root = fs::canonicalize(captures_root)
+        .map_err(|err| format!("failed canonicalizing captures root: {err}"))?;
+    let parent = raw_path
+        .parent()
+        .ok_or_else(|| format!("out_path missing parent: {raw_out_path}"))?;
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|err| format!("out_path parent unavailable: {err}"))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(format!(
+            "out_path parent must be an existing non-symlink directory: {raw_out_path}"
+        ));
+    }
+    let real_parent = fs::canonicalize(parent)
+        .map_err(|err| format!("failed canonicalizing out_path parent: {err}"))?;
+    if !real_parent.starts_with(&real_root) {
+        return Err(format!(
+            "out_path escapes captures root '{}': {raw_out_path}",
+            real_root.display()
+        ));
+    }
+    let mut cursor = Some(parent);
+    while let Some(dir) = cursor {
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "out_path traverses symlink directory: {}",
+                dir.display()
+            ));
+        }
+        if dir == captures_root
+            || fs::canonicalize(dir).is_ok_and(|canon| canon == real_root)
+        {
+            break;
+        }
+        cursor = dir.parent();
+    }
+    if let Ok(target_meta) = fs::symlink_metadata(raw_path)
+        && (target_meta.file_type().is_symlink() || !target_meta.is_file())
+    {
+        return Err(format!(
+            "out_path target must be a regular non-symlink file: {raw_out_path}"
+        ));
+    }
+    Ok(real_parent.join(file_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::os::unix::fs::symlink;
-
-    /// Mirrors `ScreenshotCaptureHandler.validateOutPath` (strict `<OWO_HOME>/global/captures/` jail).
-    fn assert_java_captures_jail(raw_out_path: &Path, captures_root: &Path) -> Result<PathBuf, String> {
-        if !raw_out_path.is_absolute() {
-            return Err(format!("out_path must be absolute: {}", raw_out_path.display()));
-        }
-        if raw_out_path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(format!(
-                "out_path must not contain '..' traversal: {}",
-                raw_out_path.display()
-            ));
-        }
-        let is_png = raw_out_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-        if !is_png {
-            return Err(format!("out_path must end with .png: {}", raw_out_path.display()));
-        }
-        let root_meta = fs::symlink_metadata(captures_root)
-            .map_err(|e| format!("captures root unavailable: {e}"))?;
-        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-            return Err("captures root must be a regular non-symlink directory".to_owned());
-        }
-        let real_root = fs::canonicalize(captures_root)
-            .map_err(|e| format!("cannot canonicalize captures root: {e}"))?;
-
-        let parent = raw_out_path
-            .parent()
-            .ok_or_else(|| "out_path missing parent".to_owned())?;
-        let parent_meta = fs::symlink_metadata(parent)
-            .map_err(|e| format!("out_path parent unavailable: {e}"))?;
-        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-            return Err("out_path parent must be an existing non-symlink directory".to_owned());
-        }
-        let real_parent =
-            fs::canonicalize(parent).map_err(|e| format!("cannot canonicalize parent: {e}"))?;
-        if !real_parent.starts_with(&real_root) {
-            return Err(format!(
-                "out_path escapes captures root '{}': {}",
-                real_root.display(),
-                raw_out_path.display()
-            ));
-        }
-        if let Ok(target_meta) = fs::symlink_metadata(raw_out_path)
-            && (target_meta.file_type().is_symlink() || !target_meta.is_file())
-        {
-            return Err("out_path target must be a regular non-symlink file".to_owned());
-        }
-        Ok(real_parent.join(
-            raw_out_path
-                .file_name()
-                .ok_or_else(|| "missing filename".to_owned())?,
-        ))
-    }
 
     enum BridgeReplyPlan {
         WriteValid { width: u32, height: u32 },
@@ -1220,7 +1252,8 @@ mod tests {
                     height: 48,
                 });
 
-            let jail_check = assert_java_captures_jail(staged_path, &self.captures_root);
+            let jail_check =
+                validate_jailed_capture_path(&staged_path.to_string_lossy(), &self.captures_root);
             let req_id = request_id.to_owned();
             let staged = staged_path.to_path_buf();
             let coord = Arc::clone(&self.coordinator);
@@ -1409,7 +1442,9 @@ mod tests {
         assert_eq!(coord.pending_count(), 0);
 
         // Prove the jailed bridge itself rejects an unjailed path directly.
-        assert!(assert_java_captures_jail(&target, &captures_root).is_err());
+        assert!(
+            validate_jailed_capture_path(&target.to_string_lossy(), &captures_root).is_err()
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
