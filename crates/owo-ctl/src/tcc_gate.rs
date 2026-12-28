@@ -14,7 +14,6 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Shared TCC wire helpers, bundle aliases, why-copy, and Fleet Health aggregation.
-/// Declared here so `lib.rs` (owned by a parallel ticket) stays untouched.
 #[path = "permissions.rs"]
 pub mod permissions;
 
