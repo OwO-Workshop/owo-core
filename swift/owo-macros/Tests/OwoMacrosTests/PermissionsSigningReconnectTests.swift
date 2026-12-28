@@ -457,11 +457,12 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             onSnapshotChanged: { spy.recordSnap($0) }
         )
 
-        let dispatcher = MacroDispatcher(clock: clock, sink: StandaloneControlPlaneSink())
-        dispatcher.onRequestPermission = { perm, mode in
+        let host = ClosureMacroDispatcherHostPort()
+        host.requestPermissionHandler = { perm, mode in
             coordinator.requestPermission(permission: perm, mode: mode)
         }
-        dispatcher.permissionsSnapshotProvider = { coordinator.currentSnapshot() }
+        host.permissionsSnapshotHandler = { coordinator.currentSnapshot() }
+        let dispatcher = MacroDispatcher(clock: clock, sink: StandaloneControlPlaneSink(), host: host)
 
         // 1. Accessibility auto -> activates GUI app and calls injectable prompt.
         let axAuto = try dispatcher.handleServiceCall(
@@ -606,14 +607,16 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             gesture: .singleTap,
             action: .clipboardText(text: "hello", autoPaste: true)
         )
+        let host = ClosureMacroDispatcherHostPort()
+        host.trustStatusHandler = { (accessibility: state.isTrusted(), inputMonitoring: true) }
+        host.permissionRequiredHandler = { perm in state.appendRequired(perm) }
         let dispatcher = MacroDispatcher(
             clock: clock,
             baseBindings: [keystrokeBinding, pasteBinding],
             sink: StandaloneControlPlaneSink(),
-            actionExecutor: executor
+            actionExecutor: executor,
+            host: host
         )
-        dispatcher.trustStatusProvider = { (accessibility: state.isTrusted(), inputMonitoring: true) }
-        dispatcher.onPermissionRequired = { perm in state.appendRequired(perm) }
 
         // Fire both actions while Accessibility is denied -> queued + permission prompt triggered.
         _ = try dispatcher.triggerBinding(id: "send-enter")
@@ -670,9 +673,10 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             func snapshot() -> [MacroPermissionId] { lock.lock(); defer { lock.unlock() }; return items }
         }
         let requested = ReqBox()
-        let dispatcher = MacroDispatcher(clock: clock, sink: StandaloneControlPlaneSink())
-        dispatcher.trustStatusProvider = { (accessibility: false, inputMonitoring: true) }
-        dispatcher.onPermissionRequired = { requested.append($0) }
+        let host = ClosureMacroDispatcherHostPort()
+        host.trustStatusHandler = { (accessibility: false, inputMonitoring: true) }
+        host.permissionRequiredHandler = { requested.append($0) }
+        let dispatcher = MacroDispatcher(clock: clock, sink: StandaloneControlPlaneSink(), host: host)
 
         let res = try dispatcher.handleServiceCall(action: "capture_start", arguments: ["timeout_ms": .int(3_000)])
         XCTAssertEqual(res["active"], .bool(true))
@@ -770,9 +774,10 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             func snapshot() -> ([Bool], [String]) { lock.lock(); defer { lock.unlock() }; return (connStates, errors) }
         }
         let control = Control()
-        let bridge = MacroDaemonRuntimeBridge()
+        let hostAdapter = RecordingMacroSessionHostAdapter()
+        let sessionBox = MacroDaemonSessionBox()
         let secondConnected = expectation(description: "recovered cleanly after partial connect error")
-        bridge.onConnectionChanged = { connected in
+        hostAdapter.onConnectionChanged = { connected in
             control.recordConn(connected)
             if connected { secondConnected.fulfill() }
         }
@@ -820,8 +825,9 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 distributedNotificationCenter: NotificationCenter(),
                 appNotificationCenter: NotificationCenter(),
                 wakeNotificationCenter: NotificationCenter(),
-                runtimeBridge: bridge,
+                hostAdapter: hostAdapter,
                 shouldContinue: { control.shouldRun() },
+                onSessionReady: { sessionBox.attach($0) },
                 onError: { ev, _, _ in control.recordErr(ev) }
             )
             XCTAssertEqual(code, 0)
@@ -976,12 +982,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             func shouldRun() -> Bool { lock.lock(); defer { lock.unlock() }; return keepRunning }
         }
         let control = Control()
-        let bridge = MacroDaemonRuntimeBridge()
+        let hostAdapter = RecordingMacroSessionHostAdapter()
+        let sessionBox = MacroDaemonSessionBox()
         let bootedOffline = expectation(description: "booted in standalone")
         bootedOffline.assertForOverFulfill = false
         let wokeConnected = expectation(description: "reconnected quickly after wake + socket appearance")
         wokeConnected.assertForOverFulfill = false
-        bridge.onConnectionChanged = { connected in
+        hostAdapter.onConnectionChanged = { connected in
             if !connected { bootedOffline.fulfill() }
             else { wokeConnected.fulfill() }
         }
@@ -997,8 +1004,9 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 distributedNotificationCenter: NotificationCenter(),
                 appNotificationCenter: NotificationCenter(),
                 wakeNotificationCenter: wakeCenter,
-                runtimeBridge: bridge,
+                hostAdapter: hostAdapter,
                 shouldContinue: { control.shouldRun() },
+                onSessionReady: { sessionBox.attach($0) },
                 onError: { _, _, _ in }
             )
             XCTAssertEqual(code, 0)
@@ -1509,9 +1517,10 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             bindings: [stockLegacy, editedSameId]
         ))
         try v2Data.write(to: vault.macrosFileURL)
+        XCTAssertEqual(Darwin.chmod(vault.macrosFileURL.path, 0o600), 0)
 
-        let loaded = try XCTUnwrap(try vault.loadBindings())
-        XCTAssertEqual(loaded, [editedSameId], "headless loadBindings must strip stock Cmd+O hijack while preserving user-rebound keys")
+        let loaded = try XCTUnwrap(try vault.migrateBindingsIfNeeded())
+        XCTAssertEqual(loaded, [editedSameId], "migrateBindingsIfNeeded must strip stock Cmd+O hijack while preserving user-rebound keys")
     }
 
     // MARK: - 7. Issue #42: AppleEvents Pre-flight, Zero Focus-Steal Accessibility, One-Click Relaunch & auth.perm_report
@@ -1746,12 +1755,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             func value() -> Int { lock.lock(); defer { lock.unlock() }; return count }
         }
         let relaunchFlag = RelaunchFlag()
-        let dispatcher = MacroDispatcher(clock: ManualClock(), sink: StandaloneControlPlaneSink())
+        let host = ClosureMacroDispatcherHostPort()
+        let dispatcher = MacroDispatcher(clock: ManualClock(), sink: StandaloneControlPlaneSink(), host: host)
         XCTAssertEqual(
             try dispatcher.handleServiceCall(action: "relaunch", arguments: [:])["relaunching"],
             .bool(false)
         )
-        dispatcher.onRelaunch = { relaunchFlag.bump() }
+        host.relaunchHandler = { relaunchFlag.bump() }
         let relaunchRes = try dispatcher.handleServiceCall(action: "relaunch", arguments: [:])
         XCTAssertEqual(relaunchRes["relaunching"], .bool(true))
         XCTAssertEqual(relaunchRes["reason"], .string("relaunch_scheduled"))
@@ -2041,7 +2051,10 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             args: ["--doctor"],
             env: env
         )
-        XCTAssertEqual(doctorRc, 0, doctorOut)
+        let doctorPayload = try XCTUnwrap(
+            try JSONDecoder().decode([String: JSONValue].self, from: Data(doctorOut.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
+        )
+        XCTAssertEqual(doctorRc, MacroDaemonRunner.doctorExitCode(report: doctorPayload), doctorOut)
 
         let onceSockPath = runDir.appendingPathComponent("once-owod.sock").path
         let onceListener = try UnixSocketListener.bind(path: onceSockPath)
@@ -2159,14 +2172,15 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             func allErrors() -> [String] { lock.lock(); defer { lock.unlock() }; return errors }
         }
         let control = Control()
-        let bridge = MacroDaemonRuntimeBridge()
+        let hostAdapter = RecordingMacroSessionHostAdapter()
+        let sessionBox = MacroDaemonSessionBox()
         let connectedExp = expectation(description: "connected")
         let enteredIdlePoll = expectation(description: "blocked in poll(-1)")
         enteredIdlePoll.assertForOverFulfill = false
         let releaseServer = DispatchSemaphore(value: 0)
         let serverDone = expectation(description: "server closed socket")
 
-        bridge.onConnectionChanged = { connected in
+        hostAdapter.onConnectionChanged = { connected in
             if connected { connectedExp.fulfill() }
         }
 
@@ -2190,8 +2204,9 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 distributedNotificationCenter: NotificationCenter(),
                 appNotificationCenter: NotificationCenter(),
                 wakeNotificationCenter: NotificationCenter(),
-                runtimeBridge: bridge,
+                hostAdapter: hostAdapter,
                 shouldContinue: { control.shouldRun() },
+                onSessionReady: { sessionBox.attach($0) },
                 onError: { ev, _, _ in control.recordErr(ev) },
                 onPollWait: { timeoutMs in
                     if timeoutMs == -1 { enteredIdlePoll.fulfill() }
@@ -2205,7 +2220,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         // Trigger shutdown + wakePipe + socket EOF simultaneously.
         control.stop()
         releaseServer.signal()
-        bridge.requestWake()
+        sessionBox.requestWake()
 
         wait(for: [serverDone, runnerDone], timeout: 3.0)
         XCTAssertFalse(

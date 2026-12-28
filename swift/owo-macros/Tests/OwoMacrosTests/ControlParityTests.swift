@@ -576,7 +576,8 @@ final class ControlParityTests: XCTestCase {
         try vault.saveBindings([])
         let hidSource = ParitySpyHidSource()
         let executor = ParityCountingExecutor()
-        let bridge = MacroDaemonRuntimeBridge()
+        let hostAdapter = RecordingMacroSessionHostAdapter()
+        let sessionBox = MacroDaemonSessionBox()
         let keepRunning = ParityAtomicFlag(true)
 
         let backend = MacrosStudioControlBackend(
@@ -590,16 +591,16 @@ final class ControlParityTests: XCTestCase {
         )
         let store = MacrosStudioStore(backend: backend)
 
-        bridge.onBindingsChanged = { bindings in
+        hostAdapter.onBindingsChanged = { bindings in
             Task { @MainActor in backend.pushBindings(bindings) }
         }
-        bridge.onPauseChanged = { paused in
+        hostAdapter.onPauseChanged = { paused in
             Task { @MainActor in backend.pushPause(paused) }
         }
-        bridge.onConfigUpdated = { cfg in
+        hostAdapter.onConfigUpdated = { cfg in
             Task { @MainActor in backend.pushConfig(cfg) }
         }
-        bridge.onConnectionChanged = { synced in
+        hostAdapter.onConnectionChanged = { synced in
             Task { @MainActor in backend.pushConnection(isSynced: synced) }
         }
 
@@ -620,15 +621,16 @@ final class ControlParityTests: XCTestCase {
                 guiCapable: true,
                 distributedNotificationCenter: NotificationCenter(),
                 appNotificationCenter: NotificationCenter(),
-                runtimeBridge: bridge,
-                shouldContinue: { keepRunning.get() }
+                hostAdapter: hostAdapter,
+                shouldContinue: { keepRunning.get() },
+                onSessionReady: { sessionBox.attach($0) }
             )
         }
         worker.start()
 
         func shutdownDaemonAndHub() async {
             keepRunning.set(false)
-            bridge.requestWake()
+            sessionBox.requestWake()
             // Terminate isolated owod first so any blocked daemon socket read unblocks immediately.
             if owodProc.isRunning {
                 owodProc.terminate()
@@ -650,7 +652,8 @@ final class ControlParityTests: XCTestCase {
                 hidSource: hidSource,
                 executor: executor,
                 backend: backend,
-                store: store
+                store: store,
+                hostAdapter: hostAdapter
             )
             await shutdownDaemonAndHub()
             return outcome
@@ -670,7 +673,8 @@ final class ControlParityTests: XCTestCase {
         hidSource: ParitySpyHidSource,
         executor: ParityCountingExecutor,
         backend: MacrosStudioControlBackend,
-        store: MacrosStudioStore
+        store: MacrosStudioStore,
+        hostAdapter: RecordingMacroSessionHostAdapter
     ) async throws -> ParityOutcome {
 
         let synced = await waitUntil(timeoutSec: 5.0) {
@@ -683,6 +687,41 @@ final class ControlParityTests: XCTestCase {
             "OWO_HOME": homeDir.path,
             "HOME": homeDir.path,
         ]
+        // macros.status telemetry + macros.panel_open through CLI/MCP against the same isolated owner.
+        let statusReply = try runProcess(executable: owoBin, arguments: ["macros", "status"], environment: cliEnv)
+        XCTAssertEqual(statusReply.exitCode, 0, "cli status failed: \(statusReply.stderr)")
+        XCTAssertTrue(statusReply.stdout.contains("input_queue_drops"), statusReply.stdout)
+        XCTAssertTrue(statusReply.stdout.contains("security_halted"), statusReply.stdout)
+        XCTAssertTrue(statusReply.stdout.contains("action_timeouts"), statusReply.stdout)
+        switch surface {
+        case "cli":
+            let open = try runProcess(
+                executable: owoBin,
+                arguments: ["macros", "panel_open", "--tab", "keypad"],
+                environment: cliEnv
+            )
+            XCTAssertEqual(open.exitCode, 0, "cli panel_open failed: \(open.stderr)")
+        case "mcp":
+            let (isErr, payload) = try callMcpTool(
+                owoBin: owoBin,
+                env: cliEnv,
+                name: "owo_macros_panel_open",
+                arguments: ["tab": "keypad"]
+            )
+            XCTAssertFalse(isErr, "mcp panel_open failed: \(payload)")
+        case "studio":
+            let open = try runProcess(
+                executable: owoBin,
+                arguments: ["macros", "panel_open", "--tab", "keypad"],
+                environment: cliEnv
+            )
+            XCTAssertEqual(open.exitCode, 0, "studio panel_open via owner failed: \(open.stderr)")
+        default:
+            break
+        }
+        if surface != "mcp" {
+            XCTAssertTrue(hostAdapter.openedTabs.contains("keypad"), "[\(surface)] host adapter did not receive panel_open")
+        }
         let parityBinding = MacroBinding(
             id: "parity_b1",
             name: "Parity Enter",

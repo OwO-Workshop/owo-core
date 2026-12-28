@@ -242,7 +242,8 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
         defer { listener.close() }
 
         let hotkey = QoSObservingHotkeySource()
-        let bridge = MacroDaemonRuntimeBridge()
+        let hostAdapter = RecordingMacroSessionHostAdapter()
+        let sessionBox = MacroDaemonSessionBox()
 
         final class Observer: @unchecked Sendable {
             private let lock = NSLock()
@@ -432,8 +433,9 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
                 distributedNotificationCenter: NotificationCenter(),
                 appNotificationCenter: NotificationCenter(),
                 wakeNotificationCenter: NotificationCenter(),
-                runtimeBridge: bridge,
+                hostAdapter: hostAdapter,
                 shouldContinue: { obs.shouldRun() },
+                onSessionReady: { sessionBox.attach($0) },
                 onPollWait: { timeoutMs in obs.recordPoll(timeoutMs) }
             )
             XCTAssertEqual(code, 0)
@@ -462,10 +464,10 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
         // 4. Stop daemon while socket is STILL OPEN and daemon is blocked in poll(-1) -> requestWake() exits immediately!
         let stopStartNs = DispatchTime.now().uptimeNanoseconds
         obs.stop()
-        bridge.requestWake()
+        sessionBox.requestWake()
         wait(for: [runnerDone], timeout: 1.5)
         let stopElapsedMs = (DispatchTime.now().uptimeNanoseconds - stopStartNs) / 1_000_000
-        XCTAssertLessThan(stopElapsedMs, 500, "Shutdown via bridge.requestWake() must wake poll(-1) immediately")
+        XCTAssertLessThan(stopElapsedMs, 500, "Shutdown via session.requestWake() must wake poll(-1) immediately")
 
         closeServerGate.signal()
         wait(for: [serverDone], timeout: 2.0)
@@ -597,8 +599,9 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
             gesture: .singleTap,
             action: .sendKeystroke(key: "return", modifiers: [])
         )
-        let dispatcher = MacroDispatcher(clock: clock, baseBindings: [binding], sink: sink, actionExecutor: executor)
-        dispatcher.trustStatusProvider = { (accessibility: executor.isAllowed(), inputMonitoring: true) }
+        let host = ClosureMacroDispatcherHostPort()
+        host.trustStatusHandler = { (accessibility: executor.isAllowed(), inputMonitoring: true) }
+        let dispatcher = MacroDispatcher(clock: clock, baseBindings: [binding], sink: sink, actionExecutor: executor, host: host)
 
         _ = try dispatcher.triggerBinding(id: "enter-key")
         XCTAssertEqual(dispatcher.pendingPermissionRetryCount, 1)

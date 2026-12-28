@@ -43,7 +43,7 @@ Seeded automatically on first run when `~/.owo/products/macros/macros.json` does
 | Right | `c` | Single tap | `sendKeystroke("return")` (Enter) |
 | Bottom-Left | `f13` | Single tap | `"ticket"` placeholder (`observeOnly`) |
 
-First run seeds only these five device-scoped Wooting UwU bindings (zero global shortcut hijacks). Existing `macros.json` files below schema 3 automatically strip the legacy auto-seeded global `⌘O` `compare-wispr` bindings once while preserving every custom binding.
+First run seeds only these five device-scoped Wooting UwU bindings (zero global shortcut hijacks). Daemon start and `loadOrSeedDefaultBindings()` migrate `macros.json` files below schema 3 once, stripping the legacy auto-seeded global `⌘O` `compare-wispr` bindings while preserving every custom binding. `loadBindings()` is read-only and does not rewrite the file.
 
 ## Menu-Bar UI, Vault & RPC Surface
 

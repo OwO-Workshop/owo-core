@@ -145,162 +145,6 @@ private func withMacrosControlClient<T: Sendable>(
     }.value
 }
 
-/// Thread-safe bridge connecting the background `MacroDaemonRunner` poll loop to an optional UI host
-/// without ever touching `OwoCtlClient` off the daemon thread or calling `MainActor.assumeIsolated`
-/// from background threads.
-public final class MacroDaemonRuntimeBridge: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pendingConfigUpdates: [String: JSONValue] = [:]
-    private var _latestConfig: MacroLKGConfig = .default
-    private var _isSyncedToOwod: Bool = false
-    private var wakeHandler: (@Sendable () -> Void)?
-
-    public var onPauseChanged: (@Sendable (Bool) -> Void)?
-    public var onCaptured: KeybindCaptureController.CaptureHandler?
-    public var onBindingsChanged: (@Sendable ([MacroBinding]) -> Void)?
-    public var onDevicesChanged: (@Sendable ([HidDeviceInfo]) -> Void)?
-    public var onInputObserved: (@Sendable (UnifiedInputEvent) -> Void)?
-    public var onConnectionChanged: (@Sendable (Bool) -> Void)?
-    public var onConfigUpdated: (@Sendable (MacroLKGConfig) -> Void)?
-    public var onPermissionsUpdated: (@Sendable (MacroPermissionsSnapshot) -> Void)?
-
-    public init() {}
-
-    public var latestConfig: MacroLKGConfig {
-        lock.lock()
-        defer { lock.unlock() }
-        return _latestConfig
-    }
-
-    public var isSyncedToOwod: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _isSyncedToOwod
-    }
-
-    /// Applies a local setting change immediately to `dispatcher`, `hidSource`, and `vault` (`0600` LKG),
-    /// and queues `config.set` for the daemon loop to push to `owod` when connected.
-    public func applyLocalSetting(
-        key: String,
-        value: JSONValue,
-        vault: MacroVault?,
-        dispatcher: MacroDispatcher?,
-        hidSource: HidKeypadSource?
-    ) throws -> MacroLKGConfig {
-        lock.lock()
-        let base = _latestConfig
-        lock.unlock()
-
-        let updated = try base.updating(key: key, value: value, markStandaloneDirty: true)
-        if let vault {
-            try vault.saveLKGConfig(updated)
-        }
-        dispatcher?.updateTimingConfig(updated.timingConfig)
-        hidSource?.setSeizeWootingUwU(updated.seizeWootingUwU)
-
-        lock.lock()
-        _latestConfig = updated
-        pendingConfigUpdates[key] = value
-        let cb = onConfigUpdated
-        let wake = wakeHandler
-        lock.unlock()
-        cb?(updated)
-        wake?()
-        return updated
-    }
-
-    /// Wakes the daemon runner's blocking `poll(2)` loop immediately (e.g. on app shutdown).
-    public func requestWake() {
-        lock.lock()
-        let wake = wakeHandler
-        lock.unlock()
-        wake?()
-    }
-
-    func setWakeHandler(_ handler: (@Sendable () -> Void)?) {
-        lock.lock()
-        wakeHandler = handler
-        lock.unlock()
-    }
-
-    func recordConfigFromDaemon(_ config: MacroLKGConfig) {
-        lock.lock()
-        _latestConfig = config
-        let cb = onConfigUpdated
-        lock.unlock()
-        cb?(config)
-    }
-
-    func recordConnectionChanged(_ connected: Bool) {
-        lock.lock()
-        _isSyncedToOwod = connected
-        let cb = onConnectionChanged
-        lock.unlock()
-        cb?(connected)
-    }
-
-    func recordPermissionsFromDaemon(_ snapshot: MacroPermissionsSnapshot) {
-        lock.lock()
-        let cb = onPermissionsUpdated
-        lock.unlock()
-        cb?(snapshot)
-    }
-
-    func drainPendingConfigEntries() -> [ConfigSetEntry] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !pendingConfigUpdates.isEmpty else { return [] }
-        let entries = pendingConfigUpdates.keys.sorted().compactMap { key in
-            pendingConfigUpdates[key].map { ConfigSetEntry(key: key, value: $0) }
-        }
-        pendingConfigUpdates.removeAll()
-        return entries
-    }
-
-    func requeuePendingConfigEntries(_ entries: [ConfigSetEntry]) {
-        lock.lock()
-        for entry in entries where pendingConfigUpdates[entry.key] == nil {
-            pendingConfigUpdates[entry.key] = entry.value
-        }
-        lock.unlock()
-    }
-}
-
-private struct HotkeySourceBox: @unchecked Sendable {
-    let source: GlobalHotkeySource
-    init(_ source: GlobalHotkeySource) { self.source = source }
-}
-
-/// Lock-guarded bounded FIFO bridging background `CGEventTap` / `IOHIDManager` callbacks to the
-/// daemon poll loop so `OwoCtlClient` is never touched from a `CFRunLoop` thread.
-private final class InputEventQueue: @unchecked Sendable {
-    private let lock = NSLock()
-    private let capacity: Int
-    private var buffer: [UnifiedInputEvent] = []
-
-    init(capacity: Int = 1024) {
-        self.capacity = capacity
-    }
-
-    func push(_ event: UnifiedInputEvent) {
-        lock.lock()
-        if buffer.count >= capacity {
-            buffer.removeFirst()
-        }
-        buffer.append(event)
-        lock.unlock()
-    }
-
-    func drain() -> [UnifiedInputEvent] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !buffer.isEmpty else { return [] }
-        let items = buffer
-        buffer.removeAll(keepingCapacity: true)
-        return items
-    }
-}
-
 /// Runs `GlobalHotkeySource` and optional `HidKeypadSource` independently on a dedicated `Thread`
 /// with an active `CFRunLoop`. Stays alive even when permissions start denied and live auto-rearms
 /// via `rearmNow()`, `com.apple.accessibility.api`, `didBecomeActive`, and a `1 s` unarmed timer
@@ -833,57 +677,16 @@ public enum MacroDaemonRunner {
         return report
     }
 
+    /// Maps a doctor report onto a process exit code: `0` only when `ok` is true.
+    public static func doctorExitCode(report: [String: JSONValue]) -> Int32 {
+        report["ok"]?.boolValue == true ? 0 : 1
+    }
+
     private struct ConnectedSession {
         let client: OwoCtlClient<UnixSocketStream>
         let hello: HelloResult
         let reg: RegisterResult
         let watchSnapshot: [StateEntry]
-    }
-
-    private final class PendingPermissionsPublish: @unchecked Sendable {
-        private let lock = NSLock()
-        private var pending: MacroPermissionsSnapshot?
-
-        func set(_ snapshot: MacroPermissionsSnapshot) {
-            lock.lock()
-            pending = snapshot
-            lock.unlock()
-        }
-
-        func setIfEmpty(_ snapshot: MacroPermissionsSnapshot) {
-            lock.lock()
-            if pending == nil {
-                pending = snapshot
-            }
-            lock.unlock()
-        }
-
-        func take() -> MacroPermissionsSnapshot? {
-            lock.lock()
-            defer { lock.unlock() }
-            let snap = pending
-            pending = nil
-            return snap
-        }
-    }
-
-    private final class ReconnectWakeFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var triggered = false
-
-        func mark() {
-            lock.lock()
-            triggered = true
-            lock.unlock()
-        }
-
-        func consume() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            let was = triggered
-            triggered = false
-            return was
-        }
     }
 
     private static func publishPause(_ paused: Bool, to client: OwoCtlClient<UnixSocketStream>) throws {
@@ -1014,7 +817,7 @@ public enum MacroDaemonRunner {
         authPermLatch: AuthPermReportLatch,
         initialLKG: MacroLKGConfig,
         syncConfig: Bool,
-        runtimeBridge: MacroDaemonRuntimeBridge?,
+        daemonSession: MacroDaemonSession?,
         logError: ErrorLogger
     ) throws -> ConnectedSession {
         let session = try connectAndRegister(
@@ -1065,11 +868,11 @@ public enum MacroDaemonRunner {
                     hidSource: hidSource,
                     logError: logError
                 )
-                runtimeBridge?.recordConfigFromDaemon(synced)
+                daemonSession?.recordConfigFromDaemon(synced)
             } else {
                 let hinted = applyHelloThemeHint(session.hello.snapshot.themePreset, to: initialLKG)
                 if hinted != initialLKG {
-                    runtimeBridge?.recordConfigFromDaemon(hinted)
+                    daemonSession?.recordConfigFromDaemon(hinted)
                 }
             }
             return session
@@ -1215,9 +1018,12 @@ public enum MacroDaemonRunner {
         onPanelOpenTab: MacroDispatcher.PanelOpenTabHook? = nil,
         onPanelClose: MacroDispatcher.PanelHook? = nil,
         onRelaunch: MacroDispatcher.RelaunchHandler? = nil,
-        runtimeBridge: MacroDaemonRuntimeBridge? = nil,
+        session: MacroDaemonSession? = nil,
+        hostAdapter: MacroSessionHostAdapter? = nil,
+        clock: MacroClock = UptimeClock(),
         shouldContinue: (@Sendable () -> Bool)? = nil,
         onDispatcherReady: (@Sendable (MacroDispatcher) -> Void)? = nil,
+        onSessionReady: (@Sendable (MacroDaemonSession) -> Void)? = nil,
         onError: ErrorLogger? = nil,
         onPollWait: (@Sendable (Int32) -> Void)? = nil
     ) -> Int32 {
@@ -1239,7 +1045,7 @@ public enum MacroDaemonRunner {
                 if seedWootingDefaultsIfMissing {
                     initialBindings = try vault.loadOrSeedDefaultBindings()
                 } else {
-                    initialBindings = try vault.loadBindings() ?? baseBindings
+                    initialBindings = try vault.migrateBindingsIfNeeded() ?? baseBindings
                 }
             } else {
                 initialLKG = .default
@@ -1261,7 +1067,6 @@ public enum MacroDaemonRunner {
             return 1
         }
 
-        let clock = UptimeClock()
         let wakePipe: WakePipe
         do {
             wakePipe = try WakePipe()
@@ -1270,8 +1075,6 @@ public enum MacroDaemonRunner {
             return 1
         }
         defer { wakePipe.close() }
-        runtimeBridge?.setWakeHandler { wakePipe.signal() }
-        defer { runtimeBridge?.setWakeHandler(nil) }
 
         let procWatcher: KqueueProcessWatcher
         do {
@@ -1308,6 +1111,30 @@ public enum MacroDaemonRunner {
 
         let switchableSink = SwitchableControlPlaneSink(initial: StandaloneControlPlaneSink())
         let gestureEngine = GestureEngine(config: initialLKG.timingConfig)
+        let adapter = hostAdapter ?? HeadlessMacroSessionHostAdapter()
+        let hotkeyHandle = HotkeySourceHandle(hotkeySource)
+        let hostPort = ClosureMacroDispatcherHostPort()
+        hostPort.openPanelHandler = { tab in
+            if let onPanelOpenTab { return onPanelOpenTab(tab) }
+            if tab == nil, let onPanelOpen { return onPanelOpen() }
+            return adapter.openPanel(tab: tab)
+        }
+        hostPort.closePanelHandler = {
+            if let onPanelClose { return onPanelClose() }
+            return adapter.closePanel()
+        }
+        hostPort.relaunchHandler = {
+            if let onRelaunch { return onRelaunch() }
+            return adapter.relaunch()
+        }
+        hostPort.devicesHandler = { hidSource?.connectedDevices() ?? [] }
+        hostPort.trustStatusHandler = {
+            (
+                accessibility: hotkeyHandle.source.isAccessibilityTrusted(),
+                inputMonitoring: hidSource?.isInputMonitoringTrusted() ?? hotkeyHandle.source.isInputMonitoringTrusted()
+            )
+        }
+        let pendingPermissions = MacroPendingPermissionsPublish()
         let dispatcher = MacroDispatcher(
             clock: clock,
             gestureEngine: gestureEngine,
@@ -1316,20 +1143,24 @@ public enum MacroDaemonRunner {
             sink: switchableSink,
             actionExecutor: actionExecutor,
             vault: vault,
-            onCaptured: runtimeBridge?.onCaptured,
-            onPanelOpen: onPanelOpen,
-            onPanelClose: onPanelClose,
+            host: hostPort,
+            onCaptured: { trigger in adapter.publishCaptured(trigger) },
             onDispatchError: { binding, error in
                 logError("dispatch_error", error, ["binding_id": .string(binding.id)])
             }
         )
-        dispatcher.onPanelOpenTab = onPanelOpenTab
-        dispatcher.onRelaunch = onRelaunch
-        dispatcher.onDeadlineChanged = { wakePipe.signal() }
-        defer { dispatcher.onDeadlineChanged = nil }
+        let daemonSession = session ?? MacroDaemonSession(
+            clock: clock,
+            dispatcher: dispatcher,
+            hostAdapter: adapter,
+            hostPort: hostPort,
+            vault: vault,
+            actionExecutor: actionExecutor,
+            initialConfig: initialLKG
+        )
+        daemonSession.attachDeadlineWake { wakePipe.signal() }
+        defer { daemonSession.setWakeHandler(nil) }
 
-        let hotkeyBox = HotkeySourceBox(hotkeySource)
-        let pendingPermissions = PendingPermissionsPublish()
         let permissionCoordinator = MacroPermissionCoordinator(
             hotkeySource: hotkeySource,
             hidSource: hidSource,
@@ -1344,38 +1175,29 @@ public enum MacroDaemonRunner {
             onSnapshotChanged: { snapshot in
                 pendingPermissions.set(snapshot)
                 wakePipe.signal()
-                runtimeBridge?.recordPermissionsFromDaemon(snapshot)
+                daemonSession.recordPermissionsFromDaemon(snapshot)
             }
         )
-
-        dispatcher.devicesProvider = { [hidSource] in
-            hidSource?.connectedDevices() ?? []
-        }
-        dispatcher.trustStatusProvider = { [hotkeyBox, hidSource] in
-            (
-                accessibility: hotkeyBox.source.isAccessibilityTrusted(),
-                inputMonitoring: hidSource?.isInputMonitoringTrusted() ?? hotkeyBox.source.isInputMonitoringTrusted()
-            )
-        }
-        dispatcher.permissionsSnapshotProvider = {
-            permissionCoordinator.currentSnapshot()
-        }
-        dispatcher.onRequestPermission = { permission, mode in
+        hostPort.permissionsSnapshotHandler = { permissionCoordinator.currentSnapshot() }
+        hostPort.requestPermissionHandler = { permission, mode in
             permissionCoordinator.requestPermission(permission: permission, mode: mode)
         }
-        dispatcher.onPermissionRequired = { permission in
+        hostPort.permissionRequiredHandler = { permission in
             _ = permissionCoordinator.handleActionTimeMissingPermission(permission)
         }
-        dispatcher.onBindingsChanged = { [hotkeyBox, weak dispatcher, runtimeBridge] updated in
+        hostPort.bindingsChangedHandler = { [weak dispatcher, hotkeyHandle] updated in
             if let shortcuts = dispatcher?.globalSwallowedShortcuts() {
-                hotkeyBox.source.updateSwallowedShortcuts(shortcuts)
+                hotkeyHandle.source.updateSwallowedShortcuts(shortcuts)
             }
             _ = permissionCoordinator.refreshAndNotifyIfChanged()
-            runtimeBridge?.onBindingsChanged?(updated)
+            daemonSession.hostAdapter.publishBindings(updated)
+        }
+        hostPort.repostFailureHandler = { error, key in
+            logError("repost_failed", error, ["key": .string(key)])
         }
         hotkeySource.updateSwallowedShortcuts(dispatcher.globalSwallowedShortcuts())
         hidSource?.setSeizeWootingUwU(initialLKG.seizeWootingUwU)
-        runtimeBridge?.recordConfigFromDaemon(initialLKG)
+        daemonSession.recordConfigFromDaemon(initialLKG)
         let initialPermissions = permissionCoordinator.refreshAndNotifyIfChanged(force: true)
         _ = pendingPermissions.take()
 
@@ -1385,11 +1207,12 @@ public enum MacroDaemonRunner {
             authServiceOnline = false
             authPermLatch.reset()
             switchableSink.replace(with: StandaloneControlPlaneSink())
-            runtimeBridge?.recordConnectionChanged(false)
+            daemonSession.recordConnectionChanged(false)
             if let error {
                 if let delayMs = reconnectMachine.onError(error) {
                     nextReconnectAtMs = clock.nowMs() &+ delayMs
                 } else {
+                    daemonSession.recordSecurityHalted(true)
                     logError("reconnect_security_halted", error, [:])
                 }
             } else {
@@ -1401,7 +1224,7 @@ public enum MacroDaemonRunner {
         // Attempt initial connection to `owod.sock` (transactional: never leaves half-open `activeClient`).
         do {
             reconnectMachine.onConnectStart()
-            let session = try establishConnectedSession(
+            let connected = try establishConnectedSession(
                 socketPath: socketPath,
                 dispatcher: dispatcher,
                 permissionsSnapshot: initialPermissions,
@@ -1415,29 +1238,29 @@ public enum MacroDaemonRunner {
                 authPermLatch: authPermLatch,
                 initialLKG: initialLKG,
                 syncConfig: syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty,
-                runtimeBridge: runtimeBridge,
+                daemonSession: daemonSession,
                 logError: logError
             )
             reconnectMachine.onHandshakeComplete()
-            activeClient = session.client
-            switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
-            runtimeBridge?.recordConnectionChanged(true)
+            activeClient = connected.client
+            switchableSink.replace(with: OwoCtlControlPlaneSink(client: connected.client))
+            daemonSession.recordConnectionChanged(true)
 
             if once {
                 printJSON([
                     "ok": .bool(true),
-                    "registered": .bool(session.reg.registered),
-                    "service_id": .string(session.reg.serviceId),
-                    "registry_rev": .int(Int64(clamping: session.reg.registryRev)),
+                    "registered": .bool(connected.reg.registered),
+                    "service_id": .string(connected.reg.serviceId),
+                    "registry_rev": .int(Int64(clamping: connected.reg.registryRev)),
                 ])
-                session.client.close()
+                connected.client.close()
                 activeClient = nil
                 return 0
             }
         } catch let err as OwoCtlError {
             if !once && standaloneFallback && !isSecurityError(err) {
                 startedInStandalone = true
-                runtimeBridge?.recordConnectionChanged(false)
+                daemonSession.recordConnectionChanged(false)
                 logError("standalone_fallback", err, [:])
                 let delayMs = reconnectMachine.onError(err) ?? 0
                 nextReconnectAtMs = clock.nowMs() &+ delayMs
@@ -1462,7 +1285,7 @@ public enum MacroDaemonRunner {
             activeClient?.close()
         }
 
-        let inputQueue = InputEventQueue()
+        let inputQueue = MacroInputEventQueue()
         let inputLoop = DaemonInputLoop(
             hotkeySource: hotkeySource,
             hidSource: hidSource,
@@ -1474,7 +1297,7 @@ public enum MacroDaemonRunner {
                 wakePipe.signal()
             },
             onDevicesChanged: { devices in
-                runtimeBridge?.onDevicesChanged?(devices)
+                daemonSession.hostAdapter.publishDevices(devices)
             },
             onArmingStateChanged: { [weak dispatcher] hotkeyArmed, _, hidRequiresRestart in
                 permissionCoordinator.updateHidRequiresRestart(hidRequiresRestart)
@@ -1494,10 +1317,10 @@ public enum MacroDaemonRunner {
         inputLoop.start()
         defer { inputLoop.stop() }
         if let hidSource {
-            runtimeBridge?.onDevicesChanged?(hidSource.connectedDevices())
+            daemonSession.hostAdapter.publishDevices(hidSource.connectedDevices())
         }
 
-        let reconnectWakeFlag = ReconnectWakeFlag()
+        let reconnectWakeFlag = MacroReconnectWakeFlag()
         let dirWatcher = SocketDirectoryWatcher(
             socketPath: socketPath,
             queueLabel: "dev.owo.macros.socket-dir-watcher"
@@ -1523,14 +1346,22 @@ public enum MacroDaemonRunner {
         }
 
         onDispatcherReady?(dispatcher)
+        onSessionReady?(daemonSession)
 
         while true {
             // Drain before inspecting shutdown/queues/flags/deadlines so concurrent producers cannot lose a wakeup.
             wakePipe.drain()
             guard shouldContinue?() ?? true else { break }
 
-            for inputEvent in inputQueue.drain() {
-                runtimeBridge?.onInputObserved?(inputEvent)
+            let drained = inputQueue.drain()
+            let drops = inputQueue.dropCount
+            if drops > daemonSession.inputQueueDropCount {
+                for _ in daemonSession.inputQueueDropCount..<drops {
+                    daemonSession.recordInputQueueDrop()
+                }
+            }
+            for inputEvent in drained {
+                daemonSession.hostAdapter.publishInput(inputEvent)
                 do {
                     if inputEvent.source == .hidKeypad {
                         _ = try dispatcher.handleHidKeypadEvent(inputEvent)
@@ -1549,18 +1380,18 @@ public enum MacroDaemonRunner {
             }
 
             // Flush any queued UI settings changes to `owod` on the daemon loop thread.
-            if let client = activeClient, let bridge = runtimeBridge {
-                let entries = bridge.drainPendingConfigEntries()
+            if let client = activeClient {
+                let entries = daemonSession.drainPendingConfigEntries()
                 if !entries.isEmpty {
                     do {
                         _ = try client.setConfig(ConfigSetParams(entries: entries, clientId: client.clientId))
-                        let cleaned = bridge.latestConfig.clearingStandaloneDirtyKeys()
+                        let cleaned = daemonSession.latestConfig.clearingStandaloneDirtyKeys()
                         if let vault {
                             try? vault.saveLKGConfig(cleaned)
                         }
-                        bridge.recordConfigFromDaemon(cleaned)
+                        daemonSession.recordConfigFromDaemon(cleaned)
                     } catch {
-                        bridge.requeuePendingConfigEntries(entries)
+                        daemonSession.requeuePendingConfigEntries(entries)
                         logError("config_push_error", error, [:])
                     }
                 }
@@ -1601,7 +1432,7 @@ public enum MacroDaemonRunner {
                     do {
                         let permSnapshot = permissionCoordinator.refreshAndNotifyIfChanged()
                         _ = pendingPermissions.take()
-                        let session = try establishConnectedSession(
+                        let connected = try establishConnectedSession(
                             socketPath: socketPath,
                             dispatcher: dispatcher,
                             permissionsSnapshot: permSnapshot,
@@ -1613,20 +1444,21 @@ public enum MacroDaemonRunner {
                             cachedState: &cachedState,
                             authServiceOnline: &authServiceOnline,
                             authPermLatch: authPermLatch,
-                            initialLKG: runtimeBridge?.latestConfig ?? initialLKG,
+                            initialLKG: daemonSession.latestConfig,
                             syncConfig: true,
-                            runtimeBridge: runtimeBridge,
+                            daemonSession: daemonSession,
                             logError: logError
                         )
                         reconnectMachine.onHandshakeComplete()
-                        activeClient = session.client
-                        switchableSink.replace(with: OwoCtlControlPlaneSink(client: session.client))
-                        runtimeBridge?.recordConnectionChanged(true)
+                        activeClient = connected.client
+                        switchableSink.replace(with: OwoCtlControlPlaneSink(client: connected.client))
+                        daemonSession.recordConnectionChanged(true)
                         continue
                     } catch let err as OwoCtlError {
                         if let delayMs = reconnectMachine.onError(err) {
                             nextReconnectAtMs = clock.nowMs() &+ delayMs
                         } else {
+                            daemonSession.recordSecurityHalted(true)
                             logError("reconnect_security_halted", err, [:])
                         }
                     } catch {
@@ -1698,94 +1530,15 @@ public enum MacroDaemonRunner {
                     return 0
                 }
 
-            case .control(.notify("event.emit", _, _, let params)):
-                let ev: EventEmitParams
+            case .control(.notify(let method, _, _, let params))
+                where method == "event.emit" || method == themeChangedTopic || method == configChangedTopic:
                 do {
-                    ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
-                } catch {
-                    logError("event_emit_error", error, [:])
-                    continue
-                }
-                if ev.topic == HwInputKeyParser.topicName {
-                    do {
-                        _ = try dispatcher.handleHwInputKeyEvent(ev)
-                    } catch {
-                        logError("hw_input_error", error, [:])
-                    }
-                } else if ev.topic == themeChangedTopic {
-                    let base = runtimeBridge?.latestConfig ?? initialLKG
-                    let patched = applyThemeChangedPayload(ev.payload, baseConfig: base)
-                    if patched != base {
-                        runtimeBridge?.recordConfigFromDaemon(patched)
-                        if let vault {
-                            try? vault.saveLKGConfig(patched)
-                        }
-                    } else if let synced = try? syncConfigWithOwod(
+                    try handleNormalizedNotification(
+                        method: method,
+                        params: params,
                         client: client,
-                        vault: vault,
                         dispatcher: dispatcher,
-                        hidSource: hidSource,
-                        logError: logError
-                    ) {
-                        runtimeBridge?.recordConfigFromDaemon(synced)
-                    }
-                } else if ev.topic == configChangedTopic {
-                    let changedKeys = ev.payload["changed_keys"]?.arrayValue?.compactMap { $0.stringValue } ?? []
-                    do {
-                        try handleConfigChanged(
-                            originClientId: ev.payload["origin_client_id"]?.stringValue,
-                            changedKeys: changedKeys,
-                            client: client,
-                            vault: vault,
-                            dispatcher: dispatcher,
-                            hidSource: hidSource,
-                            layerManager: layerManager,
-                            defaultLayersById: defaultLayersById,
-                            discoveredLayerIds: &discoveredLayerIds,
-                            cachedState: cachedState,
-                            authServiceOnline: &authServiceOnline,
-                            authPermLatch: authPermLatch,
-                            permissionCoordinator: permissionCoordinator,
-                            runtimeBridge: runtimeBridge,
-                            logError: logError
-                        )
-                    } catch {
-                        logError("transport_closed", error, [:])
-                        if reconnectOnDisconnect || startedInStandalone {
-                            demoteToStandalone(closing: client, error: error as? OwoCtlError)
-                            continue
-                        }
-                        return 0
-                    }
-                }
-
-            case .control(.notify(themeChangedTopic, _, _, let params)):
-                let base = runtimeBridge?.latestConfig ?? initialLKG
-                let patched = applyThemeChangedPayload(params, baseConfig: base)
-                if patched != base {
-                    runtimeBridge?.recordConfigFromDaemon(patched)
-                    if let vault {
-                        try? vault.saveLKGConfig(patched)
-                    }
-                } else if let synced = try? syncConfigWithOwod(
-                    client: client,
-                    vault: vault,
-                    dispatcher: dispatcher,
-                    hidSource: hidSource,
-                    logError: logError
-                ) {
-                    runtimeBridge?.recordConfigFromDaemon(synced)
-                }
-
-            case .control(.notify(configChangedTopic, _, _, let params)):
-                let changedKeys = params["changed_keys"]?.arrayValue?.compactMap { $0.stringValue } ?? []
-                do {
-                    try handleConfigChanged(
-                        originClientId: params["origin_client_id"]?.stringValue,
-                        changedKeys: changedKeys,
-                        client: client,
                         vault: vault,
-                        dispatcher: dispatcher,
                         hidSource: hidSource,
                         layerManager: layerManager,
                         defaultLayersById: defaultLayersById,
@@ -1794,7 +1547,7 @@ public enum MacroDaemonRunner {
                         authServiceOnline: &authServiceOnline,
                         authPermLatch: authPermLatch,
                         permissionCoordinator: permissionCoordinator,
-                        runtimeBridge: runtimeBridge,
+                        session: daemonSession,
                         logError: logError
                     )
                 } catch {
@@ -1857,7 +1610,7 @@ public enum MacroDaemonRunner {
                 let callResult: Result<(action: String, payload: [String: JSONValue]), Error>
                 do {
                     let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
-                    let payload = try dispatcher.handleServiceCall(
+                    let payload = try daemonSession.handleServiceCall(
                         action: call.action,
                         arguments: call.arguments,
                         callStack: call.callStack
@@ -1872,7 +1625,7 @@ public enum MacroDaemonRunner {
                     case .success(let ok):
                         if ok.action == "set_paused" {
                             let paused = dispatcher.isPaused
-                            runtimeBridge?.onPauseChanged?(paused)
+                            daemonSession.hostAdapter.publishPause(paused)
                             try publishPause(paused, to: client)
                         } else if ok.action == "request_permission" {
                             if let updatedPerms = pendingPermissions.take() {
@@ -1919,6 +1672,85 @@ public enum MacroDaemonRunner {
         "\(serviceId)\0\(key)"
     }
 
+    private static func handleNormalizedNotification<Transport: OwoCtlTransport>(
+        method: String,
+        params: [String: JSONValue],
+        client: OwoCtlClient<Transport>,
+        dispatcher: MacroDispatcher,
+        vault: MacroVault?,
+        hidSource: HidKeypadSource?,
+        layerManager: MacroLayerManager,
+        defaultLayersById: [String: RegisteredMacroLayer],
+        discoveredLayerIds: inout Set<String>,
+        cachedState: [String: StateEntry],
+        authServiceOnline: inout Bool,
+        authPermLatch: AuthPermReportLatch,
+        permissionCoordinator: MacroPermissionCoordinator,
+        session: MacroDaemonSession,
+        logError: ErrorLogger
+    ) throws {
+        let topic: String
+        let payload: [String: JSONValue]
+        var hwEvent: EventEmitParams?
+        if method == "event.emit" {
+            let ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
+            topic = ev.topic
+            payload = ev.payload
+            hwEvent = ev
+        } else {
+            topic = method
+            payload = params
+        }
+
+        if topic == HwInputKeyParser.topicName, let hwEvent {
+            do {
+                _ = try dispatcher.handleHwInputKeyEvent(hwEvent)
+            } catch {
+                logError("hw_input_error", error, [:])
+            }
+            return
+        }
+        if topic == themeChangedTopic {
+            let base = session.latestConfig
+            let patched = applyThemeChangedPayload(payload, baseConfig: base)
+            if patched != base {
+                session.recordConfigFromDaemon(patched)
+                if let vault {
+                    try? vault.saveLKGConfig(patched)
+                }
+            } else if let synced = try? syncConfigWithOwod(
+                client: client,
+                vault: vault,
+                dispatcher: dispatcher,
+                hidSource: hidSource,
+                logError: logError
+            ) {
+                session.recordConfigFromDaemon(synced)
+            }
+            return
+        }
+        if topic == configChangedTopic {
+            let changedKeys = payload["changed_keys"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+            try handleConfigChanged(
+                originClientId: payload["origin_client_id"]?.stringValue,
+                changedKeys: changedKeys,
+                client: client,
+                vault: vault,
+                dispatcher: dispatcher,
+                hidSource: hidSource,
+                layerManager: layerManager,
+                defaultLayersById: defaultLayersById,
+                discoveredLayerIds: &discoveredLayerIds,
+                cachedState: cachedState,
+                authServiceOnline: &authServiceOnline,
+                authPermLatch: authPermLatch,
+                permissionCoordinator: permissionCoordinator,
+                session: session,
+                logError: logError
+            )
+        }
+    }
+
     private static func handleConfigChanged<Transport: OwoCtlTransport>(
         originClientId: String?,
         changedKeys: [String],
@@ -1933,7 +1765,7 @@ public enum MacroDaemonRunner {
         authServiceOnline: inout Bool,
         authPermLatch: AuthPermReportLatch,
         permissionCoordinator: MacroPermissionCoordinator,
-        runtimeBridge: MacroDaemonRuntimeBridge?,
+        session: MacroDaemonSession?,
         logError: ErrorLogger
     ) throws {
         if let originClientId, let mine = client.clientId, originClientId == mine {
@@ -1976,7 +1808,7 @@ public enum MacroDaemonRunner {
                 hidSource: hidSource,
                 logError: logError
             )
-            runtimeBridge?.recordConfigFromDaemon(synced)
+            session?.recordConfigFromDaemon(synced)
         }
     }
 
