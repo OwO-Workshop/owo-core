@@ -515,7 +515,6 @@ struct FakeLiveProcess {
     notify: tokio::sync::Notify,
     ignore_term: bool,
     exit_on_close: bool,
-    close_requested: std::sync::atomic::AtomicBool,
 }
 
 /// How a [`FakeProcessRunner`] child reacts to close escalation.
@@ -580,8 +579,6 @@ impl FakeLiveProcess {
     }
 
     fn request_close(&self) {
-        self.close_requested
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         if self.exit_on_close {
             self.mark_exited();
         }
@@ -657,18 +654,9 @@ impl ProcessRunner for FakeProcessRunner {
             notify: tokio::sync::Notify::new(),
             ignore_term: matches!(guard.behavior, FakeStopBehavior::SigKill),
             exit_on_close: matches!(guard.behavior, FakeStopBehavior::Graceful),
-            close_requested: std::sync::atomic::AtomicBool::new(false),
         });
         guard.live = Some(Arc::clone(&live));
         Ok(Box::new(FakeManagedProcess { live }))
-    }
-}
-
-#[cfg(test)]
-impl FakeProcessRunner {
-    /// Marks the live child exited so an in-flight close wait observes a graceful exit.
-    pub fn exit_live_child_gracefully(&self) {
-        self.complete_live_child();
     }
 }
 
