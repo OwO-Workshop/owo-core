@@ -213,16 +213,31 @@ final class MockWindowBackend: FrameWindowBackend, @unchecked Sendable {
         try lock.withLock {
             if let err = _injectedError { throw err }
             _windowLookupCount += 1
-            return _windows[windowID]
+            guard let win = _windows[windowID] else { return nil }
+            return projectFocusLocked(win)
         }
     }
 
     func focusedWindow() throws -> WindowInfo? {
         try lock.withLock {
             if let err = _injectedError { throw err }
-            guard let fid = _focusedWindowId else { return nil }
-            return _windows[fid]
+            guard let fid = _focusedWindowId, let win = _windows[fid] else { return nil }
+            return projectFocusLocked(win)
         }
+    }
+
+    private func projectFocusLocked(_ win: WindowInfo) -> WindowInfo {
+        WindowInfo(
+            windowId: win.windowId,
+            pid: win.pid,
+            app: win.app,
+            title: win.title,
+            bounds: win.bounds,
+            screenId: win.screenId,
+            focused: win.windowId == _focusedWindowId,
+            minSize: win.minSize,
+            resizable: win.resizable
+        )
     }
 
     func focusWindow(windowID: UInt32?, app: String?) throws -> WindowInfo {

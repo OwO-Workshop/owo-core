@@ -227,7 +227,7 @@ final class WindowAndInputSeamTests: XCTestCase {
         XCTAssertEqual(windowBackend.focusCount, 1)
         XCTAssertEqual(windowBackend.windowsCallCount, 0)
 
-        // Focus by app succeeds with inputBackend == nil.
+        // Focus by app succeeds with inputBackend == nil, and single-focus invariant holds across windows.
         let byApp = try controller.handleServiceCall(
             action: "window_focus",
             arguments: ["app": .string("Safari")]
@@ -235,6 +235,8 @@ final class WindowAndInputSeamTests: XCTestCase {
         XCTAssertEqual(byApp["window_id"], .uint(205))
         XCTAssertEqual(byApp["app"], .string("Safari"))
         XCTAssertEqual(windowBackend.focusCount, 2)
+        XCTAssertEqual(try windowBackend.window(windowID: 205)?.focused, true)
+        XCTAssertEqual(try windowBackend.window(windowID: 101)?.focused, false)
 
         // CGEvent input still requires inputBackend != nil.
         XCTAssertThrowsError(try controller.handleServiceCall(
