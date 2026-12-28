@@ -18,6 +18,11 @@ echo "==> [2/6] cargo clippy --locked --all-targets -- -D warnings"
 cargo clippy --locked --all-targets -- -D warnings
 
 echo "==> [3/6] RuneLite plugin Java 11 tests & JAR build"
+# Linux compileTestJava resolves junit-bom-5.10.3.pom; a warm macOS cache can skip that POM.
+if ! grep -Fq 'artifact name="junit-bom-5.10.3.pom"' "$ROOT_DIR/runelite-plugin/gradle/verification-metadata.xml"; then
+  echo "ERROR: verification-metadata.xml must pin junit-bom-5.10.3.pom for Linux testCompileClasspath" >&2
+  exit 1
+fi
 (
   cd "$ROOT_DIR/runelite-plugin"
   ./gradlew --no-daemon --dependency-verification=strict test jar
