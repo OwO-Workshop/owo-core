@@ -15,13 +15,12 @@ use md5::{Digest, Md5};
 use owo_printd::core::domain::PrinterModel;
 use owo_printd::core::safety::TempCaps;
 use owo_printd::slicer::{
-    ArgvBuilder, BedType, CliSlicerBackend, EMBEDDED_H2C_FILAMENT_PRESET,
-    EMBEDDED_H2C_MACHINE_PRESET, EMBEDDED_H2C_PROCESS_PRESET, InspectError, InspectOptions,
-    PresetKind, SLICE_GCODE_FORBIDDEN_COMMANDS, SliceRequest, SlicerBackend, SlicerBinary,
-    SlicerError, SlicerKind, canonicalize_output_path, check_presets, discover_slicer,
-    discover_slicer_with, flatten_presets_for_bundle, inspect_3mf_with_options,
-    inspect_plate_gcode_safety, load_preset, scan_gcode_safety, seed_h2c_presets,
-    unique_slice_output_path,
+    canonicalize_output_path, check_presets, discover_slicer, discover_slicer_with,
+    flatten_presets_for_bundle, inspect_3mf_with_options, inspect_plate_gcode_safety, load_preset,
+    scan_gcode_safety, seed_h2c_presets, unique_slice_output_path, ArgvBuilder, BedType,
+    CliSlicerBackend, InspectError, InspectOptions, PresetKind, SliceRequest, SlicerBackend,
+    SlicerBinary, SlicerError, SlicerKind, EMBEDDED_H2C_FILAMENT_PRESET,
+    EMBEDDED_H2C_MACHINE_PRESET, EMBEDDED_H2C_PROCESS_PRESET,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -88,8 +87,8 @@ fn md5_hex(data: &[u8]) -> String {
 }
 
 #[test]
-fn embedded_h2c_presets_seed_without_clobber_and_match_compatible_printers()
--> Result<(), Box<dyn std::error::Error>> {
+fn embedded_h2c_presets_seed_without_clobber_and_match_compatible_printers(
+) -> Result<(), Box<dyn std::error::Error>> {
     assert!(!EMBEDDED_H2C_MACHINE_PRESET.trim().is_empty());
     assert!(!EMBEDDED_H2C_PROCESS_PRESET.trim().is_empty());
     assert!(!EMBEDDED_H2C_FILAMENT_PRESET.trim().is_empty());
@@ -104,8 +103,7 @@ fn embedded_h2c_presets_seed_without_clobber_and_match_compatible_printers()
 
     let process = load_preset(&seeded.process)?;
     assert_eq!(process.kind, PresetKind::Process);
-    let process_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&seeded.process)?)?;
+    let process_json: serde_json::Value = serde_json::from_slice(&fs::read(&seeded.process)?)?;
     let process_compat = process_json["compatible_printers"]
         .as_array()
         .ok_or("process compatible_printers missing")?;
@@ -123,8 +121,7 @@ fn embedded_h2c_presets_seed_without_clobber_and_match_compatible_printers()
 
     let filament = load_preset(&seeded.filament)?;
     assert_eq!(filament.kind, PresetKind::Filament);
-    let filament_json: serde_json::Value =
-        serde_json::from_slice(&fs::read(&seeded.filament)?)?;
+    let filament_json: serde_json::Value = serde_json::from_slice(&fs::read(&seeded.filament)?)?;
     let filament_compat = filament_json["compatible_printers"]
         .as_array()
         .ok_or("filament compatible_printers missing")?;
@@ -144,7 +141,8 @@ fn embedded_h2c_presets_seed_without_clobber_and_match_compatible_printers()
     assert_eq!(checked.filament_files.len(), 1);
 
     // User customization must never be overwritten on re-seed.
-    let custom_filament = r##"{"type":"filament","name":"Custom PLA","filament_colour":["#FF0000"]}"##;
+    let custom_filament =
+        r##"{"type":"filament","name":"Custom PLA","filament_colour":["#FF0000"]}"##;
     fs::write(&seeded.filament, custom_filament)?;
     let reseeded = seed_h2c_presets(&profiles_root)?;
     assert_eq!(fs::read_to_string(&reseeded.filament)?, custom_filament);
@@ -153,8 +151,7 @@ fn embedded_h2c_presets_seed_without_clobber_and_match_compatible_printers()
 }
 
 #[test]
-fn flatten_presets_errors_on_missing_parent_or_include()
--> Result<(), Box<dyn std::error::Error>> {
+fn flatten_presets_errors_on_missing_parent_or_include() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("flatten")?;
     let app_bin = tmp
         .path()
@@ -180,7 +177,13 @@ fn flatten_presets_errors_on_missing_parent_or_include()
     )?;
     let err = flatten_presets_for_bundle(&app_bin, &[missing_parent], &[], &staging);
     assert!(
-        matches!(err, Err(SlicerError::InvalidArgument { field: "presets", .. })),
+        matches!(
+            err,
+            Err(SlicerError::InvalidArgument {
+                field: "presets",
+                ..
+            })
+        ),
         "expected InvalidArgument on missing parent, got: {err:?}"
     );
 
@@ -192,7 +195,13 @@ fn flatten_presets_errors_on_missing_parent_or_include()
     )?;
     let err = flatten_presets_for_bundle(&app_bin, &[missing_include], &[], &staging);
     assert!(
-        matches!(err, Err(SlicerError::InvalidArgument { field: "presets", .. })),
+        matches!(
+            err,
+            Err(SlicerError::InvalidArgument {
+                field: "presets",
+                ..
+            })
+        ),
         "expected InvalidArgument on missing include, got: {err:?}"
     );
 
@@ -214,8 +223,7 @@ fn flatten_presets_errors_on_missing_parent_or_include()
 }
 
 #[test]
-fn discover_slicer_falls_back_from_orca_to_bambustudio()
--> Result<(), Box<dyn std::error::Error>> {
+fn discover_slicer_falls_back_from_orca_to_bambustudio() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("discover")?;
     let sys_apps = tmp.path().join("Applications");
     let user_apps = tmp.path().join("UserApplications");
@@ -258,8 +266,8 @@ fn discover_slicer_falls_back_from_orca_to_bambustudio()
 }
 
 #[test]
-fn argv_builder_omits_curr_bed_type_for_bambustudio_and_keeps_for_orca()
--> Result<(), Box<dyn std::error::Error>> {
+fn argv_builder_omits_curr_bed_type_for_bambustudio_and_keeps_for_orca(
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut req = SliceRequest::new(
         vec![PathBuf::from("/private/tmp/model.stl")],
         PathBuf::from("/private/tmp/out.gcode.3mf"),
@@ -318,8 +326,8 @@ fn argv_builder_omits_curr_bed_type_for_bambustudio_and_keeps_for_orca()
 }
 
 #[test]
-fn canonical_tmp_output_paths_unique_filenames_and_check_presets_in_slice()
--> Result<(), Box<dyn std::error::Error>> {
+fn canonical_tmp_output_paths_unique_filenames_and_check_presets_in_slice(
+) -> Result<(), Box<dyn std::error::Error>> {
     // macOS `/tmp` is a symlink to `/private/tmp`; canonicalize_output_path must resolve it cleanly.
     let tmp_candidate = PathBuf::from(format!(
         "/tmp/owo-print-v2-canon-{}-{}.gcode.3mf",
@@ -327,7 +335,10 @@ fn canonical_tmp_output_paths_unique_filenames_and_check_presets_in_slice()
         TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let canonical = canonicalize_output_path(&tmp_candidate)?;
-    assert_eq!(canonical.parent(), Some(fs::canonicalize("/tmp")?.as_path()));
+    assert_eq!(
+        canonical.parent(),
+        Some(fs::canonicalize("/tmp")?.as_path())
+    );
 
     let tmp = TempDirGuard::new("unique")?;
     let p1 = unique_slice_output_path(tmp.path(), "3DBenchy")?;
@@ -358,7 +369,13 @@ fn canonical_tmp_output_paths_unique_filenames_and_check_presets_in_slice()
     req.settings_files = vec![bad_preset];
     let err = backend.slice(&req);
     assert!(
-        matches!(err, Err(SlicerError::InvalidArgument { field: "presets", .. })),
+        matches!(
+            err,
+            Err(SlicerError::InvalidArgument {
+                field: "presets",
+                ..
+            })
+        ),
         "expected check_presets rejection before spawning slicer, got: {err:?}"
     );
 
@@ -395,7 +412,10 @@ fn rejects_unsliced_3mf_and_scans_plate_gcode_safety() -> Result<(), Box<dyn std
     <metadata key="index" value="1"/>
   </plate>
 </config>"#;
-    write_zip(&missing_gcode, &[("Metadata/slice_info.config", slice_info)])?;
+    write_zip(
+        &missing_gcode,
+        &[("Metadata/slice_info.config", slice_info)],
+    )?;
     let res = inspect_3mf_with_options(
         &missing_gcode,
         &InspectOptions {
@@ -426,10 +446,16 @@ fn rejects_unsliced_3mf_and_scans_plate_gcode_safety() -> Result<(), Box<dyn std
     let out_path = req.output_path.clone();
     let slice_res = backend.slice(&req);
     assert!(
-        matches!(slice_res, Err(SlicerError::Inspect(InspectError::MalformedMetadata { .. }))),
+        matches!(
+            slice_res,
+            Err(SlicerError::Inspect(InspectError::MalformedMetadata { .. }))
+        ),
         "expected slice() to reject unsliced .3mf, got: {slice_res:?}"
     );
-    assert!(!out_path.exists(), "rejected unsliced .3mf must not be moved to output_path");
+    assert!(
+        !out_path.exists(),
+        "rejected unsliced .3mf must not be moved to output_path"
+    );
 
     // 4. G-code safety report: peak temperatures & forbidden commands
     let risky_gcode = concat!(
@@ -455,7 +481,7 @@ fn rejects_unsliced_3mf_and_scans_plate_gcode_safety() -> Result<(), Box<dyn std
         ],
     )?;
 
-    let report = inspect_plate_gcode_safety(&sliced, 1, SLICE_GCODE_FORBIDDEN_COMMANDS)?;
+    let report = inspect_plate_gcode_safety(&sliced, 1)?;
     assert_eq!(report.peak_nozzle_temp_c, Some(245.0));
     assert_eq!(report.peak_bed_temp_c, Some(65.0));
     assert_eq!(report.peak_chamber_temp_c, Some(45.0));
@@ -471,11 +497,7 @@ fn rejects_unsliced_3mf_and_scans_plate_gcode_safety() -> Result<(), Box<dyn std
 
     // Excess temperature detection against H2C TempCaps (350/120/65 C), including Marlin checksums
     // and multi-command smuggling lines (e.g. `G28 M303 S200` / `G1 X0 M104 S360*42`).
-    let overtemp = scan_gcode_safety(
-        1,
-        "N10 G1 X0 M104 S360*42\nG28 M303 S200\nM140 S60\n",
-        SLICE_GCODE_FORBIDDEN_COMMANDS,
-    );
+    let overtemp = scan_gcode_safety(1, "N10 G1 X0 M104 S360*42\nG28 M303 S200\nM140 S60\n");
     assert_eq!(overtemp.peak_nozzle_temp_c, Some(360.0));
     assert_eq!(overtemp.forbidden_commands.len(), 1);
     assert_eq!(overtemp.forbidden_commands[0].command, "M303");
@@ -484,7 +506,6 @@ fn rejects_unsliced_3mf_and_scans_plate_gcode_safety() -> Result<(), Box<dyn std
     let safe = scan_gcode_safety(
         1,
         "M1002 gcode_claim_action : 2\nM104 S220\nM140 S55\nM141 S35\nG1 X10 Y10\n",
-        SLICE_GCODE_FORBIDDEN_COMMANDS,
     );
     safe.validate_against(&h2c_caps)?;
 
@@ -492,8 +513,8 @@ fn rejects_unsliced_3mf_and_scans_plate_gcode_safety() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn bambustudio_slices_real_calibration_benchy_twice_consecutively()
--> Result<(), Box<dyn std::error::Error>> {
+fn bambustudio_slices_real_calibration_benchy_twice_consecutively(
+) -> Result<(), Box<dyn std::error::Error>> {
     let binary = match discover_slicer(SlicerKind::BambuStudio, None) {
         Ok(bin) => bin,
         Err(SlicerError::BinaryNotFound { .. }) => {
@@ -534,9 +555,18 @@ fn bambustudio_slices_real_calibration_benchy_twice_consecutively()
     let bbox = model_info
         .bounding_box_mm
         .ok_or("BambuStudio --info did not report bounding box")?;
-    assert!(bbox[0] >= 50.0 && bbox[0] <= 70.0, "unexpected X bbox: {bbox:?}");
-    assert!(bbox[1] >= 25.0 && bbox[1] <= 40.0, "unexpected Y bbox: {bbox:?}");
-    assert!(bbox[2] >= 40.0 && bbox[2] <= 55.0, "unexpected Z bbox: {bbox:?}");
+    assert!(
+        bbox[0] >= 50.0 && bbox[0] <= 70.0,
+        "unexpected X bbox: {bbox:?}"
+    );
+    assert!(
+        bbox[1] >= 25.0 && bbox[1] <= 40.0,
+        "unexpected Y bbox: {bbox:?}"
+    );
+    assert!(
+        bbox[2] >= 40.0 && bbox[2] <= 55.0,
+        "unexpected Z bbox: {bbox:?}"
+    );
 
     let h2c_caps = TempCaps::for_model(&PrinterModel::H2C);
     let mut outputs = Vec::new();
@@ -575,18 +605,22 @@ fn bambustudio_slices_real_calibration_benchy_twice_consecutively()
             "plate must report positive print time: {plate:?}"
         );
 
-        let safety =
-            inspect_plate_gcode_safety(&out.output_path, plate.index, SLICE_GCODE_FORBIDDEN_COMMANDS)?;
+        let safety = inspect_plate_gcode_safety(&out.output_path, plate.index)?;
         assert!(safety.lines_scanned > 100);
         assert!(
-            safety.peak_nozzle_temp_c.is_some_and(|t| (180.0..=260.0).contains(&t)),
+            safety
+                .peak_nozzle_temp_c
+                .is_some_and(|t| (180.0..=260.0).contains(&t)),
             "unexpected PLA peak nozzle temp: {safety:?}"
         );
         safety.validate_against(&h2c_caps)?;
         outputs.push(out.output_path);
     }
 
-    assert_ne!(outputs[0], outputs[1], "consecutive slices must produce distinct paths");
+    assert_ne!(
+        outputs[0], outputs[1],
+        "consecutive slices must produce distinct paths"
+    );
     assert!(
         !repo_result_json.exists(),
         "BambuStudio must never drop result.json into repo root"

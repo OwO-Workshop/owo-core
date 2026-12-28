@@ -23,7 +23,8 @@ use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
 use crate::bambu::ftps::validate::{
-    MAX_REMOTE_SEGMENT_LEN, open_3mf_file, resolve_upload_paths, validate_open_3mf_file,
+    MAX_REMOTE_SEGMENT_LEN, open_3mf_file, resolve_upload_paths, rewind_open_3mf_file,
+    validate_open_3mf_file,
 };
 use crate::bambu::ftps::{
     BAMBU_FTPS_USERNAME, DEFAULT_PLATE_INDEX, FTPS_IO_TIMEOUT_SECS, FTPS_MAX_LIST_BYTES,
@@ -158,6 +159,7 @@ impl BambuFtpsUploader {
         let path_owned = local_path.to_path_buf();
         run_on_utility_runtime("owo-ftps-upload", move || async move {
             let file = open_3mf_file(&path_owned)?;
+            let (file, _) = validate_open_3mf_file(file, plate_index)?;
             uploader
                 .upload_open_3mf_inline(file, target, plate_index, on_progress)
                 .await
@@ -166,6 +168,24 @@ impl BambuFtpsUploader {
     }
 
     pub async fn upload_open_3mf(
+        &self,
+        file: std::fs::File,
+        target: UploadTarget,
+        plate_index: u32,
+        on_progress: ProgressCallback,
+    ) -> Result<UploadedProjectFile, PrintError> {
+        let uploader = self.clone_for_worker();
+        run_on_utility_runtime("owo-ftps-upload", move || async move {
+            let (file, _) = validate_open_3mf_file(file, plate_index)?;
+            uploader
+                .upload_open_3mf_inline(file, target, plate_index, on_progress)
+                .await
+        })
+        .await
+    }
+
+    /// Streams an FD that `print.start_job` already verified in one `ZipArchive` pass.
+    pub(crate) async fn upload_verified_open_3mf(
         &self,
         file: std::fs::File,
         target: UploadTarget,
@@ -189,7 +209,10 @@ impl BambuFtpsUploader {
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         let resolved = resolve_upload_paths(&target)?;
-        let (std_file, validated_meta) = validate_open_3mf_file(file, plate_index)?;
+        // Callers that already verified the archive rewind the pinned FD here.
+        // Public `upload_open_3mf` still runs `validate_open_3mf_file` first.
+        let _ = plate_index;
+        let (std_file, file_size) = rewind_open_3mf_file(file)?;
         let async_file = File::from_std(std_file);
 
         let mut session = self.login().await?;
@@ -198,7 +221,7 @@ impl BambuFtpsUploader {
 
         let transfer_result = stream_file_to_data_socket(
             async_file,
-            validated_meta.file_size,
+            file_size,
             &mut data_tls,
             self.config.io_timeout,
             &on_progress,

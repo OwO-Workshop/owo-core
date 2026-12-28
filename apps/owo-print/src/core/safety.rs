@@ -41,6 +41,82 @@ pub const GCODE_HARD_BLOCKLIST: &[(char, u32)] = &[
     ('M', 4),    // laser/spindle on, counter-clockwise
 ];
 
+/// Stock Bambu Lab sliced-plate commands that remain on [`GCODE_HARD_BLOCKLIST`] for
+/// interactive `send_gcode`, but are allowed in genuine H2C start/end G-code.
+pub const SLICED_PLATE_STOCK_COMMANDS: &[(char, u32)] = &[
+    ('M', 201),  // max acceleration limits
+    ('M', 203),  // max feedrate limits
+    ('M', 211),  // software endstops on/off
+    ('M', 500),  // save settings to EEPROM
+    ('M', 1002), // Bambu calibration/action claims
+];
+
+/// Which G-code gate is applying [`GCODE_HARD_BLOCKLIST`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcodePolicy {
+    /// Interactive `send_gcode`: every hard-blocked command is rejected unless allowlisted.
+    Interactive,
+    /// Sliced `.gcode.3mf` plates: hard-blocked commands except [`SLICED_PLATE_STOCK_COMMANDS`].
+    SlicedPlate,
+}
+
+impl GcodePolicy {
+    /// Returns `true` when `letter`/`major` is forbidden under this policy.
+    #[must_use]
+    pub fn forbids(self, letter: char, major: u32) -> bool {
+        if !GCODE_HARD_BLOCKLIST.contains(&(letter, major)) {
+            return false;
+        }
+        match self {
+            Self::Interactive => true,
+            Self::SlicedPlate => !SLICED_PLATE_STOCK_COMMANDS.contains(&(letter, major)),
+        }
+    }
+
+    /// Derived forbidden `(letter, major)` pairs for this policy.
+    #[must_use]
+    pub fn forbidden_commands(self) -> Vec<(char, u32)> {
+        GCODE_HARD_BLOCKLIST
+            .iter()
+            .copied()
+            .filter(|&(letter, major)| self.forbids(letter, major))
+            .collect()
+    }
+}
+
+/// Heater targeted by a G-code temperature command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaterKind {
+    /// Hotend / nozzle (`M104` / `M109`).
+    Nozzle,
+    /// Bed (`M140` / `M190`).
+    Bed,
+    /// Chamber (`M141` / `M191`).
+    Chamber,
+}
+
+impl HeaterKind {
+    /// Returns this heater's ceiling from `caps`.
+    #[must_use]
+    pub fn cap_c(self, caps: &TempCaps) -> u16 {
+        match self {
+            Self::Nozzle => caps.nozzle_c,
+            Self::Bed => caps.bed_c,
+            Self::Chamber => caps.chamber_c,
+        }
+    }
+
+    /// Stable heater name used in safety errors.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nozzle => "nozzle",
+            Self::Bed => "bed",
+            Self::Chamber => "chamber",
+        }
+    }
+}
+
 /// G/M/T command with its minor code (`M620.1` is `('M', 620, 1)`).
 type Command = (char, u32, u32);
 
@@ -87,6 +163,42 @@ impl TempCaps {
     /// Validates a chamber target against `0..=chamber_c`.
     pub fn validate_chamber(&self, target_c: f64) -> Result<u16, PrintError> {
         validate_temp("chamber", target_c, self.chamber_c)
+    }
+
+    /// Maps a G-code command to the heater it targets, if any.
+    #[must_use]
+    pub fn heater_kind_for_command(letter: char, major: u32) -> Option<HeaterKind> {
+        match (letter, major) {
+            ('M', 104 | 109) => Some(HeaterKind::Nozzle),
+            ('M', 140 | 190) => Some(HeaterKind::Bed),
+            ('M', 141 | 191) => Some(HeaterKind::Chamber),
+            _ => None,
+        }
+    }
+
+    /// Returns the heater ceiling for `letter`/`major`, if that command sets a heater.
+    #[must_use]
+    pub fn cap_for_command(&self, letter: char, major: u32) -> Option<u16> {
+        Self::heater_kind_for_command(letter, major).map(|kind| kind.cap_c(self))
+    }
+
+    /// Validates a scanned peak heater temperature against this printer's ceiling.
+    pub fn validate_peak(
+        &self,
+        plate_index: u32,
+        heater: HeaterKind,
+        peak: Option<f64>,
+    ) -> Result<(), PrintError> {
+        let cap_c = heater.cap_c(self);
+        if let Some(temp) = peak
+            && (!temp.is_finite() || temp < 0.0 || temp > f64::from(cap_c))
+        {
+            return Err(PrintError::SafetyRejected(format!(
+                "plate {plate_index} peak {} temperature {temp} C exceeds 0..={cap_c} C limit",
+                heater.as_str()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -178,13 +290,9 @@ impl GcodeFilter {
             return Err(format!("{command} is hard-blocked"));
         }
 
-        let heater_cap = match (letter, major) {
-            ('M', 104 | 109) => Some(caps.nozzle_c),
-            ('M', 140 | 190) => Some(caps.bed_c),
-            ('M', 141 | 191) => Some(caps.chamber_c),
-            ('M', 303) => Some(caps.nozzle_c),
-            _ => None,
-        };
+        let heater_cap = caps
+            .cap_for_command(letter, major)
+            .or_else(|| (letter == 'M' && major == 303).then_some(caps.nozzle_c));
         let heater_only_srt = heater_cap.is_some() && major != 303;
         for param in &params {
             let mut chars = param.chars();
@@ -259,9 +367,21 @@ mod tests {
         let filter = GcodeFilter::strict();
         let ok = filter.validate_lines(&["m104 s220 t0".to_owned()], &caps)?;
         assert_eq!(ok, vec!["M104 S220 T0"]);
-        assert!(filter.validate_lines(&["M104 S360".to_owned()], &caps).is_err());
-        assert!(filter.validate_lines(&["M303 S200".to_owned()], &caps).is_err());
-        assert!(filter.validate_lines(&["G28 ; comment".to_owned()], &caps).is_err());
+        assert!(
+            filter
+                .validate_lines(&["M104 S360".to_owned()], &caps)
+                .is_err()
+        );
+        assert!(
+            filter
+                .validate_lines(&["M303 S200".to_owned()], &caps)
+                .is_err()
+        );
+        assert!(
+            filter
+                .validate_lines(&["G28 ; comment".to_owned()], &caps)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -300,5 +420,103 @@ mod tests {
             TempCaps::for_model(&PrinterModel::H2C)
         );
         Ok(())
+    }
+
+    #[test]
+    fn sliced_plate_policy_is_hard_blocklist_minus_stock_exemptions() {
+        let interactive = GcodePolicy::Interactive.forbidden_commands();
+        let sliced = GcodePolicy::SlicedPlate.forbidden_commands();
+        assert_eq!(interactive, GCODE_HARD_BLOCKLIST);
+        for cmd in SLICED_PLATE_STOCK_COMMANDS {
+            assert!(
+                GCODE_HARD_BLOCKLIST.contains(cmd),
+                "stock exemption {cmd:?} must stay on the hard blocklist"
+            );
+            assert!(
+                !sliced.contains(cmd),
+                "stock exemption {cmd:?} must be allowed on sliced plates"
+            );
+            assert!(GcodePolicy::Interactive.forbids(cmd.0, cmd.1));
+            assert!(!GcodePolicy::SlicedPlate.forbids(cmd.0, cmd.1));
+        }
+        for cmd in GCODE_HARD_BLOCKLIST {
+            if SLICED_PLATE_STOCK_COMMANDS.contains(cmd) {
+                continue;
+            }
+            assert!(
+                sliced.contains(cmd),
+                "hard-blocked {cmd:?} must also be forbidden on sliced plates"
+            );
+        }
+        assert_eq!(
+            sliced.len() + SLICED_PLATE_STOCK_COMMANDS.len(),
+            GCODE_HARD_BLOCKLIST.len()
+        );
+        assert!(GcodePolicy::SlicedPlate.forbids('M', 42));
+        assert!(GcodePolicy::SlicedPlate.forbids('M', 303));
+        assert!(GcodePolicy::SlicedPlate.forbids('M', 999));
+        assert!(!GcodePolicy::SlicedPlate.forbids('M', 1002));
+        assert!(!GcodePolicy::SlicedPlate.forbids('M', 201));
+        assert!(!GcodePolicy::SlicedPlate.forbids('M', 500));
+    }
+
+    #[test]
+    fn heater_command_caps_and_peak_validation_share_one_mapping() -> Result<(), PrintError> {
+        let x1c = TempCaps::for_model(&PrinterModel::X1C);
+        assert_eq!(
+            TempCaps::heater_kind_for_command('M', 104),
+            Some(HeaterKind::Nozzle)
+        );
+        assert_eq!(
+            TempCaps::heater_kind_for_command('M', 190),
+            Some(HeaterKind::Bed)
+        );
+        assert_eq!(
+            TempCaps::heater_kind_for_command('M', 141),
+            Some(HeaterKind::Chamber)
+        );
+        assert_eq!(x1c.cap_for_command('M', 104), Some(300));
+        assert_eq!(x1c.cap_for_command('M', 140), Some(120));
+        assert_eq!(x1c.cap_for_command('M', 191), Some(0));
+        assert_eq!(x1c.cap_for_command('G', 1), None);
+        x1c.validate_peak(1, HeaterKind::Nozzle, Some(300.0))?;
+        assert!(
+            x1c.validate_peak(1, HeaterKind::Nozzle, Some(310.0))
+                .is_err()
+        );
+        assert!(
+            x1c.validate_peak(1, HeaterKind::Chamber, Some(40.0))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_strict_filter_rejects_stock_slice_commands_and_hard_blocks() {
+        let caps = TempCaps::for_model(&PrinterModel::H2C);
+        let filter = GcodeFilter::strict();
+        assert!(
+            filter
+                .validate_lines(&["M42 P1 S1".to_owned()], &caps)
+                .is_err()
+        );
+        assert!(
+            filter
+                .validate_lines(&["M303 S200".to_owned()], &caps)
+                .is_err()
+        );
+        assert!(filter.validate_lines(&["M999".to_owned()], &caps).is_err());
+        assert!(filter.validate_lines(&["M1002".to_owned()], &caps).is_err());
+        assert!(
+            filter
+                .validate_lines(&["M201 X1000".to_owned()], &caps)
+                .is_err()
+        );
+        assert!(filter.validate_lines(&["M500".to_owned()], &caps).is_err());
+        assert!(
+            filter
+                .validate_lines(&["M104 S220".to_owned()], &caps)
+                .is_ok()
+        );
     }
 }
