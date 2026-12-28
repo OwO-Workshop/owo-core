@@ -205,6 +205,18 @@ final class MacroDaemonSessionArchitectureTests: XCTestCase {
         )
         XCTAssertEqual(report["ok"], .bool(false))
         XCTAssertEqual(MacroDaemonRunner.doctorExitCode(report: report), 1)
+
+        let session = MacroDaemonSession(
+            clock: ManualClock(initialMs: 1_000),
+            sink: InMemoryMacroSessionTransport()
+        )
+        session.recordInputQueueDrop()
+        session.recordSecurityHalted(true)
+        let status = try session.handleServiceCall(action: "status", arguments: [:])
+        XCTAssertEqual(status["input_queue_drops"], .int(1))
+        XCTAssertEqual(status["security_halted"], .bool(true))
+        XCTAssertEqual(status["action_timeouts"], .int(0))
+        XCTAssertEqual(status["action_failures"], .int(0))
     }
 
     private func sessionSourceContainsUnifiedRouter() -> Bool {
