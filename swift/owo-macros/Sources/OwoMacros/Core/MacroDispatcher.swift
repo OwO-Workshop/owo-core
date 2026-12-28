@@ -116,6 +116,87 @@ public struct DispatchOutcome: Sendable, Equatable {
     }
 }
 
+/// Immutable host capabilities injected into `MacroDispatcher` at init.
+/// Session and tests supply devices, trust, panel, permission, relaunch, and deadline hooks
+/// without post-init mutable callback properties.
+public protocol MacroDispatcherHostPort: AnyObject, Sendable {
+    func devices() -> [HidDeviceInfo]
+    func trustStatus() -> (accessibility: Bool, inputMonitoring: Bool)
+    func permissionsSnapshot() -> MacroPermissionsSnapshot?
+    func openPanel(tab: String?) -> Bool
+    func closePanel() -> Bool
+    func requestPermission(
+        _ permission: MacroPermissionId,
+        mode: MacroPermissionRequestMode
+    ) throws -> MacroPermissionRequestResult?
+    func permissionRequired(_ permission: MacroPermissionId)
+    func relaunch() -> Bool
+    func deadlineChanged()
+    func bindingsChanged(_ bindings: [MacroBinding])
+    func reportRepostFailure(_ error: Error, key: String)
+}
+
+/// No-op host used by unit tests that only exercise gesture resolution.
+public final class NullMacroDispatcherHostPort: MacroDispatcherHostPort, @unchecked Sendable {
+    public init() {}
+    public func devices() -> [HidDeviceInfo] { [] }
+    public func trustStatus() -> (accessibility: Bool, inputMonitoring: Bool) {
+        (accessibility: false, inputMonitoring: false)
+    }
+    public func permissionsSnapshot() -> MacroPermissionsSnapshot? { nil }
+    public func openPanel(tab: String?) -> Bool { false }
+    public func closePanel() -> Bool { false }
+    public func requestPermission(
+        _ permission: MacroPermissionId,
+        mode: MacroPermissionRequestMode
+    ) throws -> MacroPermissionRequestResult? { nil }
+    public func permissionRequired(_ permission: MacroPermissionId) {}
+    public func relaunch() -> Bool { false }
+    public func deadlineChanged() {}
+    public func bindingsChanged(_ bindings: [MacroBinding]) {}
+    public func reportRepostFailure(_ error: Error, key: String) {}
+}
+
+/// Closure-backed host port for tests and daemon wiring.
+public final class ClosureMacroDispatcherHostPort: MacroDispatcherHostPort, @unchecked Sendable {
+    public var devicesHandler: MacroDispatcher.DevicesProvider?
+    public var trustStatusHandler: MacroDispatcher.TrustStatusProvider?
+    public var permissionsSnapshotHandler: MacroDispatcher.PermissionsSnapshotProvider?
+    public var openPanelHandler: MacroDispatcher.PanelOpenTabHook?
+    public var closePanelHandler: MacroDispatcher.PanelHook?
+    public var requestPermissionHandler: MacroDispatcher.PermissionRequestHandler?
+    public var permissionRequiredHandler: MacroDispatcher.PermissionRequiredHandler?
+    public var relaunchHandler: MacroDispatcher.RelaunchHandler?
+    public var deadlineChangedHandler: (@Sendable () -> Void)?
+    public var bindingsChangedHandler: MacroDispatcher.BindingsChangedHandler?
+    public var repostFailureHandler: (@Sendable (Error, String) -> Void)?
+
+    public init() {}
+
+    public func devices() -> [HidDeviceInfo] { devicesHandler?() ?? [] }
+    public func trustStatus() -> (accessibility: Bool, inputMonitoring: Bool) {
+        trustStatusHandler?() ?? (accessibility: false, inputMonitoring: false)
+    }
+    public func permissionsSnapshot() -> MacroPermissionsSnapshot? { permissionsSnapshotHandler?() }
+    public func openPanel(tab: String?) -> Bool { openPanelHandler?(tab) ?? false }
+    public func closePanel() -> Bool { closePanelHandler?() ?? false }
+    public func requestPermission(
+        _ permission: MacroPermissionId,
+        mode: MacroPermissionRequestMode
+    ) throws -> MacroPermissionRequestResult? {
+        try requestPermissionHandler?(permission, mode)
+    }
+    public func permissionRequired(_ permission: MacroPermissionId) {
+        permissionRequiredHandler?(permission)
+    }
+    public func relaunch() -> Bool { relaunchHandler?() ?? false }
+    public func deadlineChanged() { deadlineChangedHandler?() }
+    public func bindingsChanged(_ bindings: [MacroBinding]) { bindingsChangedHandler?(bindings) }
+    public func reportRepostFailure(_ error: Error, key: String) {
+        repostFailureHandler?(error, key)
+    }
+}
+
 /// Unified, thread-safe `OwO Macros` input dispatcher converging `hw.input.key`, `IOHIDManager`
 /// USB keypads (Wooting UwU), `CGEventTap`, and in-process `macros.inject` with split Observation
 /// (`log.emit("macro.fired")`) + Control (`service.call`) planes, off-lock async shell/clipboard
@@ -145,6 +226,9 @@ public final class MacroDispatcher: @unchecked Sendable {
     public let captureController: KeybindCaptureController
     private let sink: ControlPlaneSink
     private let actionExecutor: MacroActionExecutor
+    private let host: MacroDispatcherHostPort
+    /// Test seam invoked inside `mutationLock` after an upsert is built and before persist.
+    var mutationBarrierForTests: (() -> Void)?
 
     /// Off-lock work for a fired binding. `passThroughShortcut` is the swallowed global key the
     /// action may hand back by exiting with `passThroughExitCode`; `nil` when no key press fired it.
@@ -170,18 +254,7 @@ public final class MacroDispatcher: @unchecked Sendable {
     private var _isPaused: Bool = false
     private var _suppressedSelfLogCount: UInt64 = 0
     private var _observedExternalLogCount: UInt64 = 0
-    private var _onPanelOpen: PanelHook?
-    private var _onPanelOpenTab: PanelOpenTabHook?
-    private var _onPanelClose: PanelHook?
-    private var _devicesProvider: DevicesProvider?
-    private var _trustStatusProvider: TrustStatusProvider?
-    private var _permissionsSnapshotProvider: PermissionsSnapshotProvider?
-    private var _onRequestPermission: PermissionRequestHandler?
-    private var _onPermissionRequired: PermissionRequiredHandler?
-    private var _onRelaunch: RelaunchHandler?
     private var _pendingPermissionRetries: [PendingPermissionRetry] = []
-    private var _onDeadlineChanged: (@Sendable () -> Void)?
-    private var _onBindingsChanged: BindingsChangedHandler?
     private var _bindingsObservers: [UUID: BindingsChangedHandler] = [:]
 
     public var isPaused: Bool {
@@ -192,13 +265,12 @@ public final class MacroDispatcher: @unchecked Sendable {
             let changed = _isPaused != newValue
             _isPaused = newValue
             let bindings = _baseBindings
-            let deadlineHandler = _onDeadlineChanged
             lock.unlock()
             // Observers push `globalSwallowedShortcuts()` to the tap, so a paused daemon swallows nothing.
             if changed {
                 notifyBindingsObservers(bindings)
                 if !newValue {
-                    deadlineHandler?()
+                    host.deadlineChanged()
                     retryPendingPermissionActionsIfTrusted()
                 }
             }
@@ -221,65 +293,10 @@ public final class MacroDispatcher: @unchecked Sendable {
         return _observedExternalLogCount
     }
 
-    public var onPanelOpen: PanelHook? {
-        get { lock.lock(); defer { lock.unlock() }; return _onPanelOpen }
-        set { lock.lock(); _onPanelOpen = newValue; lock.unlock() }
-    }
-
-    public var onPanelOpenTab: PanelOpenTabHook? {
-        get { lock.lock(); defer { lock.unlock() }; return _onPanelOpenTab }
-        set { lock.lock(); _onPanelOpenTab = newValue; lock.unlock() }
-    }
-
-    public var onPanelClose: PanelHook? {
-        get { lock.lock(); defer { lock.unlock() }; return _onPanelClose }
-        set { lock.lock(); _onPanelClose = newValue; lock.unlock() }
-    }
-
-    public var devicesProvider: DevicesProvider? {
-        get { lock.lock(); defer { lock.unlock() }; return _devicesProvider }
-        set { lock.lock(); _devicesProvider = newValue; lock.unlock() }
-    }
-
-    public var trustStatusProvider: TrustStatusProvider? {
-        get { lock.lock(); defer { lock.unlock() }; return _trustStatusProvider }
-        set { lock.lock(); _trustStatusProvider = newValue; lock.unlock() }
-    }
-
-    public var permissionsSnapshotProvider: PermissionsSnapshotProvider? {
-        get { lock.lock(); defer { lock.unlock() }; return _permissionsSnapshotProvider }
-        set { lock.lock(); _permissionsSnapshotProvider = newValue; lock.unlock() }
-    }
-
-    public var onRequestPermission: PermissionRequestHandler? {
-        get { lock.lock(); defer { lock.unlock() }; return _onRequestPermission }
-        set { lock.lock(); _onRequestPermission = newValue; lock.unlock() }
-    }
-
-    public var onPermissionRequired: PermissionRequiredHandler? {
-        get { lock.lock(); defer { lock.unlock() }; return _onPermissionRequired }
-        set { lock.lock(); _onPermissionRequired = newValue; lock.unlock() }
-    }
-
-    public var onRelaunch: RelaunchHandler? {
-        get { lock.lock(); defer { lock.unlock() }; return _onRelaunch }
-        set { lock.lock(); _onRelaunch = newValue; lock.unlock() }
-    }
-
     public var pendingPermissionRetryCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return _pendingPermissionRetries.count
-    }
-
-    var onDeadlineChanged: (@Sendable () -> Void)? {
-        get { lock.lock(); defer { lock.unlock() }; return _onDeadlineChanged }
-        set { lock.lock(); _onDeadlineChanged = newValue; lock.unlock() }
-    }
-
-    public var onBindingsChanged: BindingsChangedHandler? {
-        get { lock.lock(); defer { lock.unlock() }; return _onBindingsChanged }
-        set { lock.lock(); _onBindingsChanged = newValue; lock.unlock() }
     }
 
     /// Registers an additional thread-safe observer invoked whenever bindings change
@@ -302,10 +319,9 @@ public final class MacroDispatcher: @unchecked Sendable {
 
     private func notifyBindingsObservers(_ updated: [MacroBinding]) {
         lock.lock()
-        let primary = _onBindingsChanged
         let observers = Array(_bindingsObservers.values)
         lock.unlock()
-        primary?(updated)
+        host.bindingsChanged(updated)
         for observer in observers {
             observer(updated)
         }
@@ -321,6 +337,7 @@ public final class MacroDispatcher: @unchecked Sendable {
         actionExecutor: MacroActionExecutor = SystemMacroActionExecutor(),
         captureController: KeybindCaptureController = KeybindCaptureController(),
         vault: MacroVault? = nil,
+        host: MacroDispatcherHostPort = NullMacroDispatcherHostPort(),
         onCaptured: KeybindCaptureController.CaptureHandler? = nil,
         onPanelOpen: PanelHook? = nil,
         onPanelClose: PanelHook? = nil,
@@ -335,9 +352,21 @@ public final class MacroDispatcher: @unchecked Sendable {
         self.actionExecutor = actionExecutor
         self.captureController = captureController
         self.vault = vault
+        if let onPanelOpen {
+            let closureHost = (host as? ClosureMacroDispatcherHostPort) ?? ClosureMacroDispatcherHostPort()
+            closureHost.openPanelHandler = { _ in onPanelOpen() }
+            if let onPanelClose {
+                closureHost.closePanelHandler = onPanelClose
+            }
+            self.host = closureHost
+        } else if let onPanelClose {
+            let closureHost = (host as? ClosureMacroDispatcherHostPort) ?? ClosureMacroDispatcherHostPort()
+            closureHost.closePanelHandler = onPanelClose
+            self.host = closureHost
+        } else {
+            self.host = host
+        }
         self.onCaptured = onCaptured
-        self._onPanelOpen = onPanelOpen
-        self._onPanelClose = onPanelClose
         self.onDispatchError = onDispatchError
     }
 
@@ -347,6 +376,18 @@ public final class MacroDispatcher: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _baseBindings
+    }
+
+    public func connectedDevices() -> [HidDeviceInfo] {
+        host.devices()
+    }
+
+    public func trustStatus() -> (accessibility: Bool, inputMonitoring: Bool) {
+        host.trustStatus()
+    }
+
+    public func permissionsSnapshot() -> MacroPermissionsSnapshot? {
+        host.permissionsSnapshot()
     }
 
     /// Replaces the active base bindings table safely under lock.
@@ -464,13 +505,13 @@ public final class MacroDispatcher: @unchecked Sendable {
         guard let shortcut = Self.passThroughShortcut(for: gesture),
             Self.swallowedShortcuts(in: _baseBindings).contains(shortcut)
         else { return }
-        Self.repost(shortcut, with: actionExecutor)
+        repost(shortcut)
     }
 
-    private static func repost(_ shortcut: GlobalShortcutMatch, with executor: MacroActionExecutor) {
-        executor.repostKeystroke(key: shortcut.key, modifiers: shortcut.modifiers.sorted()) { result in
+    private func repost(_ shortcut: GlobalShortcutMatch) {
+        actionExecutor.repostKeystroke(key: shortcut.key, modifiers: shortcut.modifiers.sorted()) { [host] result in
             if case .failure(let error) = result {
-                MacroDaemonRunner.logDaemonError("repost_failed", error, extra: ["key": .string(shortcut.key)])
+                host.reportRepostFailure(error, key: shortcut.key)
             }
         }
     }
@@ -503,48 +544,55 @@ public final class MacroDispatcher: @unchecked Sendable {
             }
         }
 
+        let planned: PlannedDispatch
         lock.lock()
-        defer { lock.unlock() }
-
-        let nowMs = clock.nowMs()
-        let activeLayers = layerManager.activeLayers(nowMs: nowMs)
-        var targetLayerId: String?
-        var targetBinding: MacroBinding?
-        for layer in activeLayers {
-            if let hit = layer.bindings.first(where: { $0.id == id }) {
-                targetLayerId = layer.layerId
-                targetBinding = hit
-                break
+        do {
+            let nowMs = clock.nowMs()
+            let activeLayers = layerManager.activeLayers(nowMs: nowMs)
+            var targetLayerId: String?
+            var targetBinding: MacroBinding?
+            for layer in activeLayers {
+                if let hit = layer.bindings.first(where: { $0.id == id }) {
+                    targetLayerId = layer.layerId
+                    targetBinding = hit
+                    break
+                }
             }
-        }
-        if targetBinding == nil {
-            targetBinding = _baseBindings.first(where: { $0.id == id })
-        }
-        guard let binding = targetBinding else {
-            throw OwoCtlError.invalidParams("unknown macro binding '\(id)'")
+            if targetBinding == nil {
+                targetBinding = _baseBindings.first(where: { $0.id == id })
+            }
+            guard let binding = targetBinding else {
+                lock.unlock()
+                throw OwoCtlError.invalidParams("unknown macro binding '\(id)'")
+            }
+
+            let syntheticGesture = ResolvedGesture(
+                key: binding.key,
+                keys: binding.key.contains("+") ? binding.key.split(separator: "+").map(String.init) : [binding.key],
+                modifiers: binding.modifiers,
+                kind: binding.gesture,
+                source: .injected,
+                resolvedAtMs: nowMs,
+                latencyMs: 0,
+                deviceVid: binding.trigger?.deviceVid,
+                devicePid: binding.trigger?.devicePid,
+                deviceName: binding.trigger?.deviceName
+            )
+
+            planned = try planSingleBindingLocked(
+                binding: binding,
+                matchedLayerId: targetLayerId,
+                gesture: syntheticGesture,
+                callStack: callStack,
+                asyncActions: &pendingAsyncActions
+            )
+            lock.unlock()
+        } catch {
+            lock.unlock()
+            throw error
         }
 
-        let syntheticGesture = ResolvedGesture(
-            key: binding.key,
-            keys: binding.key.contains("+") ? binding.key.split(separator: "+").map(String.init) : [binding.key],
-            modifiers: binding.modifiers,
-            kind: binding.gesture,
-            source: .injected,
-            resolvedAtMs: nowMs,
-            latencyMs: 0,
-            deviceVid: binding.trigger?.deviceVid,
-            devicePid: binding.trigger?.devicePid,
-            deviceName: binding.trigger?.deviceName
-        )
-
-        return try dispatchSingleBindingLocked(
-            binding: binding,
-            matchedLayerId: targetLayerId,
-            gesture: syntheticGesture,
-            callStack: callStack,
-            errors: &dispatchErrors,
-            asyncActions: &pendingAsyncActions
-        )
+        return executePlannedDispatch(planned, errors: &dispatchErrors)
     }
 
     // MARK: - Default Hardware Bindings & Layers
@@ -1276,8 +1324,8 @@ public final class MacroDispatcher: @unchecked Sendable {
 
         case "status":
             let activeCount = layerManager.activeLayers().count
-            let devices = devicesProvider?() ?? []
-            let trust = trustStatusProvider?() ?? (accessibility: false, inputMonitoring: false)
+            let devices = host.devices()
+            let trust = host.trustStatus()
             return [
                 "service_id": .string(serviceId),
                 "active_layers": .int(Int64(activeCount)),
@@ -1301,8 +1349,7 @@ public final class MacroDispatcher: @unchecked Sendable {
             } else {
                 rawObj = arguments
             }
-            let binding = try buildUpsertBinding(from: rawObj)
-            let all = try upsertBinding(binding)
+            let (binding, all) = try upsertPartialBinding(from: rawObj)
             return [
                 "binding": .object(try encodeToJSONObject(binding)),
                 "total": .int(Int64(all.count)),
@@ -1331,8 +1378,8 @@ public final class MacroDispatcher: @unchecked Sendable {
             ]
 
         case "devices":
-            let devices = devicesProvider?() ?? []
-            let trust = trustStatusProvider?() ?? (accessibility: false, inputMonitoring: false)
+            let devices = host.devices()
+            let trust = host.trustStatus()
             let encoded = try devices.map { JSONValue.object(try encodeToJSONObject($0)) }
             return [
                 "devices": .array(encoded),
@@ -1343,12 +1390,9 @@ public final class MacroDispatcher: @unchecked Sendable {
             let timeoutMs = arguments["timeout_ms"]?.uintValue ?? KeybindCaptureController.defaultTimeoutMs
             let boundedTimeout = max(500, min(60_000, timeoutMs))
             let status = captureController.startCapture(nowMs: clock.nowMs(), timeoutMs: boundedTimeout, onCaptured: onCaptured)
-            onDeadlineChanged?()
-            if let requiredHandler = onPermissionRequired,
-                let trust = trustStatusProvider?(),
-                !trust.accessibility
-            {
-                requiredHandler(.accessibility)
+            host.deadlineChanged()
+            if !host.trustStatus().accessibility {
+                host.permissionRequired(.accessibility)
             }
             var out: [String: JSONValue] = ["active": .bool(status.active)]
             if let started = status.startedAtMs {
@@ -1371,16 +1415,11 @@ public final class MacroDispatcher: @unchecked Sendable {
 
         case "panel_open":
             let requestedTab = arguments["tab"]?.stringValue
-            let opened: Bool
-            if let tabHook = onPanelOpenTab {
-                opened = tabHook(requestedTab)
-            } else {
-                opened = onPanelOpen?() ?? false
-            }
+            let opened = host.openPanel(tab: requestedTab)
             return ["opened": .bool(opened)]
 
         case "panel_close":
-            let closed = onPanelClose?() ?? false
+            let closed = host.closePanel()
             return ["closed": .bool(closed)]
 
         case "request_permission":
@@ -1405,10 +1444,10 @@ public final class MacroDispatcher: @unchecked Sendable {
                 mode = .auto
             }
             let result: MacroPermissionRequestResult
-            if let handler = onRequestPermission {
-                result = try handler(permission, mode)
+            if let handled = try host.requestPermission(permission, mode: mode) {
+                result = handled
             } else {
-                let trust = trustStatusProvider?() ?? (accessibility: false, inputMonitoring: false)
+                let trust = host.trustStatus()
                 let fallbackStatus: MacroPermissionStatus
                 switch permission {
                 case .accessibility: fallbackStatus = trust.accessibility ? .granted : .denied
@@ -1431,7 +1470,7 @@ public final class MacroDispatcher: @unchecked Sendable {
             return try encodeToJSONObject(result)
 
         case "relaunch":
-            let relaunching = onRelaunch?() ?? false
+            let relaunching = host.relaunch()
             return [
                 "relaunching": .bool(relaunching),
                 "reason": .string(relaunching ? "relaunch_scheduled" : "relaunch_unavailable"),
@@ -1640,29 +1679,38 @@ public final class MacroDispatcher: @unchecked Sendable {
                 }
             }
         }
+        let planned: [PlannedDispatch]
         lock.lock()
-        defer { lock.unlock() }
-        guard !_isPaused else { return [] }
-        let zeroDownLag = layerManager.requiresZeroDownLag(
-            forKey: event.key,
-            modifiers: event.modifiers,
-            nowMs: event.timestampMs
-        )
-        var gestures = KeyCapabilityMask.allGestures
-        if event.source == .hidKeypad, event.phase == .down, !zeroDownLag {
-            let layers = layerManager.activeLayers(nowMs: event.timestampMs)
-            let assigned = (layers.flatMap(\.bindings) + _baseBindings).reduce(into: KeyCapabilityMask.none) {
-                $0.formUnion($1.capability(for: event))
+        do {
+            guard !_isPaused else {
+                lock.unlock()
+                return []
             }
-            if assigned.contains(.singleTap) { gestures = assigned }
+            let zeroDownLag = layerManager.requiresZeroDownLag(
+                forKey: event.key,
+                modifiers: event.modifiers,
+                nowMs: event.timestampMs
+            )
+            var gestures = KeyCapabilityMask.allGestures
+            if event.source == .hidKeypad, event.phase == .down, !zeroDownLag {
+                let layers = layerManager.activeLayers(nowMs: event.timestampMs)
+                let assigned = (layers.flatMap(\.bindings) + _baseBindings).reduce(into: KeyCapabilityMask.none) {
+                    $0.formUnion($1.capability(for: event))
+                }
+                if assigned.contains(.singleTap) { gestures = assigned }
+            }
+            let resolved = gestureEngine.process(event, zeroDownLag: zeroDownLag, assignedGestures: gestures)
+            planned = try planResolvedLocked(
+                resolved,
+                callStack: callStack,
+                asyncActions: &pendingAsyncActions
+            )
+            lock.unlock()
+        } catch {
+            lock.unlock()
+            throw error
         }
-        let resolved = gestureEngine.process(event, zeroDownLag: zeroDownLag, assignedGestures: gestures)
-        return try dispatchResolvedLocked(
-            resolved,
-            callStack: callStack,
-            errors: &dispatchErrors,
-            asyncActions: &pendingAsyncActions
-        )
+        return executePlannedDispatches(planned, errors: &dispatchErrors)
     }
 
     /// Advances time-based gesture timers, capture timeouts, and lease expirations at `atMs`.
@@ -1683,20 +1731,23 @@ public final class MacroDispatcher: @unchecked Sendable {
                 }
             }
         }
-        let outcomes: [DispatchOutcome]
+        let planned: [PlannedDispatch]
+        lock.lock()
         do {
-            lock.lock()
-            defer { lock.unlock() }
             captureController.tick(nowMs: nowMs)
             _ = layerManager.expireLeases(nowMs: nowMs)
             let resolved = gestureEngine.tick(nowMs: nowMs)
-            outcomes = try dispatchResolvedLocked(
+            planned = try planResolvedLocked(
                 resolved,
                 callStack: callStack,
-                errors: &dispatchErrors,
                 asyncActions: &pendingAsyncActions
             )
+            lock.unlock()
+        } catch {
+            lock.unlock()
+            throw error
         }
+        let outcomes = executePlannedDispatches(planned, errors: &dispatchErrors)
         let pendingRetries = collectReadyPermissionRetries(nowMs: nowMs)
         if !pendingRetries.isEmpty {
             pendingAsyncActions.append(contentsOf: pendingRetries)
@@ -1746,11 +1797,9 @@ public final class MacroDispatcher: @unchecked Sendable {
             _pendingPermissionRetries.removeFirst()
         }
         _pendingPermissionRetries.append(PendingPermissionRetry(binding: binding, action: action, expiresAtMs: expiresAtMs))
-        let requiredHandler = _onPermissionRequired
-        let deadlineHandler = _onDeadlineChanged
         lock.unlock()
-        deadlineHandler?()
-        requiredHandler?(.accessibility)
+        host.deadlineChanged()
+        host.permissionRequired(.accessibility)
     }
 
     private func collectReadyPermissionRetries(nowMs: UInt64) -> [PendingAsyncAction] {
@@ -1760,14 +1809,14 @@ public final class MacroDispatcher: @unchecked Sendable {
             return []
         }
         _pendingPermissionRetries.removeAll { $0.expiresAtMs <= nowMs }
-        guard !_pendingPermissionRetries.isEmpty, !_isPaused, let provider = _trustStatusProvider else {
+        guard !_pendingPermissionRetries.isEmpty, !_isPaused else {
             lock.unlock()
             return []
         }
         lock.unlock()
 
         // Evaluate TCC trust outside `lock` so Mach IPC never blocks hot input dispatch.
-        guard provider().accessibility else { return [] }
+        guard host.trustStatus().accessibility else { return [] }
 
         lock.lock()
         defer { lock.unlock() }
@@ -1820,14 +1869,23 @@ public final class MacroDispatcher: @unchecked Sendable {
         }
     }
 
-    private func dispatchResolvedLocked(
+    private struct PlannedDispatch {
+        let gesture: ResolvedGesture
+        let layerId: String?
+        let binding: MacroBinding?
+        let startNs: UInt64
+        let serviceCall: ServiceCallParams?
+        let unmatchedRepost: GlobalShortcutMatch?
+        let emitObservation: Bool
+    }
+
+    private func planResolvedLocked(
         _ gestures: [ResolvedGesture],
         callStack: [String],
-        errors: inout [(MacroBinding, Error)],
         asyncActions: inout [PendingAsyncAction]
-    ) throws -> [DispatchOutcome] {
-        var outcomes: [DispatchOutcome] = []
-        outcomes.reserveCapacity(gestures.count)
+    ) throws -> [PlannedDispatch] {
+        var planned: [PlannedDispatch] = []
+        planned.reserveCapacity(gestures.count)
 
         for gesture in gestures {
             let startNs = clock.nowNs()
@@ -1835,48 +1893,54 @@ public final class MacroDispatcher: @unchecked Sendable {
 
             // Loop Guardrail #3: wildcard unmatched gestures return nil (zero fallback RPC mutations).
             guard let binding = matchedBinding else {
-                repostIfSwallowedLocked(gesture)
-                let elapsedNs = clock.nowNs() &- startNs
-                outcomes.append(
-                    DispatchOutcome(
+                let shortcut: GlobalShortcutMatch?
+                if let candidate = Self.passThroughShortcut(for: gesture),
+                    Self.swallowedShortcuts(in: _baseBindings).contains(candidate)
+                {
+                    shortcut = candidate
+                } else {
+                    shortcut = nil
+                }
+                planned.append(
+                    PlannedDispatch(
                         gesture: gesture,
                         layerId: matchedLayerId,
-                        bindingId: nil,
-                        observationEmitted: false,
-                        controlCallDispatched: false,
-                        dispatchLatencyNs: elapsedNs
+                        binding: nil,
+                        startNs: startNs,
+                        serviceCall: nil,
+                        unmatchedRepost: shortcut,
+                        emitObservation: false
                     )
                 )
                 continue
             }
 
-            let outcome = try dispatchSingleBindingLocked(
-                binding: binding,
-                matchedLayerId: matchedLayerId,
-                gesture: gesture,
-                startNs: startNs,
-                callStack: callStack,
-                errors: &errors,
-                asyncActions: &asyncActions
+            planned.append(
+                try planSingleBindingLocked(
+                    binding: binding,
+                    matchedLayerId: matchedLayerId,
+                    gesture: gesture,
+                    startNs: startNs,
+                    callStack: callStack,
+                    asyncActions: &asyncActions
+                )
             )
-            outcomes.append(outcome)
         }
 
-        return outcomes
+        return planned
     }
 
-    private func dispatchSingleBindingLocked(
+    private func planSingleBindingLocked(
         binding: MacroBinding,
         matchedLayerId: String?,
         gesture: ResolvedGesture,
         startNs: UInt64? = nil,
         callStack: [String],
-        errors: inout [(MacroBinding, Error)],
         asyncActions: inout [PendingAsyncAction]
-    ) throws -> DispatchOutcome {
+    ) throws -> PlannedDispatch {
         let t0 = startNs ?? clock.nowNs()
-        var controlDispatched = false
-        var rpcFailed = false
+        var serviceCall: ServiceCallParams?
+        let emitObservation = true
 
         switch binding.action {
         case .serviceCall(let targetService, let action, let arguments):
@@ -1890,36 +1954,81 @@ public final class MacroDispatcher: @unchecked Sendable {
                 outgoingStack = try validateCallStack(callStack, targetService: serviceId)
             }
             _ = try validateCallStack(outgoingStack, targetService: targetService)
-            let callParams = ServiceCallParams(
+            serviceCall = ServiceCallParams(
                 serviceId: targetService,
                 action: action,
                 arguments: arguments,
                 callStack: outgoingStack
             )
-            do {
-                _ = try sink.invokeServiceCall(callParams)
-                controlDispatched = true
-            } catch {
-                // Isolate per-gesture RPC errors so an offline optional service never stalls
-                // remaining gestures in the same tick or subsequent key presses.
-                rpcFailed = true
-                errors.append((binding, error))
-            }
 
         case .shellCommand, .clipboardText, .sendKeystroke:
             // Defer shell/clipboard/keystroke work until after lock release so hot dispatch stays < 150 us.
             asyncActions.append((binding, binding.action, Self.passThroughShortcut(for: gesture), true))
-            controlDispatched = true
 
         case .observeOnly:
             break
         }
 
-        if rpcFailed {
-            let elapsedNs = clock.nowNs() &- t0
+        return PlannedDispatch(
+            gesture: gesture,
+            layerId: matchedLayerId,
+            binding: binding,
+            startNs: t0,
+            serviceCall: serviceCall,
+            unmatchedRepost: nil,
+            emitObservation: emitObservation
+        )
+    }
+
+    private func executePlannedDispatches(
+        _ planned: [PlannedDispatch],
+        errors: inout [(MacroBinding, Error)]
+    ) -> [DispatchOutcome] {
+        planned.map { executePlannedDispatch($0, errors: &errors) }
+    }
+
+    private func executePlannedDispatch(
+        _ planned: PlannedDispatch,
+        errors: inout [(MacroBinding, Error)]
+    ) -> DispatchOutcome {
+        if let shortcut = planned.unmatchedRepost {
+            repost(shortcut)
+        }
+        guard let binding = planned.binding else {
+            let elapsedNs = clock.nowNs() &- planned.startNs
             return DispatchOutcome(
-                gesture: gesture,
-                layerId: matchedLayerId,
+                gesture: planned.gesture,
+                layerId: planned.layerId,
+                bindingId: nil,
+                observationEmitted: false,
+                controlCallDispatched: false,
+                dispatchLatencyNs: elapsedNs
+            )
+        }
+
+        var controlDispatched = false
+        var rpcFailed = false
+        if let callParams = planned.serviceCall {
+            do {
+                _ = try sink.invokeServiceCall(callParams)
+                controlDispatched = true
+            } catch {
+                rpcFailed = true
+                errors.append((binding, error))
+            }
+        } else if case .shellCommand = binding.action {
+            controlDispatched = true
+        } else if case .clipboardText = binding.action {
+            controlDispatched = true
+        } else if case .sendKeystroke = binding.action {
+            controlDispatched = true
+        }
+
+        if rpcFailed {
+            let elapsedNs = clock.nowNs() &- planned.startNs
+            return DispatchOutcome(
+                gesture: planned.gesture,
+                layerId: planned.layerId,
                 bindingId: binding.id,
                 observationEmitted: false,
                 controlCallDispatched: false,
@@ -1927,45 +2036,43 @@ public final class MacroDispatcher: @unchecked Sendable {
             )
         }
 
-        // Passive Observation path: `log.emit("macro.fired")` stamped with Unix epoch `ts_ms`,
-        // monotonic `ts_mono_ns`, and `origin_client_id` for self-log suppression.
-        var logPayload: [String: JSONValue] = [
-            "binding_id": .string(binding.id),
-            "key": .string(gesture.key),
-            "keys": .array(gesture.keys.map { .string($0) }),
-            "gesture": .string(gesture.kind.wireName),
-            "source": .string(gesture.source.rawValue),
-            "latency_ms": .int(Int64(clamping: gesture.latencyMs)),
-        ]
-        if let layerId = matchedLayerId {
-            logPayload["layer_id"] = .string(layerId)
-        }
-        if let cid = sink.clientId {
-            logPayload["origin_client_id"] = .string(cid)
-        }
-
-        let unixEpochMs = UInt64(max(0, Date().timeIntervalSince1970 * 1_000))
-        let logParams = LogEmitParams(
-            tsMs: unixEpochMs,
-            tsMonoNs: t0,
-            level: .info,
-            service: serviceId,
-            kind: .event,
-            message: Self.macroFiredLogMessage,
-            payload: .object(logPayload)
-        )
         var observationEmitted = false
-        do {
-            try sink.emitObservationLog(logParams)
-            observationEmitted = true
-        } catch {
-            errors.append((binding, error))
+        if planned.emitObservation {
+            var logPayload: [String: JSONValue] = [
+                "binding_id": .string(binding.id),
+                "key": .string(planned.gesture.key),
+                "keys": .array(planned.gesture.keys.map { .string($0) }),
+                "gesture": .string(planned.gesture.kind.wireName),
+                "source": .string(planned.gesture.source.rawValue),
+                "latency_ms": .int(Int64(clamping: planned.gesture.latencyMs)),
+            ]
+            if let layerId = planned.layerId {
+                logPayload["layer_id"] = .string(layerId)
+            }
+            if let cid = sink.clientId {
+                logPayload["origin_client_id"] = .string(cid)
+            }
+            let logParams = LogEmitParams(
+                tsMs: clock.unixEpochMs(),
+                tsMonoNs: planned.startNs,
+                level: .info,
+                service: serviceId,
+                kind: .event,
+                message: Self.macroFiredLogMessage,
+                payload: .object(logPayload)
+            )
+            do {
+                try sink.emitObservationLog(logParams)
+                observationEmitted = true
+            } catch {
+                errors.append((binding, error))
+            }
         }
 
-        let elapsedNs = clock.nowNs() &- t0
+        let elapsedNs = clock.nowNs() &- planned.startNs
         return DispatchOutcome(
-            gesture: gesture,
-            layerId: matchedLayerId,
+            gesture: planned.gesture,
+            layerId: planned.layerId,
             bindingId: binding.id,
             observationEmitted: observationEmitted,
             controlCallDispatched: controlDispatched,
@@ -1984,20 +2091,20 @@ public final class MacroDispatcher: @unchecked Sendable {
                         command: invocation.command,
                         args: invocation.args,
                         cwd: invocation.cwd
-                    ) { [weak self, actionExecutor] result in
+                    ) { [weak self] result in
                         let passesKeyThrough: Bool
                         switch result {
                         case .success(let exitCode):
                             passesKeyThrough = exitCode == Self.passThroughExitCode
                         case .failure(let err):
                             if err is MacroAutomationError {
-                                self?.onPermissionRequired?(.automation)
+                                self?.host.permissionRequired(.automation)
                             }
                             errHandler?(binding, err)
                             passesKeyThrough = true
                         }
                         if passesKeyThrough, let passThroughShortcut {
-                            Self.repost(passThroughShortcut, with: actionExecutor)
+                            self?.repost(passThroughShortcut)
                         }
                     }
                 }
@@ -2040,11 +2147,58 @@ public final class MacroDispatcher: @unchecked Sendable {
         return "macro_\(base)_\(UUID().uuidString.prefix(6).lowercased())"
     }
 
-    private func buildUpsertBinding(from raw: [String: JSONValue]) throws -> MacroBinding {
+    /// Builds and persists a partial `macros.upsert` entirely inside `mutationLock`.
+    private func upsertPartialBinding(from raw: [String: JSONValue]) throws -> (MacroBinding, [MacroBinding]) {
+        mutationLock.lock()
+        defer { mutationLock.unlock() }
+
+        lock.lock()
+        let snapshot = _baseBindings
+        lock.unlock()
+
+        let binding = try buildUpsertBinding(from: raw, existingBindings: snapshot)
+        mutationBarrierForTests?()
+        let all = try persistUpsertLocked(binding)
+        return (binding, all)
+    }
+
+    /// Persists `binding` while `mutationLock` is already held.
+    private func persistUpsertLocked(_ binding: MacroBinding) throws -> [MacroBinding] {
+        guard !binding.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw OwoCtlError.invalidParams("macro binding id must be non-empty")
+        }
+        guard !binding.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw OwoCtlError.invalidParams("macro binding key must be non-empty")
+        }
+
+        lock.lock()
+        var updated = _baseBindings
+        if let idx = updated.firstIndex(where: { $0.id == binding.id }) {
+            updated[idx] = binding
+        } else {
+            updated.append(binding)
+        }
+        lock.unlock()
+
+        if let vault {
+            try vault.saveBindings(updated)
+        }
+
+        lock.lock()
+        _baseBindings = updated
+        lock.unlock()
+        notifyBindingsObservers(updated)
+        return updated
+    }
+
+    private func buildUpsertBinding(
+        from raw: [String: JSONValue],
+        existingBindings: [MacroBinding]
+    ) throws -> MacroBinding {
         let suppliedId = raw["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let existing: MacroBinding?
         if let suppliedId, !suppliedId.isEmpty {
-            existing = currentBindings().first(where: { $0.id == suppliedId })
+            existing = existingBindings.first(where: { $0.id == suppliedId })
         } else {
             existing = nil
         }

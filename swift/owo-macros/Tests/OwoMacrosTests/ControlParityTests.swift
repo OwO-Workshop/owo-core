@@ -576,7 +576,8 @@ final class ControlParityTests: XCTestCase {
         try vault.saveBindings([])
         let hidSource = ParitySpyHidSource()
         let executor = ParityCountingExecutor()
-        let bridge = MacroDaemonRuntimeBridge()
+        let hostAdapter = RecordingMacroSessionHostAdapter()
+        let sessionBox = MacroDaemonSessionBox()
         let keepRunning = ParityAtomicFlag(true)
 
         let backend = MacrosStudioControlBackend(
@@ -590,16 +591,16 @@ final class ControlParityTests: XCTestCase {
         )
         let store = MacrosStudioStore(backend: backend)
 
-        bridge.onBindingsChanged = { bindings in
+        hostAdapter.onBindingsChanged = { bindings in
             Task { @MainActor in backend.pushBindings(bindings) }
         }
-        bridge.onPauseChanged = { paused in
+        hostAdapter.onPauseChanged = { paused in
             Task { @MainActor in backend.pushPause(paused) }
         }
-        bridge.onConfigUpdated = { cfg in
+        hostAdapter.onConfigUpdated = { cfg in
             Task { @MainActor in backend.pushConfig(cfg) }
         }
-        bridge.onConnectionChanged = { synced in
+        hostAdapter.onConnectionChanged = { synced in
             Task { @MainActor in backend.pushConnection(isSynced: synced) }
         }
 
@@ -620,15 +621,16 @@ final class ControlParityTests: XCTestCase {
                 guiCapable: true,
                 distributedNotificationCenter: NotificationCenter(),
                 appNotificationCenter: NotificationCenter(),
-                runtimeBridge: bridge,
-                shouldContinue: { keepRunning.get() }
+                hostAdapter: hostAdapter,
+                shouldContinue: { keepRunning.get() },
+                onSessionReady: { sessionBox.attach($0) }
             )
         }
         worker.start()
 
         func shutdownDaemonAndHub() async {
             keepRunning.set(false)
-            bridge.requestWake()
+            sessionBox.requestWake()
             // Terminate isolated owod first so any blocked daemon socket read unblocks immediately.
             if owodProc.isRunning {
                 owodProc.terminate()

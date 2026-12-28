@@ -177,22 +177,50 @@ public protocol MacroActionExecutor: AnyObject, Sendable {
     )
 }
 
+/// Telemetry for bounded shell execution on `SystemMacroActionExecutor`.
+public protocol MacroActionExecutorTelemetry: AnyObject {
+    var shellTimeoutCount: UInt64 { get }
+    var shellFailureCount: UInt64 { get }
+}
+
 /// Production `MacroActionExecutor` backed by `Foundation.Process`, `NSPasteboard`, and fail-closed `Cmd+V`.
-public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Sendable {
+public final class SystemMacroActionExecutor: MacroActionExecutor, MacroActionExecutorTelemetry, @unchecked Sendable {
     public typealias AccessibilityChecker = @Sendable () -> Bool
     public typealias AppleEventsChecker = @Sendable (String) -> MacroPermissionStatus
 
-    private let queue = DispatchQueue(label: "dev.owo.macros.action-executor", qos: .userInitiated)
+    /// Default shell deadline (`30 s`) so a hung macro cannot stall later work forever.
+    public static let defaultShellTimeoutMs: UInt64 = 30_000
+
+    private let fastQueue = DispatchQueue(label: "dev.owo.macros.action-executor.fast", qos: .userInitiated)
+    private let shellQueue = DispatchQueue(label: "dev.owo.macros.action-executor.shell", qos: .userInitiated)
     private let pasteboardLock = NSLock()
+    private let statsLock = NSLock()
     private let accessibilityChecker: AccessibilityChecker
     private let appleEventsChecker: AppleEventsChecker
+    private let shellTimeoutMs: UInt64
+    private var _shellTimeoutCount: UInt64 = 0
+    private var _shellFailureCount: UInt64 = 0
+
+    public var shellTimeoutCount: UInt64 {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _shellTimeoutCount
+    }
+
+    public var shellFailureCount: UInt64 {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return _shellFailureCount
+    }
 
     public init(
         accessibilityChecker: @escaping AccessibilityChecker = { AXIsProcessTrusted() },
-        appleEventsChecker: @escaping AppleEventsChecker = { AppleEventsPreflight.checkStatus(targetBundleId: $0) }
+        appleEventsChecker: @escaping AppleEventsChecker = { AppleEventsPreflight.checkStatus(targetBundleId: $0) },
+        shellTimeoutMs: UInt64 = SystemMacroActionExecutor.defaultShellTimeoutMs
     ) {
         self.accessibilityChecker = accessibilityChecker
         self.appleEventsChecker = appleEventsChecker
+        self.shellTimeoutMs = shellTimeoutMs
     }
 
     public func executeShellCommand(
@@ -201,15 +229,17 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
         cwd: String?,
         completion: @escaping @Sendable (Result<Int32, Error>) -> Void
     ) {
-        queue.async { [appleEventsChecker] in
+        shellQueue.async { [appleEventsChecker, shellTimeoutMs] in
             let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
+                self.recordShellFailure()
                 completion(.failure(OwoCtlError.invalidParams("shell_command requires non-empty command")))
                 return
             }
             if let targetBundleId = AppleEventsPreflight.inferredTargetBundleId(command: trimmed, args: args),
                 appleEventsChecker(targetBundleId) == .denied
             {
+                self.recordShellFailure()
                 completion(.failure(MacroAutomationError.appleEventsPermissionDenied(targetBundleId: targetBundleId)))
                 return
             }
@@ -233,12 +263,44 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
             process.standardError = FileHandle.nullDevice
             do {
                 try process.run()
-                process.waitUntilExit()
+                let finished = DispatchSemaphore(value: 0)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    process.waitUntilExit()
+                    finished.signal()
+                }
+                let timeoutNs = Int(min(shellTimeoutMs, UInt64(Int.max / 1_000_000))) * 1_000_000
+                if finished.wait(timeout: .now() + .nanoseconds(timeoutNs)) == .timedOut {
+                    process.terminate()
+                    _ = finished.wait(timeout: .now() + .milliseconds(250))
+                    if process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                    }
+                    self.recordShellTimeout()
+                    completion(.failure(OwoCtlError.ioError(
+                        context: "shell_command",
+                        code: ETIMEDOUT,
+                        message: "shell command exceeded \(shellTimeoutMs) ms"
+                    )))
+                    return
+                }
                 completion(.success(process.terminationStatus))
             } catch {
+                self.recordShellFailure()
                 completion(.failure(error))
             }
         }
+    }
+
+    private func recordShellTimeout() {
+        statsLock.lock()
+        _shellTimeoutCount &+= 1
+        statsLock.unlock()
+    }
+
+    private func recordShellFailure() {
+        statsLock.lock()
+        _shellFailureCount &+= 1
+        statsLock.unlock()
     }
 
     public func executeClipboardText(
@@ -246,7 +308,7 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
         autoPaste: Bool,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) {
-        queue.async { [pasteboardLock, accessibilityChecker] in
+        fastQueue.async { [pasteboardLock, accessibilityChecker] in
             pasteboardLock.lock()
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
@@ -313,7 +375,7 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, @unchecked Se
         sourceUserData: Int64 = 0,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) {
-        queue.async { [accessibilityChecker] in
+        fastQueue.async { [accessibilityChecker] in
             guard accessibilityChecker() else {
                 completion(.failure(GlobalHotkeyError.accessibilityPermissionDenied))
                 return
@@ -725,9 +787,16 @@ public final class MacroVault: Sendable {
             .appendingPathComponent("macros", isDirectory: true)
     }
 
-    /// Loads persisted bindings from `macros.json`, applying one-time schema < 3 cleanup of the legacy
-    /// auto-seeded global ⌘O compare bindings. Returns `nil` only when `macros.json` does not exist (`ENOENT`).
+    /// Loads persisted bindings from `macros.json` with zero disk writes.
+    /// Returns `nil` only when `macros.json` does not exist (`ENOENT`).
     public func loadBindings() throws -> [MacroBinding]? {
+        try loadDocument()?.bindings
+    }
+
+    /// Applies one-time schema < 3 cleanup of the legacy auto-seeded global ⌘O compare bindings.
+    /// Writes `macros.json` only when a migration is required.
+    @discardableResult
+    public func migrateBindingsIfNeeded() throws -> [MacroBinding]? {
         try loadAndMigrateDocument()?.bindings
     }
 
@@ -763,8 +832,8 @@ public final class MacroVault: Sendable {
     public func loadOrSeedDefaultBindings(
         seedProvider: () -> [MacroBinding] = MacroDispatcher.defaultFirstRunBindings
     ) throws -> [MacroBinding] {
-        if let doc = try loadAndMigrateDocument() {
-            return doc.bindings
+        if let migrated = try migrateBindingsIfNeeded() {
+            return migrated
         }
         let seeded = seedProvider()
         try saveBindings(seeded)

@@ -82,7 +82,7 @@ private func runValidateManifest(path: String) -> Int32 {
 private func runDoctor() -> Int32 {
     let report = MacroDaemonRunner.doctorReport(redactPath: redactHomePath)
     printJSON(report)
-    return 0
+    return MacroDaemonRunner.doctorExitCode(report: report)
 }
 
 private func runSelfCheck() -> Int32 {
@@ -222,12 +222,14 @@ private func runDaemon(socketArg: String?, once: Bool) -> Int32 {
     }
     defer { instanceLock?.release() }
 
+    let hostAdapter = HeadlessMacroSessionHostAdapter()
     return MacroDaemonRunner.run(
         socketPath: resolvedPath,
         once: once,
         hidSource: once ? nil : IOHIDManagerKeypadSource(),
         vault: MacroVault(),
-        standaloneFallback: !once
+        standaloneFallback: !once,
+        hostAdapter: hostAdapter
     )
 }
 
@@ -272,13 +274,13 @@ private final class ShutdownFlag: @unchecked Sendable {
 
 /// `@MainActor` UI coordinator hosting the top-bar `NSStatusItem` and Variant C Pinnable Studio Window.
 @MainActor
-private final class MacrosWindowSession {
+private final class MacrosWindowHost {
     let vault: MacroVault
     let socketPath: String
-    let bridge: MacroDaemonRuntimeBridge
     let hidSource: IOHIDManagerKeypadSource
     let shutdownFlag: ShutdownFlag
     let statusItemController: MacrosStatusItemController
+    var daemonSession: MacroDaemonSession?
 
     private var studioBackend: MacrosStudioControlBackend?
     private var studioStore: MacrosStudioStore?
@@ -288,13 +290,11 @@ private final class MacrosWindowSession {
     init(
         vault: MacroVault,
         socketPath: String,
-        bridge: MacroDaemonRuntimeBridge,
         hidSource: IOHIDManagerKeypadSource,
         shutdownFlag: ShutdownFlag
     ) {
         self.vault = vault
         self.socketPath = socketPath
-        self.bridge = bridge
         self.hidSource = hidSource
         self.shutdownFlag = shutdownFlag
         self.statusItemController = MacrosStatusItemController(installStatusItem: true)
@@ -313,12 +313,13 @@ private final class MacrosWindowSession {
         }
     }
 
-    func attach(dispatcher: MacroDispatcher) {
+    func attach(session: MacroDaemonSession) {
+        daemonSession = session
         let backend = LiveMacrosStudioBackend.make(
-            dispatcher: dispatcher,
+            dispatcher: session.dispatcher,
             vault: vault,
             socketPath: socketPath,
-            bridge: bridge,
+            session: session,
             hidSource: hidSource
         )
         let store = MacrosStudioStore(backend: backend)
@@ -373,7 +374,7 @@ private final class MacrosWindowSession {
         guard !stopped else { return }
         stopped = true
         shutdownFlag.stop()
-        bridge.requestWake()
+        daemonSession?.requestWake()
         studioWindowHost.closeWindow()
         statusItemController.remove()
         let app = NSApplication.shared
@@ -435,44 +436,15 @@ private func runWindowMode(socketArg: String?) -> Int32 {
     app.applicationIconImage = MacrosAppIcon.resolveApplicationIcon()
 
     let vault = MacroVault()
-    let bridge = MacroDaemonRuntimeBridge()
     let hidSource = IOHIDManagerKeypadSource()
     let shutdownFlag = ShutdownFlag()
-    let session = MacrosWindowSession(
+    let windowHost = MacrosWindowHost(
         vault: vault,
         socketPath: resolvedPath,
-        bridge: bridge,
         hidSource: hidSource,
         shutdownFlag: shutdownFlag
     )
-
-    // Hop all background daemon callbacks to MainActor via `Task { @MainActor in ... }`
-    // (never `MainActor.assumeIsolated` from background threads).
-    bridge.onPauseChanged = { paused in
-        Task { @MainActor in session.updateBackend { $0.isPaused = paused } }
-    }
-    bridge.onCaptured = { trigger in
-        Task { @MainActor in session.updateBackend { $0.capture = MacrosStudioCaptureSnapshot(isActive: false, captured: trigger) } }
-    }
-    bridge.onBindingsChanged = { bindings in
-        Task { @MainActor in session.updateBackend { $0.bindings = bindings } }
-    }
-    bridge.onDevicesChanged = { devices in
-        Task { @MainActor in session.applyDevices(devices) }
-    }
-    bridge.onInputObserved = { event in
-        let formatted = MacrosStudioDaemonSnapshot.formatObservedInput(event)
-        Task { @MainActor in session.updateBackend { $0.lastKeyEventText = formatted } }
-    }
-    bridge.onConfigUpdated = { config in
-        Task { @MainActor in session.updateBackend { $0.appliedConfig = config } }
-    }
-    bridge.onConnectionChanged = { synced in
-        Task { @MainActor in session.updateBackend { $0.isSyncedToOwod = synced } }
-    }
-    bridge.onPermissionsUpdated = { snapshot in
-        Task { @MainActor in session.updateBackend { $0.permissions = snapshot } }
-    }
+    let hostAdapter = WindowMacroSessionHostAdapter(windowHost: windowHost)
 
     // Capture NSWorkspace.shared.notificationCenter on @MainActor before spawning the background daemon thread.
     let wakeCenter = NSWorkspace.shared.notificationCenter
@@ -496,13 +468,13 @@ private func runWindowMode(socketArg: String?) -> Int32 {
                 if Thread.isMainThread {
                     return MainActor.assumeIsolated { NSWorkspace.shared.open(url) }
                 }
-                final class OpenResult: @unchecked Sendable {
+                final class SettingsOpenResult: @unchecked Sendable {
                     private let lock = NSLock()
                     var opened = false
                     func set(_ v: Bool) { lock.lock(); opened = v; lock.unlock() }
                     func get() -> Bool { lock.lock(); defer { lock.unlock() }; return opened }
                 }
-                let result = OpenResult()
+                let result = SettingsOpenResult()
                 let sem = DispatchSemaphore(value: 0)
                 DispatchQueue.main.async {
                     result.set(NSWorkspace.shared.open(url))
@@ -525,44 +497,12 @@ private func runWindowMode(socketArg: String?) -> Int32 {
                 _ = sem.wait(timeout: .now() + .milliseconds(250))
             },
             wakeNotificationCenter: wakeCenter,
-            onPanelOpenTab: { rawTab in
-                let tab = MacrosPanelTab.parse(rawTab)
-                Task { @MainActor in
-                    session.openWindow(tab: tab)
-                }
-                return true
-            },
-            onPanelClose: {
-                Task { @MainActor in
-                    session.closeWindow()
-                }
-                return true
-            },
-            onRelaunch: {
-                switch shutdownFlag.claimRelaunch() {
-                case .shuttingDown:
-                    return false
-                case .alreadyClaimed:
-                    return true
-                case .claimed:
-                    let scheduled = ProcessRelauncher.relaunchCurrentProcess(
-                        serviceLabel: MacroPermissionId.canonicalBundleId
-                    ) {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
-                            session.stopApp()
-                        }
-                    }
-                    if !scheduled {
-                        shutdownFlag.releaseRelaunchClaim()
-                    }
-                    return scheduled
-                }
-            },
-            runtimeBridge: bridge,
+            hostAdapter: hostAdapter,
             shouldContinue: { shutdownFlag.isRunning() },
-            onDispatcherReady: { dispatcher in
+            onDispatcherReady: { _ in },
+            onSessionReady: { session in
                 Task { @MainActor in
-                    session.attach(dispatcher: dispatcher)
+                    windowHost.attach(session: session)
                 }
             }
         )
@@ -575,10 +515,10 @@ private func runWindowMode(socketArg: String?) -> Int32 {
     let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
     let sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     sigint.setEventHandler {
-        Task { @MainActor in session.stopApp() }
+        Task { @MainActor in windowHost.stopApp() }
     }
     sigterm.setEventHandler {
-        Task { @MainActor in session.stopApp() }
+        Task { @MainActor in windowHost.stopApp() }
     }
     sigint.resume()
     sigterm.resume()
@@ -587,9 +527,80 @@ private func runWindowMode(socketArg: String?) -> Int32 {
 
     sigint.cancel()
     sigterm.cancel()
-    session.stopApp()
+    windowHost.stopApp()
     daemonGroup.wait()
     return 0
+}
+
+/// Window host adapter hopping session publications onto `@MainActor`.
+private final class WindowMacroSessionHostAdapter: MacroSessionHostAdapter, @unchecked Sendable {
+    private let windowHost: MacrosWindowHost
+    private let shutdownFlag: ShutdownFlag
+
+    init(windowHost: MacrosWindowHost) {
+        self.windowHost = windowHost
+        self.shutdownFlag = windowHost.shutdownFlag
+    }
+
+    func openPanel(tab: String?) -> Bool {
+        let parsed = MacrosPanelTab.parse(tab)
+        Task { @MainActor in windowHost.openWindow(tab: parsed) }
+        return true
+    }
+
+    func closePanel() -> Bool {
+        Task { @MainActor in windowHost.closeWindow() }
+        return true
+    }
+
+    func relaunch() -> Bool {
+        switch shutdownFlag.claimRelaunch() {
+        case .shuttingDown:
+            return false
+        case .alreadyClaimed:
+            return true
+        case .claimed:
+            let scheduled = ProcessRelauncher.relaunchCurrentProcess(
+                serviceLabel: MacroPermissionId.canonicalBundleId
+            ) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+                    Task { @MainActor in self.windowHost.stopApp() }
+                }
+            }
+            if !scheduled {
+                shutdownFlag.releaseRelaunchClaim()
+            }
+            return scheduled
+        }
+    }
+
+    func publishPause(_ paused: Bool) {
+        Task { @MainActor in windowHost.updateBackend { $0.isPaused = paused } }
+    }
+    func publishCaptured(_ trigger: KeybindTrigger?) {
+        Task { @MainActor in
+            windowHost.updateBackend { $0.capture = MacrosStudioCaptureSnapshot(isActive: false, captured: trigger) }
+        }
+    }
+    func publishBindings(_ bindings: [MacroBinding]) {
+        Task { @MainActor in windowHost.updateBackend { $0.bindings = bindings } }
+    }
+    func publishDevices(_ devices: [HidDeviceInfo]) {
+        Task { @MainActor in windowHost.applyDevices(devices) }
+    }
+    func publishInput(_ event: UnifiedInputEvent) {
+        let formatted = MacrosStudioDaemonSnapshot.formatObservedInput(event)
+        Task { @MainActor in windowHost.updateBackend { $0.lastKeyEventText = formatted } }
+    }
+    func publishConnection(_ connected: Bool) {
+        Task { @MainActor in windowHost.updateBackend { $0.isSyncedToOwod = connected } }
+    }
+    func publishConfig(_ config: MacroLKGConfig) {
+        Task { @MainActor in windowHost.updateBackend { $0.appliedConfig = config } }
+    }
+    func publishPermissions(_ snapshot: MacroPermissionsSnapshot) {
+        Task { @MainActor in windowHost.updateBackend { $0.permissions = snapshot } }
+    }
 }
 
 @MainActor

@@ -232,7 +232,7 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
         let dispatcher = makeDispatcher(executor: RepostSpyExecutor())
         let shortcut = GlobalShortcutMatch(key: "f16", modifiers: ["cmd"])
         let pushedSets = LockedSwallowSets()
-        dispatcher.onBindingsChanged = { [weak dispatcher] _ in
+        dispatcher.addBindingsObserver { [weak dispatcher] _ in
             pushedSets.append(dispatcher?.globalSwallowedShortcuts() ?? [])
         }
 

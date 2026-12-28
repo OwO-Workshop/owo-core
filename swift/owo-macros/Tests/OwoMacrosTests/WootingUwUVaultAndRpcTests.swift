@@ -625,18 +625,20 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
         }
         let panel = PanelState()
 
+        let uwu = HidDeviceInfo(vendorId: 0x31E3, productId: 0x1510, productName: "Wooting UwU RGB", seized: true)
+        let host = ClosureMacroDispatcherHostPort()
+        host.devicesHandler = { [uwu] }
+        host.trustStatusHandler = { (accessibility: true, inputMonitoring: true) }
         let dispatcher = MacroDispatcher(
             clock: clock,
             baseBindings: [],
             sink: sink,
             actionExecutor: executor,
             vault: vault,
+            host: host,
             onPanelOpen: { panel.incOpen() },
             onPanelClose: { panel.incClose() }
         )
-        let uwu = HidDeviceInfo(vendorId: 0x31E3, productId: 0x1510, productName: "Wooting UwU RGB", seized: true)
-        dispatcher.devicesProvider = { [uwu] }
-        dispatcher.trustStatusProvider = { (accessibility: true, inputMonitoring: true) }
 
         // 1. macros.list (initially empty)
         let emptyList = try dispatcher.handleServiceCall(action: "list", arguments: [:])

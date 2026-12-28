@@ -3,8 +3,7 @@ import OwoCtlSwift
 import OwoMacros
 import OwoMacrosUI
 
-/// Thin production daemon adapter wiring the current `MacroDispatcher` / `MacroVault` /
-/// `MacroDaemonRuntimeBridge` into `MacrosStudioControlBackend`.
+/// Thin production daemon adapter wiring `MacroDaemonSession` into `MacrosStudioControlBackend`.
 ///
 /// Connected mutations route exclusively over `owod.sock` (`service.call` and `config.set`);
 /// local closures run only in standalone mode (`isSyncedToOwod == false`).
@@ -14,37 +13,38 @@ enum LiveMacrosStudioBackend {
         dispatcher: MacroDispatcher,
         vault: MacroVault,
         socketPath: String,
-        bridge: MacroDaemonRuntimeBridge,
+        session: MacroDaemonSession,
         hidSource: HidKeypadSource
     ) -> MacrosStudioControlBackend {
         let initialSnapshot = snapshot(
             from: dispatcher,
             vault: vault,
-            bridge: bridge,
+            session: session,
+            hidSource: hidSource,
             previous: MacrosStudioDaemonSnapshot()
         )
 
         return MacrosStudioControlBackend(
             initialSnapshot: initialSnapshot,
             socketPath: socketPath,
-            standaloneCall: { [weak dispatcher] action, arguments in
-                guard let dispatcher else {
-                    throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "macros dispatcher unavailable"))
+            standaloneCall: { [weak session] action, arguments in
+                guard let session else {
+                    throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "macros session unavailable"))
                 }
-                return try dispatcher.handleServiceCall(action: action, arguments: arguments)
+                return try session.handleServiceCall(action: action, arguments: arguments)
             },
-            standaloneUpdateSetting: { [bridge, vault, hidSource, weak dispatcher] key, value in
-                try bridge.applyLocalSetting(
-                    key: key,
-                    value: value,
-                    vault: vault,
-                    dispatcher: dispatcher,
-                    hidSource: hidSource
-                )
+            standaloneUpdateSetting: { [session, hidSource] key, value in
+                try session.applyLocalSetting(key: key, value: value, hidSource: hidSource)
             },
-            refreshProvider: { [weak dispatcher, bridge, vault] current in
+            refreshProvider: { [weak dispatcher, session, vault, hidSource] current in
                 guard let dispatcher else { return current }
-                return snapshot(from: dispatcher, vault: vault, bridge: bridge, previous: current)
+                return snapshot(
+                    from: dispatcher,
+                    vault: vault,
+                    session: session,
+                    hidSource: hidSource,
+                    previous: current
+                )
             },
             revealVault: {
                 MacrosStudioControlBackend.defaultRevealVault(at: vault.directoryURL)
@@ -55,15 +55,18 @@ enum LiveMacrosStudioBackend {
     static func snapshot(
         from dispatcher: MacroDispatcher,
         vault: MacroVault,
-        bridge: MacroDaemonRuntimeBridge,
+        session: MacroDaemonSession,
+        hidSource: HidKeypadSource,
         previous: MacrosStudioDaemonSnapshot
     ) -> MacrosStudioDaemonSnapshot {
         let bindings = dispatcher.currentBindings()
-        let devices = dispatcher.devicesProvider?() ?? previous.connectedDevices
+        let hostDevices = dispatcher.connectedDevices()
+        let devices = hostDevices.isEmpty ? hidSource.connectedDevices() : hostDevices
         let permissions: MacroPermissionsSnapshot
-        if let snap = dispatcher.permissionsSnapshotProvider?() {
+        if let snap = dispatcher.permissionsSnapshot() {
             permissions = snap
-        } else if let trust = dispatcher.trustStatusProvider?() {
+        } else {
+            let trust = dispatcher.trustStatus()
             let hasDevice = bindings.contains { $0.enabled && $0.trigger?.scope == .device }
             let existingAuto = previous.permissions.item(for: .automation)
             let existingAx = previous.permissions.item(for: .accessibility)
@@ -76,8 +79,6 @@ enum LiveMacrosStudioBackend {
                 canPromptAccessibility: existingAx?.canPrompt ?? true,
                 watchingAutomation: existingAuto?.watching ?? false
             )
-        } else {
-            permissions = previous.permissions
         }
         let captureStatus = dispatcher.captureController.status()
         return MacrosStudioDaemonSnapshot(
@@ -89,8 +90,8 @@ enum LiveMacrosStudioBackend {
                 isActive: captureStatus.active,
                 captured: captureStatus.captured
             ),
-            isSyncedToOwod: bridge.isSyncedToOwod,
-            appliedConfig: bridge.latestConfig,
+            isSyncedToOwod: session.isSyncedToOwod,
+            appliedConfig: session.latestConfig,
             vaultDisplayPath: MacrosStudioDaemonSnapshot.formatDisplayPath(vault.directoryURL.path),
             lastKeyEventText: previous.lastKeyEventText
         )

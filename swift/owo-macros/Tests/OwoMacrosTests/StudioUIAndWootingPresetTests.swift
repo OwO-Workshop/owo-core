@@ -418,12 +418,14 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         let clock = ManualClock(initialMs: 5_000)
         let sink = PresetSpySink()
         let executor = MockKeystrokeActionExecutor()
+        let host = ClosureMacroDispatcherHostPort()
         let dispatcher = MacroDispatcher(
             clock: clock,
             baseBindings: seeded,
             sink: sink,
             actionExecutor: executor,
-            vault: vault
+            vault: vault,
+            host: host
         )
 
         var copiedStrings: [String] = []
@@ -564,7 +566,7 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
             func snapshot() -> ([MacrosPanelTab?], Int) { lock.lock(); defer { lock.unlock() }; return (openedTabs, closeCount) }
         }
         let spy = PanelRpcSpy()
-        dispatcher.onPanelOpenTab = { rawTab in
+        host.openPanelHandler = { rawTab in
             let parsed = MacrosPanelTab.parse(rawTab)
             spy.recordOpen(parsed)
             Task { @MainActor in
@@ -572,7 +574,7 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
             }
             return true
         }
-        dispatcher.onPanelClose = {
+        host.closePanelHandler = {
             spy.recordClose()
             Task { @MainActor in
                 windowController.close()
