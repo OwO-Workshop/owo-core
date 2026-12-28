@@ -195,7 +195,7 @@ final class SpeakPublishQueue: @unchecked Sendable {
     private let lock = NSLock()
     private let drainLock = NSLock()
     private var sequencer = SpeakSequencedPublisher()
-    private var pending: [StatePublishParams] = []
+    private var pendingByKey: [String: StatePublishParams] = [:]
     private var serveThread: Thread?
     private var hostProvider: () -> OwoDaemonHost?
     let wakePipe: WakePipe
@@ -225,8 +225,7 @@ final class SpeakPublishQueue: @unchecked Sendable {
 
     func enqueueAsync(_ params: StatePublishParams) {
         let runDirect: Bool = lock.withLock {
-            sequencer.enqueue(key: params.key, payload: params.payload)
-            pending.append(params)
+            enqueueLocked(params)
             if let active = serveThread, active === Thread.current {
                 return true
             }
@@ -241,8 +240,7 @@ final class SpeakPublishQueue: @unchecked Sendable {
 
     func publishSync(_ params: StatePublishParams) throws {
         let onServeThread: Bool = lock.withLock {
-            sequencer.enqueue(key: params.key, payload: params.payload)
-            pending.append(params)
+            enqueueLocked(params)
             return serveThread === Thread.current || serveThread == nil
         }
         if onServeThread {
@@ -252,11 +250,16 @@ final class SpeakPublishQueue: @unchecked Sendable {
         wakePipe.signal()
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
-            let empty = lock.withLock { pending.isEmpty }
+            let empty = lock.withLock { pendingByKey.isEmpty }
             if empty { return }
             Thread.sleep(forTimeInterval: 0.005)
         }
         drain()
+    }
+
+    private func enqueueLocked(_ params: StatePublishParams) {
+        sequencer.enqueue(key: params.key, payload: params.payload)
+        pendingByKey[params.key] = params
     }
 
     func drain() {
@@ -265,8 +268,20 @@ final class SpeakPublishQueue: @unchecked Sendable {
         let batch: ([StatePublishParams], SpeakPublishDrain, OwoDaemonHost)? = lock.withLock {
             guard let host = hostProvider() else { return nil }
             let drained = sequencer.drain()
-            let items = pending
-            pending.removeAll(keepingCapacity: true)
+            let items: [StatePublishParams] = drained.items.compactMap { item in
+                guard var params = pendingByKey.removeValue(forKey: item.key) else { return nil }
+                var payload = params.payload
+                payload["sequence"] = .int(Int64(item.sequence))
+                params = StatePublishParams(
+                    serviceId: params.serviceId,
+                    key: params.key,
+                    summaryState: params.summaryState,
+                    payload: payload,
+                    hostId: params.hostId
+                )
+                return params
+            }
+            pendingByKey.removeAll(keepingCapacity: true)
             return (items, drained, host)
         }
         guard let batch else { return }
@@ -293,21 +308,10 @@ final class SpeakPublishQueue: @unchecked Sendable {
             }
         }
         for (index, params) in batch.0.enumerated() {
-            var payload = params.payload
-            if index < batch.1.items.count {
-                payload["sequence"] = .int(Int64(batch.1.items[index].sequence))
-            }
-            let sequenced = StatePublishParams(
-                serviceId: params.serviceId,
-                key: params.key,
-                summaryState: params.summaryState,
-                payload: payload,
-                hostId: params.hostId
-            )
             do {
-                _ = try host.publishState(sequenced)
+                _ = try host.publishState(params)
                 let seq = index < batch.1.items.count ? batch.1.items[index].sequence : 0
-                onPublished?(sequenced, seq, batch.1.gap)
+                onPublished?(params, seq, batch.1.gap)
             } catch {
                 onError?(error)
             }
@@ -423,7 +427,12 @@ public final class OwodProductLink: @unchecked Sendable {
         let client = try ensureUIClient(timeoutMs: request.timeoutMs ?? 5_000)
         let result = try client.callService(request)
         if let key = request.idempotencyKey {
-            lock.withLock { lastIdempotencyResults[key] = result }
+            lock.withLock {
+                lastIdempotencyResults[key] = result
+                if lastIdempotencyResults.count > 256, let oldest = lastIdempotencyResults.keys.first {
+                    lastIdempotencyResults.removeValue(forKey: oldest)
+                }
+            }
         }
         return result
     }
