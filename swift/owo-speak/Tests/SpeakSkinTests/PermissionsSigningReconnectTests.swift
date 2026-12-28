@@ -627,7 +627,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         _ = try dynamicController.stopDictation()
     }
 
-    func testInboundPublishQueueSerializesBackgroundPublishesOntoServeThread() throws {
+    func testSpeakPublishQueueSerializesBackgroundPublishesOntoServeThread() throws {
         let tmpDir = try makeTempDir("owo-inbound-queue")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let sockPath = tmpDir.appendingPathComponent("owod.sock").path

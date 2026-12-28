@@ -443,10 +443,12 @@ final class OwodProductLinkTests: XCTestCase {
                     let env = try Self.readEnvelope(from: conn)
                     switch env {
                     case .req(let id, "state.publish", let params):
-                        if params["payload"]?.objectValue?["gap"]?.boolValue == true
-                            || params["gap"]?.boolValue == true {
+                        let payload = params["payload"]?.objectValue
+                        if payload?["gap"]?.boolValue == true || params["gap"]?.boolValue == true {
                             gapSeen.set(1)
                             sawGap.fulfill()
+                        } else if (payload?["sequence"]?.uintValue ?? 0) == 0 {
+                            throw OwoCtlError.invalidFrame("published snapshot missing sequence")
                         }
                         try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
                     case .req(let id, _, _):
