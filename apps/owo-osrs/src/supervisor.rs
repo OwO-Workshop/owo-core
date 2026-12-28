@@ -56,6 +56,7 @@ impl SupervisorHandle {
     /// Starts the supervisor task on the current Tokio runtime.
     pub fn spawn(
         config: LauncherConfig,
+        saved_config_rev: u64,
         runner: Arc<dyn ProcessRunner>,
         events: EventSink,
         captures: Arc<CaptureCoordinator>,
@@ -65,7 +66,7 @@ impl SupervisorHandle {
         let (tx, rx) = mpsc::channel(32);
         let actor = RuneLiteSupervisor {
             config,
-            saved_config_rev: 0,
+            saved_config_rev,
             launched_config_rev: None,
             session_epoch: 0,
             fence_bridge_resurrection: false,
@@ -133,7 +134,17 @@ impl SupervisorHandle {
 
     /// `owod` session dropped: cancel captures and clear bridge presence.
     pub fn owod_disconnected(&self) {
-        let _ = self.tx.try_send(SupervisorCommand::OwodDisconnected);
+        if self
+            .tx
+            .try_send(SupervisorCommand::OwodDisconnected)
+            .is_err()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(SupervisorCommand::OwodDisconnected).await;
+            });
+        }
     }
 
     /// Records a newly saved launcher config for the next launch.

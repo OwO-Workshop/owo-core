@@ -382,6 +382,7 @@ impl OsrsService {
         }
         let handle = SupervisorHandle::spawn(
             self.snapshot_config(),
+            self.saved_config_rev.load(Ordering::SeqCst),
             Arc::clone(&self.runner),
             self.events.clone(),
             self.captures.clone(),
@@ -784,6 +785,15 @@ mod tests {
         assert_eq!(runner.spawn_count(), 2);
 
         let _ = svc.handle_call("osrs.close", &Map::new()).await?;
+        let mut disconnected = Map::new();
+        disconnected.insert("bridge_connected".to_owned(), Value::Bool(false));
+        let _ = svc.handle_call("bridge_state", &disconnected).await?;
+        let reconnected = svc.handle_call("bridge_state", &live).await?;
+        assert_eq!(
+            reconnected["session"]["state"],
+            Value::String("running".to_owned())
+        );
+
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
