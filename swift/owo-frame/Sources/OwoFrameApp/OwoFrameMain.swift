@@ -97,7 +97,7 @@ struct OwoFrameMain {
         let controller = FrameController(
             windowBackend: windowBackend,
             captureBackend: LiveScreenCaptureBackend(),
-            inputBackend: LiveInputSynthesisBackend(windowBackend: windowBackend),
+            inputBackend: LiveInputSynthesisBackend(),
             permissions: permissions
         )
         let session = FrameDaemonSession(socketPath: socketPath, controller: controller, standaloneFallback: true)
@@ -135,7 +135,7 @@ struct OwoFrameMain {
         let permissions = PermissionCoordinator(backend: permBackend, guiCapable: true)
         let windowBackend = AXWindowBackend()
         let captureBackend = LiveScreenCaptureBackend()
-        let inputBackend = LiveInputSynthesisBackend(windowBackend: windowBackend)
+        let inputBackend = LiveInputSynthesisBackend()
         let controller = FrameController(
             windowBackend: windowBackend,
             captureBackend: captureBackend,

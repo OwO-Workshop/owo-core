@@ -236,7 +236,7 @@ public final class AccessibilityTrustWatcher: @unchecked Sendable {
 public final class AXWindowBackend: FrameWindowBackend, @unchecked Sendable {
     public static let axTimeoutSeconds: Float = 0.5
 
-    /// System processes whose windows must never be snapped.
+    /// System processes whose windows must never be snapped or focused.
     private static let ignoredBundleIDs: Set<String> = [
         "com.apple.dock",
         "com.apple.WindowManager",
@@ -331,56 +331,35 @@ public final class AXWindowBackend: FrameWindowBackend, @unchecked Sendable {
         results.reserveCapacity(rawList.count)
 
         for entry in rawList {
-            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 else {
+            guard let info = parseCGWindowEntry(entry, displays: displays, focusedId: focusedId) else {
                 continue
             }
-            guard let widNum = entry[kCGWindowNumber as String] as? NSNumber,
-                  let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber,
-                  let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
-                  let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
-            else {
+            if let appNeedle, !info.app.lowercased().contains(appNeedle) {
                 continue
             }
-            let pid = pidNum.int32Value
-            let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
-            if let running = NSRunningApplication(processIdentifier: pid),
-               let bundleId = running.bundleIdentifier,
-               Self.ignoredBundleIDs.contains(bundleId)
-            {
+            if let screenID, info.screenId != screenID {
                 continue
             }
-            if let appNeedle, !ownerName.lowercased().contains(appNeedle) {
-                continue
-            }
-
-            let bounds = ScreenRect(
-                x: Double(cgRect.origin.x),
-                y: Double(cgRect.origin.y),
-                width: Double(cgRect.size.width),
-                height: Double(cgRect.size.height)
-            )
-            guard bounds.width >= 1, bounds.height >= 1 else { continue }
-
-            let display = FrameGeometry.displayContaining(rect: bounds, displays: displays)
-            if let screenID, display?.displayId != screenID {
-                continue
-            }
-
-            let wid = widNum.uint32Value
-            let title = (entry[kCGWindowName as String] as? String) ?? ""
-            results.append(WindowInfo(
-                windowId: wid,
-                pid: pid,
-                app: ownerName,
-                title: title,
-                bounds: bounds,
-                screenId: display?.displayId,
-                focused: focusedId == wid,
-                minSize: nil,
-                resizable: true
-            ))
+            results.append(info)
         }
         return results
+    }
+
+    public func window(windowID: UInt32) throws -> WindowInfo? {
+        guard AXIsProcessTrusted() else {
+            throw FrameError.accessibilityPermissionDenied
+        }
+        guard let located = try locateAXWindow(windowID: windowID) else {
+            return nil
+        }
+        configureTimeout(located.appElement)
+        configureTimeout(located.windowElement)
+        return try inspectWindowElement(
+            located.windowElement,
+            pid: located.pid,
+            focused: located.isFocused,
+            requireModifiable: false
+        )
     }
 
     public func focusedWindow() throws -> WindowInfo? {
@@ -417,14 +396,68 @@ public final class AXWindowBackend: FrameWindowBackend, @unchecked Sendable {
         let windowElement = unsafeDowncast(focusedWinRef, to: AXUIElement.self)
         configureTimeout(windowElement)
 
-        return try inspectWindowElement(windowElement, pid: pid, focused: true)
+        return try inspectWindowElement(windowElement, pid: pid, focused: true, requireModifiable: true)
+    }
+
+    public func focusWindow(windowID: UInt32?, app: String?) throws -> WindowInfo {
+        guard AXIsProcessTrusted() else {
+            throw FrameError.accessibilityPermissionDenied
+        }
+
+        if let wid = windowID {
+            if let located = try locateAXWindow(windowID: wid) {
+                guard !isIgnoredProcess(pid: located.pid) else {
+                    throw FrameError.windowNotFound(wid)
+                }
+                activateApplication(pid: located.pid)
+                try raiseAXWindow(located.windowElement, windowID: wid)
+                return try inspectWindowElement(
+                    located.windowElement,
+                    pid: located.pid,
+                    focused: true,
+                    requireModifiable: false
+                )
+            }
+            guard let fallback = try cgWindowInfo(windowID: wid) else {
+                throw FrameError.windowNotFound(wid)
+            }
+            activateApplication(pid: fallback.pid)
+            return focusedCopy(of: fallback)
+        }
+
+        guard let appQuery = app else {
+            throw FrameError.invalidArguments("frame.window_focus requires either 'window_id' or 'app'")
+        }
+        let needle = appQuery.lowercased()
+        let candidates = try windows(screenID: nil, app: nil, onScreenOnly: false)
+        guard let target = candidates.first(where: { win in
+            if win.app.lowercased().contains(needle) { return true }
+            if let bundle = NSRunningApplication(processIdentifier: win.pid)?.bundleIdentifier,
+               bundle.lowercased().contains(needle)
+            {
+                return true
+            }
+            return false
+        }) else {
+            throw FrameError.appNotFound(appQuery)
+        }
+
+        let axTarget = try findAXWindowElement(pid: target.pid, windowID: target.windowId)
+        activateApplication(pid: target.pid)
+        if let axWin = axTarget?.windowElement {
+            try raiseAXWindow(axWin, windowID: target.windowId)
+            if let inspected = try? inspectWindowElement(axWin, pid: target.pid, focused: true, requireModifiable: false) {
+                return inspected
+            }
+        }
+
+        return focusedCopy(of: target)
     }
 
     public func applyBounds(
         windowID: UInt32,
         targetAXRect: ScreenRect,
-        zone: SnapZone?,
-        visibleAXRect: ScreenRect?
+        settleOrigin: (@Sendable (ScreenRect) -> ScreenPoint?)?
     ) throws -> ScreenRect {
         guard AXIsProcessTrusted() else {
             throw FrameError.accessibilityPermissionDenied
@@ -456,15 +489,7 @@ public final class AXWindowBackend: FrameWindowBackend, @unchecked Sendable {
 
         var settled = try readBounds(windowElement)
 
-        // Character-grid terminal alignment (Ghostty, Terminal, iTerm2) for right/bottom zones.
-        if let zone, let visibleAXRect,
-           let alignedOrigin = FrameGeometry.alignSettledOrigin(
-               zone: zone,
-               requested: targetAXRect,
-               settled: settled,
-               visibleFrame: visibleAXRect
-           )
-        {
+        if let alignedOrigin = settleOrigin?(settled) {
             try writePosition(windowElement, x: alignedOrigin.x, y: alignedOrigin.y)
             settled = try readBounds(windowElement)
         }
@@ -513,7 +538,133 @@ public final class AXWindowBackend: FrameWindowBackend, @unchecked Sendable {
         return wid
     }
 
-    private func locateAXWindow(windowID: UInt32) throws -> (pid: pid_t, appElement: AXUIElement, windowElement: AXUIElement)? {
+    private func isIgnoredProcess(pid: pid_t) -> Bool {
+        guard let bundleId = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else {
+            return false
+        }
+        return Self.ignoredBundleIDs.contains(bundleId)
+    }
+
+    private func focusedCopy(of info: WindowInfo) -> WindowInfo {
+        WindowInfo(
+            windowId: info.windowId,
+            pid: info.pid,
+            app: info.app,
+            title: info.title,
+            bounds: info.bounds,
+            screenId: info.screenId,
+            focused: true,
+            minSize: info.minSize,
+            resizable: info.resizable
+        )
+    }
+
+    private func parseCGWindowEntry(
+        _ entry: [String: Any],
+        displays: [DisplayInfo],
+        focusedId: UInt32?
+    ) -> WindowInfo? {
+        guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0,
+              let widNum = entry[kCGWindowNumber as String] as? NSNumber,
+              let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber,
+              let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+              let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
+        else {
+            return nil
+        }
+        let pid = pidNum.int32Value
+        guard !isIgnoredProcess(pid: pid) else { return nil }
+        let bounds = ScreenRect(
+            x: Double(cgRect.origin.x),
+            y: Double(cgRect.origin.y),
+            width: Double(cgRect.size.width),
+            height: Double(cgRect.size.height)
+        )
+        guard bounds.width >= 1, bounds.height >= 1 else { return nil }
+        let wid = widNum.uint32Value
+        let display = FrameGeometry.displayContaining(rect: bounds, displays: displays)
+        let ownerName = (entry[kCGWindowOwnerName as String] as? String) ?? ""
+        let title = (entry[kCGWindowName as String] as? String) ?? ""
+        return WindowInfo(
+            windowId: wid,
+            pid: pid,
+            app: ownerName,
+            title: title,
+            bounds: bounds,
+            screenId: display?.displayId,
+            focused: focusedId == wid,
+            minSize: nil,
+            resizable: true
+        )
+    }
+
+    private func cgWindowEntry(windowID: UInt32) -> [String: Any]? {
+        guard windowID > 0,
+              let rawList = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
+              let entry = rawList.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID })
+        else {
+            return nil
+        }
+        return entry
+    }
+
+    private func cgWindowInfo(windowID: UInt32) throws -> WindowInfo? {
+        guard let entry = cgWindowEntry(windowID: windowID) else {
+            return nil
+        }
+        return parseCGWindowEntry(entry, displays: try screens(), focusedId: focusedWindowIDBestEffort())
+    }
+
+    private func findAXWindowElement(
+        pid: pid_t,
+        windowID: UInt32
+    ) throws -> (appElement: AXUIElement, windowElement: AXUIElement)? {
+        let appElement = AXUIElementCreateApplication(pid)
+        configureTimeout(appElement)
+        var listRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &listRef)
+        try checkAXError(err, context: "enumerate app windows", allowNoValue: true)
+        guard let axWindows = listRef as? [AXUIElement] else {
+            return nil
+        }
+        for candidate in axWindows {
+            configureTimeout(candidate)
+            var wid: CGWindowID = 0
+            if owoAXUIElementGetWindow(candidate, &wid) == .success, wid == windowID {
+                return (appElement, candidate)
+            }
+        }
+        return nil
+    }
+
+    private func activateApplication(pid: pid_t) {
+        let activateApp: @MainActor () -> Void = {
+            NSRunningApplication(processIdentifier: pid)?.activate()
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(activateApp)
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated(activateApp)
+            }
+        }
+    }
+
+    private func raiseAXWindow(_ windowElement: AXUIElement, windowID: UInt32) throws {
+        configureTimeout(windowElement)
+        _ = AXUIElementSetAttributeValue(windowElement, kAXMainAttribute as CFString, kCFBooleanTrue)
+        let raiseErr = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
+        if raiseErr == .cannotComplete {
+            throw FrameError.axTimeout("AXRaise on window \(windowID)")
+        }
+        if raiseErr == .apiDisabled {
+            throw FrameError.accessibilityPermissionDenied
+        }
+    }
+
+    private func locateAXWindow(
+        windowID: UInt32
+    ) throws -> (pid: pid_t, appElement: AXUIElement, windowElement: AXUIElement, isFocused: Bool)? {
         // Fast path: check focused window first.
         let systemWide = AXUIElementCreateSystemWide()
         configureTimeout(systemWide)
@@ -532,40 +683,37 @@ public final class AXWindowBackend: FrameWindowBackend, @unchecked Sendable {
                 let winElement = unsafeDowncast(focusedWinRef, to: AXUIElement.self)
                 var wid: CGWindowID = 0
                 if owoAXUIElementGetWindow(winElement, &wid) == .success, wid == windowID {
-                    return (pid, appElement, winElement)
+                    return (pid, appElement, winElement, true)
                 }
             }
         }
 
-        // Lookup owning PID via CGWindowListCopyWindowInfo and enumerate that app's AXWindows.
-        let allWindows = try windows(screenID: nil, app: nil, onScreenOnly: false)
-        guard let target = allWindows.first(where: { $0.windowId == windowID }) else {
+        // Targeted single-window PID lookup via CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID).
+        guard let entry = cgWindowEntry(windowID: windowID),
+              let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber
+        else {
             return nil
         }
-        let appElement = AXUIElementCreateApplication(target.pid)
-        configureTimeout(appElement)
-        var listRef: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &listRef)
-        try checkAXError(err, context: "enumerate app windows", allowNoValue: true)
-        guard let axWindows = listRef as? [AXUIElement] else {
+        let pid = pidNum.int32Value
+        guard let located = try findAXWindowElement(pid: pid, windowID: windowID) else {
             return nil
         }
-        for candidate in axWindows {
-            configureTimeout(candidate)
-            var wid: CGWindowID = 0
-            if owoAXUIElementGetWindow(candidate, &wid) == .success, wid == windowID {
-                return (target.pid, appElement, candidate)
-            }
-        }
-        return nil
+        return (pid, located.appElement, located.windowElement, false)
     }
 
-    private func inspectWindowElement(_ windowElement: AXUIElement, pid: pid_t, focused: Bool) throws -> WindowInfo {
-        try validateWindowModifiable(windowElement, pid: pid)
+    private func inspectWindowElement(
+        _ windowElement: AXUIElement,
+        pid: pid_t,
+        focused: Bool,
+        requireModifiable: Bool
+    ) throws -> WindowInfo {
+        if requireModifiable {
+            try validateWindowModifiable(windowElement, pid: pid)
+        }
         var wid: CGWindowID = 0
         let widErr = owoAXUIElementGetWindow(windowElement, &wid)
         if widErr != .success || wid == 0 {
-            throw FrameError.axOperationFailed("unable to resolve CGWindowID for focused window")
+            throw FrameError.axOperationFailed("unable to resolve CGWindowID for window")
         }
 
         let bounds = try readBounds(windowElement)

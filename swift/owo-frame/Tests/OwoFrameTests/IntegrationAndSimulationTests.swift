@@ -41,7 +41,7 @@ final class IntegrationAndSimulationTests: XCTestCase {
         let permBackend = MockPermissionBackend(accessibilityTrusted: true, screenRecordingTrusted: true)
         let windowBackend = MockWindowBackend()
         let captureBackend = MockCaptureBackend(windowBackend: windowBackend)
-        let inputBackend = MockInputBackend(windowBackend: windowBackend)
+        let inputBackend = MockInputBackend()
         let permissions = PermissionCoordinator(backend: permBackend, guiCapable: true)
         let controller = FrameController(
             windowBackend: windowBackend,
@@ -121,7 +121,7 @@ final class IntegrationAndSimulationTests: XCTestCase {
             socketPath: hub.socketPath
         )
         XCTAssertEqual(focusReply["window_id"]?.uintValue, 101)
-        XCTAssertEqual(inputBackend.focusCount, 1)
+        XCTAssertEqual(windowBackend.focusCount, 1)
 
         let armReply = try callFrameControl(
             ServiceCallParams(serviceId: "frame", action: "set_agent_input", arguments: ["enabled": .bool(true)]),
@@ -446,7 +446,7 @@ final class IntegrationAndSimulationTests: XCTestCase {
 
         let windowBackend = MockWindowBackend(screens: displays)
         let captureBackend = MockCaptureBackend(windowBackend: windowBackend)
-        let inputBackend = MockInputBackend(windowBackend: windowBackend)
+        let inputBackend = MockInputBackend()
         let controller = FrameController(
             windowBackend: windowBackend,
             captureBackend: captureBackend,
