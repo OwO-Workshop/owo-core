@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import OwoCtlSwift
@@ -60,16 +61,71 @@ public struct ScreenshotResult: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Injectable screenshot capture backend seam (mocked in tests; backed by ScreenCaptureKit in app).
+/// Shareable window surface metadata returned by `FrameCaptureBackend.shareableSurfaces()`.
+public struct CaptureWindowSurface: Sendable, Equatable, Hashable {
+    public let windowId: UInt32
+    public let bounds: ScreenRect
+    public let isOnScreen: Bool
+    public let layer: Int
+    public let hasOwner: Bool
+    public let backingScale: Double?
+
+    public init(
+        windowId: UInt32,
+        bounds: ScreenRect,
+        isOnScreen: Bool = true,
+        layer: Int = 0,
+        hasOwner: Bool = true,
+        backingScale: Double? = nil
+    ) {
+        self.windowId = windowId
+        self.bounds = bounds
+        self.isOnScreen = isOnScreen
+        self.layer = layer
+        self.hasOwner = hasOwner
+        self.backingScale = backingScale
+    }
+}
+
+/// Shareable display and window snapshot returned by the raw-pixel capture OS port.
+public struct CaptureSurfaceSnapshot: Sendable, Equatable, Hashable {
+    public let displays: [DisplayInfo]
+    public let windows: [CaptureWindowSurface]
+
+    public init(displays: [DisplayInfo], windows: [CaptureWindowSurface]) {
+        self.displays = displays
+        self.windows = windows
+    }
+}
+
+/// Raw pixel buffer and backing scale returned by the raw-pixel capture OS port.
+public struct RawCaptureImage: @unchecked Sendable {
+    public let image: CGImage
+    public let backingScale: Double
+
+    public init(image: CGImage, backingScale: Double) {
+        self.image = image
+        self.backingScale = backingScale
+    }
+}
+
+/// Narrow raw-pixel OS port for screenshot capture (backed by `ScreenCaptureKit` in the app
+/// and synthetic pixel buffers in tests). Target resolution, clipping, cropping, downscaling,
+/// PNG encoding, clock-stamped `0600` persistence, and bounded timeout live in `FrameCapturePipeline`.
 public protocol FrameCaptureBackend: Sendable {
-    func capture(
-        target: ScreenshotTarget,
-        screenID: UInt32?,
-        windowID: UInt32?,
-        rect: ScreenRect?,
-        maxDimension: Int?,
-        outputDirectory: URL
-    ) throws -> ScreenshotResult
+    func shareableSurfaces() async throws -> CaptureSurfaceSnapshot
+    func captureDisplayImage(
+        displayID: UInt32,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        downscaled: Bool
+    ) async throws -> RawCaptureImage
+    func captureWindowImage(
+        windowID: UInt32,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        downscaled: Bool
+    ) async throws -> RawCaptureImage
 }
 
 /// Pure scaling and coordinate helpers for screenshot captures.

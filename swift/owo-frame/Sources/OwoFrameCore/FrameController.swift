@@ -15,6 +15,7 @@ public enum FrameError: Error, Sendable, Equatable, CustomStringConvertible {
     case axTimeout(String)
     case axOperationFailed(String)
     case captureBackendUnavailable
+    case captureTimeout(timeoutMs: Int)
     case captureFailed(String)
     case inputBackendUnavailable
     case inputOperationFailed(String)
@@ -32,7 +33,7 @@ public enum FrameError: Error, Sendable, Equatable, CustomStringConvertible {
             return .invalidParams
         case .windowNotModifiable:
             return .conflict
-        case .axTimeout:
+        case .axTimeout, .captureTimeout:
             return .timeout
         }
     }
@@ -63,6 +64,8 @@ public enum FrameError: Error, Sendable, Equatable, CustomStringConvertible {
             return "Accessibility operation failed: \(detail)"
         case .captureBackendUnavailable:
             return "Screenshot capture backend is not configured."
+        case .captureTimeout(let timeoutMs):
+            return "Screenshot capture timed out after \(timeoutMs)ms."
         case .captureFailed(let detail):
             return "Screenshot capture failed: \(detail)"
         case .inputBackendUnavailable:
@@ -106,13 +109,16 @@ public final class FrameController: @unchecked Sendable {
     public let captureBackend: (any FrameCaptureBackend)?
     public let inputBackend: (any FrameInputBackend)?
     public let captureDirectory: URL
+    public let captureTimeoutMs: Int
     public let permissions: PermissionCoordinator
     public let clock: any FrameClock
 
+    private let captureDrainCondition = NSCondition()
     private var _hotkeysRegistered: Bool = false
     private var _hotkeyConflict: Bool = false
     private var _agentInputEnabled: Bool
     private var _isDraining: Bool = false
+    private var _inFlightCaptures: Int = 0
     private var _lastSnapZone: SnapZone?
     private var _snapCount: UInt64 = 0
     private var _onQuitRequested: (@Sendable () -> Void)?
@@ -124,6 +130,7 @@ public final class FrameController: @unchecked Sendable {
         captureBackend: (any FrameCaptureBackend)? = nil,
         inputBackend: (any FrameInputBackend)? = nil,
         captureDirectory: URL = FrameCaptureStorage.defaultCaptureDirectory(),
+        captureTimeoutMs: Int = FrameCapturePipeline.defaultTimeoutMs,
         agentInputEnabled: Bool = false,
         permissions: PermissionCoordinator,
         clock: any FrameClock = SystemFrameClock(),
@@ -135,6 +142,7 @@ public final class FrameController: @unchecked Sendable {
         self.captureBackend = captureBackend
         self.inputBackend = inputBackend
         self.captureDirectory = captureDirectory
+        self.captureTimeoutMs = max(1, captureTimeoutMs)
         self._agentInputEnabled = agentInputEnabled
         self.permissions = permissions
         self.clock = clock
@@ -157,6 +165,10 @@ public final class FrameController: @unchecked Sendable {
 
     public var isDraining: Bool {
         serialLock.withLock { _isDraining }
+    }
+
+    public var inFlightCaptureCount: Int {
+        serialLock.withLock { _inFlightCaptures }
     }
 
     public var snapCount: UInt64 {
@@ -736,6 +748,7 @@ public final class FrameController: @unchecked Sendable {
             serialLock.withLock {
                 _isDraining = true
             }
+            waitForInFlightCapturesToDrain()
             notifyStateChanged()
             return [
                 "drained": .bool(true),
@@ -937,8 +950,10 @@ public final class FrameController: @unchecked Sendable {
             }
         }
 
-        if isDraining {
-            throw FrameError.serviceDraining
+        try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
         }
 
         // Strictly lazy Screen Recording TCC preflight.
@@ -952,20 +967,59 @@ public final class FrameController: @unchecked Sendable {
             throw FrameError.captureBackendUnavailable
         }
 
+        // Fence capture admission atomically against `_isDraining` under `serialLock`
+        // so `update.drain` blocks new captures and can wait cleanly for active ones.
+        try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
+            _inFlightCaptures += 1
+        }
+        defer {
+            serialLock.withLock {
+                _inFlightCaptures = max(0, _inFlightCaptures - 1)
+            }
+            captureDrainCondition.lock()
+            captureDrainCondition.broadcast()
+            captureDrainCondition.unlock()
+        }
+
+        let preferredFocusedWindowID: UInt32?
+        if target == .window, windowID == nil, permissions.isAccessibilityTrusted() {
+            preferredFocusedWindowID = (try? windowBackend.focusedWindow())?.windowId
+        } else {
+            preferredFocusedWindowID = nil
+        }
+
         do {
-            let result = try captureBackend.capture(
+            let result = try FrameCapturePipeline.capture(
+                backend: captureBackend,
                 target: target,
                 screenID: screenID,
                 windowID: windowID,
+                preferredFocusedWindowID: preferredFocusedWindowID,
                 rect: rect,
                 maxDimension: maxDim,
-                outputDirectory: captureDirectory
+                outputDirectory: captureDirectory,
+                clock: clock,
+                timeoutMs: captureTimeoutMs
             )
             return try encodeToJSONObject(result)
         } catch let err as FrameError where err == .screenRecordingPermissionDenied {
             _ = permissions.handleActionTimeMissingPermission(.screenRecording)
             notifyStateChanged()
             throw err
+        }
+    }
+
+    private func waitForInFlightCapturesToDrain() {
+        let deadline = Date().addingTimeInterval(Double(captureTimeoutMs) / 1_000.0 + 0.1)
+        captureDrainCondition.lock()
+        defer { captureDrainCondition.unlock() }
+        while serialLock.withLock({ _inFlightCaptures > 0 }) {
+            if !captureDrainCondition.wait(until: deadline) {
+                break
+            }
         }
     }
 

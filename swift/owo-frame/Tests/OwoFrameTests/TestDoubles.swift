@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import OwoCtlSwift
@@ -286,131 +287,138 @@ final class MockCaptureBackend: FrameCaptureBackend, @unchecked Sendable {
     private let lock = NSLock()
     private let windowBackend: MockWindowBackend
     private var _captureCount = 0
+    private var _cancelledCount = 0
     private var _injectedError: FrameError?
+    private var _delayMs: UInt64 = 0
+    private var _hangUntilCancelled = false
+    private var _surfacesOverride: CaptureSurfaceSnapshot?
+    private var _onCaptureEntered: (@Sendable () -> Void)?
 
     init(windowBackend: MockWindowBackend) {
         self.windowBackend = windowBackend
     }
 
     var captureCount: Int { lock.withLock { _captureCount } }
+    var cancelledCount: Int { lock.withLock { _cancelledCount } }
 
     func setInjectedError(_ error: FrameError?) {
         lock.withLock { _injectedError = error }
     }
 
-    func capture(
-        target: ScreenshotTarget,
-        screenID: UInt32?,
-        windowID: UInt32?,
-        rect: ScreenRect?,
-        maxDimension: Int?,
-        outputDirectory: URL
-    ) throws -> ScreenshotResult {
-        if let injected = lock.withLock({ _injectedError }) {
-            throw injected
-        }
+    func setDelayMs(_ delayMs: UInt64) {
+        lock.withLock { _delayMs = delayMs }
+    }
 
+    func setHangUntilCancelled(_ hang: Bool) {
+        lock.withLock { _hangUntilCancelled = hang }
+    }
+
+    func setSurfacesOverride(_ snapshot: CaptureSurfaceSnapshot?) {
+        lock.withLock { _surfacesOverride = snapshot }
+    }
+
+    func setOnCaptureEntered(_ handler: (@Sendable () -> Void)?) {
+        lock.withLock { _onCaptureEntered = handler }
+    }
+
+    func shareableSurfaces() async throws -> CaptureSurfaceSnapshot {
+        if let override = lock.withLock({ _surfacesOverride }) {
+            return override
+        }
         let screens = try windowBackend.screens()
-        guard !screens.isEmpty else {
-            throw FrameError.noDisplaysAvailable
+        let windows = try windowBackend.windows(screenID: nil, app: nil, onScreenOnly: false).map { win in
+            CaptureWindowSurface(
+                windowId: win.windowId,
+                bounds: win.bounds,
+                isOnScreen: true,
+                layer: 0,
+                hasOwner: true
+            )
         }
+        return CaptureSurfaceSnapshot(displays: screens, windows: windows)
+    }
 
-        let boundsPoints: ScreenRect
-        let backingScale: Double
-        let resolvedScreenId: UInt32?
-        let resolvedWindowId: UInt32?
-
-        switch target {
-        case .screen:
-            let display: DisplayInfo
-            if let sid = screenID {
-                guard let found = screens.first(where: { $0.displayId == sid }) else {
-                    throw FrameError.screenNotFound(sid)
-                }
-                display = found
-            } else {
-                display = screens.first(where: \.primary) ?? screens[0]
-            }
-            boundsPoints = display.frame
-            backingScale = display.scale
-            resolvedScreenId = display.displayId
-            resolvedWindowId = nil
-
-        case .window:
-            let targetWin: WindowInfo
-            if let wid = windowID {
-                guard let found = windowBackend.window(id: wid) else {
-                    throw FrameError.windowNotFound(wid)
-                }
-                targetWin = found
-            } else {
-                guard let focused = try windowBackend.focusedWindow() else {
-                    throw FrameError.noFocusedWindow
-                }
-                targetWin = focused
-            }
-            let display = FrameGeometry.displayContaining(rect: targetWin.bounds, displays: screens)
-            boundsPoints = targetWin.bounds
-            backingScale = display?.scale ?? 2.0
-            resolvedScreenId = display?.displayId
-            resolvedWindowId = targetWin.windowId
-
-        case .region:
-            guard let rect, rect.isFiniteAndValid else {
-                throw FrameError.invalidArguments("region capture requires valid positive rect")
-            }
-            let display: DisplayInfo
-            if let sid = screenID {
-                guard let found = screens.first(where: { $0.displayId == sid }) else {
-                    throw FrameError.screenNotFound(sid)
-                }
-                display = found
-            } else if let best = FrameGeometry.displayContaining(rect: rect, displays: screens) {
-                display = best
-            } else {
-                throw FrameError.noDisplaysAvailable
-            }
-            boundsPoints = rect
-            backingScale = display.scale
-            resolvedScreenId = display.displayId
-            resolvedWindowId = nil
+    func captureDisplayImage(
+        displayID: UInt32,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        downscaled: Bool
+    ) async throws -> RawCaptureImage {
+        try await waitIfConfigured()
+        let snapshot = try await shareableSurfaces()
+        guard let display = snapshot.displays.first(where: { $0.displayId == displayID }) else {
+            throw FrameError.screenNotFound(displayID)
         }
-
-        let nativeW = max(1, Int((boundsPoints.width * backingScale).rounded()))
-        let nativeH = max(1, Int((boundsPoints.height * backingScale).rounded()))
-        let dims = FrameCaptureMath.scaledPixelDimensions(
-            nativeWidth: nativeW,
-            nativeHeight: nativeH,
-            maxDimension: maxDimension
-        )
-
-        // Write a minimal valid PNG signature payload atomically with 0600 permissions.
-        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-        let filename = FrameCaptureStorage.makeFilename(target: target, unixMs: 1_750_000_000_000)
-        let fileURL = try FrameCaptureStorage.writeAtomicSecureFile(
-            data: pngHeader,
-            directory: outputDirectory,
-            filename: filename
-        )
-        let scales = FrameCaptureMath.effectiveScales(
-            imageWidth: dims.width,
-            imageHeight: dims.height,
-            boundsPoints: boundsPoints
-        )
-
+        let nativeW = max(1, Int((display.frame.width * display.scale).rounded()))
+        let nativeH = max(1, Int((display.frame.height * display.scale).rounded()))
+        let image = try Self.makeSyntheticImage(width: nativeW, height: nativeH)
         lock.withLock { _captureCount += 1 }
-        return ScreenshotResult(
-            path: fileURL.path,
-            boundsPoints: boundsPoints,
-            imageWidth: dims.width,
-            imageHeight: dims.height,
-            backingScale: backingScale,
-            effectiveScaleX: scales.scaleX,
-            effectiveScaleY: scales.scaleY,
-            target: target.rawValue,
-            screenId: resolvedScreenId,
-            windowId: resolvedWindowId
-        )
+        return RawCaptureImage(image: image, backingScale: display.scale)
+    }
+
+    func captureWindowImage(
+        windowID: UInt32,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        downscaled: Bool
+    ) async throws -> RawCaptureImage {
+        try await waitIfConfigured()
+        let snapshot = try await shareableSurfaces()
+        guard let win = snapshot.windows.first(where: { $0.windowId == windowID }) else {
+            throw FrameError.windowNotFound(windowID)
+        }
+        let scale = win.backingScale
+            ?? FrameGeometry.displayContaining(rect: win.bounds, displays: snapshot.displays)?.scale
+            ?? 2.0
+        let nativeW = max(1, Int((win.bounds.width * scale).rounded()))
+        let nativeH = max(1, Int((win.bounds.height * scale).rounded()))
+        let image = try Self.makeSyntheticImage(width: nativeW, height: nativeH)
+        lock.withLock { _captureCount += 1 }
+        return RawCaptureImage(image: image, backingScale: scale)
+    }
+
+    private func waitIfConfigured() async throws {
+        let (err, delayMs, hang, entered) = lock.withLock {
+            (_injectedError, _delayMs, _hangUntilCancelled, _onCaptureEntered)
+        }
+        entered?()
+        if let err { throw err }
+        if hang {
+            do {
+                try await Task.sleep(nanoseconds: 60_000_000_000)
+            } catch is CancellationError {
+                lock.withLock { _cancelledCount += 1 }
+                throw CancellationError()
+            }
+        } else if delayMs > 0 {
+            do {
+                try await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            } catch is CancellationError {
+                lock.withLock { _cancelledCount += 1 }
+                throw CancellationError()
+            }
+        }
+    }
+
+    static func makeSyntheticImage(width: Int, height: Int) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: max(1, width),
+            height: max(1, height),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw FrameError.captureFailed("failed to allocate synthetic CGContext")
+        }
+        ctx.setFillColor(red: 0.15, green: 0.35, blue: 0.65, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: max(1, width), height: max(1, height)))
+        guard let image = ctx.makeImage() else {
+            throw FrameError.captureFailed("failed to render synthetic CGImage")
+        }
+        return image
     }
 }
 
