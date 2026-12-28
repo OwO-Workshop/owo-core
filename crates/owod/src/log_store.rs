@@ -613,6 +613,12 @@ pub struct LogStoreStats {
     pub wal_truncate_runs: u64,
     pub checkpoint_busy_skips: u64,
     pub last_db_bytes: u64,
+    /// `true` when the batched writer thread has exited or marked itself dead.
+    #[serde(default)]
+    pub writer_dead: bool,
+    /// Last writer error observed by the batched writer, if any.
+    #[serde(default)]
+    pub last_write_error: Option<String>,
 }
 
 struct PendingQueue {
@@ -1075,13 +1081,42 @@ impl LogStore {
     }
 
     /// Returns a snapshot of writer and compaction telemetry counters.
+    ///
+    /// Reads stored counters and the writer-queue flags; it does not wait on the writer thread,
+    /// so a hung or dead writer cannot stall this check (`PROG-013`).
     pub fn stats(&self) -> Result<LogStoreStats, LogStoreError> {
-        let guard = self
+        let mut stats = self
             .shared
             .stats
             .lock()
+            .map_err(|_| LogStoreError::LockPoisoned)?
+            .clone();
+        let queue = self
+            .shared
+            .queue
+            .lock()
             .map_err(|_| LogStoreError::LockPoisoned)?;
-        Ok(guard.clone())
+        stats.writer_dead = queue.writer_dead;
+        stats.last_write_error = queue.last_write_error.clone();
+        Ok(stats)
+    }
+
+    /// Marks the writer dead and records `message` so hub health can observe a broken log pipeline.
+    ///
+    /// Used by isolated tests and monitor self-checks; production writer death uses the same flags.
+    pub fn inject_writer_fault(&self, message: impl Into<String>) -> Result<(), LogStoreError> {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .map_err(|_| LogStoreError::LockPoisoned)?;
+        queue.writer_dead = true;
+        queue.last_write_error = Some(message.into());
+        if let Ok(mut stats) = self.shared.stats.lock() {
+            stats.failed_batches = stats.failed_batches.saturating_add(1);
+        }
+        self.shared.queue_cv.notify_all();
+        Ok(())
     }
 
     /// Returns total on-disk bytes for `owo-log.db` plus its `-wal` sidecar.

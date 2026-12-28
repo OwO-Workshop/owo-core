@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::codec::{
-    RawEnvelope, RawWireFrame, WireFrame, read_frame, read_raw_wire_frame, read_wire_frame,
-    write_frame, write_raw_frame,
+    RawEnvelope, RawWireFrame, WireFrame, decode_frame, encode_frame, read_frame,
+    read_raw_wire_frame, read_wire_frame, validate_frame_len, write_frame, write_raw_frame,
 };
 use crate::error::{CtlError, ErrorCode, ErrorObject};
 use crate::model::{
@@ -135,7 +135,10 @@ pub fn negotiate_features(
 ) -> Result<Vec<String>, CtlError> {
     let mut client_set: HashSet<&str> =
         HashSet::with_capacity(client_features.len() + client_required_features.len());
-    for feat in client_features.iter().chain(client_required_features.iter()) {
+    for feat in client_features
+        .iter()
+        .chain(client_required_features.iter())
+    {
         if !is_valid_feature_name(feat) {
             return Err(CtlError::InvalidParams(format!(
                 "invalid client feature name '{feat}'"
@@ -245,9 +248,366 @@ pub fn negotiate_hello(
     Ok(res)
 }
 
+/// Successful sans-IO frame-#1 `hello` negotiation, including encoded `ResOk` reply bytes.
+#[derive(Debug)]
+pub struct HelloHandshakeAccepted {
+    /// Parsed (or legacy-synthesized) client `hello` parameters.
+    pub hello: HelloParams,
+    /// Length-prefixed `ResOk` bytes the transport must write before the session is active.
+    pub reply_bytes: Vec<u8>,
+    /// Fresh in-flight tracker for the negotiated session.
+    pub inflight: InflightTracker,
+    /// Negotiated maximum JSON frame size in bytes.
+    pub max_frame_bytes: usize,
+    /// Ephemeral `client_id` assigned during `hello`.
+    pub client_id: String,
+    /// Negotiated `features[]` intersection.
+    pub negotiated_features: Vec<String>,
+    /// Peer-advertised protocol version string (`"1.0.0-legacy"` when bridged).
+    pub peer_protocol_version: String,
+    /// Negotiated protocol version string (`"1.0.0-legacy"` when bridged).
+    pub negotiated_protocol_version: String,
+    /// Compatibility verdict computed during `hello`.
+    pub protocol_compat: ProtocolCompat,
+    /// Peer role declared during `hello`.
+    pub peer_role: PeerRole,
+    /// Optional `service_id` claimed during `hello` (write ownership waits for `service.register`).
+    pub peer_service_id: Option<String>,
+    /// Hub epoch stamped into the handshake (`>= 1`).
+    pub hub_epoch: u64,
+}
+
+/// Fail-closed sans-IO frame-#1 `hello` rejection.
+#[derive(Debug)]
+pub struct HelloHandshakeRejected {
+    /// Typed handshake error.
+    pub error: CtlError,
+    /// Encoded `ResErr` bytes when a reply must be flushed before close; empty when the first
+    /// frame was not a `Req` and the connection should drop immediately.
+    pub reply_bytes: Vec<u8>,
+    /// When `true`, the transport writes `reply_bytes` and then closes.
+    pub close_after_flush: bool,
+}
+
+/// Outcome of [`accept_hello_frame`].
+#[derive(Debug)]
+pub enum HelloHandshakeOutcome {
+    /// Handshake succeeded; apply session metadata and write `reply_bytes`.
+    Accepted(Box<HelloHandshakeAccepted>),
+    /// Handshake failed closed.
+    Rejected(HelloHandshakeRejected),
+}
+
+fn encode_hello_ok(
+    id: u64,
+    result: Map<String, Value>,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, CtlError> {
+    encode_frame(&Envelope::ResOk { id, result }, max_frame_bytes)
+}
+
+fn encode_hello_err(id: u64, error: ErrorObject, max_frame_bytes: usize) -> Vec<u8> {
+    encode_frame(&Envelope::ResErr { id, error }, max_frame_bytes).unwrap_or_default()
+}
+
+fn reject_hello(
+    error: CtlError,
+    req_id: Option<u64>,
+    max_frame_bytes: usize,
+) -> HelloHandshakeOutcome {
+    let reply_bytes = match req_id {
+        Some(id) => encode_hello_err(id, error.to_error_object(), max_frame_bytes),
+        None => Vec::new(),
+    };
+    HelloHandshakeOutcome::Rejected(HelloHandshakeRejected {
+        close_after_flush: !reply_bytes.is_empty(),
+        reply_bytes,
+        error,
+    })
+}
+
+/// Sans-IO frame-#1 `hello` handshake.
+///
+/// `first_frame` is a complete `u32 BE` length-prefixed JSON control frame. The function performs
+/// SemVer 2.0.0 negotiation, the optional legacy-v1 bridge, odd `req.id` enforcement, and `owo-*`
+/// Team-ID namespace checks, then returns encoded `ResOk`/`ResErr` bytes without touching `Read`
+/// or `Write`.
+pub fn accept_hello_frame(
+    first_frame: &[u8],
+    peer: &VerifiedPeer,
+    config: &ServerConfig,
+    session_id: String,
+    snapshot: HelloSnapshot,
+) -> HelloHandshakeOutcome {
+    let max_frame_bytes = MAX_FRAME_BYTES;
+    let envelope = match decode_frame(first_frame, max_frame_bytes) {
+        Ok(env) => env,
+        Err(err) => return reject_hello(err, None, max_frame_bytes),
+    };
+
+    let (req_id, params) = match envelope {
+        Envelope::Req { id, method, params } if method == "hello" => {
+            if id.is_multiple_of(2) {
+                let err = CtlError::InvalidFrame(format!(
+                    "client hello req.id {id} must be odd (1, 3, 5, ...)"
+                ));
+                return reject_hello(err, Some(id), max_frame_bytes);
+            }
+            (id, params)
+        }
+        Envelope::Req { id, .. } => {
+            return reject_hello(CtlError::HandshakeRequired, Some(id), max_frame_bytes);
+        }
+        _ => {
+            return reject_hello(CtlError::HandshakeRequired, None, max_frame_bytes);
+        }
+    };
+
+    if let Some(Value::Number(num)) = params.get("protocol_version") {
+        return accept_legacy_v1_hello_frame(
+            req_id,
+            num.as_u64(),
+            params,
+            peer,
+            config,
+            session_id,
+            snapshot,
+        );
+    }
+
+    if params.contains_key("min_version") {
+        let err = CtlError::InvalidParams(
+            "legacy 'min_version' is forbidden in SemVer 2.0.0 hello; use 'min_protocol_version'"
+                .into(),
+        );
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    let hello: HelloParams = match serde_json::from_value(Value::Object(params)) {
+        Ok(parsed) => parsed,
+        Err(parse_err) => {
+            let err = CtlError::InvalidParams(format!("invalid hello params: {parse_err}"));
+            return reject_hello(err, Some(req_id), max_frame_bytes);
+        }
+    };
+
+    if let Some(ref sid) = hello.client.service_id
+        && let Err(err) = validate_service_namespace_registration(
+            sid,
+            peer.code_signing.as_ref(),
+            config.required_team_id.as_deref(),
+            config.enforce_team_id_for_owo,
+        )
+    {
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    let result = match negotiate_hello(config, &hello, session_id, snapshot) {
+        Ok(res) => res,
+        Err(err) => return reject_hello(err, Some(req_id), max_frame_bytes),
+    };
+
+    let res_val = match serde_json::to_value(&result) {
+        Ok(v) => v,
+        Err(err) => {
+            return reject_hello(
+                CtlError::InvalidFrame(format!("serialize hello result: {err}")),
+                Some(req_id),
+                max_frame_bytes,
+            );
+        }
+    };
+    let Value::Object(res_map) = res_val else {
+        return reject_hello(
+            CtlError::InvalidFrame("hello result did not serialize to object".into()),
+            Some(req_id),
+            max_frame_bytes,
+        );
+    };
+
+    let reply_bytes = match encode_hello_ok(req_id, res_map, max_frame_bytes) {
+        Ok(bytes) => bytes,
+        Err(err) => return reject_hello(err, Some(req_id), max_frame_bytes),
+    };
+    let negotiated_max = (result.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
+    let client_id = result
+        .client_id
+        .clone()
+        .unwrap_or_else(|| ephemeral_client_id_for_session(&result.session_id));
+    HelloHandshakeOutcome::Accepted(Box::new(HelloHandshakeAccepted {
+        hello: hello.clone(),
+        reply_bytes,
+        inflight: InflightTracker::new(),
+        max_frame_bytes: negotiated_max,
+        client_id,
+        negotiated_features: result.features,
+        peer_protocol_version: hello.protocol_version.to_string(),
+        negotiated_protocol_version: result.negotiated_protocol_version.to_string(),
+        protocol_compat: result.protocol_compat.unwrap_or(ProtocolCompat::Current),
+        peer_role: hello.role,
+        peer_service_id: hello.client.service_id.clone(),
+        hub_epoch: config.hub_epoch,
+    }))
+}
+
+fn accept_legacy_v1_hello_frame(
+    req_id: u64,
+    proto_int: Option<u64>,
+    params: Map<String, Value>,
+    peer: &VerifiedPeer,
+    config: &ServerConfig,
+    session_id: String,
+    snapshot: HelloSnapshot,
+) -> HelloHandshakeOutcome {
+    let max_frame_bytes = MAX_FRAME_BYTES;
+    if proto_int != Some(1) || params.contains_key("min_protocol_version") {
+        let err = CtlError::InvalidParams(
+            "protocol_version must be a SemVer MAJOR.MINOR.PATCH string".into(),
+        );
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    let legacy: LegacyV1HelloParams = match serde_json::from_value(Value::Object(params)) {
+        Ok(parsed) => parsed,
+        Err(parse_err) => {
+            let err =
+                CtlError::InvalidParams(format!("invalid legacy v1 hello params: {parse_err}"));
+            return reject_hello(err, Some(req_id), max_frame_bytes);
+        }
+    };
+
+    if legacy.min_version != 1 {
+        let err = CtlError::InvalidParams("invalid legacy v1 min_version".into());
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    let synthesized = HelloParams {
+        protocol: legacy.protocol,
+        protocol_version: ProtocolVersion::new(1, 0, 0),
+        min_protocol_version: ProtocolVersion::new(1, 0, 0),
+        spec_version: None,
+        max_frame_bytes: legacy.max_frame_bytes,
+        role: legacy.role,
+        client: legacy.client,
+        capabilities: legacy.capabilities,
+        features: Vec::new(),
+        required_features: Vec::new(),
+    };
+    if let Err(err) = synthesized.validate() {
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    if !config.allow_legacy_v1 {
+        let err = CtlError::UnsupportedVersion(UnsupportedVersionData::new(
+            config.protocol_version.to_string(),
+            config.min_protocol_version.to_string(),
+            LEGACY_V1_VERSION_STR,
+        ));
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    if config.hub_epoch == 0 {
+        let err = CtlError::InvalidParams("server hub_epoch must be >= 1".into());
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    if let Some(ref sid) = synthesized.client.service_id
+        && let Err(err) = validate_service_namespace_registration(
+            sid,
+            peer.code_signing.as_ref(),
+            config.required_team_id.as_deref(),
+            config.enforce_team_id_for_owo,
+        )
+    {
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    let negotiated_max = synthesized
+        .max_frame_bytes
+        .min(config.max_frame_bytes)
+        .min(MAX_FRAME_BYTES as u32);
+    let client_id = ephemeral_client_id_for_session(&session_id);
+    let check_res = HelloResult {
+        protocol: PROTOCOL_NAME.to_owned(),
+        negotiated_protocol_version: config.protocol_version,
+        server_protocol_version: config.protocol_version,
+        server_min_protocol_version: config.min_protocol_version,
+        protocol_compat: Some(ProtocolCompat::LegacyV1),
+        daemon_version: config.daemon_version.clone(),
+        session_id: session_id.clone(),
+        max_frame_bytes: negotiated_max,
+        ping_interval_ms: config.ping_interval_ms,
+        idle_timeout_ms: config.idle_timeout_ms,
+        capabilities: config.capabilities.clone(),
+        snapshot: snapshot.clone(),
+        features: Vec::new(),
+        client_id: Some(client_id.clone()),
+        hub_epoch: Some(config.hub_epoch),
+    };
+    if let Err(err) = check_res.validate() {
+        return reject_hello(err, Some(req_id), max_frame_bytes);
+    }
+
+    let res_val = serde_json::json!({
+        "protocol": PROTOCOL_NAME,
+        "negotiated_version": 1u32,
+        "daemon_version": config.daemon_version,
+        "session_id": session_id,
+        "max_frame_bytes": negotiated_max,
+        "ping_interval_ms": config.ping_interval_ms,
+        "idle_timeout_ms": config.idle_timeout_ms,
+        "capabilities": config.capabilities,
+        "snapshot": snapshot,
+    });
+    let Value::Object(res_map) = res_val else {
+        return reject_hello(
+            CtlError::InvalidFrame("legacy hello result did not serialize to object".into()),
+            Some(req_id),
+            max_frame_bytes,
+        );
+    };
+
+    let reply_bytes = match encode_hello_ok(req_id, res_map, max_frame_bytes) {
+        Ok(bytes) => bytes,
+        Err(err) => return reject_hello(err, Some(req_id), max_frame_bytes),
+    };
+    HelloHandshakeOutcome::Accepted(Box::new(HelloHandshakeAccepted {
+        hello: synthesized.clone(),
+        reply_bytes,
+        inflight: InflightTracker::new(),
+        max_frame_bytes: (negotiated_max as usize).min(MAX_FRAME_BYTES),
+        client_id,
+        negotiated_features: Vec::new(),
+        peer_protocol_version: LEGACY_V1_VERSION_STR.to_owned(),
+        negotiated_protocol_version: LEGACY_V1_VERSION_STR.to_owned(),
+        protocol_compat: ProtocolCompat::LegacyV1,
+        peer_role: synthesized.role,
+        peer_service_id: synthesized.client.service_id.clone(),
+        hub_epoch: config.hub_epoch,
+    }))
+}
+
+fn read_framed_json_bytes<R: Read>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, CtlError> {
+    let mut header = [0u8; 4];
+    reader
+        .read_exact(&mut header)
+        .map_err(|err| CtlError::io("read hello frame header", err))?;
+    let word = u32::from_be_bytes(header);
+    let payload_len = validate_frame_len(word, max_frame_bytes)?;
+    let mut frame = vec![0u8; 4usize.saturating_add(payload_len)];
+    frame[..4].copy_from_slice(&header);
+    reader
+        .read_exact(&mut frame[4..])
+        .map_err(|err| CtlError::io("read hello frame payload", err))?;
+    Ok(frame)
+}
+
 /// Per-session tracker enforcing odd client request parity, duplicate-ID rejection,
 /// `MAX_INFLIGHT_REQUESTS` limits, single terminal response emission, and idempotent `rpc.cancel`.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct InflightTracker {
     active: HashSet<u64>,
     completed: HashSet<u64>,
@@ -545,251 +905,48 @@ impl<S: Read + Write> CtlServerSession<S> {
 
     /// Enforces mandatory frame #1 `hello` handshake, replying with `ResOk` or fail-closed `ResErr`.
     ///
-    /// Supports both SemVer 2.0.0 `hello` payloads (with `features[]` intersection, local-only
-    /// `"scm_rights"`, `client_id`, `hub_epoch`, and optional `owo-*` Team-ID namespace check)
-    /// and the optional 1-release `allow_legacy_v1` integer `protocol_version: 1` bridge.
+    /// Thin I/O wrapper over [`accept_hello_frame`]: reads one framed payload, runs the sans-IO
+    /// handshake, writes the encoded reply, and applies negotiated session metadata.
     pub fn accept_hello(
         &mut self,
         config: &ServerConfig,
         session_id: String,
         snapshot: HelloSnapshot,
     ) -> Result<HelloParams, CtlError> {
-        let first = read_frame(&mut self.stream, self.max_frame_bytes)?;
-        let (req_id, params) = match first {
-            Envelope::Req { id, method, params } if method == "hello" => {
-                if id.is_multiple_of(2) {
-                    let err = CtlError::InvalidFrame(format!(
-                        "client hello req.id {id} must be odd (1, 3, 5, ...)"
-                    ));
-                    let _ = self.send_response_err(id, err.to_error_object());
-                    return Err(err);
+        let first_frame = read_framed_json_bytes(&mut self.stream, self.max_frame_bytes)?;
+        match accept_hello_frame(&first_frame, &self.peer, config, session_id, snapshot) {
+            HelloHandshakeOutcome::Accepted(ok) => {
+                self.stream
+                    .write_all(&ok.reply_bytes)
+                    .map_err(|err| CtlError::io("write hello ResOk", err))?;
+                self.apply_hello_accepted(&ok, config);
+                Ok(ok.hello)
+            }
+            HelloHandshakeOutcome::Rejected(err) => {
+                if !err.reply_bytes.is_empty() {
+                    let _ = self.stream.write_all(&err.reply_bytes);
                 }
-                (id, params)
+                Err(err.error)
             }
-            Envelope::Req { id, .. } => {
-                let err = CtlError::HandshakeRequired;
-                let _ = self.send_response_err(id, err.to_error_object());
-                return Err(err);
-            }
-            _ => {
-                return Err(CtlError::HandshakeRequired);
-            }
-        };
-
-        if let Some(Value::Number(num)) = params.get("protocol_version") {
-            return self.accept_legacy_v1_hello(
-                req_id,
-                num.as_u64(),
-                params,
-                config,
-                session_id,
-                snapshot,
-            );
         }
-
-        if params.contains_key("min_version") {
-            let err = CtlError::InvalidParams(
-                "legacy 'min_version' is forbidden in SemVer 2.0.0 hello; use 'min_protocol_version'"
-                    .into(),
-            );
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        let hello: HelloParams = match serde_json::from_value(Value::Object(params)) {
-            Ok(parsed) => parsed,
-            Err(parse_err) => {
-                let err = CtlError::InvalidParams(format!("invalid hello params: {parse_err}"));
-                let _ = self.send_response_err(req_id, err.to_error_object());
-                return Err(err);
-            }
-        };
-
-        if let Some(ref sid) = hello.client.service_id
-            && let Err(err) = validate_service_namespace_registration(
-                sid,
-                self.peer.code_signing.as_ref(),
-                config.required_team_id.as_deref(),
-                config.enforce_team_id_for_owo,
-            )
-        {
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        let result = match negotiate_hello(config, &hello, session_id, snapshot) {
-            Ok(res) => res,
-            Err(err) => {
-                let _ = self.send_response_err(req_id, err.to_error_object());
-                return Err(err);
-            }
-        };
-
-        let res_val = serde_json::to_value(&result)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize hello result: {err}")))?;
-        let Value::Object(res_map) = res_val else {
-            return Err(CtlError::InvalidFrame(
-                "hello result did not serialize to object".into(),
-            ));
-        };
-
-        self.send_response_ok(req_id, res_map)?;
-        self.max_frame_bytes = (result.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
-        self.peer_protocol_version = Some(hello.protocol_version.to_string());
-        self.negotiated_protocol_version = Some(result.negotiated_protocol_version.to_string());
-        self.protocol_compat = result.protocol_compat.unwrap_or(ProtocolCompat::Current);
-        self.negotiated_features = result.features;
-        self.client_id = result.client_id;
-        self.peer_role = Some(hello.role);
-        self.peer_service_id = hello.client.service_id.clone();
-        self.hub_epoch = config.hub_epoch;
-        self.direct_local_socket = config.direct_local_socket;
-        self.local_host_id = config.local_host_id.clone();
-        self.enforce_team_id_for_owo = config.enforce_team_id_for_owo;
-        self.required_team_id = config.required_team_id.clone();
-        self.handshaken = true;
-        Ok(hello)
     }
 
-    fn accept_legacy_v1_hello(
-        &mut self,
-        req_id: u64,
-        proto_int: Option<u64>,
-        params: Map<String, Value>,
-        config: &ServerConfig,
-        session_id: String,
-        snapshot: HelloSnapshot,
-    ) -> Result<HelloParams, CtlError> {
-        // Reject mixed SemVer + legacy integer fields or non-1 integers fail-closed.
-        if proto_int != Some(1) || params.contains_key("min_protocol_version") {
-            let err = CtlError::InvalidParams(
-                "protocol_version must be a SemVer MAJOR.MINOR.PATCH string".into(),
-            );
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        let legacy: LegacyV1HelloParams = match serde_json::from_value(Value::Object(params)) {
-            Ok(parsed) => parsed,
-            Err(parse_err) => {
-                let err =
-                    CtlError::InvalidParams(format!("invalid legacy v1 hello params: {parse_err}"));
-                let _ = self.send_response_err(req_id, err.to_error_object());
-                return Err(err);
-            }
-        };
-
-        if legacy.min_version != 1 {
-            let err = CtlError::InvalidParams("invalid legacy v1 min_version".into());
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        let synthesized = HelloParams {
-            protocol: legacy.protocol,
-            protocol_version: ProtocolVersion::new(1, 0, 0),
-            min_protocol_version: ProtocolVersion::new(1, 0, 0),
-            spec_version: None,
-            max_frame_bytes: legacy.max_frame_bytes,
-            role: legacy.role,
-            client: legacy.client,
-            capabilities: legacy.capabilities,
-            features: Vec::new(),
-            required_features: Vec::new(),
-        };
-        if let Err(err) = synthesized.validate() {
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        if !config.allow_legacy_v1 {
-            let err = CtlError::UnsupportedVersion(UnsupportedVersionData::new(
-                config.protocol_version.to_string(),
-                config.min_protocol_version.to_string(),
-                LEGACY_V1_VERSION_STR,
-            ));
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        if config.hub_epoch == 0 {
-            let err = CtlError::InvalidParams("server hub_epoch must be >= 1".into());
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        if let Some(ref sid) = synthesized.client.service_id
-            && let Err(err) = validate_service_namespace_registration(
-                sid,
-                self.peer.code_signing.as_ref(),
-                config.required_team_id.as_deref(),
-                config.enforce_team_id_for_owo,
-            )
-        {
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        let negotiated_max = synthesized
-            .max_frame_bytes
-            .min(config.max_frame_bytes)
-            .min(MAX_FRAME_BYTES as u32);
-        let client_id = ephemeral_client_id_for_session(&session_id);
-        let check_res = HelloResult {
-            protocol: PROTOCOL_NAME.to_owned(),
-            negotiated_protocol_version: config.protocol_version,
-            server_protocol_version: config.protocol_version,
-            server_min_protocol_version: config.min_protocol_version,
-            protocol_compat: Some(ProtocolCompat::LegacyV1),
-            daemon_version: config.daemon_version.clone(),
-            session_id: session_id.clone(),
-            max_frame_bytes: negotiated_max,
-            ping_interval_ms: config.ping_interval_ms,
-            idle_timeout_ms: config.idle_timeout_ms,
-            capabilities: config.capabilities.clone(),
-            snapshot: snapshot.clone(),
-            features: Vec::new(),
-            client_id: Some(client_id.clone()),
-            hub_epoch: Some(config.hub_epoch),
-        };
-        if let Err(err) = check_res.validate() {
-            let _ = self.send_response_err(req_id, err.to_error_object());
-            return Err(err);
-        }
-
-        let res_val = serde_json::json!({
-            "protocol": PROTOCOL_NAME,
-            "negotiated_version": 1u32,
-            "daemon_version": config.daemon_version,
-            "session_id": session_id,
-            "max_frame_bytes": negotiated_max,
-            "ping_interval_ms": config.ping_interval_ms,
-            "idle_timeout_ms": config.idle_timeout_ms,
-            "capabilities": config.capabilities,
-            "snapshot": snapshot,
-        });
-        let Value::Object(res_map) = res_val else {
-            return Err(CtlError::InvalidFrame(
-                "legacy hello result did not serialize to object".into(),
-            ));
-        };
-
-        self.send_response_ok(req_id, res_map)?;
-        self.max_frame_bytes = (negotiated_max as usize).min(MAX_FRAME_BYTES);
-        self.peer_protocol_version = Some(LEGACY_V1_VERSION_STR.to_owned());
-        self.negotiated_protocol_version = Some(LEGACY_V1_VERSION_STR.to_owned());
-        self.protocol_compat = ProtocolCompat::LegacyV1;
-        self.negotiated_features.clear();
-        self.client_id = Some(client_id);
-        self.peer_role = Some(synthesized.role);
-        self.peer_service_id = synthesized.client.service_id.clone();
-        self.hub_epoch = config.hub_epoch;
+    fn apply_hello_accepted(&mut self, ok: &HelloHandshakeAccepted, config: &ServerConfig) {
+        self.max_frame_bytes = ok.max_frame_bytes;
+        self.peer_protocol_version = Some(ok.peer_protocol_version.clone());
+        self.negotiated_protocol_version = Some(ok.negotiated_protocol_version.clone());
+        self.protocol_compat = ok.protocol_compat;
+        self.negotiated_features = ok.negotiated_features.clone();
+        self.client_id = Some(ok.client_id.clone());
+        self.peer_role = Some(ok.peer_role);
+        self.peer_service_id = ok.peer_service_id.clone();
+        self.hub_epoch = ok.hub_epoch;
         self.direct_local_socket = config.direct_local_socket;
         self.local_host_id = config.local_host_id.clone();
         self.enforce_team_id_for_owo = config.enforce_team_id_for_owo;
         self.required_team_id = config.required_team_id.clone();
+        self.inflight = ok.inflight.clone();
         self.handshaken = true;
-        Ok(synthesized)
     }
 
     /// Registers an incoming client request ID, enforcing odd parity, duplicate-ID rejection
@@ -835,11 +992,7 @@ impl<S: Read + Write> CtlServerSession<S> {
 
     /// Completes an active in-flight request with `ResErr`, returning `Ok(true)` if the terminal
     /// response was emitted or `Ok(false)` if the request was already terminated (e.g. cancelled).
-    pub fn finish_request_err(
-        &mut self,
-        id: u64,
-        error: ErrorObject,
-    ) -> Result<bool, CtlError> {
+    pub fn finish_request_err(&mut self, id: u64, error: ErrorObject) -> Result<bool, CtlError> {
         if !self.inflight.complete(id) {
             return Ok(false);
         }
@@ -895,10 +1048,17 @@ impl<S: Read + Write> CtlServerSession<S> {
             if role != PeerRole::Product {
                 return Err(CtlError::stream(
                     ErrorCode::Forbidden,
-                    format!("role '{role:?}' is read-only and cannot publish state for '{target_svc}'"),
+                    format!(
+                        "role '{role:?}' is read-only and cannot publish state for '{target_svc}'"
+                    ),
                 ));
             }
-            validate_product_write_scope(role, self.peer_service_id.as_deref(), Some(target_svc), None)?;
+            validate_product_write_scope(
+                role,
+                self.peer_service_id.as_deref(),
+                Some(target_svc),
+                None,
+            )?;
         }
         Ok(())
     }
@@ -921,9 +1081,10 @@ impl<S: Read + Write> CtlServerSession<S> {
                 format!("open stream quota ({MAX_OPEN_STREAMS_PER_PEER}) exhausted for peer"),
             ));
         }
-        let is_local_target = params.host_id.as_deref().is_none_or(|h| {
-            h == RESERVED_HOST_LOCAL || self.local_host_id.as_deref() == Some(h)
-        });
+        let is_local_target = params
+            .host_id
+            .as_deref()
+            .is_none_or(|h| h == RESERVED_HOST_LOCAL || self.local_host_id.as_deref() == Some(h));
         let allow_scm =
             self.direct_local_socket && is_local_target && self.has_feature(FEATURE_SCM_RIGHTS);
         let allow_shm = allow_scm
@@ -1083,12 +1244,20 @@ impl<S: Read + Write> CtlServerSession<S> {
 
     /// Sends a `ping` frame.
     pub fn send_ping(&mut self, ts_ms: u64) -> Result<(), CtlError> {
-        write_frame(&mut self.stream, &Envelope::Ping { ts_ms }, self.max_frame_bytes)
+        write_frame(
+            &mut self.stream,
+            &Envelope::Ping { ts_ms },
+            self.max_frame_bytes,
+        )
     }
 
     /// Sends a `pong` frame.
     pub fn send_pong(&mut self, ts_ms: u64) -> Result<(), CtlError> {
-        write_frame(&mut self.stream, &Envelope::Pong { ts_ms }, self.max_frame_bytes)
+        write_frame(
+            &mut self.stream,
+            &Envelope::Pong { ts_ms },
+            self.max_frame_bytes,
+        )
     }
 }
 
@@ -1108,9 +1277,9 @@ fn validate_peering_map(
     let hop_count = match params.get("hop_count") {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) => {
-            let v = n
-                .as_u64()
-                .ok_or_else(|| CtlError::InvalidParams("hop_count must be a non-negative integer".into()))?;
+            let v = n.as_u64().ok_or_else(|| {
+                CtlError::InvalidParams("hop_count must be a non-negative integer".into())
+            })?;
             let clamped = u8::try_from(v).unwrap_or(u8::MAX);
             Some(clamped)
         }

@@ -175,7 +175,8 @@ pub use reconnect::{
     is_conflict_error, is_security_error, parse_hub_draining_reconnect_ms,
 };
 pub use server::{
-    CtlServerSession, InflightTracker, ServerConfig, negotiate_features, negotiate_hello,
+    CtlServerSession, HelloHandshakeAccepted, HelloHandshakeOutcome, HelloHandshakeRejected,
+    InflightTracker, ServerConfig, accept_hello_frame, negotiate_features, negotiate_hello,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use sim::SimClock;
