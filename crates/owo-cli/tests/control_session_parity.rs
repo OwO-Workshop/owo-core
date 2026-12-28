@@ -192,7 +192,7 @@ struct ParityHub {
 impl ParityHub {
     fn start(sock_path: PathBuf, initial: ParityHubState) -> Result<Self, Box<dyn std::error::Error>> {
         let _ = fs::remove_file(&sock_path);
-        let listener = CtlUnixListener::bind(&sock_path)?;
+        let listener = CtlUnixListener::bind_with_policy(&sock_path, permissive_policy())?;
         listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -210,8 +210,11 @@ impl ParityHub {
                         let st = Arc::clone(&state_bg);
                         let stop_w = Arc::clone(&stop_bg);
                         workers.push(thread::spawn(move || {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            // Allow generous handshake budget under CI CPU contention before
+                            // tightening read timeout to 50ms for stop_w polling.
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let post_hello_sock = stream.try_clone().ok();
                             let mut session = CtlServerSession::new(stream, peer);
                             let snapshot = HelloSnapshot {
                                 theme_preset: Some(ThemePreset::OwoBrass),
@@ -226,6 +229,9 @@ impl ParityHub {
                                 .is_err()
                             {
                                 return;
+                            }
+                            if let Some(sock) = post_hello_sock {
+                                let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
                             }
                             while !stop_w.load(Ordering::Acquire) {
                                 match session.recv_envelope() {
@@ -975,12 +981,12 @@ fn cli_control_session_draining_and_at_most_once_non_duplication() -> TestResult
         )],
         vec![],
     );
-    st2.stall_first_mutation = Some(Duration::from_millis(320));
+    st2.stall_first_mutation = Some(Duration::from_millis(600));
     let hub2 = ParityHub::start(sock2.clone(), st2)?;
 
     let mut mut_session = ControlSession::connect_with_policy(
         sock2,
-        Duration::from_millis(120),
+        Duration::from_millis(250),
         permissive_policy(),
     )
     .with_retry_schedule(vec![Duration::from_millis(10); 3], thread::sleep);
@@ -1008,7 +1014,7 @@ fn cli_control_session_draining_and_at_most_once_non_duplication() -> TestResult
     );
 
     // Wait for stalled first server handler thread to finish and verify recovery on next call.
-    thread::sleep(Duration::from_millis(280));
+    thread::sleep(Duration::from_millis(450));
     out.clear();
     execute_dynamic_service_call_session(
         &mut mut_session,
