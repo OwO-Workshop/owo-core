@@ -1444,6 +1444,8 @@ fn ticket_479_open_session_kind_serde_and_registry_monograms() -> TestResult {
         icon: Some("helper".into()),
         auth_provider: None,
         show_in_picker: true,
+        effort_args: Default::default(),
+        initial_prompt_mode: None,
     };
     let registry = AgentRegistry::from_manifests([pi_manifest]);
 

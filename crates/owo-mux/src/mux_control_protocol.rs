@@ -68,6 +68,13 @@ pub(crate) enum PendingMuxReq {
         is_auto_bootstrap: bool,
         retry_args: Option<Box<Map<String, Value>>>,
     },
+    PtyContextualCreate {
+        context_key: String,
+    },
+    PtyContextualList,
+    PtyContextualPromote {
+        session_id: String,
+    },
     PtyStreamOpen {
         ui_session_id: String,
         pty_session_id: String,
@@ -266,6 +273,9 @@ pub(crate) fn sweep_expired_pending_reqs(
             }
             PendingMuxReq::PtyBoxStatus => flags.box_status_pending = false,
             PendingMuxReq::PtySessionCreate { .. }
+            | PendingMuxReq::PtyContextualCreate { .. }
+            | PendingMuxReq::PtyContextualList
+            | PendingMuxReq::PtyContextualPromote { .. }
             | PendingMuxReq::PtyStreamOpen { .. }
             | PendingMuxReq::PtyReconnect { .. } => {
                 flags.pty_bootstrap_pending = false;
@@ -368,6 +378,9 @@ pub(crate) fn pending_mux_req_kind_name(kind: &PendingMuxReq) -> &'static str {
         PendingMuxReq::StreamOpenBuddyShm => "StreamOpenBuddyShm",
         PendingMuxReq::StreamOpenPrintShm { .. } => "StreamOpenPrintShm",
         PendingMuxReq::PtySessionCreate { .. } => "PtySessionCreate",
+        PendingMuxReq::PtyContextualCreate { .. } => "PtyContextualCreate",
+        PendingMuxReq::PtyContextualList => "PtyContextualList",
+        PendingMuxReq::PtyContextualPromote { .. } => "PtyContextualPromote",
         PendingMuxReq::PtyStreamOpen { .. } => "PtyStreamOpen",
         PendingMuxReq::PtySessionResize => "PtySessionResize",
         PendingMuxReq::PtySessionRename => "PtySessionRename",
@@ -797,6 +810,34 @@ pub(crate) fn request_pty_session_create<W: io::Write>(
 }
 
 // Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_service_call<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    service_id: &str,
+    action: &str,
+    arguments: Map<String, Value>,
+    kind: PendingMuxReq,
+    now_ms: u64,
+) -> Result<(), CtlError> {
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String(service_id.to_owned()));
+    params.insert("action".into(), Value::String(action.to_owned()));
+    params.insert("arguments".into(), Value::Object(arguments));
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        kind,
+        now_ms,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_auth_perm_call<W: io::Write>(
     stream: &mut W,

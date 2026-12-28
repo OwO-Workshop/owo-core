@@ -87,6 +87,12 @@ pub struct AgentManifest {
     /// Whether this agent is shown in session pickers and launch menus (defaults to `true`).
     #[serde(default = "default_show_in_picker")]
     pub show_in_picker: bool,
+    /// Optional per-effort argv fragments (`low` / `medium` / `high`) for interactive PTY launch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effort_args: BTreeMap<String, Vec<String>>,
+    /// Optional initial briefing injection mode (`argv` or `pty`). Missing values use PTY injection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt_mode: Option<String>,
 }
 
 fn default_show_in_picker() -> bool {
@@ -454,6 +460,8 @@ pub fn builtin_agent_manifests() -> Vec<AgentManifest> {
             icon: None,
             auth_provider: spec.auth_provider.map(str::to_owned),
             show_in_picker: true,
+            effort_args: BTreeMap::new(),
+            initial_prompt_mode: None,
         })
         .collect()
 }

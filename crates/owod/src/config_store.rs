@@ -274,6 +274,30 @@ impl ConfigSchemaRegistry {
                 default_value: Some(Value::Bool(false)),
                 description: "Opt-in at-rest dictation vault encryption".to_owned(),
             },
+            ConfigSchemaField {
+                key: "helper.agent".to_owned(),
+                value_type: ConfigValueType::String,
+                default_value: Some(Value::String("auto".to_owned())),
+                description: "Legacy helper backend; read fallback for context_agent.agent"
+                    .to_owned(),
+            },
+            ConfigSchemaField {
+                key: "context_agent.agent".to_owned(),
+                value_type: ConfigValueType::String,
+                default_value: Some(Value::String("auto".to_owned())),
+                description: "Contextual coding-agent slug, auto, buddy, or off".to_owned(),
+            },
+            ConfigSchemaField {
+                key: "context_agent.effort".to_owned(),
+                value_type: ConfigValueType::Enum(vec![
+                    "low".to_owned(),
+                    "fast".to_owned(),
+                    "medium".to_owned(),
+                    "high".to_owned(),
+                ]),
+                default_value: Some(Value::String("low".to_owned())),
+                description: "Contextual coding-agent effort tier".to_owned(),
+            },
         ];
         for field in defaults {
             reg.fields.insert(field.key.clone(), field);
@@ -335,6 +359,23 @@ impl ConfigSchemaRegistry {
 
         if let Some(field) = self.fields.get(key) {
             validate_value_type(key, value, &field.value_type)?;
+        }
+        if key == "context_agent.agent" {
+            let raw = value.as_str().unwrap_or("");
+            if !owo_ctl::helper::is_valid_context_agent_value(raw) {
+                return Err(ConfigStoreError::InvalidParams(
+                    "context_agent.agent must be auto, off, buddy, or a launchable agent slug"
+                        .into(),
+                ));
+            }
+        }
+        if key == "context_agent.effort" {
+            let raw = value.as_str().unwrap_or("");
+            if !owo_ctl::helper::is_valid_context_effort_value(raw) {
+                return Err(ConfigStoreError::InvalidParams(
+                    "context_agent.effort must be low, fast, medium, or high".into(),
+                ));
+            }
         }
         Ok(())
     }

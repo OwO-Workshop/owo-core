@@ -365,6 +365,27 @@ pub enum PtyShellAction {
         artifact: owo_ctl::ArtifactRef,
         ssh_target: Option<String>,
     },
+    /// Idempotent ensure of a persistent contextual PTY for `context_key`.
+    EnsureContextual {
+        context_key: String,
+        title: String,
+        briefing: String,
+        agent: Option<String>,
+        effort: Option<String>,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+    },
+    /// Close and re-ensure a contextual session with a fresh briefing.
+    ResetContextual {
+        context_key: String,
+        session_id: String,
+    },
+    /// Promote a contextual session onto the primary left rail without restarting the PTY.
+    PromoteContextual {
+        session_id: String,
+        title: String,
+    },
 }
 
 /// Outbound Fleet Auth RPC intent queued by [`BoringShell`] for
@@ -1735,9 +1756,13 @@ pub struct BoringShell {
     pub print_views: BTreeMap<String, crate::print_view::PrintViewState>,
     print_ctx_agents: BTreeMap<String, ContextualAgentState>,
     ctx_agent_selecting: bool,
-    next_ctx_agent_request_id: u64,
     ctx_agent_request_ids: HashMap<u64, String>,
     pub external_views: BTreeMap<String, crate::external_view::ExternalAppViewState>,
+    buddy_ctx_agent: ContextualAgentState,
+    context_agent_pref: String,
+    context_agent_effort: String,
+    contextual_ensure_keys: HashSet<String>,
+    contextual_pty_by_key: BTreeMap<String, String>,
 }
 
 impl Default for BoringShell {
@@ -1970,9 +1995,13 @@ impl BoringShell {
             print_views: BTreeMap::new(),
             print_ctx_agents: BTreeMap::new(),
             ctx_agent_selecting: false,
-            next_ctx_agent_request_id: CTX_AGENT_REQUEST_ID_BASE,
             ctx_agent_request_ids: HashMap::new(),
             external_views: BTreeMap::new(),
+            buddy_ctx_agent: ContextualAgentState::for_buddy("Workspace"),
+            context_agent_pref: "auto".to_owned(),
+            context_agent_effort: "low".to_owned(),
+            contextual_ensure_keys: HashSet::new(),
+            contextual_pty_by_key: BTreeMap::new(),
         }
     }
 
@@ -2122,9 +2151,13 @@ impl BoringShell {
             print_views: BTreeMap::new(),
             print_ctx_agents: BTreeMap::new(),
             ctx_agent_selecting: false,
-            next_ctx_agent_request_id: CTX_AGENT_REQUEST_ID_BASE,
             ctx_agent_request_ids: HashMap::new(),
             external_views: BTreeMap::new(),
+            buddy_ctx_agent: ContextualAgentState::for_buddy("Workspace"),
+            context_agent_pref: "auto".to_owned(),
+            context_agent_effort: "low".to_owned(),
+            contextual_ensure_keys: HashSet::new(),
+            contextual_pty_by_key: BTreeMap::new(),
         }
     }
 
@@ -2847,6 +2880,13 @@ impl BoringShell {
     /// Returns `true` while the `⌘F` in-terminal search bar is open.
     #[must_use]
     pub fn is_terminal_search_open(&self) -> bool {
+        if self.contextual_terminal_input_active() {
+            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                if let Some(term) = self.terminal_for_session(&sid) {
+                    return term.surface().search_state().open;
+                }
+            }
+        }
         self.terminal.surface().search_state().open
     }
 
@@ -3116,18 +3156,17 @@ impl BoringShell {
                 .selected_text()
                 .map(str::to_owned);
         }
+        if self.helper_pty_input_active() || self.ctx_agent_input_active() {
+            return self.focused_contextual_pty_session_id().and_then(|sid| {
+                self.terminal_for_session(&sid)
+                    .and_then(PtyStreamTerminal::selected_text)
+            });
+        }
         if self.is_helper_modal_open() {
             return self
                 .active_helper_editor()
                 .selected_text()
                 .map(str::to_owned);
-        }
-        if self.ctx_agent_input_active() {
-            return self
-                .right_panel
-                .ctx_agent
-                .as_ref()
-                .and_then(|agent| agent.draft.selected_text().map(str::to_owned));
         }
         self.terminal_copy_selection()
     }
@@ -3189,6 +3228,21 @@ impl BoringShell {
             if self.helper_approval_uses_text_input() {
                 self.helper_approval_input.insert_str(text);
                 Ok(format!("{prefix}:helper_approval_input"))
+            } else if self.helper_pty_input_active() && self.is_terminal_search_open() {
+                let clean = sanitize_single_line_text(text);
+                if let Some(sid) = self.focused_contextual_pty_session_id() {
+                    if let Some(term) = self.terminal_for_session_mut(&sid) {
+                        let mut next = term.surface().search_state().query.clone();
+                        next.push_str(&clean);
+                        term.surface_mut().set_search_query(next);
+                    }
+                }
+                Ok(format!("{prefix}:helper_terminal_search"))
+            } else if self.helper_pty_input_active() {
+                if let Some(sid) = self.focused_contextual_pty_session_id() {
+                    self.write_contextual_pty_or_mark_offline(&sid, text.as_bytes());
+                }
+                Ok(format!("{prefix}:helper_terminal"))
             } else {
                 self.helper_focused_chip = None;
                 self.helper_editor.insert_str(text);
@@ -3207,11 +3261,21 @@ impl BoringShell {
             next.push_str(text);
             self.monitor_wire.set_wire_filter(next);
             Ok(format!("{prefix}:wire_filter"))
-        } else if self.ctx_agent_input_active() {
-            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                agent.draft.insert_str(text);
+        } else if self.ctx_agent_input_active() && self.is_terminal_search_open() {
+            let clean = sanitize_single_line_text(text);
+            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                if let Some(term) = self.terminal_for_session_mut(&sid) {
+                    let mut next = term.surface().search_state().query.clone();
+                    next.push_str(&clean);
+                    term.surface_mut().set_search_query(next);
+                }
             }
-            Ok(format!("{prefix}:ctx_agent_input"))
+            Ok(format!("{prefix}:ctx_agent_terminal_search"))
+        } else if self.ctx_agent_input_active() {
+            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                self.write_contextual_pty_or_mark_offline(&sid, text.as_bytes());
+            }
+            Ok(format!("{prefix}:ctx_agent_terminal"))
         } else if self.left_rail.is_multi_select_active()
             && !self.any_overlay_open()
             && self.left_rail.inline_edit().is_none()
@@ -3313,15 +3377,11 @@ impl BoringShell {
             }
             return self.session_picker_name_editor.cut_selection();
         }
+        if self.helper_pty_input_active() || self.ctx_agent_input_active() {
+            return None;
+        }
         if self.is_helper_modal_open() {
             return self.helper_editor.cut_selection();
-        }
-        if self.ctx_agent_input_active() {
-            return self
-                .right_panel
-                .ctx_agent
-                .as_mut()
-                .and_then(|agent| agent.draft.cut_selection());
         }
         None
     }
@@ -3378,21 +3438,33 @@ impl BoringShell {
             && self.left_rail.inline_edit().is_none()
     }
 
+    fn helper_pty_input_active(&self) -> bool {
+        self.is_helper_modal_open()
+            && self.helper_pending_approval.is_none()
+            && self
+                .buddy_ctx_agent
+                .pty_session_id
+                .as_deref()
+                .is_some_and(|sid| self.terminal_for_session(sid).is_some())
+    }
+
+    fn contextual_terminal_input_active(&self) -> bool {
+        self.ctx_agent_input_active() || self.helper_pty_input_active()
+    }
+
     fn right_panel_rect(&self, viewport: (u32, u32)) -> Option<Rect> {
         let [x, y, w, h] =
             compute_v16_layout(viewport.0, viewport.1, self.right_panel.is_open).right_panel?;
         Some(Rect::new(x, y, w, h))
     }
 
-    fn ctx_agent_max_cols(&self) -> usize {
-        self.right_panel_rect(self.last_viewport)
-            .map_or(28, |r| self.right_panel.ctx_agent_max_cols(r))
-    }
-
     fn clear_ctx_agent_focus(&mut self) {
         self.right_panel.ctx_agent_focused = false;
         self.ctx_agent_selecting = false;
-        if self.focused_id.as_deref() == Some("ctx_agent_input") {
+        if matches!(
+            self.focused_id.as_deref(),
+            Some("ctx_agent_input" | "ctx_agent_terminal")
+        ) {
             self.focused_id = None;
         }
     }
@@ -3560,6 +3632,16 @@ impl BoringShell {
         let was_ctx_agent_active = self.ctx_agent_input_active();
         self.set_focused_panel(None);
         let _ = self.left_rail.cancel_inline_edit();
+        if self.helper_pty_input_active() {
+            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                self.write_contextual_pty_or_mark_offline(&sid, formatted.text.as_bytes());
+            }
+            self.focused_id = Some("helper_terminal".to_owned());
+            return (
+                hit,
+                format!("{prefix}:helper_terminal:{}", formatted.item_count),
+            );
+        }
         if self.is_helper_modal_open() || hit.as_deref() == Some("helper_input") {
             self.helper_focused_chip = None;
             insert_dropped_into_editor(&mut self.helper_editor, &formatted);
@@ -3569,19 +3651,24 @@ impl BoringShell {
                 format!("{prefix}:helper_input:{}", formatted.item_count),
             );
         }
-        let over_ctx_agent = hit.as_deref() == Some("ctx_agent_input");
+        let over_ctx_agent = matches!(hit.as_deref(), Some("ctx_agent_input" | "ctx_agent_terminal"));
         if self.right_panel.is_open
             && self.right_panel.ctx_agent.is_some()
             && (over_ctx_agent || was_ctx_agent_active)
         {
-            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                insert_dropped_into_editor(&mut agent.draft, &formatted);
+            if let Some(sid) = self
+                .right_panel
+                .ctx_agent
+                .as_ref()
+                .and_then(|agent| agent.pty_session_id.clone())
+            {
+                self.write_contextual_pty_or_mark_offline(&sid, formatted.text.as_bytes());
             }
             self.right_panel.ctx_agent_focused = true;
-            self.focused_id = Some("ctx_agent_input".to_owned());
+            self.focused_id = Some("ctx_agent_terminal".to_owned());
             return (
                 hit,
-                format!("{prefix}:ctx_agent_input:{}", formatted.item_count),
+                format!("{prefix}:ctx_agent_terminal:{}", formatted.item_count),
             );
         }
         if let DroppedPayload::LocalFiles(paths) = payload {
@@ -4978,7 +5065,7 @@ impl BoringShell {
             if self.right_panel.ctx_agent.is_some() {
                 self.right_panel.ctx_agent_focused = true;
                 self.right_panel.focused_item_idx = None;
-                self.focused_id = Some("ctx_agent_input".to_owned());
+                self.focused_id = Some("ctx_agent_terminal".to_owned());
             } else if self.right_panel.focused_item_idx.is_none()
                 && self.right_panel.active_tab_item_len() > 0
             {
@@ -6411,8 +6498,8 @@ impl BoringShell {
 
     /// Synchronizes [`RightPanelState::ctx_agent`] with the active session:
     /// - Active `print:<device_id>` (`SessionKind::Print`) shows the tab-less Contextual Agent
-    ///   grounded in the active [`crate::print_view::PrintViewState`], preserving per-printer
-    ///   draft and conversation history across session switches.
+    ///   grounded in the active [`crate::print_view::PrintViewState`], preserving the per-printer
+    ///   PTY binding across session switches.
     /// - Non-print sessions clear `right_panel.ctx_agent` so `Tickets | Speak | Artifacts` render
     ///   unchanged.
     fn sync_print_context_agent(&mut self) {
@@ -6494,6 +6581,280 @@ impl BoringShell {
         agent.context_status_line = context_status_line;
         agent.context_temps_line = context_temps_line;
         agent.ams_slots = ams_slots;
+        if let Some(sid) = self
+            .contextual_pty_by_key
+            .get(&format!("print:{device_id}"))
+            .cloned()
+        {
+            let pill = self.context_agent_pill();
+            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
+                agent.pty_session_id = Some(sid);
+                agent.agent_pill = pill;
+            }
+        }
+        let briefing = self.build_print_contextual_briefing(&device_id);
+        self.queue_contextual_ensure(
+            &format!("print:{device_id}"),
+            &format!("{device_id} Agent"),
+            briefing,
+        );
+    }
+
+    /// Applies `context_agent.agent` / `context_agent.effort` from `owod` config.
+    pub fn set_context_agent_config(&mut self, agent: impl Into<String>, effort: impl Into<String>) {
+        self.context_agent_pref = agent.into();
+        self.context_agent_effort = effort.into();
+        let pill = self.context_agent_pill();
+        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
+            agent.agent_pill = pill.clone();
+        }
+        self.buddy_ctx_agent.agent_pill = pill;
+    }
+
+    fn context_agent_pill(&self) -> String {
+        format!(
+            "{} · {}",
+            self.context_agent_pref.to_ascii_uppercase(),
+            self.context_agent_effort.to_ascii_uppercase()
+        )
+    }
+
+    fn build_print_contextual_briefing(&self, device_id: &str) -> String {
+        let (name, status_json) = if let Some(pv) = self.print_views.get(device_id) {
+            (
+                pv.device_name.clone(),
+                pv.helper_context_json().to_string(),
+            )
+        } else {
+            (device_id.to_owned(), "{}".to_owned())
+        };
+        owo_ctl::helper::build_print_context_briefing(device_id, &name, &status_json)
+            .text
+    }
+
+    fn queue_contextual_ensure(&mut self, context_key: &str, title: &str, briefing: String) {
+        if self.context_agent_pref.eq_ignore_ascii_case("off") {
+            return;
+        }
+        if self.contextual_pty_by_key.contains_key(context_key) {
+            return;
+        }
+        if !self.contextual_ensure_keys.insert(context_key.to_owned()) {
+            return;
+        }
+        let cols = 40;
+        let rows = 16;
+        self.lock_outbox()
+            .pty_actions
+            .push(PtyShellAction::EnsureContextual {
+                context_key: context_key.to_owned(),
+                title: title.to_owned(),
+                briefing,
+                agent: Some(self.context_agent_pref.clone()),
+                effort: Some(self.context_agent_effort.clone()),
+                cols,
+                rows,
+                cwd: Some(self.active_session_cwd().display().to_string()),
+            });
+    }
+
+    fn queue_buddy_contextual_ensure(&mut self) {
+        let briefing =
+            owo_ctl::helper::build_buddy_context_briefing(&self.build_helper_workspace_summary())
+                .text;
+        if let Some(sid) = self.contextual_pty_by_key.get("buddy:workspace") {
+            self.buddy_ctx_agent.pty_session_id = Some(sid.clone());
+            self.buddy_ctx_agent.agent_pill = self.context_agent_pill();
+        }
+        self.queue_contextual_ensure("buddy:workspace", "Buddy Agent", briefing);
+    }
+
+    /// Binds a live contextual PTY session id after `session_create` / reattach.
+    pub fn bind_contextual_pty_session(
+        &mut self,
+        context_key: &str,
+        session_id: &str,
+        agent_pill: Option<&str>,
+    ) {
+        self.contextual_ensure_keys.remove(context_key);
+        self.contextual_pty_by_key
+            .insert(context_key.to_owned(), session_id.to_owned());
+        let pill = agent_pill
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.context_agent_pill());
+        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
+            if agent.context_key == context_key {
+                agent.pty_session_id = Some(session_id.to_owned());
+                agent.agent_pill = pill.clone();
+            }
+        }
+        for agent in self.print_ctx_agents.values_mut() {
+            if agent.context_key == context_key {
+                agent.pty_session_id = Some(session_id.to_owned());
+                agent.agent_pill = pill.clone();
+            }
+        }
+        if self.buddy_ctx_agent.context_key == context_key {
+            self.buddy_ctx_agent.pty_session_id = Some(session_id.to_owned());
+            self.buddy_ctx_agent.agent_pill = pill;
+        }
+        self.sync_contextual_pool_activity();
+        self.anim_dirty = true;
+    }
+
+    /// Clears a contextual binding after reset/close.
+    pub fn clear_contextual_pty_session(&mut self, context_key: &str) {
+        if let Some(sid) = self.contextual_pty_by_key.remove(context_key) {
+            self.session_terminals.remove(&sid);
+        }
+        self.contextual_ensure_keys.remove(context_key);
+        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
+            if agent.context_key == context_key {
+                agent.pty_session_id = None;
+            }
+        }
+        if self.buddy_ctx_agent.context_key == context_key {
+            self.buddy_ctx_agent.pty_session_id = None;
+        }
+    }
+
+    /// Bound contextual PTY session id for `context_key`, if one is live.
+    #[must_use]
+    pub fn contextual_session_id_for_key(&self, context_key: &str) -> Option<&str> {
+        self.contextual_pty_by_key
+            .get(context_key)
+            .map(String::as_str)
+    }
+
+    /// Returns `true` when `session_id` is a live contextual PTY owned by this shell.
+    #[must_use]
+    pub fn is_contextual_pty_session(&self, session_id: &str) -> bool {
+        self.contextual_pty_by_key
+            .values()
+            .any(|sid| sid == session_id)
+    }
+
+    /// Visible contextual PTY session id, if the right panel or helper modal is showing one.
+    #[must_use]
+    pub fn visible_contextual_pty_session_id(&self) -> Option<&str> {
+        if self.is_helper_modal_open() {
+            return self.buddy_ctx_agent.pty_session_id.as_deref();
+        }
+        if self.right_panel.is_open {
+            return self
+                .right_panel
+                .ctx_agent
+                .as_ref()
+                .and_then(|agent| agent.pty_session_id.as_deref());
+        }
+        None
+    }
+
+    fn focused_contextual_pty_session_id(&self) -> Option<String> {
+        if self.helper_pty_input_active() {
+            return self.buddy_ctx_agent.pty_session_id.clone();
+        }
+        if self.ctx_agent_input_active() {
+            return self
+                .right_panel
+                .ctx_agent
+                .as_ref()
+                .and_then(|agent| agent.pty_session_id.clone());
+        }
+        None
+    }
+
+    fn contextual_terminal_pane_rect(&self, viewport: (u32, u32)) -> Option<Rect> {
+        if self.helper_pty_input_active() {
+            let viewport_w = f64::from(viewport.0);
+            let viewport_h = f64::from(viewport.1);
+            let is_pixel = self.chrome_style() == ChromeStyle::Pixel;
+            let modal_w = (viewport_w * 0.92).clamp(240.0, 600.0).min(viewport_w);
+            let hallway_h = if is_pixel { 88.0 } else { 0.0 };
+            let desired_h: f64 = 38.0 + hallway_h + 44.0 + 218.0 + 62.0;
+            let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+            let modal_h = desired_h.min((viewport_h - my - 16.0).max(220.0));
+            let mx = ((viewport_w - modal_w) * 0.5).floor();
+            let cursor_y = my + 38.0 + hallway_h + 44.0;
+            let log_h = (my + modal_h - 8.0 - cursor_y).max(40.0);
+            return Some(Rect::new(mx + 2.0, cursor_y, modal_w - 4.0, log_h));
+        }
+        let panel_rect = self.right_panel_rect(viewport)?;
+        self.right_panel.ctx_agent_terminal_rect(panel_rect)
+    }
+
+    fn sync_contextual_terminal_surface_rect(&mut self, viewport: (u32, u32)) {
+        let Some(pane) = self.contextual_terminal_pane_rect(viewport) else {
+            return;
+        };
+        let Some(sid) = self.focused_contextual_pty_session_id() else {
+            return;
+        };
+        if let Some(term) = self.terminal_for_session_mut(&sid) {
+            let grid = term.grid_content_rect(pane);
+            term.surface_mut().set_grid_content_rect(grid);
+        }
+    }
+
+    fn sync_contextual_pool_activity(&mut self) {
+        let visible = self.visible_contextual_pty_session_id().map(str::to_owned);
+        let contextual_ids: Vec<String> = self.contextual_pty_by_key.values().cloned().collect();
+        for sid in contextual_ids {
+            let active = visible.as_deref() == Some(sid.as_str());
+            if let Some(term) = self.session_terminals.get_mut(&sid) {
+                term.set_pool_active(active);
+            }
+        }
+    }
+
+    fn write_contextual_pty_or_mark_offline(&mut self, session_id: &str, bytes: &[u8]) {
+        if let Some(term) = self.terminal_for_session_mut(session_id) {
+            if let Err(err) = term.send_input(bytes) {
+                eprintln!("owo-mux contextual pty write error: {err}");
+            } else {
+                self.record_cursor_activity(self.last_shell_now_ms);
+            }
+        }
+    }
+
+    fn promote_visible_contextual_session(&mut self) {
+        let Some(agent) = self.right_panel.ctx_agent.as_ref() else {
+            return;
+        };
+        let Some(session_id) = agent.pty_session_id.clone() else {
+            return;
+        };
+        let title = format!("{} Agent", agent.session_name);
+        self.lock_outbox()
+            .pty_actions
+            .push(PtyShellAction::PromoteContextual { session_id, title });
+    }
+
+    fn reset_visible_contextual_session(&mut self) {
+        let Some(agent) = self.right_panel.ctx_agent.as_ref() else {
+            return;
+        };
+        let context_key = agent.context_key.clone();
+        let Some(session_id) = agent.pty_session_id.clone() else {
+            let briefing = if context_key.starts_with("print:") {
+                let device_id = context_key.trim_start_matches("print:");
+                self.build_print_contextual_briefing(device_id)
+            } else {
+                owo_ctl::helper::build_buddy_context_briefing(
+                    &self.build_helper_workspace_summary(),
+                )
+                .text
+            };
+            self.contextual_ensure_keys.remove(&context_key);
+            self.queue_contextual_ensure(&context_key, "Context Agent", briefing);
+            return;
+        };
+        self.lock_outbox()
+            .pty_actions
+            .push(PtyShellAction::ResetContextual {
+                context_key,
+                session_id,
+            });
     }
 
     fn apply_ctx_agent_reply(
@@ -6532,92 +6893,6 @@ impl BoringShell {
             Err(err) => agent.push_log(AgentLogKind::Err, err, HELPER_LOG_CAPACITY),
         }
         true
-    }
-
-    fn queue_ctx_agent_request(&mut self, device_id: &str, prompt: &str) {
-        let request_id = self.next_ctx_agent_request_id;
-        self.next_ctx_agent_request_id = self.next_ctx_agent_request_id.saturating_add(1);
-        self.ctx_agent_request_ids.retain(|_, dev| dev != device_id);
-        self.ctx_agent_request_ids
-            .insert(request_id, device_id.to_owned());
-
-        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-            agent.latest_request_id = Some(request_id);
-            agent.strip_trailing_thinking(HELPER_THINKING_LINE);
-            agent.push_log(AgentLogKind::Sys, HELPER_THINKING_LINE, HELPER_LOG_CAPACITY);
-        }
-
-        if self.is_helper_brain_buddy_active() {
-            let workspace_context = self.build_helper_buddy_workspace_context();
-            self.lock_outbox().buddy_actions.push(BuddyShellAction::Ask {
-                request_id,
-                prompt: prompt.to_owned(),
-                workspace_context,
-            });
-        } else {
-            let req = HelperAgentRequest {
-                request_id,
-                prompt: prompt.to_owned(),
-                cwd: self.active_session_cwd().to_path_buf(),
-                workspace_summary: self.build_helper_workspace_summary(),
-            };
-            self.lock_outbox().helper_agent_requests.push(req);
-        }
-        self.anim_dirty = true;
-    }
-
-    fn submit_ctx_agent_prompt(&mut self, now_ms: u64) -> String {
-        let Some((device_id, submitted)) = self.right_panel.ctx_agent.as_mut().and_then(|agent| {
-            let trimmed = agent.draft.text().trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let text = agent.draft.take_text();
-            Some((agent.device_id.clone(), text.trim().to_owned()))
-        }) else {
-            return "key_tap:enter->ctx_agent_empty".to_owned();
-        };
-
-        if submitted.eq_ignore_ascii_case("/clear") {
-            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                agent.logs.clear();
-                agent.latest_request_id = None;
-                agent.scroll_offset_px = 0.0;
-                agent.follow_latest = true;
-            }
-            self.ctx_agent_request_ids
-                .retain(|_, dev| dev != &device_id);
-            self.anim_dirty = true;
-            return "key_tap:enter->ctx_agent_clear".to_owned();
-        }
-
-        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-            agent.strip_trailing_thinking(HELPER_THINKING_LINE);
-            agent.push_log(AgentLogKind::User, submitted.clone(), HELPER_LOG_CAPACITY);
-        }
-
-        let active_sid = self.left_rail.active_session_id().to_owned();
-        self.queue_mux_buddy_event(
-            "mux.prompt_submitted",
-            &submitted,
-            Some(&active_sid),
-            None,
-            now_ms,
-        );
-
-        if self.can_route_to_helper_brain() {
-            self.queue_ctx_agent_request(&device_id, &submitted);
-        } else {
-            let _ = self.apply_ctx_agent_reply(
-                &device_id,
-                None,
-                Err(
-                    "Helper agent is disabled. Enable helper.agent in Settings to ask the Context Agent."
-                        .to_owned(),
-                ),
-            );
-        }
-        "key_tap:enter->ctx_agent_submit".to_owned()
     }
 
     fn live_print_picker_entries(&self) -> Vec<(&str, &str, &str)> {
@@ -9049,6 +9324,15 @@ impl BoringShell {
         }
         self.helper_thinking_request_id = Some(request_id);
         self.push_helper_line(HelperLogKind::Sys, HELPER_THINKING_LINE);
+        if self.live_workspace {
+            if let Some(sid) = self.buddy_ctx_agent.pty_session_id.clone() {
+                let mut bytes = prompt.as_bytes().to_vec();
+                bytes.push(b'\r');
+                self.write_contextual_pty_or_mark_offline(&sid, &bytes);
+                self.anim_dirty = true;
+                return;
+            }
+        }
         if self.is_helper_brain_buddy_active() {
             let workspace_context = self.build_helper_buddy_workspace_context();
             self.lock_outbox().buddy_actions.push(BuddyShellAction::Ask {
@@ -9468,6 +9752,12 @@ impl BoringShell {
                 scene,
                 hit_rects,
             );
+            self.append_contextual_terminal_overlay(
+                Rect::new(rx, ry, rw, rh),
+                theme,
+                scene,
+                hit_rects,
+            );
         }
 
         // 5. Keyboard Panel Focus Ring (`.v16-panel-focused`, 2px accent inset outline)
@@ -9483,6 +9773,88 @@ impl BoringShell {
                 append_inset_focus_ring(scene, "panel_focus_ring", r, theme.tokens.accent, Z_PANEL);
             }
         }
+    }
+
+    fn append_contextual_terminal_overlay(
+        &self,
+        panel_rect: Rect,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let Some(term_rect) = self.right_panel.ctx_agent_terminal_rect(panel_rect) else {
+            return;
+        };
+        let Some(sid) = self
+            .right_panel
+            .ctx_agent
+            .as_ref()
+            .and_then(|agent| agent.pty_session_id.as_deref())
+        else {
+            return;
+        };
+        let Some(term) = self.terminal_for_session(sid) else {
+            return;
+        };
+        term.append_terminal_scene_with_options(
+            term_rect,
+            theme,
+            TerminalRenderOptions {
+                viewport_focused: self.ctx_agent_input_active(),
+                cursor_blink_visible: self.is_terminal_cursor_blink_visible(self.last_shell_now_ms),
+                empty_placeholder: None,
+            },
+            scene,
+            hit_rects,
+        );
+    }
+
+    fn append_buddy_contextual_terminal_overlay(
+        &self,
+        logical_width: f64,
+        logical_height: f64,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let Some(sid) = self.buddy_ctx_agent.pty_session_id.as_deref() else {
+            return;
+        };
+        let Some(term) = self.terminal_for_session(sid) else {
+            return;
+        };
+        let viewport_w = logical_width;
+        let viewport_h = logical_height;
+        let is_pixel = self.chrome_style() == ChromeStyle::Pixel;
+        let modal_w = (viewport_w * 0.92).clamp(240.0, 600.0).min(viewport_w);
+        let hallway_h = if is_pixel { 88.0 } else { 0.0 };
+        let desired_h: f64 = 38.0 + hallway_h + 44.0 + 218.0 + 62.0;
+        let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+        let modal_h = desired_h.min((viewport_h - my - 16.0).max(220.0));
+        let mx = ((viewport_w - modal_w) * 0.5).floor();
+        let cursor_y = my + 38.0 + hallway_h + 44.0;
+        let log_h = (my + modal_h - 8.0 - cursor_y).max(40.0);
+        let term_rect = Rect::new(mx + 2.0, cursor_y, modal_w - 4.0, log_h);
+        hit_rects.push(make_rect(
+            "helper_terminal",
+            "terminal_viewport",
+            term_rect.x,
+            term_rect.y,
+            term_rect.width,
+            term_rect.height,
+        ));
+        term.append_terminal_scene_with_options(
+            term_rect,
+            theme,
+            TerminalRenderOptions {
+                viewport_focused: self.focused_id.as_deref() == Some("helper_terminal")
+                    || self.focused_id.as_deref() == Some("helper_input"),
+                cursor_blink_visible: self.is_terminal_cursor_blink_visible(self.last_shell_now_ms),
+                empty_placeholder: None,
+            },
+            scene,
+            hit_rects,
+        );
     }
 
     fn append_primary_panes(
@@ -9642,6 +10014,7 @@ impl BoringShell {
         // 2. Overgrown Master OwO Helper Hallway (Cmd+K x2, 18-modal-helper-hallway.png)
         if self.is_helper_modal_open() {
             self.append_helper_modal(w, h, theme, now_ms, scene, hit_rects);
+            self.append_buddy_contextual_terminal_overlay(w, h, theme, scene, hit_rects);
         }
 
         // 3. Overgrown New OwO Session Picker (Cmd+N x2 / Cmd+P, 19-modal-session-picker.png core v2)
@@ -11227,11 +11600,13 @@ impl BoringShell {
             )
             .with_z_layer(Z_MODAL),
         );
+        let helper_pty_body = self.helper_pty_input_active();
         let line_h = 18.0;
         let max_lines = ((log_h - 16.0) / line_h).floor().max(1.0) as usize;
         let log_text_w = (modal_w - 28.0).max(40.0);
         let log_max_cols = ((log_text_w / (11.0 * 0.65)).floor() as usize).max(16);
         let mut visual_rows: Vec<(HelperLogKind, String)> = Vec::new();
+        if !helper_pty_body {
         for line in &self.helper_lines {
             let wrapped = wrap_helper_log_lines(&line.text, log_max_cols);
             if wrapped.is_empty() {
@@ -11241,6 +11616,7 @@ impl BoringShell {
                     visual_rows.push((line.kind, row));
                 }
             }
+        }
         }
         let start = visual_rows.len().saturating_sub(max_lines);
         let ok_color = if is_light_theme(theme) {
@@ -11530,6 +11906,7 @@ impl BoringShell {
         }
 
         // Interactive helper command composer (unified TextEditor)
+        if !self.helper_pty_input_active() {
         scene.push_quad(
             SceneQuad::new(
                 "helper_input_wrap",
@@ -11584,6 +11961,7 @@ impl BoringShell {
             theme,
             scene,
         );
+        }
 
         if is_pixel {
             biome_art::append_modal_ornaments(
@@ -13731,6 +14109,10 @@ impl BoringShell {
             .filter(|q| !q.trim().is_empty());
         self.right_panel.is_focused = self.focused_panel == Some(PanelFocus::RightPanel);
         self.sync_print_context_agent();
+        if self.is_helper_modal_open() {
+            self.queue_buddy_contextual_ensure();
+        }
+        self.sync_contextual_pool_activity();
 
         // Keep System Monitor agent context & pace gauges synced with live session telemetry
         // (explicit detail fields are already projected by `sync_active_agent_telemetry`).
@@ -14853,26 +15235,32 @@ impl BoringShell {
                                 .click_at(vrow, vcol, max_cols, self.shift_held);
                             self.helper_selecting = true;
                             self.focused_id = Some("helper_input".to_owned());
-                        } else if tid == "ctx_agent_input"
+                        } else if (tid == "ctx_agent_input" || tid == "ctx_agent_terminal")
                             && self.right_panel.is_open
                             && self.right_panel.ctx_agent.is_some()
                             && !self.any_overlay_open()
                         {
                             let _ = self.left_rail.cancel_inline_edit();
                             self.right_panel.ctx_agent_focused = true;
-                            if let Some(rp_rect) =
-                                self.right_panel_rect((logical_width, logical_height))
-                            {
-                                if let Some((vrow, vcol, max_cols)) =
-                                    self.right_panel.ctx_agent_point_to_visual(rp_rect, pt)
-                                {
-                                    if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                                        agent.draft.click_at(vrow, vcol, max_cols, self.shift_held);
-                                    }
+                            self.ctx_agent_selecting = true;
+                            self.focused_id = Some("ctx_agent_terminal".to_owned());
+                            self.sync_contextual_terminal_surface_rect((logical_width, logical_height));
+                            let mods = self.current_terminal_modifiers();
+                            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                                if let Some(term) = self.terminal_for_session_mut(&sid) {
+                                    let _ = term.surface_mut().handle_click_count(pt, 1, mods);
                                 }
                             }
+                        } else if tid == "helper_terminal" && self.helper_pty_input_active() {
+                            self.focused_id = Some("helper_terminal".to_owned());
                             self.ctx_agent_selecting = true;
-                            self.focused_id = Some("ctx_agent_input".to_owned());
+                            self.sync_contextual_terminal_surface_rect((logical_width, logical_height));
+                            let mods = self.current_terminal_modifiers();
+                            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                                if let Some(term) = self.terminal_for_session_mut(&sid) {
+                                    let _ = term.surface_mut().handle_click_count(pt, 1, mods);
+                                }
+                            }
                         } else if over_term_vp && !self.any_overlay_open() {
                             let _ = self.left_rail.cancel_inline_edit();
                             if self.link_press.is_none() {
@@ -14939,15 +15327,11 @@ impl BoringShell {
                     );
                     self.helper_editor.drag_to(vrow, vcol, max_cols);
                 }
-                if self.ctx_agent_selecting && self.ctx_agent_input_active() {
-                    if let Some(rp_rect) = self.right_panel_rect((logical_width, logical_height)) {
-                        if let Some((vrow, vcol, max_cols)) = self
-                            .right_panel
-                            .ctx_agent_point_to_visual(rp_rect, (*x, *y))
-                        {
-                            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                                agent.draft.drag_to(vrow, vcol, max_cols);
-                            }
+                if self.ctx_agent_selecting && self.contextual_terminal_input_active() {
+                    let mods = self.current_terminal_modifiers();
+                    if let Some(sid) = self.focused_contextual_pty_session_id() {
+                        if let Some(term) = self.terminal_for_session_mut(&sid) {
+                            let _ = term.surface_mut().handle_drag((*x, *y), mods);
                         }
                     }
                 }
@@ -15041,6 +15425,13 @@ impl BoringShell {
                 let mut action = "pointer_up".to_owned();
                 self.wire_scrub_dragging = false;
                 self.helper_selecting = false;
+                if self.ctx_agent_selecting {
+                    if let Some(sid) = self.focused_contextual_pty_session_id() {
+                        if let Some(term) = self.terminal_for_session_mut(&sid) {
+                            term.surface_mut().handle_pointer_up();
+                        }
+                    }
+                }
                 self.ctx_agent_selecting = false;
                 self.session_picker_name_selecting = false;
                 self.lock_outbox().hyperlink_open = None;
@@ -15250,6 +15641,48 @@ impl BoringShell {
                                 LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
                             let offset = self.left_rail.scroll_by_px(delta_px, list_rect.height);
                             action = format!("scroll:left_rail={offset:.1}");
+                        } else if self.ctx_agent_input_active()
+                            && layout.right_panel.is_some_and(|rp| {
+                                self.right_panel
+                                    .ctx_agent_terminal_rect(Rect::new(rp[0], rp[1], rp[2], rp[3]))
+                                    .is_some_and(|term| {
+                                        *x >= term.x
+                                            && *x <= term.x + term.width
+                                            && *y >= term.y
+                                            && *y <= term.y + term.height
+                                    })
+                            })
+                        {
+                            self.sync_contextual_terminal_surface_rect((
+                                logical_width,
+                                logical_height,
+                            ));
+                            let mods = self.current_terminal_modifiers();
+                            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                                let scroll_action = self.terminal_for_session_mut(&sid).map(|term| {
+                                    let attached = term.is_attached();
+                                    term.surface_mut().handle_scroll_precise(
+                                        (*x, *y),
+                                        *dx,
+                                        *dy,
+                                        mods,
+                                        attached,
+                                    )
+                                });
+                                match scroll_action {
+                                    Some(SurfaceScrollAction::None) | None => {}
+                                    Some(SurfaceScrollAction::Accumulated) => {
+                                        action = "scroll:ctx_agent_accum".to_owned();
+                                    }
+                                    Some(SurfaceScrollAction::Scrollback { offset }) => {
+                                        action = format!("scroll:ctx_agent={offset}");
+                                    }
+                                    Some(SurfaceScrollAction::PtyBytes(bytes)) => {
+                                        self.write_contextual_pty_or_mark_offline(&sid, &bytes);
+                                        action = "scroll:ctx_agent_pty".to_owned();
+                                    }
+                                }
+                            }
                         } else if let Some(rp) = layout
                             .right_panel
                             .filter(|rp| point_in_v16_rect(*rp, *x, *y) && has_dy)
@@ -16732,6 +17165,14 @@ impl BoringShell {
                     return format!("chord:cmd+shift+f->biome:{next}");
                 }
                 "f" => {
+                    if self.contextual_terminal_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            if let Some(term) = self.terminal_for_session_mut(&sid) {
+                                term.surface_mut().open_search();
+                            }
+                        }
+                        return "chord:cmd+f->ctx_agent_search:true".to_owned();
+                    }
                     if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
                         self.top_bar.close_popovers();
                         self.terminal.surface_mut().open_search();
@@ -16851,13 +17292,23 @@ impl BoringShell {
                         .delete_to_line_start(max_cols);
                     return "chord:cmd+backspace->session_picker_delete_line_start".to_owned();
                 }
+                "a" if self.helper_pty_input_active() => {
+                    if let Some(sid) = self.focused_contextual_pty_session_id() {
+                        if let Some(term) = self.terminal_for_session_mut(&sid) {
+                            let _ = term.surface_mut().select_all();
+                        }
+                    }
+                    return "chord:cmd+a->helper_terminal_select_all".to_owned();
+                }
                 "a" if self.is_helper_modal_open() => {
                     self.active_helper_editor_mut().select_all();
                     return "chord:cmd+a->helper_select_all".to_owned();
                 }
                 "a" if self.ctx_agent_input_active() => {
-                    if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                        agent.draft.select_all();
+                    if let Some(sid) = self.focused_contextual_pty_session_id() {
+                        if let Some(term) = self.terminal_for_session_mut(&sid) {
+                            let _ = term.surface_mut().select_all();
+                        }
                     }
                     return "chord:cmd+a->ctx_agent_select_all".to_owned();
                 }
@@ -16875,10 +17326,27 @@ impl BoringShell {
                     let _ = self.terminal.surface_mut().select_all();
                     return "chord:cmd+a->terminal_select_all".to_owned();
                 }
+                "c" if self.helper_pty_input_active() => {
+                    if let Some(sid) = self.focused_contextual_pty_session_id() {
+                        if let Some(term) = self.terminal_for_session(&sid) {
+                            if let Some(text) = term.surface().selected_text() {
+                                self.lock_outbox().clipboard_copy = Some(text.to_owned());
+                            }
+                        }
+                    }
+                    return "chord:cmd+c->helper_terminal_copy".to_owned();
+                }
                 "c" if self.is_helper_modal_open() => {
                     return "chord:cmd+c->helper_copy".to_owned();
                 }
                 "c" if self.ctx_agent_input_active() => {
+                    if let Some(sid) = self.focused_contextual_pty_session_id() {
+                        if let Some(term) = self.terminal_for_session(&sid) {
+                            if let Some(text) = term.surface().selected_text() {
+                                self.lock_outbox().clipboard_copy = Some(text.to_owned());
+                            }
+                        }
+                    }
                     return "chord:cmd+c->ctx_agent_copy".to_owned();
                 }
                 "x" if self.is_helper_modal_open() => {
@@ -16886,9 +17354,6 @@ impl BoringShell {
                     return "chord:cmd+x->helper_cut".to_owned();
                 }
                 "x" if self.ctx_agent_input_active() => {
-                    if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                        let _ = agent.draft.cut_selection();
-                    }
                     return "chord:cmd+x->ctx_agent_cut".to_owned();
                 }
                 "backspace" if self.is_helper_modal_open() => {
@@ -16898,11 +17363,10 @@ impl BoringShell {
                     return "chord:cmd+backspace->helper_delete_line_start".to_owned();
                 }
                 "backspace" if self.ctx_agent_input_active() => {
-                    let max_cols = self.ctx_agent_max_cols();
-                    if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                        agent.draft.delete_to_line_start(max_cols);
+                    if let Some(sid) = self.focused_contextual_pty_session_id() {
+                        self.write_contextual_pty_or_mark_offline(&sid, b"\x15");
                     }
-                    return "chord:cmd+backspace->ctx_agent_delete_line_start".to_owned();
+                    return "chord:cmd+backspace->ctx_agent_terminal".to_owned();
                 }
                 "backspace" if self.terminal_pty_input_active() => {
                     self.terminal.scroll_to_bottom();
@@ -16941,6 +17405,21 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_end(has_shift);
                         return "chord:cmd+right->session_picker_line_end".to_owned();
                     }
+                    if self.helper_pty_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            let seq: &[u8] = match dir {
+                                "up" => b"\x1b[A",
+                                "down" => b"\x1b[B",
+                                "right" => b"\x1b[C",
+                                "left" => b"\x1b[D",
+                                _ => b"",
+                            };
+                            if !seq.is_empty() {
+                                self.write_contextual_pty_or_mark_offline(&sid, seq);
+                            }
+                        }
+                        return format!("chord:cmd+{dir}->helper_terminal");
+                    }
                     if self.is_helper_modal_open() && !self.active_helper_editor().is_empty() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         let tag = if self.helper_approval_uses_text_input() {
@@ -16959,25 +17438,20 @@ impl BoringShell {
                             return action;
                         }
                     }
-                    if self.ctx_agent_input_active()
-                        && self
-                            .right_panel
-                            .ctx_agent
-                            .as_ref()
-                            .is_some_and(|a| !a.draft.is_empty())
-                    {
-                        let max_cols = self.ctx_agent_max_cols();
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            if let Some(action) = apply_shared_editor_cmd_arrow(
-                                &mut agent.draft,
-                                dir,
-                                has_shift,
-                                max_cols,
-                                "ctx_agent",
-                            ) {
-                                return action;
+                    if self.ctx_agent_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            let seq: &[u8] = match dir {
+                                "up" => b"\x1b[A",
+                                "down" => b"\x1b[B",
+                                "right" => b"\x1b[C",
+                                "left" => b"\x1b[D",
+                                _ => b"",
+                            };
+                            if !seq.is_empty() {
+                                self.write_contextual_pty_or_mark_offline(&sid, seq);
                             }
                         }
+                        return format!("chord:cmd+{dir}->ctx_agent_terminal");
                     }
                     if has_shift && matches!(dir, "up" | "down") && !self.any_overlay_open() {
                         if self.terminal_viewport_focused() {
@@ -17038,6 +17512,12 @@ impl BoringShell {
                     }
                     if let Some(action) = self.handle_menu_enter(true, has_shift, now_ms) {
                         return action;
+                    }
+                    if self.ctx_agent_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\n");
+                        }
+                        return "chord:cmd+enter->ctx_agent_terminal".to_owned();
                     }
                     return "chord:cmd+enter".to_owned();
                 }
@@ -17124,9 +17604,12 @@ impl BoringShell {
                         return "key_tap:escape->terminal_search_close".to_owned();
                     }
                     if self.ctx_agent_input_active() {
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            if agent.draft.clear_selection() {
-                                return "key_tap:escape->ctx_agent_clear_selection".to_owned();
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            if let Some(term) = self.terminal_for_session_mut(&sid) {
+                                if term.selected_text().is_some() {
+                                    term.clear_selection();
+                                    return "key_tap:escape->ctx_agent_clear_selection".to_owned();
+                                }
                             }
                         }
                         self.right_panel.ctx_agent_focused = false;
@@ -17239,6 +17722,12 @@ impl BoringShell {
                         self.command_palette_scroll = 0;
                         return "key_tap:backspace->command_palette".to_owned();
                     }
+                    if self.helper_pty_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\x7f");
+                        }
+                        return "key_tap:backspace->helper_terminal".to_owned();
+                    }
                     if self.is_helper_modal_open() {
                         if self.helper_approval_uses_text_input() {
                             if has_alt {
@@ -17269,14 +17758,10 @@ impl BoringShell {
                         return "key_tap:backspace->wire_filter".to_owned();
                     }
                     if self.ctx_agent_input_active() {
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            if has_alt {
-                                agent.draft.delete_word_backward();
-                                return "key_tap:alt+backspace->ctx_agent_input".to_owned();
-                            }
-                            agent.draft.backspace();
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\x7f");
                         }
-                        return "key_tap:backspace->ctx_agent_input".to_owned();
+                        return "key_tap:backspace->ctx_agent_terminal".to_owned();
                     }
                     if self.left_rail.is_multi_select_active()
                         && !self.any_overlay_open()
@@ -17321,6 +17806,12 @@ impl BoringShell {
                         let _ = self.session_picker_name_editor.delete_forward();
                         return "key_tap:delete->session_picker_name".to_owned();
                     }
+                    if self.helper_pty_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\x1b[3~");
+                        }
+                        return "key_tap:delete->helper_terminal".to_owned();
+                    }
                     if self.is_helper_modal_open() {
                         if self.helper_approval_uses_text_input() {
                             self.helper_approval_input.delete_forward();
@@ -17331,10 +17822,10 @@ impl BoringShell {
                         return "key_tap:delete->helper_input".to_owned();
                     }
                     if self.ctx_agent_input_active() {
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            agent.draft.delete_forward();
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\x1b[3~");
                         }
-                        return "key_tap:delete->ctx_agent_input".to_owned();
+                        return "key_tap:delete->ctx_agent_terminal".to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -17376,6 +17867,12 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_start(has_shift);
                         return "key_tap:home->session_picker_name".to_owned();
                     }
+                    if self.helper_pty_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\x1b[H");
+                        }
+                        return "key_tap:home->helper_terminal".to_owned();
+                    }
                     if self.is_helper_modal_open() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         let tag = if self.helper_approval_uses_text_input() {
@@ -17388,11 +17885,10 @@ impl BoringShell {
                         return tag.to_owned();
                     }
                     if self.ctx_agent_input_active() {
-                        let max_cols = self.ctx_agent_max_cols();
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            agent.draft.move_line_start(max_cols, has_shift);
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\x1b[H");
                         }
-                        return "key_tap:home->ctx_agent_input".to_owned();
+                        return "key_tap:home->ctx_agent_terminal".to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -17420,6 +17916,12 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_end(has_shift);
                         return "key_tap:end->session_picker_name".to_owned();
                     }
+                    if self.helper_pty_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\x1b[F");
+                        }
+                        return "key_tap:end->helper_terminal".to_owned();
+                    }
                     if self.is_helper_modal_open() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         let tag = if self.helper_approval_uses_text_input() {
@@ -17432,11 +17934,10 @@ impl BoringShell {
                         return tag.to_owned();
                     }
                     if self.ctx_agent_input_active() {
-                        let max_cols = self.ctx_agent_max_cols();
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            agent.draft.move_line_end(max_cols, has_shift);
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\x1b[F");
                         }
-                        return "key_tap:end->ctx_agent_input".to_owned();
+                        return "key_tap:end->ctx_agent_terminal".to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -17479,11 +17980,24 @@ impl BoringShell {
                         self.cycle_buddy_picker_tab(if has_shift { -1 } else { 1 });
                         return format!("key_tap:tab->buddy_tab:{:?}", self.buddy_picker_tab);
                     }
-                    if self.ctx_agent_input_active() {
+                    if self.helper_pty_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\t");
+                        }
                         return if has_shift {
-                            "key_tap:shift+tab->ctx_agent_noop".to_owned()
+                            "key_tap:shift+tab->helper_terminal".to_owned()
                         } else {
-                            "key_tap:tab->ctx_agent_noop".to_owned()
+                            "key_tap:tab->helper_terminal".to_owned()
+                        };
+                    }
+                    if self.ctx_agent_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            self.write_contextual_pty_or_mark_offline(&sid, b"\t");
+                        }
+                        return if has_shift {
+                            "key_tap:shift+tab->ctx_agent_terminal".to_owned()
+                        } else {
+                            "key_tap:tab->ctx_agent_terminal".to_owned()
                         };
                     }
                     if self.terminal_pty_input_active() {
@@ -17550,6 +18064,21 @@ impl BoringShell {
                             "session_picker_name",
                         );
                     }
+                    if self.helper_pty_input_active() {
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            let seq: &[u8] = match dir {
+                                "up" => b"\x1b[A",
+                                "down" => b"\x1b[B",
+                                "right" => b"\x1b[C",
+                                "left" => b"\x1b[D",
+                                _ => b"",
+                            };
+                            if !seq.is_empty() {
+                                self.write_contextual_pty_or_mark_offline(&sid, seq);
+                            }
+                        }
+                        return format!("key_tap:{dir}->helper_terminal");
+                    }
                     if self.is_helper_modal_open() {
                         let is_select_nav =
                             self.helper_pending_approval.as_ref().is_some_and(|c| {
@@ -17577,17 +18106,19 @@ impl BoringShell {
                         }
                     }
                     if self.ctx_agent_input_active() {
-                        let max_cols = self.ctx_agent_max_cols();
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            return apply_shared_editor_plain_arrow(
-                                &mut agent.draft,
-                                dir,
-                                has_shift,
-                                has_alt,
-                                max_cols,
-                                "ctx_agent_input",
-                            );
+                        if let Some(sid) = self.focused_contextual_pty_session_id() {
+                            let seq: &[u8] = match dir {
+                                "up" => b"\x1b[A",
+                                "down" => b"\x1b[B",
+                                "right" => b"\x1b[C",
+                                "left" => b"\x1b[D",
+                                _ => b"",
+                            };
+                            if !seq.is_empty() {
+                                self.write_contextual_pty_or_mark_offline(&sid, seq);
+                            }
                         }
+                        return format!("key_tap:{dir}->ctx_agent_terminal");
                     }
                     let is_dbl = self.record_arrow_double_tap(dir, false, now_ms);
                     if let Some(action) = self.handle_menu_arrow(dir, false, is_dbl, now_ms) {
@@ -18302,6 +18833,16 @@ impl BoringShell {
             self.top_bar.close_popovers();
             return Some("key_tap:enter->palette_close".to_owned());
         }
+        if self.helper_pty_input_active() {
+            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                if has_cmd {
+                    self.write_contextual_pty_or_mark_offline(&sid, b"\n");
+                    return Some("chord:cmd+enter->helper_terminal".to_owned());
+                }
+                self.write_contextual_pty_or_mark_offline(&sid, b"\r");
+            }
+            return Some("key_tap:enter->helper_terminal".to_owned());
+        }
         if self.is_helper_modal_open() {
             if let Some(ref card) = self.helper_pending_approval {
                 if card.method == HelperApprovalMethod::Editor && (has_cmd || has_shift) {
@@ -18332,17 +18873,18 @@ impl BoringShell {
             return Some("key_tap:enter->helper_empty".to_owned());
         }
         if self.ctx_agent_input_active() {
-            if has_cmd || has_shift {
-                if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                    agent.draft.insert_char('\n');
-                }
-                return Some(if has_cmd {
-                    "chord:cmd+enter->ctx_agent_newline".to_owned()
+            if let Some(sid) = self.focused_contextual_pty_session_id() {
+                if has_cmd {
+                    self.write_contextual_pty_or_mark_offline(&sid, b"\n");
                 } else {
-                    "key_tap:shift+enter->ctx_agent_newline".to_owned()
-                });
+                    self.write_contextual_pty_or_mark_offline(&sid, b"\r");
+                }
             }
-            return Some(self.submit_ctx_agent_prompt(now_ms));
+            return Some(if has_cmd {
+                "chord:cmd+enter->ctx_agent_terminal".to_owned()
+            } else {
+                "key_tap:enter->ctx_agent_terminal".to_owned()
+            });
         }
         if self.is_session_picker_open() {
             if self.session_picker_preset_creator.is_some() {
@@ -18412,7 +18954,7 @@ impl BoringShell {
         if self.focused_panel == Some(PanelFocus::RightPanel) {
             if self.right_panel.ctx_agent.is_some() {
                 self.right_panel.ctx_agent_focused = true;
-                self.focused_id = Some("ctx_agent_input".to_owned());
+                self.focused_id = Some("ctx_agent_terminal".to_owned());
                 return Some("key_tap:enter->ctx_agent_focus".to_owned());
             }
             let idx = self.right_panel.focused_item_idx.unwrap_or(0);
@@ -18721,7 +19263,7 @@ impl BoringShell {
         now_ms: u64,
     ) -> String {
         let (logical_width, logical_height) = viewport;
-        if target_id != "ctx_agent_input" {
+        if !matches!(target_id, "ctx_agent_input" | "ctx_agent_terminal" | "ctx_agent_pop_out" | "ctx_agent_reset") {
             self.right_panel.ctx_agent_focused = false;
         }
         match target_id {
@@ -19130,31 +19672,24 @@ impl BoringShell {
                 }
                 "click:helper_input".to_owned()
             }
-            "ctx_agent_input" => {
+            "ctx_agent_input" | "ctx_agent_terminal" => {
                 if self.right_panel.is_open && self.right_panel.ctx_agent.is_some() {
                     self.set_focused_panel(None);
                     let _ = self.left_rail.cancel_inline_edit();
                     self.right_panel.ctx_agent_focused = true;
-                    self.focused_id = Some("ctx_agent_input".to_owned());
-                    if let Some(rp_rect) = self.right_panel_rect(viewport) {
-                        if let Some((vrow, vcol, max_cols)) =
-                            self.right_panel.ctx_agent_point_to_visual(rp_rect, pt)
-                        {
-                            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                                apply_shared_editor_click(
-                                    &mut agent.draft,
-                                    count,
-                                    vrow,
-                                    vcol,
-                                    max_cols,
-                                    self.shift_held,
-                                );
-                            }
-                        }
-                    }
+                    self.focused_id = Some("ctx_agent_terminal".to_owned());
                     self.ctx_agent_selecting = false;
+                    self.sync_contextual_pool_activity();
                 }
-                "click:ctx_agent_input".to_owned()
+                "click:ctx_agent_terminal".to_owned()
+            }
+            "ctx_agent_pop_out" => {
+                self.promote_visible_contextual_session();
+                "click:ctx_agent_pop_out".to_owned()
+            }
+            "ctx_agent_reset" => {
+                self.reset_visible_contextual_session();
+                "click:ctx_agent_reset".to_owned()
             }
             "terminal_viewport" | "terminal_pane" => self.handle_terminal_viewport_click(
                 target_id,

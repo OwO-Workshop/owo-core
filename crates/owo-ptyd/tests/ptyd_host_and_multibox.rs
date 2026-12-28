@@ -725,7 +725,8 @@ fn auth_handoff_hook_supports_tier1_instant_and_tier2_tier3_markdown_respawn() -
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
     let claude_view = svc.create_session(CreateSessionParams {
         session_id: Some("s-claude".into()),
         title: "claude-session".into(),
@@ -744,7 +745,8 @@ fn auth_handoff_hook_supports_tier1_instant_and_tier2_tier3_markdown_respawn() -
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
 
     // Seed scrollback in `s-claude` before handoff.
     let _ = svc.send_input("s-claude", b"pre-handoff-context\n")?;
@@ -849,7 +851,8 @@ fn regression_state_budget_trimmed_ids_persisted_tail_and_handoff_recovery() -> 
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
     assert_eq!(padded.session.session_id, "s-pad");
     assert_eq!(padded.session.folder_id.as_deref(), Some("grp-pad"));
     assert!(padded.live);
@@ -879,7 +882,8 @@ fn regression_state_budget_trimmed_ids_persisted_tail_and_handoff_recovery() -> 
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: false,
-    })?;
+            ..Default::default()
+        })?;
     let big_scrollback = "line-a\nline-b\nline-c\n".repeat(12_000); // ~252 KiB > 192 KiB RPC cap
     svc.store()
         .save_session_scrollback("s-detached", big_scrollback.as_bytes())?;
@@ -917,6 +921,7 @@ fn regression_state_budget_trimmed_ids_persisted_tail_and_handoff_recovery() -> 
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: false,
+            ..Default::default()
         })?;
     }
     let (_summary, projection) = svc.build_state_projection()?;
@@ -1233,7 +1238,8 @@ fn pty_log_bounded_queue_never_blocks_when_owod_disconnected() -> TestResult {
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
     assert!(view.live);
     assert_eq!(view.session.cwd.as_deref(), Some("local:scratch"));
 
@@ -1675,7 +1681,8 @@ fn issue_150_reconnect_clears_stale_controlmaster_and_handles_ssm() -> TestResul
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
     let ssm_connected = svc.reconnect_box("ssm-box")?;
     assert_eq!(ssm_connected.link_state, LinkState::Connected);
 
@@ -2566,7 +2573,8 @@ fn a8_2_and_a8_4_command_timeout_killpg_and_reconnect_polls_and_replaces_stale_s
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
     assert!(before.live);
     let old_pid = before.child_pid;
 

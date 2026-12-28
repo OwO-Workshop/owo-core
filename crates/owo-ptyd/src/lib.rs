@@ -221,7 +221,7 @@ pub use db::{
     restore_pre_migration_backup, write_lkg_checkpoint, AuthBinding, CachedArtifactRecord, DbError,
     DbVersionRecord, FolderDeleteReport, FolderRecord, Migration, MigrationOutcome,
     NewSessionRecord, PtydStore, RecoveryReport, SessionRecord, DB_VERSIONS_FILENAME,
-    PTYD_DB_FILENAME, PTYD_DB_SCHEMA_VERSION,
+    PTYD_DB_FILENAME, PTYD_DB_SCHEMA_VERSION, SESSION_ROLE_CONTEXTUAL, SESSION_ROLE_PRIMARY,
 };
 pub use multibox::{
     build_handoff_resume_prompt, build_handoff_write_prompt, build_ssh_control_check_args,
@@ -244,7 +244,8 @@ pub use ring::{
     DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
 };
 pub use service::{
-    build_ability_manifest, parse_workspace_uri, CreateSessionParams, MapWorkspaceResolver,
+    build_ability_manifest, parse_workspace_uri, CreateSessionParams, SessionListParams,
+    MapWorkspaceResolver,
     OwodAuthRefResolver, OwodAuthRotationHook, OwodWorkspaceResolver, PatchField, PtydConfig,
     PtydDaemon, PtydError, PtydService, SessionTelemetryOutcome, SessionTelemetryPatch,
     SessionView, UnconfiguredWorkspaceResolver, WorkspaceResolver, WorkspaceUri,

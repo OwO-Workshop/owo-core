@@ -533,6 +533,8 @@ mod tests {
             icon: Some("helper".into()),
             auth_provider: None,
             show_in_picker: true,
+            effort_args: Default::default(),
+            initial_prompt_mode: None,
         };
         let no_cmd_manifest = AgentManifest {
             schema_version: 1,
@@ -546,6 +548,8 @@ mod tests {
             icon: None,
             auth_provider: None,
             show_in_picker: false,
+            effort_args: Default::default(),
+            initial_prompt_mode: None,
         };
         let registry = AgentRegistry::from_manifests([pi_manifest, no_cmd_manifest]);
 
