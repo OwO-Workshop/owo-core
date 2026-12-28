@@ -315,7 +315,7 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
         }]
     );
 
-    // Running -> upsert osrs:main tile + external_views; Cmd+N×2 focuses existing tile and queues PID activation.
+    // Running -> upsert osrs:main tile + SurfaceRegistry external view; Cmd+N×2 focuses existing tile and queues PID activation.
     let running_payload = json!({
         "session_id": "osrs:main",
         "title": "Old School RuneScape",

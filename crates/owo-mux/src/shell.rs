@@ -1,7 +1,8 @@
 //! Variant `#16` Metal Shell coordinator (`OwO-Workshop/owo-core-v2#10`, `#65`, `#77`).
 //!
-//! Unifies [`PaletteRegistry`], [`TopBarState`], [`LeftRailState`], [`TerminalSession`]
-//! (multi-session live PTY map), [`RightPanelState`], [`MonitorWireState`], [`SettingsViewState`],
+//! Unifies [`PaletteRegistry`], [`TopBarState`], [`LeftRailState`], [`TerminalWorkspace`]
+//! (multi-session live PTY map), [`crate::surface_registry::SurfaceRegistry`] (non-PTY surfaces),
+//! [`RightPanelState`], [`MonitorWireState`], [`SettingsViewState`],
 //! runtime pack-loaded biomes (`biome_art`) and buddy sprite
 //! sheets (`BuddyCatalog`), all overgrown core v2 modals (Command Palette, Master OwO Helper Hallway,
 //! New OwO Session Picker, 456px Buddy Customizer, Ticket Detail, System Monitor, Wire Inspector,
@@ -4725,6 +4726,7 @@ impl BoringShell {
         true
     }
 
+    // Why: helper tile upsert takes the wire payload as separate fields.
     #[allow(clippy::too_many_arguments)]
     fn execute_helper_upsert_tile(
         &mut self,
@@ -23920,7 +23922,7 @@ mod helper_intent_tests {
         );
 
         // 4. Registered running `print` plugin keeps focus on already-focused printer instead of switching away;
-        //    dismissed print tile recovers from `print_views`; offline `print` triggers `service.start`
+        //    dismissed print tile recovers from `SurfaceRegistry` print views; offline `print` triggers `service.start`
         //    while stopped non-print plugins preserve `launch_action` for owod cold-start.
         shell.set_live_plugin_slots(vec![
             LivePluginSlot {
@@ -23949,7 +23951,7 @@ mod helper_intent_tests {
         assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
         assert!(shell.take_pty_actions().is_empty());
 
-        // Dismiss left-rail tile for a1-mini while print_views still holds it -> Cmd+P recovers & focuses it.
+        // Dismiss left-rail tile for a1-mini while SurfaceRegistry still holds the print view -> Cmd+P recovers & focuses it.
         assert!(shell.left_rail_mut().delete_session("print:a1-mini"));
         let recover_res = shell.open_core_v2_session("live-print-a1-mini", 5_320);
         assert_eq!(recover_res, "session_picker:focus:print:a1-mini");
