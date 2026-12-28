@@ -18,30 +18,29 @@ use owo_ctl::agent_profile::{
     OscProgramStatusKind, OscProgramStatusState, ProviderQuotaReading, SessionTelemetry,
     TelemetrySource, TokenUsage, MAX_TELEMETRY_MESSAGE_BYTES,
 };
-use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 pub use owo_ctl::agent_profile::{
-    detect_busy_state_for_profile, parse_ctx_pct_for_profile, strip_ansi_text,
-    AgentActivitySignal,
+    detect_busy_state_for_profile, parse_ctx_pct_for_profile, strip_ansi_text, AgentActivitySignal,
 };
+use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
+use owo_ctl::is_permission_denied_io_error;
 use owo_ctl::{
     is_security_error, parse_hub_draining_reconnect_ms, recv_stream_fd, wait_ready, write_frame,
     AbilityManifest, ArtifactRef, AudioCmd, BackoffConfig, CaptureRequest, CaptureResult,
     ClientIdentity, Clock, CommandSpec, ConfigSetEntry, ConfigSetParams, CtlClient, CtlError,
-    DaemonSession, Envelope, ErrorCode, EventSubscribeParams, HelloParams,
-    InjectBatchParams, LayoutRect, PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner,
-    ReconnectMachine, RegisterParams, RiskTier, RunnerExit, SessionExit, ShmRegion,
-    StateWatchParams, StreamFdKind, SurfaceSpec, SyncCursor, SyncStep, TccGateBlockReason,
-    TccGateDecision, TccProtectedFolder, TccScopeGate, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
-    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    DaemonSession, Envelope, ErrorCode, EventSubscribeParams, HelloParams, InjectBatchParams,
+    LayoutRect, PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner, ReconnectMachine,
+    RegisterParams, RiskTier, RunnerExit, SessionExit, ShmRegion, StateWatchParams, StreamFdKind,
+    SurfaceSpec, SyncCursor, SyncStep, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
+    TccScopeGate, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
-use owo_ctl::is_permission_denied_io_error;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::clock::LiveClockCatchUp;
 use crate::atlas_cache::AtlasSpriteSheet;
 use crate::audio_queue::{AudioOutputBackend, MuxAudioEngine};
 use crate::caffeine::{Caffeine, Mode, Power, KEY as CAFFEINE};
-use crate::screensaver::{ScreensaverState, ScreensaverStopReason, ScreensaverTrigger};
 use crate::frame_pacing::FramePacer;
 use crate::headless::{
     HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
@@ -79,11 +78,12 @@ use crate::mux_control_protocol::{
     send_auth_perm_call, send_config_get, send_config_get_with_reset, send_mux_perm_report,
     send_pty_session_create_args, send_req, send_service_start, send_stream_close,
     sweep_expired_pending_reqs, BridgePendingFlags, InFlightMuxReq, PendingMuxReq, PtyCreateSpec,
-    PtyFilePushSpec, ShmStreamSpec, PENDING_RPC_TIMEOUT,
+    PtyFilePushSpec, ShmStreamSpec, PENDING_RPC_TIMEOUT_MS,
 };
 pub use crate::mux_control_protocol::{
     encode_auth_shell_action, encode_buddy_shell_action, encode_mux_buddy_event,
 };
+use crate::mux_controller::{ControlEffect, MuxEffects};
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::DEFAULT_BIOME;
 pub use crate::pty_pool::PollTerminalResult;
@@ -93,16 +93,17 @@ use crate::render_target::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use crate::right_panel::{ArtifactEntry, TicketEntry};
+use crate::screensaver::{ScreensaverState, ScreensaverStopReason, ScreensaverTrigger};
 use crate::session_ledger::{
-    is_valid_session_id, is_workspace_uri, CwdSlot, CwdUpdate, ExplicitUsageOutcome,
-    LayerBOutcome, LayerBProbe, PtydCwdSync, TelemetrySlot,
+    is_valid_session_id, is_workspace_uri, CwdSlot, CwdUpdate, ExplicitUsageOutcome, LayerBOutcome,
+    LayerBProbe, PtydCwdSync, TelemetrySlot,
 };
 use crate::session_presets::{parse_presets_json, CustomSessionPreset};
 use crate::shell::{
     explicit_status_to_session_status, load_buddy_sprite_sheet, sanitize_mux_event_summary,
     AuthShellAction, BoringShell, BuddyAskPayload, BuddyShellAction, ConfigUndoAction,
     HelperAgentRequest, HelperAgentResponse, HelperApprovalAction, HelperBrainSelection,
-    HelperPendingApproval, LivePluginSlot, LiveRemoteHostSlot, MuxBuddyEvent, MuxSlotId,
+    HelperPendingApproval, LivePluginSlot, LiveRemoteHostSlot, MuxBuddyEvent, MuxOutbox, MuxSlotId,
     PersistedMuxWorkspace, PtyShellAction, RefreshRequest, SessionVtTelemetry, ShellInjectOutcome,
     SpeakShellAction, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
     MUX_OUTPUT_REACTION_COOLDOWN_MS,
@@ -436,12 +437,8 @@ fn vt_screen_status_and_fields(screen: &Vt100Screen) -> VtScreenFields<'_> {
         .map(|p| map_vt_program_status_kind(p.kind))
         .filter(|k| *k != OscProgramStatusKind::None);
     let raw_msg = ps.map(|p| p.message.trim()).filter(|m| !m.is_empty());
-    let suppress_stale_progress = ps.is_some_and(|p| {
-        matches!(
-            p.state,
-            ProgramStatusState::Idle | ProgramStatusState::Done
-        )
-    });
+    let suppress_stale_progress =
+        ps.is_some_and(|p| matches!(p.state, ProgramStatusState::Idle | ProgramStatusState::Done));
     let progress = if suppress_stale_progress {
         None
     } else {
@@ -461,10 +458,7 @@ fn vt_screen_status_and_fields(screen: &Vt100Screen) -> VtScreenFields<'_> {
     }
 }
 
-fn vt_telemetry_matches_screen(
-    cached: Option<&SessionVtTelemetry>,
-    screen: &Vt100Screen,
-) -> bool {
+fn vt_telemetry_matches_screen(cached: Option<&SessionVtTelemetry>, screen: &Vt100Screen) -> bool {
     let f = vt_screen_status_and_fields(screen);
     match cached {
         None => {
@@ -499,7 +493,9 @@ fn vt_telemetry_matches_screen(
     }
 }
 
-fn vt_telemetry_from_screen(screen: &Vt100Screen) -> (Option<OscProgramStatusState>, SessionVtTelemetry) {
+fn vt_telemetry_from_screen(
+    screen: &Vt100Screen,
+) -> (Option<OscProgramStatusState>, SessionVtTelemetry) {
     let f = vt_screen_status_and_fields(screen);
     let attention_message = f
         .raw_msg
@@ -518,7 +514,11 @@ fn vt_telemetry_from_screen(screen: &Vt100Screen) -> (Option<OscProgramStatusSta
 
 fn output_reaction_hash(topic: &str, summary: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in topic.bytes().chain(std::iter::once(0xff)).chain(summary.bytes()) {
+    for b in topic
+        .bytes()
+        .chain(std::iter::once(0xff))
+        .chain(summary.bytes())
+    {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
@@ -1112,6 +1112,7 @@ pub type TccFolderProbe = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync
 pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     clock: Arc<C>,
     shell: BoringShell,
+    effect_outbox: Arc<Mutex<MuxOutbox>>,
     bridge: WiredHabitatSlotBridge,
     skin: MuxSkin,
     custom_skin_override: bool,
@@ -1138,11 +1139,11 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     last_status_active_session_id: String,
     pty_idle_timeout_ms: u64,
     pty_prompt_settle_ms: u64,
-    pending_session_status_dirty: bool,
-    pending_terminal_dirty: bool,
-    pending_background_terminal_bytes: usize,
-    pending_replay_bytes: HashMap<String, Vec<u8>>,
-    pending_box_wake: bool,
+    session_status_dirty: bool,
+    terminal_dirty: bool,
+    background_terminal_bytes: usize,
+    replay_bytes: HashMap<String, Vec<u8>>,
+    box_wake: bool,
     hub_connection_state: HubConnectionState,
     hub_status_message: Option<String>,
     last_shm_error: Option<String>,
@@ -1150,10 +1151,10 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     print_shm_stream_id: Option<u32>,
     print_shm_device_id: Option<String>,
     print_shm_backoff: ReconnectMachine,
-    print_shm_retry_after: Option<Instant>,
+    print_shm_retry_after: Option<u64>,
     last_print_shm_error: Option<String>,
     corrupt_print_shm_frames: u64,
-    pending_print_shm_closes: Vec<(u32, &'static str)>,
+    print_shm_closes: Vec<(u32, &'static str)>,
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
     prev_cpu_ticks: Option<Vec<[u32; 4]>>,
@@ -1173,8 +1174,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     session_artifacts_cache: HashMap<String, CachedSessionArtifacts>,
     artifact_opens: std::collections::VecDeque<(String, PathBuf)>,
     links: Option<(PathBuf, LinkOpener)>,
-    pending_refresh_request: Option<RefreshRequest>,
-    pending_owod_refresh: bool,
+    refresh_request: Option<RefreshRequest>,
+    owod_refresh: bool,
     workspace_refresh: Option<(String, String)>,
     discovered_component_plugins: BTreeMap<String, LivePluginSlot>,
     discovered_service_plugins: BTreeMap<String, LivePluginSlot>,
@@ -1195,9 +1196,9 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     ptyd_session_targets: Vec<SessionPollTarget>,
     last_ptyd_usage_session: Option<String>,
     process_cwd_probe: Arc<dyn Fn(u32) -> Option<PathBuf> + Send + Sync>,
-    pending_probed_set_cwds: HashMap<String, String>,
+    probed_set_cwds: HashMap<String, String>,
     pulled_artifact_paths: HashMap<String, PathBuf>,
-    pending_ptyd_refresh: bool,
+    ptyd_refresh: bool,
     helper_agent_runner: Arc<dyn HelperAgentRunner>,
     helper_agent_pref: HelperAgentPreference,
     helper_agent_timeout: Duration,
@@ -1209,6 +1210,10 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     /// PTY polls while headless/test `host_wake` observers without a PTY poll loop still drain.
     host_polls_pty: bool,
     pty_attachment_epoch: u64,
+    rpc_timeouts_total: u64,
+    in_flight_rpcs: u64,
+    last_health_at_ms: Option<u64>,
+    rpc_timeout_kinds: Vec<String>,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -1357,6 +1362,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.tick_screensaver_inner().0
     }
 
+    /// Clock-driven caffeine / screensaver cadence used by [`crate::mux_controller::MuxController::handle_tick`].
+    pub fn tick_caffeine_from_clock(&mut self) -> bool {
+        let (ss_changed, already_refreshed) = self.tick_screensaver_inner();
+        let power_changed = if !already_refreshed && self.caffeine.needs_poll() {
+            self.refresh_caffeine()
+        } else {
+            false
+        };
+        ss_changed || power_changed
+    }
+
     /// Attach only to an interactive AppKit window. The service loop hydrates
     /// the saved policy before first use. The worker covers offline launches.
     pub fn install_caffeine(&mut self, power: Box<dyn Power>) -> std::sync::mpsc::Receiver<Value> {
@@ -1377,14 +1393,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         use std::sync::mpsc::RecvTimeoutError;
         while !shutdown.load(Ordering::Acquire) {
             let mut is_screensaver_rpc = false;
-            let result = match rx.recv_timeout(Duration::from_secs(1)) {
+            let wait_ms = runtime
+                .lock()
+                .ok()
+                .map(|guard| {
+                    let now_ms = guard.now_ms();
+                    1_000_u64.saturating_sub(now_ms % 1_000).max(1)
+                })
+                .unwrap_or(1_000);
+            let result = match rx.recv_timeout(Duration::from_millis(wait_ms)) {
                 Ok(payload) => {
                     let (action, arguments, client_name) =
                         if let Some(action) = payload.get("action").and_then(Value::as_str) {
                             is_screensaver_rpc = true;
                             (action.to_owned(), json!({}), "mux-screensaver-ui")
                         } else {
-                            ("caffeine".to_owned(), json!({"mode": payload}), "mux-caffeine-ui")
+                            (
+                                "caffeine".to_owned(),
+                                json!({"mode": payload}),
+                                "mux-caffeine-ui",
+                            )
                         };
                     let params = Map::from_iter([
                         ("service_id".into(), json!("mux")),
@@ -1494,9 +1522,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         let initial_active_sid = shell.left_rail().active_session_id().to_owned();
         let initial_active_cwd = shell.active_session_cwd().to_path_buf();
+        let effect_outbox = Arc::new(Mutex::new(MuxOutbox::default()));
+        shell.bind_effect_outbox(Arc::clone(&effect_outbox));
         let mut runtime = Self {
             clock: shared_clock,
             shell,
+            effect_outbox,
             bridge,
             skin: MuxSkin::boring_default(),
             custom_skin_override: false,
@@ -1521,11 +1552,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             last_status_active_session_id: initial_active_sid.clone(),
             pty_idle_timeout_ms: PTY_IDLE_TIMEOUT_MS,
             pty_prompt_settle_ms: PTY_IDLE_PROMPT_SETTLE_MS,
-            pending_session_status_dirty: false,
-            pending_terminal_dirty: false,
-            pending_background_terminal_bytes: 0,
-            pending_replay_bytes: HashMap::new(),
-            pending_box_wake: false,
+            session_status_dirty: false,
+            terminal_dirty: false,
+            background_terminal_bytes: 0,
+            replay_bytes: HashMap::new(),
+            box_wake: false,
             hub_connection_state: HubConnectionState::Disconnected,
             hub_status_message: None,
             last_shm_error: None,
@@ -1543,7 +1574,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             print_shm_retry_after: None,
             last_print_shm_error: None,
             corrupt_print_shm_frames: 0,
-            pending_print_shm_closes: Vec::new(),
+            print_shm_closes: Vec::new(),
             minigame_active: false,
             skin_fallback_notice: None,
             prev_cpu_ticks: None,
@@ -1563,8 +1594,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             session_artifacts_cache: HashMap::new(),
             artifact_opens: Default::default(),
             links: None,
-            pending_refresh_request: None,
-            pending_owod_refresh: false,
+            refresh_request: None,
+            owod_refresh: false,
             workspace_refresh: None,
             discovered_component_plugins: BTreeMap::new(),
             discovered_service_plugins: BTreeMap::new(),
@@ -1585,9 +1616,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             ptyd_session_targets: Vec::new(),
             last_ptyd_usage_session: None,
             process_cwd_probe: Arc::new(probe_process_cwd),
-            pending_probed_set_cwds: HashMap::new(),
+            probed_set_cwds: HashMap::new(),
             pulled_artifact_paths: HashMap::new(),
-            pending_ptyd_refresh: false,
+            ptyd_refresh: false,
             helper_agent_runner: Arc::new(ControlHelper::default()),
             helper_agent_pref: HelperAgentPreference::Auto,
             helper_agent_timeout: DEFAULT_HELPER_AGENT_TIMEOUT,
@@ -1596,6 +1627,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             host_wake: None,
             host_polls_pty: false,
             pty_attachment_epoch: 0,
+            rpc_timeouts_total: 0,
+            in_flight_rpcs: 0,
+            last_health_at_ms: None,
+            rpc_timeout_kinds: Vec::new(),
         };
         runtime.record_valid_pty_workspace_cwd(&initial_active_cwd);
         runtime.sync_helper_agent_badge();
@@ -1754,11 +1789,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(act) = self.session_activity.remove(old_id) {
             self.session_activity.insert(new_id.to_owned(), act);
         }
-        if let Some(replay) = self.pending_replay_bytes.remove(old_id) {
-            self.pending_replay_bytes.insert(new_id.to_owned(), replay);
+        if let Some(replay) = self.replay_bytes.remove(old_id) {
+            self.replay_bytes.insert(new_id.to_owned(), replay);
         }
-        if let Some(cwd) = self.pending_probed_set_cwds.remove(old_id) {
-            self.pending_probed_set_cwds.insert(new_id.to_owned(), cwd);
+        if let Some(cwd) = self.probed_set_cwds.remove(old_id) {
+            self.probed_set_cwds.insert(new_id.to_owned(), cwd);
         }
         if let Some(tickets) = self.session_tickets_cache.remove(old_id) {
             self.session_tickets_cache
@@ -1794,10 +1829,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.pty_id_by_session.remove(pty_session_id);
         self.session_activity.remove(ui_session_id);
         self.session_activity.remove(pty_session_id);
-        self.pending_replay_bytes.remove(ui_session_id);
-        self.pending_replay_bytes.remove(pty_session_id);
-        self.pending_probed_set_cwds.remove(ui_session_id);
-        self.pending_probed_set_cwds.remove(pty_session_id);
+        self.replay_bytes.remove(ui_session_id);
+        self.replay_bytes.remove(pty_session_id);
+        self.probed_set_cwds.remove(ui_session_id);
+        self.probed_set_cwds.remove(pty_session_id);
         if self.last_ptyd_usage_session.as_deref() == Some(ui_session_id)
             || self.last_ptyd_usage_session.as_deref() == Some(pty_session_id)
         {
@@ -1844,10 +1879,421 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         &mut self.shell
     }
 
+    /// Records coordinator telemetry published through [`Self::status`].
+    pub fn record_coordinator_telemetry(
+        &mut self,
+        rpc_timeouts_total: u64,
+        in_flight_rpcs: u64,
+        last_health_at_ms: Option<u64>,
+        rpc_timeout_kinds: Vec<String>,
+    ) {
+        self.rpc_timeouts_total = rpc_timeouts_total;
+        self.in_flight_rpcs = in_flight_rpcs;
+        self.last_health_at_ms = last_health_at_ms;
+        if !rpc_timeout_kinds.is_empty() {
+            self.rpc_timeout_kinds = rpc_timeout_kinds;
+        }
+    }
+
+    #[must_use]
+    pub fn has_pending_chords(&self) -> bool {
+        self.shell.has_pending_chords()
+    }
+
+    #[must_use]
+    pub fn reduce_motion(&self) -> bool {
+        self.shell.reduce_motion()
+    }
+
+    #[must_use]
+    pub fn screensaver_roam_pacing(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::frame_pacing::FunAmbientState> {
+        self.shell.screensaver_roam_pacing(now_ms)
+    }
+
+    #[must_use]
+    pub fn habitat_is_moving(&self) -> bool {
+        self.shell.left_rail().habitat().is_moving()
+    }
+
+    #[must_use]
+    pub fn habitat_buddy_pose_and_col(&self, now_ms: u64) -> (crate::atlas_cache::BuddyPose, u32) {
+        self.shell
+            .left_rail()
+            .habitat_buddy_pose_and_col(now_ms, 0, false)
+    }
+
+    #[must_use]
+    pub fn terminal_grid_for_current_state(
+        &self,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> (u16, u16) {
+        self.shell
+            .terminal_grid_for_current_state(logical_width, logical_height)
+    }
+
+    #[must_use]
+    pub fn terminal_cols(&self) -> u16 {
+        self.shell.terminal().screen().cols()
+    }
+
+    #[must_use]
+    pub fn terminal_rows(&self) -> u16 {
+        self.shell.terminal().screen().rows()
+    }
+
+    #[must_use]
+    pub fn terminal_is_attached(&self) -> bool {
+        self.shell.terminal().is_attached()
+    }
+
+    #[must_use]
+    pub fn terminal_is_pooled(&self) -> bool {
+        self.shell.terminal().is_pooled()
+    }
+
+    #[must_use]
+    pub fn terminal_pending_outbound_len(&self) -> usize {
+        self.shell.terminal().pending_outbound_len()
+    }
+
+    #[must_use]
+    pub fn terminal_viewport_focused(&self) -> bool {
+        self.shell.terminal_viewport_focused()
+    }
+
+    #[must_use]
+    pub fn terminal_report_event_types(&self) -> bool {
+        self.shell
+            .terminal()
+            .screen()
+            .term_mode()
+            .contains(crate::terminal_vt::TermModes::REPORT_EVENT_TYPES)
+    }
+
+    #[must_use]
+    pub fn terminal_scroll_offset(&self) -> usize {
+        self.shell.terminal().scroll_offset()
+    }
+
+    #[must_use]
+    pub fn terminal_generation(&self) -> u64 {
+        self.shell.terminal().screen().generation()
+    }
+
+    pub fn set_cmd_held(&mut self, held: bool) {
+        self.shell.set_cmd_held(held);
+    }
+
+    pub fn set_shift_held(&mut self, held: bool) {
+        self.shell.set_shift_held(held);
+    }
+
+    pub fn set_alt_held(&mut self, held: bool) {
+        self.shell.set_alt_held(held);
+    }
+
+    pub fn set_ctrl_held(&mut self, held: bool) {
+        self.shell.set_ctrl_held(held);
+    }
+
+    #[must_use]
+    pub const fn cmd_held(&self) -> bool {
+        self.shell.cmd_held()
+    }
+
+    #[must_use]
+    pub fn ime_preedit(&self) -> Option<&str> {
+        self.shell.ime_preedit()
+    }
+
+    fn lock_outbox(&self) -> std::sync::MutexGuard<'_, MuxOutbox> {
+        self.effect_outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn take_pending_clipboard_copy(&mut self) -> Option<String> {
+        self.lock_outbox().clipboard_copy.take()
+    }
+
+    pub fn take_pending_external_activate_pid(&mut self) -> Option<u32> {
+        self.lock_outbox().external_activate_pid.take()
+    }
+
+    pub fn take_pending_hyperlink_open(&mut self) -> Option<String> {
+        self.lock_outbox()
+            .hyperlink_open
+            .take()
+            .map(|activation| activation.text)
+    }
+
+    pub(crate) fn take_link_activation(&mut self) -> Option<crate::terminal_link::Activation> {
+        self.lock_outbox().hyperlink_open.take()
+    }
+
+    /// Builds the Control `mux.open_link` request for a drained hyperlink effect.
+    pub fn link_request_for_open(
+        &self,
+        row: u16,
+        column: u16,
+        session: String,
+        expected: String,
+    ) -> Option<LinkRequest> {
+        let socket = self.links.as_ref()?.0.clone();
+        Some(Box::new(move || {
+            let mut client = connect_config_client(&socket, "mux-link")?;
+            let params = json!({"service_id":"mux","action":"open_link","arguments":{
+                "row":row,"column":column,"session":session,"expected":expected
+            },"timeout_ms":500});
+            let Value::Object(params) = params else {
+                return Err(CtlError::InvalidParams("invalid link request".into()));
+            };
+            client.call("service.call", params)
+        }))
+    }
+
+    #[must_use]
+    pub fn right_panel_open(&self) -> bool {
+        self.shell.right_panel().is_open
+    }
+
+    pub fn poll_pending_chords(&mut self, now_ms: u64) -> bool {
+        self.shell.poll_pending_chords(now_ms)
+    }
+
+    pub fn tick_animations(&mut self, now_ms: u64) -> bool {
+        self.shell.tick_animations(now_ms)
+    }
+
+    pub fn take_animation_dirty(&mut self) -> bool {
+        self.shell.take_animation_dirty()
+    }
+
+    #[must_use]
+    pub fn copy_selection(&self) -> Option<String> {
+        self.shell.copy_selection()
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        self.shell.cut_selection()
+    }
+
+    #[must_use]
+    pub fn paste_destination(&self) -> Option<(String, Option<String>, bool)> {
+        self.shell.paste_destination()
+    }
+
+    pub fn paste_clipboard(&mut self, text: &str) -> Result<String, RenderError> {
+        self.shell.paste_clipboard(text)
+    }
+
+    #[must_use]
+    pub fn terminal_pointer_captured(&self) -> bool {
+        self.shell.terminal_pointer_captured()
+    }
+
+    #[must_use]
+    pub fn terminal_mouse_button_down(&self) -> Option<crate::terminal_input::TerminalMouseButton> {
+        self.shell.terminal_mouse_button_down()
+    }
+
+    #[must_use]
+    pub fn hovered_id(&self) -> Option<&str> {
+        self.shell.hovered_id()
+    }
+
+    #[must_use]
+    pub fn terminal_overlay_fingerprint(&self) -> u64 {
+        self.shell.terminal_overlay_fingerprint()
+    }
+
+    #[must_use]
+    pub fn cursor_kind_at(
+        &self,
+        pt: (f64, f64),
+        viewport: (u32, u32),
+    ) -> crate::shell::MuxCursorKind {
+        self.shell.cursor_kind_at(pt, viewport)
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        self.shell.clear_hover()
+    }
+
+    pub fn handle_dropped_payload(
+        &mut self,
+        payload: &crate::text_editor::DroppedPayload,
+        pt: (f64, f64),
+        logical_width: u32,
+        logical_height: u32,
+    ) -> String {
+        self.shell
+            .handle_dropped_payload(payload, pt, logical_width, logical_height)
+    }
+
+    pub fn set_file_drag_hover(
+        &mut self,
+        hovering: bool,
+        point: Option<(f64, f64)>,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> bool {
+        self.shell
+            .set_file_drag_hover(hovering, point, logical_width, logical_height)
+    }
+
+    pub fn on_window_focus(&mut self) -> bool {
+        self.shell.on_window_focus()
+    }
+
+    pub fn on_window_blur(&mut self) -> bool {
+        self.shell.on_window_blur()
+    }
+
+    pub fn sync_display_scale(&mut self, scale: f64) -> bool {
+        self.shell.sync_display_scale(scale)
+    }
+
+    pub fn resize_active_local_terminal_grid(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Result<crate::terminal_pane::ResizeRequest, crate::terminal_pane::TerminalError> {
+        self.shell.resize_active_local_terminal_grid(cols, rows)
+    }
+
+    #[must_use]
+    pub fn monitor_wire_inspector_open(&self) -> bool {
+        self.shell.monitor_wire().mode() == MonitorOverlay::WireInspector
+    }
+
+    pub fn set_mux_frame_stats(&mut self, stats: crate::wire_constellation::MuxFrameStats) {
+        self.shell.monitor_wire_mut().set_mux_frame_stats(stats);
+    }
+
+    #[must_use]
+    pub fn has_external_views(&self) -> bool {
+        !self.shell.external_views.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_blinking_status_pip(&self) -> bool {
+        self.shell.has_blinking_status_pip()
+    }
+
+    #[must_use]
+    pub fn has_blinking_terminal_cursor(&self) -> bool {
+        self.shell.has_blinking_terminal_cursor()
+    }
+
+    pub fn record_cursor_activity(&mut self, now_ms: u64) {
+        self.shell.record_cursor_activity(now_ms);
+    }
+
+    pub fn purge_decoded_buddy_frames(&self) -> usize {
+        self.shell.buddy_catalog().purge_decoded_frames()
+    }
+
+    pub fn apply_capture_state(
+        &mut self,
+        state: &crate::headless::HeadlessCaptureState,
+        now_ms: u64,
+    ) {
+        self.shell.apply_capture_state(state, now_ms);
+    }
+
+    pub fn set_anim_boot_seed(&mut self, seed: u64) {
+        self.shell.set_anim_boot_seed(seed);
+    }
+
+    pub fn require_selection_control(&mut self) {
+        self.shell.require_selection_control();
+    }
+
+    #[must_use]
+    pub fn pty_worker_pool(&self) -> Option<&Arc<PtyWorkerPool>> {
+        self.shell.pty_worker_pool()
+    }
+
+    #[must_use]
+    pub fn dragged_session_id(&self) -> Option<&str> {
+        self.shell.left_rail().dragged_session_id()
+    }
+
+    #[must_use]
+    pub fn focused_panel(&self) -> Option<crate::shell::PanelFocus> {
+        self.shell.focused_panel()
+    }
+
+    #[must_use]
+    pub fn is_terminal_cursor_blink_visible(&self, now_ms: u64) -> bool {
+        self.shell.is_terminal_cursor_blink_visible(now_ms)
+    }
+
+    #[must_use]
+    pub fn hold_delete_active(&self) -> bool {
+        self.shell.active_hold_delete().is_some()
+    }
+
+    #[must_use]
+    pub fn pressed_keycap(&self) -> Option<crate::left_rail::KeybarKeyId> {
+        self.shell.left_rail().pressed_key
+    }
+
+    pub fn take_auth_actions(&mut self) -> Vec<AuthShellAction> {
+        self.shell.take_auth_actions()
+    }
+
+    pub fn take_buddy_actions(&mut self) -> Vec<BuddyShellAction> {
+        self.shell.take_buddy_actions()
+    }
+
+    pub fn take_monitor_actions(&mut self) -> Vec<MonitorAction> {
+        self.shell.take_monitor_actions()
+    }
+
+    pub fn take_speak_actions(&mut self) -> Vec<SpeakShellAction> {
+        self.shell.take_speak_actions()
+    }
+
+    pub fn take_helper_approval_actions(&mut self) -> Vec<HelperApprovalAction> {
+        self.shell.take_helper_approval_actions()
+    }
+
+    pub fn take_config_undo_actions(&mut self) -> Vec<ConfigUndoAction> {
+        self.shell.take_config_undo_actions()
+    }
+
+    pub fn take_mux_buddy_events(&mut self) -> Vec<MuxBuddyEvent> {
+        self.shell.take_mux_buddy_events()
+    }
+
+    /// Drains host-side effects for AppKit / headless adapters.
+    pub fn collect_host_effects(&mut self) -> crate::mux_controller::MuxEffects {
+        crate::mux_controller::MuxController::collect_host_effects_from(self)
+    }
+
+    /// Drains control-plane effects for the `owod` wire adapter.
+    pub fn collect_control_effects(&mut self) -> crate::mux_controller::MuxEffects {
+        crate::mux_controller::MuxController::collect_control_effects_from(self)
+    }
+
     /// Current runtime clock timestamp in milliseconds (same epoch used by input injection).
     #[must_use]
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    /// Advances a frozen test clock to wall time for live `owod` loop debounce/retry.
+    pub fn catch_up_live_clock(&self)
+    where
+        C: LiveClockCatchUp,
+    {
+        self.clock.catch_up_live();
     }
 
     #[must_use]
@@ -1965,7 +2411,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         };
         // Drop stale in-flight `stream.open` attachments if the session was closed while opening.
         if self.shell.is_live_workspace()
-            && !self.shell.left_rail().sessions().iter().any(|s| s.id == key)
+            && !self
+                .shell
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == key)
         {
             drop(stream);
             return Ok(false);
@@ -1993,18 +2444,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
         if !initial_bytes.is_empty() {
             if framed || is_pooled {
-                self.pending_replay_bytes.remove(&key);
+                self.replay_bytes.remove(&key);
             } else if self.shell.terminal().session_id() == key || key.is_empty() {
                 self.shell.terminal_mut().feed_replay_bytes(&initial_bytes);
-                self.pending_replay_bytes.remove(&key);
+                self.replay_bytes.remove(&key);
             } else {
-                self.pending_replay_bytes.insert(key.clone(), initial_bytes);
+                self.replay_bytes.insert(key.clone(), initial_bytes);
             }
-            self.pending_terminal_dirty = true;
-            self.pending_session_status_dirty = true;
+            self.terminal_dirty = true;
+            self.session_status_dirty = true;
             let _ = self.shell.sync_terminal_titles();
         } else if framed {
-            self.pending_replay_bytes.remove(&key);
+            self.replay_bytes.remove(&key);
         }
         self.pty_id_by_session
             .insert(key.clone(), pty_session_id.clone());
@@ -2023,21 +2474,20 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .find(|s| s.id == key)
             .map(|s| s.agent_type.clone())
             .unwrap_or_default();
-        let (bell_count, screen_gen, activity_signal, parsed_ctx, screen_quota) =
-            self.shell.terminal_for_session(&key).map_or(
-                (0, 0, AgentActivitySignal::Neutral, None, None),
-                |t| {
-                    let snap =
-                        inspect_screen_telemetry(&agent_type, t.screen(), current_unix_ms(), false);
-                    (
-                        t.screen().bell_count(),
-                        t.screen().generation(),
-                        snap.signal,
-                        snap.ctx_pct,
-                        snap.quota,
-                    )
-                },
-            );
+        let (bell_count, screen_gen, activity_signal, parsed_ctx, screen_quota) = self
+            .shell
+            .terminal_for_session(&key)
+            .map_or((0, 0, AgentActivitySignal::Neutral, None, None), |t| {
+                let snap =
+                    inspect_screen_telemetry(&agent_type, t.screen(), current_unix_ms(), false);
+                (
+                    t.screen().bell_count(),
+                    t.screen().generation(),
+                    snap.signal,
+                    snap.ctx_pct,
+                    snap.quota,
+                )
+            });
         if let Some(pct) = parsed_ctx {
             let _ = self.shell.record_layer_a_ctx(&key, pct, now_ms);
         }
@@ -2076,8 +2526,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let _ = self.sync_live_session_statuses(0);
         self.apply_ptyd_link_states();
         self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
-        self.pending_terminal_dirty = true;
-        self.pending_session_status_dirty = true;
+        self.terminal_dirty = true;
+        self.session_status_dirty = true;
         self.notify_host_wake();
     }
 
@@ -2288,8 +2738,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .last_telemetry_scan_ms
                     .is_none_or(|prev| now_ms.saturating_sub(prev) >= TELEMETRY_SCAN_INTERVAL_MS);
                 if act.telemetry_scan_dirty && (immediate || interval_elapsed) {
-                    let snap =
-                        inspect_screen_telemetry(agent_type, t.screen(), wall_unix_ms, true);
+                    let snap = inspect_screen_telemetry(agent_type, t.screen(), wall_unix_ms, true);
                     act.telemetry_scan_dirty = false;
                     act.last_telemetry_scan_ms = Some(now_ms);
                     act.activity_signal = snap.signal;
@@ -2322,22 +2771,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         // Gate fallback attribution strictly on `active_polled_bytes > 0` so hidden-tab
         // control-only bytes never falsely flip an idle active tab to `Running` (#463).
         if active_polled_bytes > 0 && !any_output_attributed {
-            let target_sid = if self
-                .session_activity
-                .get(&active_id)
-                .is_some_and(|a| !a.pty_error && attached_tracked.iter().any(|id| id == &active_id))
-            {
-                Some(active_id.clone())
-            } else if attached_tracked.len() == 1 {
-                Some(attached_tracked[0].clone())
-            } else {
-                None
-            };
+            let target_sid =
+                if self.session_activity.get(&active_id).is_some_and(|a| {
+                    !a.pty_error && attached_tracked.iter().any(|id| id == &active_id)
+                }) {
+                    Some(active_id.clone())
+                } else if attached_tracked.len() == 1 {
+                    Some(attached_tracked[0].clone())
+                } else {
+                    None
+                };
             if let Some(target) = target_sid {
                 let can_scan_now = self.session_activity.get(&target).is_some_and(|a| {
                     !a.pty_error
-                        && a.last_telemetry_scan_ms
-                            .is_none_or(|prev| now_ms.saturating_sub(prev) >= TELEMETRY_SCAN_INTERVAL_MS)
+                        && a.last_telemetry_scan_ms.is_none_or(|prev| {
+                            now_ms.saturating_sub(prev) >= TELEMETRY_SCAN_INTERVAL_MS
+                        })
                 });
                 let target_term = self
                     .shell
@@ -2422,8 +2871,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 SessionStatus::Error
             } else if let Some(st) = explicit_status {
                 st
-            } else if needs_attention
-                || act.activity_signal == AgentActivitySignal::NeedsAttention
+            } else if needs_attention || act.activity_signal == AgentActivitySignal::NeedsAttention
             {
                 SessionStatus::NeedsAttention
             } else if act.activity_signal == AgentActivitySignal::Busy {
@@ -2522,7 +2970,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             changed = true;
         }
         if changed {
-            self.pending_session_status_dirty = true;
+            self.session_status_dirty = true;
         }
         changed
     }
@@ -2534,28 +2982,27 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let _ = self.sync_active_session_scope();
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
         let prev_title_rev = self.shell.left_rail().title_revision();
-        let bg = std::mem::take(&mut self.pending_background_terminal_bytes);
-        let was_attached =
-            self.shell.terminal().is_attached() || self.shell.terminal().is_pooled();
+        let bg = std::mem::take(&mut self.background_terminal_bytes);
+        let was_attached = self.shell.terminal().is_attached() || self.shell.terminal().is_pooled();
         let prev_active_gen = self.shell.terminal().screen().generation();
         match self.shell.poll_terminal_result() {
             Ok(res) => {
                 let attach_changed = self.shell.terminal().is_attached() != was_attached;
                 if attach_changed {
                     self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
-                    self.pending_terminal_dirty = true;
-                    self.pending_session_status_dirty = true;
+                    self.terminal_dirty = true;
+                    self.session_status_dirty = true;
                 }
                 let cwd_changed = self.shell.active_session_cwd() != prev_cwd;
                 if cwd_changed {
                     let active_sid = self.shell.left_rail().active_session_id().to_owned();
-                    self.pending_probed_set_cwds.remove(&active_sid);
+                    self.probed_set_cwds.remove(&active_sid);
                     let _ = self.sync_active_session_scope();
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                 }
                 let title_changed = self.shell.left_rail().title_revision() != prev_title_rev;
                 if title_changed {
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                 }
                 let statuses_changed =
                     self.sync_live_session_statuses_split(res.active_bytes, res.bg_bytes);
@@ -2578,7 +3025,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             Err(err) => {
                 let active_id = self.shell.left_rail().active_session_id().to_owned();
                 if self.shell.active_session_cwd() != prev_cwd {
-                    self.pending_probed_set_cwds.remove(&active_id);
+                    self.probed_set_cwds.remove(&active_id);
                 }
                 if let Some(act) = self.session_activity.get_mut(&active_id) {
                     act.pty_error = true;
@@ -2589,11 +3036,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .set_needs_attention(&active_id, false);
                 if self.shell.terminal().is_attached() != was_attached {
                     self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
-                    self.pending_terminal_dirty = true;
+                    self.terminal_dirty = true;
                 } else if bg > 0 {
-                    self.pending_terminal_dirty = true;
+                    self.terminal_dirty = true;
                 }
-                self.pending_session_status_dirty = true;
+                self.session_status_dirty = true;
                 let _ = self.sync_live_session_statuses(0);
                 Err(RenderError::CommandExecution(err.to_string()))
             }
@@ -2601,7 +3048,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, RenderError> {
-        self.poll_terminal_result().map(PollTerminalResult::total_bytes)
+        self.poll_terminal_result()
+            .map(PollTerminalResult::total_bytes)
     }
 
     /// Syncs hidden pooled tabs during `run_owod_mux_loop`'s 500ms parked status check so
@@ -2614,7 +3062,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let title_changed = self.shell.left_rail().title_revision() != prev_title_rev;
         let changed = bg_meta_changed || statuses_changed || title_changed;
         if changed {
-            self.pending_session_status_dirty = true;
+            self.session_status_dirty = true;
         }
         changed
     }
@@ -2625,8 +3073,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let _ = self.sync_active_session_scope();
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
         let prev_title_rev = self.shell.left_rail().title_revision();
-        let was_attached =
-            self.shell.terminal().is_attached() || self.shell.terminal().is_pooled();
+        let was_attached = self.shell.terminal().is_attached() || self.shell.terminal().is_pooled();
         let prev_generation = self.shell.terminal().screen().generation();
         match self.shell.poll_terminal_result() {
             Ok(res) => {
@@ -2637,7 +3084,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let cwd_changed = self.shell.active_session_cwd() != prev_cwd;
                 if cwd_changed {
                     let active_sid = self.shell.left_rail().active_session_id().to_owned();
-                    self.pending_probed_set_cwds.remove(&active_sid);
+                    self.probed_set_cwds.remove(&active_sid);
                     let _ = self.sync_active_session_scope();
                 }
                 let title_changed = self.shell.left_rail().title_revision() != prev_title_rev;
@@ -2649,15 +3096,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let meta_changed =
                     res.status_changed || cwd_changed || title_changed || statuses_changed;
                 if res.active_bytes > 0 {
-                    self.pending_background_terminal_bytes = self
-                        .pending_background_terminal_bytes
+                    self.background_terminal_bytes = self
+                        .background_terminal_bytes
                         .saturating_add(res.active_bytes);
                 }
                 if active_changed {
-                    self.pending_terminal_dirty = true;
+                    self.terminal_dirty = true;
                 }
                 if active_changed || meta_changed {
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                     if !self.pacer.is_occluded() {
                         self.notify_host_wake();
                     }
@@ -2667,7 +3114,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             Err(err) => {
                 let active_id = self.shell.left_rail().active_session_id().to_owned();
                 if self.shell.active_session_cwd() != prev_cwd {
-                    self.pending_probed_set_cwds.remove(&active_id);
+                    self.probed_set_cwds.remove(&active_id);
                 }
                 if let Some(act) = self.session_activity.get_mut(&active_id) {
                     act.pty_error = true;
@@ -2679,8 +3126,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if self.shell.terminal().is_attached() != was_attached {
                     self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
                 }
-                self.pending_terminal_dirty = true;
-                self.pending_session_status_dirty = true;
+                self.terminal_dirty = true;
+                self.session_status_dirty = true;
                 if !self.pacer.is_occluded() {
                     self.notify_host_wake();
                 }
@@ -2723,7 +3170,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
             crate::shell::SessionControl::Connected(sender) => sender
                 .try_send((
-                    Instant::now(),
+                    self.now_ms(),
                     crate::shell::SessionIntent::Select(session_id.to_owned()),
                 ))
                 .map_err(|_| {
@@ -2743,8 +3190,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn set_hub_connected(&mut self) {
         self.hub_connection_state = HubConnectionState::Connected;
         self.hub_status_message = None;
-        let status_changed = self.shell.set_terminal_hub_connected(true)
-            | self.shell.set_terminal_ptyd_error(None);
+        let status_changed =
+            self.shell.set_terminal_hub_connected(true) | self.shell.set_terminal_ptyd_error(None);
         if self.shell.is_live_workspace() {
             let mut tele = *self.shell.telemetry();
             if tele.link_offline {
@@ -2768,7 +3215,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
             self.apply_ptyd_link_states();
         }
-        self.pending_session_status_dirty = true;
+        self.session_status_dirty = true;
         if status_changed {
             self.notify_host_wake();
         }
@@ -2800,7 +3247,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .apply_session_link_state(&active_id, SessionLinkState::Reconnecting);
             }
         }
-        self.pending_session_status_dirty = true;
+        self.session_status_dirty = true;
         if status_changed {
             self.notify_host_wake();
         }
@@ -2813,7 +3260,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.hub_status_message = Some(message.into());
         let status_changed = self.shell.set_terminal_hub_connected(false)
             | self.shell.set_terminal_ptyd_available(false);
-        self.pending_session_status_dirty = true;
+        self.session_status_dirty = true;
         if status_changed {
             self.notify_host_wake();
         }
@@ -2822,7 +3269,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Updates whether the `ptyd` service is currently advertised/online on `owod`.
     pub fn set_ptyd_available(&mut self, available: bool) {
         if self.shell.set_terminal_ptyd_available(available) {
-            self.pending_session_status_dirty = true;
+            self.session_status_dirty = true;
             self.notify_host_wake();
         }
     }
@@ -2838,7 +3285,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Records or clears the latest `owo-ptyd` bootstrap/attach error for empty-terminal status.
     pub fn set_last_ptyd_error(&mut self, err: Option<String>) {
         if self.shell.set_terminal_ptyd_error(err) {
-            self.pending_session_status_dirty = true;
+            self.session_status_dirty = true;
             self.notify_host_wake();
         }
     }
@@ -2851,14 +3298,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn set_last_shm_error(&mut self, err: Option<String>) {
         if self.last_shm_error != err {
             self.last_shm_error = err;
-            self.pending_session_status_dirty = true;
+            self.session_status_dirty = true;
         }
     }
 
     /// Queues a `ptyd.box_wake` RPC to fire on the next hub loop tick (e.g. after macOS sleep/wake).
     pub fn request_box_wake(&mut self) {
-        self.pending_box_wake = true;
-        self.pending_session_status_dirty = true;
+        self.box_wake = true;
+        self.session_status_dirty = true;
     }
 
     /// Drains any pending macOS wake -> `ptyd.box_wake` trigger only when `ready` (`ptyd_seen`),
@@ -2867,7 +3314,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if !ready {
             return false;
         }
-        std::mem::take(&mut self.pending_box_wake)
+        std::mem::take(&mut self.box_wake)
     }
 
     pub fn write_active_terminal(&mut self, bytes: &[u8]) -> Result<usize, RenderError> {
@@ -2937,7 +3384,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.print_shm_device_id.as_deref()
     }
 
-    const fn print_shm_retry_after(&self) -> Option<Instant> {
+    const fn print_shm_retry_after(&self) -> Option<u64> {
         self.print_shm_retry_after
     }
 
@@ -2949,15 +3396,19 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     fn set_last_print_shm_error(&mut self, err: Option<String>) {
         if self.last_print_shm_error != err {
             self.last_print_shm_error = err;
-            self.pending_session_status_dirty = true;
+            self.session_status_dirty = true;
         }
     }
 
     fn record_print_shm_failure(&mut self, err: String) {
         let delay = self.print_shm_backoff.on_failure();
-        self.print_shm_retry_after = Some(Instant::now() + delay);
+        self.print_shm_retry_after = Some(
+            self.clock
+                .now_ms()
+                .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+        );
         self.last_print_shm_error = Some(err);
-        self.pending_session_status_dirty = true;
+        self.session_status_dirty = true;
     }
 
     pub fn attach_print_shm_fd(
@@ -2982,7 +3433,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .replace(stream_id)
             .filter(|&old| old != stream_id);
         self.print_shm_device_id = Some(device_id);
-        self.pending_session_status_dirty = true;
+        self.session_status_dirty = true;
         let _ = self.poll_print_shm();
         Ok(replaced)
     }
@@ -2992,15 +3443,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(dev_id) = self.print_shm_device_id.take() {
             if let Some(view) = self.shell.print_views.get_mut(&dev_id) {
                 if view.camera_frame.take().is_some() {
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                 }
             }
         }
         self.print_shm_stream_id.take()
     }
 
-    fn take_pending_print_shm_closes(&mut self) -> Vec<(u32, &'static str)> {
-        std::mem::take(&mut self.pending_print_shm_closes)
+    fn take_print_shm_closes(&mut self) -> Vec<(u32, &'static str)> {
+        std::mem::take(&mut self.print_shm_closes)
     }
 
     /// Polls the attached `print_camera` `ShmRegion` seqlock and updates
@@ -3022,7 +3473,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 };
                 if let Some(view) = self.shell.print_views.get_mut(dev_id) {
                     view.camera_frame = Some(frame);
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                     true
                 } else {
                     false
@@ -3031,7 +3482,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             crate::print_view::PrintShmPoll::Malformed => {
                 self.corrupt_print_shm_frames = self.corrupt_print_shm_frames.saturating_add(1);
                 if let Some(sid) = self.detach_print_shm() {
-                    self.pending_print_shm_closes
+                    self.print_shm_closes
                         .push((sid, "malformed_owor_frame"));
                 }
                 self.record_print_shm_failure(
@@ -3300,7 +3751,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let active_id = self.shell.left_rail().active_session_id().to_owned();
         let mut replayed_active = false;
         for (sid, cwd) in in_flight {
-            if self.pending_probed_set_cwds.contains_key(sid) {
+            if self.probed_set_cwds.contains_key(sid) {
                 continue;
             }
             if !self
@@ -3334,10 +3785,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let mut actions = self.shell.take_pty_actions();
         for action in &actions {
             if let PtyShellAction::SetSessionCwd { session_id, .. } = action {
-                self.pending_probed_set_cwds.remove(session_id);
+                self.probed_set_cwds.remove(session_id);
             }
         }
-        for (session_id, cwd) in self.pending_probed_set_cwds.drain() {
+        for (session_id, cwd) in self.probed_set_cwds.drain() {
             actions.push(PtyShellAction::SetSessionCwd { session_id, cwd });
         }
         actions
@@ -3345,14 +3796,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     fn sync_active_session_scope(&mut self) -> bool {
         let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        if let Some(replay) = self.pending_replay_bytes.remove(&active_sid) {
+        if let Some(replay) = self.replay_bytes.remove(&active_sid) {
             self.shell.terminal_mut().feed_replay_bytes(&replay);
             let _ = self.shell.sync_terminal_titles();
             if let Some(act) = self.session_activity.get_mut(&active_sid) {
                 act.telemetry_scan_dirty = true;
             }
-            self.pending_terminal_dirty = true;
-            self.pending_session_status_dirty = true;
+            self.terminal_dirty = true;
+            self.session_status_dirty = true;
         }
         let mut active_cwd = self.shell.active_session_cwd().to_path_buf();
         let session_changed = self.active_right_panel_session_id != active_sid;
@@ -3374,13 +3825,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     if let CwdUpdate::Changed {
                         cwd,
                         should_sync_ptyd,
-                    } = self
-                        .shell
-                        .session_ledger_mut()
-                        .record_live_probe_cwd_with(&active_sid, &probed, true, paths_same_dir)
-                    {
+                    } = self.shell.session_ledger_mut().record_live_probe_cwd_with(
+                        &active_sid,
+                        &probed,
+                        true,
+                        paths_same_dir,
+                    ) {
                         if should_sync_ptyd {
-                            self.pending_probed_set_cwds
+                            self.probed_set_cwds
                                 .insert(active_sid.clone(), cwd.to_string_lossy().into_owned());
                         }
                         active_cwd = cwd;
@@ -3569,21 +4021,50 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(ref poller) = self.live_poller {
             poller.trigger_refresh();
         }
-        self.pending_owod_refresh = true;
+        self.owod_refresh = true;
     }
 
     /// Drains the `owod` immediate-sync flag set by [`Self::trigger_live_refresh`] / `Cmd+R`.
     pub fn take_owod_refresh_requested(&mut self) -> bool {
-        std::mem::take(&mut self.pending_owod_refresh)
+        std::mem::take(&mut self.owod_refresh)
     }
 
     /// Drains any pending user refresh / binary hot-reload request observed during `inject`.
-    pub fn take_pending_refresh_request(&mut self) -> Option<RefreshRequest> {
-        self.pending_refresh_request.take()
+    pub fn take_refresh_request(&mut self) -> Option<RefreshRequest> {
+        let queued = self.refresh_request.take();
+        let shell_req = self.lock_outbox().refresh.take();
+        match (queued, shell_req) {
+            (Some(RefreshRequest::ForceBinaryReload), _)
+            | (_, Some(RefreshRequest::ForceBinaryReload)) => {
+                Some(RefreshRequest::ForceBinaryReload)
+            }
+            (Some(req), _) | (_, Some(req)) => Some(req),
+            (None, None) => None,
+        }
+    }
+
+    /// Takes a pending binary reload without consuming a live refresh.
+    pub fn take_force_binary_reload(&mut self) -> bool {
+        if self.refresh_request == Some(RefreshRequest::ForceBinaryReload) {
+            self.refresh_request = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Takes a pending live refresh without consuming a binary reload.
+    pub fn take_live_refresh_request(&mut self) -> bool {
+        if self.refresh_request == Some(RefreshRequest::LiveRefresh) {
+            self.refresh_request = None;
+            true
+        } else {
+            false
+        }
     }
 
     fn handle_shell_refresh_request(&mut self, req: RefreshRequest) {
-        self.pending_refresh_request = match (self.pending_refresh_request, req) {
+        self.refresh_request = match (self.refresh_request, req) {
             (Some(RefreshRequest::ForceBinaryReload), _)
             | (_, RefreshRequest::ForceBinaryReload) => Some(RefreshRequest::ForceBinaryReload),
             (_, RefreshRequest::LiveRefresh) => Some(RefreshRequest::LiveRefresh),
@@ -3592,10 +4073,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             // Only an explicit user action may start the external probe.
             let active_sid = self.shell.left_rail().active_session_id().to_owned();
             if let Some(eff_cwd) = self.effective_tickets_cwd() {
-                self.workspace_refresh = Some((
-                    active_sid,
-                    eff_cwd.to_string_lossy().into_owned(),
-                ));
+                self.workspace_refresh = Some((active_sid, eff_cwd.to_string_lossy().into_owned()));
             } else {
                 self.workspace_refresh = None;
                 self.shell.right_panel_mut().tickets_empty_reason =
@@ -3701,7 +4179,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if self.shell.apply_helper_agent_response(resp) {
                 changed = true;
                 if succeeded {
-                    self.pending_owod_refresh = true;
+                    self.owod_refresh = true;
                 }
             }
         }
@@ -3810,8 +4288,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 quota,
                 live_cwd,
             } => {
-                if let Some(probed) =
-                    live_cwd.filter(|p| p.is_absolute() && !is_placeholder_cwd(p))
+                if let Some(probed) = live_cwd.filter(|p| p.is_absolute() && !is_placeholder_cwd(p))
                 {
                     let is_local_connected = self.is_local_connected_session(&session_id);
                     if is_local_connected {
@@ -3827,7 +4304,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                                 should_sync_ptyd,
                             } => {
                                 if should_sync_ptyd {
-                                    self.pending_probed_set_cwds.insert(
+                                    self.probed_set_cwds.insert(
                                         session_id.clone(),
                                         cwd.to_string_lossy().into_owned(),
                                     );
@@ -3837,7 +4314,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                                 }
                             }
                             CwdUpdate::Ignored => {
-                                self.pending_probed_set_cwds.remove(&session_id);
+                                self.probed_set_cwds.remove(&session_id);
                             }
                             CwdUpdate::Unchanged => {}
                         }
@@ -3861,13 +4338,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         now_ms,
                     },
                     |term, canonical| {
-                        inspect_screen_telemetry(
-                            canonical,
-                            term.screen(),
-                            current_unix_ms(),
-                            false,
-                        )
-                        .ctx_pct
+                        inspect_screen_telemetry(canonical, term.screen(), current_unix_ms(), false)
+                            .ctx_pct
                     },
                 );
                 if matches!(outcome, LayerBOutcome::IgnoredExplicitActive) {
@@ -4034,14 +4506,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let scope_changed = self.sync_active_session_scope();
         let print_shm_changed = self.poll_print_shm();
         let mut status_changed = self.sync_live_session_statuses(0)
-            | std::mem::take(&mut self.pending_session_status_dirty)
-            | std::mem::take(&mut self.pending_terminal_dirty)
+            | std::mem::take(&mut self.session_status_dirty)
+            | std::mem::take(&mut self.terminal_dirty)
             | helper_changed
             | scope_changed
             | print_shm_changed;
         let tickets_visible = self.shell.right_panel().open_ticket_idx.is_some()
             || (self.shell.right_panel().is_open
-                && self.shell.right_panel().active_tab == crate::right_panel::RightPanelTab::Tickets);
+                && self.shell.right_panel().active_tab
+                    == crate::right_panel::RightPanelTab::Tickets);
         if tickets_visible && self.shell.right_panel().tickets_updated_unix_ms.is_some() {
             let label = self.shell.right_panel().tickets_updated_label();
             if self.last_tickets_updated_label.as_deref() != Some(label.as_str()) {
@@ -4623,7 +5096,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .retain(|k, _| live_ids.contains(k.as_str()));
         self.session_activity
             .retain(|k, _| live_ids.contains(k.as_str()));
-        self.pending_probed_set_cwds
+        self.probed_set_cwds
             .retain(|k, _| live_ids.contains(k.as_str()));
         // Prune dead sessions and mark live/non-PTY sessions tracked before per-session CWD writes.
         let _ = self.shell.session_ledger_mut().retain_live(
@@ -4707,7 +5180,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .get(&s.session_id)
                 .is_some_and(|prev| *prev != s.child_pid);
             if !s.live || pid_changed {
-                self.pending_probed_set_cwds.remove(&s.session_id);
+                self.probed_set_cwds.remove(&s.session_id);
             }
             let osc7_owned = self
                 .shell
@@ -4724,24 +5197,27 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             } else {
                 None
             };
-            let update = self.shell.session_ledger_mut().reconcile_ptyd_session_cwd_with(
-                &s.session_id,
-                PtydCwdSync {
-                    raw_ptyd_cwd: raw_ptyd_cwd.as_deref(),
-                    child_pid: s.child_pid,
-                    live: s.live,
-                    is_local_connected,
-                    probed_cwd: probed_raw.as_deref(),
-                },
-                paths_same_dir,
-            );
+            let update = self
+                .shell
+                .session_ledger_mut()
+                .reconcile_ptyd_session_cwd_with(
+                    &s.session_id,
+                    PtydCwdSync {
+                        raw_ptyd_cwd: raw_ptyd_cwd.as_deref(),
+                        child_pid: s.child_pid,
+                        live: s.live,
+                        is_local_connected,
+                        probed_cwd: probed_raw.as_deref(),
+                    },
+                    paths_same_dir,
+                );
             if let CwdUpdate::Changed {
                 ref cwd,
                 should_sync_ptyd,
             } = update
             {
                 if should_sync_ptyd {
-                    self.pending_probed_set_cwds
+                    self.probed_set_cwds
                         .insert(s.session_id.clone(), cwd.to_string_lossy().into_owned());
                 }
             }
@@ -4793,7 +5269,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 active_command,
                 title_pinned,
             ) {
-                self.pending_session_status_dirty = true;
+                self.session_status_dirty = true;
             }
         }
         let _ = self.sync_active_session_scope();
@@ -4927,13 +5403,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         manifest_from_disk
                             .as_ref()
                             .and_then(|m| {
-                                m.get("launch_action")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| {
-                                        m.get("launch")
-                                            .and_then(|l| l.get("launch_action"))
-                                            .and_then(Value::as_str)
-                                    })
+                                m.get("launch_action").and_then(Value::as_str).or_else(|| {
+                                    m.get("launch")
+                                        .and_then(|l| l.get("launch_action"))
+                                        .and_then(Value::as_str)
+                                })
                             })
                             .filter(|s| !s.trim().is_empty())
                     })
@@ -5253,7 +5727,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     None,
                     title_pinned,
                 ) {
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                 }
                 // Explicit telemetry (`telemetry_source == "explicit"`) applies for both local and
                 // remote sessions regardless of `GenericShellProfile`. Legacy non-explicit overview
@@ -5291,7 +5765,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     fn sync_poller_explicit_flags(&mut self) {
         let mut changed = false;
         for target in &mut self.ptyd_session_targets {
-            let active = self.shell.has_explicit_session_telemetry(&target.session_id);
+            let active = self
+                .shell
+                .has_explicit_session_telemetry(&target.session_id);
             if target.explicit_telemetry_active != active {
                 target.explicit_telemetry_active = active;
                 changed = true;
@@ -5319,7 +5795,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .left_rail_mut()
                     .set_session_live_status(sid, status, ls, false)
             {
-                self.pending_session_status_dirty = true;
+                self.session_status_dirty = true;
             }
         }
     }
@@ -5337,7 +5813,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if removed {
             let prev_ids = self.shell.explicit_telemetry_session_ids();
             if self.shell.clear_all_explicit_session_telemetry() {
-                self.pending_session_status_dirty = true;
+                self.session_status_dirty = true;
             }
             for sid in prev_ids {
                 self.reset_untracked_session_status_on_clear(&sid);
@@ -5383,7 +5859,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 continue;
             };
             if changed {
-                self.pending_session_status_dirty = true;
+                self.session_status_dirty = true;
             }
             let effective_status = self
                 .shell
@@ -5400,7 +5876,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             for existing_sid in self.shell.explicit_telemetry_session_ids() {
                 if !seen.contains(&existing_sid) {
                     if self.shell.clear_session_explicit_telemetry(&existing_sid) {
-                        self.pending_session_status_dirty = true;
+                        self.session_status_dirty = true;
                     }
                     self.reset_untracked_session_status_on_clear(&existing_sid);
                     if self.last_ptyd_usage_session.as_deref() == Some(existing_sid.as_str()) {
@@ -5420,7 +5896,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if removed {
             if let Some(sid) = self.last_ptyd_usage_session.take() {
                 if self.shell.clear_session_explicit_telemetry(&sid) {
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                 }
                 self.reset_untracked_session_status_on_clear(&sid);
                 self.sync_poller_explicit_flags();
@@ -5448,7 +5924,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if is_clear {
             if let Some(sid) = explicit_sid {
                 if self.shell.clear_session_explicit_telemetry(sid) {
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                 }
                 self.reset_untracked_session_status_on_clear(sid);
                 if self.last_ptyd_usage_session.as_deref() == Some(sid) {
@@ -5460,7 +5936,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let prev_ids = self.shell.explicit_telemetry_session_ids();
                 self.last_ptyd_usage_session = None;
                 if self.shell.clear_all_explicit_session_telemetry() {
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                 }
                 for sid in prev_ids {
                     self.reset_untracked_session_status_on_clear(&sid);
@@ -5596,7 +6072,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
             Ok(ExplicitUsageOutcome::Applied { changed }) => {
                 if changed {
-                    self.pending_session_status_dirty = true;
+                    self.session_status_dirty = true;
                 }
             }
             Err(_) => return,
@@ -5752,7 +6228,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Drains the `ptyd` session/box refresh flag set by `ptyd.link.changed` / `ptyd.session.changed`.
     pub fn take_ptyd_refresh_requested(&mut self) -> bool {
-        std::mem::take(&mut self.pending_ptyd_refresh)
+        std::mem::take(&mut self.ptyd_refresh)
     }
 
     fn sync_live_plugin_slots(&mut self) {
@@ -5876,7 +6352,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.shell.set_custom_session_presets(parsed, now);
         }
 
-        if let Some(default_preset) = cfg.get("mux.default_session_preset").and_then(Value::as_str)
+        if let Some(default_preset) = cfg
+            .get("mux.default_session_preset")
+            .and_then(Value::as_str)
         {
             let _ = self
                 .shell
@@ -6079,8 +6557,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         let sid = view.session_id();
                         let name = view.device_name.clone();
                         let state = view.state.clone();
-                        if let Some(prev_id) =
-                            self.print_state_key_devices.insert(key.to_owned(), device_id)
+                        if let Some(prev_id) = self
+                            .print_state_key_devices
+                            .insert(key.to_owned(), device_id)
                         {
                             if !self.print_state_key_devices.values().any(|v| v == &prev_id) {
                                 active_changed |= self.shell.remove_print_device(&prev_id);
@@ -6149,7 +6628,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             );
                         }
                     } else {
-                        if let Some(prev_sid) = self.external_state_key_sessions.remove(&state_key) {
+                        if let Some(prev_sid) = self.external_state_key_sessions.remove(&state_key)
+                        {
                             if prev_sid != sid
                                 && !self
                                     .external_state_key_sessions
@@ -6304,7 +6784,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .external_state_key_sessions
             .keys()
             .filter(|k| !seen_external_keys.contains(k.as_str()))
-            .filter_map(|k| k.split_once(':').map(|(svc, key)| (svc.to_owned(), key.to_owned())))
+            .filter_map(|k| {
+                k.split_once(':')
+                    .map(|(svc, key)| (svc.to_owned(), key.to_owned()))
+            })
             .collect();
         for (svc, key) in stale_entries {
             self.apply_state_delta((!svc.is_empty()).then_some(svc.as_str()), &key, true, None);
@@ -6327,9 +6810,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         mux_pid: u32,
     ) -> Option<crate::external_view::MuxStageSnapshot> {
         let mut window = self.window_stage?;
-        let stage_view_rect = window
-            .view_size
-            .map(|sz| self.shell.stage_pane_rect(sz));
+        let stage_view_rect = window.view_size.map(|sz| self.shell.stage_pane_rect(sz));
         window.stage_rect = window.resolved_stage_rect(stage_view_rect);
         let active_session_id = self.shell.left_rail().active_session_id().to_owned();
         let active_service_id = self
@@ -6402,8 +6883,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|sid| {
-                extract_pct_u8(obj, &["ctx_pct", "context_pct", "ctx"])
-                    .map(|v| (sid.to_owned(), v))
+                extract_pct_u8(obj, &["ctx_pct", "context_pct", "ctx"]).map(|v| (sid.to_owned(), v))
             });
         let five_h = extract_pct_u8(obj, &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"]);
         let seven_d = extract_pct_u8(obj, &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"]);
@@ -6498,7 +6978,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             || topic == "ptyd.session.changed"
             || topic == "ptyd.folder.changed"
         {
-            self.pending_ptyd_refresh = true;
+            self.ptyd_refresh = true;
             if let Some(hid) = payload
                 .get("host_id")
                 .and_then(Value::as_str)
@@ -6561,7 +7041,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
-        self.pending_session_status_dirty = false;
+        self.session_status_dirty = false;
         self.sync_skin_from_shell();
         let now_ms = self.clock.now_ms();
         let (mut scene, canonical_rects) =
@@ -6868,10 +7348,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             "skin".into(),
             Value::String(self.skin.active_id().to_owned()),
         );
-        out.insert(
-            "buddy_enabled".into(),
-            Value::Bool(self.buddy_enabled()),
-        );
+        out.insert("buddy_enabled".into(), Value::Bool(self.buddy_enabled()));
         out.insert("pack_rev".into(), Value::from(self.bridge.pack_rev()));
         out.insert("shm_attached".into(), Value::Bool(self.is_shm_attached()));
         out.insert("last_shm_error".into(), json!(self.last_shm_error));
@@ -6907,6 +7384,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             Value::from(self.bridge.corrupt_shm_frames()),
         );
         out.insert("minigame_active".into(), Value::Bool(self.minigame_active));
+        let pacing = self.pacer.metrics();
+        out.insert(
+            "frame_pacing".into(),
+            json!({
+                "presented_frames": pacing.presented_frames,
+                "missed_deadlines": pacing.missed_deadlines,
+                "skipped_occluded_frames": pacing.skipped_occluded_frames,
+            }),
+        );
+        out.insert(
+            "rpc_timeouts_total".into(),
+            Value::from(self.rpc_timeouts_total),
+        );
+        out.insert("rpc_timeout_kinds".into(), json!(self.rpc_timeout_kinds));
+        out.insert("in_flight_rpcs".into(), Value::from(self.in_flight_rpcs));
+        out.insert("last_health_at_ms".into(), json!(self.last_health_at_ms));
         out.insert(
             "audio_alive".into(),
             Value::Bool(self.audio.is_queue_alive()),
@@ -7195,13 +7688,17 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
                     RiskTier::Write,
                     false,
                 );
-                spec.input_schema.insert("required".into(), json!(["row", "column"]));
-                spec.input_schema.insert("properties".into(), json!({
-                    "row":{"type":"integer","minimum":0},
-                    "column":{"type":"integer","minimum":0},
-                    "expected":{"type":"string"},
-                    "session":{"type":"string"}
-                }));
+                spec.input_schema
+                    .insert("required".into(), json!(["row", "column"]));
+                spec.input_schema.insert(
+                    "properties".into(),
+                    json!({
+                        "row":{"type":"integer","minimum":0},
+                        "column":{"type":"integer","minimum":0},
+                        "expected":{"type":"string"},
+                        "session":{"type":"string"}
+                    }),
+                );
                 spec
             },
             {
@@ -7293,7 +7790,7 @@ fn on_buddy_state_delta(
     buddy_seen: &mut bool,
     buddy_online: &mut bool,
     shm_backoff: &mut ReconnectMachine,
-    shm_retry_after: &mut Option<Instant>,
+    shm_retry_after: &mut Option<u64>,
 ) {
     if removed {
         *buddy_online = false;
@@ -7388,17 +7885,13 @@ fn is_reconnectable_io_error(err: &CtlError) -> bool {
     )
 }
 
-fn should_retry_session_intent(
-    attempt: u8,
-    is_idempotent_select: bool,
-    err: &CtlError,
-) -> bool {
+fn should_retry_session_intent(attempt: u8, is_idempotent_select: bool, err: &CtlError) -> bool {
     attempt == 0 && is_idempotent_select && is_reconnectable_io_error(err)
 }
 
 fn coalesce_next_session_intent(
-    queue: &mut VecDeque<(Instant, crate::shell::SessionIntent)>,
-) -> Option<(Instant, crate::shell::SessionIntent)> {
+    queue: &mut VecDeque<(u64, crate::shell::SessionIntent)>,
+) -> Option<(u64, crate::shell::SessionIntent)> {
     use crate::shell::SessionIntent;
     let (mut created, mut intent) = queue.pop_front()?;
     if matches!(intent, SessionIntent::Select(_)) {
@@ -7412,20 +7905,24 @@ fn coalesce_next_session_intent(
     Some((created, intent))
 }
 
-fn start_session_client(
+fn start_session_client<C: LiveClockCatchUp + Send + Sync + 'static>(
     socket: PathBuf,
     connected: std::sync::Weak<()>,
-) -> io::Result<mpsc::SyncSender<(Instant, crate::shell::SessionIntent)>> {
+    clock: Arc<C>,
+) -> io::Result<mpsc::SyncSender<(u64, crate::shell::SessionIntent)>> {
     use crate::shell::SessionIntent;
-    let (tx, rx) = mpsc::sync_channel::<(Instant, SessionIntent)>(32);
+    let (tx, rx) = mpsc::sync_channel::<(u64, SessionIntent)>(32);
     let socket_timeout = Duration::from_millis(SESSION_SELECT_BUDGET_MS);
     thread::Builder::new()
         .name("mux-session-selection".into())
         .spawn(move || {
-            let mut client: Option<CtlClient<UnixStream>> =
-                connect_config_client_with_timeout(&socket, "mux-session-selection", socket_timeout)
-                    .ok();
-            let mut queue: VecDeque<(Instant, SessionIntent)> = VecDeque::new();
+            let mut client: Option<CtlClient<UnixStream>> = connect_config_client_with_timeout(
+                &socket,
+                "mux-session-selection",
+                socket_timeout,
+            )
+            .ok();
+            let mut queue: VecDeque<(u64, SessionIntent)> = VecDeque::new();
             loop {
                 if queue.is_empty() {
                     match rx.recv() {
@@ -7439,9 +7936,11 @@ fn start_session_client(
                 if connected.strong_count() == 0 {
                     break;
                 }
-                let Some((created, intent)) = coalesce_next_session_intent(&mut queue) else {
+                let Some((_, intent)) = coalesce_next_session_intent(&mut queue) else {
                     continue;
                 };
+                clock.catch_up_live();
+                let created = clock.now_ms();
                 let is_idempotent_select = matches!(intent, SessionIntent::Select(_));
                 let (action, args) = match intent {
                     SessionIntent::Next => ("session_next", json!({})),
@@ -7470,8 +7969,9 @@ fn start_session_client(
                 // gestures, and never retry timeouts or relative switches after timeout.
                 let mut result = Err(CtlError::Timeout(format!("Mux {action} expired")));
                 for attempt in 0..2u8 {
-                    let budget = Duration::from_millis(SESSION_SELECT_BUDGET_MS)
-                        .saturating_sub(created.elapsed());
+                    let elapsed_ms = clock.now_ms().saturating_sub(created);
+                    let budget =
+                        Duration::from_millis(SESSION_SELECT_BUDGET_MS.saturating_sub(elapsed_ms));
                     if budget.as_millis() < 100 || connected.strong_count() == 0 {
                         result = Err(CtlError::Timeout(format!("Mux {action} expired")));
                         break;
@@ -7541,11 +8041,8 @@ fn connect_config_client_with_timeout(
     origin_client_id: &str,
     timeout: Duration,
 ) -> Result<CtlClient<UnixStream>, CtlError> {
-    let mut client = CtlClient::connect_with_policy(
-        socket_path,
-        timeout,
-        &PeerAuthPolicy::default(),
-    )?;
+    let mut client =
+        CtlClient::connect_with_policy(socket_path, timeout, &PeerAuthPolicy::default())?;
     let pid = std::process::id().max(1);
     let _ = client.handshake(&HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
@@ -7723,9 +8220,9 @@ struct ConfigSyncState {
     preset_edits: Vec<Value>,
     pending_entries: BTreeMap<String, Value>,
     in_flight_superseded: HashSet<String>,
-    first_dirty_at: Option<Instant>,
-    last_dirty_at: Option<Instant>,
-    retry_after: Option<Instant>,
+    first_dirty_at: Option<u64>,
+    last_dirty_at: Option<u64>,
+    retry_after: Option<u64>,
     writer: Option<CtlClient<UnixStream>>,
 }
 
@@ -7758,7 +8255,7 @@ impl ConfigSyncState {
         display: PersistedDisplayState,
         startup_cfg: Option<&Map<String, Value>>,
         overrides: DisplayStartupOverrides,
-        now: Instant,
+        now_ms: u64,
     ) {
         if let Some(cfg_map) = startup_cfg {
             let stored = cfg_map.get("display.biome").and_then(Value::as_str);
@@ -7769,8 +8266,8 @@ impl ConfigSyncState {
                 );
             }
             if !self.pending_entries.is_empty() {
-                self.first_dirty_at.get_or_insert(now);
-                self.last_dirty_at = Some(now);
+                self.first_dirty_at.get_or_insert(now_ms);
+                self.last_dirty_at = Some(now_ms);
             }
         }
         self.arm_display_baseline(display);
@@ -7788,7 +8285,7 @@ impl ConfigSyncState {
         self.last_settings = Some(settings);
     }
 
-    fn observe_settings(&mut self, settings: BTreeMap<String, Value>, now: Instant) {
+    fn observe_settings(&mut self, settings: BTreeMap<String, Value>, now_ms: u64) {
         let Some(prev) = self.last_settings.as_ref() else {
             self.last_settings = Some(settings);
             return;
@@ -7808,8 +8305,8 @@ impl ConfigSyncState {
         }
         self.last_settings = Some(settings);
         if changed {
-            self.first_dirty_at.get_or_insert(now);
-            self.last_dirty_at = Some(now);
+            self.first_dirty_at.get_or_insert(now_ms);
+            self.last_dirty_at = Some(now_ms);
         }
     }
 
@@ -7817,7 +8314,7 @@ impl ConfigSyncState {
         self.last_presets = Some(presets);
     }
 
-    fn observe_presets(&mut self, presets: PersistedSessionPresetsState, now: Instant) {
+    fn observe_presets(&mut self, presets: PersistedSessionPresetsState, now_ms: u64) {
         let Some(prev) = self.last_presets.as_ref() else {
             self.last_presets = Some(presets);
             return;
@@ -7844,8 +8341,8 @@ impl ConfigSyncState {
         }
         self.last_presets = Some(presets);
         if changed {
-            self.first_dirty_at.get_or_insert(now);
-            self.last_dirty_at = Some(now);
+            self.first_dirty_at.get_or_insert(now_ms);
+            self.last_dirty_at = Some(now_ms);
         }
     }
 
@@ -7871,11 +8368,13 @@ impl ConfigSyncState {
             };
             let mut reply = client.call("service.call", params)?;
             self.writer = Some(client);
-            let entries = reply.remove("presets").ok_or_else(|| {
-                CtlError::InvalidFrame("missing ptyd preset catalog".into())
-            })?;
-            latest = Some(serde_json::from_value(entries)
-                .map_err(|e| CtlError::InvalidFrame(e.to_string()))?);
+            let entries = reply
+                .remove("presets")
+                .ok_or_else(|| CtlError::InvalidFrame("missing ptyd preset catalog".into()))?;
+            latest = Some(
+                serde_json::from_value(entries)
+                    .map_err(|e| CtlError::InvalidFrame(e.to_string()))?,
+            );
         }
         Ok(latest)
     }
@@ -7918,7 +8417,7 @@ impl ConfigSyncState {
         &mut self,
         display: PersistedDisplayState,
         workspace: Option<PersistedMuxWorkspace>,
-        now: Instant,
+        now_ms: u64,
     ) {
         if self.last_display.is_none() {
             self.last_display = Some(display);
@@ -7941,12 +8440,12 @@ impl ConfigSyncState {
             for (k, v) in changes {
                 self.pending_entries.insert(k, v);
             }
-            self.first_dirty_at.get_or_insert(now);
-            self.last_dirty_at = Some(now);
+            self.first_dirty_at.get_or_insert(now_ms);
+            self.last_dirty_at = Some(now_ms);
         }
     }
 
-    fn flush_now(&mut self, socket_path: &Path, now: Instant) {
+    fn flush_now(&mut self, socket_path: &Path, now_ms: u64) {
         if self.pending_entries.is_empty() {
             return;
         }
@@ -7955,7 +8454,12 @@ impl ConfigSyncState {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        match send_config_batch(&mut self.writer, socket_path, &self.origin_client_id, &batch) {
+        match send_config_batch(
+            &mut self.writer,
+            socket_path,
+            &self.origin_client_id,
+            &batch,
+        ) {
             Ok(()) => {
                 self.pending_entries.clear();
                 self.first_dirty_at = None;
@@ -7963,7 +8467,9 @@ impl ConfigSyncState {
                 self.retry_after = None;
             }
             Err(err) => {
-                self.retry_after = Some(now + CONFIG_WRITE_RETRY_BACKOFF);
+                self.retry_after = Some(now_ms.saturating_add(
+                    u64::try_from(CONFIG_WRITE_RETRY_BACKOFF.as_millis()).unwrap_or(u64::MAX),
+                ));
                 eprintln!("owo-mux config.set persist warning: {err}");
             }
         }
@@ -7971,39 +8477,41 @@ impl ConfigSyncState {
 
     fn take_due_entries(
         &mut self,
-        now: Instant,
+        now_ms: u64,
         hold_default_preset: bool,
     ) -> Option<Vec<(String, Value)>> {
-        self.take_entries_inner(now, hold_default_preset, false)
+        self.take_entries_inner(now_ms, hold_default_preset, false)
     }
 
     fn take_entries_now(
         &mut self,
-        now: Instant,
+        now_ms: u64,
         hold_default_preset: bool,
     ) -> Option<Vec<(String, Value)>> {
-        self.take_entries_inner(now, hold_default_preset, true)
+        self.take_entries_inner(now_ms, hold_default_preset, true)
     }
 
     fn take_entries_inner(
         &mut self,
-        now: Instant,
+        now_ms: u64,
         hold_default_preset: bool,
         force: bool,
     ) -> Option<Vec<(String, Value)>> {
         if self.pending_entries.is_empty() {
             return None;
         }
-        if !force && self.retry_after.is_some_and(|t| now < t) {
+        if !force && self.retry_after.is_some_and(|t| now_ms < t) {
             return None;
         }
         if !force {
-            let debounce_ready = self
-                .last_dirty_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= CONFIG_WRITE_DEBOUNCE);
-            let max_wait_ready = self
-                .first_dirty_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= CONFIG_WRITE_MAX_WAIT);
+            let debounce_ready = self.last_dirty_at.is_some_and(|t| {
+                now_ms.saturating_sub(t)
+                    >= u64::try_from(CONFIG_WRITE_DEBOUNCE.as_millis()).unwrap_or(u64::MAX)
+            });
+            let max_wait_ready = self.first_dirty_at.is_some_and(|t| {
+                now_ms.saturating_sub(t)
+                    >= u64::try_from(CONFIG_WRITE_MAX_WAIT.as_millis()).unwrap_or(u64::MAX)
+            });
             if !debounce_ready && !max_wait_ready {
                 return None;
             }
@@ -8035,7 +8543,7 @@ impl ConfigSyncState {
     fn on_async_flush_result(
         &mut self,
         result: Result<(), (Vec<(String, Value)>, String)>,
-        now: Instant,
+        now_ms: u64,
     ) {
         let superseded = std::mem::take(&mut self.in_flight_superseded);
         match result {
@@ -8049,10 +8557,12 @@ impl ConfigSyncState {
                     }
                 }
                 if !self.pending_entries.is_empty() {
-                    self.first_dirty_at.get_or_insert(now);
-                    self.last_dirty_at.get_or_insert(now);
+                    self.first_dirty_at.get_or_insert(now_ms);
+                    self.last_dirty_at.get_or_insert(now_ms);
                 }
-                self.retry_after = Some(now + CONFIG_WRITE_RETRY_BACKOFF);
+                self.retry_after = Some(now_ms.saturating_add(
+                    u64::try_from(CONFIG_WRITE_RETRY_BACKOFF.as_millis()).unwrap_or(u64::MAX),
+                ));
                 eprintln!("owo-mux config.set persist warning: {err_msg}");
             }
         }
@@ -8204,13 +8714,13 @@ impl ConfigWriterWorker {
         })
     }
 
-    fn poll_completions(&mut self, config_sync: &mut ConfigSyncState, now: Instant) -> bool {
+    fn poll_completions(&mut self, config_sync: &mut ConfigSyncState, now_ms: u64) -> bool {
         let mut needs_config_refresh = false;
         while let Ok(outcome) = self.rx.try_recv() {
             self.in_flight = false;
             match outcome {
                 ConfigWriteOutcome::SetBatch(res) => {
-                    config_sync.on_async_flush_result(res, now);
+                    config_sync.on_async_flush_result(res, now_ms);
                 }
                 ConfigWriteOutcome::Undo(res) => {
                     if let Err(err) = res {
@@ -8223,11 +8733,7 @@ impl ConfigWriterWorker {
         needs_config_refresh
     }
 
-    fn send_undo(
-        &mut self,
-        action: &ConfigUndoAction,
-        config_sync: &mut ConfigSyncState,
-    ) -> bool {
+    fn send_undo(&mut self, action: &ConfigUndoAction, config_sync: &mut ConfigSyncState) -> bool {
         let ConfigUndoAction::UndoLast { key } = action;
         // If the undone edit was still sitting in the local debounce queue (never written to
         // `owod`), cancel it locally so we never undo an unrelated prior global revision.
@@ -8258,41 +8764,51 @@ impl ConfigWriterWorker {
     fn flush_if_due(
         &mut self,
         config_sync: &mut ConfigSyncState,
-        now: Instant,
+        now_ms: u64,
         hold_default_preset: bool,
     ) {
-        self.flush_inner(config_sync, now, hold_default_preset, false);
+        self.flush_inner(config_sync, now_ms, hold_default_preset, false);
     }
 
     fn flush_now_async(
         &mut self,
         config_sync: &mut ConfigSyncState,
-        now: Instant,
+        now_ms: u64,
         hold_default_preset: bool,
     ) {
-        self.flush_inner(config_sync, now, hold_default_preset, true);
+        self.flush_inner(config_sync, now_ms, hold_default_preset, true);
     }
 
     /// Force-flush pending startup config and wait until the writer finishes or times out.
-    fn flush_pending_blocking(&mut self, config_sync: &mut ConfigSyncState, now: Instant) {
+    fn flush_pending_blocking<C: LiveClockCatchUp>(
+        &mut self,
+        config_sync: &mut ConfigSyncState,
+        clock: &C,
+    ) {
         if config_sync.pending_entries.is_empty() {
             return;
         }
-        self.flush_now_async(config_sync, now, false);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while self.in_flight && Instant::now() < deadline {
-            let _ = self.poll_completions(config_sync, Instant::now());
-            if self.in_flight {
-                thread::sleep(Duration::from_millis(2));
+        clock.catch_up_live();
+        let start_ms = clock.now_ms();
+        self.flush_now_async(config_sync, start_ms, false);
+        let deadline = start_ms.saturating_add(2_000);
+        loop {
+            clock.catch_up_live();
+            let now_ms = clock.now_ms();
+            let _ = self.poll_completions(config_sync, now_ms);
+            if !self.in_flight || now_ms >= deadline {
+                break;
             }
+            thread::sleep(Duration::from_millis(2));
         }
-        let _ = self.poll_completions(config_sync, Instant::now());
+        clock.catch_up_live();
+        let _ = self.poll_completions(config_sync, clock.now_ms());
     }
 
     fn flush_inner(
         &mut self,
         config_sync: &mut ConfigSyncState,
-        now: Instant,
+        now_ms: u64,
         hold_default_preset: bool,
         force: bool,
     ) {
@@ -8300,9 +8816,9 @@ impl ConfigWriterWorker {
             return;
         }
         let batch = if force {
-            config_sync.take_entries_now(now, hold_default_preset)
+            config_sync.take_entries_now(now_ms, hold_default_preset)
         } else {
-            config_sync.take_due_entries(now, hold_default_preset)
+            config_sync.take_due_entries(now_ms, hold_default_preset)
         };
         let Some(batch) = batch else {
             return;
@@ -8315,7 +8831,7 @@ impl ConfigWriterWorker {
                 Err(mpsc::SendError(ConfigWriteJob::SetBatch(unsent))) => {
                     config_sync.on_async_flush_result(
                         Err((unsent, "config writer channel closed".to_owned())),
-                        now,
+                        now_ms,
                     );
                 }
                 Err(_) => {}
@@ -8323,14 +8839,14 @@ impl ConfigWriterWorker {
         }
     }
 
-    fn finish_and_join(&mut self, config_sync: &mut ConfigSyncState, now: Instant) {
+    fn finish_and_join(&mut self, config_sync: &mut ConfigSyncState, now_ms: u64) {
         self.tx = None;
         if let Some(handle) = self.handle.take() {
             if handle.join().is_err() {
                 eprintln!("owo-mux config writer thread panicked during shutdown");
             }
         }
-        let _ = self.poll_completions(config_sync, now);
+        let _ = self.poll_completions(config_sync, now_ms);
     }
 }
 
@@ -8449,8 +8965,8 @@ fn canonical_workspace_key(cwd: &Path) -> PathBuf {
 fn should_auto_prime_workspace(
     result: &Map<String, Value>,
     cwd: &Path,
-    primed: &HashMap<PathBuf, Instant>,
-    now: Instant,
+    primed: &HashMap<PathBuf, u64>,
+    now_ms: u64,
 ) -> bool {
     if result.get("refreshing") == Some(&Value::Bool(true))
         || result.get("failed") == Some(&Value::Bool(true))
@@ -8462,9 +8978,9 @@ fn should_auto_prime_workspace(
         return false;
     }
     let key = canonical_workspace_key(cwd);
-    primed
-        .get(&key)
-        .is_none_or(|last| now.saturating_duration_since(*last) >= WORKSPACE_AUTO_PRIME_COOLDOWN)
+    primed.get(&key).is_none_or(|last| {
+        now_ms.saturating_sub(*last) >= WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis() as u64
+    })
 }
 
 struct ConnectedMuxHub {
@@ -8489,7 +9005,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> Drop for SessionContro
     fn drop(&mut self) {
         if let Ok(mut guard) = self.runtime.lock() {
             let detached_print = guard.detach_print_shm().is_some();
-            guard.pending_print_shm_closes.clear();
+            guard.print_shm_closes.clear();
             guard.reset_print_shm_backoff();
             if detached_print {
                 guard.notify_host_wake();
@@ -8548,7 +9064,11 @@ fn connect_mux_hub(socket_path: &Path, cursor: SyncCursor) -> Result<ConnectedMu
 ///
 /// Works cleanly when `owod` is offline at startup and recovers session switching, PTY streams,
 /// and Buddy SHM with no app restart when `owod` returns.
-pub fn run_owod_mux_reconnecting_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+pub fn run_owod_mux_reconnecting_loop<
+    T: MuxRenderTarget,
+    C: LiveClockCatchUp + Send + Sync + 'static,
+    B: AudioOutputBackend,
+>(
     socket_path: &Path,
     runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
     shutdown: Arc<AtomicBool>,
@@ -8611,12 +9131,10 @@ pub fn run_owod_mux_reconnecting_loop<T: MuxRenderTarget, C: Clock, B: AudioOutp
     );
     if exit == RunnerExit::SecurityHalted {
         if let Ok(mut guard) = runtime.lock() {
-            let msg = runner
-                .last_error()
-                .map_or_else(
-                    || "OwO Control halted on security error".to_owned(),
-                    |e| format!("OwO Control security error: {e}"),
-                );
+            let msg = runner.last_error().map_or_else(
+                || "OwO Control halted on security error".to_owned(),
+                |e| format!("OwO Control security error: {e}"),
+            );
             guard.set_hub_security_halted(msg);
         }
     }
@@ -8626,7 +9144,11 @@ pub fn run_owod_mux_reconnecting_loop<T: MuxRenderTarget, C: Clock, B: AudioOutp
 /// Runs a single connected session of the outbound-only `owo-mux` service loop on `owod.sock`
 /// (`service_id = "mux"`), handling `state.delta`, `event.emit`, `log.record` (`log.subscribe`),
 /// `stream.open` buddy SHM and `owo-ptyd` `socketpair` PTY handoffs, and `mux.capture`/`mux.inject`.
-pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+pub fn run_owod_mux_loop<
+    T: MuxRenderTarget,
+    C: LiveClockCatchUp + Send + Sync + 'static,
+    B: AudioOutputBackend,
+>(
     socket_path: &Path,
     runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
     shutdown: Arc<AtomicBool>,
@@ -8647,7 +9169,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     }
 }
 
-struct TickSnapshot {
+struct SessionTick {
     show_habitat: bool,
     shm_attached: bool,
     buddy_enabled: bool,
@@ -8671,15 +9193,7 @@ struct TickSnapshot {
     artifact_opens: VecDeque<(String, PathBuf)>,
     cols: u16,
     rows: u16,
-    actions: Vec<PtyShellAction>,
-    auth_actions: Vec<AuthShellAction>,
-    buddy_actions: Vec<BuddyShellAction>,
     helper_thinking_request_id: Option<u64>,
-    monitor_actions: Vec<MonitorAction>,
-    speak_actions: Vec<SpeakShellAction>,
-    helper_approval_actions: Vec<HelperApprovalAction>,
-    config_undo_actions: Vec<ConfigUndoAction>,
-    mux_buddy_events: Vec<MuxBuddyEvent>,
     force_owod_refresh: bool,
     ptyd_refresh_requested: bool,
     workspace_refresh: Option<(String, String)>,
@@ -8707,15 +9221,15 @@ struct ConnectedSessionState {
     shm_stream_id: Option<u32>,
     shm_backoff: ReconnectMachine,
     pty_backoff: ReconnectMachine,
-    pty_attached_since: Option<Instant>,
+    pty_attached_since: Option<u64>,
     buddy_start_backoff: ReconnectMachine,
     buddy_seen: bool,
     buddy_online: bool,
     buddy_service_missing: bool,
     mux_perms_bootstrapped: bool,
     prev_wants_buddy_start: bool,
-    buddy_start_retry_after: Option<Instant>,
-    deferred_buddy_asks: Vec<(BuddyShellAction, Instant)>,
+    buddy_start_retry_after: Option<u64>,
+    deferred_buddy_asks: Vec<(BuddyShellAction, u64)>,
     pending_undo_queue: VecDeque<ConfigUndoAction>,
     pty_stream_ids: HashMap<String, u32>,
     bootstrapped_initial_pty: bool,
@@ -8723,24 +9237,26 @@ struct ConnectedSessionState {
     pty_refresh_queued: bool,
     preset_sync: PresetSyncState,
     agents_loaded: bool,
-    last_parked_status_sync: Instant,
+    last_parked_status_sync: u64,
     listed_session: Option<(String, String, String)>,
     box_status_checked: bool,
-    last_health_at: Option<Instant>,
+    last_health_at: Option<u64>,
     auth_online: bool,
     ptyd_seen: bool,
     ptyd_online: bool,
     print_online: bool,
-    workspace_last: Option<Instant>,
+    workspace_last: Option<u64>,
     workspace_target: Option<(String, String)>,
     workspace_delay: Duration,
     workspace_auto_prime: Option<(String, String)>,
-    workspace_auto_primed: HashMap<PathBuf, Instant>,
+    workspace_auto_primed: HashMap<PathBuf, u64>,
     workspace_tcc_paused_key: Option<(String, String, TccProtectedFolder, TccGateBlockReason)>,
-    last_auth_at: Option<Instant>,
+    last_auth_at: Option<u64>,
     speak_online: bool,
-    last_speak_at: Option<Instant>,
+    last_speak_at: Option<u64>,
     last_want_print_device: Option<String>,
+    clock_now_ms: u64,
+    rpc_timeouts_total: u64,
 }
 
 // Field order matches intended drop order (`control_guard` before `stream` before `state`).
@@ -8823,7 +9339,7 @@ impl ConnectedSessionState {
             pty_refresh_queued: false,
             preset_sync: PresetSyncState::default(),
             agents_loaded: false,
-            last_parked_status_sync: Instant::now(),
+            last_parked_status_sync: 0,
             listed_session: None,
             box_status_checked: false,
             last_health_at: None,
@@ -8841,6 +9357,8 @@ impl ConnectedSessionState {
             speak_online: false,
             last_speak_at: None,
             last_want_print_device: None,
+            clock_now_ms: 0,
+            rpc_timeouts_total: 0,
         }
     }
 
@@ -8862,7 +9380,7 @@ impl ConnectedSessionState {
         )
     }
 
-    fn handshake<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+    fn handshake<T: MuxRenderTarget, C: LiveClockCatchUp + Send + Sync + 'static, B: AudioOutputBackend>(
         socket_path: &Path,
         hub: ConnectedMuxHub,
         runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
@@ -8975,57 +9493,33 @@ impl ConnectedSessionState {
             .as_ref()
             .is_some_and(|d| service_entry_is_online(d, "products", "print", true));
         if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
-            let mut guard = runtime
-                .lock()
-                .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
-            guard.permissions_by_service.clear();
-            guard.auth_permissions_local.clear();
-            let mut seen_print_keys = HashSet::new();
-            let mut seen_external_keys = HashSet::new();
-            let mut seen_helper_approvals = false;
-            guard.shell_mut().clear_helper_approval_submitting();
             for entry in entries {
                 if let Some(obj) = entry.as_object() {
                     let svc_id = obj.get("service_id").and_then(Value::as_str);
-                    let key = obj.get("key").and_then(Value::as_str).unwrap_or_default();
-                    let payload = obj.get("payload").and_then(Value::as_object);
                     if svc_id == Some("buddy") {
                         buddy_seen = true;
                     }
                     if svc_id == Some("ptyd") {
                         ptyd_seen = true;
-                        guard.set_ptyd_available(true);
-                        if key == "helper.approvals" {
-                            seen_helper_approvals = true;
-                        }
                     }
                     if svc_id == Some("print") {
                         print_online = true;
                     }
-                    if is_print_state_key(svc_id, key) {
-                        seen_print_keys.insert(key.to_owned());
-                    }
-                    if is_external_session_state_key(svc_id, key) {
-                        seen_external_keys.insert(external_state_tracking_key(svc_id, key));
-                    }
-                    guard.apply_state_delta(svc_id, key, false, payload);
                 }
             }
-            if !seen_helper_approvals {
-                guard.shell_mut().set_helper_pending_approval(None);
-            }
-            guard.reconcile_print_snapshot_keys(&seen_print_keys);
-            guard.reconcile_external_snapshot_keys(&seen_external_keys);
         }
 
         let mut config_sync = ConfigSyncState::new();
         let mut config_writer =
             ConfigWriterWorker::spawn(socket_path.to_owned(), config_sync.origin_client_id.clone())
-                .map_err(|e| RenderError::CommandExecution(format!("config writer spawn failed: {e}")))?;
+                .map_err(|e| {
+                    RenderError::CommandExecution(format!("config writer spawn failed: {e}"))
+                })?;
         {
             let mut guard = runtime
                 .lock()
                 .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
+            guard.catch_up_live_clock();
             if let Some(ref schema_map) = startup_schema {
                 let _ = guard.apply_config_schema(schema_map);
             }
@@ -9047,7 +9541,7 @@ impl ConnectedSessionState {
                 guard.persisted_display_state(),
                 startup_cfg.as_ref(),
                 startup_overrides,
-                Instant::now(),
+                guard.now_ms(),
             );
             if !guard.shell().is_live_workspace() || !ptyd_seen {
                 config_sync.arm_workspace_baseline(guard.persisted_workspace_state());
@@ -9059,7 +9553,12 @@ impl ConnectedSessionState {
         // Startup may seed `display.biome` when the hub has no stored value. Flush that
         // seed before Mux registers so later Control writes, including an idempotent
         // `mux.font_size` duplicate, are not racing the 120ms debounce.
-        config_writer.flush_pending_blocking(&mut config_sync, Instant::now());
+        let startup_clock = runtime
+            .lock()
+            .map(|guard| Arc::clone(&guard.clock))
+            .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?;
+        startup_clock.catch_up_live();
+        config_writer.flush_pending_blocking(&mut config_sync, startup_clock.as_ref());
 
         let reg = RegisterParams {
             service_id: MUX_SERVICE_ID.to_owned(),
@@ -9090,7 +9589,17 @@ impl ConnectedSessionState {
         // Client and service connections must be distinct. Do not block AppKit or
         // wait on our own service while holding the Mux lock.
         let selection_lifetime = Arc::new(());
-        let sender = start_session_client(socket_path.to_owned(), Arc::downgrade(&selection_lifetime))?;
+        let clock = {
+            let guard = runtime
+                .lock()
+                .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?;
+            Arc::clone(&guard.clock)
+        };
+        let sender = start_session_client(
+            socket_path.to_owned(),
+            Arc::downgrade(&selection_lifetime),
+            clock,
+        )?;
         {
             let mut guard = runtime
                 .lock()
@@ -9103,6 +9612,45 @@ impl ConnectedSessionState {
             _selection_lifetime: selection_lifetime,
             clean_shutdown: false,
         };
+        // Session tiles from the startup snapshot must not appear while clicks still
+        // see SessionControl::Offline. Apply that snapshot only after selection is live.
+        if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
+            let mut guard = runtime
+                .lock()
+                .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
+            guard.catch_up_live_clock();
+            guard.permissions_by_service.clear();
+            guard.auth_permissions_local.clear();
+            let mut seen_print_keys = HashSet::new();
+            let mut seen_external_keys = HashSet::new();
+            let mut seen_helper_approvals = false;
+            guard.shell_mut().clear_helper_approval_submitting();
+            for entry in entries {
+                if let Some(obj) = entry.as_object() {
+                    let svc_id = obj.get("service_id").and_then(Value::as_str);
+                    let key = obj.get("key").and_then(Value::as_str).unwrap_or_default();
+                    let payload = obj.get("payload").and_then(Value::as_object);
+                    if svc_id == Some("ptyd") {
+                        guard.set_ptyd_available(true);
+                        if key == "helper.approvals" {
+                            seen_helper_approvals = true;
+                        }
+                    }
+                    if is_print_state_key(svc_id, key) {
+                        seen_print_keys.insert(key.to_owned());
+                    }
+                    if is_external_session_state_key(svc_id, key) {
+                        seen_external_keys.insert(external_state_tracking_key(svc_id, key));
+                    }
+                    guard.apply_state_delta(svc_id, key, false, payload);
+                }
+            }
+            if !seen_helper_approvals {
+                guard.shell_mut().set_helper_pending_approval(None);
+            }
+            guard.reconcile_print_snapshot_keys(&seen_print_keys);
+            guard.reconcile_external_snapshot_keys(&seen_external_keys);
+        }
 
         let mut state = Self::new_with_writer(
             socket_path.to_owned(),
@@ -9129,18 +9677,24 @@ impl ConnectedSessionState {
         })
     }
 
-    fn drain_tick_snapshot<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+    fn drain_session_tick<T: MuxRenderTarget, C: LiveClockCatchUp, B: AudioOutputBackend>(
         &mut self,
         runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
-    ) -> Result<TickSnapshot, RenderError> {
+    ) -> Result<(SessionTick, MuxEffects), RenderError> {
         let mut guard = runtime
             .lock()
             .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
+        guard.catch_up_live_clock();
+        self.clock_now_ms = guard.now_ms();
         let host_owns_visible_pty =
             guard.host_wake.is_some() && guard.host_polls_pty && !guard.pacer.is_occluded();
         if host_owns_visible_pty {
-            if self.last_parked_status_sync.elapsed() >= Duration::from_millis(500) {
-                self.last_parked_status_sync = Instant::now();
+            if self
+                .clock_now_ms
+                .saturating_sub(self.last_parked_status_sync)
+                >= 500
+            {
+                self.last_parked_status_sync = self.clock_now_ms;
                 if guard.sync_parked_background_sessions() {
                     guard.notify_host_wake();
                 }
@@ -9156,14 +9710,17 @@ impl ConnectedSessionState {
         let buddy_enabled = guard.buddy_enabled();
         let pty_attached = guard.shell().terminal().is_attached();
         let active_is_non_pty = guard.shell().is_active_session_non_pty();
-        let active_print_device = guard.shell().active_print_device_id().map(ToOwned::to_owned);
+        let active_print_device = guard
+            .shell()
+            .active_print_device_id()
+            .map(ToOwned::to_owned);
         let stage_snapshot = guard.current_mux_stage_snapshot(self.mux_pid);
         let print_shm_attached = guard.is_print_shm_attached();
         let attached_print_device = guard.print_shm_device_id().map(ToOwned::to_owned);
         let print_shm_retry_ready = guard
             .print_shm_retry_after()
-            .is_none_or(|t| Instant::now() >= t);
-        let pending_print_closes = guard.take_pending_print_shm_closes();
+            .is_none_or(|t| self.clock_now_ms >= t);
+        let pending_print_closes = guard.take_print_shm_closes();
         let is_live_ws = guard.shell().is_live_workspace();
         let active_ui_id = guard.shell().left_rail().active_session_id().to_owned();
         let active_cwd = guard
@@ -9181,7 +9738,8 @@ impl ConnectedSessionState {
             .as_deref()
             .is_some_and(|sid| guard.detached_pty_ids.contains(sid));
         let pty_map_snapshot = guard.pty_id_by_session.clone();
-        let stale_pty_streams: Vec<(String, u32)> = self.pty_stream_ids
+        let stale_pty_streams: Vec<(String, u32)> = self
+            .pty_stream_ids
             .iter()
             .filter_map(|(ui_id, &sid)| {
                 let exists = guard
@@ -9199,15 +9757,8 @@ impl ConnectedSessionState {
             .collect();
         let cols = guard.shell().terminal().screen().cols();
         let rows = guard.shell().terminal().screen().rows();
-        let actions = guard.drain_pty_actions();
-        let auth_actions = guard.shell_mut().take_auth_actions();
-        let buddy_actions = guard.shell_mut().take_buddy_actions();
         let helper_thinking_request_id = guard.shell().helper_thinking_request_id();
-        let monitor_actions = guard.shell_mut().take_monitor_actions();
-        let speak_actions = guard.shell_mut().take_speak_actions();
-        let helper_approval_actions = guard.shell_mut().take_helper_approval_actions();
-        let config_undo_actions = guard.shell_mut().take_config_undo_actions();
-        let mux_buddy_events = guard.shell_mut().take_mux_buddy_events();
+        let effects = guard.collect_control_effects();
         let force_owod_refresh = guard.take_owod_refresh_requested();
         let ptyd_refresh_requested = guard.take_ptyd_refresh_requested();
         let box_wake_requested = guard.take_box_wake_requested_if(self.ptyd_seen);
@@ -9222,49 +9773,44 @@ impl ConnectedSessionState {
             && guard.shell().right_panel().active_tab == crate::right_panel::RightPanelTab::Files;
         let artifact_opens = std::mem::take(&mut guard.artifact_opens);
         let workspace_refresh = guard.workspace_refresh.take();
-        Ok(TickSnapshot {
-            show_habitat,
-            shm_attached,
-            buddy_enabled,
-            pty_attached,
-            active_pty_detached,
-            active_is_non_pty,
-            active_print_device,
-            stage_snapshot,
-            print_shm_attached,
-            attached_print_device,
-            print_shm_retry_ready,
-            pending_print_closes,
-            is_live_ws,
-            active_ui_id,
-            active_cwd,
-            active_tickets_cwd,
-            live_pty_id,
-            pty_map_snapshot,
-            stale_pty_streams,
-            show_files,
-            artifact_opens,
-            cols,
-            rows,
-            actions,
-            auth_actions,
-            buddy_actions,
-            helper_thinking_request_id,
-            monitor_actions,
-            speak_actions,
-            helper_approval_actions,
-            config_undo_actions,
-            mux_buddy_events,
-            force_owod_refresh,
-            ptyd_refresh_requested,
-            workspace_refresh,
-            box_wake_requested,
-            wire_inspector_open,
-            display_snapshot,
-            workspace_snapshot,
-            presets_snapshot,
-            settings_snapshot,
-        })
+        Ok((
+            SessionTick {
+                show_habitat,
+                shm_attached,
+                buddy_enabled,
+                pty_attached,
+                active_pty_detached,
+                active_is_non_pty,
+                active_print_device,
+                stage_snapshot,
+                print_shm_attached,
+                attached_print_device,
+                print_shm_retry_ready,
+                pending_print_closes,
+                is_live_ws,
+                active_ui_id,
+                active_cwd,
+                active_tickets_cwd,
+                live_pty_id,
+                pty_map_snapshot,
+                stale_pty_streams,
+                show_files,
+                artifact_opens,
+                cols,
+                rows,
+                helper_thinking_request_id,
+                force_owod_refresh,
+                ptyd_refresh_requested,
+                workspace_refresh,
+                box_wake_requested,
+                wire_inspector_open,
+                display_snapshot,
+                workspace_snapshot,
+                presets_snapshot,
+                settings_snapshot,
+            },
+            effects,
+        ))
     }
 
     /// Performs a single user-initiated `read_dir` probe off-lock when explicit `⌘R` hits a
@@ -9336,6 +9882,7 @@ impl ConnectedSessionState {
                 &mut self.pending,
                 self.max_frame_bytes,
                 report_entries,
+                self.clock_now_ms,
             ) {
                 eprintln!("owo-mux cmd+r auth.perm_report dispatch failed: {err}");
             }
@@ -9366,9 +9913,10 @@ impl ConnectedSessionState {
         &mut self,
         stream: &mut UnixStream,
         runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
-        snap: TickSnapshot,
+        snap: SessionTick,
+        effects: MuxEffects,
     ) -> Result<(), RenderError> {
-        let TickSnapshot {
+        let SessionTick {
             show_habitat,
             shm_attached,
             buddy_enabled,
@@ -9392,15 +9940,7 @@ impl ConnectedSessionState {
             artifact_opens,
             cols,
             rows,
-            actions,
-            auth_actions,
-            buddy_actions,
             helper_thinking_request_id,
-            monitor_actions,
-            speak_actions,
-            helper_approval_actions,
-            config_undo_actions,
-            mux_buddy_events,
             force_owod_refresh,
             ptyd_refresh_requested,
             workspace_refresh,
@@ -9411,6 +9951,27 @@ impl ConnectedSessionState {
             presets_snapshot,
             settings_snapshot,
         } = snap;
+        let mut actions = Vec::new();
+        let mut auth_actions = Vec::new();
+        let mut buddy_actions = Vec::new();
+        let mut monitor_actions = Vec::new();
+        let mut speak_actions = Vec::new();
+        let mut helper_approval_actions = Vec::new();
+        let mut config_undo_actions = Vec::new();
+        let mut mux_buddy_events = Vec::new();
+        for effect in effects.control {
+            match effect {
+                ControlEffect::Pty(action) => actions.push(action),
+                ControlEffect::Auth(action) => auth_actions.push(action),
+                ControlEffect::Buddy(action) => buddy_actions.push(action),
+                ControlEffect::Monitor(action) => monitor_actions.push(action),
+                ControlEffect::Speak(action) => speak_actions.push(action),
+                ControlEffect::HelperApproval(action) => helper_approval_actions.push(action),
+                ControlEffect::ConfigUndo(action) => config_undo_actions.push(action),
+                ControlEffect::MuxBuddy(event) => mux_buddy_events.push(event),
+                ControlEffect::Refresh | ControlEffect::WorkspaceRestore => {}
+            }
+        }
 
         // Release owod StreamBroker quota slots for any PTY streams that closed or detached.
         for (ui_id, sid) in stale_pty_streams {
@@ -9441,13 +10002,27 @@ impl ConnectedSessionState {
 
         // Sweep stalled in-flight RPCs so no `*_pending` bool wedges forever.
         let mut preset_edit_failed = false;
+        let now_ms = self.clock_now_ms;
         let sweep = sweep_expired_pending_reqs(
             &mut self.pending,
             &mut self.flags,
             &mut self.shm_backoff,
-            Instant::now(),
-            PENDING_RPC_TIMEOUT,
+            now_ms,
+            PENDING_RPC_TIMEOUT_MS,
         );
+        self.rpc_timeouts_total = self.rpc_timeouts_total.saturating_add(sweep.timeout_count);
+        if let Ok(mut guard) = runtime.lock() {
+            guard.record_coordinator_telemetry(
+                self.rpc_timeouts_total,
+                u64::try_from(self.pending.len()).unwrap_or(u64::MAX),
+                self.last_health_at,
+                sweep
+                    .timed_out_kinds
+                    .iter()
+                    .map(|kind| (*kind).to_owned())
+                    .collect(),
+            );
+        }
         if let Some(is_edit) = sweep.preset_sync {
             if is_edit {
                 preset_edit_failed = true;
@@ -9501,6 +10076,7 @@ impl ConnectedSessionState {
                 "ptyd",
                 "box_wake",
                 PendingMuxReq::PtyBoxWake,
+                self.clock_now_ms,
             ) {
                 eprintln!("owo-mux pty box_wake dispatch failed: {err}");
             }
@@ -9526,9 +10102,10 @@ impl ConnectedSessionState {
             if explicit && self.flags.artifact_list_pending {
                 self.listed_session = None;
             }
-            let now_art = Instant::now();
+            let now_art = self.clock_now_ms;
             let retry_ready = explicit
-                || self.flags
+                || self
+                    .flags
                     .artifact_list_retry_after
                     .is_none_or(|at| now_art >= at);
             if !active_cwd_sync_pending
@@ -9553,6 +10130,7 @@ impl ConnectedSessionState {
                         pty: id.clone(),
                         cwd: cwd.clone(),
                     },
+                    self.clock_now_ms,
                 )?;
                 self.flags.artifact_list_pending = true;
                 self.flags.artifact_list_retry_after = None;
@@ -9572,6 +10150,7 @@ impl ConnectedSessionState {
                 "service.call",
                 params,
                 PendingMuxReq::ArtifactOpen { session, path },
+                self.clock_now_ms,
             )?;
         }
         for approval_act in helper_approval_actions {
@@ -9599,16 +10178,21 @@ impl ConnectedSessionState {
                     approval_id: approval_act.approval_id,
                     decision: approval_act.decision.as_str().to_owned(),
                 },
+                self.clock_now_ms,
             )?;
         }
-        let now_cfg = Instant::now();
-        if self.config_writer.poll_completions(&mut self.config_sync, now_cfg) {
+        let now_cfg = self.clock_now_ms;
+        if self
+            .config_writer
+            .poll_completions(&mut self.config_sync, now_cfg)
+        {
             if let Err(err) = send_config_get_with_reset(
                 stream,
                 &mut self.next_req_id,
                 &mut self.pending,
                 self.max_frame_bytes,
                 true,
+                self.clock_now_ms,
             ) {
                 eprintln!("owo-mux post-undo config.get failed: {err}");
             }
@@ -9616,7 +10200,10 @@ impl ConnectedSessionState {
         self.pending_undo_queue.extend(config_undo_actions);
         let mut undo_consumed = false;
         while let Some(undo_act) = self.pending_undo_queue.front() {
-            if self.config_writer.send_undo(undo_act, &mut self.config_sync) {
+            if self
+                .config_writer
+                .send_undo(undo_act, &mut self.config_sync)
+            {
                 let _ = self.pending_undo_queue.pop_front();
                 undo_consumed = true;
             } else {
@@ -9633,17 +10220,21 @@ impl ConnectedSessionState {
             self.config_sync.arm_presets_baseline(presets_snapshot);
             self.config_sync.arm_settings_baseline(settings_snapshot);
         } else {
-            self.config_sync.observe(display_snapshot, workspace_snapshot, now_cfg);
+            self.config_sync
+                .observe(display_snapshot, workspace_snapshot, now_cfg);
             self.config_sync.observe_presets(presets_snapshot, now_cfg);
-            self.config_sync.observe_settings(settings_snapshot, now_cfg);
+            self.config_sync
+                .observe_settings(settings_snapshot, now_cfg);
         }
-        let refresh_presets =
-            self.ptyd_seen && (!self.preset_sync.loaded || force_owod_refresh || ptyd_refresh_requested);
+        let refresh_presets = self.ptyd_seen
+            && (!self.preset_sync.loaded || force_owod_refresh || ptyd_refresh_requested);
         for edit_args in std::mem::take(&mut self.config_sync.preset_edits) {
             self.preset_sync.queue.push_back((edit_args, true));
         }
         if refresh_presets && !self.flags.preset_sync_pending && self.preset_sync.queue.is_empty() {
-            self.preset_sync.queue.push_back((json!({"op": "list"}), false));
+            self.preset_sync
+                .queue
+                .push_back((json!({"op": "list"}), false));
         }
         if !self.flags.preset_sync_pending {
             if let Some((arguments, is_edit)) = self.preset_sync.queue.pop_front() {
@@ -9659,6 +10250,7 @@ impl ConnectedSessionState {
                     "service.call",
                     params,
                     PendingMuxReq::PtyPresetSync { is_edit },
+                    self.clock_now_ms,
                 ) {
                     Ok(()) => {
                         self.flags.preset_sync_pending = true;
@@ -9681,7 +10273,8 @@ impl ConnectedSessionState {
                 }
             }
         }
-        let agent_sync_ready = self.flags
+        let agent_sync_ready = self
+            .flags
             .agent_sync_retry_after
             .is_none_or(|deadline| now_cfg >= deadline);
         let refresh_agents =
@@ -9699,13 +10292,14 @@ impl ConnectedSessionState {
                 "service.call",
                 params,
                 PendingMuxReq::PtyAgentSync,
+                self.clock_now_ms,
             ) {
                 Ok(()) => {
                     self.flags.agent_sync_pending = true;
                     self.flags.agent_sync_retry_after = None;
                 }
                 Err(err) => {
-                    self.flags.agent_sync_retry_after = Some(now_cfg + Duration::from_secs(5));
+                    self.flags.agent_sync_retry_after = Some(now_cfg.saturating_add(5_000));
                     if let Ok(mut guard) = runtime.lock() {
                         guard.reload_agent_registry_from_owo_home();
                     }
@@ -9713,7 +10307,8 @@ impl ConnectedSessionState {
                 }
             }
         }
-        let preset_edit_pending = self.flags.preset_edit_in_flight || self.preset_sync.has_queued_edits();
+        let preset_edit_pending =
+            self.flags.preset_edit_in_flight || self.preset_sync.has_queued_edits();
 
         if force_owod_refresh {
             self.buddy_service_missing = false;
@@ -9735,8 +10330,14 @@ impl ConnectedSessionState {
             && !self.buddy_online
             && !self.buddy_service_missing;
         if wants_buddy_start
-            && (self.config_sync.pending_entries.contains_key("display.biome")
-                || self.config_sync.pending_entries.contains_key("buddy.enabled"))
+            && (self
+                .config_sync
+                .pending_entries
+                .contains_key("display.biome")
+                || self
+                    .config_sync
+                    .pending_entries
+                    .contains_key("buddy.enabled"))
         {
             self.config_writer
                 .flush_now_async(&mut self.config_sync, now_cfg, preset_edit_pending);
@@ -9760,15 +10361,22 @@ impl ConnectedSessionState {
                     &mut self.pending,
                     self.max_frame_bytes,
                     "buddy",
+                    self.clock_now_ms,
                 ) {
                     Ok(()) => {
                         self.flags.buddy_start_in_flight = true;
                         let delay = self.buddy_start_backoff.on_failure();
-                        self.buddy_start_retry_after = Some(now_cfg + delay);
+                        self.buddy_start_retry_after =
+                            Some(now_cfg.saturating_add(
+                                u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                            ));
                     }
                     Err(err) => {
                         let delay = self.buddy_start_backoff.on_failure();
-                        self.buddy_start_retry_after = Some(now_cfg + delay);
+                        self.buddy_start_retry_after =
+                            Some(now_cfg.saturating_add(
+                                u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                            ));
                         eprintln!("owo-mux service.start(buddy) dispatch failed: {err}");
                     }
                 }
@@ -9778,13 +10386,7 @@ impl ConnectedSessionState {
             self.buddy_start_retry_after = None;
         }
 
-        self.dispatch_monitor_actions(
-            stream,
-            runtime,
-            monitor_actions,
-            &active_ui_id,
-            &active_cwd,
-        );
+        self.dispatch_monitor_actions(stream, runtime, monitor_actions, &active_ui_id, &active_cwd);
 
         // Dispatch Right Panel Speak tab actions (`speak.dictation_toggle`, `speak.meeting_start`,
         // `speak.meeting_stop`) over `owod` `service.call`.
@@ -9804,6 +10406,7 @@ impl ConnectedSessionState {
                 PendingMuxReq::SpeakAction {
                     action: action_name,
                 },
+                self.clock_now_ms,
             ) {
                 eprintln!("owo-mux speak.{action_name} dispatch failed: {err}");
             }
@@ -9836,6 +10439,7 @@ impl ConnectedSessionState {
                 method,
                 Map::new(),
                 kind,
+                self.clock_now_ms,
             ) {
                 Ok(()) => self.flags.log_sub_pending = true,
                 Err(err) => eprintln!("owo-mux {method} dispatch failed: {err}"),
@@ -9866,13 +10470,18 @@ impl ConnectedSessionState {
                     method,
                     Map::new(),
                     kind,
+                    self.clock_now_ms,
                 ) {
                     eprintln!("owo-mux refresh {method} failed: {err}");
                 }
             }
-            if let Err(err) =
-                send_config_get(stream, &mut self.next_req_id, &mut self.pending, self.max_frame_bytes)
-            {
+            if let Err(err) = send_config_get(
+                stream,
+                &mut self.next_req_id,
+                &mut self.pending,
+                self.max_frame_bytes,
+                self.clock_now_ms,
+            ) {
                 eprintln!("owo-mux refresh config.get failed: {err}");
             }
             if is_live_ws && self.ptyd_seen && !self.flags.pty_folder_list_pending {
@@ -9884,6 +10493,7 @@ impl ConnectedSessionState {
                     "ptyd",
                     "folder_list",
                     PendingMuxReq::PtyFolderList,
+                    self.clock_now_ms,
                 ) {
                     Ok(()) => self.flags.pty_folder_list_pending = true,
                     Err(err) => eprintln!("owo-mux refresh ptyd.folder_list failed: {err}"),
@@ -9900,6 +10510,7 @@ impl ConnectedSessionState {
                     PendingMuxReq::PtySessionList {
                         requested_active: active_ui_id.clone(),
                     },
+                    self.clock_now_ms,
                 ) {
                     Ok(()) => self.flags.pty_list_pending = true,
                     Err(err) => eprintln!("owo-mux refresh ptyd.session_list failed: {err}"),
@@ -9914,6 +10525,7 @@ impl ConnectedSessionState {
                     "ptyd",
                     "box_status",
                     PendingMuxReq::PtyBoxStatus,
+                    self.clock_now_ms,
                 ) {
                     Ok(()) => self.flags.box_status_pending = true,
                     Err(err) => eprintln!("owo-mux refresh ptyd.box_status failed: {err}"),
@@ -9924,9 +10536,15 @@ impl ConnectedSessionState {
             self.flags.pty_retry_after = None;
             self.pty_refresh_queued = true;
         }
-        let pty_retry_ready = self.flags.pty_retry_after.is_none_or(|t| Instant::now() >= t);
+        let pty_retry_ready = self
+            .flags
+            .pty_retry_after
+            .is_none_or(|t| self.clock_now_ms >= t);
         if pty_attached {
-            if self.pty_attached_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(1_500)) {
+            if self
+                .pty_attached_since
+                .is_some_and(|t| self.clock_now_ms.saturating_sub(t) >= 1_500)
+            {
                 self.pty_backoff.on_handshake_complete();
                 self.pty_attached_since = None;
             }
@@ -9948,6 +10566,7 @@ impl ConnectedSessionState {
                 "ptyd",
                 "folder_list",
                 PendingMuxReq::PtyFolderList,
+                self.clock_now_ms,
             ) {
                 Ok(()) => self.flags.pty_folder_list_pending = true,
                 Err(err) => eprintln!("owo-mux ptyd.folder_list failed: {err}"),
@@ -9962,6 +10581,7 @@ impl ConnectedSessionState {
                 PendingMuxReq::PtySessionList {
                     requested_active: active_ui_id.clone(),
                 },
+                self.clock_now_ms,
             ) {
                 Ok(()) => self.flags.pty_list_pending = true,
                 Err(err) => eprintln!("owo-mux ptyd.session_list failed: {err}"),
@@ -9975,13 +10595,18 @@ impl ConnectedSessionState {
                     "ptyd",
                     "box_status",
                     PendingMuxReq::PtyBoxStatus,
+                    self.clock_now_ms,
                 ) {
                     Ok(()) => self.flags.box_status_pending = true,
                     Err(err) => eprintln!("owo-mux ptyd.box_status failed: {err}"),
                 }
             }
         }
-        if is_live_ws && self.ptyd_seen && !self.box_status_checked && !self.flags.box_status_pending {
+        if is_live_ws
+            && self.ptyd_seen
+            && !self.box_status_checked
+            && !self.flags.box_status_pending
+        {
             match request_service_call_empty(
                 stream,
                 &mut self.next_req_id,
@@ -9990,6 +10615,7 @@ impl ConnectedSessionState {
                 "ptyd",
                 "box_status",
                 PendingMuxReq::PtyBoxStatus,
+                self.clock_now_ms,
             ) {
                 Ok(()) => self.flags.box_status_pending = true,
                 Err(err) => eprintln!("owo-mux initial ptyd.box_status failed: {err}"),
@@ -9997,10 +10623,11 @@ impl ConnectedSessionState {
         }
 
         // 0. Live daemon health (`service.health`), Fleet Auth (`auth.list`), and Speak (`speak.dictation_list`).
-        let now_inst = Instant::now();
+        let now_inst = self.clock_now_ms;
         if !self.flags.health_pending
-            && self.last_health_at
-                .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(2))
+            && self
+                .last_health_at
+                .is_none_or(|t| now_inst.saturating_sub(t) >= 2_000)
         {
             match send_req(
                 stream,
@@ -10010,6 +10637,7 @@ impl ConnectedSessionState {
                 "service.health",
                 Map::new(),
                 PendingMuxReq::ServiceHealth,
+                self.clock_now_ms,
             ) {
                 Ok(()) => {
                     self.flags.health_pending = true;
@@ -10076,16 +10704,19 @@ impl ConnectedSessionState {
                     None
                 };
                 let refresh_req = workspace_refresh.or(auto_prime);
-                let changed = self.workspace_target.as_ref().is_none_or(|(sid, cwd)| {
-                    sid != &active_ui_id || cwd != effective_ws_cwd
-                });
+                let changed = self
+                    .workspace_target
+                    .as_ref()
+                    .is_none_or(|(sid, cwd)| sid != &active_ui_id || cwd != effective_ws_cwd);
                 if is_live_ws
                     && (refresh_req.is_some()
                         || (self.auth_online
                             && !self.flags.workspace_pending
                             && (changed
                                 || self.workspace_last.is_none_or(|t| {
-                                    now_inst.saturating_duration_since(t) >= self.workspace_delay
+                                    now_inst.saturating_sub(t)
+                                        >= u64::try_from(self.workspace_delay.as_millis())
+                                            .unwrap_or(u64::MAX)
                                 }))))
                 {
                     let is_refresh = refresh_req.is_some();
@@ -10100,8 +10731,9 @@ impl ConnectedSessionState {
                     if is_refresh {
                         if self.workspace_auto_primed.len() >= 64 {
                             self.workspace_auto_primed.retain(|_, t| {
-                                now_inst.saturating_duration_since(*t)
-                                    < WORKSPACE_AUTO_PRIME_COOLDOWN
+                                now_inst.saturating_sub(*t)
+                                    < u64::try_from(WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis())
+                                        .unwrap_or(u64::MAX)
                             });
                         }
                         self.workspace_auto_primed
@@ -10125,6 +10757,7 @@ impl ConnectedSessionState {
                             cwd,
                             is_refresh,
                         },
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => self.flags.workspace_pending = true,
                         Err(err) => {
@@ -10166,6 +10799,7 @@ impl ConnectedSessionState {
                     &mut self.pending,
                     self.max_frame_bytes,
                     report_entries,
+                    self.clock_now_ms,
                 ) {
                     eprintln!("owo-mux startup auth.perm_report dispatch failed: {err}");
                 }
@@ -10177,6 +10811,7 @@ impl ConnectedSessionState {
                 "perm_list",
                 json!({ "host_id": "local" }),
                 PendingMuxReq::AuthPermList,
+                self.clock_now_ms,
             ) {
                 eprintln!("owo-mux startup auth.perm_list dispatch failed: {err}");
             }
@@ -10186,8 +10821,9 @@ impl ConnectedSessionState {
         if is_live_ws
             && self.auth_online
             && !self.flags.auth_pending
-            && self.last_auth_at
-                .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(15))
+            && self
+                .last_auth_at
+                .is_none_or(|t| now_inst.saturating_sub(t) >= 15_000)
         {
             match request_service_call_empty(
                 stream,
@@ -10197,6 +10833,7 @@ impl ConnectedSessionState {
                 "auth",
                 "list",
                 PendingMuxReq::AuthList,
+                self.clock_now_ms,
             ) {
                 Ok(()) => {
                     self.flags.auth_pending = true;
@@ -10208,8 +10845,9 @@ impl ConnectedSessionState {
         if is_live_ws
             && self.speak_online
             && !self.flags.speak_pending
-            && self.last_speak_at
-                .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(10))
+            && self
+                .last_speak_at
+                .is_none_or(|t| now_inst.saturating_sub(t) >= 10_000)
         {
             match request_service_call_empty(
                 stream,
@@ -10219,6 +10857,7 @@ impl ConnectedSessionState {
                 "speak",
                 "dictation_list",
                 PendingMuxReq::SpeakDictationList,
+                self.clock_now_ms,
             ) {
                 Ok(()) => {
                     self.flags.speak_pending = true;
@@ -10243,7 +10882,10 @@ impl ConnectedSessionState {
             self.shm_backoff.on_handshake_complete();
             self.flags.shm_retry_after = None;
         } else {
-            let retry_ready = self.flags.shm_retry_after.is_none_or(|t| Instant::now() >= t);
+            let retry_ready = self
+                .flags
+                .shm_retry_after
+                .is_none_or(|t| self.clock_now_ms >= t);
             if !shm_attached && !self.flags.shm_pending && retry_ready {
                 if let Some(old_sid) = self.shm_stream_id.take() {
                     send_stream_close(stream, self.max_frame_bytes, old_sid, "shm_reattach");
@@ -10261,6 +10903,7 @@ impl ConnectedSessionState {
                         kind: PendingMuxReq::StreamOpenBuddyShm,
                     },
                     &mut self.flags.shm_pending,
+                    self.clock_now_ms,
                 )?;
             }
         }
@@ -10346,6 +10989,7 @@ impl ConnectedSessionState {
                             },
                         },
                         &mut self.flags.print_shm_pending,
+                        self.clock_now_ms,
                     )?;
                 }
             }
@@ -10355,7 +10999,9 @@ impl ConnectedSessionState {
         // `owo-mux` hot-reload preserves open user terminals instead of creating orphan shells,
         // and gate empty-boot auto-`zsh` spawn with `bootstrapped_initial_pty` so external
         // close-all stays cleanly at 0 sessions.
-        let has_explicit_create = actions.iter().any(|action| matches!(action, PtyShellAction::CreateSession { .. }));
+        let has_explicit_create = actions
+            .iter()
+            .any(|action| matches!(action, PtyShellAction::CreateSession { .. }));
         if !has_explicit_create
             && self.ptyd_seen
             && !pty_attached
@@ -10376,6 +11022,7 @@ impl ConnectedSessionState {
                             "ptyd",
                             "folder_list",
                             PendingMuxReq::PtyFolderList,
+                            self.clock_now_ms,
                         ) {
                             Ok(()) => self.flags.pty_folder_list_pending = true,
                             Err(err) => {
@@ -10393,6 +11040,7 @@ impl ConnectedSessionState {
                         PendingMuxReq::PtySessionList {
                             requested_active: active_ui_id.clone(),
                         },
+                        self.clock_now_ms,
                     ))
                 } else {
                     None
@@ -10400,45 +11048,47 @@ impl ConnectedSessionState {
             } else if active_is_non_pty {
                 None
             } else if let Some(ref sid) = live_pty_id {
-                    Some(request_pty_stream_open(
-                        stream,
-                        &mut self.next_req_id,
-                        &mut self.pending,
-                        self.max_frame_bytes,
-                        &active_ui_id,
-                        sid,
-                    ))
-                } else if !is_live_ws || !self.bootstrapped_initial_pty {
-                    Some(request_pty_session_create(
-                        stream,
-                        &mut self.next_req_id,
-                        &mut self.pending,
-                        self.max_frame_bytes,
-                        PtyCreateSpec {
-                            preset_id: None,
-                            ui_session_id: &active_ui_id,
-                            session_id: None,
-                            is_auto_bootstrap: true,
-                            title: "zsh",
-                            folder_id: None,
-                            cols,
-                            rows,
-                            cwd: if is_live_ws {
-                                Some(active_cwd.as_str())
-                            } else {
-                                None
-                            },
-                            host_id: None,
-                            transport: None,
-                            ssh_target: None,
-                            agent: None,
-                            program: None,
-                            args: &[],
+                Some(request_pty_stream_open(
+                    stream,
+                    &mut self.next_req_id,
+                    &mut self.pending,
+                    self.max_frame_bytes,
+                    &active_ui_id,
+                    sid,
+                    self.clock_now_ms,
+                ))
+            } else if !is_live_ws || !self.bootstrapped_initial_pty {
+                Some(request_pty_session_create(
+                    stream,
+                    &mut self.next_req_id,
+                    &mut self.pending,
+                    self.max_frame_bytes,
+                    PtyCreateSpec {
+                        preset_id: None,
+                        ui_session_id: &active_ui_id,
+                        session_id: None,
+                        is_auto_bootstrap: true,
+                        title: "zsh",
+                        folder_id: None,
+                        cols,
+                        rows,
+                        cwd: if is_live_ws {
+                            Some(active_cwd.as_str())
+                        } else {
+                            None
                         },
-                    ))
-                } else {
-                    None
-                };
+                        host_id: None,
+                        transport: None,
+                        ssh_target: None,
+                        agent: None,
+                        program: None,
+                        args: &[],
+                    },
+                    self.clock_now_ms,
+                ))
+            } else {
+                None
+            };
             if let Some(res) = bootstrap_res {
                 match res {
                     Ok(()) => {
@@ -10452,7 +11102,7 @@ impl ConnectedSessionState {
                         if let Ok(mut guard) = runtime.lock() {
                             guard.set_last_ptyd_error(Some(err.to_string()));
                         }
-                        self.flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                        self.flags.pty_retry_after = Some(self.clock_now_ms.saturating_add(2_000));
                     }
                 }
             }
@@ -10466,6 +11116,7 @@ impl ConnectedSessionState {
                 &mut self.pending,
                 self.max_frame_bytes,
                 &auth_action,
+                self.clock_now_ms,
             ) {
                 eprintln!("owo-mux auth RPC dispatch failed: {err}");
             }
@@ -10494,7 +11145,7 @@ impl ConnectedSessionState {
             {
                 self.deferred_buddy_asks.clear();
                 self.deferred_buddy_asks
-                    .push((buddy_action, now_cfg + Duration::from_secs(5)));
+                    .push((buddy_action, now_cfg.saturating_add(5_000)));
             } else {
                 ready_buddy_actions.push(buddy_action);
             }
@@ -10506,6 +11157,7 @@ impl ConnectedSessionState {
                 &mut self.pending,
                 self.max_frame_bytes,
                 &buddy_action,
+                self.clock_now_ms,
             ) {
                 eprintln!("owo-mux buddy RPC dispatch failed: {err}");
                 if let BuddyShellAction::Ask { request_id, .. } = buddy_action {
@@ -10569,6 +11221,7 @@ impl ConnectedSessionState {
                         "updater",
                         "check",
                         PendingMuxReq::UpdaterCheck,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux updater.check dispatch failed: {err}");
                     }
@@ -10587,6 +11240,7 @@ impl ConnectedSessionState {
                             PendingMuxReq::ServiceStopForRestart {
                                 service_id: service_id.clone(),
                             },
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux service.stop({service_id}) failed: {err}");
                         }
@@ -10596,6 +11250,7 @@ impl ConnectedSessionState {
                         &mut self.pending,
                         self.max_frame_bytes,
                         &service_id,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux service.start({service_id}) failed: {err}");
                     }
@@ -10624,6 +11279,7 @@ impl ConnectedSessionState {
                             service_id: service_id.clone(),
                             permission: permission.clone(),
                         },
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux {service_id}.request_permission dispatch failed: {err}");
                     }
@@ -10646,6 +11302,7 @@ impl ConnectedSessionState {
                                 open_settings: false,
                                 unlock_folder: None,
                             },
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux auth.perm_guide dispatch failed: {err}");
                         }
@@ -10738,6 +11395,7 @@ impl ConnectedSessionState {
                             &mut self.pending,
                             self.max_frame_bytes,
                             report_entries,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux auth.perm_report dispatch failed: {err}");
                         }
@@ -10749,6 +11407,7 @@ impl ConnectedSessionState {
                         "perm_list",
                         json!({ "host_id": "local" }),
                         PendingMuxReq::AuthPermList,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux auth.perm_list dispatch failed: {err}");
                     }
@@ -10762,6 +11421,7 @@ impl ConnectedSessionState {
                         "perm_audit",
                         json!({ "host_id": "local" }),
                         PendingMuxReq::AuthPermAudit,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux auth.perm_audit dispatch failed: {err}");
                     }
@@ -10788,6 +11448,7 @@ impl ConnectedSessionState {
                             open_settings,
                             unlock_folder: None,
                         },
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux auth.perm_guide dispatch failed: {err}");
                     }
@@ -10842,6 +11503,7 @@ impl ConnectedSessionState {
                             permission: permission.clone(),
                             folder_label: folder_label.clone(),
                         },
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux auth.perm_audit (unlock) dispatch failed: {err}");
                         if let Ok(mut guard) = runtime.lock() {
@@ -10884,7 +11546,6 @@ impl ConnectedSessionState {
                 }
             }
         }
-
     }
 
     fn dispatch_pty_actions<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
@@ -10941,21 +11602,23 @@ impl ConnectedSessionState {
                         continue;
                     }
                     if preset_edit_pending && preset_id.is_some() {
-                        self.preset_sync.deferred_creates.push(PtyShellAction::CreateSession {
-                            preset_id,
-                            session_id,
-                            title,
-                            folder_id,
-                            cols,
-                            rows,
-                            cwd,
-                            host_id,
-                            transport,
-                            ssh_target,
-                            agent,
-                            program,
-                            args,
-                        });
+                        self.preset_sync
+                            .deferred_creates
+                            .push(PtyShellAction::CreateSession {
+                                preset_id,
+                                session_id,
+                                title,
+                                folder_id,
+                                cols,
+                                rows,
+                                cwd,
+                                host_id,
+                                transport,
+                                ssh_target,
+                                agent,
+                                program,
+                                args,
+                            });
                         continue;
                     }
                     match request_pty_session_create(
@@ -10980,6 +11643,7 @@ impl ConnectedSessionState {
                             program: program.as_deref(),
                             args: &args,
                         },
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => {
                             self.flags.pty_bootstrap_pending = true;
@@ -10999,6 +11663,7 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         target_pty,
                         &title,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty session_rename failed: {err}");
                     }
@@ -11017,6 +11682,7 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         target_pty,
                         folder_id.as_deref(),
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty session_move failed: {err}");
                     }
@@ -11033,6 +11699,7 @@ impl ConnectedSessionState {
                         &session_id,
                         target_pty,
                         &cwd,
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => {
                             self.flags.in_flight_set_cwds.insert(session_id, cwd);
@@ -11055,6 +11722,7 @@ impl ConnectedSessionState {
                         &folder_id,
                         &name,
                         sort_order,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty folder_create failed: {err}");
                     }
@@ -11067,6 +11735,7 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         &folder_id,
                         &name,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty folder_rename failed: {err}");
                     }
@@ -11078,6 +11747,7 @@ impl ConnectedSessionState {
                         &mut self.pending,
                         self.max_frame_bytes,
                         &folder_id,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty folder_delete failed: {err}");
                     }
@@ -11112,6 +11782,7 @@ impl ConnectedSessionState {
                                 sid,
                                 (bounce_cols, rows),
                                 metrics,
+                                self.clock_now_ms,
                             );
                         }
                         if let Err(err) = request_pty_session_resize(
@@ -11122,6 +11793,7 @@ impl ConnectedSessionState {
                             sid,
                             (cols, rows),
                             metrics,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux pty session_resize failed: {err}");
                         }
@@ -11133,9 +11805,12 @@ impl ConnectedSessionState {
                     }
                     let (is_non_pty_session, remote_host) =
                         runtime.lock().ok().map_or((false, None), |g| {
-                            let is_non_pty = g.shell().left_rail().sessions().iter().any(|s| {
-                                s.id == session_id && s.kind.is_non_pty()
-                            });
+                            let is_non_pty = g
+                                .shell()
+                                .left_rail()
+                                .sessions()
+                                .iter()
+                                .any(|s| s.id == session_id && s.kind.is_non_pty());
                             let host = (!is_non_pty)
                                 .then(|| g.remote_host_id_for_session(&session_id))
                                 .flatten();
@@ -11153,6 +11828,7 @@ impl ConnectedSessionState {
                             &session_id,
                             pty_map_snapshot.get(&session_id).cloned(),
                             &host_id,
+                            self.clock_now_ms,
                         )
                     } else if let Some(pty_sid) = pty_map_snapshot.get(&session_id) {
                         request_pty_stream_open(
@@ -11162,6 +11838,7 @@ impl ConnectedSessionState {
                             self.max_frame_bytes,
                             &session_id,
                             pty_sid,
+                            self.clock_now_ms,
                         )
                     } else {
                         request_pty_session_create(
@@ -11182,11 +11859,7 @@ impl ConnectedSessionState {
                                 folder_id: None,
                                 cols,
                                 rows,
-                                cwd: if is_live_ws {
-                                    Some(active_cwd)
-                                } else {
-                                    None
-                                },
+                                cwd: if is_live_ws { Some(active_cwd) } else { None },
                                 host_id: None,
                                 transport: None,
                                 ssh_target: None,
@@ -11194,6 +11867,7 @@ impl ConnectedSessionState {
                                 program: None,
                                 args: &[],
                             },
+                            self.clock_now_ms,
                         )
                     };
                     match res {
@@ -11218,6 +11892,7 @@ impl ConnectedSessionState {
                             ssh_target: ssh_target.as_deref(),
                             local_path: &local_path,
                         },
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty file_push failed: {err}");
                     }
@@ -11233,6 +11908,7 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         &artifact,
                         ssh_target.as_deref(),
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty artifact_pull failed: {err}");
                     }
@@ -11260,6 +11936,7 @@ impl ConnectedSessionState {
                         &mut self.pending,
                         self.max_frame_bytes,
                         target_pty,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty session_close failed: {err}");
                     }
@@ -11274,6 +11951,7 @@ impl ConnectedSessionState {
                         &mut self.pending,
                         self.max_frame_bytes,
                         &service_id,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux external app close '{service_id}' failed: {err}");
                     }
@@ -11289,6 +11967,7 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         target_pty,
                         &data,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty session_send failed: {err}");
                     }
@@ -11301,13 +11980,13 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         &service_id,
                         action.as_deref(),
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux plugin launch '{service_id}' failed: {err}");
                     }
                 }
             }
         }
-
     }
 
     fn handle_inbound_envelope<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
@@ -11363,7 +12042,13 @@ impl ConnectedSessionState {
         sync_cursor: &mut SyncCursor,
     ) -> Result<(), RenderError> {
         sync_cursor.clear_resync();
-        send_config_get(stream, &mut self.next_req_id, &mut self.pending, self.max_frame_bytes)?;
+        send_config_get(
+            stream,
+            &mut self.next_req_id,
+            &mut self.pending,
+            self.max_frame_bytes,
+            self.clock_now_ms,
+        )?;
         send_req(
             stream,
             &mut self.next_req_id,
@@ -11372,6 +12057,7 @@ impl ConnectedSessionState {
             "service.health",
             Map::new(),
             PendingMuxReq::ServiceHealth,
+            self.clock_now_ms,
         )?;
         send_req(
             stream,
@@ -11381,6 +12067,7 @@ impl ConnectedSessionState {
             "service.component.list",
             Map::new(),
             PendingMuxReq::ComponentList,
+            self.clock_now_ms,
         )?;
         let watch_resync = match serde_json::to_value(&StateWatchParams {
             service_id: None,
@@ -11400,6 +12087,7 @@ impl ConnectedSessionState {
             "state.watch",
             watch_resync,
             PendingMuxReq::StateWatchResync,
+            self.clock_now_ms,
         )?;
         Ok(())
     }
@@ -11450,7 +12138,8 @@ impl ConnectedSessionState {
                 }
             }
             if let Some(cid) = closed_id {
-                let closed_sessions: Vec<String> = self.pty_stream_ids
+                let closed_sessions: Vec<String> = self
+                    .pty_stream_ids
                     .iter()
                     .filter(|&(_, &sid)| sid == cid)
                     .map(|(ui_id, _)| ui_id.clone())
@@ -11466,7 +12155,10 @@ impl ConnectedSessionState {
                         || reason.contains("not_found")
                         || reason.contains("closed");
                     let delay = self.pty_backoff.on_failure();
-                    self.flags.pty_retry_after = Some(Instant::now() + delay);
+                    self.flags.pty_retry_after = Some(
+                        self.clock_now_ms
+                            .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+                    );
                     if is_attach_failure {
                         self.pty_list_checked = false;
                         self.pty_refresh_queued = true;
@@ -11553,41 +12245,35 @@ impl ConnectedSessionState {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let payload = params.get("payload").and_then(Value::as_object);
-            let needs_cfg =
-                if topic == "config.changed" && self.config_sync.should_suppress_echo(payload) {
-                    false
-                } else if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
-                    let ts = guard.clock.now_ms();
-                    let event_payload = Value::Object(p.clone());
-                    let wire_bytes = serde_json::to_vec(&params).map_or_else(
-                        |_| serde_json::to_vec(&event_payload).map_or(0, |buf| buf.len()),
-                        |buf| buf.len(),
-                    );
-                    let mw = guard.shell_mut().monitor_wire_mut();
-                    mw.set_constellation_clock_ms(ts);
-                    mw.record_wire_frame(
-                        ts,
-                        "owod",
-                        "owo-mux",
-                        topic,
-                        0,
-                        wire_bytes,
-                        event_payload,
-                    );
-                    let mw = guard.shell().monitor_wire();
-                    if mw.mode() == MonitorOverlay::WireInspector && !mw.wire_paused() {
-                        guard.notify_host_wake();
-                    }
-                    guard.apply_event(topic, p)
-                } else {
-                    topic == "config.changed"
-                };
+            let needs_cfg = if topic == "config.changed"
+                && self.config_sync.should_suppress_echo(payload)
+            {
+                false
+            } else if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
+                let ts = guard.clock.now_ms();
+                let event_payload = Value::Object(p.clone());
+                let wire_bytes = serde_json::to_vec(&params).map_or_else(
+                    |_| serde_json::to_vec(&event_payload).map_or(0, |buf| buf.len()),
+                    |buf| buf.len(),
+                );
+                let mw = guard.shell_mut().monitor_wire_mut();
+                mw.set_constellation_clock_ms(ts);
+                mw.record_wire_frame(ts, "owod", "owo-mux", topic, 0, wire_bytes, event_payload);
+                let mw = guard.shell().monitor_wire();
+                if mw.mode() == MonitorOverlay::WireInspector && !mw.wire_paused() {
+                    guard.notify_host_wake();
+                }
+                guard.apply_event(topic, p)
+            } else {
+                topic == "config.changed"
+            };
             if needs_cfg {
                 send_config_get(
                     stream,
                     &mut self.next_req_id,
                     &mut self.pending,
                     self.max_frame_bytes,
+                    self.clock_now_ms,
                 )?;
             }
         } else if method.ends_with(".job.progress") {
@@ -11671,8 +12357,12 @@ impl ConnectedSessionState {
             drain_late_stream_open_reply(stream, self.max_frame_bytes, &result);
             return Ok(());
         };
-        let latency_us =
-            u32::try_from(entry.sent_at.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let latency_us = u32::try_from(
+            self.clock_now_ms
+                .saturating_sub(entry.sent_at_ms)
+                .saturating_mul(1_000),
+        )
+        .unwrap_or(u32::MAX);
         let payload_val = Value::Object(result.clone());
         let resp_bytes = serde_json::to_vec(&payload_val).map_or(0, |buf| buf.len());
         if let Ok(mut guard) = runtime.lock() {
@@ -11714,7 +12404,8 @@ impl ConnectedSessionState {
                         );
                         self.config_sync
                             .on_remote_presets_applied(guard.persisted_session_presets_state());
-                        self.config_sync.arm_settings_baseline(guard.persisted_settings_state());
+                        self.config_sync
+                            .arm_settings_baseline(guard.persisted_settings_state());
                     }
                 }
             }
@@ -11731,8 +12422,7 @@ impl ConnectedSessionState {
             }
             PendingMuxReq::ServiceDiscover => {
                 self.buddy_service_missing = false;
-                let print_disc_on =
-                    service_entry_is_online(&result, "products", "print", true);
+                let print_disc_on = service_entry_is_online(&result, "products", "print", true);
                 if let Ok(mut guard) = runtime.lock() {
                     let _ = guard.apply_service_discover(&result);
                     if print_disc_on && !self.print_online {
@@ -11763,6 +12453,7 @@ impl ConnectedSessionState {
                     "service.component.list",
                     Map::new(),
                     PendingMuxReq::ComponentList,
+                    self.clock_now_ms,
                 ) {
                     eprintln!("owo-mux post-launch component.list failed: {err}");
                 }
@@ -11774,6 +12465,7 @@ impl ConnectedSessionState {
                     &mut self.pending,
                     self.max_frame_bytes,
                     &service_id,
+                    self.clock_now_ms,
                 ) {
                     eprintln!("owo-mux restart service.start({service_id}) failed: {err}");
                 }
@@ -11802,6 +12494,7 @@ impl ConnectedSessionState {
                     "perm_list",
                     json!({ "host_id": "local" }),
                     PendingMuxReq::AuthPermList,
+                    self.clock_now_ms,
                 ) {
                     eprintln!("owo-mux post-perm auth.perm_list dispatch failed: {err}");
                 }
@@ -11810,62 +12503,60 @@ impl ConnectedSessionState {
                 bundle_id,
                 permission,
                 folder_label,
-            } => {
-                match verify_unlock_dr_audit(&result, &bundle_id) {
-                    Err(offenders) => {
-                        if let Ok(mut guard) = runtime.lock() {
-                            let blocked = build_dr_blocked_unlock_guide(
-                                &bundle_id,
-                                &permission,
-                                &folder_label,
-                                &offenders,
-                            );
-                            guard.set_active_permission_guide(Some(blocked));
-                            guard.notify_host_wake();
-                        }
-                    }
-                    Ok(()) => {
-                        if let Ok(mut guard) = runtime.lock() {
-                            guard.apply_auth_permissions_payload(&result);
-                            guard.tcc_gate.set_dr_stable(true);
-                            if let Some(ref poller) = guard.live_poller {
-                                poller.set_tcc_dr_stable(true);
-                            }
-                        }
-                        let _ = send_auth_perm_call(
-                            stream,
-                            &mut self.next_req_id,
-                            &mut self.pending,
-                            self.max_frame_bytes,
-                            "perm_list",
-                            json!({ "host_id": "local" }),
-                            PendingMuxReq::AuthPermList,
+            } => match verify_unlock_dr_audit(&result, &bundle_id) {
+                Err(offenders) => {
+                    if let Ok(mut guard) = runtime.lock() {
+                        let blocked = build_dr_blocked_unlock_guide(
+                            &bundle_id,
+                            &permission,
+                            &folder_label,
+                            &offenders,
                         );
-                        if let Err(err) = send_auth_perm_call(
-                            stream,
-                            &mut self.next_req_id,
-                            &mut self.pending,
-                            self.max_frame_bytes,
-                            "perm_guide",
-                            json!({
-                                "host_id": "local",
-                                "bundle_id": bundle_id,
-                                "permission": permission,
-                            }),
-                            PendingMuxReq::AuthPermGuide {
-                                bundle_id,
-                                permission,
-                                open_settings: true,
-                                unlock_folder: Some(folder_label),
-                            },
-                        ) {
-                            eprintln!(
-                                "owo-mux auth.perm_guide (unlock) dispatch failed: {err}"
-                            );
-                        }
+                        guard.set_active_permission_guide(Some(blocked));
+                        guard.notify_host_wake();
                     }
                 }
-            }
+                Ok(()) => {
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.apply_auth_permissions_payload(&result);
+                        guard.tcc_gate.set_dr_stable(true);
+                        if let Some(ref poller) = guard.live_poller {
+                            poller.set_tcc_dr_stable(true);
+                        }
+                    }
+                    let _ = send_auth_perm_call(
+                        stream,
+                        &mut self.next_req_id,
+                        &mut self.pending,
+                        self.max_frame_bytes,
+                        "perm_list",
+                        json!({ "host_id": "local" }),
+                        PendingMuxReq::AuthPermList,
+                        self.clock_now_ms,
+                    );
+                    if let Err(err) = send_auth_perm_call(
+                        stream,
+                        &mut self.next_req_id,
+                        &mut self.pending,
+                        self.max_frame_bytes,
+                        "perm_guide",
+                        json!({
+                            "host_id": "local",
+                            "bundle_id": bundle_id,
+                            "permission": permission,
+                        }),
+                        PendingMuxReq::AuthPermGuide {
+                            bundle_id,
+                            permission,
+                            open_settings: true,
+                            unlock_folder: Some(folder_label),
+                        },
+                        self.clock_now_ms,
+                    ) {
+                        eprintln!("owo-mux auth.perm_guide (unlock) dispatch failed: {err}");
+                    }
+                }
+            },
             PendingMuxReq::AuthPermGuide {
                 open_settings,
                 unlock_folder,
@@ -11878,14 +12569,9 @@ impl ConnectedSessionState {
                         && guide.permission != "code_signing"
                         && guide.dr_stable != Some(false);
                     if should_open {
-                        let opener = runtime
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.permission_url_opener());
-                        let open_res = open_validated_settings_url_with(
-                            opener.as_ref(),
-                            &guide.settings_url,
-                        );
+                        let opener = runtime.lock().ok().and_then(|g| g.permission_url_opener());
+                        let open_res =
+                            open_validated_settings_url_with(opener.as_ref(), &guide.settings_url);
                         guide.status_note = Some(match open_res {
                             Ok(_) => {
                                 format!("Opened System Settings -> {}", guide.settings_pane)
@@ -11913,14 +12599,10 @@ impl ConnectedSessionState {
                         guard.shell_mut().clear_helper_approval_submitting();
                         for entry in entries {
                             if let Some(obj) = entry.as_object() {
-                                let svc_id =
-                                    obj.get("service_id").and_then(Value::as_str);
-                                let key = obj
-                                    .get("key")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
-                                let payload =
-                                    obj.get("payload").and_then(Value::as_object);
+                                let svc_id = obj.get("service_id").and_then(Value::as_str);
+                                let key =
+                                    obj.get("key").and_then(Value::as_str).unwrap_or_default();
+                                let payload = obj.get("payload").and_then(Value::as_object);
                                 if svc_id == Some("buddy") {
                                     self.buddy_seen = true;
                                     self.buddy_online = true;
@@ -11991,8 +12673,7 @@ impl ConnectedSessionState {
                     })
                     .unwrap_or(SessionLinkState::Disconnected);
                 if link_state == SessionLinkState::Connected {
-                    let target_pty =
-                        pty_session_id.as_deref().unwrap_or(ui_session_id.as_str());
+                    let target_pty = pty_session_id.as_deref().unwrap_or(ui_session_id.as_str());
                     match request_pty_stream_open(
                         stream,
                         &mut self.next_req_id,
@@ -12000,6 +12681,7 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         &ui_session_id,
                         target_pty,
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => self.flags.pty_bootstrap_pending = true,
                         Err(err) => {
@@ -12014,14 +12696,16 @@ impl ConnectedSessionState {
                 }
             }
             PendingMuxReq::PtySessionSetCwd { session, cwd } => {
-                if self.flags
+                if self
+                    .flags
                     .in_flight_set_cwds
                     .get(&session)
                     .is_some_and(|v| v == &cwd)
                 {
                     self.flags.in_flight_set_cwds.remove(&session);
                 }
-                if self.listed_session
+                if self
+                    .listed_session
                     .as_ref()
                     .is_some_and(|(listed_sid, _, _)| listed_sid == &session)
                 {
@@ -12033,7 +12717,7 @@ impl ConnectedSessionState {
                 self.flags.artifact_list_pending = false;
                 if result.get("session_id").and_then(Value::as_str) != Some(pty.as_str()) {
                     self.flags.artifact_list_retry_after =
-                        Some(Instant::now() + Duration::from_secs(2));
+                        Some(self.clock_now_ms.saturating_add(2_000));
                     eprintln!("Discarding artifact list with a mismatched PTY session");
                     return Ok(());
                 }
@@ -12068,8 +12752,7 @@ impl ConnectedSessionState {
                                         Some(format_tcc_paused_status(folder, reason));
                                 }
                             } else {
-                                guard.shell_mut().right_panel_mut().artifact_list_error =
-                                    None;
+                                guard.shell_mut().right_panel_mut().artifact_list_error = None;
                             }
                             guard.sync_live_artifacts();
                             guard.notify_host_wake();
@@ -12077,7 +12760,7 @@ impl ConnectedSessionState {
                     }
                     Err(err) => {
                         self.flags.artifact_list_retry_after =
-                            Some(Instant::now() + Duration::from_secs(2));
+                            Some(self.clock_now_ms.saturating_add(2_000));
                         eprintln!("Malformed artifact list: {err}");
                     }
                 }
@@ -12111,8 +12794,7 @@ impl ConnectedSessionState {
                 let mut close_buddy_sid: Option<u32> = None;
                 let mut close_print_sid: Option<u32> = None;
                 if let Ok(mut guard) = runtime.lock() {
-                    let (auth_on, speak_on, ptyd_on) =
-                        guard.apply_service_health(&result, true);
+                    let (auth_on, speak_on, ptyd_on) = guard.apply_service_health(&result, true);
                     let buddy_now_on = guard
                         .shell()
                         .monitor_wire()
@@ -12120,8 +12802,7 @@ impl ConnectedSessionState {
                         .daemons
                         .iter()
                         .any(|d| d.name == "owo-buddyd" && d.online);
-                    let print_now_on =
-                        service_entry_is_online(&result, "services", "print", false);
+                    let print_now_on = service_entry_is_online(&result, "services", "print", false);
                     let prev_auth_online = self.auth_online;
                     self.auth_online = auth_on;
                     if auth_on && !prev_auth_online {
@@ -12171,20 +12852,10 @@ impl ConnectedSessionState {
                     self.print_online = print_now_on;
                 }
                 if let Some(old_sid) = close_buddy_sid {
-                    send_stream_close(
-                        stream,
-                        self.max_frame_bytes,
-                        old_sid,
-                        "buddy_offline",
-                    );
+                    send_stream_close(stream, self.max_frame_bytes, old_sid, "buddy_offline");
                 }
                 if let Some(old_sid) = close_print_sid {
-                    send_stream_close(
-                        stream,
-                        self.max_frame_bytes,
-                        old_sid,
-                        "print_offline",
-                    );
+                    send_stream_close(stream, self.max_frame_bytes, old_sid, "print_offline");
                 }
             }
             PendingMuxReq::Workspace {
@@ -12202,9 +12873,7 @@ impl ConnectedSessionState {
                     .lock()
                     .ok()
                     .map(|g| g.tcc_gate().check_path(Path::new(&cwd)).is_allowed())
-                    .unwrap_or_else(|| {
-                        fail_closed_mux_gate_decision(Path::new(&cwd)).is_allowed()
-                    });
+                    .unwrap_or_else(|| fail_closed_mux_gate_decision(Path::new(&cwd)).is_allowed());
                 if !is_refresh
                     && tcc_allowed
                     && result.get("tcc_paused") != Some(&Value::Bool(true))
@@ -12212,7 +12881,7 @@ impl ConnectedSessionState {
                         &result,
                         Path::new(&cwd),
                         &self.workspace_auto_primed,
-                        Instant::now(),
+                        self.clock_now_ms,
                     )
                 {
                     self.workspace_auto_prime = Some((sid.clone(), cwd.clone()));
@@ -12241,10 +12910,11 @@ impl ConnectedSessionState {
                         "auth",
                         "list",
                         PendingMuxReq::AuthList,
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => {
                             self.flags.auth_pending = true;
-                            self.last_auth_at = Some(Instant::now());
+                            self.last_auth_at = Some(self.clock_now_ms);
                         }
                         Err(err) => eprintln!("owo-mux auth.list after switch failed: {err}"),
                     }
@@ -12263,10 +12933,11 @@ impl ConnectedSessionState {
                         "auth",
                         "list",
                         PendingMuxReq::AuthList,
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => {
                             self.flags.auth_pending = true;
-                            self.last_auth_at = Some(Instant::now());
+                            self.last_auth_at = Some(self.clock_now_ms);
                         }
                         Err(err) => {
                             eprintln!("owo-mux auth.list after switch_confirm failed: {err}");
@@ -12274,9 +12945,7 @@ impl ConnectedSessionState {
                     }
                 }
             }
-            PendingMuxReq::AuthLogin
-            | PendingMuxReq::AuthLogout
-            | PendingMuxReq::AuthProbe => {
+            PendingMuxReq::AuthLogin | PendingMuxReq::AuthLogout | PendingMuxReq::AuthProbe => {
                 if !self.flags.auth_pending {
                     match request_service_call_empty(
                         stream,
@@ -12286,10 +12955,11 @@ impl ConnectedSessionState {
                         "auth",
                         "list",
                         PendingMuxReq::AuthList,
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => {
                             self.flags.auth_pending = true;
-                            self.last_auth_at = Some(Instant::now());
+                            self.last_auth_at = Some(self.clock_now_ms);
                         }
                         Err(err) => {
                             eprintln!("owo-mux auth.list after auth action failed: {err}");
@@ -12314,10 +12984,9 @@ impl ConnectedSessionState {
                 }
             }
             PendingMuxReq::BuddyAsk { request_id } => {
-                let decoded = serde_json::from_value::<BuddyAskPayload>(Value::Object(
-                    result.clone(),
-                ))
-                .map_err(|err| format!("invalid buddy.ask response: {err}"));
+                let decoded =
+                    serde_json::from_value::<BuddyAskPayload>(Value::Object(result.clone()))
+                        .map_err(|err| format!("invalid buddy.ask response: {err}"));
                 if let Ok(mut guard) = runtime.lock() {
                     let now_ms = guard.clock.now_ms();
                     let ok = decoded.is_ok();
@@ -12355,8 +13024,7 @@ impl ConnectedSessionState {
                         self.pty_refresh_queued = true;
                         return Ok(());
                     }
-                    let had_live =
-                        guard.apply_live_ptyd_sessions_inner(&result, clear_if_empty);
+                    let had_live = guard.apply_live_ptyd_sessions_inner(&result, clear_if_empty);
                     let _ = guard.replay_in_flight_set_cwds(&self.flags.in_flight_set_cwds);
                     if had_live || clear_if_empty {
                         guard.set_last_ptyd_error(None);
@@ -12365,9 +13033,10 @@ impl ConnectedSessionState {
                         self.config_sync
                             .arm_workspace_baseline(guard.persisted_workspace_state());
                     }
-                    let can_attach = self.flags
+                    let can_attach = self
+                        .flags
                         .pty_retry_after
-                        .is_none_or(|t| Instant::now() >= t);
+                        .is_none_or(|t| self.clock_now_ms >= t);
                     let attach = if had_live
                         && can_attach
                         && !guard.shell().terminal().is_attached()
@@ -12392,6 +13061,7 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         &sid,
                         &sid,
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => self.flags.pty_bootstrap_pending = true,
                         Err(err) => {
@@ -12400,7 +13070,7 @@ impl ConnectedSessionState {
                                 guard.set_last_ptyd_error(Some(err.to_string()));
                             }
                             self.flags.pty_retry_after =
-                                Some(Instant::now() + Duration::from_secs(1));
+                                Some(self.clock_now_ms.saturating_add(1_000));
                         }
                     }
                 }
@@ -12410,21 +13080,19 @@ impl ConnectedSessionState {
                 let attach_res: Result<u32, (Option<u32>, String)> =
                     match recv_shm_stream_open_fd(stream.as_raw_fd(), &result) {
                         Ok((sid, fd)) => match runtime.lock() {
-                            Ok(mut guard) => guard.attach_shm_fd(&fd).map(|()| sid).map_err(
-                                |err| {
+                            Ok(mut guard) => {
+                                guard.attach_shm_fd(&fd).map(|()| sid).map_err(|err| {
                                     (
                                         Some(sid),
-                                        format!(
-                                            "attach_shm_fd(stream_id={sid}) failed: {err}"
-                                        ),
+                                        format!("attach_shm_fd(stream_id={sid}) failed: {err}"),
                                     )
-                                },
-                            ),
+                                })
+                            }
                             Err(_) => Err((
                                 Some(sid),
                                 format!(
-                                    "mux runtime lock poisoned during attach_shm_fd(stream_id={sid})"
-                                ),
+                                "mux runtime lock poisoned during attach_shm_fd(stream_id={sid})"
+                            ),
                             )),
                         },
                         Err(e) => Err(e),
@@ -12459,7 +13127,10 @@ impl ConnectedSessionState {
                         }
                         self.shm_stream_id = None;
                         let delay = self.shm_backoff.on_failure();
-                        self.flags.shm_retry_after = Some(Instant::now() + delay);
+                        self.flags.shm_retry_after =
+                            Some(self.clock_now_ms.saturating_add(
+                                u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                            ));
                         if let Ok(mut guard) = runtime.lock() {
                             guard.set_last_shm_error(Some(err_msg));
                         }
@@ -12487,16 +13158,11 @@ impl ConnectedSessionState {
                                         },
                                     ));
                                 } else {
-                                    match guard.attach_print_shm_fd(
-                                        &fd,
-                                        sid,
-                                        device_id.clone(),
-                                    ) {
+                                    match guard.attach_print_shm_fd(&fd, sid, device_id.clone()) {
                                         Ok(replaced) => {
                                             guard.notify_host_wake();
                                             if let Some(old_sid) = replaced {
-                                                close_after =
-                                                    Some((old_sid, "print_shm_replaced"));
+                                                close_after = Some((old_sid, "print_shm_replaced"));
                                             }
                                         }
                                         Err(err) => {
@@ -12505,8 +13171,7 @@ impl ConnectedSessionState {
                                             );
                                             guard.record_print_shm_failure(msg.clone());
                                             attach_err = Some(msg);
-                                            close_after =
-                                                Some((sid, "print_shm_attach_failed"));
+                                            close_after = Some((sid, "print_shm_attach_failed"));
                                         }
                                     }
                                 }
@@ -12526,9 +13191,7 @@ impl ConnectedSessionState {
                         }
                     }
                     Err((close_sid, err_msg)) => {
-                        eprintln!(
-                            "owo-mux print shm attach failed (stream_id={close_sid:?})"
-                        );
+                        eprintln!("owo-mux print shm attach failed (stream_id={close_sid:?})");
                         if let Some(sid) = close_sid {
                             send_stream_close(
                                 stream,
@@ -12538,9 +13201,7 @@ impl ConnectedSessionState {
                             );
                         }
                         if let Ok(mut guard) = runtime.lock() {
-                            if guard.shell().active_print_device_id()
-                                == Some(device_id.as_str())
-                            {
+                            if guard.shell().active_print_device_id() == Some(device_id.as_str()) {
                                 guard.record_print_shm_failure(err_msg);
                             }
                         }
@@ -12567,9 +13228,7 @@ impl ConnectedSessionState {
                                 || guard.shell().left_rail().sessions().is_empty())
                         {
                             let mut entry = result.clone();
-                            entry
-                                .entry("live".to_owned())
-                                .or_insert(Value::Bool(true));
+                            entry.entry("live".to_owned()).or_insert(Value::Bool(true));
                             let mut list_map = Map::new();
                             list_map.insert(
                                 "sessions".to_owned(),
@@ -12622,14 +13281,14 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                         &target_ui_id,
                         &sid,
+                        self.clock_now_ms,
                     ) {
                         eprintln!("owo-mux pty stream.open after create failed: {err}");
                         if let Ok(mut guard) = runtime.lock() {
                             guard.set_last_ptyd_error(Some(err.to_string()));
                         }
                         self.flags.pty_bootstrap_pending = false;
-                        self.flags.pty_retry_after =
-                            Some(Instant::now() + Duration::from_secs(1));
+                        self.flags.pty_retry_after = Some(self.clock_now_ms.saturating_add(1_000));
                     }
                 } else {
                     if let Ok(mut guard) = runtime.lock() {
@@ -12638,7 +13297,7 @@ impl ConnectedSessionState {
                         ));
                     }
                     self.flags.pty_bootstrap_pending = false;
-                    self.flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
+                    self.flags.pty_retry_after = Some(self.clock_now_ms.saturating_add(1_000));
                 }
             }
             PendingMuxReq::PtyStreamOpen {
@@ -12658,11 +13317,9 @@ impl ConnectedSessionState {
                 if transport != Some("fd") {
                     if transport == Some("shm") && stream_id.is_some() {
                         let mut drain_tag = [0u8; 4];
-                        if let Err(err) = recv_stream_fd(
-                            stream.as_raw_fd(),
-                            &mut drain_tag,
-                            StreamFdKind::Shm,
-                        ) {
+                        if let Err(err) =
+                            recv_stream_fd(stream.as_raw_fd(), &mut drain_tag, StreamFdKind::Shm)
+                        {
                             eprintln!(
                                 "owo-mux pty unexpected shm drain failed (stream_id={stream_id:?}): {err}"
                             );
@@ -12673,11 +13330,7 @@ impl ConnectedSessionState {
                     attach_err = Some(msg);
                 } else if let Some(sid) = stream_id {
                     let mut tag = [0u8; 4];
-                    match recv_stream_fd(
-                        stream.as_raw_fd(),
-                        &mut tag,
-                        StreamFdKind::Socket,
-                    ) {
+                    match recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Socket) {
                         Ok((n, fd)) => {
                             let got_tag = u32::from_be_bytes(tag);
                             if sid == 0 {
@@ -12742,21 +13395,16 @@ impl ConnectedSessionState {
                                 eprintln!(
                                     "owo-mux pty stream.open tag mismatch (stream_id={sid}, n={n}, got={got_tag})"
                                 );
-                                attach_err =
-                                    Some("pty stream.open tag mismatch".to_owned());
+                                attach_err = Some("pty stream.open tag mismatch".to_owned());
                             }
                         }
                         Err(err) => {
-                            eprintln!(
-                                "owo-mux pty recv_stream_fd(stream_id={sid}) failed: {err}"
-                            );
+                            eprintln!("owo-mux pty recv_stream_fd(stream_id={sid}) failed: {err}");
                             attach_err = Some(format!("recv_stream_fd failed: {err}"));
                         }
                     }
                 } else {
-                    eprintln!(
-                        "owo-mux pty stream.open failed: missing stream_id"
-                    );
+                    eprintln!("owo-mux pty stream.open failed: missing stream_id");
                     attach_err = Some("missing stream_id in stream.open".to_owned());
                 }
                 if attached {
@@ -12772,7 +13420,7 @@ impl ConnectedSessionState {
                             }
                         }
                     }
-                    self.pty_attached_since = Some(Instant::now());
+                    self.pty_attached_since = Some(self.clock_now_ms);
                     self.flags.pty_retry_after = None;
                 } else {
                     if let Some(err_msg) = attach_err {
@@ -12781,15 +13429,13 @@ impl ConnectedSessionState {
                         }
                     }
                     if let Some(sid) = stream_id.filter(|&id| id > 0) {
-                        send_stream_close(
-                            stream,
-                            self.max_frame_bytes,
-                            sid,
-                            "pty_attach_failed",
-                        );
+                        send_stream_close(stream, self.max_frame_bytes, sid, "pty_attach_failed");
                     }
                     let delay = self.pty_backoff.on_failure();
-                    self.flags.pty_retry_after = Some(Instant::now() + delay);
+                    self.flags.pty_retry_after = Some(
+                        self.clock_now_ms
+                            .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+                    );
                     self.pty_list_checked = false;
                     self.pty_refresh_queued = true;
                 }
@@ -12800,9 +13446,7 @@ impl ConnectedSessionState {
                 let parsed_entries: Result<Vec<CustomSessionPreset>, String> = result
                     .get("presets")
                     .ok_or_else(|| "missing ptyd preset catalog".to_owned())
-                    .and_then(|v| {
-                        serde_json::from_value(v.clone()).map_err(|e| e.to_string())
-                    });
+                    .and_then(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()));
                 match parsed_entries {
                     Ok(entries) => {
                         if !self.preset_sync.has_queued_edits() {
@@ -12811,19 +13455,14 @@ impl ConnectedSessionState {
                                 let current = guard.persisted_session_presets_state();
                                 if self.config_sync.last_presets.as_ref() == Some(&current) {
                                     let now = guard.now_ms();
-                                    guard
-                                        .shell_mut()
-                                        .set_custom_session_presets(entries, now);
+                                    guard.shell_mut().set_custom_session_presets(entries, now);
                                     if !self.preset_sync.loaded && !is_edit {
                                         if let Some(default) =
                                             self.startup_default_preset.as_deref()
                                         {
                                             guard
                                                 .shell_mut()
-                                                .set_default_session_preset(
-                                                    Some(default),
-                                                    now,
-                                                );
+                                                .set_default_session_preset(Some(default), now);
                                         }
                                     }
                                     self.config_sync.on_remote_presets_applied(
@@ -12924,8 +13563,12 @@ impl ConnectedSessionState {
         let Some(entry) = self.pending.remove(&id) else {
             return;
         };
-        let latency_us =
-            u32::try_from(entry.sent_at.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let latency_us = u32::try_from(
+            self.clock_now_ms
+                .saturating_sub(entry.sent_at_ms)
+                .saturating_mul(1_000),
+        )
+        .unwrap_or(u32::MAX);
         let err_payload = json!({ "error": error });
         let err_bytes = serde_json::to_vec(&err_payload).map_or(0, |buf| buf.len());
         if let Ok(mut guard) = runtime.lock() {
@@ -12949,7 +13592,7 @@ impl ConnectedSessionState {
         match entry.kind {
             PendingMuxReq::LogSubscribe => {
                 self.flags.log_sub_pending = false;
-                self.flags.log_sub_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                self.flags.log_sub_retry_after = Some(self.clock_now_ms.saturating_add(2_000));
             }
             PendingMuxReq::LogUnsubscribe => {
                 self.flags.log_sub_pending = false;
@@ -12958,13 +13601,13 @@ impl ConnectedSessionState {
             }
             PendingMuxReq::StreamOpenBuddyShm => {
                 self.flags.shm_pending = false;
-                let err_msg = format!(
-                    "stream.open rejected ({}): {}",
-                    error.code, error.message
-                );
+                let err_msg = format!("stream.open rejected ({}): {}", error.code, error.message);
                 eprintln!("owo-mux buddy shm attach failed: {err_msg}");
                 let delay = self.shm_backoff.on_failure();
-                self.flags.shm_retry_after = Some(Instant::now() + delay);
+                self.flags.shm_retry_after = Some(
+                    self.clock_now_ms
+                        .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+                );
                 if let Ok(mut guard) = runtime.lock() {
                     guard.set_last_shm_error(Some(err_msg));
                 }
@@ -13023,10 +13666,11 @@ impl ConnectedSessionState {
                         "auth",
                         "list",
                         PendingMuxReq::AuthList,
+                        self.clock_now_ms,
                     ) {
                         Ok(()) => {
                             self.flags.auth_pending = true;
-                            self.last_auth_at = Some(Instant::now());
+                            self.last_auth_at = Some(self.clock_now_ms);
                         }
                         Err(err) => {
                             eprintln!("owo-mux auth.list recovery dispatch failed: {err}");
@@ -13060,12 +13704,9 @@ impl ConnectedSessionState {
                 // Mux never spawns an orphan `zsh` over live `ptyd` sessions.
                 self.flags.pty_list_pending = false;
                 self.flags.pty_bootstrap_pending = false;
-                self.flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                self.flags.pty_retry_after = Some(self.clock_now_ms.saturating_add(2_000));
                 if let Ok(mut guard) = runtime.lock() {
-                    guard.set_last_ptyd_error(Some(format!(
-                        "{}: {}",
-                        error.code, error.message
-                    )));
+                    guard.set_last_ptyd_error(Some(format!("{}: {}", error.code, error.message)));
                 }
                 eprintln!(
                     "owo-mux pty session_list failed ({}): {}",
@@ -13098,7 +13739,10 @@ impl ConnectedSessionState {
                 {
                     self.flags.pty_bootstrap_pending = false;
                     let delay = self.pty_backoff.on_failure();
-                    self.flags.pty_retry_after = Some(Instant::now() + delay);
+                    self.flags.pty_retry_after = Some(
+                        self.clock_now_ms
+                            .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+                    );
                     self.pty_list_checked = false;
                     self.pty_refresh_queued = true;
                     if let Ok(mut guard) = runtime.lock() {
@@ -13121,10 +13765,14 @@ impl ConnectedSessionState {
                         &ui_session_id,
                         &pty_session_id,
                         false,
+                        self.clock_now_ms,
                     ) {
                         self.flags.pty_bootstrap_pending = false;
                         let delay = self.pty_backoff.on_failure();
-                        self.flags.pty_retry_after = Some(Instant::now() + delay);
+                        self.flags.pty_retry_after =
+                            Some(self.clock_now_ms.saturating_add(
+                                u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                            ));
                         if let Ok(mut guard) = runtime.lock() {
                             guard.set_last_ptyd_error(Some(err.to_string()));
                         }
@@ -13154,6 +13802,7 @@ impl ConnectedSessionState {
                                 is_auto_bootstrap,
                                 retry_args: None,
                             },
+                            self.clock_now_ms,
                         ) {
                             Ok(()) => {
                                 self.flags.pty_bootstrap_pending = true;
@@ -13168,19 +13817,16 @@ impl ConnectedSessionState {
                                 }
                                 self.flags.pty_bootstrap_pending = false;
                                 self.flags.pty_retry_after =
-                                    Some(Instant::now() + Duration::from_secs(2));
+                                    Some(self.clock_now_ms.saturating_add(2_000));
                                 return;
                             }
                         }
                     }
                 }
                 self.flags.pty_bootstrap_pending = false;
-                self.flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                self.flags.pty_retry_after = Some(self.clock_now_ms.saturating_add(2_000));
                 if let Ok(mut guard) = runtime.lock() {
-                    guard.set_last_ptyd_error(Some(format!(
-                        "{}: {}",
-                        error.code, error.message
-                    )));
+                    guard.set_last_ptyd_error(Some(format!("{}: {}", error.code, error.message)));
                 }
                 eprintln!(
                     "owo-mux pty '{}' failed ({}): {}",
@@ -13190,14 +13836,14 @@ impl ConnectedSessionState {
             PendingMuxReq::PtyStreamOpen { framed: false, .. } => {
                 self.flags.pty_bootstrap_pending = false;
                 let delay = self.pty_backoff.on_failure();
-                self.flags.pty_retry_after = Some(Instant::now() + delay);
+                self.flags.pty_retry_after = Some(
+                    self.clock_now_ms
+                        .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+                );
                 self.pty_list_checked = false;
                 self.pty_refresh_queued = true;
                 if let Ok(mut guard) = runtime.lock() {
-                    guard.set_last_ptyd_error(Some(format!(
-                        "{}: {}",
-                        error.code, error.message
-                    )));
+                    guard.set_last_ptyd_error(Some(format!("{}: {}", error.code, error.message)));
                 }
                 eprintln!(
                     "owo-mux pty '{}' failed ({}): {}",
@@ -13216,10 +13862,9 @@ impl ConnectedSessionState {
                         &mut self.pending,
                         self.max_frame_bytes,
                         &service_id,
+                        self.clock_now_ms,
                     ) {
-                        eprintln!(
-                            "owo-mux restart service.start({service_id}) failed: {err}"
-                        );
+                        eprintln!("owo-mux restart service.start({service_id}) failed: {err}");
                     }
                 } else {
                     eprintln!(
@@ -13294,6 +13939,7 @@ impl ConnectedSessionState {
                     "perm_list",
                     json!({ "host_id": "local" }),
                     PendingMuxReq::AuthPermList,
+                    self.clock_now_ms,
                 ) {
                     eprintln!("owo-mux fallback auth.perm_list dispatch failed: {err}");
                 }
@@ -13345,14 +13991,9 @@ impl ConnectedSessionState {
                         None,
                     );
                     if open_settings {
-                        let opener = runtime
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.permission_url_opener());
-                        let open_res = open_validated_settings_url_with(
-                            opener.as_ref(),
-                            &guide.settings_url,
-                        );
+                        let opener = runtime.lock().ok().and_then(|g| g.permission_url_opener());
+                        let open_res =
+                            open_validated_settings_url_with(opener.as_ref(), &guide.settings_url);
                         guide.status_note = Some(match open_res {
                             Ok(_) => {
                                 format!("Opened System Settings -> {}", guide.settings_pane)
@@ -13388,7 +14029,8 @@ impl ConnectedSessionState {
                 eprintln!("owo-mux pty file_push rejected: {}", error.message);
             }
             PendingMuxReq::PtySessionSetCwd { session, cwd } => {
-                if self.flags
+                if self
+                    .flags
                     .in_flight_set_cwds
                     .get(&session)
                     .is_some_and(|v| v == &cwd)
@@ -13404,7 +14046,7 @@ impl ConnectedSessionState {
                 self.flags.artifact_list_pending = false;
                 self.listed_session = None;
                 self.flags.artifact_list_retry_after =
-                    Some(Instant::now() + Duration::from_secs(2));
+                    Some(self.clock_now_ms.saturating_add(2_000));
                 eprintln!("Artifact list unavailable for {session}: {}", error.message);
                 if let Ok(mut guard) = runtime.lock() {
                     if session == guard.shell().left_rail().active_session_id()
@@ -13467,7 +14109,7 @@ impl ConnectedSessionState {
                     self.agents_loaded = true;
                 } else {
                     self.flags.agent_sync_retry_after =
-                        Some(Instant::now() + Duration::from_secs(5));
+                        Some(self.clock_now_ms.saturating_add(5_000));
                 }
                 if let Ok(mut guard) = runtime.lock() {
                     guard.reload_agent_registry_from_owo_home();
@@ -13541,12 +14183,10 @@ impl ConnectedSessionState {
         if let Some(sid) = self.shm_stream_id.take() {
             send_stream_close(stream, self.max_frame_bytes, sid, "mux_shutdown");
         }
-        let (pending_print_sids, active_print_sid) = runtime
-            .lock()
-            .ok()
-            .map_or((Vec::new(), None), |mut guard| {
+        let (pending_print_sids, active_print_sid) =
+            runtime.lock().ok().map_or((Vec::new(), None), |mut guard| {
                 (
-                    guard.take_pending_print_shm_closes(),
+                    guard.take_print_shm_closes(),
                     guard.detach_print_shm(),
                 )
             });
@@ -13576,6 +14216,7 @@ impl ConnectedSessionState {
                             &mut self.pending,
                             self.max_frame_bytes,
                             target_pty,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux shutdown session_close failed: {err}");
                         }
@@ -13588,8 +14229,11 @@ impl ConnectedSessionState {
                             &mut self.pending,
                             self.max_frame_bytes,
                             &service_id,
+                            self.clock_now_ms,
                         ) {
-                            eprintln!("owo-mux shutdown external app close '{service_id}' failed: {err}");
+                            eprintln!(
+                                "owo-mux shutdown external app close '{service_id}' failed: {err}"
+                            );
                         }
                     }
                     PtyShellAction::SendInput { session_id, data } => {
@@ -13603,6 +14247,7 @@ impl ConnectedSessionState {
                             self.max_frame_bytes,
                             target_pty,
                             &data,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux shutdown session_send failed: {err}");
                         }
@@ -13618,6 +14263,7 @@ impl ConnectedSessionState {
                             self.max_frame_bytes,
                             target_pty,
                             &title,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux shutdown session_rename failed: {err}");
                         }
@@ -13636,6 +14282,7 @@ impl ConnectedSessionState {
                             self.max_frame_bytes,
                             target_pty,
                             folder_id.as_deref(),
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux shutdown session_move failed: {err}");
                         }
@@ -13652,6 +14299,7 @@ impl ConnectedSessionState {
                             &session_id,
                             target_pty,
                             &cwd,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux shutdown session_set_cwd failed: {err}");
                         }
@@ -13669,6 +14317,7 @@ impl ConnectedSessionState {
                             &folder_id,
                             &name,
                             sort_order,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux shutdown folder_create failed: {err}");
                         }
@@ -13681,6 +14330,7 @@ impl ConnectedSessionState {
                             self.max_frame_bytes,
                             &folder_id,
                             &name,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux shutdown folder_rename failed: {err}");
                         }
@@ -13692,6 +14342,7 @@ impl ConnectedSessionState {
                             &mut self.pending,
                             self.max_frame_bytes,
                             &folder_id,
+                            self.clock_now_ms,
                         ) {
                             eprintln!("owo-mux shutdown folder_delete failed: {err}");
                         }
@@ -13706,16 +14357,19 @@ impl ConnectedSessionState {
             let presets_snapshot = guard.persisted_session_presets_state();
             let settings_snapshot = guard.persisted_settings_state();
             drop(guard);
-            let now_end = Instant::now();
-            self.config_writer.finish_and_join(&mut self.config_sync, now_end);
+            let now_end = self.clock_now_ms;
+            self.config_writer
+                .finish_and_join(&mut self.config_sync, now_end);
             for (args, is_edit) in self.preset_sync.queue.drain(..) {
                 if is_edit {
                     self.config_sync.preset_edits.push(args);
                 }
             }
-            self.config_sync.observe(display_snapshot, workspace_snapshot, now_end);
+            self.config_sync
+                .observe(display_snapshot, workspace_snapshot, now_end);
             self.config_sync.observe_presets(presets_snapshot, now_end);
-            self.config_sync.observe_settings(settings_snapshot, now_end);
+            self.config_sync
+                .observe_settings(settings_snapshot, now_end);
             if let Err(err) = self.config_sync.sync_presets(&self.socket_path, false) {
                 eprintln!("owo-mux shutdown preset sync failed: {err}");
             }
@@ -13724,7 +14378,11 @@ impl ConnectedSessionState {
     }
 }
 
-fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+fn run_owod_mux_connected_session<
+    T: MuxRenderTarget,
+    C: LiveClockCatchUp + Send + Sync + 'static,
+    B: AudioOutputBackend,
+>(
     socket_path: &Path,
     hub: ConnectedMuxHub,
     runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
@@ -13740,8 +14398,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
 
     let result: Result<ConnectedMuxExit, RenderError> = (|| {
         while !shutdown.load(Ordering::Acquire) {
-            let snap = state.drain_tick_snapshot(&runtime)?;
-            state.dispatch_outbound(&mut stream, &runtime, snap)?;
+            let (snap, effects) = state.drain_session_tick(&runtime)?;
+            state.dispatch_outbound(&mut stream, &runtime, snap, effects)?;
 
             if state.buffered_envelopes.is_empty() {
                 match wait_ready(
@@ -13876,15 +14534,15 @@ fn set_caffeine<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         value: json!(mode),
         extra: Map::new(),
     };
+    let mut guard = runtime
+        .lock()
+        .map_err(|_| (ErrorCode::InternalError, "Mux unavailable".to_owned()))?;
     write_owod_global_config(socket, "mux-caffeine", vec![entry]).map_err(|err| {
         (
             ErrorCode::InternalError,
             format!("Cannot save Caffeine. {err}. Check OwO Control and retry."),
         )
     })?;
-    let mut guard = runtime
-        .lock()
-        .map_err(|_| (ErrorCode::InternalError, "Mux unavailable".to_owned()))?;
     guard.caffeine.mode = mode;
     guard.refresh_caffeine();
     Ok(Map::from_iter([(
@@ -14035,7 +14693,8 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     format!("invalid mux.inject params: {e}"),
                 )
             })?;
-            let outcome = guard.inject(&batch).map_err(render_err_to_wire)?;
+            let outcome = crate::mux_controller::MuxController::apply_inject(&mut guard, &batch)
+                .map_err(render_err_to_wire)?;
             let mut out = Map::new();
             out.insert(
                 "dispatched_count".into(),
@@ -14086,8 +14745,8 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 .get("direction")
                 .and_then(Value::as_str)
                 .ok_or_else(invalid)?;
-            let direction = crate::terminal_vt::PromptJumpDirection::parse(dir_str)
-                .ok_or_else(invalid)?;
+            let direction =
+                crate::terminal_vt::PromptJumpDirection::parse(dir_str).ok_or_else(invalid)?;
             let shell = guard.shell_mut();
             validate_terminal_action_target(shell, args.get("session"), &invalid)?;
             let res = shell.prompt_jump(direction);
@@ -14385,7 +15044,10 @@ mod tests {
             );
         }
         assert!(
-            pixel_scene.quads.iter().any(|q| q.kind == "habitat_ambient"),
+            pixel_scene
+                .quads
+                .iter()
+                .any(|q| q.kind == "habitat_ambient"),
             "Pixel biome with show_habitat=true must render SlotCanvas ambient descriptor inside HabitatStrip"
         );
         assert!(
@@ -14397,11 +15059,7 @@ mod tests {
         );
 
         rt.notify_pack_rev(3);
-        let _ = rt.apply_config_map(
-            json!({ "display.audio": false })
-                .as_object()
-                .ok_or("obj")?,
-        )?;
+        let _ = rt.apply_config_map(json!({ "display.audio": false }).as_object().ok_or("obj")?)?;
         assert!(
             rt.is_audio_disposed(),
             "display.audio = false must dispose CoreAudio immediately even in a pixel biome"
@@ -14557,7 +15215,7 @@ mod tests {
             buddy_brain: "code".into(),
             helper_agent: "auto".into(),
         };
-        let t0 = Instant::now();
+        let t0 = 1_000_u64;
         sync.arm_display_baseline(base_display.clone());
 
         // Identical state produces zero pending writes.
@@ -14567,12 +15225,12 @@ mod tests {
         // Rapid biome edits coalesce to the latest biome value without touching unchanged keys.
         let mut d1 = base_display.clone();
         d1.biome = "space".into();
-        sync.observe(d1, None, t0 + Duration::from_millis(10));
+        sync.observe(d1, None, t0 + 10);
 
         let mut d2 = base_display;
         d2.biome = "sakura-shrine".into();
         d2.reduce_motion = true;
-        sync.observe(d2.clone(), None, t0 + Duration::from_millis(20));
+        sync.observe(d2.clone(), None, t0 + 20);
 
         assert_eq!(sync.pending_entries.len(), 2);
         assert_eq!(
@@ -14617,7 +15275,7 @@ mod tests {
     #[test]
     fn config_sync_startup_seeding_respects_missing_and_overrides(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let t0 = Instant::now();
+        let t0 = 1_000_u64;
         let pixel_display = PersistedDisplayState {
             biome: "ancient-temple".into(),
             audio: false,
@@ -14825,9 +15483,15 @@ mod tests {
         assert_eq!(parse_ctx_pct_for_profile("agy", "42% ctx"), Some(42));
         assert_eq!(parse_ctx_pct_for_profile("agy", "ctx: 42%"), Some(42));
         assert_eq!(parse_ctx_pct_for_profile("agy", "ctx 42%"), Some(42));
-        assert_eq!(parse_ctx_pct_for_profile("claude", "context: 42%"), Some(42));
+        assert_eq!(
+            parse_ctx_pct_for_profile("claude", "context: 42%"),
+            Some(42)
+        );
         assert_eq!(parse_ctx_pct_for_profile("codex", "42% context"), Some(42));
-        assert_eq!(parse_ctx_pct_for_profile("kimi", "42% of context"), Some(42));
+        assert_eq!(
+            parse_ctx_pct_for_profile("kimi", "42% of context"),
+            Some(42)
+        );
         assert_eq!(
             parse_ctx_pct_for_profile("grok", "context window: 42%"),
             Some(42)
@@ -14849,10 +15513,7 @@ mod tests {
         );
 
         // Token ratios & ANSI stripping (require explicit ctx/context/token marker).
-        assert_eq!(
-            parse_ctx_pct_for_profile("agy", "ctx 120k/200k"),
-            Some(60)
-        );
+        assert_eq!(parse_ctx_pct_for_profile("agy", "ctx 120k/200k"), Some(60));
         assert_eq!(parse_ctx_pct_for_profile("agy", "120k/200k"), None);
         assert_eq!(
             parse_ctx_pct_for_profile("claude", "84.5k / 200k tokens"),
@@ -14862,10 +15523,7 @@ mod tests {
             parse_ctx_pct_for_profile("codex", "120,000/200,000 tokens"),
             Some(60)
         );
-        assert_eq!(
-            parse_ctx_pct_for_profile("agy", "45k/1M tokens"),
-            Some(5)
-        );
+        assert_eq!(parse_ctx_pct_for_profile("agy", "45k/1M tokens"), Some(5));
         assert_eq!(parse_ctx_pct_for_profile("agy", "120k/0k tokens"), None);
         assert_eq!(
             parse_ctx_pct_for_profile("agy", "\x1b[32mContext:\x1b[0m 42%"),
@@ -14876,7 +15534,10 @@ mod tests {
         assert_eq!(parse_ctx_pct_for_profile("shell", "ctx: 42%"), None);
         assert_eq!(parse_ctx_pct_for_profile("shell", "CPU 45% RAM 60%"), None);
         assert_eq!(parse_ctx_pct_for_profile("agy", "battery 42% left"), None);
-        assert_eq!(parse_ctx_pct_for_profile("shell", "test result: ok. 10/10"), None);
+        assert_eq!(
+            parse_ctx_pct_for_profile("shell", "test result: ok. 10/10"),
+            None
+        );
 
         // Activity signal detection.
         assert_eq!(
@@ -14898,15 +15559,15 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let bridge = WiredHabitatSlotBridge::new();
         let payload = json!({ "active_buddy_id": "pincer", "pack_rev": 2 });
-        let updated = bridge
-            .update_from_ambient_payload(payload.as_object().ok_or("payload obj")?)?;
+        let updated =
+            bridge.update_from_ambient_payload(payload.as_object().ok_or("payload obj")?)?;
         assert_eq!(updated, Some(2));
         assert_eq!(bridge.active_buddy_id(), "pincer");
         assert_eq!(bridge.pack_rev(), 2);
 
         let fallback = json!({ "buddy_id": "moth", "pack_rev": 3 });
-        let updated2 = bridge
-            .update_from_ambient_payload(fallback.as_object().ok_or("fallback obj")?)?;
+        let updated2 =
+            bridge.update_from_ambient_payload(fallback.as_object().ok_or("fallback obj")?)?;
         assert_eq!(updated2, Some(3));
         assert_eq!(bridge.active_buddy_id(), "moth");
         Ok(())
@@ -14927,7 +15588,14 @@ mod tests {
         let mut wire = Vec::new();
         let mut next_req_id = 1u64;
         let mut pending = HashMap::new();
-        request_buddy_shell_action(&mut wire, &mut next_req_id, &mut pending, 65_536, &action)?;
+        request_buddy_shell_action(
+            &mut wire,
+            &mut next_req_id,
+            &mut pending,
+            65_536,
+            &action,
+            1_000,
+        )?;
         let mut cursor = io::Cursor::new(wire);
         let frame = owo_ctl::read_frame(&mut cursor, 65_536)?;
         let (method, params) = match frame {
@@ -14962,15 +15630,21 @@ mod tests {
         assert!(!rt.shell().buddy_roaming());
 
         let mut sync = ConfigSyncState::new();
-        let t0 = Instant::now();
+        let t0 = 1_000_u64;
         let base = rt.persisted_display_state();
         sync.arm_display_baseline(base.clone());
         let mut updated = base;
         updated.mux_buddy_gear = true;
         updated.buddy_roaming = true;
-        sync.observe(updated, None, t0 + Duration::from_millis(10));
-        assert_eq!(sync.pending_entries.get("mux.buddy_gear"), Some(&json!(true)));
-        assert_eq!(sync.pending_entries.get("buddy.roaming"), Some(&json!(true)));
+        sync.observe(updated, None, t0 + 10);
+        assert_eq!(
+            sync.pending_entries.get("mux.buddy_gear"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            sync.pending_entries.get("buddy.roaming"),
+            Some(&json!(true))
+        );
 
         // apply_state_delta projects buddy.ambient.prop_states into left_rail habitat prop state.
         let ambient = json!({
@@ -14989,10 +15663,7 @@ mod tests {
         rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient.as_object());
         assert_eq!(rt.bridge().active_buddy_id(), "pincer");
         assert!(rt.shell().left_rail().habitat().left_prop.active);
-        assert_eq!(
-            rt.shell().left_rail().habitat().left_prop.state,
-            "flaring"
-        );
+        assert_eq!(rt.shell().left_rail().habitat().left_prop.state, "flaring");
         Ok(())
     }
 
@@ -15063,8 +15734,8 @@ mod tests {
     }
 
     #[test]
-    fn ticket_151_independent_buddy_enabled_and_audio_pack_playback()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn ticket_151_independent_buddy_enabled_and_audio_pack_playback(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp_home = std::env::temp_dir().join(format!(
             "owo_mux_ticket_151_{}_{}",
             std::process::id(),
@@ -15072,8 +15743,8 @@ mod tests {
         ));
         let audio_dst = tmp_home.join("buddy/global/audio/starter-temple");
         std::fs::create_dir_all(&audio_dst)?;
-        let starter_audio = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/packs/audio/starter-temple");
+        let starter_audio =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/audio/starter-temple");
         for fname in ["audio.json", "ping.wav", "hum.ogg", "tones.json"] {
             std::fs::copy(starter_audio.join(fname), audio_dst.join(fname))?;
         }
@@ -15159,7 +15830,10 @@ mod tests {
             .quads
             .iter()
             .any(|q| q.id == "habitat_stage" && q.kind == "status_strip"));
-        assert!(!paused_scene.quads.iter().any(|q| q.id == "habitat_buddy_shadow"));
+        assert!(!paused_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "habitat_buddy_shadow"));
         assert!(!paused_scene.quads.iter().any(|q| q.id == "habitat_bubble"));
         assert!(!paused_scene
             .sprites
@@ -15177,7 +15851,10 @@ mod tests {
         assert!(rt.habitat_active());
         assert_eq!(rt.chrome_style(), ChromeStyle::Pixel);
         let (resumed_scene, resumed_hits) = rt.shell_mut().build_scene(1440, 900, 1.0, 3_000)?;
-        assert!(resumed_scene.quads.iter().any(|q| q.id == "habitat_buddy_shadow"));
+        assert!(resumed_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "habitat_buddy_shadow"));
         assert!(resumed_scene.quads.iter().any(|q| q.id == "habitat_bubble"));
         let paused_stage = paused_hits
             .iter()
@@ -15188,8 +15865,18 @@ mod tests {
             .find(|r| r.id == "habitat_stage")
             .ok_or("resumed habitat_stage rect")?;
         assert_eq!(
-            (paused_stage.x, paused_stage.y, paused_stage.width, paused_stage.height),
-            (resumed_stage.x, resumed_stage.y, resumed_stage.width, resumed_stage.height),
+            (
+                paused_stage.x,
+                paused_stage.y,
+                paused_stage.width,
+                paused_stage.height
+            ),
+            (
+                resumed_stage.x,
+                resumed_stage.y,
+                resumed_stage.width,
+                resumed_stage.height
+            ),
             "workspace status strip and habitat diorama must share exact 92px geometry"
         );
 
@@ -15339,7 +16026,8 @@ mod tests {
     }
 
     #[test]
-    fn session_preset_mux_refresh_recovers_after_invalid_edit() -> Result<(), Box<dyn std::error::Error>> {
+    fn session_preset_mux_refresh_recovers_after_invalid_edit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
         use owod::hub::{HubConfig, HubServer, MicrokernelHub};
         let root = std::env::temp_dir().join(format!("p250-{}", std::process::id()));
@@ -15352,23 +16040,32 @@ mod tests {
         let mut client = connect_config_client(&socket, "preset-upgrade")?;
         let preset = json!({"id":"legacy","name":"Legacy","command":"/bin/sh"});
         let mut params = Map::new();
-        params.insert("entries".into(), json!([{"key":"mux.session_presets","value":[preset]}]));
+        params.insert(
+            "entries".into(),
+            json!([{"key":"mux.session_presets","value":[preset]}]),
+        );
         client.call("config.set", params)?;
-        let mut daemon = PtydDaemon::start(socket.clone(), PtydService::open(PtydConfig::in_dir(&data))?)?;
+        let mut daemon = PtydDaemon::start(
+            socket.clone(),
+            PtydService::open(PtydConfig::in_dir(&data))?,
+        )?;
         let start = Instant::now();
         while !daemon.is_connected() && start.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(daemon.is_connected(), "{:?}", daemon.last_error());
         let mut sync = ConfigSyncState::new();
-        let imported = sync.sync_presets(&socket, true)?.ok_or("missing imported catalog")?;
+        let imported = sync
+            .sync_presets(&socket, true)?
+            .ok_or("missing imported catalog")?;
         assert_eq!(imported[0].id, "legacy");
         let path = data.join("session-presets.json");
         std::fs::write(&path, b"not valid json")?;
         assert!(sync.sync_presets(&socket, true).is_err());
         std::fs::write(&path, b"[]")?;
         assert_eq!(sync.sync_presets(&socket, true)?, Some(Vec::new()));
-        sync.preset_edits.push(json!({"op":"upsert","preset":preset}));
+        sync.preset_edits
+            .push(json!({"op":"upsert","preset":preset}));
         assert_eq!(sync.sync_presets(&socket, false)?, Some(imported));
         daemon.stop();
         drop(server);
@@ -15418,7 +16115,10 @@ mod tests {
             "mux.default_session_preset": "agy-matt-pocock"
         });
         let _ = rt.apply_config_map(cfg.as_object().ok_or("cfg obj")?)?;
-        assert_eq!(rt.shell().custom_session_presets(), std::slice::from_ref(&preset));
+        assert_eq!(
+            rt.shell().custom_session_presets(),
+            std::slice::from_ref(&preset)
+        );
         assert_eq!(rt.shell().default_session_preset(), Some("agy-matt-pocock"));
         assert_eq!(
             rt.shell().settings().default_session_preset(),
@@ -15427,7 +16127,7 @@ mod tests {
 
         // 2. ConfigSyncState baseline & diff emission for preset updates.
         let mut sync = ConfigSyncState::new();
-        let t0 = Instant::now();
+        let t0 = 1_000_u64;
         sync.arm_presets_baseline(rt.persisted_session_presets_state());
         sync.observe_presets(rt.persisted_session_presets_state(), t0);
         assert!(sync.pending_entries.is_empty());
@@ -15442,15 +16142,14 @@ mod tests {
         second.workspace_mode = crate::session_presets::SessionWorkspaceMode::Current;
         rt.shell_mut()
             .upsert_custom_session_preset(second, false, 1_770_000_000_100)?;
-        sync.observe_presets(
-            rt.persisted_session_presets_state(),
-            t0 + Duration::from_millis(20),
-        );
+        sync.observe_presets(rt.persisted_session_presets_state(), t0 + 20);
         assert!(!sync.pending_entries.contains_key("mux.session_presets"));
         assert_eq!(sync.preset_edits.len(), 1);
         assert_eq!(sync.preset_edits[0]["op"], "upsert");
         assert_eq!(sync.preset_edits[0]["preset"]["id"], "claude-review");
-        assert!(!sync.pending_entries.contains_key("mux.default_session_preset"));
+        assert!(!sync
+            .pending_entries
+            .contains_key("mux.default_session_preset"));
 
         // 3. Single-tap Cmd+N fires the default custom preset with NewFolder + setup + agy args.
         let _ = rt.shell_mut().take_pty_actions();
@@ -15469,9 +16168,11 @@ mod tests {
         assert!(rt.shell_mut().poll_pending_chords(now_ms));
 
         let actions = rt.shell_mut().take_pty_actions();
-        assert!(matches!(actions.as_slice(), [PtyShellAction::CreateSession {
+        assert!(
+            matches!(actions.as_slice(), [PtyShellAction::CreateSession {
             preset_id: Some(id), title, agent: Some(agent), program: None, args, ..
-        }] if id == "agy-matt-pocock" && title == "Agy + Matt Pocock Skills" && agent == "agy" && args.is_empty()));
+        }] if id == "agy-matt-pocock" && title == "Agy + Matt Pocock Skills" && agent == "agy" && args.is_empty())
+        );
         assert_eq!(std::fs::read_dir(&parent_dir)?.count(), 0);
 
         let _ = std::fs::remove_dir_all(&parent_dir);
@@ -15511,7 +16212,8 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("owo-308-unit-{}-{nanos}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("owo-308-unit-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&root)?;
         let sock = root.join("owod.sock");
         let mut server = HubServer::bind(&sock, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
@@ -15554,7 +16256,10 @@ mod tests {
                 !guard.is_session_control_connected(),
                 "SessionControl must transition to Offline when hub loop ends"
             );
-            assert_eq!(guard.hub_connection_state(), HubConnectionState::Reconnecting);
+            assert_eq!(
+                guard.hub_connection_state(),
+                HubConnectionState::Reconnecting
+            );
             assert_eq!(guard.hub_status_message(), Some(RECONNECTING_TO_OWO_MSG));
             let st = guard.status();
             assert_eq!(st.get("hub_connected"), Some(&Value::Bool(false)));
@@ -15575,9 +16280,9 @@ mod tests {
 
     #[test]
     fn ticket_308_pending_rpc_timeout_sweep_unwedges_flags_and_surfaces_shm_error() {
-        let now = Instant::now();
-        let stale = now - Duration::from_secs(20);
-        let fresh = now - Duration::from_secs(1);
+        let now = 21_000_u64;
+        let stale = now - 20_000;
+        let fresh = now - 1_000;
         let mut pending = HashMap::new();
         for (id, kind, method, sent_at) in [
             (1, PendingMuxReq::LogSubscribe, "log.subscribe", stale),
@@ -15592,7 +16297,12 @@ mod tests {
                 stale,
             ),
             (9, PendingMuxReq::AuthList, "service.call", stale),
-            (11, PendingMuxReq::BuddyAsk { request_id: 42 }, "service.call", stale),
+            (
+                11,
+                PendingMuxReq::BuddyAsk { request_id: 42 },
+                "service.call",
+                stale,
+            ),
             (13, PendingMuxReq::SpeakDictationList, "service.call", fresh),
         ] {
             pending.insert(
@@ -15601,7 +16311,7 @@ mod tests {
                     kind,
                     method: method.into(),
                     dst: "owod".into(),
-                    sent_at,
+                    sent_at_ms: sent_at,
                     req_bytes: 16,
                 },
             );
@@ -15623,7 +16333,7 @@ mod tests {
             &mut flags,
             &mut shm_backoff,
             now,
-            PENDING_RPC_TIMEOUT,
+            PENDING_RPC_TIMEOUT_MS,
         );
         assert_eq!(sweep.preset_sync, None);
 
@@ -15726,7 +16436,8 @@ mod tests {
         let mut buddy_online = true;
         let mut backoff = ReconnectMachine::new(BackoffConfig::default(), 99);
         let delay = backoff.on_failure();
-        let mut retry_after = Some(Instant::now() + delay);
+        let mut retry_after =
+            Some(1_000_u64.saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)));
         assert_eq!(backoff.attempt(), 1);
 
         // Steady-state `buddy` state.delta while already online must preserve exponential backoff.
@@ -15818,7 +16529,7 @@ mod tests {
         let _ = rt.build_scene(1440, 900, 1.0)?;
         assert!(
             rt.poll_live_data(),
-            "interleaved build_scene must NOT clear attach/replay pending_terminal_dirty"
+            "interleaved build_scene must NOT clear attach/replay terminal_dirty"
         );
 
         // 4. Error-after-background-drain: background poll drains bytes, then peer closes and
@@ -15830,7 +16541,10 @@ mod tests {
         let _ = rt.poll_live_data();
         // Queue a DSR reply via feed_bytes and shut down the local write half so drain_readable
         // returns WouldBlock while flush_outbound errors on BrokenPipe.
-        rt.shell_mut().terminal_mut().screen_mut().feed_bytes(b"\x1b[6n");
+        rt.shell_mut()
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(b"\x1b[6n");
         let client_fd = rt
             .shell()
             .terminal()
@@ -15842,7 +16556,7 @@ mod tests {
         assert!(rt.poll_active_terminal().is_err());
         assert!(
             rt.poll_live_data(),
-            "error in poll_active_terminal after background drain must preserve pending_terminal_dirty"
+            "error in poll_active_terminal after background drain must preserve terminal_dirty"
         );
         Ok(())
     }
@@ -15879,21 +16593,36 @@ mod tests {
             "stale": false
         }))?;
 
-        let now = Instant::now();
+        let now = 1_000_u64;
         let mut primed = HashMap::new();
-        assert!(should_auto_prime_workspace(&unprimed, &git_repo, &primed, now));
-        assert!(!should_auto_prime_workspace(&unprimed, &non_git, &primed, now));
-        assert!(!should_auto_prime_workspace(&refreshing, &git_repo, &primed, now));
-        assert!(!should_auto_prime_workspace(&failed, &git_repo, &primed, now));
-        assert!(!should_auto_prime_workspace(&fresh, &git_repo, &primed, now));
+        assert!(should_auto_prime_workspace(
+            &unprimed, &git_repo, &primed, now
+        ));
+        assert!(!should_auto_prime_workspace(
+            &unprimed, &non_git, &primed, now
+        ));
+        assert!(!should_auto_prime_workspace(
+            &refreshing,
+            &git_repo,
+            &primed,
+            now
+        ));
+        assert!(!should_auto_prime_workspace(
+            &failed, &git_repo, &primed, now
+        ));
+        assert!(!should_auto_prime_workspace(
+            &fresh, &git_repo, &primed, now
+        ));
 
         primed.insert(canonical_workspace_key(&git_repo), now);
-        assert!(!should_auto_prime_workspace(&unprimed, &git_repo, &primed, now));
+        assert!(!should_auto_prime_workspace(
+            &unprimed, &git_repo, &primed, now
+        ));
         assert!(should_auto_prime_workspace(
             &unprimed,
             &git_repo,
             &primed,
-            now + WORKSPACE_AUTO_PRIME_COOLDOWN
+            now + 60_000
         ));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -15939,7 +16668,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_skin_from_shell_dirty_guard_skips_redundant_rebuilds() -> Result<(), Box<dyn std::error::Error>> {
+    fn sync_skin_from_shell_dirty_guard_skips_redundant_rebuilds(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut rt = MuxRuntime::new_demo(
             ManualClock::new(5_000),
             crate::raster::SceneRasterTarget::new()?,
@@ -15997,10 +16727,10 @@ mod tests {
     #[test]
     fn coalesce_next_session_intent_merges_superseded_selects_and_keeps_relative_order() {
         use crate::shell::SessionIntent;
-        let t0 = Instant::now();
-        let t1 = t0 + Duration::from_millis(5);
-        let t2 = t0 + Duration::from_millis(10);
-        let t3 = t0 + Duration::from_millis(15);
+        let t0 = 1_000u64;
+        let t1 = 1_005u64;
+        let t2 = 1_010u64;
+        let t3 = 1_015u64;
         let mut q = VecDeque::from([
             (t0, SessionIntent::Select("a".into())),
             (t1, SessionIntent::Select("b".into())),
@@ -16011,7 +16741,9 @@ mod tests {
         ]);
 
         let first = coalesce_next_session_intent(&mut q);
-        assert!(matches!(first, Some((ts, SessionIntent::Select(ref id))) if ts == t2 && id == "c"));
+        assert!(
+            matches!(first, Some((ts, SessionIntent::Select(ref id))) if ts == t2 && id == "c")
+        );
         assert!(matches!(
             coalesce_next_session_intent(&mut q),
             Some((_, SessionIntent::Next))
@@ -16049,7 +16781,9 @@ mod tests {
         assert!(is_reconnectable_io_error(&pipe));
         assert!(!is_reconnectable_io_error(&timed_out));
         assert!(!is_reconnectable_io_error(&would_block));
-        assert!(!is_reconnectable_io_error(&CtlError::Timeout("expired".into())));
+        assert!(!is_reconnectable_io_error(&CtlError::Timeout(
+            "expired".into()
+        )));
         assert!(!is_reconnectable_io_error(&CtlError::Remote(
             owo_ctl::ErrorObject::new(ErrorCode::Timeout, "remote timeout")
         )));
@@ -16065,7 +16799,7 @@ mod tests {
     #[test]
     fn config_sync_holds_default_preset_and_skips_remote_superseded_on_async_err() {
         let mut sync = ConfigSyncState::new();
-        let t0 = Instant::now();
+        let t0 = 1_000_u64;
         let base_display = PersistedDisplayState {
             biome: DEFAULT_BIOME.into(),
             audio: false,
@@ -16109,7 +16843,7 @@ mod tests {
             t0,
         );
 
-        let t_due = t0 + CONFIG_WRITE_DEBOUNCE;
+        let t_due = t0 + 120;
         // While preset edit is in flight, mux.default_session_preset stays held back.
         let batch = sync.take_due_entries(t_due, true);
         assert_eq!(batch, Some(vec![("display.audio".to_owned(), json!(true))]));
@@ -16138,7 +16872,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_replay_bytes_on_session_switch_extracts_layer_a_ctx_immediately(
+    fn replay_bytes_on_session_switch_extracts_layer_a_ctx_immediately(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let clock = ManualClock::new(10_000);
         let mut rt = MuxRuntime::new_live(
@@ -16163,7 +16897,7 @@ mod tests {
             b"ctx: 68%\r\n".to_vec(),
         )?;
         // Replay is deferred until switching to s2.
-        assert!(rt.pending_replay_bytes.contains_key(&s2));
+        assert!(rt.replay_bytes.contains_key(&s2));
 
         let _ = rt.inject(&InjectBatchParams {
             surface: Some("mux".into()),
@@ -16180,7 +16914,7 @@ mod tests {
         assert_eq!(
             rt.shell().telemetry().ctx_pct,
             Some(68),
-            "switching to session with pending_replay_bytes must extract Layer A ctx_pct immediately"
+            "switching to session with replay_bytes must extract Layer A ctx_pct immediately"
         );
         Ok(())
     }
@@ -16496,7 +17230,8 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("owo-453-mux-cwd-{}-{nanos}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("owo-453-mux-cwd-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let fake_home = root.join("home");
         let repo_a = root.join("repo-alpha");
@@ -16589,7 +17324,10 @@ mod tests {
         });
         assert!(rt.apply_live_ptyd_sessions(ptyd_list.as_object().ok_or("obj")?));
         assert_eq!(rt.shell().active_session_cwd(), fake_home.as_path());
-        assert_eq!(rt.shell().session_cwd("sess-disc"), Some(fake_home.as_path()));
+        assert_eq!(
+            rt.shell().session_cwd("sess-disc"),
+            Some(fake_home.as_path())
+        );
         assert_eq!(
             rt.shell().session_cwd("sess-uri"),
             Some(Path::new("local:scratch")),
@@ -16612,7 +17350,10 @@ mod tests {
             quota: None,
             live_cwd: Some(repo_a.clone()),
         });
-        assert_eq!(rt.shell().session_cwd("sess-uri"), Some(Path::new("local:scratch")));
+        assert_eq!(
+            rt.shell().session_cwd("sess-uri"),
+            Some(Path::new("local:scratch"))
+        );
         assert!(!rt
             .shell()
             .session_ledger()
@@ -16682,7 +17423,10 @@ mod tests {
             updated_unix_ms: 25_100,
         });
         assert_eq!(rt.shell().right_panel().tickets.len(), 1);
-        assert_eq!(rt.shell().right_panel().tickets[0].title, "Alpha live ticket");
+        assert_eq!(
+            rt.shell().right_panel().tickets[0].title,
+            "Alpha live ticket"
+        );
 
         // 3. Switching active session from sess-a (repo_a) to sess-b (repo_b) updates Active
         //    Tickets cleanly to repo_b's tickets, and switching back restores repo_a's tickets.
@@ -16699,7 +17443,10 @@ mod tests {
             updated_unix_ms: 25_200,
         });
         assert_eq!(rt.shell().right_panel().tickets.len(), 1);
-        assert_eq!(rt.shell().right_panel().tickets[0].title, "Beta live ticket");
+        assert_eq!(
+            rt.shell().right_panel().tickets[0].title,
+            "Beta live ticket"
+        );
 
         // 4. `cd /` -> switch -> `cd repo_a` recovers cleanly without claiming `LocalOsc7`.
         if let Ok(mut g) = pid_a_dir.lock() {
@@ -16733,16 +17480,19 @@ mod tests {
             refresh: refresh_a_again,
             updated_unix_ms: 25_300,
         });
-        assert_eq!(rt.shell().right_panel().tickets[0].title, "Alpha live ticket");
+        assert_eq!(
+            rt.shell().right_panel().tickets[0].title,
+            "Alpha live ticket"
+        );
 
         // 5. Real OSC 7 byte stream through `poll_active_terminal` claims `LocalOsc7`,
         //    takes precedence over `probe_process_cwd`, wins `drain_pty_actions` conflict,
         //    and preserves OSC 7 `cd /` across `sync_active_session_scope`.
         let (mut pty_write, mux_read) = std::os::unix::net::UnixStream::pair()?;
         rt.shell_mut().attach_active_pty_stream(mux_read)?;
-        rt.pending_probed_set_cwds
+        rt.probed_set_cwds
             .insert("sess-a".to_owned(), repo_a.to_string_lossy().into_owned());
-        rt.pending_probed_set_cwds
+        rt.probed_set_cwds
             .insert("sess-b".to_owned(), repo_b.to_string_lossy().into_owned());
         let osc7_bytes = format!("\x1b]7;file://localhost{}\x07", osc7_repo.display());
         std::io::Write::write_all(&mut pty_write, osc7_bytes.as_bytes())?;
@@ -16844,7 +17594,8 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("owo-453-baseline-{}-{nanos}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("owo-453-baseline-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir_home = root.join("home");
         let dir_explicit = root.join("explicit-repo");
@@ -16961,14 +17712,16 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("owo-455-print-{}-{nanos}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("owo-455-print-{}-{nanos}", std::process::id()));
         let hub_dir = root.join("hub");
         let ptyd_dir = root.join("ptyd");
         std::fs::create_dir_all(&hub_dir)?;
         std::fs::create_dir_all(&ptyd_dir)?;
         let socket = root.join("owod.sock");
 
-        let mut server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+        let mut server =
+            HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
         let mut ptyd = PtydDaemon::start(
             socket.clone(),
             PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
@@ -16977,7 +17730,11 @@ mod tests {
         while !ptyd.is_connected() && start.elapsed() < Duration::from_secs(3) {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(ptyd.is_connected(), "ptyd failed to connect: {:?}", ptyd.last_error());
+        assert!(
+            ptyd.is_connected(),
+            "ptyd failed to connect: {:?}",
+            ptyd.last_error()
+        );
 
         let mut runtime = MuxRuntime::new_live(
             ManualClock::new(1_000),
@@ -16986,10 +17743,11 @@ mod tests {
             Some(root.clone()),
         )?
         .with_owo_home(root.clone());
-        runtime
-            .shell_mut()
-            .left_rail_mut()
-            .upsert_print_session("print:x1c-lab", "X1C Lab", "printing");
+        runtime.shell_mut().left_rail_mut().upsert_print_session(
+            "print:x1c-lab",
+            "X1C Lab",
+            "printing",
+        );
         assert!(runtime.shell_mut().select_session("print:x1c-lab"));
         assert!(runtime.shell().is_active_session_print());
 
@@ -17026,19 +17784,19 @@ mod tests {
             // bridge processed live ptyd ticks while active_is_print && !bootstrapped_initial_pty.
             {
                 let mut guard = shared.lock().map_err(|_| "runtime lock")?;
-                guard.pending_ptyd_refresh = true;
+                guard.ptyd_refresh = true;
             }
             let tick_deadline = Instant::now() + Duration::from_secs(3);
             let mut consumed_refresh = false;
             while Instant::now() < tick_deadline {
-                if shared.lock().is_ok_and(|g| !g.pending_ptyd_refresh) {
+                if shared.lock().is_ok_and(|g| !g.ptyd_refresh) {
                     consumed_refresh = true;
                     break;
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             if !consumed_refresh {
-                return Err("bridge never consumed initial pending_ptyd_refresh".into());
+                return Err("bridge never consumed initial ptyd_refresh".into());
             }
             thread::sleep(Duration::from_millis(150));
 
@@ -17091,7 +17849,7 @@ mod tests {
 
             {
                 let mut guard = shared.lock().map_err(|_| "runtime lock")?;
-                guard.pending_ptyd_refresh = true;
+                guard.ptyd_refresh = true;
             }
 
             let refresh_deadline = Instant::now() + Duration::from_secs(3);
@@ -17299,12 +18057,7 @@ mod tests {
 
         // Retargeting `print.status` from `h2c-desk` to `x1c-lab` removes orphaned `h2c-desk`,
         // and removing `print.status` does NOT delete `x1c-lab` while `print.x1c-lab` still owns it.
-        runtime.apply_state_delta(
-            Some("print"),
-            "print.status",
-            false,
-            x1c_update.as_object(),
-        );
+        runtime.apply_state_delta(Some("print"), "print.status", false, x1c_update.as_object());
         assert!(
             !runtime.shell().print_views.contains_key("h2c-desk"),
             "retargeting print.status away from h2c-desk must remove the orphaned printer"
@@ -17439,14 +18192,12 @@ mod tests {
         //    component lets Cmd+P start `print` (`LaunchPlugin(print, None)` -> `service.start`).
         runtime.apply_state_delta(Some("print"), "print", true, None);
         assert!(runtime.shell().print_views.is_empty());
-        assert!(
-            !runtime
-                .shell()
-                .left_rail()
-                .sessions()
-                .iter()
-                .any(|s| s.kind == crate::left_rail::SessionKind::Print)
-        );
+        assert!(!runtime
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.kind == crate::left_rail::SessionKind::Print));
         let comp_list = json!({
             "components": [{
                 "service_id": "print",
@@ -17493,7 +18244,12 @@ mod tests {
         Ok(())
     }
 
-    fn encode_test_owor_frame(width: u32, height: u32, timestamp_ms: u64, fill: [u8; 4]) -> Vec<u8> {
+    fn encode_test_owor_frame(
+        width: u32,
+        height: u32,
+        timestamp_ms: u64,
+        fill: [u8; 4],
+    ) -> Vec<u8> {
         let pixel_count = (width as usize).saturating_mul(height as usize);
         let mut buf = Vec::with_capacity(
             crate::print_view::OWOR_HEADER_BYTES + pixel_count.saturating_mul(4),
@@ -17559,7 +18315,12 @@ mod tests {
             "state": "printing",
             "progress_pct": 50
         });
-        runtime.apply_state_delta(Some("print"), "print.x1c-lab", false, x1c_payload.as_object());
+        runtime.apply_state_delta(
+            Some("print"),
+            "print.x1c-lab",
+            false,
+            x1c_payload.as_object(),
+        );
         assert!(runtime.shell_mut().select_session("print:x1c-lab"));
 
         // 1. Attach SHM FD and immediately drop OwnedFd; valid OWOR frame renders SceneSprite.
@@ -17618,11 +18379,14 @@ mod tests {
         assert!(runtime.print_shm_retry_after().is_some());
         assert!(runtime.last_print_shm_error.is_some());
         assert_eq!(
-            runtime.take_pending_print_shm_closes(),
+            runtime.take_print_shm_closes(),
             vec![(42, "malformed_owor_frame")]
         );
         let (scene_offline, _) = runtime.build_scene(1200, 800, 1.0)?;
-        assert!(!scene_offline.sprites.iter().any(|s| s.id == "print_camera_frame"));
+        assert!(!scene_offline
+            .sprites
+            .iter()
+            .any(|s| s.id == "print_camera_frame"));
         assert!(scene_offline
             .texts
             .iter()
@@ -17636,7 +18400,7 @@ mod tests {
         assert!(!runtime.is_print_shm_attached());
         assert_eq!(runtime.print_shm_backoff.attempt(), 2);
         assert_eq!(
-            runtime.take_pending_print_shm_closes(),
+            runtime.take_print_shm_closes(),
             vec![(43, "malformed_owor_frame")]
         );
 
@@ -17653,7 +18417,10 @@ mod tests {
         // 3. 35 repeated attach/detach cycles (> 32-stream quota) leak zero FDs.
         for cycle in 1..=35u32 {
             let (_w, cfd) = owo_ctl::ShmRegion::create_unlinked(&root, 4_096)?;
-            assert_eq!(runtime.attach_print_shm_fd(&cfd, 100 + cycle, "x1c-lab")?, None);
+            assert_eq!(
+                runtime.attach_print_shm_fd(&cfd, 100 + cycle, "x1c-lab")?,
+                None
+            );
             drop(cfd);
             assert_eq!(runtime.detach_print_shm(), Some(100 + cycle));
         }
@@ -17680,10 +18447,12 @@ mod tests {
                 },
             },
             &mut pending_flag,
+            1_000,
         )?;
         assert!(pending_flag);
         let mut cursor = io::Cursor::new(wire_buf);
-        let Envelope::Req { method, params, .. } = owo_ctl::read_frame(&mut cursor, MAX_FRAME_BYTES)?
+        let Envelope::Req { method, params, .. } =
+            owo_ctl::read_frame(&mut cursor, MAX_FRAME_BYTES)?
         else {
             return Err("expected Req frame".into());
         };
@@ -17725,7 +18494,7 @@ mod tests {
         assert_eq!(err9.0, Some(9));
 
         // 5. Sweep timeout for PendingMuxReq::StreamOpenPrintShm unwedges print_shm_pending.
-        let now = Instant::now();
+        let now = 21_000_u64;
         let mut timeout_pending = HashMap::new();
         timeout_pending.insert(
             77,
@@ -17735,7 +18504,7 @@ mod tests {
                 },
                 method: "stream.open".into(),
                 dst: "print".into(),
-                sent_at: now - Duration::from_secs(20),
+                sent_at_ms: now.saturating_sub(20_000),
                 req_bytes: 64,
             },
         );
@@ -17749,7 +18518,7 @@ mod tests {
             &mut flags,
             &mut buddy_backoff,
             now,
-            PENDING_RPC_TIMEOUT,
+            PENDING_RPC_TIMEOUT_MS,
         );
         assert!(!flags.print_shm_pending);
         assert_eq!(
@@ -17762,9 +18531,9 @@ mod tests {
     #[test]
     fn ticket_458_live_owod_print_camera_shm_attach_switch_malformed_and_offline(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use owod::hub::{HubConfig, HubServer, MicrokernelHub};
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::PermissionsExt as _;
-        use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
         let root = unique_test_dir_458("o458l")?;
         let hub_dir = root.join("h");
@@ -17774,8 +18543,7 @@ mod tests {
         std::fs::set_permissions(&hub_dir, std::fs::Permissions::from_mode(0o700))?;
         let socket = root.join("o.sock");
 
-        let server =
-            HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+        let server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
 
         let opened_streams: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let closed_streams: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -17907,8 +18675,8 @@ mod tests {
                             if n != 4 || u32::from_be_bytes(tag) != sid {
                                 return Err(format!("print peer tag mismatch for sid={sid}"));
                             }
-                            let region =
-                                owo_ctl::ShmRegion::map_from_fd(&fd, true).map_err(|e| e.to_string())?;
+                            let region = owo_ctl::ShmRegion::map_from_fd(&fd, true)
+                                .map_err(|e| e.to_string())?;
                             drop(fd);
                             open_seq = open_seq.saturating_add(1);
                             if write_valid.load(Ordering::Acquire) {
@@ -18062,9 +18830,10 @@ mod tests {
             .shell_mut()
             .select_session("print:a1-mini"));
         assert!(wait_until_458(Duration::from_secs(3), || {
-            let x1c_closed = closed_streams
-                .lock()
-                .is_ok_and(|c| c.iter().any(|(s, r)| *s == x1c_sid && r == "print_device_switched"));
+            let x1c_closed = closed_streams.lock().is_ok_and(|c| {
+                c.iter()
+                    .any(|(s, r)| *s == x1c_sid && r == "print_device_switched")
+            });
             x1c_closed
                 && shared.lock().is_ok_and(|mut g| {
                     let _ = g.poll_print_shm();
@@ -18111,12 +18880,12 @@ mod tests {
             .write_slot(b"CORRUPT_OWOR_PAYLOAD", 0)?;
         assert!(
             wait_until_458(Duration::from_secs(3), || {
-                closed_streams
-                    .lock()
-                    .is_ok_and(|c| c.iter().any(|(s, r)| *s == a1_sid && r == "malformed_owor_frame"))
-                    && shared.lock().is_ok_and(|g| {
-                        g.corrupt_print_shm_frames >= 1 && g.print_shm_backoff.attempt() >= 1
-                    })
+                closed_streams.lock().is_ok_and(|c| {
+                    c.iter()
+                        .any(|(s, r)| *s == a1_sid && r == "malformed_owor_frame")
+                }) && shared.lock().is_ok_and(|g| {
+                    g.corrupt_print_shm_frames >= 1 && g.print_shm_backoff.attempt() >= 1
+                })
             }),
             "malformed OWOR must emit stream.close(malformed_owor_frame) and advance backoff"
         );
@@ -18172,10 +18941,10 @@ mod tests {
         }
         assert!(
             wait_until_458(Duration::from_secs(3), || {
-                closed_streams
-                    .lock()
-                    .is_ok_and(|c| c.iter().any(|(s, r)| *s == x1c_sid_2 && r == "print_inactive"))
-                    && shared.lock().is_ok_and(|g| !g.is_print_shm_attached())
+                closed_streams.lock().is_ok_and(|c| {
+                    c.iter()
+                        .any(|(s, r)| *s == x1c_sid_2 && r == "print_inactive")
+                }) && shared.lock().is_ok_and(|g| !g.is_print_shm_attached())
             }),
             "switching away from Print tile must send stream.close(print_inactive)"
         );
@@ -18319,7 +19088,11 @@ mod tests {
                                     max_frame_bytes: MAX_FRAME_BYTES as u32,
                                     ping_interval_ms: 15_000,
                                     idle_timeout_ms: 60_000,
-                                    capabilities: vec!["commands".into(), "state".into(), "events".into()],
+                                    capabilities: vec![
+                                        "commands".into(),
+                                        "state".into(),
+                                        "events".into(),
+                                    ],
                                     snapshot: owo_ctl::HelloSnapshot::default(),
                                     features: vec![FEATURE_SCM_RIGHTS.into()],
                                     client_id: None,
@@ -18329,8 +19102,12 @@ mod tests {
                                     Ok(Value::Object(m)) => m,
                                     _ => Map::new(),
                                 };
-                                write_frame(&mut stream, &Envelope::ResOk { id, result: map }, MAX_FRAME_BYTES)
-                                    .map_err(|e| e.to_string())?;
+                                write_frame(
+                                    &mut stream,
+                                    &Envelope::ResOk { id, result: map },
+                                    MAX_FRAME_BYTES,
+                                )
+                                .map_err(|e| e.to_string())?;
                             }
                             "config.get" => {
                                 let res = json!({ "config": {}, "config_rev": 1 });
@@ -18432,7 +19209,12 @@ mod tests {
                                         .map_err(|e| e.to_string())?;
                                 region
                                     .write_slot(
-                                        &encode_test_owor_frame(4, 2, u64::from(sid), [9, 8, 7, 255]),
+                                        &encode_test_owor_frame(
+                                            4,
+                                            2,
+                                            u64::from(sid),
+                                            [9, 8, 7, 255],
+                                        ),
                                         0,
                                     )
                                     .map_err(|e| e.to_string())?;
@@ -18500,6 +19282,7 @@ mod tests {
             mux_stop: Arc<AtomicBool>,
             worker: Option<thread::JoinHandle<Result<MuxExitReason, RenderError>>>,
             mock_hub: Option<thread::JoinHandle<Result<(), String>>>,
+            clock_ticker: Option<thread::JoinHandle<()>>,
         }
         impl Drop for MockHarness458 {
             fn drop(&mut self) {
@@ -18511,11 +19294,23 @@ mod tests {
                 if let Some(h) = self.mock_hub.take() {
                     let _ = h.join();
                 }
+                if let Some(h) = self.clock_ticker.take() {
+                    let _ = h.join();
+                }
             }
         }
 
+        let clock = ManualClock::new(5_000);
+        let clock_tick = clock.clone();
+        let tick_stop = Arc::clone(&mux_stop);
+        let clock_ticker = thread::spawn(move || {
+            while !tick_stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+                clock_tick.advance_ms(10);
+            }
+        });
         let runtime = MuxRuntime::new_live(
-            ManualClock::new(5_000),
+            clock,
             crate::raster::SceneRasterTarget::new()?,
             MockAudioBackend::new(),
             None,
@@ -18531,6 +19326,7 @@ mod tests {
                 thread::spawn(move || run_owod_mux_loop(&sock, rt, sig))
             }),
             mock_hub: Some(mock_hub),
+            clock_ticker: Some(clock_ticker),
         };
 
         assert!(wait_until_458(Duration::from_secs(3), || {
@@ -18546,16 +19342,16 @@ mod tests {
             .shell_mut()
             .select_session("print:x1c-lab"));
         assert!(wait_until_458(Duration::from_secs(3), || {
-            captured_closes
-                .lock()
-                .is_ok_and(|c| c.iter().any(|(s, r)| *s == 77 && r == "print_shm_attach_failed"))
-                && shared.lock().is_ok_and(|g| {
-                    !g.is_print_shm_attached()
-                        && g.print_shm_backoff.attempt() >= 1
-                        && g.last_print_shm_error
-                            .as_deref()
-                            .is_some_and(|e| e.contains("tag mismatch"))
-                })
+            captured_closes.lock().is_ok_and(|c| {
+                c.iter()
+                    .any(|(s, r)| *s == 77 && r == "print_shm_attach_failed")
+            }) && shared.lock().is_ok_and(|g| {
+                !g.is_print_shm_attached()
+                    && g.print_shm_backoff.attempt() >= 1
+                    && g.last_print_shm_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("tag mismatch"))
+            })
         }));
 
         // Case B: stream.open ResErr on printer switch triggers backoff + surfaces error.
@@ -18660,9 +19456,9 @@ mod tests {
             .shell_mut()
             .select_session("print:a1-mini"));
         assert!(wait_until_458(Duration::from_secs(3), || {
-            shared
-                .lock()
-                .is_ok_and(|g| g.is_print_shm_attached() && g.print_shm_device_id() == Some("a1-mini"))
+            shared.lock().is_ok_and(|g| {
+                g.is_print_shm_attached() && g.print_shm_device_id() == Some("a1-mini")
+            })
         }));
         let health_sid = shared
             .lock()
@@ -18671,10 +19467,10 @@ mod tests {
             .ok_or("missing health_sid")?;
         print_health_on.store(false, Ordering::Release);
         assert!(wait_until_458(Duration::from_secs(4), || {
-            captured_closes
-                .lock()
-                .is_ok_and(|c| c.iter().any(|(s, r)| *s == health_sid && r == "print_offline"))
-                && shared.lock().is_ok_and(|g| !g.is_print_shm_attached())
+            captured_closes.lock().is_ok_and(|c| {
+                c.iter()
+                    .any(|(s, r)| *s == health_sid && r == "print_offline")
+            }) && shared.lock().is_ok_and(|g| !g.is_print_shm_attached())
         }));
         {
             let mut g = shared.lock().map_err(|_| "lock")?;
@@ -18687,9 +19483,9 @@ mod tests {
 
         print_health_on.store(true, Ordering::Release);
         assert!(wait_until_458(Duration::from_secs(4), || {
-            shared
-                .lock()
-                .is_ok_and(|g| g.is_print_shm_attached() && g.print_shm_device_id() == Some("a1-mini"))
+            shared.lock().is_ok_and(|g| {
+                g.is_print_shm_attached() && g.print_shm_device_id() == Some("a1-mini")
+            })
         }));
 
         // Verify mock hub thread exited cleanly on stop.
@@ -18704,8 +19500,7 @@ mod tests {
     #[test]
     fn ticket_450_runtime_bridge_applies_ptyd_dynamic_titles_and_preserves_pinned(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let root =
-            std::env::temp_dir().join(format!("owo-mux-450-bridge-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("owo-mux-450-bridge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root)?;
 
@@ -18757,7 +19552,7 @@ mod tests {
         assert!(rt.shell().left_rail().is_session_title_pinned("sess-pin"));
 
         // Subsequent ptyd.overview update changes unpinned dynamic_title and leaves pinned intact.
-        rt.pending_session_status_dirty = false;
+        rt.session_status_dirty = false;
         let overview = json!({
             "sessions": [
                 {
@@ -18780,7 +19575,7 @@ mod tests {
             ]
         });
         rt.apply_ptyd_overview(overview.as_object().ok_or("obj")?);
-        assert!(rt.pending_session_status_dirty);
+        assert!(rt.session_status_dirty);
         assert_eq!(
             rt.shell().left_rail().effective_title_for_id("sess-dyn"),
             Some("Running integration tests")
@@ -18792,7 +19587,7 @@ mod tests {
 
         // External CLI/MCP `ptyd.session_rename` via ptyd.overview updates sess.name immediately
         // instead of snapping back to stale "shell".
-        rt.pending_session_status_dirty = false;
+        rt.session_status_dirty = false;
         let ext_rename_overview = json!({
             "sessions": [
                 {
@@ -18807,14 +19602,14 @@ mod tests {
             ]
         });
         rt.apply_ptyd_overview(ext_rename_overview.as_object().ok_or("obj")?);
-        assert!(rt.pending_session_status_dirty);
+        assert!(rt.session_status_dirty);
         assert_eq!(
             rt.shell().left_rail().effective_title_for_id("sess-dyn"),
             Some("CLI Renamed Session")
         );
         assert!(rt.shell().left_rail().is_session_title_pinned("sess-dyn"));
 
-        // Background attached session OSC 2 title sets pending_session_status_dirty even when the
+        // Background attached session OSC 2 title sets session_status_dirty even when the
         // active session title does not change, and live attached VT title is not downgraded by overview.
         let ptyd_bg_list = json!({
             "sessions": [
@@ -18848,13 +19643,13 @@ mod tests {
             bg_rx,
             crate::terminal_pane::ReplayFrameDecoder::Live,
         )?;
-        rt.pending_session_status_dirty = false;
+        rt.session_status_dirty = false;
         let long_vt_title = "Investigating multi-box stream backpressure regression 450";
         std::io::Write::write_all(&mut bg_tx, format!("\x1b]2;{long_vt_title}\x07").as_bytes())?;
         let _ = rt.poll_active_terminal()?;
         assert!(
-            rt.pending_session_status_dirty,
-            "background session OSC 2 title change must mark pending_session_status_dirty"
+            rt.session_status_dirty,
+            "background session OSC 2 title change must mark session_status_dirty"
         );
         assert_eq!(
             rt.shell().left_rail().effective_title_for_id("sess-bg"),
@@ -18901,17 +19696,12 @@ mod tests {
             }],
             "count": 1
         });
-        rt.apply_state_delta(
-            Some("ptyd"),
-            "helper.approvals",
-            false,
-            payload.as_object(),
-        );
+        rt.apply_state_delta(Some("ptyd"), "helper.approvals", false, payload.as_object());
         assert!(rt.shell().helper_pending_approval().is_some());
 
         // Simulate expired in-flight PendingMuxReq::HelperApprove -> sweep must return its id.
         let mut pending = HashMap::new();
-        let t0 = Instant::now();
+        let t0 = 1_000_u64;
         pending.insert(
             99,
             InFlightMuxReq {
@@ -18922,7 +19712,7 @@ mod tests {
                     approval_id: "apr_abcdef0123456789abcdef0123456789".into(),
                     decision: "allow".into(),
                 },
-                sent_at: t0,
+                sent_at_ms: t0,
             },
         );
         let mut flags = BridgePendingFlags::default();
@@ -18931,8 +19721,8 @@ mod tests {
             &mut pending,
             &mut flags,
             &mut shm_backoff,
-            t0 + Duration::from_secs(20),
-            Duration::from_secs(15),
+            t0 + 20_000,
+            PENDING_RPC_TIMEOUT_MS,
         );
         assert_eq!(
             sweep.helper_approvals,
@@ -18995,16 +19785,16 @@ mod tests {
             let _ = ledger.set_needs_attention(&old_id, true);
             let _ = ledger.set_last_emitted_status(&old_id, Some(SessionStatus::Running));
         }
-        assert!(rt.shell_mut().left_rail_mut().set_session_dynamic_title(
-            &old_id,
-            Some("cargo test"),
-        ));
+        assert!(rt
+            .shell_mut()
+            .left_rail_mut()
+            .set_session_dynamic_title(&old_id, Some("cargo test"),));
         let _ = rt.shell_mut().resize_active_terminal(132, 43)?;
         assert_eq!(rt.shell().synced_pty_dims_for(&old_id), Some((132, 43)));
         rt.pty_id_by_session.insert(old_id.clone(), old_id.clone());
-        rt.pending_replay_bytes
+        rt.replay_bytes
             .insert(old_id.clone(), b"hello".to_vec());
-        rt.pending_probed_set_cwds
+        rt.probed_set_cwds
             .insert(old_id.clone(), "/tmp/probed".to_owned());
         rt.active_right_panel_session_id = old_id.clone();
         rt.live_pty_session_id = Some(old_id.clone());
@@ -19030,12 +19820,16 @@ mod tests {
 
         // Zero stale state under old_id.
         assert!(rt.shell().session_ledger().cwd_slot(&old_id).is_none());
-        assert!(rt.shell().session_ledger().telemetry_slot(&old_id).is_none());
+        assert!(rt
+            .shell()
+            .session_ledger()
+            .telemetry_slot(&old_id)
+            .is_none());
         assert!(rt.shell().synced_pty_dims_for(&old_id).is_none());
         assert!(!rt.session_activity.contains_key(&old_id));
         assert!(!rt.pty_id_by_session.contains_key(&old_id));
-        assert!(!rt.pending_replay_bytes.contains_key(&old_id));
-        assert!(!rt.pending_probed_set_cwds.contains_key(&old_id));
+        assert!(!rt.replay_bytes.contains_key(&old_id));
+        assert!(!rt.probed_set_cwds.contains_key(&old_id));
 
         // Full CwdSlot (LocalOsc7), TelemetrySlot, synced_pty_dims, dynamic_title, and
         // session_activity migrated atomically to new_id.
@@ -19046,7 +19840,10 @@ mod tests {
             .session_ledger()
             .cwd_slot(new_id)
             .is_some_and(CwdSlot::is_osc7_owned));
-        assert_eq!(rt.shell().session_ledger().effective_ctx_pct(new_id), Some(64));
+        assert_eq!(
+            rt.shell().session_ledger().effective_ctx_pct(new_id),
+            Some(64)
+        );
         assert_eq!(
             rt.shell()
                 .session_vt_telemetry(new_id)
@@ -19058,7 +19855,10 @@ mod tests {
             .session_ledger()
             .telemetry_slot(new_id)
             .ok_or("missing migrated telemetry slot")?;
-        assert_eq!(tslot.explicit_vt_status(), Some(OscProgramStatusState::Working));
+        assert_eq!(
+            tslot.explicit_vt_status(),
+            Some(OscProgramStatusState::Working)
+        );
         assert!(tslot.needs_attention());
         assert_eq!(tslot.last_emitted_status(), Some(SessionStatus::Running));
         assert_eq!(
@@ -19073,8 +19873,14 @@ mod tests {
         assert_eq!(act.last_output_ms, 49_500);
         assert_eq!(act.last_bell_count, 3);
         assert_eq!(act.activity_signal, AgentActivitySignal::Busy);
-        assert_eq!(rt.pty_id_by_session.get(new_id).map(String::as_str), Some(new_id));
-        assert_eq!(rt.pending_replay_bytes.get(new_id).map(Vec::as_slice), Some(&b"hello"[..]));
+        assert_eq!(
+            rt.pty_id_by_session.get(new_id).map(String::as_str),
+            Some(new_id)
+        );
+        assert_eq!(
+            rt.replay_bytes.get(new_id).map(Vec::as_slice),
+            Some(&b"hello"[..])
+        );
         assert_eq!(rt.active_right_panel_session_id, new_id);
         assert_eq!(rt.live_pty_session_id.as_deref(), Some(new_id));
         assert_eq!(rt.last_status_active_session_id, new_id);
@@ -19200,8 +20006,14 @@ mod tests {
         assert_eq!(item.host, "box-alpha");
         assert_eq!(item.link_state, SessionLinkState::Connected);
         assert!(!item.is_disconnected());
-        assert_eq!(rt.shell().terminal().link_state(), SessionLinkState::Connected);
-        assert!(!rt.session_activity.get("s-remote").is_some_and(|a| a.pty_error));
+        assert_eq!(
+            rt.shell().terminal().link_state(),
+            SessionLinkState::Connected
+        );
+        assert!(!rt
+            .session_activity
+            .get("s-remote")
+            .is_some_and(|a| a.pty_error));
 
         // Reconnect error -> marks SessionItem Disconnected directly.
         rt.apply_ptyd_reconnect_error("s-remote", "box-alpha");
@@ -19214,7 +20026,10 @@ mod tests {
             .ok_or("missing s-remote")?;
         assert_eq!(item.link_state, SessionLinkState::Disconnected);
         assert!(item.is_disconnected());
-        assert!(rt.session_activity.get("s-remote").is_some_and(|a| a.pty_error));
+        assert!(rt
+            .session_activity
+            .get("s-remote")
+            .is_some_and(|a| a.pty_error));
 
         // Reconnect with updated host_id updates SessionItem.host and link_state directly.
         let reconn_res = json!({ "link_state": "reconnecting" });
@@ -19277,7 +20092,11 @@ mod tests {
         //    and sync_live_session_statuses(0) keeps both Connected without reverting s-box-2.
         let ok_res = json!({ "link_state": "connected" });
         assert_eq!(
-            rt.apply_ptyd_reconnect_result("s-box-1", "box-alpha", ok_res.as_object().ok_or("obj")?),
+            rt.apply_ptyd_reconnect_result(
+                "s-box-1",
+                "box-alpha",
+                ok_res.as_object().ok_or("obj")?
+            ),
             SessionLinkState::Connected
         );
         let _ = rt.sync_live_session_statuses(0);
@@ -19374,15 +20193,21 @@ mod tests {
             status_before,
             "malformed ptyd.telemetry must not leak unvalidated status onto left_rail"
         );
-        assert_eq!(rt.shell().session_ledger().effective_ctx_pct("s-box-2"), Some(40));
+        assert_eq!(
+            rt.shell().session_ledger().effective_ctx_pct("s-box-2"),
+            Some(40)
+        );
 
         // 4. replay_in_flight_set_cwds overrides baselined CWD, works for remote sessions, and
         //    never re-inserts pruned sessions.
-        let _ = rt.shell_mut().session_ledger_mut().record_explicit_ptyd_cwd(
-            "s-box-1",
-            "/srv/stale",
-            Some(PathBuf::from("/srv/inflight-target")),
-        );
+        let _ = rt
+            .shell_mut()
+            .session_ledger_mut()
+            .record_explicit_ptyd_cwd(
+                "s-box-1",
+                "/srv/stale",
+                Some(PathBuf::from("/srv/inflight-target")),
+            );
         let mut in_flight = HashMap::new();
         in_flight.insert("s-box-1".to_owned(), "/srv/inflight-target".to_owned());
         in_flight.insert("s-pruned-gone".to_owned(), "/tmp/orphan".to_owned());
@@ -19391,7 +20216,11 @@ mod tests {
             rt.shell().session_cwd("s-box-1"),
             Some(Path::new("/srv/inflight-target"))
         );
-        assert!(rt.shell().session_ledger().cwd_slot("s-pruned-gone").is_none());
+        assert!(rt
+            .shell()
+            .session_ledger()
+            .cwd_slot("s-pruned-gone")
+            .is_none());
         Ok(())
     }
 
@@ -19440,7 +20269,7 @@ mod tests {
             PathBuf::from("/tmp/owo-532-nonexistent.sock"),
             MAX_FRAME_BYTES,
         );
-        state.last_health_at = Some(Instant::now());
+        state.last_health_at = Some(10_000);
         state.ptyd_seen = true;
         state.pty_list_checked = true;
         state.bootstrapped_initial_pty = true;
@@ -19459,24 +20288,33 @@ mod tests {
                     10_000 + idx * 1_000,
                 );
             }
-            guard.pending_probed_set_cwds.insert(
-                "s1".to_owned(),
-                "/tmp/owo-532-outbound/sub".to_owned(),
-            );
+            guard
+                .probed_set_cwds
+                .insert("s1".to_owned(), "/tmp/owo-532-outbound/sub".to_owned());
         }
-        let mut snap = state.drain_tick_snapshot(&rt)?;
-        snap.monitor_actions.push(MonitorAction::UpdateNow);
-        snap.speak_actions.push(SpeakShellAction::DictationToggle);
-        snap.actions.push(PtyShellAction::RenameSession {
-            session_id: "s1".to_owned(),
-            title: "renamed-shell".to_owned(),
-        });
+        let (snap, mut effects) = state.drain_session_tick(&rt)?;
+        effects
+            .control
+            .push(ControlEffect::Monitor(MonitorAction::UpdateNow));
+        effects
+            .control
+            .push(ControlEffect::Speak(SpeakShellAction::DictationToggle));
+        effects
+            .control
+            .push(ControlEffect::Pty(PtyShellAction::RenameSession {
+                session_id: "s1".to_owned(),
+                title: "renamed-shell".to_owned(),
+            }));
         assert_eq!(
-            snap.mux_buddy_events.len(),
+            effects
+                .control
+                .iter()
+                .filter(|effect| matches!(effect, ControlEffect::MuxBuddy(_)))
+                .count(),
             32,
             "buddy event queue must drop oldest beyond cap=32"
         );
-        state.dispatch_outbound(&mut mux_stream, &rt, snap)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, snap, effects)?;
 
         let frames = drain_envelopes_from_stream(&mut hub_stream)?;
         let buddy_summaries: Vec<String> = frames
@@ -19523,11 +20361,11 @@ mod tests {
                 kind: PendingMuxReq::PtyPresetSync { is_edit: true },
                 method: "service.call".to_owned(),
                 dst: "ptyd".to_owned(),
-                sent_at: Instant::now(),
+                sent_at_ms: 0,
                 req_bytes: 32,
             },
         );
-        let past_debounce = Instant::now() - Duration::from_secs(5);
+        let past_debounce = 5_000_u64;
         state.config_sync.first_dirty_at = Some(past_debounce);
         state.config_sync.last_dirty_at = Some(past_debounce);
         state
@@ -19543,23 +20381,25 @@ mod tests {
             guard.shell_mut().left_rail_mut().create_quick_session(None)
         };
 
-        let mut snap2 = state.drain_tick_snapshot(&rt)?;
-        snap2.actions.push(PtyShellAction::CreateSession {
-            preset_id: Some("custom-1".to_owned()),
-            session_id: opt_sid.clone(),
-            title: "Custom".to_owned(),
-            folder_id: None,
-            cols: 80,
-            rows: 24,
-            cwd: None,
-            host_id: None,
-            transport: None,
-            ssh_target: None,
-            agent: None,
-            program: None,
-            args: Vec::new(),
-        });
-        state.dispatch_outbound(&mut mux_stream, &rt, snap2)?;
+        let (snap2, mut effects2) = state.drain_session_tick(&rt)?;
+        effects2
+            .control
+            .push(ControlEffect::Pty(PtyShellAction::CreateSession {
+                preset_id: Some("custom-1".to_owned()),
+                session_id: opt_sid.clone(),
+                title: "Custom".to_owned(),
+                folder_id: None,
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                host_id: None,
+                transport: None,
+                ssh_target: None,
+                agent: None,
+                program: None,
+                args: Vec::new(),
+            }));
+        state.dispatch_outbound(&mut mux_stream, &rt, snap2, effects2)?;
         match config_job_rx.try_recv()? {
             ConfigWriteJob::SetBatch(batch) => {
                 assert!(
@@ -19642,10 +20482,8 @@ mod tests {
         hub_stream.set_read_timeout(Some(Duration::from_secs(1)))?;
         hub_stream.set_write_timeout(Some(Duration::from_secs(1)))?;
 
-        let (mut state, _cfg_rx) = ConnectedSessionState::new_for_test(
-            root.join("owod.sock"),
-            MAX_FRAME_BYTES,
-        );
+        let (mut state, _cfg_rx) =
+            ConnectedSessionState::new_for_test(root.join("owod.sock"), MAX_FRAME_BYTES);
         let mut cursor = SyncCursor::new();
 
         // 1. PtyStreamOpen receiving unexpected `transport == "shm"` drains the SCM_RIGHTS SHM FD,
@@ -19660,14 +20498,22 @@ mod tests {
                 },
                 method: "stream.open".to_owned(),
                 dst: "owod".to_owned(),
-                sent_at: Instant::now(),
+                sent_at_ms: 0,
                 req_bytes: 32,
             },
         );
         let (_shm1, shm_fd1) = ShmRegion::create_unlinked(&root, 4_096)?;
-        owo_ctl::send_stream_fd(hub_stream.as_raw_fd(), &77u32.to_be_bytes(), shm_fd1.as_fd())?;
+        owo_ctl::send_stream_fd(
+            hub_stream.as_raw_fd(),
+            &77u32.to_be_bytes(),
+            shm_fd1.as_fd(),
+        )?;
         drop(shm_fd1);
-        write_frame(&mut hub_stream, &Envelope::Ping { ts_ms: 4242 }, MAX_FRAME_BYTES)?;
+        write_frame(
+            &mut hub_stream,
+            &Envelope::Ping { ts_ms: 4242 },
+            MAX_FRAME_BYTES,
+        )?;
 
         let pty_mismatch_res = json!({ "transport": "shm", "stream_id": 77 });
         let exit = state.handle_inbound_envelope(
@@ -19692,7 +20538,9 @@ mod tests {
                     && params.get("stream_id") == Some(&json!(77))
                     && params.get("reason") == Some(&json!("pty_attach_failed"))
         )));
-        assert!(sent.iter().any(|e| matches!(e, Envelope::Pong { ts_ms: 4242 })));
+        assert!(sent
+            .iter()
+            .any(|e| matches!(e, Envelope::Pong { ts_ms: 4242 })));
 
         // 1b. PtyStreamOpen with `stream_id == 0` (for both `shm` and `fd`) drains any FD,
         //     rejects attach, keeps framing in sync, and emits NO `stream.close(0)`.
@@ -19707,7 +20555,7 @@ mod tests {
                     },
                     method: "stream.open".to_owned(),
                     dst: "owod".to_owned(),
-                    sent_at: Instant::now(),
+                    sent_at_ms: 0,
                     req_bytes: 32,
                 },
             );
@@ -19766,9 +20614,17 @@ mod tests {
         //    and preserves subsequent frame sync.
         let (pair_a, _pair_b) = UnixStream::pair()?;
         let sock_fd: OwnedFd = pair_a.into();
-        owo_ctl::send_stream_fd(hub_stream.as_raw_fd(), &88u32.to_be_bytes(), sock_fd.as_fd())?;
+        owo_ctl::send_stream_fd(
+            hub_stream.as_raw_fd(),
+            &88u32.to_be_bytes(),
+            sock_fd.as_fd(),
+        )?;
         drop(sock_fd);
-        write_frame(&mut hub_stream, &Envelope::Ping { ts_ms: 5353 }, MAX_FRAME_BYTES)?;
+        write_frame(
+            &mut hub_stream,
+            &Envelope::Ping { ts_ms: 5353 },
+            MAX_FRAME_BYTES,
+        )?;
 
         let late_res = json!({ "transport": "fd", "stream_id": 88 });
         let _ = state.handle_inbound_envelope(
@@ -19804,15 +20660,23 @@ mod tests {
                 },
                 method: "stream.open".to_owned(),
                 dst: "owod".to_owned(),
-                sent_at: Instant::now(),
+                sent_at_ms: 0,
                 req_bytes: 32,
             },
         );
         let (pair_c, _pair_d) = UnixStream::pair()?;
         let sock_fd2: OwnedFd = pair_c.into();
-        owo_ctl::send_stream_fd(hub_stream.as_raw_fd(), &91u32.to_be_bytes(), sock_fd2.as_fd())?;
+        owo_ctl::send_stream_fd(
+            hub_stream.as_raw_fd(),
+            &91u32.to_be_bytes(),
+            sock_fd2.as_fd(),
+        )?;
         drop(sock_fd2);
-        write_frame(&mut hub_stream, &Envelope::Ping { ts_ms: 6464 }, MAX_FRAME_BYTES)?;
+        write_frame(
+            &mut hub_stream,
+            &Envelope::Ping { ts_ms: 6464 },
+            MAX_FRAME_BYTES,
+        )?;
         let print_mismatch = json!({ "transport": "fd", "stream_id": 91 });
         let _ = state.handle_inbound_envelope(
             &mut mux_stream,
@@ -19836,14 +20700,22 @@ mod tests {
                 },
                 method: "stream.open".to_owned(),
                 dst: "owod".to_owned(),
-                sent_at: Instant::now(),
+                sent_at_ms: 0,
                 req_bytes: 32,
             },
         );
         let (_shm2, shm_fd2) = ShmRegion::create_unlinked(&root, 4_096)?;
-        owo_ctl::send_stream_fd(hub_stream.as_raw_fd(), &92u32.to_be_bytes(), shm_fd2.as_fd())?;
+        owo_ctl::send_stream_fd(
+            hub_stream.as_raw_fd(),
+            &92u32.to_be_bytes(),
+            shm_fd2.as_fd(),
+        )?;
         drop(shm_fd2);
-        write_frame(&mut hub_stream, &Envelope::Ping { ts_ms: 7575 }, MAX_FRAME_BYTES)?;
+        write_frame(
+            &mut hub_stream,
+            &Envelope::Ping { ts_ms: 7575 },
+            MAX_FRAME_BYTES,
+        )?;
         let print_ok = json!({ "transport": "shm", "stream_id": 92, "fd_kind": "shm" });
         let _ = state.handle_inbound_envelope(
             &mut mux_stream,
@@ -19907,9 +20779,9 @@ mod tests {
         )?));
         {
             let mut guard = rt.lock().map_err(|_| "lock")?;
-            guard.pending_print_shm_closes.push((33, "prior_close"));
+            guard.print_shm_closes.push((33, "prior_close"));
             guard
-                .pending_probed_set_cwds
+                .probed_set_cwds
                 .insert("s1".to_owned(), "/tmp/final-cwd".to_owned());
         }
         let (mut mux_stream, mut hub_stream) = UnixStream::pair()?;
@@ -20113,14 +20985,12 @@ mod tests {
 
         let (mut mux_stream, mut hub_stream) = UnixStream::pair()?;
         mux_stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-        let (mut state, _cfg_rx) = ConnectedSessionState::new_for_test(
-            root.join("nonexistent.sock"),
-            MAX_FRAME_BYTES,
-        );
+        let (mut state, _cfg_rx) =
+            ConnectedSessionState::new_for_test(root.join("nonexistent.sock"), MAX_FRAME_BYTES);
         state.auth_online = true;
         state.mux_perms_bootstrapped = true;
-        state.last_health_at = Some(Instant::now());
-        state.last_auth_at = Some(Instant::now());
+        state.last_health_at = Some(10_000);
+        state.last_auth_at = Some(10_000);
         state.ptyd_seen = true;
         state.pty_list_checked = true;
         state.bootstrapped_initial_pty = true;
@@ -20129,8 +20999,8 @@ mod tests {
         state.preset_sync.loaded = true;
 
         // 1. Background tick while PermissionUnapproved must NEVER call read_dir probe or emit workspace RPCs.
-        let bg_snap = state.drain_tick_snapshot(&rt)?;
-        state.dispatch_outbound(&mut mux_stream, &rt, bg_snap)?;
+        let (bg_snap, bg_effects) = state.drain_session_tick(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, bg_snap, bg_effects)?;
         let bg_frames = drain_envelopes_from_stream(&mut hub_stream)?;
         assert_eq!(
             probe_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -20156,8 +21026,8 @@ mod tests {
             let mut guard = rt.lock().map_err(|_| "lock")?;
             guard.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
         }
-        let cmdr_snap = state.drain_tick_snapshot(&rt)?;
-        state.dispatch_outbound(&mut mux_stream, &rt, cmdr_snap)?;
+        let (cmdr_snap, cmdr_effects) = state.drain_session_tick(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, cmdr_snap, cmdr_effects)?;
         let cmdr_frames = drain_envelopes_from_stream(&mut hub_stream)?;
         assert_eq!(
             probe_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -20221,8 +21091,8 @@ mod tests {
             guard.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
         }
         state.flags.workspace_pending = false;
-        let denied_snap = state.drain_tick_snapshot(&rt)?;
-        state.dispatch_outbound(&mut mux_stream, &rt, denied_snap)?;
+        let (denied_snap, denied_effects) = state.drain_session_tick(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, denied_snap, denied_effects)?;
         let denied_frames = drain_envelopes_from_stream(&mut hub_stream)?;
         assert_eq!(probe_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         let reported_denied = denied_frames.iter().any(|env| match env {
@@ -20270,8 +21140,8 @@ mod tests {
             let mut guard = rt.lock().map_err(|_| "lock")?;
             guard.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
         }
-        let latched_snap = state.drain_tick_snapshot(&rt)?;
-        state.dispatch_outbound(&mut mux_stream, &rt, latched_snap)?;
+        let (latched_snap, latched_effects) = state.drain_session_tick(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, latched_snap, latched_effects)?;
         let _ = drain_envelopes_from_stream(&mut hub_stream)?;
         assert_eq!(
             probe_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -20286,8 +21156,8 @@ mod tests {
             );
             guard.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
         }
-        let dr_snap = state.drain_tick_snapshot(&rt)?;
-        state.dispatch_outbound(&mut mux_stream, &rt, dr_snap)?;
+        let (dr_snap, dr_effects) = state.drain_session_tick(&rt)?;
+        state.dispatch_outbound(&mut mux_stream, &rt, dr_snap, dr_effects)?;
         let _ = drain_envelopes_from_stream(&mut hub_stream)?;
         assert_eq!(
             probe_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -20302,7 +21172,8 @@ mod tests {
     #[test]
     fn external_app_and_non_git_empty_states_and_local_ticket_auto_prime(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!("owo-572-empty-states-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("owo-572-empty-states-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let plain_dir = root.join("plain-parent");
         let git_repo = root.join("real-repo");
@@ -20351,7 +21222,7 @@ mod tests {
         // 2. Local-ticket non-git directory DOES auto-prime, while plain non-git dir does not.
         let unprimed_map: Map<String, Value> = serde_json::from_value(unprimed)?;
         let primed = HashMap::new();
-        let now = Instant::now();
+        let now = 1_000_u64;
         assert!(should_auto_prime_workspace(
             &unprimed_map,
             &local_tickets_dir,

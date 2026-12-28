@@ -16,6 +16,7 @@ pub mod live_data;
 pub mod metal_renderer;
 pub mod monitor_wire;
 pub(crate) mod mux_control_protocol;
+pub mod mux_controller;
 pub mod mux_skin;
 pub mod pack_loader;
 pub mod palette;
@@ -104,7 +105,10 @@ mod tests {
     fn chrome_style_wire_mapping_matches_charter_section_9() {
         assert_eq!(chrome_style_as_str(ChromeStyle::Minimal), "minimal");
         assert_eq!(chrome_style_as_str(ChromeStyle::Pixel), "pixel");
-        assert_eq!(chrome_style_wire_display_mode(ChromeStyle::Minimal), "boring");
+        assert_eq!(
+            chrome_style_wire_display_mode(ChromeStyle::Minimal),
+            "boring"
+        );
         assert_eq!(chrome_style_wire_display_mode(ChromeStyle::Pixel), "fun");
     }
 }

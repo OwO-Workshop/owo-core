@@ -6,7 +6,6 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use owo_ctl::{
     recv_stream_fd, write_frame, ArtifactRef, CtlError, Envelope, EventEmitParams,
@@ -21,10 +20,13 @@ use crate::runtime_bridge::MUX_SERVICE_ID;
 use crate::shell::{AuthShellAction, BuddyShellAction, MuxBuddyEvent};
 use crate::terminal_pane::terminal_pixel_dims_with_metrics;
 
-pub(crate) const PENDING_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Pending RPC timeout expressed as monotonic milliseconds from [`crate::clock::Clock`].
+pub(crate) const PENDING_RPC_TIMEOUT_MS: u64 = 15_000;
 
 pub(crate) enum PendingMuxReq {
-    ConfigGet { reset_omitted: bool },
+    ConfigGet {
+        reset_omitted: bool,
+    },
     ConfigSchema,
     ComponentList,
     ServiceDiscover,
@@ -146,19 +148,19 @@ pub(crate) struct InFlightMuxReq {
     pub(crate) kind: PendingMuxReq,
     pub(crate) method: String,
     pub(crate) dst: String,
-    pub(crate) sent_at: Instant,
+    pub(crate) sent_at_ms: u64,
     pub(crate) req_bytes: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct BridgePendingFlags {
     pub(crate) log_sub_pending: bool,
-    pub(crate) log_sub_retry_after: Option<Instant>,
+    pub(crate) log_sub_retry_after: Option<u64>,
     pub(crate) shm_pending: bool,
-    pub(crate) shm_retry_after: Option<Instant>,
+    pub(crate) shm_retry_after: Option<u64>,
     pub(crate) print_shm_pending: bool,
     pub(crate) pty_bootstrap_pending: bool,
-    pub(crate) pty_retry_after: Option<Instant>,
+    pub(crate) pty_retry_after: Option<u64>,
     pub(crate) pty_list_pending: bool,
     pub(crate) pty_folder_list_pending: bool,
     pub(crate) box_status_pending: bool,
@@ -166,13 +168,13 @@ pub(crate) struct BridgePendingFlags {
     pub(crate) auth_pending: bool,
     pub(crate) workspace_pending: bool,
     pub(crate) artifact_list_pending: bool,
-    pub(crate) artifact_list_retry_after: Option<Instant>,
+    pub(crate) artifact_list_retry_after: Option<u64>,
     pub(crate) in_flight_set_cwds: HashMap<String, String>,
     pub(crate) speak_pending: bool,
     pub(crate) preset_sync_pending: bool,
     pub(crate) preset_edit_in_flight: bool,
     pub(crate) agent_sync_pending: bool,
-    pub(crate) agent_sync_retry_after: Option<Instant>,
+    pub(crate) agent_sync_retry_after: Option<u64>,
     pub(crate) buddy_start_in_flight: bool,
 }
 
@@ -182,19 +184,21 @@ pub(crate) struct ExpiredPendingSweep {
     pub(crate) shm_timeout_err: Option<String>,
     pub(crate) print_shm_timeout: Option<(String, String)>,
     pub(crate) preset_sync: Option<bool>,
+    pub(crate) timeout_count: u64,
+    pub(crate) timed_out_kinds: Vec<&'static str>,
 }
 
 pub(crate) fn sweep_expired_pending_reqs(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     flags: &mut BridgePendingFlags,
     shm_backoff: &mut ReconnectMachine,
-    now: Instant,
-    timeout: Duration,
+    now_ms: u64,
+    timeout_ms: u64,
 ) -> ExpiredPendingSweep {
     let expired_ids: Vec<u64> = pending
         .iter()
         .filter_map(|(&id, req)| {
-            (now.saturating_duration_since(req.sent_at) >= timeout).then_some(id)
+            (now_ms.saturating_sub(req.sent_at_ms) >= timeout_ms).then_some(id)
         })
         .collect();
     let mut expired_buddy_asks = Vec::new();
@@ -202,11 +206,15 @@ pub(crate) fn sweep_expired_pending_reqs(
     let mut shm_timeout_err = None;
     let mut print_shm_timeout = None;
     let mut expired_preset_sync = None;
+    let mut timeout_count = 0_u64;
+    let mut timed_out_kinds = Vec::new();
     for id in expired_ids {
         let Some(req) = pending.remove(&id) else {
             continue;
         };
-        let elapsed_ms = now.saturating_duration_since(req.sent_at).as_millis();
+        let elapsed_ms = now_ms.saturating_sub(req.sent_at_ms);
+        timeout_count = timeout_count.saturating_add(1);
+        timed_out_kinds.push(pending_mux_req_kind_name(&req.kind));
         eprintln!(
             "owo-mux RPC '{}' (id={id}, dst={}) timed out after {elapsed_ms}ms",
             req.method, req.dst
@@ -214,12 +222,14 @@ pub(crate) fn sweep_expired_pending_reqs(
         match req.kind {
             PendingMuxReq::LogSubscribe | PendingMuxReq::LogUnsubscribe => {
                 flags.log_sub_pending = false;
-                flags.log_sub_retry_after = Some(now + Duration::from_secs(2));
+                flags.log_sub_retry_after = Some(now_ms.saturating_add(2_000));
             }
             PendingMuxReq::StreamOpenBuddyShm => {
                 flags.shm_pending = false;
                 let delay = shm_backoff.on_failure();
-                flags.shm_retry_after = Some(now + delay);
+                flags.shm_retry_after = Some(
+                    now_ms.saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+                );
                 shm_timeout_err = Some(format!(
                     "stream.open for buddy SHM timed out after {elapsed_ms}ms"
                 ));
@@ -235,7 +245,7 @@ pub(crate) fn sweep_expired_pending_reqs(
             PendingMuxReq::Workspace { .. } => flags.workspace_pending = false,
             PendingMuxReq::ArtifactList { .. } => {
                 flags.artifact_list_pending = false;
-                flags.artifact_list_retry_after = Some(now + Duration::from_secs(2));
+                flags.artifact_list_retry_after = Some(now_ms.saturating_add(2_000));
             }
             PendingMuxReq::PtySessionSetCwd { session, cwd } => {
                 if flags
@@ -252,14 +262,14 @@ pub(crate) fn sweep_expired_pending_reqs(
             PendingMuxReq::PtySessionList { .. } => {
                 flags.pty_list_pending = false;
                 flags.pty_bootstrap_pending = false;
-                flags.pty_retry_after = Some(now + Duration::from_secs(2));
+                flags.pty_retry_after = Some(now_ms.saturating_add(2_000));
             }
             PendingMuxReq::PtyBoxStatus => flags.box_status_pending = false,
             PendingMuxReq::PtySessionCreate { .. }
             | PendingMuxReq::PtyStreamOpen { .. }
             | PendingMuxReq::PtyReconnect { .. } => {
                 flags.pty_bootstrap_pending = false;
-                flags.pty_retry_after = Some(now + Duration::from_secs(2));
+                flags.pty_retry_after = Some(now_ms.saturating_add(2_000));
             }
             PendingMuxReq::BuddyAsk { request_id } => {
                 expired_buddy_asks.push(request_id);
@@ -274,12 +284,50 @@ pub(crate) fn sweep_expired_pending_reqs(
             }
             PendingMuxReq::PtyAgentSync => {
                 flags.agent_sync_pending = false;
-                flags.agent_sync_retry_after = Some(now + Duration::from_secs(5));
+                flags.agent_sync_retry_after = Some(now_ms.saturating_add(5_000));
             }
             PendingMuxReq::ServiceStart { ref service_id } if service_id == "buddy" => {
                 flags.buddy_start_in_flight = false;
             }
-            _ => {}
+            PendingMuxReq::ConfigGet { .. }
+            | PendingMuxReq::ConfigSchema
+            | PendingMuxReq::ComponentList
+            | PendingMuxReq::ServiceDiscover
+            | PendingMuxReq::AuthSwitch
+            | PendingMuxReq::AuthSwitchConfirm
+            | PendingMuxReq::AuthLogin
+            | PendingMuxReq::AuthLogout
+            | PendingMuxReq::AuthProbe
+            | PendingMuxReq::BuddyAction
+            | PendingMuxReq::PtyBoxWake
+            | PendingMuxReq::PtySessionResize
+            | PendingMuxReq::PtySessionRename
+            | PendingMuxReq::PtySessionMove
+            | PendingMuxReq::PtySessionClose
+            | PendingMuxReq::PtySessionSend
+            | PendingMuxReq::PtyFolderCreate
+            | PendingMuxReq::PtyFolderRename
+            | PendingMuxReq::PtyFolderDelete
+            | PendingMuxReq::PtyFilePush { .. }
+            | PendingMuxReq::ArtifactOpen { .. }
+            | PendingMuxReq::PtyArtifactPull { .. }
+            | PendingMuxReq::PluginLaunch { .. }
+            | PendingMuxReq::ExternalAppClose
+            | PendingMuxReq::ServiceStart { .. }
+            | PendingMuxReq::ServiceStopForRestart { .. }
+            | PendingMuxReq::UpdaterCheck
+            | PendingMuxReq::SpeakAction { .. }
+            | PendingMuxReq::RequestPermission { .. }
+            | PendingMuxReq::AuthPermList
+            | PendingMuxReq::AuthPermReport
+            | PendingMuxReq::AuthPermAudit
+            | PendingMuxReq::AuthPermAuditForUnlock { .. }
+            | PendingMuxReq::AuthPermGuide { .. }
+            | PendingMuxReq::StateWatchResync => {
+                flags.auth_pending = false;
+                flags.speak_pending = false;
+                flags.health_pending = false;
+            }
         }
     }
     ExpiredPendingSweep {
@@ -288,6 +336,68 @@ pub(crate) fn sweep_expired_pending_reqs(
         shm_timeout_err,
         print_shm_timeout,
         preset_sync: expired_preset_sync,
+        timeout_count,
+        timed_out_kinds,
+    }
+}
+
+pub(crate) fn pending_mux_req_kind_name(kind: &PendingMuxReq) -> &'static str {
+    match kind {
+        PendingMuxReq::ConfigGet { .. } => "ConfigGet",
+        PendingMuxReq::ConfigSchema => "ConfigSchema",
+        PendingMuxReq::ComponentList => "ComponentList",
+        PendingMuxReq::ServiceDiscover => "ServiceDiscover",
+        PendingMuxReq::LogSubscribe => "LogSubscribe",
+        PendingMuxReq::LogUnsubscribe => "LogUnsubscribe",
+        PendingMuxReq::ServiceHealth => "ServiceHealth",
+        PendingMuxReq::AuthList => "AuthList",
+        PendingMuxReq::Workspace { .. } => "Workspace",
+        PendingMuxReq::AuthSwitch => "AuthSwitch",
+        PendingMuxReq::AuthSwitchConfirm => "AuthSwitchConfirm",
+        PendingMuxReq::AuthLogin => "AuthLogin",
+        PendingMuxReq::AuthLogout => "AuthLogout",
+        PendingMuxReq::AuthProbe => "AuthProbe",
+        PendingMuxReq::BuddyAction => "BuddyAction",
+        PendingMuxReq::BuddyAsk { .. } => "BuddyAsk",
+        PendingMuxReq::HelperApprove { .. } => "HelperApprove",
+        PendingMuxReq::SpeakDictationList => "SpeakDictationList",
+        PendingMuxReq::PtySessionList { .. } => "PtySessionList",
+        PendingMuxReq::PtyFolderList => "PtyFolderList",
+        PendingMuxReq::PtyBoxStatus => "PtyBoxStatus",
+        PendingMuxReq::PtyBoxWake => "PtyBoxWake",
+        PendingMuxReq::StreamOpenBuddyShm => "StreamOpenBuddyShm",
+        PendingMuxReq::StreamOpenPrintShm { .. } => "StreamOpenPrintShm",
+        PendingMuxReq::PtySessionCreate { .. } => "PtySessionCreate",
+        PendingMuxReq::PtyStreamOpen { .. } => "PtyStreamOpen",
+        PendingMuxReq::PtySessionResize => "PtySessionResize",
+        PendingMuxReq::PtySessionRename => "PtySessionRename",
+        PendingMuxReq::PtySessionMove => "PtySessionMove",
+        PendingMuxReq::PtySessionSetCwd { .. } => "PtySessionSetCwd",
+        PendingMuxReq::PtySessionClose => "PtySessionClose",
+        PendingMuxReq::PtySessionSend => "PtySessionSend",
+        PendingMuxReq::PtyFolderCreate => "PtyFolderCreate",
+        PendingMuxReq::PtyFolderRename => "PtyFolderRename",
+        PendingMuxReq::PtyFolderDelete => "PtyFolderDelete",
+        PendingMuxReq::PtyReconnect { .. } => "PtyReconnect",
+        PendingMuxReq::PtyFilePush { .. } => "PtyFilePush",
+        PendingMuxReq::ArtifactList { .. } => "ArtifactList",
+        PendingMuxReq::ArtifactOpen { .. } => "ArtifactOpen",
+        PendingMuxReq::PtyArtifactPull { .. } => "PtyArtifactPull",
+        PendingMuxReq::PtyPresetSync { .. } => "PtyPresetSync",
+        PendingMuxReq::PtyAgentSync => "PtyAgentSync",
+        PendingMuxReq::PluginLaunch { .. } => "PluginLaunch",
+        PendingMuxReq::ExternalAppClose => "ExternalAppClose",
+        PendingMuxReq::ServiceStart { .. } => "ServiceStart",
+        PendingMuxReq::ServiceStopForRestart { .. } => "ServiceStopForRestart",
+        PendingMuxReq::UpdaterCheck => "UpdaterCheck",
+        PendingMuxReq::SpeakAction { .. } => "SpeakAction",
+        PendingMuxReq::RequestPermission { .. } => "RequestPermission",
+        PendingMuxReq::AuthPermList => "AuthPermList",
+        PendingMuxReq::AuthPermReport => "AuthPermReport",
+        PendingMuxReq::AuthPermAudit => "AuthPermAudit",
+        PendingMuxReq::AuthPermAuditForUnlock { .. } => "AuthPermAuditForUnlock",
+        PendingMuxReq::AuthPermGuide { .. } => "AuthPermGuide",
+        PendingMuxReq::StateWatchResync => "StateWatchResync",
     }
 }
 
@@ -312,11 +422,15 @@ pub(crate) fn send_stream_close<W: io::Write>(
                 ts_ms: None,
             };
             if let Err(err) = write_frame(stream, &env, max_frame_bytes) {
-                eprintln!("owo-mux stream.close(stream_id={stream_id}, reason={reason}) write failed: {err}");
+                eprintln!(
+                    "owo-mux stream.close(stream_id={stream_id}, reason={reason}) write failed: {err}"
+                );
             }
         }
         Err(err) => {
-            eprintln!("owo-mux stream.close(stream_id={stream_id}, reason={reason}) serialize failed: {err}");
+            eprintln!(
+                "owo-mux stream.close(stream_id={stream_id}, reason={reason}) serialize failed: {err}"
+            );
         }
     }
 }
@@ -351,6 +465,7 @@ pub(crate) fn drain_late_stream_open_reply(
     send_stream_close(stream, max_frame_bytes, sid, "late_timeout");
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_req<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -359,6 +474,7 @@ pub(crate) fn send_req<W: io::Write>(
     method: &str,
     params: Map<String, Value>,
     kind: PendingMuxReq,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let id = *next_req_id;
     *next_req_id = next_req_id.saturating_add(2);
@@ -385,7 +501,7 @@ pub(crate) fn send_req<W: io::Write>(
             kind,
             method: method.to_owned(),
             dst,
-            sent_at: Instant::now(),
+            sent_at_ms: now_ms,
             req_bytes,
         },
     );
@@ -397,8 +513,9 @@ pub(crate) fn send_config_get<W: io::Write>(
     next_req_id: &mut u64,
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
-    send_config_get_with_reset(stream, next_req_id, pending, max_frame_bytes, false)
+    send_config_get_with_reset(stream, next_req_id, pending, max_frame_bytes, false, now_ms)
 }
 
 pub(crate) fn send_config_get_with_reset<W: io::Write>(
@@ -407,6 +524,7 @@ pub(crate) fn send_config_get_with_reset<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     reset_omitted: bool,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     send_req(
         stream,
@@ -416,6 +534,7 @@ pub(crate) fn send_config_get_with_reset<W: io::Write>(
         "config.get",
         Map::new(),
         PendingMuxReq::ConfigGet { reset_omitted },
+        now_ms,
     )
 }
 
@@ -425,6 +544,7 @@ pub(crate) fn send_service_start<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     service_id: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut params = Map::new();
     params.insert("service_id".into(), Value::String(service_id.to_owned()));
@@ -438,6 +558,7 @@ pub(crate) fn send_service_start<W: io::Write>(
         PendingMuxReq::ServiceStart {
             service_id: service_id.to_owned(),
         },
+        now_ms,
     )
 }
 
@@ -456,6 +577,7 @@ pub(crate) fn request_shm_stream<W: io::Write>(
     max_frame_bytes: usize,
     spec: ShmStreamSpec<'_>,
     pending_flag: &mut bool,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let open = StreamOpenParams {
         service_id: spec.service_id.to_owned(),
@@ -483,6 +605,7 @@ pub(crate) fn request_shm_stream<W: io::Write>(
         "stream.open",
         map,
         spec.kind,
+        now_ms,
     )
 }
 
@@ -543,7 +666,9 @@ pub(crate) fn recv_shm_stream_open_fd(
     if n != 4 || got_tag != raw_sid {
         return Err((
             Some(raw_sid),
-            format!("SCM_RIGHTS tag mismatch for stream_id={raw_sid}: read {n} bytes (tag={got_tag})"),
+            format!(
+                "SCM_RIGHTS tag mismatch for stream_id={raw_sid}: read {n} bytes (tag={got_tag})"
+            ),
         ));
     }
     Ok((raw_sid, fd))
@@ -581,6 +706,7 @@ pub(crate) fn send_pty_session_create_args<W: io::Write>(
     max_frame_bytes: usize,
     args: Map<String, Value>,
     kind: PendingMuxReq,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut params = Map::new();
     params.insert("service_id".into(), Value::String("ptyd".to_owned()));
@@ -595,6 +721,7 @@ pub(crate) fn send_pty_session_create_args<W: io::Write>(
         "service.call",
         params,
         kind,
+        now_ms,
     )
 }
 
@@ -604,6 +731,7 @@ pub(crate) fn request_pty_session_create<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     spec: PtyCreateSpec<'_>,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("title".into(), Value::String(spec.title.to_owned()));
@@ -646,8 +774,8 @@ pub(crate) fn request_pty_session_create<W: io::Write>(
     args.insert("spawn_pty".into(), Value::Bool(true));
 
     let explicit_sid = spec.session_id.filter(|s| !s.is_empty());
-    let retry_args = (explicit_sid.is_some() && spec.preset_id.is_none())
-        .then(|| Box::new(args.clone()));
+    let retry_args =
+        (explicit_sid.is_some() && spec.preset_id.is_none()).then(|| Box::new(args.clone()));
     if let Some(sid) = explicit_sid {
         args.insert("session_id".into(), Value::String(sid.to_owned()));
     }
@@ -663,9 +791,11 @@ pub(crate) fn request_pty_session_create<W: io::Write>(
             is_auto_bootstrap: spec.is_auto_bootstrap,
             retry_args,
         },
+        now_ms,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_auth_perm_call<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -674,6 +804,7 @@ pub(crate) fn send_auth_perm_call<W: io::Write>(
     action: &str,
     arguments: Value,
     kind: PendingMuxReq,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let timeout_ms: u64 = if action == "perm_audit" {
         15_000
@@ -693,6 +824,7 @@ pub(crate) fn send_auth_perm_call<W: io::Write>(
         "service.call",
         params,
         kind,
+        now_ms,
     )
 }
 
@@ -702,6 +834,7 @@ pub(crate) fn send_mux_perm_report<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     entries: Vec<MuxTccProbeEntry>,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let perms_json: Vec<Value> = entries
         .into_iter()
@@ -719,6 +852,7 @@ pub(crate) fn send_mux_perm_report<W: io::Write>(
             "permissions": perms_json,
         }),
         PendingMuxReq::AuthPermReport,
+        now_ms,
     )
 }
 
@@ -729,6 +863,7 @@ pub(crate) fn request_plugin_launch<W: io::Write>(
     max_frame_bytes: usize,
     service_id: &str,
     action: Option<&str>,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     if let Some(act) = action.filter(|s| !s.trim().is_empty()) {
         request_service_call_empty(
@@ -741,6 +876,7 @@ pub(crate) fn request_plugin_launch<W: io::Write>(
             PendingMuxReq::PluginLaunch {
                 service_id: service_id.to_owned(),
             },
+            now_ms,
         )
     } else {
         let mut params = Map::new();
@@ -755,6 +891,7 @@ pub(crate) fn request_plugin_launch<W: io::Write>(
             PendingMuxReq::PluginLaunch {
                 service_id: service_id.to_owned(),
             },
+            now_ms,
         )
     }
 }
@@ -765,6 +902,7 @@ pub(crate) fn request_external_app_close<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     service_id: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     request_service_call_empty(
         stream,
@@ -774,6 +912,7 @@ pub(crate) fn request_external_app_close<W: io::Write>(
         service_id,
         "close",
         PendingMuxReq::ExternalAppClose,
+        now_ms,
     )
 }
 
@@ -786,7 +925,10 @@ pub(crate) fn publish_mux_state<W: io::Write>(
     payload: Map<String, Value>,
 ) -> Result<(), CtlError> {
     let mut params = Map::new();
-    params.insert("service_id".into(), Value::String(MUX_SERVICE_ID.to_owned()));
+    params.insert(
+        "service_id".into(),
+        Value::String(MUX_SERVICE_ID.to_owned()),
+    );
     params.insert("key".into(), Value::String(key.to_owned()));
     params.insert("payload".into(), Value::Object(payload));
     let env = Envelope::Notify {
@@ -798,6 +940,7 @@ pub(crate) fn publish_mux_state<W: io::Write>(
     write_frame(stream, &env, max_frame_bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_service_call_empty<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -806,6 +949,7 @@ pub(crate) fn request_service_call_empty<W: io::Write>(
     service_id: &str,
     action: &str,
     kind: PendingMuxReq,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut params = Map::new();
     params.insert("service_id".into(), Value::String(service_id.to_owned()));
@@ -819,6 +963,7 @@ pub(crate) fn request_service_call_empty<W: io::Write>(
         "service.call",
         params,
         kind,
+        now_ms,
     )
 }
 
@@ -887,6 +1032,7 @@ pub(crate) fn request_auth_shell_action<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     action: &AuthShellAction,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let (action_name, args) = encode_auth_shell_action(action);
     let kind = match action {
@@ -908,6 +1054,7 @@ pub(crate) fn request_auth_shell_action<W: io::Write>(
         "service.call",
         params,
         kind,
+        now_ms,
     )
 }
 
@@ -935,7 +1082,9 @@ pub fn encode_buddy_shell_action(action: &BuddyShellAction) -> (&'static str, Ma
             args.insert("slot".into(), Value::String(slot.clone()));
             args.insert(
                 "gear_id".into(),
-                gear_id.as_ref().map_or(Value::Null, |g| Value::String(g.clone())),
+                gear_id
+                    .as_ref()
+                    .map_or(Value::Null, |g| Value::String(g.clone())),
             );
             ("equip", args)
         }
@@ -991,8 +1140,16 @@ pub(crate) fn emit_mux_buddy_event<W: io::Write>(
     let emit = encode_mux_buddy_event(event);
     let params = match serde_json::to_value(&emit) {
         Ok(Value::Object(map)) => map,
-        Ok(_) => return Err(CtlError::InvalidFrame("events.emit params must be object".into())),
-        Err(err) => return Err(CtlError::InvalidFrame(format!("serialize events.emit: {err}"))),
+        Ok(_) => {
+            return Err(CtlError::InvalidFrame(
+                "events.emit params must be object".into(),
+            ));
+        }
+        Err(err) => {
+            return Err(CtlError::InvalidFrame(format!(
+                "serialize events.emit: {err}"
+            )));
+        }
     };
     write_frame(
         stream,
@@ -1012,6 +1169,7 @@ pub(crate) fn request_buddy_shell_action<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     action: &BuddyShellAction,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let (action_name, args) = encode_buddy_shell_action(action);
     let mut params = Map::new();
@@ -1032,6 +1190,7 @@ pub(crate) fn request_buddy_shell_action<W: io::Write>(
         "service.call",
         params,
         kind,
+        now_ms,
     )
 }
 
@@ -1042,6 +1201,7 @@ pub(crate) fn request_pty_stream_open<W: io::Write>(
     max_frame_bytes: usize,
     ui_session_id: &str,
     pty_session_id: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     request_pty_stream_open_with_framing(
         stream,
@@ -1051,9 +1211,11 @@ pub(crate) fn request_pty_stream_open<W: io::Write>(
         ui_session_id,
         pty_session_id,
         true,
+        now_ms,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_stream_open_with_framing<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -1062,6 +1224,7 @@ pub(crate) fn request_pty_stream_open_with_framing<W: io::Write>(
     ui_session_id: &str,
     pty_session_id: &str,
     framed: bool,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let purpose = if framed {
         format!("pty-framed.{pty_session_id}")
@@ -1097,9 +1260,11 @@ pub(crate) fn request_pty_stream_open_with_framing<W: io::Write>(
             pty_session_id: pty_session_id.to_owned(),
             framed,
         },
+        now_ms,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_session_resize<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -1108,6 +1273,7 @@ pub(crate) fn request_pty_session_resize<W: io::Write>(
     session_id: &str,
     dims: (u16, u16),
     metrics: TerminalCellMetrics,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let clamped_cols = dims.0.max(20);
     let clamped_rows = dims.1.max(6);
@@ -1132,6 +1298,7 @@ pub(crate) fn request_pty_session_resize<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtySessionResize,
+        now_ms,
     )
 }
 
@@ -1141,6 +1308,7 @@ pub(crate) fn request_pty_session_close<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     session_id: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("session_id".into(), Value::String(session_id.to_owned()));
@@ -1158,6 +1326,7 @@ pub(crate) fn request_pty_session_close<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtySessionClose,
+        now_ms,
     )
 }
 
@@ -1168,6 +1337,7 @@ pub(crate) fn request_pty_session_send<W: io::Write>(
     max_frame_bytes: usize,
     session_id: &str,
     data: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("session_id".into(), Value::String(session_id.to_owned()));
@@ -1186,6 +1356,7 @@ pub(crate) fn request_pty_session_send<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtySessionSend,
+        now_ms,
     )
 }
 
@@ -1196,6 +1367,7 @@ pub(crate) fn request_pty_session_rename<W: io::Write>(
     max_frame_bytes: usize,
     session_id: &str,
     title: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("session_id".into(), Value::String(session_id.to_owned()));
@@ -1214,9 +1386,11 @@ pub(crate) fn request_pty_session_rename<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtySessionRename,
+        now_ms,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_session_set_cwd<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -1225,17 +1399,18 @@ pub(crate) fn request_pty_session_set_cwd<W: io::Write>(
     ui_session_id: &str,
     pty_session_id: &str,
     cwd: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
-    args.insert("session_id".into(), Value::String(pty_session_id.to_owned()));
+    args.insert(
+        "session_id".into(),
+        Value::String(pty_session_id.to_owned()),
+    );
     args.insert("cwd".into(), Value::String(cwd.to_owned()));
 
     let mut params = Map::new();
     params.insert("service_id".into(), Value::String("ptyd".to_owned()));
-    params.insert(
-        "action".into(),
-        Value::String("session_set_cwd".to_owned()),
-    );
+    params.insert("action".into(), Value::String("session_set_cwd".to_owned()));
     params.insert("arguments".into(), Value::Object(args));
 
     send_req(
@@ -1249,6 +1424,7 @@ pub(crate) fn request_pty_session_set_cwd<W: io::Write>(
             session: ui_session_id.to_owned(),
             cwd: cwd.to_owned(),
         },
+        now_ms,
     )
 }
 
@@ -1259,6 +1435,7 @@ pub(crate) fn request_pty_session_move<W: io::Write>(
     max_frame_bytes: usize,
     session_id: &str,
     folder_id: Option<&str>,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("session_id".into(), Value::String(session_id.to_owned()));
@@ -1283,9 +1460,11 @@ pub(crate) fn request_pty_session_move<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtySessionMove,
+        now_ms,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_folder_create<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -1294,6 +1473,7 @@ pub(crate) fn request_pty_folder_create<W: io::Write>(
     folder_id: &str,
     name: &str,
     sort_order: i64,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("folder_id".into(), Value::String(folder_id.to_owned()));
@@ -1313,6 +1493,7 @@ pub(crate) fn request_pty_folder_create<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtyFolderCreate,
+        now_ms,
     )
 }
 
@@ -1323,6 +1504,7 @@ pub(crate) fn request_pty_folder_rename<W: io::Write>(
     max_frame_bytes: usize,
     folder_id: &str,
     name: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("folder_id".into(), Value::String(folder_id.to_owned()));
@@ -1341,6 +1523,7 @@ pub(crate) fn request_pty_folder_rename<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtyFolderRename,
+        now_ms,
     )
 }
 
@@ -1350,6 +1533,7 @@ pub(crate) fn request_pty_folder_delete<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     folder_id: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("folder_id".into(), Value::String(folder_id.to_owned()));
@@ -1367,9 +1551,11 @@ pub(crate) fn request_pty_folder_delete<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtyFolderDelete,
+        now_ms,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_reconnect<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -1378,6 +1564,7 @@ pub(crate) fn request_pty_reconnect<W: io::Write>(
     ui_session_id: &str,
     pty_session_id: Option<String>,
     host_id: &str,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("host_id".into(), Value::String(host_id.to_owned()));
@@ -1399,6 +1586,7 @@ pub(crate) fn request_pty_reconnect<W: io::Write>(
             pty_session_id,
             host_id: host_id.to_owned(),
         },
+        now_ms,
     )
 }
 
@@ -1415,6 +1603,7 @@ pub(crate) fn request_pty_file_push<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     spec: PtyFilePushSpec<'_>,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
     args.insert("host_id".into(), Value::String(spec.host_id.to_owned()));
@@ -1441,6 +1630,7 @@ pub(crate) fn request_pty_file_push<W: io::Write>(
         PendingMuxReq::PtyFilePush {
             ui_session_id: spec.ui_session_id.to_owned(),
         },
+        now_ms,
     )
 }
 
@@ -1451,6 +1641,7 @@ pub(crate) fn request_pty_artifact_pull<W: io::Write>(
     max_frame_bytes: usize,
     artifact: &ArtifactRef,
     ssh_target: Option<&str>,
+    now_ms: u64,
 ) -> Result<(), CtlError> {
     let art_val = serde_json::to_value(artifact)
         .map_err(|err| CtlError::InvalidParams(format!("serialize artifact_pull failed: {err}")))?;
@@ -1475,6 +1666,7 @@ pub(crate) fn request_pty_artifact_pull<W: io::Write>(
         PendingMuxReq::PtyArtifactPull {
             artifact_id: artifact.artifact_id.clone(),
         },
+        now_ms,
     )
 }
 
@@ -1540,12 +1732,12 @@ mod tests {
         }
     }
 
-    fn in_flight(kind: PendingMuxReq, sent_at: Instant) -> InFlightMuxReq {
+    fn in_flight(kind: PendingMuxReq, sent_at_ms: u64) -> InFlightMuxReq {
         InFlightMuxReq {
             kind,
             method: "service.call".into(),
             dst: "ptyd".into(),
-            sent_at,
+            sent_at_ms,
             req_bytes: 32,
         }
     }
@@ -1567,16 +1759,28 @@ mod tests {
 
         fn send_and_decode<F>(&mut self, f: F) -> TestResult<DecodedReq>
         where
-            F: FnOnce(&mut Vec<u8>, &mut u64, &mut HashMap<u64, InFlightMuxReq>) -> Result<(), CtlError>,
+            F: FnOnce(
+                &mut Vec<u8>,
+                &mut u64,
+                &mut HashMap<u64, InFlightMuxReq>,
+            ) -> Result<(), CtlError>,
         {
             self.buf.clear();
             f(&mut self.buf, &mut self.next_id, &mut self.pending)?;
             decode_req(&self.buf)
         }
 
-        fn assert_ptyd_call<F>(&mut self, expected_action: &str, f: F) -> TestResult<(u64, Map<String, Value>)>
+        fn assert_ptyd_call<F>(
+            &mut self,
+            expected_action: &str,
+            f: F,
+        ) -> TestResult<(u64, Map<String, Value>)>
         where
-            F: FnOnce(&mut Vec<u8>, &mut u64, &mut HashMap<u64, InFlightMuxReq>) -> Result<(), CtlError>,
+            F: FnOnce(
+                &mut Vec<u8>,
+                &mut u64,
+                &mut HashMap<u64, InFlightMuxReq>,
+            ) -> Result<(), CtlError>,
         {
             let (id, method, params) = self.send_and_decode(f)?;
             assert_eq!(method, "service.call");
@@ -1594,31 +1798,85 @@ mod tests {
     #[test]
     fn sweep_expired_pending_reqs_handles_timeouts_retry_after_and_shm_backoff() -> TestResult {
         // Anchor forward from `base` so Instant arithmetic never underflows on fresh VMs.
-        let base = Instant::now();
+        let base = 1_000_u64;
         let stale = base;
-        let fresh = base + Duration::from_secs(18);
-        let now = base + Duration::from_secs(20);
+        let fresh = base + 18_000;
+        let now = base + 20_000;
 
         let mut pending = HashMap::new();
         let entries = [
             (1, PendingMuxReq::LogSubscribe, stale),
             (3, PendingMuxReq::StreamOpenBuddyShm, stale),
-            (5, PendingMuxReq::StreamOpenPrintShm { device_id: "x1c-01".into() }, stale),
+            (
+                5,
+                PendingMuxReq::StreamOpenPrintShm {
+                    device_id: "x1c-01".into(),
+                },
+                stale,
+            ),
             (7, PendingMuxReq::ServiceHealth, stale),
-            (9, PendingMuxReq::Workspace { sid: "s1".into(), cwd: "/tmp/ws".into(), is_refresh: false }, stale),
-            (11, PendingMuxReq::ArtifactList { session: "s1".into(), pty: "p1".into(), cwd: "/tmp/ws".into() }, stale),
-            (13, PendingMuxReq::PtySessionSetCwd { session: "s1".into(), cwd: "/tmp/old".into() }, stale),
-            (15, PendingMuxReq::PtySessionSetCwd { session: "s2".into(), cwd: "/tmp/stale".into() }, stale),
+            (
+                9,
+                PendingMuxReq::Workspace {
+                    sid: "s1".into(),
+                    cwd: "/tmp/ws".into(),
+                    is_refresh: false,
+                },
+                stale,
+            ),
+            (
+                11,
+                PendingMuxReq::ArtifactList {
+                    session: "s1".into(),
+                    pty: "p1".into(),
+                    cwd: "/tmp/ws".into(),
+                },
+                stale,
+            ),
+            (
+                13,
+                PendingMuxReq::PtySessionSetCwd {
+                    session: "s1".into(),
+                    cwd: "/tmp/old".into(),
+                },
+                stale,
+            ),
+            (
+                15,
+                PendingMuxReq::PtySessionSetCwd {
+                    session: "s2".into(),
+                    cwd: "/tmp/stale".into(),
+                },
+                stale,
+            ),
             (17, PendingMuxReq::AuthList, stale),
             (19, PendingMuxReq::SpeakDictationList, stale),
             (21, PendingMuxReq::PtyFolderList, stale),
-            (23, PendingMuxReq::PtySessionList { requested_active: "s1".into() }, stale),
+            (
+                23,
+                PendingMuxReq::PtySessionList {
+                    requested_active: "s1".into(),
+                },
+                stale,
+            ),
             (25, PendingMuxReq::PtyBoxStatus, stale),
             (27, PendingMuxReq::BuddyAsk { request_id: 9001 }, stale),
             (29, PendingMuxReq::PtyPresetSync { is_edit: true }, stale),
             (31, PendingMuxReq::PtyAgentSync, stale),
-            (33, PendingMuxReq::ServiceStart { service_id: "buddy".into() }, stale),
-            (35, PendingMuxReq::ServiceStart { service_id: "ptyd".into() }, fresh),
+            (
+                33,
+                PendingMuxReq::ServiceStart {
+                    service_id: "buddy".into(),
+                },
+                stale,
+            ),
+            (
+                35,
+                PendingMuxReq::ServiceStart {
+                    service_id: "ptyd".into(),
+                },
+                fresh,
+            ),
         ];
         for (id, kind, sent_at) in entries {
             pending.insert(id, in_flight(kind, sent_at));
@@ -1643,8 +1901,12 @@ mod tests {
             buddy_start_in_flight: true,
             ..BridgePendingFlags::default()
         };
-        flags.in_flight_set_cwds.insert("s1".into(), "/tmp/old".into());
-        flags.in_flight_set_cwds.insert("s2".into(), "/tmp/newer".into());
+        flags
+            .in_flight_set_cwds
+            .insert("s1".into(), "/tmp/old".into());
+        flags
+            .in_flight_set_cwds
+            .insert("s2".into(), "/tmp/newer".into());
 
         let mut shm_backoff = ReconnectMachine::new(BackoffConfig::default(), 42);
         let sweep = sweep_expired_pending_reqs(
@@ -1652,11 +1914,11 @@ mod tests {
             &mut flags,
             &mut shm_backoff,
             now,
-            PENDING_RPC_TIMEOUT,
+            PENDING_RPC_TIMEOUT_MS,
         );
 
         assert!(!flags.log_sub_pending);
-        assert_eq!(flags.log_sub_retry_after, Some(now + Duration::from_secs(2)));
+        assert_eq!(flags.log_sub_retry_after, Some(now + 2_000));
         assert!(!flags.shm_pending);
         let first_retry = flags.shm_retry_after.ok_or("missing shm_retry_after")?;
         assert!(first_retry > now);
@@ -1670,7 +1932,7 @@ mod tests {
         assert!(!flags.health_pending);
         assert!(!flags.workspace_pending);
         assert!(!flags.artifact_list_pending);
-        assert_eq!(flags.artifact_list_retry_after, Some(now + Duration::from_secs(2)));
+        assert_eq!(flags.artifact_list_retry_after, Some(now + 2_000));
         assert!(!flags.in_flight_set_cwds.contains_key("s1"));
         assert_eq!(
             flags.in_flight_set_cwds.get("s2").map(String::as_str),
@@ -1682,7 +1944,7 @@ mod tests {
         assert!(!flags.pty_folder_list_pending);
         assert!(!flags.pty_list_pending);
         assert!(!flags.pty_bootstrap_pending);
-        assert_eq!(flags.pty_retry_after, Some(now + Duration::from_secs(2)));
+        assert_eq!(flags.pty_retry_after, Some(now + 2_000));
         assert!(!flags.box_status_pending);
         assert_eq!(sweep.buddy_asks, vec![9001]);
         assert!(sweep.helper_approvals.is_empty());
@@ -1690,16 +1952,16 @@ mod tests {
         assert!(!flags.preset_edit_in_flight);
         assert_eq!(sweep.preset_sync, Some(true));
         assert!(!flags.agent_sync_pending);
-        assert_eq!(flags.agent_sync_retry_after, Some(now + Duration::from_secs(5)));
+        assert_eq!(flags.agent_sync_retry_after, Some(now + 5_000));
         assert!(!flags.buddy_start_in_flight);
         assert_eq!(pending.len(), 1, "fresh entry must remain pending");
         assert!(pending.contains_key(&35));
 
         // Second buddy SHM timeout must advance backoff attempt further.
-        let now2 = now + Duration::from_secs(30);
+        let now2 = now + 30_000;
         pending.insert(
             37,
-            in_flight(PendingMuxReq::StreamOpenBuddyShm, base + Duration::from_secs(30)),
+            in_flight(PendingMuxReq::StreamOpenBuddyShm, base + 30_000),
         );
         flags.shm_pending = true;
         let sweep2 = sweep_expired_pending_reqs(
@@ -1707,12 +1969,14 @@ mod tests {
             &mut flags,
             &mut shm_backoff,
             now2,
-            PENDING_RPC_TIMEOUT,
+            PENDING_RPC_TIMEOUT_MS,
         );
         assert!(!flags.shm_pending);
         assert!(sweep2.shm_timeout_err.is_some());
         assert_eq!(shm_backoff.attempt(), 2);
-        let second_retry = flags.shm_retry_after.ok_or("missing second shm_retry_after")?;
+        let second_retry = flags
+            .shm_retry_after
+            .ok_or("missing second shm_retry_after")?;
         assert!(second_retry > now2);
 
         // Sweep each PTY bootstrap variant individually so none can mask another.
@@ -1743,16 +2007,27 @@ mod tests {
                 &mut flags,
                 &mut shm_backoff,
                 now2,
-                PENDING_RPC_TIMEOUT,
+                PENDING_RPC_TIMEOUT_MS,
             );
             assert!(!flags.pty_bootstrap_pending);
-            assert_eq!(flags.pty_retry_after, Some(now2 + Duration::from_secs(2)));
+            assert_eq!(flags.pty_retry_after, Some(now2 + 2_000));
         }
 
         // Remaining distinct branches: LogUnsubscribe, non-edit PtyPresetSync, non-buddy ServiceStart.
         pending.insert(51, in_flight(PendingMuxReq::LogUnsubscribe, base));
-        pending.insert(53, in_flight(PendingMuxReq::PtyPresetSync { is_edit: false }, base));
-        pending.insert(55, in_flight(PendingMuxReq::ServiceStart { service_id: "ptyd".into() }, base));
+        pending.insert(
+            53,
+            in_flight(PendingMuxReq::PtyPresetSync { is_edit: false }, base),
+        );
+        pending.insert(
+            55,
+            in_flight(
+                PendingMuxReq::ServiceStart {
+                    service_id: "ptyd".into(),
+                },
+                base,
+            ),
+        );
         flags.log_sub_pending = true;
         flags.log_sub_retry_after = None;
         flags.preset_sync_pending = true;
@@ -1763,10 +2038,10 @@ mod tests {
             &mut flags,
             &mut shm_backoff,
             now2,
-            PENDING_RPC_TIMEOUT,
+            PENDING_RPC_TIMEOUT_MS,
         );
         assert!(!flags.log_sub_pending);
-        assert_eq!(flags.log_sub_retry_after, Some(now2 + Duration::from_secs(2)));
+        assert_eq!(flags.log_sub_retry_after, Some(now2 + 2_000));
         assert!(!flags.preset_sync_pending);
         assert!(!flags.preset_edit_in_flight);
         assert_eq!(sweep3.preset_sync, Some(false));
@@ -1778,11 +2053,72 @@ mod tests {
     }
 
     #[test]
+    fn manual_clock_sweeps_previously_dropped_pending_variants_without_sleep() -> TestResult {
+        use crate::clock::{Clock, ManualClock};
+        use std::time::Instant;
+
+        let clock = ManualClock::new(1_000);
+        let sent_at = clock.now_ms();
+        let mut pending = HashMap::new();
+        let variants = [
+            PendingMuxReq::AuthPermList,
+            PendingMuxReq::UpdaterCheck,
+            PendingMuxReq::SpeakAction { action: "speak" },
+            PendingMuxReq::RequestPermission {
+                service_id: "mux".into(),
+                permission: "microphone".into(),
+            },
+            PendingMuxReq::AuthPermReport,
+            PendingMuxReq::AuthPermAudit,
+            PendingMuxReq::StateWatchResync,
+            PendingMuxReq::ConfigSchema,
+            PendingMuxReq::ComponentList,
+        ];
+        for (idx, kind) in variants.into_iter().enumerate() {
+            pending.insert(idx as u64 + 1, in_flight(kind, sent_at));
+        }
+        let mut flags = BridgePendingFlags {
+            auth_pending: true,
+            speak_pending: true,
+            health_pending: true,
+            ..BridgePendingFlags::default()
+        };
+        let mut shm_backoff = ReconnectMachine::new(BackoffConfig::default(), 7);
+        let wall_start = Instant::now();
+        clock.advance_ms(PENDING_RPC_TIMEOUT_MS);
+        let sweep = sweep_expired_pending_reqs(
+            &mut pending,
+            &mut flags,
+            &mut shm_backoff,
+            clock.now_ms(),
+            PENDING_RPC_TIMEOUT_MS,
+        );
+        let elapsed = wall_start.elapsed();
+        assert!(
+            elapsed.as_millis() < 50,
+            "ManualClock timeout sweep must finish in <50ms wall time, got {elapsed:?}"
+        );
+        assert!(
+            pending.is_empty(),
+            "every expired variant must leave the in-flight map"
+        );
+        assert_eq!(sweep.timeout_count, 9);
+        assert!(!flags.auth_pending);
+        assert!(!flags.speak_pending);
+        assert!(!flags.health_pending);
+        assert!(sweep.timed_out_kinds.contains(&"AuthPermList"));
+        assert!(sweep.timed_out_kinds.contains(&"UpdaterCheck"));
+        assert!(sweep.timed_out_kinds.contains(&"SpeakAction"));
+        assert!(sweep.timed_out_kinds.contains(&"RequestPermission"));
+        Ok(())
+    }
+
+    #[test]
     fn pillar5_helper_approve_timeout_sweep_unlocks_retry_without_clearing_card() -> TestResult {
         let approval_id = "apr_0123456789abcdef0123456789abcdef";
         let fresh_id = "apr_fedcba9876543210fedcba9876543210";
-        let base = Instant::now();
-        let now = base + Duration::from_secs(16);
+        let base = 1_000_u64;
+        let now = base + 16_000;
 
         let clock = ManualClock::new(1_000);
         let mut shell = BoringShell::new();
@@ -1850,7 +2186,7 @@ mod tests {
                     approval_id: fresh_id.into(),
                     decision: "deny".into(),
                 },
-                base + Duration::from_secs(13),
+                base + 13_000,
             ),
         );
 
@@ -1861,7 +2197,7 @@ mod tests {
             &mut flags,
             &mut shm_backoff,
             now,
-            PENDING_RPC_TIMEOUT,
+            PENDING_RPC_TIMEOUT_MS,
         );
         assert_eq!(sweep.helper_approvals, vec![approval_id.to_owned()]);
         assert!(!pending.contains_key(&101));
@@ -1893,24 +2229,33 @@ mod tests {
         let mut h = WireHarness::new();
 
         let (id, method, params) =
-            h.send_and_decode(|b, n, p| send_config_get(b, n, p, MAX_FRAME_BYTES))?;
+            h.send_and_decode(|b, n, p| send_config_get(b, n, p, MAX_FRAME_BYTES, 1_000))?;
         assert_eq!((id, h.next_id, method.as_str()), (1, 3, "config.get"));
         assert!(params.is_empty());
         let entry = h.pending.get(&1).ok_or("missing pending id 1")?;
         assert_eq!(entry.dst, "owod");
         assert!(entry.req_bytes > 0);
-        assert!(matches!(entry.kind, PendingMuxReq::ConfigGet { reset_omitted: false }));
+        assert!(matches!(
+            entry.kind,
+            PendingMuxReq::ConfigGet {
+                reset_omitted: false
+            }
+        ));
 
-        let (id, method, _) =
-            h.send_and_decode(|b, n, p| send_config_get_with_reset(b, n, p, MAX_FRAME_BYTES, true))?;
+        let (id, method, _) = h.send_and_decode(|b, n, p| {
+            send_config_get_with_reset(b, n, p, MAX_FRAME_BYTES, true, 1_000)
+        })?;
         assert_eq!((id, method.as_str()), (3, "config.get"));
         assert!(matches!(
             h.pending.get(&3).map(|r| &r.kind),
-            Some(PendingMuxReq::ConfigGet { reset_omitted: true })
+            Some(PendingMuxReq::ConfigGet {
+                reset_omitted: true
+            })
         ));
 
-        let (id, method, params) =
-            h.send_and_decode(|b, n, p| send_service_start(b, n, p, MAX_FRAME_BYTES, "buddy"))?;
+        let (id, method, params) = h.send_and_decode(|b, n, p| {
+            send_service_start(b, n, p, MAX_FRAME_BYTES, "buddy", 1_000)
+        })?;
         assert_eq!((id, method.as_str()), (5, "service.start"));
         assert_eq!(params.get("service_id"), Some(&json!("buddy")));
 
@@ -1940,6 +2285,7 @@ mod tests {
                     },
                 },
                 &mut shm_flag,
+                1_000,
             )
         })?;
         assert!(shm_flag);
@@ -1960,13 +2306,17 @@ mod tests {
                 "perm_audit",
                 json!({"host_id": "local"}),
                 PendingMuxReq::AuthPermAudit,
+                1_000,
             )
         })?;
         assert_eq!(method, "service.call");
         assert_eq!(params.get("service_id"), Some(&json!("auth")));
         assert_eq!(params.get("action"), Some(&json!("perm_audit")));
         assert_eq!(params.get("timeout_ms"), Some(&json!(15_000)));
-        assert_eq!(h.pending.get(&audit_id).map(|r| r.dst.as_str()), Some("auth"));
+        assert_eq!(
+            h.pending.get(&audit_id).map(|r| r.dst.as_str()),
+            Some("auth")
+        );
 
         let (_, _, params) = h.send_and_decode(|b, n, p| {
             send_mux_perm_report(
@@ -1978,6 +2328,7 @@ mod tests {
                     permission: "desktop".into(),
                     status: "granted".into(),
                 }],
+                1_000,
             )
         })?;
         assert_eq!(params.get("action"), Some(&json!("perm_report")));
@@ -1993,14 +2344,22 @@ mod tests {
         );
 
         let (_, method, params) = h.send_and_decode(|b, n, p| {
-            request_plugin_launch(b, n, p, MAX_FRAME_BYTES, "print", Some("open_window"))
+            request_plugin_launch(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                "print",
+                Some("open_window"),
+                1_000,
+            )
         })?;
         assert_eq!(method, "service.call");
         assert_eq!(params.get("service_id"), Some(&json!("print")));
         assert_eq!(params.get("action"), Some(&json!("open_window")));
 
         let (_, method, params) = h.send_and_decode(|b, n, p| {
-            request_plugin_launch(b, n, p, MAX_FRAME_BYTES, "print", Some("   "))
+            request_plugin_launch(b, n, p, MAX_FRAME_BYTES, "print", Some("   "), 1_000)
         })?;
         assert_eq!(method, "service.start");
         assert_eq!(params.get("service_id"), Some(&json!("print")));
@@ -2014,6 +2373,7 @@ mod tests {
                 "ptyd",
                 "box_wake",
                 PendingMuxReq::PtyBoxWake,
+                1_000,
             )
         })?;
         assert!(args.is_empty());
@@ -2066,7 +2426,7 @@ mod tests {
             let (enc_name, enc_args) = encode_auth_shell_action(&action);
             assert_eq!(enc_name, expected_name);
             let (_, method, params) = h.send_and_decode(|b, n, p| {
-                request_auth_shell_action(b, n, p, MAX_FRAME_BYTES, &action)
+                request_auth_shell_action(b, n, p, MAX_FRAME_BYTES, &action, 1_000)
             })?;
             assert_eq!(method, "service.call");
             assert_eq!(params.get("service_id"), Some(&json!("auth")));
@@ -2137,7 +2497,7 @@ mod tests {
             assert_eq!(enc_name, expected_name);
             assert_eq!(Value::Object(enc_args), expected_args);
             let (req_id, method, params) = h.send_and_decode(|b, n, p| {
-                request_buddy_shell_action(b, n, p, MAX_FRAME_BYTES, &action)
+                request_buddy_shell_action(b, n, p, MAX_FRAME_BYTES, &action, 1_000)
             })?;
             assert_eq!(method, "service.call");
             assert_eq!(params.get("service_id"), Some(&json!("buddy")));
@@ -2204,6 +2564,7 @@ mod tests {
                     program: Some("/bin/zsh"),
                     args: &cli_args,
                 },
+                1_000,
             )
         })?;
         assert_eq!(args.get("cols"), Some(&json!(20)));
@@ -2222,7 +2583,10 @@ mod tests {
         };
         assert_eq!(ui_session_id, "ui-1");
         assert!(*is_auto_bootstrap);
-        assert!(!retry_args.as_ref().ok_or("expected retry_args")?.contains_key("session_id"));
+        assert!(!retry_args
+            .as_ref()
+            .ok_or("expected retry_args")?
+            .contains_key("session_id"));
 
         // Preset create omits program/args and retry_args.
         let (preset_id, preset_args) = h.assert_ptyd_call("session_create", |b, n, p| {
@@ -2248,6 +2612,7 @@ mod tests {
                     program: Some("/bin/zsh"),
                     args: &cli_args,
                 },
+                1_000,
             )
         })?;
         assert_eq!(preset_args.get("preset_id"), Some(&json!("dev-claude")));
@@ -2255,7 +2620,10 @@ mod tests {
         assert!(!preset_args.contains_key("provider"));
         assert!(matches!(
             h.pending.get(&preset_id).map(|r| &r.kind),
-            Some(PendingMuxReq::PtySessionCreate { retry_args: None, .. })
+            Some(PendingMuxReq::PtySessionCreate {
+                retry_args: None,
+                ..
+            })
         ));
 
         // Remote SSH create omits local program/args and forwards host_id/transport/ssh_target.
@@ -2282,6 +2650,7 @@ mod tests {
                     program: Some("/bin/zsh"),
                     args: &cli_args,
                 },
+                1_000,
             )
         })?;
         assert_eq!(ssh_args.get("host_id"), Some(&json!("box-1")));
@@ -2290,7 +2659,7 @@ mod tests {
         assert!(!ssh_args.contains_key("program"));
 
         let (_, method, params) = h.send_and_decode(|b, n, p| {
-            request_pty_stream_open(b, n, p, MAX_FRAME_BYTES, "ui-1", "pty-1")
+            request_pty_stream_open(b, n, p, MAX_FRAME_BYTES, "ui-1", "pty-1", 1_000)
         })?;
         assert_eq!(method, "stream.open");
         assert_eq!(params.get("purpose"), Some(&json!("pty-framed.pty-1")));
@@ -2298,7 +2667,16 @@ mod tests {
         assert_eq!(params.get("fd_kind"), Some(&json!("socket")));
 
         let (_, _, params) = h.send_and_decode(|b, n, p| {
-            request_pty_stream_open_with_framing(b, n, p, MAX_FRAME_BYTES, "ui-1", "pty-1", false)
+            request_pty_stream_open_with_framing(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                "ui-1",
+                "pty-1",
+                false,
+                1_000,
+            )
         })?;
         assert_eq!(params.get("purpose"), Some(&json!("pty.pty-1")));
 
@@ -2311,6 +2689,7 @@ mod tests {
                 "pty-1",
                 (12, 4),
                 TerminalCellMetrics::default(),
+                1_000,
             )
         })?;
         assert_eq!(rargs.get("session_id"), Some(&json!("pty-1")));
@@ -2320,51 +2699,78 @@ mod tests {
         assert!(rargs.get("ypixel").and_then(Value::as_u64).unwrap_or(0) > 0);
 
         let (_, args) = h.assert_ptyd_call("session_close", |b, n, p| {
-            request_pty_session_close(b, n, p, MAX_FRAME_BYTES, "pty-1")
+            request_pty_session_close(b, n, p, MAX_FRAME_BYTES, "pty-1", 1_000)
         })?;
         assert_eq!(Value::Object(args), json!({"session_id": "pty-1"}));
 
         let (_, args) = h.assert_ptyd_call("session_send", |b, n, p| {
-            request_pty_session_send(b, n, p, MAX_FRAME_BYTES, "pty-1", "ls\n")
+            request_pty_session_send(b, n, p, MAX_FRAME_BYTES, "pty-1", "ls\n", 1_000)
         })?;
-        assert_eq!(Value::Object(args), json!({"session_id": "pty-1", "data": "ls\n"}));
+        assert_eq!(
+            Value::Object(args),
+            json!({"session_id": "pty-1", "data": "ls\n"})
+        );
 
         let (_, args) = h.assert_ptyd_call("session_rename", |b, n, p| {
-            request_pty_session_rename(b, n, p, MAX_FRAME_BYTES, "pty-1", "Renamed")
+            request_pty_session_rename(b, n, p, MAX_FRAME_BYTES, "pty-1", "Renamed", 1_000)
         })?;
-        assert_eq!(Value::Object(args), json!({"session_id": "pty-1", "title": "Renamed"}));
+        assert_eq!(
+            Value::Object(args),
+            json!({"session_id": "pty-1", "title": "Renamed"})
+        );
 
         let (cwd_id, args) = h.assert_ptyd_call("session_set_cwd", |b, n, p| {
-            request_pty_session_set_cwd(b, n, p, MAX_FRAME_BYTES, "ui-1", "pty-1", "/tmp")
+            request_pty_session_set_cwd(b, n, p, MAX_FRAME_BYTES, "ui-1", "pty-1", "/tmp", 1_000)
         })?;
-        assert_eq!(Value::Object(args), json!({"session_id": "pty-1", "cwd": "/tmp"}));
+        assert_eq!(
+            Value::Object(args),
+            json!({"session_id": "pty-1", "cwd": "/tmp"})
+        );
         assert!(matches!(
             h.pending.get(&cwd_id).map(|r| &r.kind),
             Some(PendingMuxReq::PtySessionSetCwd { session, cwd }) if session == "ui-1" && cwd == "/tmp"
         ));
 
         let (_, args) = h.assert_ptyd_call("session_move", |b, n, p| {
-            request_pty_session_move(b, n, p, MAX_FRAME_BYTES, "pty-1", Some("  "))
+            request_pty_session_move(b, n, p, MAX_FRAME_BYTES, "pty-1", Some("  "), 1_000)
         })?;
-        assert_eq!(Value::Object(args), json!({"session_id": "pty-1", "folder_id": null}));
+        assert_eq!(
+            Value::Object(args),
+            json!({"session_id": "pty-1", "folder_id": null})
+        );
 
         let (_, args) = h.assert_ptyd_call("folder_create", |b, n, p| {
-            request_pty_folder_create(b, n, p, MAX_FRAME_BYTES, "f1", "Work", 1)
+            request_pty_folder_create(b, n, p, MAX_FRAME_BYTES, "f1", "Work", 1, 1_000)
         })?;
-        assert_eq!(Value::Object(args), json!({"folder_id": "f1", "name": "Work", "sort_order": 1}));
+        assert_eq!(
+            Value::Object(args),
+            json!({"folder_id": "f1", "name": "Work", "sort_order": 1})
+        );
 
         let (_, args) = h.assert_ptyd_call("folder_rename", |b, n, p| {
-            request_pty_folder_rename(b, n, p, MAX_FRAME_BYTES, "f1", "Core")
+            request_pty_folder_rename(b, n, p, MAX_FRAME_BYTES, "f1", "Core", 1_000)
         })?;
-        assert_eq!(Value::Object(args), json!({"folder_id": "f1", "name": "Core"}));
+        assert_eq!(
+            Value::Object(args),
+            json!({"folder_id": "f1", "name": "Core"})
+        );
 
         let (_, args) = h.assert_ptyd_call("folder_delete", |b, n, p| {
-            request_pty_folder_delete(b, n, p, MAX_FRAME_BYTES, "f1")
+            request_pty_folder_delete(b, n, p, MAX_FRAME_BYTES, "f1", 1_000)
         })?;
         assert_eq!(Value::Object(args), json!({"folder_id": "f1"}));
 
         let (rec_id, args) = h.assert_ptyd_call("reconnect", |b, n, p| {
-            request_pty_reconnect(b, n, p, MAX_FRAME_BYTES, "ui-1", Some("pty-1".into()), "box-1")
+            request_pty_reconnect(
+                b,
+                n,
+                p,
+                MAX_FRAME_BYTES,
+                "ui-1",
+                Some("pty-1".into()),
+                "box-1",
+                1_000,
+            )
         })?;
         assert_eq!(Value::Object(args), json!({"host_id": "box-1"}));
         assert!(matches!(
@@ -2385,6 +2791,7 @@ mod tests {
                     ssh_target: Some("dev@box"),
                     local_path: "/tmp/file.txt",
                 },
+                1_000,
             )
         })?;
         assert_eq!(
@@ -2408,7 +2815,7 @@ mod tests {
             extra: Map::new(),
         };
         let (pull_id, args) = h.assert_ptyd_call("artifact_pull", |b, n, p| {
-            request_pty_artifact_pull(b, n, p, MAX_FRAME_BYTES, &artifact, Some("dev@box"))
+            request_pty_artifact_pull(b, n, p, MAX_FRAME_BYTES, &artifact, Some("dev@box"), 1_000)
         })?;
         assert_eq!(args.get("ssh_target"), Some(&json!("dev@box")));
         assert_eq!(
@@ -2443,9 +2850,15 @@ mod tests {
             MAX_FRAME_BYTES,
         )?;
         let fd_res = json!({"transport": "fd", "stream_id": 55, "fd_kind": "socket"});
-        drain_late_stream_open_reply(&mut rx_sock, MAX_FRAME_BYTES, fd_res.as_object().ok_or("obj")?);
+        drain_late_stream_open_reply(
+            &mut rx_sock,
+            MAX_FRAME_BYTES,
+            fd_res.as_object().ok_or("obj")?,
+        );
 
-        let Envelope::Notify { method: sentinel_m, .. } = read_frame(&mut rx_sock, MAX_FRAME_BYTES)?
+        let Envelope::Notify {
+            method: sentinel_m, ..
+        } = read_frame(&mut rx_sock, MAX_FRAME_BYTES)?
         else {
             return Err("expected sentinel Notify after fd drain".into());
         };
@@ -2474,8 +2887,15 @@ mod tests {
             MAX_FRAME_BYTES,
         )?;
         let shm_res = json!({"transport": "shm", "stream_id": 56, "fd_kind": "shm"});
-        drain_late_stream_open_reply(&mut rx_sock, MAX_FRAME_BYTES, shm_res.as_object().ok_or("obj")?);
-        let Envelope::Notify { method: sentinel_shm, .. } = read_frame(&mut rx_sock, MAX_FRAME_BYTES)?
+        drain_late_stream_open_reply(
+            &mut rx_sock,
+            MAX_FRAME_BYTES,
+            shm_res.as_object().ok_or("obj")?,
+        );
+        let Envelope::Notify {
+            method: sentinel_shm,
+            ..
+        } = read_frame(&mut rx_sock, MAX_FRAME_BYTES)?
         else {
             return Err("expected sentinel Notify after shm drain".into());
         };
@@ -2554,10 +2974,12 @@ mod tests {
             MAX_FRAME_BYTES,
         )?;
         let wrong_transport = json!({"stream_id": 15, "transport": "fd", "fd_kind": "socket"});
-        let (close_sid_fd, _) =
-            recv_shm_stream_open_fd(rx_sock.as_raw_fd(), wrong_transport.as_object().ok_or("obj")?)
-                .err()
-                .ok_or("transport == fd must fail")?;
+        let (close_sid_fd, _) = recv_shm_stream_open_fd(
+            rx_sock.as_raw_fd(),
+            wrong_transport.as_object().ok_or("obj")?,
+        )
+        .err()
+        .ok_or("transport == fd must fail")?;
         assert_eq!(close_sid_fd, Some(15));
         let Envelope::Notify { method, .. } = read_frame(&mut rx_sock, MAX_FRAME_BYTES)? else {
             return Err("expected sentinel Notify after drained errors".into());

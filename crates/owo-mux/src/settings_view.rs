@@ -30,12 +30,38 @@ use crate::raster::{
 };
 use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText,
-    TextAlign, Z_MODAL, Z_MODAL_SCRIM, PIXEL_SCROLLBAR_WIDTH,
+    TextAlign, PIXEL_SCROLLBAR_WIDTH, Z_MODAL, Z_MODAL_SCRIM,
 };
 use crate::right_panel::{
     contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed,
 };
 use crate::session_presets::{parse_presets_json, CustomSessionPreset};
+
+/// Config keys owned by dedicated Mux sync paths rather than generic settings writes.
+pub const DEDICATED_SYNC_CONFIG_KEYS: &[&str] = &[
+    "display.biome",
+    "display.audio",
+    "display.reduce_motion",
+    "mux.buddy_gear",
+    "mux.left_option_as_alt",
+    "mux.right_option_as_alt",
+    "mux.font_family",
+    "mux.font_size",
+    "mux.default_session_preset",
+    "mux.caffeine",
+    "mux.session_presets",
+    "mux.workspace",
+    "buddy.roaming",
+    "buddy.enabled",
+    "buddy.brain",
+    "helper.agent",
+];
+
+/// Returns `true` when `key` is persisted by a dedicated Mux sync path.
+#[must_use]
+pub fn is_dedicated_sync_config_key(key: &str) -> bool {
+    DEDICATED_SYNC_CONFIG_KEYS.contains(&key)
+}
 
 /// Scope hint from `x-owo-scope` (`owo-component.schema.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,12 +233,7 @@ impl fmt::Display for SettingsError {
 
 impl Error for SettingsError {}
 
-const DEFAULT_MINIMAL_BIOMES: [&str; 4] = [
-    "slate-dark",
-    "graphite",
-    "paper-light",
-    "nord-clean",
-];
+const DEFAULT_MINIMAL_BIOMES: [&str; 4] = ["slate-dark", "graphite", "paper-light", "nord-clean"];
 
 const BUDDY_BRAIN_BUTTONS: [(&str, &str); 3] = [
     ("code", "code (0 MB)"),
@@ -646,24 +667,7 @@ impl SettingsViewState {
             if entry.read_only || entry.widget == SettingWidget::ReadOnly {
                 continue;
             }
-            if matches!(
-                entry.key.as_str(),
-                "display.biome"
-                    | "display.audio"
-                    | "display.reduce_motion"
-                    | "mux.buddy_gear"
-                    | "mux.left_option_as_alt"
-                    | "mux.right_option_as_alt"
-                    | "mux.font_family"
-                    | "mux.font_size"
-                    | "mux.default_session_preset"
-                    | "mux.caffeine"
-                    | "mux.session_presets"
-                    | "mux.workspace"
-                    | "buddy.roaming"
-                    | "buddy.enabled"
-                    | "buddy.brain"
-            ) {
+            if is_dedicated_sync_config_key(entry.key.as_str()) {
                 continue;
             }
             if entry.secret || entry.widget == SettingWidget::Secret {
@@ -1170,9 +1174,10 @@ impl SettingsViewState {
         let parsed: Result<Value, SettingsError> = if secret || widget == SettingWidget::Secret {
             Ok(Value::String(raw.trim().to_owned()))
         } else if value_type == "integer" {
-            raw.trim().parse::<i64>().map(|n| json!(n)).map_err(|_| {
-                SettingsError::InvalidValue(format!("'{key}' expects an integer"))
-            })
+            raw.trim()
+                .parse::<i64>()
+                .map(|n| json!(n))
+                .map_err(|_| SettingsError::InvalidValue(format!("'{key}' expects an integer")))
         } else if value_type == "number"
             || value_type == "float"
             || matches!(widget, SettingWidget::Number | SettingWidget::Slider)
@@ -1916,24 +1921,7 @@ impl SettingsViewState {
             if entry.read_only || entry.widget == SettingWidget::ReadOnly {
                 continue;
             }
-            if matches!(
-                entry.key.as_str(),
-                "display.biome"
-                    | "display.audio"
-                    | "display.reduce_motion"
-                    | "mux.buddy_gear"
-                    | "mux.left_option_as_alt"
-                    | "mux.right_option_as_alt"
-                    | "mux.font_family"
-                    | "mux.font_size"
-                    | "mux.default_session_preset"
-                    | "mux.caffeine"
-                    | "mux.session_presets"
-                    | "mux.workspace"
-                    | "buddy.roaming"
-                    | "buddy.enabled"
-                    | "buddy.brain"
-            ) {
+            if is_dedicated_sync_config_key(entry.key.as_str()) {
                 continue;
             }
             if !cfg.contains_key(&entry.key) {
@@ -1981,7 +1969,8 @@ impl SettingsViewState {
                     updated = updated.saturating_add(1);
                 } else if key == "mux.font_family" {
                     if val.is_null() {
-                        entry.current_value = Value::String(DEFAULT_TERMINAL_FONT_FAMILY.to_owned());
+                        entry.current_value =
+                            Value::String(DEFAULT_TERMINAL_FONT_FAMILY.to_owned());
                         updated = updated.saturating_add(1);
                     } else if let Some(fam) = val.as_str() {
                         entry.current_value = Value::String(normalize_terminal_font_family(fam));
@@ -3027,7 +3016,12 @@ impl SettingsViewState {
             return 0.0;
         };
         let steps = guide.steps.len().min(3) as f64;
-        62.0 + steps * 13.0 + if guide.status_note.is_some() { 13.0 } else { 0.0 }
+        62.0 + steps * 13.0
+            + if guide.status_note.is_some() {
+                13.0
+            } else {
+                0.0
+            }
     }
 
     fn mac_permissions_visible_row_cap(&self, avail_h: f64) -> usize {
@@ -3098,7 +3092,12 @@ impl SettingsViewState {
         push_seg_button(
             sink,
             "settings_perm_refresh",
-            Rect::new(rect.right() - 11.0 - refresh_w, rect.y + 8.0, refresh_w, 20.0),
+            Rect::new(
+                rect.right() - 11.0 - refresh_w,
+                rect.y + 8.0,
+                refresh_w,
+                20.0,
+            ),
             "Refresh",
             false,
         );
@@ -3279,7 +3278,14 @@ impl SettingsViewState {
                         row_h,
                         pill_bg(sink.theme),
                     )
-                    .with_border(if perm.needs_action() { pip_col } else { t.border }, 1.0)
+                    .with_border(
+                        if perm.needs_action() {
+                            pip_col
+                        } else {
+                            t.border
+                        },
+                        1.0,
+                    )
                     .with_z_layer(Z_MODAL),
                 );
                 sink.scene.push_quad(
@@ -3851,14 +3857,14 @@ impl SettingsViewState {
             }
             "buddy.brain" => {
                 let cur = entry.current_value.as_str().unwrap_or("code");
-                let status_lbl = self
-                    .buddy_brain_status_badge
-                    .clone()
-                    .unwrap_or_else(|| match cur {
-                        "local_llm" => "LOCAL_LLM · METAL".to_owned(),
-                        "off" => "OFF".to_owned(),
-                        _ => "CODE · 0 MB".to_owned(),
-                    });
+                let status_lbl =
+                    self.buddy_brain_status_badge
+                        .clone()
+                        .unwrap_or_else(|| match cur {
+                            "local_llm" => "LOCAL_LLM · METAL".to_owned(),
+                            "off" => "OFF".to_owned(),
+                            _ => "CODE · 0 MB".to_owned(),
+                        });
                 let pill_w = ((status_lbl.len() as f64) * 5.2 + 12.0)
                     .clamp(56.0, 148.0)
                     .min((rect.width - 24.0).max(56.0));
@@ -4684,4 +4690,51 @@ fn key_looks_secret(key: &str, value_type: &str) -> bool {
     }
     matches!(value_type, "string" | "secret")
         && (lower.ends_with("token") || lower.contains("_token"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn helper_agent_is_owned_by_the_dedicated_sync_key_table(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(is_dedicated_sync_config_key("helper.agent"));
+        assert!(DEDICATED_SYNC_CONFIG_KEYS.contains(&"helper.agent"));
+        assert_eq!(
+            DEDICATED_SYNC_CONFIG_KEYS
+                .iter()
+                .filter(|key| **key == "helper.agent")
+                .count(),
+            1
+        );
+
+        let mut view = SettingsViewState::with_core_defaults();
+        view.ingest_config_schema(&json!({
+            "fields": [{
+                "key": "helper.agent",
+                "title": "Helper Agent",
+                "value_type": { "enum": ["auto", "buddy", "agy", "claude", "codex", "pi", "off"] },
+                "default_value": "auto",
+                "description": "Context Agent backend."
+            }]
+        }))?;
+        view.set_value("helper.agent", json!("pi"), 1)?;
+
+        let writable = view.snapshot_writable_values();
+        assert!(
+            !writable.contains_key("helper.agent"),
+            "generic settings writes must exclude helper.agent"
+        );
+
+        view.reset_omitted_generic_defaults(&Map::new());
+        let helper = view
+            .entries
+            .iter()
+            .find(|entry| entry.key == "helper.agent")
+            .ok_or("helper.agent entry")?;
+        assert_eq!(helper.current_value, json!("pi"));
+        Ok(())
+    }
 }

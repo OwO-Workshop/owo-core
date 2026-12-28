@@ -157,6 +157,14 @@ where
     result
 }
 
+fn screensaver_durable_state(mut status: Value) -> Value {
+    if let Some(obj) = status.as_object_mut() {
+        obj.remove("idle_elapsed_ms");
+        obj.remove("active_elapsed_ms");
+    }
+    status
+}
+
 fn read_screensaver_via_mux_status(socket: &Path) -> Result<Value> {
     let mut observer = RpcClient::connect(socket, LIMIT)?;
     Ok(observer
@@ -311,7 +319,11 @@ fn run_status_trace(entry: Entry) -> Result<Value> {
                 let reply =
                     invoke_frontend(entry, socket, "mux", "screensaver_status", json!({}))?
                         .ok_or("missing screensaver_status reply")?;
-                assert_eq!(reply["screensaver"], before, "{reply}");
+                assert_eq!(
+                    screensaver_durable_state(reply["screensaver"].clone()),
+                    screensaver_durable_state(before.clone()),
+                    "{reply}"
+                );
                 let rejected = invoke_frontend(
                     entry,
                     socket,
@@ -326,7 +338,11 @@ fn run_status_trace(entry: Entry) -> Result<Value> {
         }
         until(|| Ok(owner_rpc_count(rt)? == rpc_before + 1))?;
         let after = read_screensaver_via_mux_status(socket)?;
-        assert_eq!(after, before, "read-only screensaver_status must not mutate state");
+        assert_eq!(
+            screensaver_durable_state(after.clone()),
+            screensaver_durable_state(before),
+            "read-only screensaver_status must not mutate state"
+        );
         assert_eq!(probe.display_acquired.load(Ordering::SeqCst), 1);
         assert_eq!(probe.display_released.load(Ordering::SeqCst), 0);
         Ok(json!({
