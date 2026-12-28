@@ -29,10 +29,10 @@ pub const DEFAULT_CONFIG_REL_PATH: &str = ".owo/products/print/config.toml";
 pub const OWO_HOME_CONFIG_REL_PATH: &str = "products/print/config.toml";
 
 /// Default maximum decoded camera frame size (`16 MiB`, sufficient for 720p/1080p RGBA8 frames).
-pub const DEFAULT_CAMERA_FRAME_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_CAMERA_FRAME_MAX_BYTES: u64 = owo_ctl::DEFAULT_CAMERA_FRAME_MAX_BYTES as u64;
 
-/// Upper bound accepted for `[daemon].camera_frame_max_bytes` (`64 MiB`).
-pub const MAX_CAMERA_FRAME_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound accepted for `[daemon].camera_frame_max_bytes` (OWOR RGBA8 framebuffer cap).
+pub const MAX_CAMERA_FRAME_MAX_BYTES: u64 = owo_ctl::MAX_CAMERA_FRAME_BYTES as u64;
 
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1052,6 +1052,30 @@ keychain_account = "{bad}"
         assert_eq!(
             parsed.daemon.camera_frame_max_bytes,
             DEFAULT_CAMERA_FRAME_MAX_BYTES
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_rejects_camera_frame_max_bytes_above_owor_cap() -> Result<(), PrintError> {
+        let mut cfg = FleetConfig::default();
+        cfg.daemon.camera_frame_max_bytes = 64 * 1024 * 1024;
+        let err = match cfg.validate() {
+            Err(err) => err,
+            Ok(()) => {
+                return Err(PrintError::ConfigError(
+                    "64 MiB exceeds OWOR framebuffer cap".to_owned(),
+                ));
+            }
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("camera_frame_max_bytes"),
+            "expected camera cap rejection, got {msg}"
+        );
+        assert_eq!(
+            MAX_CAMERA_FRAME_MAX_BYTES,
+            owo_ctl::MAX_CAMERA_FRAME_BYTES as u64
         );
         Ok(())
     }

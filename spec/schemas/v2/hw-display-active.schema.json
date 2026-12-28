@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/hw-display-active.schema.json",
+  "title": "hw.display_active gate",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["active"],
+  "properties": {
+    "active": { "type": "boolean" },
+    "display_active": { "type": "boolean" },
+    "terminal_connected": { "type": "boolean" },
+    "audio_muted": { "type": "boolean" },
+    "active_tier": { "type": "integer", "minimum": 0, "maximum": 3 },
+    "active_tier_name": { "type": "string" },
+    "active_lease_id": {},
+    "active_owner_id": {}
+  }
+}

@@ -6,7 +6,7 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use owo_ctl::{CtlError, LayoutRect, ShmRegion};
+use owo_ctl::{CtlError, LayoutRect, PrintStatusHmsAlert, PrintStatusProjection, ShmRegion};
 use serde_json::{json, Map, Value};
 
 use crate::palette::ResolvedTheme;
@@ -105,6 +105,8 @@ pub struct PrintViewState {
     pub bed_target_c: Option<f32>,
     pub active_job: Option<String>,
     pub ams: Vec<PrintAmsSlot>,
+    pub print_error: Option<String>,
+    pub hms_alerts: Vec<PrintStatusHmsAlert>,
     pub camera_frame: Option<PrintCameraFrame>,
 }
 
@@ -125,6 +127,8 @@ impl Default for PrintViewState {
             bed_target_c: None,
             active_job: None,
             ams: Vec::new(),
+            print_error: None,
+            hms_alerts: Vec::new(),
             camera_frame: None,
         }
     }
@@ -151,116 +155,80 @@ impl PrintViewState {
 
     /// Applies a `print.*` `StateTable` JSON payload onto `self`, preserving any attached camera frame.
     pub fn apply_payload(&mut self, payload: &Map<String, Value>) {
-        if let Some(id) = payload_non_empty_str(payload, "device_id")
-            .or_else(|| payload_non_empty_str(payload, "id"))
-        {
-            self.device_id = id.to_owned();
+        let projection = PrintStatusProjection::from_map(payload);
+        if payload.get("device_id").is_some() || payload.get("id").is_some() {
+            self.device_id = projection.device_id;
         }
-        if let Some(name) = payload
-            .get("device_name")
-            .or_else(|| payload.get("name"))
-            .or_else(|| payload.get("printer"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if payload.get("device_name").is_some()
+            || payload.get("name").is_some()
+            || payload.get("printer").is_some()
         {
-            self.device_name = name.to_owned();
+            self.device_name = projection.device_name;
         } else if self.device_name == "Printer" && self.device_id != "default" {
             self.device_name = self.device_id.clone();
         }
-        if let Some(state) = payload
-            .get("state")
-            .or_else(|| payload.get("status"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.state = state.to_owned();
+        if payload.get("state").is_some() || payload.get("status").is_some() {
+            self.state = projection.state;
         }
-        if let Some(stage) = payload.get("stage").and_then(Value::as_str) {
-            let trimmed = stage.trim();
-            self.stage = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        if payload.get("stage").is_some() {
+            self.stage = projection.stage;
         }
-        if let Some(pct) = payload
-            .get("progress_pct")
-            .or_else(|| payload.get("progress"))
-            .and_then(Value::as_u64)
-        {
-            self.progress_pct = Some(pct.min(100) as u8);
+        if payload.get("progress_pct").is_some() || payload.get("progress").is_some() {
+            self.progress_pct = projection.progress_pct;
         }
-        if let Some(cur) = payload.get("layer_current").and_then(Value::as_u64) {
-            self.layer_current = u32::try_from(cur).ok();
+        if payload.get("layer_current").is_some() {
+            self.layer_current = projection.layer_current;
         }
-        if let Some(tot) = payload.get("layer_total").and_then(Value::as_u64) {
-            self.layer_total = u32::try_from(tot).ok();
+        if payload.get("layer_total").is_some() {
+            self.layer_total = projection.layer_total;
         }
-        if let Some(rem) = payload.get("remaining_mins").and_then(Value::as_u64) {
-            self.remaining_mins = u32::try_from(rem).ok();
+        if payload.get("remaining_mins").is_some() {
+            self.remaining_mins = projection.remaining_mins;
         }
-        if let Some(v) = payload.get("nozzle_c").and_then(Value::as_f64) {
-            self.nozzle_c = Some(v as f32);
+        if payload.get("nozzle_c").is_some() {
+            self.nozzle_c = projection.nozzle_c;
         }
-        if let Some(v) = payload.get("nozzle_target_c").and_then(Value::as_f64) {
-            self.nozzle_target_c = Some(v as f32);
+        if payload.get("nozzle_target_c").is_some() {
+            self.nozzle_target_c = projection.nozzle_target_c;
         }
-        if let Some(v) = payload.get("bed_c").and_then(Value::as_f64) {
-            self.bed_c = Some(v as f32);
+        if payload.get("bed_c").is_some() {
+            self.bed_c = projection.bed_c;
         }
-        if let Some(v) = payload.get("bed_target_c").and_then(Value::as_f64) {
-            self.bed_target_c = Some(v as f32);
+        if payload.get("bed_target_c").is_some() {
+            self.bed_target_c = projection.bed_target_c;
         }
-        if let Some(job_val) = payload.get("active_job").or_else(|| payload.get("job")) {
-            self.active_job = match job_val {
-                Value::String(s) => {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| t.to_owned())
-                }
-                Value::Null => None,
-                _ => self.active_job.clone(),
-            };
+        if payload.get("active_job").or_else(|| payload.get("job")) == Some(&Value::Null) {
+            self.active_job = None;
+        } else if payload.get("active_job").is_some() || payload.get("job").is_some() {
+            self.active_job = projection.active_job;
         }
-        if let Some(ams_arr) = payload.get("ams").and_then(Value::as_array) {
-            let mut slots = Vec::with_capacity(ams_arr.len().min(16));
-            for (idx, item) in ams_arr.iter().take(16).enumerate() {
-                let Some(obj) = item.as_object() else {
-                    continue;
-                };
-                let slot = obj
-                    .get("slot")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u8::try_from(v).ok())
-                    .unwrap_or((idx + 1) as u8);
-                let material = obj
-                    .get("material")
-                    .or_else(|| obj.get("type"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("PLA")
-                    .to_owned();
-                let color_hex = obj
-                    .get("color")
-                    .or_else(|| obj.get("color_hex"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("#CCCCCC")
-                    .to_owned();
-                let color = parse_hex_color(&color_hex)
-                    .unwrap_or_else(|| ColorRgba::rgb(0xCC, 0xCC, 0xCC));
-                let remaining_pct = obj
-                    .get("remaining_pct")
-                    .and_then(Value::as_u64)
-                    .map(|v| v.min(100) as u8);
-                slots.push(PrintAmsSlot {
-                    slot,
-                    material,
-                    color_hex,
-                    color,
-                    remaining_pct,
-                });
-            }
-            self.ams = slots;
+        if payload.get("ams").is_some() {
+            self.ams = projection
+                .ams
+                .into_iter()
+                .map(|slot| {
+                    let color = parse_hex_color(&slot.color)
+                        .unwrap_or_else(|| ColorRgba::rgb(0xCC, 0xCC, 0xCC));
+                    PrintAmsSlot {
+                        slot: slot.slot,
+                        material: slot.material,
+                        color_hex: slot.color,
+                        color,
+                        remaining_pct: slot.remaining_pct,
+                    }
+                })
+                .collect();
+        }
+        if payload.get("print_error").is_some() {
+            self.print_error = projection.print_error;
+        } else if payload.get("ams").is_some() {
+            // Full `print.status` snapshots omit `print_error` when the fault clears.
+            self.print_error = None;
+        }
+        if payload.get("hms_alerts").is_some() {
+            self.hms_alerts = projection.hms_alerts;
+        } else if payload.get("ams").is_some() {
+            self.hms_alerts.clear();
         }
     }
 
@@ -274,12 +242,15 @@ impl PrintViewState {
             .map(|s| format!("{}:{}({})", s.slot, s.material, s.color_hex))
             .collect();
         let job = self.active_job.as_deref().unwrap_or("none");
+        let err = self.print_error.as_deref().unwrap_or("none");
         format!(
-            "print_device={} ({}) ams=[{}] active_job={}",
+            "print_device={} ({}) ams=[{}] active_job={} print_error={} hms_alerts={}",
             self.device_name,
             self.state,
             ams_list.join(","),
-            job
+            job,
+            err,
+            self.hms_alerts.len()
         )
     }
 
@@ -313,6 +284,14 @@ impl PrintViewState {
             "bed_target_c": self.bed_target_c.filter(|v| v.is_finite()),
             "active_job": self.active_job,
             "ams": ams,
+            "print_error": self.print_error,
+            "hms_alerts": self.hms_alerts.iter().map(|alert| {
+                json!({
+                    "code": alert.code,
+                    "severity": alert.severity,
+                    "message": alert.message,
+                })
+            }).collect::<Vec<_>>(),
         })
     }
 }
@@ -725,8 +704,44 @@ mod tests {
         assert_eq!(view.session_id(), "print:x1c-lab");
         assert_eq!(
             view.helper_summary(),
-            "print_device=Bambu X1C (printing) ams=[1:PLA(#FF5500),2:PETG(#00AAFF)] active_job=benchy.3mf"
+            "print_device=Bambu X1C (printing) ams=[1:PLA(#FF5500),2:PETG(#00AAFF)] active_job=benchy.3mf print_error=none hms_alerts=0"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn print_view_state_keeps_print_error_and_hms_alerts() -> Result<(), &'static str> {
+        let payload = json!({
+            "device_id": "h2c-lab",
+            "device_name": "Bambu H2C",
+            "state": "paused",
+            "print_error": "05008051",
+            "hms_alerts": [{
+                "code": "0300-0100-0001-0007",
+                "severity": "serious",
+                "message": "HMS"
+            }]
+        });
+        let obj = payload.as_object().ok_or("payload must be a JSON object")?;
+        let mut view = PrintViewState::from_state_payload(obj).ok_or("valid print state")?;
+        assert_eq!(view.print_error.as_deref(), Some("05008051"));
+        assert_eq!(view.hms_alerts.len(), 1);
+        assert_eq!(view.hms_alerts[0].code, "0300-0100-0001-0007");
+        let ctx = view.helper_context_json();
+        assert_eq!(ctx["print_error"], json!("05008051"));
+        assert_eq!(ctx["hms_alerts"][0]["code"], json!("0300-0100-0001-0007"));
+        let cleared = json!({
+            "device_id": "h2c-lab",
+            "device_name": "Bambu H2C",
+            "state": "printing",
+            "ams": []
+        });
+        let cleared_obj = cleared
+            .as_object()
+            .ok_or("cleared payload must be a JSON object")?;
+        view.apply_payload(cleared_obj);
+        assert_eq!(view.print_error, None);
+        assert!(view.hms_alerts.is_empty());
         Ok(())
     }
 

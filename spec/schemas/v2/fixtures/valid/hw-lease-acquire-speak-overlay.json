@@ -1,0 +1,8 @@
+{
+  "tier": 3,
+  "owner_id": "speak",
+  "owner_pid": 42,
+  "pidversion": 0,
+  "ttl_ms": 30000,
+  "audio_policy": "mute"
+}

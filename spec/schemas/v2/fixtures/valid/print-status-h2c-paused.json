@@ -1,0 +1,14 @@
+{
+  "device_id": "h2c-lab",
+  "device_name": "Bambu H2C",
+  "state": "paused",
+  "ams": [],
+  "print_error": "05008051",
+  "hms_alerts": [
+    {
+      "code": "0300-0100-0001-0007",
+      "severity": "serious",
+      "message": "HMS"
+    }
+  ]
+}

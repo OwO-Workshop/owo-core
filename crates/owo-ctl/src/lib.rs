@@ -4,13 +4,16 @@
 pub mod agent_profile;
 pub mod agent_registry;
 pub mod artifacts;
+pub mod auth_ref;
 pub mod client;
 pub mod clock;
 pub mod codec;
+pub mod contracts;
 pub mod error;
 pub mod hash;
 pub mod helper;
 pub mod host;
+pub mod hw_display;
 pub mod io_poll;
 #[cfg(feature = "keychain")]
 pub mod keychain;
@@ -90,6 +93,10 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// Reserved health-probe connection overflow slots (`SPEC.md` §8).
 pub const RESERVED_HEALTH_SLOTS: usize = 4;
 
+pub use auth_ref::{
+    AuthRefError, FORBIDDEN_INJECTED_ENV_VARS, ResolvedAuthRef, validate_injected_env_var_name,
+    validate_resolved_profile_slug,
+};
 pub use client::{CtlClient, DaemonSession, PeerReverifyFn, SyncCursor, SyncStep};
 pub use clock::{Clock, UptimeClock};
 pub use codec::{
@@ -100,6 +107,11 @@ pub use codec::{
     read_raw_wire_frame, read_wire_frame, validate_frame_len, write_frame, write_raw_frame,
     write_wire_frame,
 };
+pub use contracts::{
+    DEFAULT_CAMERA_FRAME_MAX_BYTES, MAX_CAMERA_FRAME_BYTES, MuxStageProjection,
+    PRINT_CAMERA_SHM_REQUEST_BYTES, PRINT_STATUS_MAX_BYTES, PrintStatusAmsSlot,
+    PrintStatusHmsAlert, PrintStatusProjection, shed_print_status_budget,
+};
 pub use error::{
     CtlError, ErrorCode, ErrorObject, ErrorReason, MAX_ERROR_REASON_BYTES, is_valid_approval_id,
 };
@@ -109,6 +121,13 @@ pub use hash::{
 };
 pub use host::{
     DaemonHost, HostEvent, HostRpcSlot, HostStep, PendingStreamOpen, ReactorOutcome, StepAction,
+};
+pub use hw_display::{
+    AssetUploadParams, AudioPolicy, DEFAULT_HW_LEASE_TTL_MS, DisplayClientGate, DisplayGateState,
+    DrawRequestParams, FALLBACK_LEASE_RENEW_MARGIN_MS, FALLBACK_LEASE_TTL_MS, FALLBACK_TIER,
+    HW_LEASE_ERR_BACKOFF_MS, HW_LEASE_INFLIGHT_TIMEOUT_MS, HW_LEASE_RENEW_AFTER_MS,
+    HwDisplayClient, HwDisplayIntent, LeaseAcquireParams, LeaseReleaseParams,
+    compute_hw_asset_blake3,
 };
 pub use io_poll::{
     DirWatcher, EventReactor, FdPoller, FdPollerWaker, PollEvent, PollInterest, PollReady,

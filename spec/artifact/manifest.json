@@ -1,5 +1,5 @@
 {
-  "digest": "698a8d80fc55b1813e8ea56b23923305d25ad5d80cb6febdc697d13ebb68f177",
+  "digest": "579f88028dd9b0e830101d235fe64a075b6ab7ae6ed29eda712d54c8f5a77e63",
   "files": [
     {
       "path": "spec/schemas/v2/agent-manifest.schema.json",
@@ -8,6 +8,10 @@
     {
       "path": "spec/schemas/v2/audio-pack.schema.json",
       "sha256": "99d0fab6d8dfc5a10527499016e9b1d6709adbef65edaa9741528bbcdd25debc"
+    },
+    {
+      "path": "spec/schemas/v2/auth-resolve-ref.schema.json",
+      "sha256": "d3ffdd5bf3ea40275b5fc9e0b0e486d1b46ac895ab4fe9147d52e1c23b79244d"
     },
     {
       "path": "spec/schemas/v2/biome-pack.schema.json",
@@ -22,8 +26,28 @@
       "sha256": "b79b4428e75c353229636a82d956c82c671b5beb91606288dae277ec1b528ad3"
     },
     {
+      "path": "spec/schemas/v2/hw-display-active.schema.json",
+      "sha256": "3630e3b077381f077da4a595de982a876553357c43a520423f909b162490a4fd"
+    },
+    {
+      "path": "spec/schemas/v2/hw-lease-acquire.schema.json",
+      "sha256": "89e45cd79b7727404f7a0c12166d9da14536b8f53eaab0ae10b2d4caaad1a01e"
+    },
+    {
+      "path": "spec/schemas/v2/hw-lease-release.schema.json",
+      "sha256": "a7410875b1af78301192d5a91a145edcee8cc8a7ad63b06fcc19865e0c4b9fa2"
+    },
+    {
+      "path": "spec/schemas/v2/mux-stage.schema.json",
+      "sha256": "91427eaf629e62e5ed7b9b954a02bc2d0d9865f403a0628e76c20eaa2fccd576"
+    },
+    {
       "path": "spec/schemas/v2/owo-component.schema.json",
       "sha256": "adbbfe59ce7fa72779edbfc7cc38381fbb3b061fd27638f817700ae63dcc9156"
+    },
+    {
+      "path": "spec/schemas/v2/print-status.schema.json",
+      "sha256": "2e7fd1bf90aca3b05d20f7c4e38157c75668c43e940aaba7027b271882f735af"
     },
     {
       "path": "spec/schemas/v2/prop-pack.schema.json",
@@ -39,7 +63,7 @@
     },
     {
       "path": "crates/owo-ctl/src/lib.rs",
-      "sha256": "4ccd5488819d2d598c8b5a5bc57b5e758675e282ba9237c260e94f2cd784253e"
+      "sha256": "fd91cd55be3304d00f495628c398f1a7495f86ba4f8fd49cf4ad489c362d9330"
     }
   ],
   "protocol_version": "2.0.0",

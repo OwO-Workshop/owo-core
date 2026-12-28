@@ -231,9 +231,10 @@ fn parked_when_display_inactive_guarantees_zero_wakeups_samples_and_cards() -> T
         WaitTimeout::Indefinite
     );
 
-    // Explicitly apply `hw.display_active == false`.
+    // Explicitly apply `hw.display_active == false` while a virtual terminal stays connected.
     let mut payload = Map::new();
     payload.insert("active".into(), Value::Bool(false));
+    payload.insert("terminal_connected".into(), Value::Bool(true));
     let delta = StateDeltaParams {
         service_id: HW_SERVICE_ID.to_owned(),
         key: STATE_KEY_HW_DISPLAY_ACTIVE.to_owned(),
@@ -287,10 +288,12 @@ fn higher_tier_preemption_hides_tier0_and_parks_with_zero_wakeups() -> TestResul
     // Activate Tier 0 (`fallback`).
     engine.apply_display_gate(DisplayGateState {
         active: true,
+        raw_active: true,
         active_tier: Some(FALLBACK_TIER),
         active_tier_name: Some(FALLBACK_TIER_NAME.to_owned()),
         active_lease_id: Some("lease_t0_000001".to_owned()),
         active_owner_id: Some(SERVICE_ID.to_owned()),
+        ..DisplayGateState::default()
     });
     assert!(!engine.is_parked());
     assert_eq!(
@@ -306,10 +309,12 @@ fn higher_tier_preemption_hides_tier0_and_parks_with_zero_wakeups() -> TestResul
     for tier in [1u8, 2, 3] {
         engine.apply_display_gate(DisplayGateState {
             active: true,
+            raw_active: true,
             active_tier: Some(tier),
             active_tier_name: Some(format!("tier_{tier}")),
             active_lease_id: Some(format!("lease_t{tier}_000002")),
             active_owner_id: Some("other".to_owned()),
+            ..DisplayGateState::default()
         });
         assert!(
             engine.is_parked(),
@@ -332,10 +337,12 @@ fn higher_tier_preemption_hides_tier0_and_parks_with_zero_wakeups() -> TestResul
     // Release higher tier back to Tier 0 -> immediate resume without delay!
     engine.apply_display_gate(DisplayGateState {
         active: true,
+        raw_active: true,
         active_tier: Some(FALLBACK_TIER),
         active_tier_name: Some(FALLBACK_TIER_NAME.to_owned()),
         active_lease_id: Some("lease_t0_000001".to_owned()),
         active_owner_id: Some(SERVICE_ID.to_owned()),
+        ..DisplayGateState::default()
     });
     assert!(!engine.is_parked());
     assert_eq!(
@@ -376,10 +383,12 @@ fn cadence_enforces_strict_1_to_2_hz_bounds_and_paces_ticks() -> TestResult {
 
     engine.apply_display_gate(DisplayGateState {
         active: true,
+        raw_active: true,
         active_tier: Some(0),
         active_tier_name: Some("fallback".into()),
         active_lease_id: Some("lease_t0_1".into()),
         active_owner_id: Some(SERVICE_ID.into()),
+        ..DisplayGateState::default()
     });
 
     // t = 5_000 (initial immediate render)

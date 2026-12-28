@@ -25,7 +25,7 @@ import org.slf4j.LoggerFactory;
 public final class StageDockController {
     public static final long COALESCE_DELAY_MS = 16L;
     public static final int JITTER_DEADBAND_PT = 1;
-    // shortcut: 1080pt fallback when headless/AWT query fails and mux.stage omits primary_display_height, upgrade if headless config is needed.
+    // shortcut: 1080pt fallback when headless/AWT query fails and mux.stage omits primary_screen_height, upgrade if headless config is needed.
     private static final int DEFAULT_PRIMARY_HEIGHT = 1080;
     private static final Logger log = LoggerFactory.getLogger(StageDockController.class);
     static final String DOCK_OWNER_PROPERTY = "owo.osrs.dock_owner";

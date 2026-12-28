@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/hw-lease-release.schema.json",
+  "title": "hw.lease_release params",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["lease_id", "owner_id"],
+  "properties": {
+    "lease_id": { "type": "string", "minLength": 1 },
+    "owner_id": { "type": "string", "minLength": 1 }
+  }
+}

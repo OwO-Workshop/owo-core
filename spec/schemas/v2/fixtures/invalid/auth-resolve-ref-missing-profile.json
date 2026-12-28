@@ -1,0 +1,7 @@
+{
+  "host_id": "local",
+  "provider": "anthropic",
+  "provider_kind": "model_api",
+  "env_var": "ANTHROPIC_API_KEY",
+  "non_secret_env": {}
+}

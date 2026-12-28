@@ -480,6 +480,25 @@ final class StageDockControllerTest {
     }
 
     @Test
+    void stageSnapshotParsesCanonicalMuxStageFixture() throws Exception {
+        java.nio.file.Path fixture = java.nio.file.Path.of("../../../spec/schemas/v2/fixtures/valid/mux-stage-osrs.json");
+        if (!java.nio.file.Files.exists(fixture)) {
+            fixture = java.nio.file.Path.of("../../../../spec/schemas/v2/fixtures/valid/mux-stage-osrs.json");
+        }
+        StageSnapshot snap = StageSnapshot.fromJson(new JsonParser().parse(
+            java.nio.file.Files.readString(fixture)
+        ).getAsJsonObject());
+        assertTrue(snap.dockEnabled);
+        assertTrue(snap.selected);
+        assertEquals(300, snap.x);
+        assertEquals(120, snap.y);
+        assertEquals(840, snap.width);
+        assertEquals(620, snap.height);
+        assertEquals("top_left_logical", snap.coordinateSystem);
+        assertEquals(Integer.valueOf(982), snap.primaryDisplayHeight);
+    }
+
+    @Test
     void stageSnapshotParsesSnakeCaseCamelCaseAndNestedBounds() {
         StageSnapshot snake = StageSnapshot.fromJson(new JsonParser().parse(
             "{\"dock_enabled\":true,\"native_fullscreen\":false,\"mux_frontmost\":true,"

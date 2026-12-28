@@ -1,0 +1,17 @@
+{
+  "x": 300,
+  "y": 120,
+  "width": 840,
+  "height": 620,
+  "active_session_id": "osrs:main",
+  "active_service_id": "osrs",
+  "dock_enabled": true,
+  "mux_pid": 1234,
+  "mux_visible": true,
+  "mux_frontmost": true,
+  "native_fullscreen": false,
+  "modal_overlay_open": false,
+  "backing_scale": 2.0,
+  "primary_screen_height": 982,
+  "coord_space": "top_left_logical"
+}

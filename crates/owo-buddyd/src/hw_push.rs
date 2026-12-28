@@ -10,13 +10,16 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use owo_ctl::DrawCmd;
+use owo_ctl::{
+    AudioPolicy, DisplayGateState, DrawCmd, HwDisplayClient, HwDisplayIntent,
+    HW_LEASE_ERR_BACKOFF_MS, HW_LEASE_INFLIGHT_TIMEOUT_MS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::care::{TamagotchiStats, HEARTS_MAX, PIXEL_HEART_GRID};
 use crate::error::BuddyError;
-use crate::hash::{blake3_hex, rgb8_to_rgb565};
+use crate::hash::rgb8_to_rgb565;
 use crate::minigame::MiniGameFrame;
 use crate::watcher::PackIndexSnapshot;
 
@@ -330,16 +333,10 @@ pub const HW_TIER_AMBIENT: u8 = 1;
 pub const HW_TIER_INTERACTIVE: u8 = 2;
 
 /// Renewable TTL for Tier 1/2 hardware leases (`30 s`).
-pub const DEFAULT_HW_LEASE_TTL_MS: u64 = 30_000;
+pub use owo_ctl::DEFAULT_HW_LEASE_TTL_MS;
 
 /// Renewal margin before lease TTL expires (`20 s`).
-pub const HW_LEASE_RENEW_AFTER_MS: u64 = 20_000;
-
-/// In-flight guard window preventing duplicate `hw.lease_acquire` bursts while awaiting `ResOk`.
-const HW_LEASE_INFLIGHT_TIMEOUT_MS: u64 = 2_000;
-
-/// Retry backoff after a failed `hw.lease_acquire` `ResErr` to avoid tight-loop broker spam.
-const HW_LEASE_ERR_BACKOFF_MS: u64 = 500;
+pub use owo_ctl::HW_LEASE_RENEW_AFTER_MS;
 
 /// Live ambient animation cadence on the 600x450 AMOLED (`~3 Hz`).
 pub const AMBIENT_ANIM_STEP_MS: u64 = 330;
@@ -520,25 +517,13 @@ pub struct HwDisplayStateDelta {
 /// Parses `hw.display_active` payloads, preferring `terminal_connected` over `active`.
 #[must_use]
 pub fn parse_hw_display_state_delta(payload: Option<&Map<String, Value>>) -> HwDisplayStateDelta {
-    let active = match payload
-        .and_then(|p| p.get("terminal_connected"))
-        .and_then(Value::as_bool)
-    {
-        Some(connected) => connected,
-        None => payload
-            .and_then(|p| p.get("active"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    };
-    let audio_muted = payload
-        .and_then(|p| p.get("audio_muted"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let broker_restarted = payload.and_then(|p| p.get("active_lease_id")) == Some(&Value::Null);
+    let gate = payload
+        .map(DisplayGateState::from_payload)
+        .unwrap_or_default();
     HwDisplayStateDelta {
-        active,
-        audio_muted,
-        broker_restarted,
+        active: gate.habitat_active(),
+        audio_muted: gate.audio_muted,
+        broker_restarted: gate.broker_restarted,
     }
 }
 
@@ -570,19 +555,10 @@ pub struct HwPushStatus {
 
 /// Computes the canonical `owo-hw-broker` PSRAM asset BLAKE3 digest:
 /// `blake3(width.to_le_bytes() || height.to_le_bytes() || pixels_rgb565_le...)`.
-#[must_use]
-pub fn compute_hw_asset_blake3(width: u16, height: u16, pixels_rgb565: &[u16]) -> String {
-    let mut preimage = Vec::with_capacity(4 + pixels_rgb565.len() * 2);
-    preimage.extend_from_slice(&width.to_le_bytes());
-    preimage.extend_from_slice(&height.to_le_bytes());
-    for &px in pixels_rgb565 {
-        preimage.extend_from_slice(&px.to_le_bytes());
-    }
-    blake3_hex(&preimage)
-}
+pub use owo_ctl::compute_hw_asset_blake3;
 
 /// Habitat- and `hw.display_active`-gated hardware push state machine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HwDisplayPusher {
     hw_display_active: bool,
     active_tier: Option<u8>,
@@ -602,6 +578,40 @@ pub struct HwDisplayPusher {
     ambient_frame_idx: u16,
     last_ambient_draw_ms: u64,
     ambient_frame_count: u16,
+    client: HwDisplayClient,
+}
+
+impl Default for HwDisplayPusher {
+    fn default() -> Self {
+        Self {
+            hw_display_active: false,
+            active_tier: None,
+            active_lease_id: None,
+            lease_acquired_mono_ms: None,
+            lease_acquire_inflight: None,
+            lease_acquire_generation: 0,
+            deferred_unmatched_lease_ids: BTreeSet::new(),
+            lease_retry_after_ms: 0,
+            lease_retry_tier: None,
+            uploaded_asset_hashes: BTreeSet::new(),
+            last_drawn_frame: None,
+            upload_calls: 0,
+            draw_calls: 0,
+            suppressed_when_inactive: 0,
+            cached_sheet: None,
+            ambient_frame_idx: 0,
+            last_ambient_draw_ms: 0,
+            ambient_frame_count: 0,
+            client: HwDisplayClient::new(
+                HW_OWNER_ID,
+                1,
+                1,
+                1,
+                DEFAULT_HW_LEASE_TTL_MS,
+                AudioPolicy::Allow,
+            ),
+        }
+    }
 }
 
 impl HwDisplayPusher {
@@ -626,6 +636,7 @@ impl HwDisplayPusher {
     /// any hardware work.
     pub fn set_display_active(&mut self, active: bool) {
         self.hw_display_active = active;
+        self.sync_client_gate();
         if !active {
             self.active_tier = None;
             self.active_lease_id = None;
@@ -634,7 +645,18 @@ impl HwDisplayPusher {
             self.lease_retry_after_ms = 0;
             self.lease_retry_tier = None;
             self.last_drawn_frame = None;
+            let _ = self.client.plan_lease_release();
         }
+    }
+
+    fn sync_client_gate(&mut self) {
+        let mut payload = Map::new();
+        payload.insert("active".into(), Value::Bool(self.hw_display_active));
+        payload.insert(
+            "terminal_connected".into(),
+            Value::Bool(self.hw_display_active),
+        );
+        let _ = self.client.apply_display_payload(&payload);
     }
 
     /// Records the confirmed `lease_id` returned by `hw.lease_acquire`.
@@ -645,11 +667,13 @@ impl HwDisplayPusher {
             self.last_drawn_frame = None;
         }
         self.active_tier = Some(tier);
-        self.active_lease_id = Some(lease_id);
+        self.active_lease_id = Some(lease_id.clone());
         self.lease_acquired_mono_ms = Some(now_mono_ms);
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = 0;
         self.lease_retry_tier = None;
+        self.client.set_tier(tier);
+        self.client.record_lease_acquired(lease_id, now_mono_ms);
     }
 
     /// Clears the cached lease immediately so the next tick can re-acquire cleanly.
@@ -661,6 +685,7 @@ impl HwDisplayPusher {
         self.lease_retry_after_ms = 0;
         self.lease_retry_tier = None;
         self.last_drawn_frame = None;
+        let _ = self.client.plan_lease_release();
     }
 
     fn inflight_matches(&self, requested_tier: u8, generation: u64) -> bool {
@@ -674,6 +699,7 @@ impl HwDisplayPusher {
         if self.lease_acquire_inflight.take().is_some() {
             self.lease_acquire_generation = self.lease_acquire_generation.saturating_add(1);
         }
+        self.client.abandon_inflight_acquire();
     }
 
     fn stash_or_release_unmatched_grant(&mut self, lease_id: String) -> Vec<HwIntent> {
@@ -712,6 +738,21 @@ impl HwDisplayPusher {
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = now_mono_ms.saturating_add(HW_LEASE_ERR_BACKOFF_MS);
         self.lease_retry_tier = Some(requested_tier);
+        let held = match (
+            self.active_tier,
+            self.active_lease_id.clone(),
+            self.lease_acquired_mono_ms,
+        ) {
+            (Some(tier), Some(lease_id), Some(acquired_ms)) if tier != requested_tier => {
+                Some((tier, lease_id, acquired_ms))
+            }
+            _ => None,
+        };
+        self.client.record_lease_acquire_failed(now_mono_ms);
+        if let Some((tier, lease_id, acquired_ms)) = held {
+            self.client.set_tier(tier);
+            self.client.record_lease_acquired(lease_id, acquired_ms);
+        }
         if self.active_tier == Some(requested_tier) {
             self.active_tier = None;
             self.active_lease_id = None;
@@ -723,6 +764,7 @@ impl HwDisplayPusher {
     /// Removes a failed `hw.asset_upload` digest from the dedup cache so it can be retried.
     pub fn rollback_asset_upload(&mut self, digest: &str) {
         let _ = self.uploaded_asset_hashes.remove(digest);
+        self.client.rollback_asset_upload(digest);
     }
 
     /// Returns `true` when an active lease is due for TTL renewal before `30 s` expiry.
@@ -771,37 +813,30 @@ impl HwDisplayPusher {
             self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
             return None;
         }
-        if self.active_tier == Some(tier)
-            && self.active_lease_id.is_some()
-            && !self.needs_lease_renewal(now_mono_ms)
-        {
+        self.client.set_owner(owner_pid, pidversion);
+        self.client.set_tier(tier);
+        self.sync_client_gate();
+        let Some(HwDisplayIntent::LeaseAcquire(params)) =
+            self.client.plan_lease_acquire(now_mono_ms)
+        else {
             return None;
-        }
-        if now_mono_ms < self.lease_retry_after_ms
-            && self
-                .lease_retry_tier
-                .is_none_or(|retry_tier| retry_tier == tier)
-        {
-            return None;
-        }
-        if let Some((inflight_tier, _, sent_ms)) = self.lease_acquire_inflight {
-            if inflight_tier == tier
-                && now_mono_ms.saturating_sub(sent_ms) < HW_LEASE_INFLIGHT_TIMEOUT_MS
-            {
-                return None;
-            }
-        }
+        };
         self.lease_acquire_generation = self.lease_acquire_generation.saturating_add(1);
         let generation = self.lease_acquire_generation;
-        self.lease_acquire_inflight = Some((tier, generation, now_mono_ms));
+        self.lease_acquire_inflight = Some((params.tier, generation, now_mono_ms));
+        self.lease_retry_after_ms = 0;
+        self.lease_retry_tier = None;
         Some(HwIntent::LeaseAcquire {
-            tier,
+            tier: params.tier,
             generation,
-            owner_id: HW_OWNER_ID.to_owned(),
-            owner_pid: owner_pid.max(1),
-            pidversion,
-            ttl_ms: DEFAULT_HW_LEASE_TTL_MS,
-            audio_policy: "allow".to_owned(),
+            owner_id: params.owner_id,
+            owner_pid: params.owner_pid,
+            pidversion: params.pidversion,
+            ttl_ms: params.ttl_ms,
+            audio_policy: match params.audio_policy {
+                AudioPolicy::Allow => "allow".to_owned(),
+                AudioPolicy::Mute => "mute".to_owned(),
+            },
         })
     }
 
@@ -814,10 +849,11 @@ impl HwDisplayPusher {
         self.lease_retry_after_ms = 0;
         self.lease_retry_tier = None;
         self.last_drawn_frame = None;
-        Some(HwIntent::LeaseRelease {
-            lease_id,
-            owner_id: HW_OWNER_ID.to_owned(),
-        })
+        let owner_id = match self.client.plan_lease_release() {
+            Some(HwDisplayIntent::LeaseRelease(params)) => params.owner_id,
+            _ => HW_OWNER_ID.to_owned(),
+        };
+        Some(HwIntent::LeaseRelease { lease_id, owner_id })
     }
 
     /// Plans a deduplicated `hw.asset_upload` call (`RGB565` pixel buffer) strictly gated on
@@ -847,14 +883,17 @@ impl HwDisplayPusher {
             )));
         }
 
-        let digest = compute_hw_asset_blake3(width, height, pixels_rgb565);
-        if self.uploaded_asset_hashes.contains(&digest) {
+        let Some((digest, intent)) = self.client.plan_asset_upload(width, height, pixels_rgb565)
+        else {
+            self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
+            return Ok(None);
+        };
+        if intent.is_none() {
+            self.uploaded_asset_hashes.insert(digest.clone());
             return Ok(Some((digest, None)));
         }
-
         self.uploaded_asset_hashes.insert(digest.clone());
         self.upload_calls = self.upload_calls.saturating_add(1);
-
         Ok(Some((
             digest.clone(),
             Some(HwIntent::AssetUpload {

@@ -42,7 +42,7 @@ use crate::shm_camera::ShmCameraWriter;
 pub const BAMBU_RTSPS_PORT: u16 = 322;
 pub const BAMBU_LEGACY_CAMERA_PORT: u16 = 6000;
 pub const BAMBU_CAMERA_USERNAME: &str = "bblp";
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = owo_ctl::MAX_CAMERA_FRAME_BYTES;
 pub const DEFAULT_SHM_CAMERA_WIDTH: u32 = 1280;
 pub const DEFAULT_SHM_CAMERA_HEIGHT: u32 = 720;
 pub const DEFAULT_CAMERA_CHANNEL_CAPACITY: usize = 4;

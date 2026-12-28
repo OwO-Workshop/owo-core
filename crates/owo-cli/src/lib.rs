@@ -1557,13 +1557,13 @@ fn write_resolved_auth_key<W: Write, K: KeychainBackend>(
     resolved: &crate::rpc_client::ResolvedAuthRef,
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    let Some(ref kref) = resolved.keychain_ref else {
+    let Some(kref) = crate::rpc_client::parsed_auth_keychain_ref(resolved)? else {
         return Err(RpcError::InvalidArgument(format!(
             "provider '{}' profile '{}' on host '{}' has no Keychain credential",
             resolved.provider, resolved.profile, resolved.host_id
         )));
     };
-    let Some(cred_blob) = keychain.load_credential(kref)? else {
+    let Some(cred_blob) = keychain.load_credential(&kref)? else {
         return Err(RpcError::InvalidArgument(format!(
             "Keychain item missing for provider '{}' profile '{}'",
             resolved.provider, resolved.profile
@@ -1606,8 +1606,8 @@ fn spawn_auth_exec_with_refs<K: KeychainBackend>(
             non_secret_env.retain(|(k, _)| k != env_name);
             non_secret_env.push((env_name.clone(), env_val.clone()));
         }
-        if let Some(ref kref) = resolved.keychain_ref {
-            let Some(cred_blob) = keychain.load_credential(kref)? else {
+        if let Some(kref) = crate::rpc_client::parsed_auth_keychain_ref(resolved)? {
+            let Some(cred_blob) = keychain.load_credential(&kref)? else {
                 return Err(RpcError::InvalidArgument(format!(
                     "Keychain item missing for provider '{}' profile '{}'",
                     resolved.provider, resolved.profile
