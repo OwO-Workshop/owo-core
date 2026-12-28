@@ -5564,4 +5564,32 @@ mod tests {
         assert_eq!(result.status, "ok", "unexpected probe failure: {result:?}");
         Ok(())
     }
+
+    #[test]
+    fn resolve_component_data_dir_reads_manifest_data_dir_rel(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = ScopedTempDir::new("demo-tool-data-dir")?;
+        let owo_home = tmp.0.join("owo-home");
+        let components = owo_home.join("global").join("components");
+        fs::create_dir_all(&components)?;
+        fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(owo_home.join("global"), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&components, fs::Permissions::from_mode(0o700))?;
+        let manifest_path = components.join("demo-tool.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+              "schema_version": 2,
+              "service_id": "demo-tool",
+              "version": "2.0.0",
+              "launch": { "bin_rel": "libexec/demo-tool" },
+              "storage": { "data_dir_rel": "products/demo-tool" }
+            }"#,
+        )?;
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))?;
+        let resolved = resolve_component_data_dir(&owo_home, "demo-tool")?;
+        assert_eq!(resolved, owo_home.join("products").join("demo-tool"));
+        Ok(())
+    }
 }

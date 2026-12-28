@@ -202,3 +202,72 @@ fn unsigned_register_stays_untrusted_even_with_reserved_looking_id(
     );
     Ok(())
 }
+
+#[test]
+fn additive_state_watch_rejects_filter_cap() -> Result<(), Box<dyn std::error::Error>> {
+    let seq = Arc::new(AtomicU64::new(1));
+    let mut table = StateTable::new(7, seq);
+    for i in 0..owod::kernel_policy::MAX_WATCH_FILTERS_PER_SUBSCRIBER {
+        table.watch(
+            1,
+            StateWatchParams {
+                service_id: Some(format!("svc{i}")),
+                ..Default::default()
+            },
+            16,
+            1_000,
+        )?;
+    }
+    match table.watch(
+        1,
+        StateWatchParams {
+            service_id: Some("overflow".into()),
+            ..Default::default()
+        },
+        16,
+        1_000,
+    ) {
+        Err(err) => assert_eq!(err.error_code(), owo_ctl::ErrorCode::ResourceExhausted),
+        Ok(_) => return Err("33rd distinct watch filter must fail closed".into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_dispatch_draining_sets_structured_reason() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    fs::create_dir_all(tmp.path().join("components"))?;
+    let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    hub.initiate_drain(
+        "2.0.0".into(),
+        owo_ctl::HubDrainingReason::Shutdown,
+        1_000,
+        250,
+        owo_ctl::HubHandoffMode::SelfBound,
+    )?;
+    let mut ctx = SessionContext {
+        session_id: "ses_cli".into(),
+        client_id: "cli_cli".into(),
+        subscriber_id: 1,
+        role: PeerRole::Client,
+        service_id: None,
+        owner: owod::registry::OwnerIdentity::new(2002, 1),
+        direct_local_socket: true,
+        negotiated_features: Vec::new(),
+        peer_code_signing: None,
+        protocol_version: Some("2.0.0".into()),
+        negotiated_protocol_version: Some("2.0.0".into()),
+        protocol_compat: None,
+    };
+    match hub.dispatch_request(&mut ctx, "config.get", Map::new()) {
+        Err(err) => {
+            let obj = err.to_error_object();
+            assert_eq!(obj.code, ErrorCode::Unavailable);
+            assert_eq!(obj.reason(), Some(ErrorReason::Draining));
+        }
+        Ok(_) => {
+            return Err("draining hub must reject RPCs except health".into());
+        }
+    }
+    Ok(())
+}

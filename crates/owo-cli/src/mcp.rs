@@ -2143,6 +2143,18 @@ mod tests {
         assert!(!is_third_party_plugin(&trusted));
         trusted.kernel_trust = owo_ctl::KernelTrust::ThirdParty;
         assert!(is_third_party_plugin(&trusted));
+        trusted.abilities.extra.insert(
+            "first_party".into(),
+            serde_json::Value::Bool(true),
+        );
+        trusted
+            .abilities
+            .extra
+            .insert("trust".into(), serde_json::Value::String("first_party".into()));
+        assert!(
+            is_third_party_plugin(&trusted),
+            "self-asserted first_party/trust flags never grant MCP trust"
+        );
         assert!(!is_first_party_service_id("third-party-bot"));
         assert!(is_first_party_service_id("owod"));
     }
