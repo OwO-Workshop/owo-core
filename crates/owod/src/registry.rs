@@ -12,7 +12,8 @@ use std::time::Duration;
 
 pub use owo_ctl::manifest::{
     derive_install_prefix_from_exe, infer_owning_root_for_component_dir, ComponentLaunchSpec,
-    ComponentScanRoot, KeepAlivePolicy, ProcessType, ENV_APP_BUNDLE_DIRS,
+    ComponentScanRoot, ComponentSurfacePolicy, KeepAlivePolicy, KernelCommandPolicy, ProcessType,
+    ENV_APP_BUNDLE_DIRS,
 };
 use owo_ctl::{
     enforce_call_deadline, is_circuit_breaker_fault, is_valid_approval_id, is_valid_host_id,
@@ -218,6 +219,29 @@ pub struct RegisteredService {
     pub circuit: CircuitState,
     pub crash_timestamps_ms: VecDeque<u64>,
     pub pending_probe_since_ms: Option<u64>,
+    /// Kernel-verified code-signing identity captured at `service.register`.
+    pub peer_sig: Option<PeerCodeSigningIdentity>,
+    /// Kernel-stamped MCP trust published on `service.discover`.
+    pub kernel_trust: owo_ctl::KernelTrust,
+}
+
+/// Declarative kernel policy retained from a scanned `owo-component.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComponentKernelRecord {
+    /// Per-action journal/redact/`caller_pid` policy.
+    pub kernel_commands: BTreeMap<String, KernelCommandPolicy>,
+    /// Config key that autostarts this component when flipped to boolean `true`.
+    pub autostart_on_config_key: Option<String>,
+    /// Prefix-relative private data directory under `$OWO_HOME`.
+    pub data_dir_rel: Option<String>,
+    /// Mux surface adapter metadata.
+    pub surfaces: Vec<ComponentSurfacePolicy>,
+    /// Verified component owning root used for first-party trust.
+    pub owning_root: PathBuf,
+    /// When `true`, `owo doctor` includes this service in core alignment.
+    pub doctor_core_alignment: bool,
+    /// When `true`, the scanned manifest resolved to an `.app` bundle.
+    pub app_bundle: bool,
 }
 
 /// Summary health entry returned by [`ServiceRegistry::health_snapshot`].
@@ -240,6 +264,8 @@ pub struct ServiceHealthRecord {
 pub struct DiscoveredComponent {
     pub info: ComponentInfo,
     pub launch: Option<ComponentLaunchSpec>,
+    /// Declarative kernel policy copied from the parsed component manifest.
+    pub kernel: ComponentKernelRecord,
 }
 
 /// Derives an install prefix from `OWO_PREFIX` or by walking up `bin/` / `libexec/` /
@@ -301,6 +327,9 @@ pub struct ServiceRegistry {
     services: BTreeMap<String, RegisteredService>,
     components: BTreeMap<String, ComponentInfo>,
     launch_specs: BTreeMap<String, ComponentLaunchSpec>,
+    component_kernel: BTreeMap<String, ComponentKernelRecord>,
+    required_team_id: Option<String>,
+    enforce_signed_trust: bool,
     registry_rev: u64,
     boot_started_ms: u64,
     boot_reconcile_window_ms: u64,
@@ -330,6 +359,9 @@ impl ServiceRegistry {
             services: BTreeMap::new(),
             components: BTreeMap::new(),
             launch_specs: BTreeMap::new(),
+            component_kernel: BTreeMap::new(),
+            required_team_id: None,
+            enforce_signed_trust: false,
             registry_rev: 0,
             boot_started_ms,
             boot_reconcile_window_ms,
@@ -427,6 +459,16 @@ impl ServiceRegistry {
         self.registry_rev = self.registry_rev.saturating_add(1);
         let service_id = params.service_id.clone();
         let build_commit = params.build_commit().map(str::to_owned);
+        self.required_team_id = required_team_id.map(str::to_owned);
+        self.enforce_signed_trust = enforce_team_id;
+        let component_present = self.component_kernel.contains_key(&service_id)
+            || self.components.contains_key(&service_id);
+        let kernel_trust = crate::kernel_policy::kernel_trust_for_peer(
+            peer_sig,
+            required_team_id,
+            component_present,
+            enforce_team_id,
+        );
 
         let entry = RegisteredService {
             service_id: params.service_id,
@@ -449,8 +491,11 @@ impl ServiceRegistry {
             circuit: CircuitState::default(),
             crash_timestamps_ms,
             pending_probe_since_ms: None,
+            peer_sig: peer_sig.cloned(),
+            kernel_trust,
         };
         self.services.insert(service_id.clone(), entry);
+        self.recompute_kernel_trust();
 
         Ok(RegisterResult {
             registered: true,
@@ -498,6 +543,7 @@ impl ServiceRegistry {
                 protocol_compat: svc.protocol_compat,
                 capabilities: svc.capabilities.clone(),
                 abilities: svc.abilities.clone(),
+                kernel_trust: svc.kernel_trust,
             });
         }
         let result = AbilitiesGetResult { products };
@@ -900,6 +946,15 @@ impl ServiceRegistry {
                 DiscoveredComponent {
                     info,
                     launch: manifest.launch,
+                    kernel: ComponentKernelRecord {
+                        kernel_commands: manifest.kernel_commands,
+                        autostart_on_config_key: manifest.autostart_on_config_key,
+                        data_dir_rel: manifest.data_dir_rel,
+                        surfaces: manifest.surfaces,
+                        owning_root: manifest.owning_root,
+                        doctor_core_alignment: manifest.doctor_core_alignment,
+                        app_bundle: manifest.app_bundle_path.is_some(),
+                    },
                 },
             );
         }
@@ -912,6 +967,7 @@ impl ServiceRegistry {
         discovered: BTreeMap<String, ComponentInfo>,
     ) -> ComponentListResult {
         self.components = discovered;
+        self.recompute_kernel_trust();
         self.components(true)
     }
 
@@ -922,14 +978,18 @@ impl ServiceRegistry {
     ) -> ComponentListResult {
         let mut infos = BTreeMap::new();
         let mut specs = BTreeMap::new();
+        let mut kernel = BTreeMap::new();
         for (service_id, item) in discovered {
             infos.insert(service_id.clone(), item.info);
             if let Some(spec) = item.launch {
-                specs.insert(service_id, spec);
+                specs.insert(service_id.clone(), spec);
             }
+            kernel.insert(service_id, item.kernel);
         }
         self.components = infos;
         self.launch_specs = specs;
+        self.component_kernel = kernel;
+        self.recompute_kernel_trust();
         self.components(true)
     }
 
@@ -966,6 +1026,84 @@ impl ServiceRegistry {
     #[must_use]
     pub fn launch_spec(&self, service_id: &str) -> Option<&ComponentLaunchSpec> {
         self.launch_specs.get(service_id)
+    }
+
+    /// Returns declarative kernel policy for `service_id`/`action`, if the scanned manifest declared it.
+    #[must_use]
+    pub fn kernel_command_policy(
+        &self,
+        service_id: &str,
+        action: &str,
+    ) -> Option<&KernelCommandPolicy> {
+        self.component_kernel
+            .get(service_id)
+            .and_then(|record| record.kernel_commands.get(action))
+    }
+
+    /// Returns `(service_id, config_key)` autostart rules from scanned component manifests.
+    #[must_use]
+    pub fn autostart_rules(&self) -> Vec<(String, String)> {
+        self.component_kernel
+            .iter()
+            .filter_map(|(service_id, record)| {
+                record
+                    .autostart_on_config_key
+                    .as_ref()
+                    .map(|key| (service_id.clone(), key.clone()))
+            })
+            .collect()
+    }
+
+    /// Returns scanned kernel metadata for `service_id`, if present.
+    #[must_use]
+    pub fn component_kernel(&self, service_id: &str) -> Option<&ComponentKernelRecord> {
+        self.component_kernel.get(service_id)
+    }
+
+    /// Records whether this hub enforces signed MCP provenance.
+    pub fn set_enforce_signed_trust(&mut self, enforce_signed_trust: bool) {
+        self.enforce_signed_trust = enforce_signed_trust;
+        self.recompute_kernel_trust();
+    }
+
+    fn recompute_kernel_trust(&mut self) {
+        let required = self.required_team_id.clone();
+        let enforce = self.enforce_signed_trust;
+        for svc in self.services.values_mut() {
+            let component_present = self.component_kernel.contains_key(&svc.service_id)
+                || self.components.contains_key(&svc.service_id);
+            svc.kernel_trust = crate::kernel_policy::kernel_trust_for_peer(
+                svc.peer_sig.as_ref(),
+                required.as_deref(),
+                component_present,
+                enforce,
+            );
+        }
+        let stamps: Vec<(String, owo_ctl::KernelTrust)> = self
+            .components
+            .keys()
+            .map(|service_id| {
+                let trust = if let Some(svc) = self.services.get(service_id) {
+                    svc.kernel_trust
+                } else if let Some(kernel) = self.component_kernel.get(service_id) {
+                    crate::kernel_policy::kernel_trust_for_unregistered_component(
+                        kernel.doctor_core_alignment,
+                        kernel.app_bundle,
+                        enforce,
+                    )
+                } else {
+                    crate::kernel_policy::kernel_trust_for_unregistered_component(
+                        false, false, enforce,
+                    )
+                };
+                (service_id.clone(), trust)
+            })
+            .collect();
+        for (service_id, trust) in stamps {
+            if let Some(info) = self.components.get_mut(&service_id) {
+                info.kernel_trust = trust;
+            }
+        }
     }
 
     /// Returns `(service_id, SupervisionMode)` for every launchable component declaring

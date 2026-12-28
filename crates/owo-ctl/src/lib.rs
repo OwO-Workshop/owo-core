@@ -95,7 +95,9 @@ pub use codec::{
     read_raw_wire_frame, read_wire_frame, validate_frame_len, write_frame, write_raw_frame,
     write_wire_frame,
 };
-pub use error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
+pub use error::{
+    CtlError, ErrorCode, ErrorObject, ErrorReason, is_valid_approval_id, MAX_ERROR_REASON_BYTES,
+};
 pub use hash::{
     Sha256, blake3_hash, blake3_hex, bytes_to_lower_hex, crc32, rgb8_to_rgb565, sha256_hash,
     sha256_hex,
@@ -150,7 +152,7 @@ pub use model::{
     is_valid_topic_pattern, validate_artifact_path, validate_call_stack, validate_host_id,
     validate_peering_notification, validate_product_write_scope, validate_secret_config_write,
     validate_service_namespace_registration, validate_service_quotas,
-    validate_third_party_service_id,
+    validate_third_party_service_id, JournalPolicy, KernelTrust, MAX_REDACT_ARGS,
 };
 pub use owor::{
     MAX_OWOR_DIM, MAX_OWOR_FRAMEBUFFER_BYTES, OWOR_FORMAT_RGBA8, OWOR_HEADER_BYTES, OWOR_MAGIC,

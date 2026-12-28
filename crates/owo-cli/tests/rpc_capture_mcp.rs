@@ -111,6 +111,7 @@ fn sample_product(
             macro_layers: Vec::new(),
             extra: Map::new(),
         },
+        kernel_trust: owo_ctl::KernelTrust::ThirdParty,
     }
 }
 
@@ -573,7 +574,7 @@ fn route_parsing_covers_version_bootstrap_capture_plugin_and_dynamic_dispatch() 
 
 #[test]
 fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -> TestResult {
-    let mux = sample_product(
+    let mut mux = sample_product(
         "mux",
         true,
         vec![sample_command(
@@ -583,12 +584,14 @@ fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -
         )],
         vec![sample_surface("mux", true)],
     );
-    let offline_svc = sample_product(
+    mux.kernel_trust = owo_ctl::KernelTrust::FirstParty;
+    let mut offline_svc = sample_product(
         "speak",
         false,
         vec![sample_command("speak", "status", "Dictation status")],
         vec![sample_surface("speak", true)],
     );
+    offline_svc.kernel_trust = owo_ctl::KernelTrust::FirstParty;
 
     let mut state = MockHubState::new(vec![mux, offline_svc]);
     state.inject_ping_before_call = true;
@@ -911,12 +914,13 @@ fn mcp_sanitization_strips_controls_bidi_ansi_and_caps_lengths() {
 #[test]
 fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio_rpc() -> TestResult
 {
-    let mux = sample_product(
+    let mut mux = sample_product(
         "mux",
         true,
         vec![sample_command("mux", "list", "List Mux panes")],
         Vec::new(),
     );
+    mux.kernel_trust = owo_ctl::KernelTrust::FirstParty;
     let mut synth = sample_product(
         "synth",
         true,
@@ -938,19 +942,21 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         .insert("third_party".into(), Value::Bool(false));
     assert!(is_third_party_plugin(&synth));
     assert!(!is_third_party_plugin(&mux));
-    let print_svc = sample_product(
+    let mut print_svc = sample_product(
         "print",
         true,
         vec![sample_command("print", "status", "Read printer status")],
         Vec::new(),
     );
+    print_svc.kernel_trust = owo_ctl::KernelTrust::FirstParty;
     assert!(!is_third_party_plugin(&print_svc));
-    let frame_svc = sample_product(
+    let mut frame_svc = sample_product(
         "frame",
         true,
         vec![sample_command("frame", "list", "List managed macOS windows")],
         Vec::new(),
     );
+    frame_svc.kernel_trust = owo_ctl::KernelTrust::FirstParty;
     assert!(!is_third_party_plugin(&frame_svc));
 
     // Plugin ID containing a secret substring (`token-counter`) must work via `plugins.enabled`
@@ -973,6 +979,7 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         vec![sample_command("mux", "ping", "Ping")],
         Vec::new(),
     );
+    marked_untrusted.kernel_trust = owo_ctl::KernelTrust::FirstParty;
     marked_untrusted
         .abilities
         .extra
@@ -1960,10 +1967,9 @@ fn discovered_outputs_are_owner_declared_and_sanitized() {
         .output_schema
         .insert("description".into(), json!("ok\u{202e}"));
     let plain = sample_command("mux", "unspecified", "inspect");
-    let catalog = build_mcp_catalog(
-        &[sample_product("mux", true, vec![typed, plain], vec![])],
-        &BTreeSet::new(),
-    );
+    let mut mux = sample_product("mux", true, vec![typed, plain], vec![]);
+    mux.kernel_trust = owo_ctl::KernelTrust::FirstParty;
+    let catalog = build_mcp_catalog(&[mux], &BTreeSet::new());
     let tools = catalog.to_list_json();
     assert_eq!(
         tools["tools"][0]["outputSchema"],
@@ -1981,10 +1987,9 @@ fn scoped_control_reads_keep_reserved_names_and_fail_closed() -> TestResult {
         .abilities
         .extra
         .insert("state_schemas".into(), json!({"private":{"type":"object"}}));
-    let mut state = MockHubState::new(vec![
-        sample_product("control", true, vec![ambiguous], vec![]),
-        plugin,
-    ]);
+    let mut control = sample_product("control", true, vec![ambiguous], vec![]);
+    control.kernel_trust = owo_ctl::KernelTrust::FirstParty;
+    let mut state = MockHubState::new(vec![control, plugin]);
     state.fail_config_get = true;
     let hub = MockHubServer::start("inspect", state)?;
     let mut cli = hub.connect()?;
@@ -2192,13 +2197,15 @@ fn owo_service_cli_and_mcp_route_component_list_and_start_with_plugin_gating() -
                                 "service_id": "speak",
                                 "display_name": "OwO Speak",
                                 "state": "stopped",
-                                "cold_start_supported": true
+                                "cold_start_supported": true,
+                                "kernel_trust": "first_party"
                             }),
                             json!({
                                 "service_id": "synth",
                                 "display_name": "Third Party Synth",
                                 "state": "stopped",
-                                "cold_start_supported": true
+                                "cold_start_supported": true,
+                                "kernel_trust": "third_party"
                             }),
                         ];
                         if !include_stopped {

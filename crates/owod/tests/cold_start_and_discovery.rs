@@ -983,7 +983,8 @@ fn a6_3_stream_open_and_buddy_enabled_flip_cold_start_buddy() -> TestResult {
                 "bin_rel": "libexec/owo-buddyd",
                 "on_demand": true,
                 "keep_alive": { "SuccessfulExit": false },
-                "run_at_load": false
+                "run_at_load": false,
+                "autostart_on_config_key": "buddy.enabled"
             }
         }),
     )?;

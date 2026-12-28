@@ -82,6 +82,7 @@ fn sample_product(
             macro_layers: Vec::new(),
             extra: Map::new(),
         },
+        kernel_trust: owo_ctl::KernelTrust::FirstParty,
     }
 }
 
@@ -98,6 +99,7 @@ fn sample_component(
         pid: None,
         cold_start_supported,
         manifest_path: Some(format!("components/{service_id}.json")),
+        kernel_trust: owo_ctl::KernelTrust::FirstParty,
     }
 }
 
@@ -518,11 +520,12 @@ fn dispatch_dynamic_rejects_unknown_service_without_service_call() -> TestResult
 #[test]
 fn dispatch_dynamic_returns_offline_for_third_party_and_non_cold_startable_components() -> TestResult
 {
-    let offline_plugin = sample_product(
+    let mut offline_plugin = sample_product(
         "acme-plug",
         false,
         vec![sample_command("acme-plug", "ping", "Third-party ping")],
     );
+    offline_plugin.kernel_trust = owo_ctl::KernelTrust::ThirdParty;
     let stopped_manual = sample_component("print", ComponentState::Stopped, false);
     let hub = ColdStartHub::start(
         "no-cold",

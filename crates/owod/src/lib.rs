@@ -4,6 +4,7 @@
 pub mod config_store;
 pub mod db_migrations;
 pub mod hub;
+pub mod kernel_policy;
 pub mod log_store;
 pub mod reactor;
 pub mod registry;

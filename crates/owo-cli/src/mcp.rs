@@ -63,23 +63,20 @@ const STDIO_READ_CHUNK_BYTES: usize = 8_192;
 /// POSIX `poll(2)` timeout value blocking indefinitely until an fd becomes ready (`PROG-051`).
 const POLL_TIMEOUT_INFINITE_MS: i32 = -1;
 
-/// Known first-party OwO Line v2 core service IDs (in addition to `owo`, `owod`, `owo-*`).
-pub const FIRST_PARTY_SERVICE_IDS: &[&str] = &[
-    "auth", "authd", "buddy", "config", "control", "frame", "harness", "hw", "log", "macros",
-    "mux", "osrs", "print", "ptyd", "session", "speak", "state", "stats", "updater",
-];
-
-/// Returns `true` when `service_id` belongs to a known first-party OwO Line v2 service.
+/// Returns `true` when `service_id` is a reserved OwO kernel namespace (`owo`, `owod`, `owo-*`).
+///
+/// Reserved IDs never grant MCP trust by themselves; trust comes from [`ProductAbilitiesRecord::kernel_trust`].
 #[must_use]
 pub fn is_first_party_service_id(service_id: &str) -> bool {
-    is_reserved_owo_service_id(service_id) || FIRST_PARTY_SERVICE_IDS.contains(&service_id)
+    is_reserved_owo_service_id(service_id)
 }
 
 /// Returns `true` when `record` must be treated as an untrusted third-party plugin.
 ///
 /// Explicit untrusted flags (`third_party: true`, `first_party: false`, or
-/// `trust: "third_party" | "untrusted"`) always escalate a service to untrusted; a third-party
-/// service ID can NEVER self-downgrade to first-party.
+/// `trust: "third_party" | "untrusted"`) always escalate a service to untrusted. Kernel-stamped
+/// [`owo_ctl::KernelTrust::FirstParty`] is required for first-party catalog treatment; self-asserted
+/// flags and reserved IDs never grant trust.
 #[must_use]
 pub fn is_third_party_plugin(record: &ProductAbilitiesRecord) -> bool {
     if record.abilities.extra.get("third_party") == Some(&Value::Bool(true))
@@ -93,7 +90,7 @@ pub fn is_third_party_plugin(record: &ProductAbilitiesRecord) -> bool {
     ) {
         return true;
     }
-    !is_first_party_service_id(&record.service_id)
+    record.kernel_trust != owo_ctl::KernelTrust::FirstParty
 }
 
 /// Returns `true` for any control, bidirectional (bidi) Unicode, invisible format/zero-width,
@@ -1230,7 +1227,46 @@ impl<S: Read + Write> McpServer<S> {
                 Ok(id) => id,
                 Err(err) => return format_mcp_call_outcome(req_id, Err(err)),
             };
-            if !is_first_party_service_id(&service_id) {
+            let trusted = match self.with_rpc(RetryPolicy::Idempotent, |rpc| {
+                let discovered = match rpc.service_discover(Some(&service_id), true) {
+                    Ok(result) => result,
+                    Err(RpcError::Ctl(owo_ctl::CtlError::Remote(err)))
+                        if err.code == owo_ctl::ErrorCode::MethodNotFound =>
+                    {
+                        owo_ctl::AbilitiesGetResult {
+                            products: Vec::new(),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+                if discovered.products.iter().any(|product| {
+                    product.service_id == service_id && !is_third_party_plugin(product)
+                }) {
+                    return Ok(true);
+                }
+                if discovered
+                    .products
+                    .iter()
+                    .any(|product| product.service_id == service_id)
+                {
+                    return Ok(false);
+                }
+                let listed = rpc.service_component_list(true)?;
+                if let Some(component) = listed
+                    .components
+                    .iter()
+                    .find(|component| component.service_id == service_id)
+                {
+                    return Ok(component.kernel_trust == owo_ctl::KernelTrust::FirstParty);
+                }
+                // Unknown reserved IDs skip the plugin-enable gate so `service.start` can
+                // fail closed as an unknown component. Unknown non-reserved IDs stay gated.
+                Ok(is_first_party_service_id(&service_id))
+            }) {
+                Ok(flag) => flag,
+                Err(err) => return json_rpc_error(req_id, -32000, &err.format_three_part()),
+            };
+            if !trusted {
                 let enabled = match self.with_rpc(RetryPolicy::Idempotent, visible_plugins_retryable)
                 {
                     Ok(set) => set,
@@ -1672,8 +1708,21 @@ fn handle_mcp_service_list<S: Read + Write>(
     }
     let mut list = rpc.service_component_list(include_stopped)?;
     let enabled = visible_plugins_retryable(rpc)?;
-    list.components
-        .retain(|c| is_first_party_service_id(&c.service_id) || enabled.contains(&c.service_id));
+    let trusted_ids: BTreeSet<String> = match rpc.service_discover(None, true) {
+        Ok(result) => result
+            .products
+            .into_iter()
+            .filter(|product| !is_third_party_plugin(product))
+            .map(|product| product.service_id)
+            .collect(),
+        Err(_) => BTreeSet::new(),
+    };
+    list.components.retain(|c| {
+        trusted_ids.contains(&c.service_id)
+            || c.kernel_trust == owo_ctl::KernelTrust::FirstParty
+            || is_first_party_service_id(&c.service_id)
+            || enabled.contains(&c.service_id)
+    });
     match serde_json::to_value(&list) {
         Ok(Value::Object(map)) => Ok(map),
         Ok(_) => Err(RpcError::Protocol(
@@ -2077,9 +2126,36 @@ mod tests {
     }
 
     #[test]
-    fn osrs_is_trusted_first_party_service_id() {
-        assert!(FIRST_PARTY_SERVICE_IDS.contains(&"osrs"));
-        assert!(is_first_party_service_id("osrs"));
+    fn kernel_trust_gates_mcp_first_party_treatment() {
+        let mut trusted = ProductAbilitiesRecord {
+            service_id: "osrs".into(),
+            version: "2.0.0".into(),
+            online: true,
+            pid: Some(1),
+            protocol_version: None,
+            negotiated_protocol_version: None,
+            transport: None,
+            protocol_compat: None,
+            capabilities: Vec::new(),
+            abilities: owo_ctl::AbilityManifest::default(),
+            kernel_trust: owo_ctl::KernelTrust::FirstParty,
+        };
+        assert!(!is_third_party_plugin(&trusted));
+        trusted.kernel_trust = owo_ctl::KernelTrust::ThirdParty;
+        assert!(is_third_party_plugin(&trusted));
+        trusted.abilities.extra.insert(
+            "first_party".into(),
+            serde_json::Value::Bool(true),
+        );
+        trusted
+            .abilities
+            .extra
+            .insert("trust".into(), serde_json::Value::String("first_party".into()));
+        assert!(
+            is_third_party_plugin(&trusted),
+            "self-asserted first_party/trust flags never grant MCP trust"
+        );
         assert!(!is_first_party_service_id("third-party-bot"));
+        assert!(is_first_party_service_id("owod"));
     }
 }

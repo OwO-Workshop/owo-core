@@ -1019,7 +1019,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
         extra: Map::new(),
     };
 
-    AbilityManifest {
+    let mut manifest = AbilityManifest {
         commands: vec![
             cmd(
                 "agent",
@@ -1377,7 +1377,20 @@ pub fn build_ability_manifest() -> AbilityManifest {
         surfaces: Vec::new(),
         macro_layers: Vec::new(),
         extra: Map::new(),
+    };
+    for cmd in &mut manifest.commands {
+        if cmd.name == "ptyd.helper" {
+            cmd.extra
+                .insert("forward_caller_pid".into(), Value::Bool(true));
+        }
+        if cmd.name == "ptyd.session_send" {
+            cmd.extra.insert(
+                "redact_args".into(),
+                Value::Array(vec![Value::String("input".into())]),
+            );
+        }
     }
+    manifest
 }
 
 /// Precomputed O(N) lookup tables for a single [`PtydService::list_sessions`] call so

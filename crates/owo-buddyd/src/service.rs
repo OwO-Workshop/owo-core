@@ -3122,26 +3122,28 @@ fn connect_buddy_session(
     };
     let _ = client.call("events.subscribe", to_json_map(&ev_sub)?)?;
 
-    // 4. Issue ONE wildcard `state.watch` (avoiding per-subscriber overwrite in `owod`) and apply
-    // any pre-existing `hw.display_active` or `speak.*` entries from the initial snapshot.
-    let watch = StateWatchParams {
-        service_id: None,
-        key: None,
-        host_id: None,
-        hub_epoch: None,
-        since_seq: None,
-    };
-    let watch_res = client.call("state.watch", to_json_map(&watch)?)?;
-    if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
-        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        for entry in entries {
-            if let Some(obj) = entry.as_object() {
-                let svc_id = obj.get("service_id").and_then(Value::as_str);
-                let key = obj.get("key").and_then(Value::as_str).unwrap_or_default();
-                let payload = obj.get("payload").and_then(Value::as_object);
-                let eff = guard.apply_watched_state_entry(svc_id, key, payload);
-                startup_hw_effects.hw_calls.extend(eff.hw_calls);
-                startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
+    // 4. Issue additive targeted `state.watch` filters for `hw` and `speak` and apply any
+    // pre-existing `hw.display_active` or `speak.*` entries from the initial snapshots.
+    for service_id in ["hw", "speak"] {
+        let watch = StateWatchParams {
+            service_id: Some(service_id.to_owned()),
+            key: None,
+            host_id: None,
+            hub_epoch: None,
+            since_seq: None,
+        };
+        let watch_res = client.call("state.watch", to_json_map(&watch)?)?;
+        if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
+            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+            for entry in entries {
+                if let Some(obj) = entry.as_object() {
+                    let svc_id = obj.get("service_id").and_then(Value::as_str);
+                    let key = obj.get("key").and_then(Value::as_str).unwrap_or_default();
+                    let payload = obj.get("payload").and_then(Value::as_object);
+                    let eff = guard.apply_watched_state_entry(svc_id, key, payload);
+                    startup_hw_effects.hw_calls.extend(eff.hw_calls);
+                    startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
+                }
             }
         }
     }

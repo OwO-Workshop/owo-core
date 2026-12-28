@@ -1615,7 +1615,10 @@ pub(crate) fn is_retryable_call_error(err: &RpcError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use owo_ctl::{AbilityManifest, CommandSpec, ErrorObject, ProductAbilitiesRecord, RiskTier};
+    use owo_ctl::{
+        AbilityManifest, CommandSpec, ErrorCode, ErrorObject, ErrorReason, ProductAbilitiesRecord,
+        RiskTier,
+    };
 
     use super::*;
 
@@ -1658,6 +1661,7 @@ mod tests {
                 macro_layers: Vec::new(),
                 extra: Map::new(),
             },
+            kernel_trust: owo_ctl::KernelTrust::ThirdParty,
         }
     }
 
@@ -1874,5 +1878,21 @@ mod tests {
             assert!(!rendered.contains('\u{202E}'));
             assert!(!rendered.contains('\u{1b}'));
         }
+    }
+
+    #[test]
+    fn classify_unavailable_from_data_reason_without_english_keywords() {
+        let draining = ErrorObject::new(ErrorCode::Unavailable, "集線器正在排出")
+            .with_reason(ErrorReason::Draining);
+        assert!(is_hub_draining_error(&draining));
+        assert!(!is_boot_reconciling_error(&draining));
+
+        let boot = ErrorObject::new(ErrorCode::Unavailable, "起動中")
+            .with_reason(ErrorReason::BootReconciling);
+        assert!(is_boot_reconciling_error(&boot));
+        assert!(!is_hub_draining_error(&boot));
+
+        let english_only = ErrorObject::new(ErrorCode::Unavailable, "hub is draining");
+        assert!(is_hub_draining_error(&english_only));
     }
 }

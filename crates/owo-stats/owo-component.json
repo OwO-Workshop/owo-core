@@ -17,7 +17,11 @@
     "on_demand": true,
     "associated_bundle_identifiers": ["dev.owo.mux"]
   },
+  "storage": {
+    "data_dir_rel": "products/stats"
+  },
   "doctor": {
+    "core_alignment": true,
     "supports_fix": false,
     "checks": [
       {

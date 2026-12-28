@@ -16,7 +16,14 @@
     "process_type": "Interactive",
     "associated_bundle_identifiers": ["dev.owo.mux"]
   },
+  "kernel": {
+    "commands": {
+      "helper": { "forward_caller_pid": true },
+      "session_send": { "redact_args": ["input"] }
+    }
+  },
   "storage": {
+    "data_dir_rel": "products/ptyd",
     "sqlite_dbs": [
       {
         "name": "ptyd.db",
@@ -28,6 +35,7 @@
     ]
   },
   "doctor": {
+    "core_alignment": true,
     "checks": [
       {
         "id": "ptyd_db_header",

@@ -696,10 +696,19 @@ fn hw_draw_and_asset_upload_calls_do_not_flood_log_db_or_fts() -> TestResult {
     let tmp = ScratchDir::new("hw-draw-journal")?;
     let sock_path = tmp.path().join("owod.sock");
     let clock = Arc::new(FakeClock::new(20_000));
-    let hub = MicrokernelHub::open_with_clock(
-        HubConfig::in_dir(&tmp.path().join("data")),
-        clock.clone(),
+    let data_dir = tmp.path().join("data");
+    let components_dir = data_dir.join("components");
+    fs::create_dir_all(&components_dir)?;
+    fs::set_permissions(&components_dir, fs::Permissions::from_mode(0o700))?;
+    // Isolated hubs scan only `{data}/components`. Journal skip is declared on the hw
+    // component manifest (`kernel.commands.draw` / `asset_upload`), not hardcoded in owod.
+    let manifest_path = components_dir.join("hw.json");
+    fs::write(
+        &manifest_path,
+        include_str!("../../owo-hw-broker/owo-component.json"),
     )?;
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))?;
+    let hub = MicrokernelHub::open_with_clock(HubConfig::in_dir(&data_dir), clock.clone())?;
     let mut server = HubServer::bind(&sock_path, hub)?;
 
     // Register a mock `hw` service that answers 71 forwarded `service.call` RPCs.

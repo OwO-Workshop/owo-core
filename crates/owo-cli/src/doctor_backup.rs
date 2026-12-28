@@ -157,6 +157,10 @@ pub struct ComponentManifest {
     pub doctor_args: Vec<String>,
     pub doctor_supports_fix: bool,
     pub doctor_checks: Vec<ComponentDoctorCheckSpec>,
+    /// Prefix-relative private data directory under `$OWO_HOME`.
+    pub data_dir_rel: Option<String>,
+    /// When `true`, include this service in core version/commit alignment.
+    pub doctor_core_alignment: bool,
 }
 
 impl ComponentManifest {
@@ -1174,6 +1178,17 @@ pub fn resolve_component_data_dir(owo_home: &Path, service_id: &str) -> Result<P
         return Err(RpcError::InvalidArgument(format!(
             "invalid component service_id '{service_id}'"
         )));
+    }
+    if let Ok(manifests) = discover_component_manifests(owo_home) {
+        if let Some(rel) = manifests
+            .iter()
+            .find(|manifest| manifest.service_id == service_id)
+            .and_then(|manifest| manifest.data_dir_rel.as_deref())
+        {
+            let dir = owo_home.join(rel);
+            check_no_symlink_components_under(owo_home, &dir)?;
+            return Ok(dir);
+        }
     }
     let dir = match service_id {
         "buddy" => {
@@ -3035,6 +3050,12 @@ fn check_processes_and_version_alignment(
                 .push("owo".to_owned());
         }
         if let Some(services) = health.get("services").and_then(Value::as_array) {
+            let manifest_aligned: BTreeSet<String> = discover_component_manifests(owo_home)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|manifest| manifest.doctor_core_alignment)
+                .map(|manifest| manifest.service_id)
+                .collect();
             for svc in services {
                 let Some(obj) = svc.as_object() else {
                     continue;
@@ -3048,7 +3069,7 @@ fn check_processes_and_version_alignment(
                     .unwrap_or("unknown");
                 // Only align core workspace services; companion repos (`speak`, `macros`, `harness`, `frame`)
                 // and third-party plugins carry independent repo versions and commits.
-                if !CORE_ALIGNMENT_SERVICE_IDS.contains(&sid) {
+                if !CORE_ALIGNMENT_SERVICE_IDS.contains(&sid) && !manifest_aligned.contains(sid) {
                     continue;
                 }
                 if let Some(v) = obj.get("version").and_then(Value::as_str) {
@@ -3872,6 +3893,8 @@ fn component_manifest_from_ctl(
         doctor_args: parsed_doc.args,
         doctor_supports_fix: parsed_doc.supports_fix,
         doctor_checks: parsed_doc.checks,
+        data_dir_rel: ctl.data_dir_rel,
+        doctor_core_alignment: ctl.doctor_core_alignment,
     })
 }
 
@@ -5416,6 +5439,8 @@ mod tests {
             doctor_args: Vec::new(),
             doctor_supports_fix: false,
             doctor_checks: Vec::new(),
+            data_dir_rel: None,
+            doctor_core_alignment: false,
         };
         let probe = ComponentDoctorCheckSpec {
             id: "mux-state".to_owned(),
@@ -5518,6 +5543,8 @@ mod tests {
             doctor_args: Vec::new(),
             doctor_supports_fix: false,
             doctor_checks: Vec::new(),
+            data_dir_rel: None,
+            doctor_core_alignment: false,
         };
         let probe = ComponentDoctorCheckSpec {
             id: "hw-broker-bin".to_owned(),
@@ -5535,6 +5562,34 @@ mod tests {
             &probe,
         );
         assert_eq!(result.status, "ok", "unexpected probe failure: {result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_component_data_dir_reads_manifest_data_dir_rel(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = ScopedTempDir::new("demo-tool-data-dir")?;
+        let owo_home = tmp.0.join("owo-home");
+        let components = owo_home.join("global").join("components");
+        fs::create_dir_all(&components)?;
+        fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(owo_home.join("global"), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&components, fs::Permissions::from_mode(0o700))?;
+        let manifest_path = components.join("demo-tool.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+              "schema_version": 2,
+              "service_id": "demo-tool",
+              "version": "2.0.0",
+              "launch": { "bin_rel": "libexec/demo-tool" },
+              "storage": { "data_dir_rel": "products/demo-tool" }
+            }"#,
+        )?;
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))?;
+        let resolved = resolve_component_data_dir(&owo_home, "demo-tool")?;
+        assert_eq!(resolved, owo_home.join("products").join("demo-tool"));
         Ok(())
     }
 }

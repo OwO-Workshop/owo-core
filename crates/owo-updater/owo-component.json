@@ -13,6 +13,21 @@
     "keep_alive": { "SuccessfulExit": false },
     "on_demand": false
   },
+  "storage": {
+    "data_dir_rel": "products/updater"
+  },
+  "doctor": {
+    "core_alignment": true,
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "updater-bin",
+        "kind": "path_exists",
+        "target_rel": "owo-updater",
+        "fix_hint": "Install or rebuild owo-updater from owo-core."
+      }
+    ]
+  },
   "settings_meta": {
     "category": "Updates",
     "order": 50,

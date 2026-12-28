@@ -6863,6 +6863,9 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
             description: "Dictation".into(),
             launch_action: None,
             running: false,
+            icon_key: None,
+            surface_kind: None,
+            start_without_launch_action: false,
         }]);
         let _ = shell.take_pty_actions();
         assert!(shell.apply_buddy_ask_response(

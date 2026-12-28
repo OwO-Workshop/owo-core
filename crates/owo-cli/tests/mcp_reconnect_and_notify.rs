@@ -98,6 +98,7 @@ fn make_product(service_id: &str, action: &str, description: &str) -> ProductAbi
             macro_layers: Vec::new(),
             extra: Map::new(),
         },
+        kernel_trust: owo_ctl::KernelTrust::FirstParty,
     }
 }
 

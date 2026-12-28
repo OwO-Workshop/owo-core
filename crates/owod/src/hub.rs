@@ -1067,6 +1067,7 @@ impl MicrokernelHub {
             config.boot_reconcile_window_ms,
             config.hung_eviction_ms,
         );
+        registry.set_enforce_signed_trust(config.server.enforce_team_id_for_owo);
         // Run an initial best-effort multi-root component manifest scan at startup so cold-start
         // and `service.component.list` work immediately without requiring an explicit rescan RPC.
         // Errors on tampered roots remain observable fail-closed via `service.component.rescan`.
@@ -1364,6 +1365,46 @@ impl MicrokernelHub {
         self.draining.is_some()
     }
 
+    /// Shared config-triggered autostart decision used by sync and live dispatch.
+    fn autostart_targets_after_config(&self, outcome: &ConfigWriteOutcome) -> Vec<String> {
+        if outcome.dry_run || outcome.no_op {
+            return Vec::new();
+        }
+        crate::kernel_policy::autostart_targets_for_config_change(
+            &self.registry,
+            &outcome.changed_keys,
+            |key| match self.config_store.lock() {
+                Ok(guard) => match guard.get(key) {
+                    Ok(Some(entry)) => entry.value.as_bool() == Some(true),
+                    Ok(None) | Err(_) => false,
+                },
+                Err(_) => false,
+            },
+        )
+    }
+
+    /// Starts every component whose autostart config key flipped to boolean `true`.
+    fn autostart_from_config_change(&mut self, outcome: &ConfigWriteOutcome) {
+        let targets = self.autostart_targets_after_config(outcome);
+        let now_mono = self.clock.now_ms();
+        for service_id in targets {
+            if self
+                .registry
+                .get(&service_id)
+                .is_some_and(|svc| svc.online)
+            {
+                continue;
+            }
+            let Ok(spec) = resolve_launchable_spec(&self.registry, &service_id) else {
+                continue;
+            };
+            self.mark_supervisor_started(&service_id, now_mono);
+            let _ = self
+                .launcher
+                .start_component(&service_id, &spec, self.socket_path.as_deref());
+        }
+    }
+
     /// Returns `true` when at least one live `log.subscribe` subscriber is registered.
     #[must_use]
     pub fn has_log_subscribers(&self) -> bool {
@@ -1646,10 +1687,7 @@ impl MicrokernelHub {
         F: FnOnce(&ValidatedCall) -> Result<u64, CtlError>,
     {
         if self.draining.is_some() {
-            return Err(CtlError::stream(
-                ErrorCode::Unavailable,
-                "hub is draining for graceful handoff; reconnect after backoff",
-            ));
+            return Err(crate::kernel_policy::draining_error());
         }
 
         // Validate `arguments` shape BEFORE advancing any `HalfOpen` circuit breaker probe.
@@ -1713,8 +1751,13 @@ impl MicrokernelHub {
                 idempotency_key: header.idempotency_key.as_deref(),
                 target_host: header.target_host.as_deref(),
                 approval_token: header.approval_token.as_deref(),
-                caller_pid: (routing.service_id == "ptyd" && routing.action == "helper")
-                    .then_some(ctx.owner.pid),
+                caller_pid: crate::kernel_policy::resolve_call_policy(
+                    &self.registry,
+                    &routing.service_id,
+                    &routing.action,
+                )
+                .forward_caller_pid
+                .then_some(ctx.owner.pid),
             },
         };
         let mut wire_frame = Vec::with_capacity(estimated_len.saturating_add(96));
@@ -1804,10 +1847,7 @@ impl MicrokernelHub {
     ) -> Result<Map<String, Value>, CtlError> {
         let _metric = owo_ctl::metrics::span("owod", "rpc.dispatch").with_field("method", method);
         if self.draining.is_some() && !matches!(method, "service.health" | "health.get") {
-            return Err(CtlError::stream(
-                ErrorCode::Unavailable,
-                "hub is draining for graceful handoff; reconnect after backoff",
-            ));
+            return Err(crate::kernel_policy::draining_error());
         }
 
         match method {
@@ -2054,6 +2094,7 @@ impl MicrokernelHub {
                             let actor = ctx.service_id.as_deref().unwrap_or(&ctx.client_id);
                             self.record_rpc_journal(Some(&ctx.session_id), actor, method, raw_params);
                         }
+                        self.autostart_from_config_change(&outcome);
                     }
                 }
                 Ok(out)
@@ -2278,10 +2319,7 @@ impl MicrokernelHub {
         params: Map<String, Value>,
     ) -> Result<(), CtlError> {
         if self.draining.is_some() {
-            return Err(CtlError::stream(
-                ErrorCode::Unavailable,
-                "hub is draining for graceful handoff",
-            ));
+            return Err(crate::kernel_policy::draining_error());
         }
         match method {
             "log.emit" => {
@@ -2335,10 +2373,7 @@ impl MicrokernelHub {
         params: &StreamCreditParams,
     ) -> Result<String, CtlError> {
         if self.draining.is_some() {
-            return Err(CtlError::stream(
-                ErrorCode::Unavailable,
-                "hub is draining for graceful handoff",
-            ));
+            return Err(crate::kernel_policy::draining_error());
         }
         params.validate()?;
         validate_peering_notification(
@@ -2359,10 +2394,7 @@ impl MicrokernelHub {
         params: &StreamCloseParams,
     ) -> Result<Option<String>, CtlError> {
         if self.draining.is_some() {
-            return Err(CtlError::stream(
-                ErrorCode::Unavailable,
-                "hub is draining for graceful handoff",
-            ));
+            return Err(crate::kernel_policy::draining_error());
         }
         params.validate()?;
         validate_peering_notification(
@@ -2382,10 +2414,7 @@ impl MicrokernelHub {
         params: &StreamOpenParams,
     ) -> Result<BrokeredStream, CtlError> {
         if self.draining.is_some() {
-            return Err(CtlError::stream(
-                ErrorCode::Unavailable,
-                "hub is draining for graceful handoff; reconnect after backoff",
-            ));
+            return Err(crate::kernel_policy::draining_error());
         }
         let target_session_id = self
             .registry
@@ -3220,33 +3249,9 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
                 params,
             ) {
                 Ok((out, changed)) => {
-                    let flipped_buddy_enabled = changed.as_ref().is_some_and(|o| {
-                        !o.dry_run
-                            && !o.no_op
-                            && o.changed_keys.iter().any(|k| k == "buddy.enabled")
+                    let start_buddy_for_enabled = changed.as_ref().is_some_and(|o| {
+                        !o.dry_run && !o.no_op && !o.changed_keys.is_empty()
                     });
-                    let start_buddy_for_enabled = if flipped_buddy_enabled {
-                        match store.lock() {
-                            Ok(guard) => match guard.get("buddy.enabled") {
-                                Ok(Some(entry)) => entry.value.as_bool() == Some(true),
-                                Ok(None) => false,
-                                Err(err) => {
-                                    eprintln!(
-                                        "owod: failed to read buddy.enabled after config write: {err}"
-                                    );
-                                    false
-                                }
-                            },
-                            Err(_) => {
-                                eprintln!(
-                                    "owod: config_store lock poisoned while checking buddy.enabled"
-                                );
-                                false
-                            }
-                        }
-                    } else {
-                        false
-                    };
                     let journal = if changed.as_ref().is_some_and(|o| !o.dry_run) {
                         journal_params.map(|raw_params| {
                             Box::new(RpcJournalEntry {
@@ -4220,8 +4225,8 @@ impl ReactorRuntime {
                 } => {
                     if config_changed.is_some() || journal.is_some() {
                         if let Ok(mut guard) = self.hub.lock() {
-                            if let Some(outcome) = config_changed {
-                                guard.emit_config_changed(&outcome);
+                            if let Some(outcome) = config_changed.as_ref() {
+                                guard.emit_config_changed(outcome);
                                 need_flush_subs = true;
                             }
                             if let Some(entry) = journal {
@@ -4235,10 +4240,31 @@ impl ReactorRuntime {
                             }
                         }
                     }
-                    if start_buddy_for_enabled && self.try_enqueue_supervisor_launch("buddy") {
-                        if let Ok(mut guard) = self.hub.lock() {
-                            let now_mono = guard.now_mono_ms();
-                            guard.mark_supervisor_started("buddy", now_mono);
+                    if start_buddy_for_enabled {
+                        let targets = if let (Ok(guard), Some(outcome)) =
+                            (self.hub.lock(), config_changed.as_ref())
+                        {
+                            guard.autostart_targets_after_config(outcome)
+                        } else {
+                            Vec::new()
+                        };
+                        let mut needs_direct_start = false;
+                        for service_id in &targets {
+                            if self.try_enqueue_supervisor_launch(service_id) {
+                                if let Ok(mut guard) = self.hub.lock() {
+                                    let now_mono = guard.now_mono_ms();
+                                    guard.mark_supervisor_started(service_id, now_mono);
+                                }
+                            } else {
+                                needs_direct_start = true;
+                            }
+                        }
+                        if needs_direct_start {
+                            if let (Ok(mut guard), Some(outcome)) =
+                                (self.hub.lock(), config_changed.as_ref())
+                            {
+                                guard.autostart_from_config_change(outcome);
+                            }
                         }
                     }
                     match result {
@@ -4739,11 +4765,7 @@ impl ReactorRuntime {
                 self.finish_peer_request_err(
                     token,
                     req_id,
-                    CtlError::stream(
-                        ErrorCode::Unavailable,
-                        "hub is draining for graceful handoff; reconnect after backoff",
-                    )
-                    .to_error_object(),
+                    crate::kernel_policy::draining_error().to_error_object(),
                 );
                 return;
             }
@@ -5068,26 +5090,26 @@ impl ReactorRuntime {
             self.finish_peer_request_err(
                 caller_token,
                 caller_req_id,
-                ErrorObject::new(
-                    ErrorCode::Unavailable,
-                    format!(
-                        "target service '{}' disconnected before dispatch",
-                        forwarded.routing.service_id
-                    ),
-                )
-                .with_retryable(true),
+                crate::kernel_policy::target_disconnected_error(&forwarded.routing.service_id)
+                    .to_error_object(),
             );
             return;
         }
 
         self.enqueue_bytes(target_token, forwarded.wire_frame);
 
+        let call_policy = if let Ok(guard) = self.hub.lock() {
+            crate::kernel_policy::resolve_call_policy(
+                guard.registry(),
+                &forwarded.routing.service_id,
+                &forwarded.routing.action,
+            )
+        } else {
+            crate::kernel_policy::ResolvedCallPolicy::default_policy()
+        };
         // Skip RPC journaling for high-frequency bulk display blits/uploads so 3–60 fps rendering
         // never floods `owo-log.db` / `logs_fts` or triggers constant `state.checkpoint` rows.
-        // shortcut: hard-codes hw draw/asset_upload, upgrade to manifest-declared no-journal flag when another service emits high-rate frames.
-        if forwarded.routing.service_id == "hw"
-            && matches!(forwarded.routing.action.as_str(), "draw" | "asset_upload")
-        {
+        if call_policy.skip_journal {
             return;
         }
 
@@ -5117,17 +5139,9 @@ impl ReactorRuntime {
             );
             call_params.insert("arguments".into(), Value::Object(trunc));
         }
-        // PTY input carries passwords typed at no-echo prompts; journal only its size (#314).
-        // shortcut: hard-codes ptyd session_send, upgrade to per-action redaction in service manifests.
-        if call_params.get("service_id").and_then(Value::as_str) == Some("ptyd")
-            && call_params.get("action").and_then(Value::as_str) == Some("session_send")
-        {
-            if let Some(Value::Object(args)) = call_params.get_mut("arguments") {
-                if let Some(input) = args.remove("input") {
-                    let len = input.as_str().map_or(0, str::len);
-                    args.insert("input_bytes".into(), Value::from(len));
-                }
-            }
+        // Declared redact_args (for example PTY input) journal only byte counts.
+        if let Some(Value::Object(args)) = call_params.get_mut("arguments") {
+            crate::kernel_policy::redact_journal_arguments(args, &call_policy.redact_args);
         }
         if let Ok(mut guard) = self.hub.lock() {
             let actor = caller_ctx
@@ -5176,10 +5190,7 @@ impl ReactorRuntime {
                 return;
             };
             if guard.is_draining() {
-                Err(CtlError::stream(
-                    ErrorCode::Unavailable,
-                    "hub is draining for graceful handoff; reconnect after backoff",
-                ))
+                Err(crate::kernel_policy::draining_error())
             } else if let Some(svc) = guard
                 .registry()
                 .get(&parsed.service_id)
@@ -5298,10 +5309,7 @@ impl ReactorRuntime {
                 return;
             };
             if guard.is_draining() {
-                Err(CtlError::stream(
-                    ErrorCode::Unavailable,
-                    "hub is draining for graceful handoff; reconnect after backoff",
-                ))
+                Err(crate::kernel_policy::draining_error())
             } else {
                 let running_info = guard
                     .registry()
