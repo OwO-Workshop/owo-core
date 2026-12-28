@@ -5,20 +5,16 @@
 //! (`osrs.capture`, `osrs.screenshot`, `capture` alias), and internal bridge callbacks
 //! (`bridge_state`, `bridge_screenshot_ready`).
 
-use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use owo_ctl::{AbilityManifest, CommandSpec, EventSpec, RiskTier, SurfaceSpec};
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 
-use crate::capture::{
-    allocate_capture_path, build_capture_result, validate_png_file, validate_requested_out_path,
-};
+pub use crate::capture::DEFAULT_CAPTURE_TIMEOUT;
+use crate::capture::{BridgeScreenshotReady, CaptureBridgePort, CaptureCoordinator};
 use crate::error::OsrsError;
 use crate::launcher::{
     LauncherConfig, ManagedChild, StopEscalation, build_launch_plan, spawn_managed_child,
@@ -46,40 +42,11 @@ pub const EVENT_CMD_SCREENSHOT: &str = "osrs.cmd.screenshot";
 /// Event topic emitted whenever `osrs.session` lifecycle or bridge state changes.
 pub const EVENT_SESSION_CHANGED: &str = "osrs.session.changed";
 
-/// Default timeout awaiting `bridge_screenshot_ready` from the RuneLite plugin.
-pub const DEFAULT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
-
-static CAPTURE_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
-
 /// Outgoing `events.emit` payload queued by [`OsrsService`] for the active `owod` session.
 #[derive(Debug, Clone)]
 pub struct OutgoingEvent {
     pub topic: String,
     pub payload: Map<String, Value>,
-}
-
-#[derive(Debug)]
-struct BridgeScreenshotOutcome {
-    ok: bool,
-    error: Option<String>,
-}
-
-struct PendingCapture {
-    expected_path: PathBuf,
-    tx: oneshot::Sender<BridgeScreenshotOutcome>,
-}
-
-struct PendingCaptureGuard {
-    map: Arc<Mutex<HashMap<String, PendingCapture>>>,
-    request_id: String,
-}
-
-impl Drop for PendingCaptureGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.lock() {
-            let _ = guard.remove(&self.request_id);
-        }
-    }
 }
 
 fn empty_object_schema() -> Map<String, Value> {
@@ -217,8 +184,7 @@ pub struct OsrsService {
     lifecycle_lock: tokio::sync::Mutex<()>,
     child: Arc<tokio::sync::Mutex<Option<ManagedChild>>>,
     event_tx: Mutex<Option<mpsc::Sender<OutgoingEvent>>>,
-    pending_captures: Arc<Mutex<HashMap<String, PendingCapture>>>,
-    capture_timeout: Duration,
+    captures: CaptureCoordinator,
 }
 
 impl OsrsService {
@@ -234,15 +200,14 @@ impl OsrsService {
             lifecycle_lock: tokio::sync::Mutex::new(()),
             child: Arc::new(tokio::sync::Mutex::new(None)),
             event_tx: Mutex::new(None),
-            pending_captures: Arc::new(Mutex::new(HashMap::new())),
-            capture_timeout: DEFAULT_CAPTURE_TIMEOUT,
+            captures: CaptureCoordinator::default(),
         }
     }
 
     /// Overrides the bounded screenshot wait timeout (primarily for fast tests).
     #[must_use]
     pub fn with_capture_timeout(mut self, timeout: Duration) -> Self {
-        self.capture_timeout = timeout;
+        self.captures = CaptureCoordinator::new(timeout);
         self
     }
 
@@ -277,7 +242,7 @@ impl OsrsService {
         if let Ok(mut slot) = self.event_tx.lock() {
             *slot = None;
         }
-        self.cancel_all_pending_captures();
+        self.captures.cancel_all();
         let has_child = self
             .child
             .try_lock()
@@ -326,12 +291,6 @@ impl OsrsService {
             .lock()
             .map(|c| c.clone())
             .unwrap_or_default()
-    }
-
-    fn cancel_all_pending_captures(&self) {
-        if let Ok(mut map) = self.pending_captures.lock() {
-            map.clear();
-        }
     }
 
     fn update_state(&self, mutate: impl FnOnce(&mut OsrsSessionState)) -> OsrsSessionState {
@@ -498,7 +457,7 @@ impl OsrsService {
                     Some(managed) if managed.pid == expected_pid => match managed.try_wait() {
                         Ok(Some(_)) | Err(_) => {
                             *slot = None;
-                            svc.cancel_all_pending_captures();
+                            svc.captures.cancel_all();
                             let _ = svc.update_state(|s| {
                                 if s.pid == expected_pid
                                     && s.state != SessionLifecycleState::Stopping
@@ -537,7 +496,7 @@ impl OsrsService {
         force: bool,
     ) -> Result<Map<String, Value>, OsrsError> {
         let _guard = self.lifecycle_lock.lock().await;
-        self.cancel_all_pending_captures();
+        self.captures.cancel_all();
 
         let taken = {
             let mut slot = self.child.lock().await;
@@ -614,118 +573,21 @@ impl OsrsService {
         self: &Arc<Self>,
         args: &Map<String, Value>,
     ) -> Result<Map<String, Value>, OsrsError> {
-        let requested_out = match args.get("out_path") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => {
-                return Err(OsrsError::InvalidParams(
-                    "field 'out_path' must be a string".to_owned(),
-                ));
-            }
-        };
-
+        let requested_out = parse_opt_string(args, "out_path")?;
         let owo_home = self.snapshot_config().effective_owo_home().ok_or_else(|| {
             OsrsError::Unavailable("cannot resolve OWO_HOME for capture storage".to_owned())
         })?;
-
-        if let Some(ref raw) = requested_out {
-            let _ = validate_requested_out_path(raw)?;
-        }
-
-        if !self.current_state().bridge_connected {
-            return Err(OsrsError::Unavailable(
-                "RuneLite bridge is not connected; launch OSRS before capturing".to_owned(),
-            ));
-        }
-
-        let started = Instant::now();
-        let allocated = tokio::task::spawn_blocking(move || {
-            allocate_capture_path(&owo_home, requested_out.as_deref())
-        })
-        .await
-        .map_err(|err| OsrsError::Internal(format!("capture path task failed: {err}")))??;
-
-        let cleanup_allocated = || {
-            if allocated.auto_allocated {
-                remove_regular_file_best_effort(&allocated.path);
-            }
-        };
-
-        let seq = CAPTURE_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        let request_id = format!("osrs-cap-{}-{seq}", now_unix_ms());
-        let (tx, rx) = oneshot::channel();
-
-        {
-            let mut map = self
-                .pending_captures
-                .lock()
-                .map_err(|_| OsrsError::Internal("pending capture lock poisoned".to_owned()))?;
-            map.insert(
-                request_id.clone(),
-                PendingCapture {
-                    expected_path: allocated.path.clone(),
-                    tx,
-                },
-            );
-        }
-        let _cleanup_guard = PendingCaptureGuard {
-            map: Arc::clone(&self.pending_captures),
-            request_id: request_id.clone(),
-        };
-
-        let mut evt = Map::new();
-        evt.insert("request_id".to_owned(), Value::String(request_id.clone()));
-        evt.insert(
-            "out_path".to_owned(),
-            Value::String(allocated.path.to_string_lossy().into_owned()),
-        );
-        if !self.emit_event_reliable(EVENT_CMD_SCREENSHOT, evt).await {
-            cleanup_allocated();
-            return Err(OsrsError::Unavailable(
-                "owod event sink disconnected before screenshot command could be queued".to_owned(),
-            ));
-        }
-
-        let outcome = match tokio::time::timeout(self.capture_timeout, rx).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => {
-                cleanup_allocated();
-                return Err(OsrsError::Unavailable(
-                    "capture cancelled before RuneLite bridge responded".to_owned(),
-                ));
-            }
-            Err(_) => {
-                cleanup_allocated();
-                return Err(OsrsError::Timeout(format!(
-                    "timed out after {}ms waiting for RuneLite bridge screenshot '{request_id}'",
-                    self.capture_timeout.as_millis()
-                )));
-            }
-        };
-
-        if !outcome.ok {
-            cleanup_allocated();
-            let msg = outcome
-                .error
-                .unwrap_or_else(|| "RuneLite bridge screenshot failed".to_owned());
-            return Err(OsrsError::Internal(msg));
-        }
-
-        let path_for_validate = allocated.path.clone();
-        let validated = match tokio::task::spawn_blocking(move || validate_png_file(&path_for_validate))
-            .await
-            .map_err(|err| OsrsError::Internal(format!("PNG validation task failed: {err}")))?
-        {
-            Ok(v) => v,
-            Err(err) => {
-                cleanup_allocated();
-                return Err(err);
-            }
-        };
-
-        let render_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let docked = self.current_state().docked;
-        let capture_result = build_capture_result(&allocated.path, &validated, docked, render_ms)?;
+        let state = self.current_state();
+        let capture_result = self
+            .captures
+            .capture(
+                owo_home,
+                requested_out,
+                state.bridge_connected,
+                state.docked,
+                self.as_ref(),
+            )
+            .await?;
 
         match serde_json::to_value(&capture_result) {
             Ok(Value::Object(map)) => Ok(map),
@@ -754,7 +616,7 @@ impl OsrsService {
             running: parse_opt_bool(args, "running")?,
         };
         if update.bridge_connected == Some(false) {
-            self.cancel_all_pending_captures();
+            self.captures.cancel_all();
         }
         let has_managed_child = self.child.lock().await.is_some();
         let next =
@@ -776,61 +638,44 @@ impl OsrsService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 OsrsError::InvalidParams("field 'request_id' is required".to_owned())
-            })?;
+            })?
+            .to_owned();
 
-        let ok = parse_opt_bool(args, "ok")?.unwrap_or(true);
-        let error = parse_opt_string(args, "error")?;
-        let reported_path = parse_opt_string(args, "out_path")?;
-
-        let pending = {
-            let mut map = self
-                .pending_captures
-                .lock()
-                .map_err(|_| OsrsError::Internal("pending capture lock poisoned".to_owned()))?;
-            if let Some(entry) = map.get(request_id)
-                && let Some(ref rep) = reported_path
-                && !paths_match_allocated(Path::new(rep), &entry.expected_path)
-            {
-                return Err(OsrsError::InvalidParams(format!(
-                    "reported out_path '{rep}' does not match allocated capture path"
-                )));
-            }
-            map.remove(request_id)
+        let ready = BridgeScreenshotReady {
+            request_id: request_id.clone(),
+            ok: parse_opt_bool(args, "ok")?.unwrap_or(true),
+            out_path: parse_opt_string(args, "out_path")?,
+            sha256: parse_opt_string(args, "sha256")?,
+            error: parse_opt_string(args, "error")?,
         };
+        self.captures.on_bridge_screenshot_ready(ready)?;
 
-        let Some(entry) = pending else {
-            return Err(OsrsError::NotFound(format!(
-                "no pending screenshot request '{request_id}'"
-            )));
-        };
-
-        let _ = entry.tx.send(BridgeScreenshotOutcome { ok, error });
         let mut out = Map::new();
         out.insert("accepted".to_owned(), Value::Bool(true));
-        out.insert(
-            "request_id".to_owned(),
-            Value::String(request_id.to_owned()),
-        );
+        out.insert("request_id".to_owned(), Value::String(request_id));
         Ok(out)
     }
 }
 
-fn paths_match_allocated(reported: &Path, expected: &Path) -> bool {
-    if reported == expected {
-        return true;
-    }
-    match (fs::canonicalize(reported), fs::canonicalize(expected)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-fn remove_regular_file_best_effort(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_symlink()
-        && meta.is_file()
-    {
-        let _ = fs::remove_file(path);
+impl CaptureBridgePort for OsrsService {
+    async fn send_screenshot_command(
+        &self,
+        request_id: &str,
+        staged_path: &Path,
+    ) -> Result<(), OsrsError> {
+        let mut evt = Map::new();
+        evt.insert("request_id".to_owned(), Value::String(request_id.to_owned()));
+        evt.insert(
+            "out_path".to_owned(),
+            Value::String(staged_path.to_string_lossy().into_owned()),
+        );
+        if self.emit_event_reliable(EVENT_CMD_SCREENSHOT, evt).await {
+            Ok(())
+        } else {
+            Err(OsrsError::Unavailable(
+                "owod event sink disconnected before screenshot command could be queued".to_owned(),
+            ))
+        }
     }
 }
 
@@ -911,7 +756,11 @@ fn parse_nullable_u32(
 mod tests {
     use super::*;
     use crate::capture::synthetic_png;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
     fn ability_manifest_validates_strictly_with_owo_ctl() -> Result<(), Box<dyn std::error::Error>> {
@@ -981,7 +830,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_launch_is_idempotent_single_spawn_and_close_when_stopped_is_idempotent()
     -> Result<(), Box<dyn std::error::Error>> {
-        let seq = CAPTURE_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "owo-osrs-svc-idemp-{}-{seq}",
             std::process::id()
@@ -1046,7 +895,7 @@ mod tests {
     #[tokio::test]
     async fn capture_round_trip_validates_png_cleans_bad_auto_files_and_preserves_existing_out_path()
     -> Result<(), Box<dyn std::error::Error>> {
-        let seq = CAPTURE_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "owo-osrs-svc-cap-{}-{seq}",
             std::process::id()
@@ -1151,6 +1000,103 @@ mod tests {
             .err()
             .ok_or("expected unavailable error")?;
         assert_eq!(err.code(), owo_ctl::ErrorCode::Unavailable);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_out_path_stays_jailed_in_cmd_event_and_promotes_atomically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "owo-osrs-svc-ext-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        let external_dir = root.join("approved");
+        fs::create_dir_all(&external_dir)?;
+        fs::set_permissions(&external_dir, fs::Permissions::from_mode(0o700))?;
+
+        let owo_home = root.join("owo");
+        let captures_root = owo_home.join("global/captures");
+
+        let svc = Arc::new(
+            OsrsService::new(LauncherConfig {
+                owo_home: Some(owo_home.clone()),
+                ..LauncherConfig::default()
+            })
+            .with_capture_timeout(Duration::from_secs(2)),
+        );
+        let (evt_tx, mut evt_rx) = mpsc::channel(16);
+        svc.attach_event_sink(evt_tx);
+        let mut bs = Map::new();
+        bs.insert("bridge_connected".to_owned(), Value::Bool(true));
+        let _ = svc.handle_call("bridge_state", &bs).await?;
+        let _ = evt_rx.try_recv();
+
+        let external_target = external_dir.join("shot.png");
+        let mut args = Map::new();
+        args.insert(
+            "out_path".to_owned(),
+            Value::String(external_target.to_string_lossy().into_owned()),
+        );
+        let svc_c1 = Arc::clone(&svc);
+        let task_c1 = tokio::spawn(async move { svc_c1.handle_call("osrs.capture", &args).await });
+        let cmd_evt = loop {
+            let e = evt_rx.recv().await.ok_or("event sink closed")?;
+            if e.topic == EVENT_CMD_SCREENSHOT {
+                break e;
+            }
+        };
+        let emitted_path = PathBuf::from(
+            cmd_evt.payload["out_path"]
+                .as_str()
+                .ok_or("missing out_path")?,
+        );
+        let req_id = cmd_evt.payload["request_id"]
+            .as_str()
+            .ok_or("missing request_id")?
+            .to_owned();
+
+        assert!(
+            emitted_path.starts_with(&captures_root),
+            "osrs.cmd.screenshot must stay jailed under '{}', got '{}'",
+            captures_root.display(),
+            emitted_path.display()
+        );
+        assert!(
+            !external_target.exists(),
+            "external --out must not be pre-created before bridge writes & validates"
+        );
+
+        let png = synthetic_png(320, 240);
+        fs::write(&emitted_path, &png)?;
+        fs::set_permissions(&emitted_path, fs::Permissions::from_mode(0o600))?;
+        let mut ready = Map::new();
+        ready.insert("request_id".to_owned(), Value::String(req_id));
+        ready.insert("ok".to_owned(), Value::Bool(true));
+        ready.insert(
+            "out_path".to_owned(),
+            Value::String(emitted_path.to_string_lossy().into_owned()),
+        );
+        ready.insert("sha256".to_owned(), Value::String(owo_ctl::sha256_hex(&png)));
+        let _ = svc.handle_call("bridge_screenshot_ready", &ready).await?;
+
+        let cap_res = task_c1.await??;
+        assert_eq!(
+            cap_res["png_path"],
+            Value::String(external_target.to_string_lossy().into_owned())
+        );
+        assert_eq!(cap_res["sha256"], Value::String(owo_ctl::sha256_hex(&png)));
+        assert_eq!(fs::read(&external_target)?, png);
+        assert_eq!(
+            fs::symlink_metadata(&external_target)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!emitted_path.exists(), "staged file must be removed after promotion");
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

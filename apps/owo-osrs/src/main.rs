@@ -12,13 +12,13 @@
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use owo_osrsd::bridge_stdio::run_bridge_stdio;
+use owo_osrsd::capture::{CapturesDirHealth, inspect_captures_dir};
 use owo_osrsd::daemon::{connect_and_run, default_peer_auth_policy, resolve_socket_path};
 use owo_osrsd::launcher::{
     LauncherConfig, collect_repository_jars, expand_owo_home, validate_executable_path,
@@ -161,41 +161,15 @@ fn check_captures_dir(cfg: &LauncherConfig) -> DoctorCheck {
             detail: "neither OWO_HOME nor HOME is set".to_owned(),
         };
     };
-    let captures_dir = owo_home.join("global").join("captures");
-    match fs::symlink_metadata(&captures_dir) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => DoctorCheck {
-            id: "captures_dir",
-            status: DoctorStatus::Fail,
-            detail: format!(
-                "{} must be a regular non-symlink directory",
-                captures_dir.display()
-            ),
-        },
-        Ok(meta) => {
-            let mode = meta.permissions().mode() & 0o777;
-            if mode == 0o700 {
-                DoctorCheck {
-                    id: "captures_dir",
-                    status: DoctorStatus::Pass,
-                    detail: format!("{} (mode 0700)", captures_dir.display()),
-                }
-            } else {
-                DoctorCheck {
-                    id: "captures_dir",
-                    status: DoctorStatus::Warn,
-                    detail: format!(
-                        "{} has mode {:04o}; will enforce 0700 on capture",
-                        captures_dir.display(),
-                        mode
-                    ),
-                }
-            }
-        }
-        Err(_) => DoctorCheck {
-            id: "captures_dir",
-            status: DoctorStatus::Pass,
-            detail: format!("{} (will be created 0700 on first capture)", captures_dir.display()),
-        },
+    let (status, detail) = match inspect_captures_dir(&owo_home) {
+        CapturesDirHealth::Ok { detail } => (DoctorStatus::Pass, detail),
+        CapturesDirHealth::Warn { detail } => (DoctorStatus::Warn, detail),
+        CapturesDirHealth::Fail { detail } => (DoctorStatus::Fail, detail),
+    };
+    DoctorCheck {
+        id: "captures_dir",
+        status,
+        detail,
     }
 }
 
