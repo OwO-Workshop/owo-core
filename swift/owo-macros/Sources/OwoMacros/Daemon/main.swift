@@ -280,7 +280,8 @@ private final class MacrosWindowSession {
     let shutdownFlag: ShutdownFlag
     let statusItemController: MacrosStatusItemController
 
-    private var studioViewModel: MacrosStudioViewModel?
+    private var studioBackend: MacrosStudioControlBackend?
+    private var studioStore: MacrosStudioStore?
     private let studioWindowHost = MacrosStudioWindowHost()
     private var stopped = false
 
@@ -313,36 +314,30 @@ private final class MacrosWindowSession {
     }
 
     func attach(dispatcher: MacroDispatcher) {
-        let vm = MacrosStudioViewModel(
+        let backend = LiveMacrosStudioBackend.make(
             dispatcher: dispatcher,
             vault: vault,
-            initialConfig: bridge.latestConfig,
-            isSyncedToOwod: bridge.isSyncedToOwod,
-            controlCall: { [socketPath] in try await callMacrosControl($0, socketPath: socketPath) },
-            onUpdateSetting: { [bridge, vault, hidSource, weak dispatcher] key, value in
-                try bridge.applyLocalSetting(
-                    key: key,
-                    value: value,
-                    vault: vault,
-                    dispatcher: dispatcher,
-                    hidSource: hidSource
-                )
-            }
+            socketPath: socketPath,
+            bridge: bridge,
+            hidSource: hidSource
         )
-        vm.onStatusSummaryChanged = { [weak self] isPaused, isRecording, wootingConnected in
+        let store = MacrosStudioStore(backend: backend)
+        store.onStatusSummaryChanged = { [weak self] isPaused, isRecording, wootingConnected in
             self?.statusItemController.apply(
                 isPaused: isPaused,
                 isRecording: isRecording,
                 wootingConnected: wootingConnected
             )
         }
-        self.studioViewModel = vm
-        studioWindowHost.attach(viewModel: vm)
+        self.studioBackend = backend
+        self.studioStore = store
+        studioWindowHost.attach(store: store)
 
+        let snap = store.currentSnapshot
         statusItemController.apply(
-            isPaused: vm.isPaused,
-            isRecording: vm.isRecording,
-            wootingConnected: vm.isWootingConnected
+            isPaused: snap.isPaused,
+            isRecording: store.renderState.chrome.isDockRecordActive,
+            wootingConnected: snap.connectedDevices.contains(where: \.isWootingUwU)
         )
     }
 
@@ -359,43 +354,19 @@ private final class MacrosWindowSession {
     }
 
     func togglePause() {
-        studioViewModel?.togglePaused()
+        _ = studioStore?.togglePaused()
     }
 
-    func applyPause(_ paused: Bool) {
-        studioViewModel?.applyPause(paused)
-    }
-
-    func completeCapture() {
-        studioViewModel?.syncCaptureCompletionIfNeeded()
-    }
-
-    func applyBindings(_ bindings: [MacroBinding]) {
-        studioViewModel?.applyBindings(bindings)
+    func updateBackend(_ mutate: (inout MacrosStudioDaemonSnapshot) -> Void) {
+        studioBackend?.updateSnapshot(mutate)
     }
 
     func applyDevices(_ devices: [HidDeviceInfo]) {
-        studioViewModel?.applyDevices(devices)
-        if studioViewModel == nil {
+        studioBackend?.pushDevices(devices)
+        if studioStore == nil {
             let hasUwU = devices.contains(where: \.isWootingUwU)
             statusItemController.apply(isPaused: false, isRecording: false, wootingConnected: hasUwU)
         }
-    }
-
-    func applyInputEvent(_ event: UnifiedInputEvent) {
-        studioViewModel?.recordObservedInput(event)
-    }
-
-    func applyConfig(_ config: MacroLKGConfig) {
-        studioViewModel?.applyConfig(config)
-    }
-
-    func applyConnection(_ synced: Bool) {
-        studioViewModel?.applyConnection(isSynced: synced)
-    }
-
-    func applyPermissions(_ snapshot: MacroPermissionsSnapshot) {
-        studioViewModel?.applyPermissions(snapshot)
     }
 
     func stopApp() {
@@ -478,40 +449,29 @@ private func runWindowMode(socketArg: String?) -> Int32 {
     // Hop all background daemon callbacks to MainActor via `Task { @MainActor in ... }`
     // (never `MainActor.assumeIsolated` from background threads).
     bridge.onPauseChanged = { paused in
-        Task { @MainActor in session.applyPause(paused) }
+        Task { @MainActor in session.updateBackend { $0.isPaused = paused } }
     }
-    bridge.onCaptured = { _ in
-        Task { @MainActor in session.completeCapture() }
+    bridge.onCaptured = { trigger in
+        Task { @MainActor in session.updateBackend { $0.capture = MacrosStudioCaptureSnapshot(isActive: false, captured: trigger) } }
     }
     bridge.onBindingsChanged = { bindings in
-        Task { @MainActor in
-            session.applyBindings(bindings)
-        }
+        Task { @MainActor in session.updateBackend { $0.bindings = bindings } }
     }
     bridge.onDevicesChanged = { devices in
-        Task { @MainActor in
-            session.applyDevices(devices)
-        }
+        Task { @MainActor in session.applyDevices(devices) }
     }
     bridge.onInputObserved = { event in
-        Task { @MainActor in
-            session.applyInputEvent(event)
-        }
+        let formatted = MacrosStudioDaemonSnapshot.formatObservedInput(event)
+        Task { @MainActor in session.updateBackend { $0.lastKeyEventText = formatted } }
     }
     bridge.onConfigUpdated = { config in
-        Task { @MainActor in
-            session.applyConfig(config)
-        }
+        Task { @MainActor in session.updateBackend { $0.appliedConfig = config } }
     }
     bridge.onConnectionChanged = { synced in
-        Task { @MainActor in
-            session.applyConnection(synced)
-        }
+        Task { @MainActor in session.updateBackend { $0.isSyncedToOwod = synced } }
     }
     bridge.onPermissionsUpdated = { snapshot in
-        Task { @MainActor in
-            session.applyPermissions(snapshot)
-        }
+        Task { @MainActor in session.updateBackend { $0.permissions = snapshot } }
     }
 
     // Capture NSWorkspace.shared.notificationCenter on @MainActor before spawning the background daemon thread.

@@ -683,11 +683,9 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
     @MainActor
     func testStudioBannerVisibilityAndRequestPermissionRoutingThroughControlPlane() async throws {
-        let dispatcher = MacroDispatcher(clock: ManualClock(), sink: StandaloneControlPlaneSink())
         var capturedCalls: [ServiceCallParams] = []
-        let vm = MacrosStudioViewModel(
-            dispatcher: dispatcher,
-            isSyncedToOwod: true,
+        let backend = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(isSyncedToOwod: true),
             controlCall: { call in
                 capturedCalls.append(call)
                 return [
@@ -699,20 +697,20 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                     "settings_url": .string(MacroPermissionId.accessibility.settingsURL),
                 ]
             },
-            onOpenSystemSettings: { _ in },
-            onRevealVault: { _ in }
+            openSystemSettings: { _ in },
+            revealVault: {}
         )
+        let store = MacrosStudioStore(backend: backend)
 
-        let controller = MacrosStudioWindowController(viewModel: vm)
-        XCTAssertTrue(vm.showMissingPermissionBanner)
-        XCTAssertTrue(controller.hasMissingPermissionBanner)
-        XCTAssertTrue(controller.missingPermissionBannerText.contains("Accessibility"))
+        let initialBanner = try XCTUnwrap(store.renderState.macrosTab.permissionBanner)
+        XCTAssertTrue(initialBanner.summaryText.contains("Accessibility"))
+        XCTAssertEqual(initialBanner.primaryPermissionId, .accessibility)
 
         // Connected Studio routes Allow / Settings strictly through service.call("macros", "request_permission").
-        XCTAssertTrue(vm.requestPermission(.accessibility, mode: .auto))
-        await vm.pendingCommand?.value
-        XCTAssertTrue(vm.requestPermission(.inputMonitoring, mode: .openSettings))
-        await vm.pendingCommand?.value
+        XCTAssertTrue(store.requestPermission(.accessibility, mode: .auto))
+        await store.waitForPendingCommand()
+        XCTAssertTrue(store.requestPermission(.inputMonitoring, mode: .openSettings))
+        await store.waitForPendingCommand()
         XCTAssertEqual(capturedCalls.map(\.action), ["request_permission", "request_permission"])
         XCTAssertEqual(capturedCalls[0].arguments["permission"], .string("accessibility"))
         XCTAssertEqual(capturedCalls[0].arguments["mode"], .string("auto"))
@@ -720,34 +718,34 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(capturedCalls[1].arguments["mode"], .string("open_settings"))
 
         // When Accessibility is denied AND Input Monitoring requires restart, banner text must match primary (Accessibility).
-        vm.applyPermissions(MacroPermissionsSnapshot.make(
+        backend.pushPermissions(MacroPermissionsSnapshot.make(
             accessibilityTrusted: false,
             inputMonitoringStatus: .granted,
             guiCapable: true,
             inputMonitoringRequiresRestart: true
         ))
-        XCTAssertTrue(controller.hasMissingPermissionBanner)
-        XCTAssertTrue(controller.missingPermissionBannerText.contains("Accessibility"))
+        let axBanner = try XCTUnwrap(store.renderState.macrosTab.permissionBanner)
+        XCTAssertTrue(axBanner.summaryText.contains("Accessibility"))
 
         // When only Input Monitoring requires restart, banner surfaces the restart notice.
-        vm.applyPermissions(MacroPermissionsSnapshot.make(
+        backend.pushPermissions(MacroPermissionsSnapshot.make(
             accessibilityTrusted: true,
             inputMonitoringStatus: .granted,
             guiCapable: true,
             inputMonitoringRequiresRestart: true
         ))
-        XCTAssertTrue(controller.hasMissingPermissionBanner)
-        XCTAssertTrue(controller.missingPermissionBannerText.contains("restart"))
+        let restartBanner = try XCTUnwrap(store.renderState.macrosTab.permissionBanner)
+        XCTAssertTrue(restartBanner.summaryText.contains("restart"))
+        XCTAssertTrue(restartBanner.showRelaunchButton)
 
         // All granted without restart clears the banner automatically.
-        vm.applyPermissions(MacroPermissionsSnapshot.make(
+        backend.pushPermissions(MacroPermissionsSnapshot.make(
             accessibilityTrusted: true,
             inputMonitoringStatus: .granted,
             guiCapable: true,
             inputMonitoringRequiresRestart: false
         ))
-        XCTAssertFalse(vm.showMissingPermissionBanner)
-        XCTAssertFalse(controller.hasMissingPermissionBanner)
+        XCTAssertNil(store.renderState.macrosTab.permissionBanner)
     }
 
     // MARK: - 5. Reconnect Fixes: Half-Open Cleanup, service_call_reply_error Recovery & Dir/Wake Hooks
@@ -1759,39 +1757,38 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(relaunchRes["reason"], .string("relaunch_scheduled"))
         XCTAssertEqual(relaunchFlag.value(), 1)
 
-        // 3. Studio Banner & Keypad row render one-click Relaunch buttons when requiresRestart == true
-        //    and route strictly through service.call("macros", "relaunch").
+        // 3. Studio Banner & Keypad row project one-click Relaunch actions when requiresRestart == true
+        //    and route strictly through service.call("macros", "relaunch") with zero NSWindow spies.
         var capturedCalls: [ServiceCallParams] = []
-        let vm = MacrosStudioViewModel(
-            dispatcher: dispatcher,
-            isSyncedToOwod: true,
+        let backend = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(isSyncedToOwod: true),
             controlCall: { call in
                 capturedCalls.append(call)
                 return ["relaunching": .bool(true), "reason": .string("relaunch_scheduled")]
             },
-            onOpenSystemSettings: { _ in },
-            onRevealVault: { _ in }
+            openSystemSettings: { _ in },
+            revealVault: {}
         )
-        let controller = MacrosStudioWindowController(viewModel: vm)
-        vm.applyPermissions(MacroPermissionsSnapshot.make(
+        let store = MacrosStudioStore(backend: backend)
+        backend.pushPermissions(MacroPermissionsSnapshot.make(
             accessibilityTrusted: true,
             inputMonitoringStatus: .granted,
             automationStatus: .notDetermined,
             guiCapable: true,
             inputMonitoringRequiresRestart: true
         ))
-        XCTAssertTrue(controller.hasBannerRelaunchButton)
-        controller.triggerBannerRelaunch()
-        await vm.pendingCommand?.value
+        XCTAssertEqual(store.renderState.macrosTab.permissionBanner?.showRelaunchButton, true)
+        XCTAssertTrue(store.relaunchApp())
+        await store.waitForPendingCommand()
 
-        vm.selectTab(.keypad)
-        XCTAssertTrue(controller.hasKeypadRelaunchButton)
-        controller.triggerKeypadRelaunch()
-        await vm.pendingCommand?.value
+        store.selectTab(.keypad)
+        XCTAssertTrue(store.renderState.keypadTab.inputMonitoringRow.showRelaunchButton)
+        XCTAssertTrue(store.relaunchApp())
+        await store.waitForPendingCommand()
 
         XCTAssertEqual(capturedCalls.map(\.serviceId), ["macros", "macros"])
         XCTAssertEqual(capturedCalls.map(\.action), ["relaunch", "relaunch"])
-        XCTAssertEqual(vm.lastFeedbackMessage, "Relaunching OwO Macros…")
+        XCTAssertEqual(store.renderState.chrome.feedbackText, "Relaunching OwO Macros…")
     }
 
     func testDaemonReportsLiveTCCStatusToAuthdAndHandlesRelaunchOverSocket() throws {

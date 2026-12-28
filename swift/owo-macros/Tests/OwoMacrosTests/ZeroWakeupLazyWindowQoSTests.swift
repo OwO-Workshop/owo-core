@@ -476,26 +476,19 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
 
     @MainActor
     func testStudioWindowControllerIsLazilyInstantiatedOnlyOnFirstOpenOrToggle() throws {
-        let clock = ManualClock(initialMs: 1_000)
-        let sink = IdleWakeSpySink()
-        let dispatcher = MacroDispatcher(clock: clock, baseBindings: [], sink: sink)
-        let root = URL(fileURLWithPath: "/private/tmp/owo-lazy-win-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let vault = MacroVault(directoryURL: root)
-
-        let vm = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
+        let store = MacrosStudioStore(backend: FakeMacrosStudioBackend())
         var buildCount = 0
-        let host = MacrosStudioWindowHost { viewModel in
+        let host = MacrosStudioWindowHost { studioStore in
             buildCount += 1
             return MacrosStudioWindowController(
-                viewModel: viewModel,
-                isPanelVisible: { viewModel.isVisible },
+                store: studioStore,
+                isPanelVisible: { studioStore.renderState.chrome.isVisible },
                 isAppActive: { true }
             )
         }
 
-        // Attaching viewModel and calling closeWindow must NOT construct the window controller.
-        host.attach(viewModel: vm)
+        // Attaching store and calling closeWindow must NOT construct the window controller.
+        host.attach(store: store)
         XCTAssertFalse(host.isWindowInstantiated)
         XCTAssertEqual(buildCount, 0)
 
@@ -507,78 +500,71 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
         host.openWindow(tab: .keypad, activateApp: false)
         XCTAssertTrue(host.isWindowInstantiated)
         XCTAssertEqual(buildCount, 1)
-        XCTAssertEqual(vm.selectedTab, .keypad)
-        XCTAssertTrue(vm.isVisible)
+        XCTAssertEqual(store.renderState.chrome.selectedTab, .keypad)
+        XCTAssertTrue(store.renderState.chrome.isVisible)
 
         // Subsequent openWindow / toggleWindow reuse the same controller instance.
         host.openWindow(tab: .settings, activateApp: false)
         XCTAssertEqual(buildCount, 1)
-        XCTAssertEqual(vm.selectedTab, .settings)
+        XCTAssertEqual(store.renderState.chrome.selectedTab, .settings)
 
         host.toggleWindow(activateApp: false)
         XCTAssertEqual(buildCount, 1)
-        XCTAssertFalse(vm.isVisible)
+        XCTAssertFalse(store.renderState.chrome.isVisible)
 
         host.toggleWindow(activateApp: false)
         XCTAssertEqual(buildCount, 1)
-        XCTAssertTrue(vm.isVisible)
+        XCTAssertTrue(store.renderState.chrome.isVisible)
 
         host.closeWindow()
     }
 
     @MainActor
     func testStudioWindowHostFlushesPendingOpenAndToggleOnAttach() throws {
-        let clock = ManualClock(initialMs: 1_000)
-        let sink = IdleWakeSpySink()
-        let dispatcher = MacroDispatcher(clock: clock, baseBindings: [], sink: sink)
-        let root = URL(fileURLWithPath: "/private/tmp/owo-lazy-pending-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let vault = MacroVault(directoryURL: root)
-
         // Case A: openWindow before attach queues pending open and opens upon attach.
-        let vm1 = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
+        let store1 = MacrosStudioStore(backend: FakeMacrosStudioBackend())
         var buildCount1 = 0
-        let host1 = MacrosStudioWindowHost { viewModel in
+        let host1 = MacrosStudioWindowHost { studioStore in
             buildCount1 += 1
-            return MacrosStudioWindowController(viewModel: viewModel)
+            return MacrosStudioWindowController(store: studioStore)
         }
         host1.openWindow(tab: .settings, activateApp: false)
         XCTAssertFalse(host1.isWindowInstantiated)
         XCTAssertEqual(buildCount1, 0)
 
-        host1.attach(viewModel: vm1, activatePendingOpen: false)
+        host1.attach(store: store1, activatePendingOpen: false)
         XCTAssertTrue(host1.isWindowInstantiated)
         XCTAssertEqual(buildCount1, 1)
-        XCTAssertEqual(vm1.selectedTab, .settings)
-        XCTAssertTrue(vm1.isVisible)
+        XCTAssertEqual(store1.renderState.chrome.selectedTab, .settings)
+        XCTAssertTrue(store1.renderState.chrome.isVisible)
         host1.closeWindow()
 
         // Case B: toggleWindow after attach lazily builds and opens.
-        let vm2 = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
+        let store2 = MacrosStudioStore(backend: FakeMacrosStudioBackend())
         var buildCount2 = 0
-        let host2 = MacrosStudioWindowHost { viewModel in
+        let host2 = MacrosStudioWindowHost { studioStore in
             buildCount2 += 1
-            return MacrosStudioWindowController(viewModel: viewModel)
+            return MacrosStudioWindowController(store: studioStore)
         }
-        host2.attach(viewModel: vm2)
+        host2.attach(store: store2)
         XCTAssertFalse(host2.isWindowInstantiated)
         host2.toggleWindow(activateApp: false)
         XCTAssertTrue(host2.isWindowInstantiated)
         XCTAssertEqual(buildCount2, 1)
-        XCTAssertTrue(vm2.isVisible)
+        XCTAssertTrue(store2.renderState.chrome.isVisible)
 
-        // Case C: toggleWindow off before attach clears stale pendingTab; re-attaching a new VM drops old controller.
-        let host3 = MacrosStudioWindowHost { MacrosStudioWindowController(viewModel: $0) }
+        // Case C: toggleWindow off before attach clears stale pendingTab; re-attaching a new store drops old controller.
+        let host3 = MacrosStudioWindowHost { MacrosStudioWindowController(store: $0) }
         host3.openWindow(tab: .settings, activateApp: false)
         host3.toggleWindow(activateApp: false) // cancels pendingOpen and clears pendingTab
         host3.toggleWindow(activateApp: false) // re-queues pendingOpen with nil tab
-        let vm3 = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
-        host3.attach(viewModel: vm3, activatePendingOpen: false)
+        let store3 = MacrosStudioStore(backend: FakeMacrosStudioBackend())
+        host3.attach(store: store3, activatePendingOpen: false)
         XCTAssertTrue(host3.isWindowInstantiated)
-        XCTAssertEqual(vm3.selectedTab, .macros, "Stale pendingTab must be cleared when pre-attach toggle cancels open")
-        let vm4 = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
-        host3.attach(viewModel: vm4, activatePendingOpen: false)
-        XCTAssertFalse(host3.isWindowInstantiated, "Re-attaching a different viewModel must release the old controller")
+        XCTAssertEqual(store3.renderState.chrome.selectedTab, .macros, "Stale pendingTab must be cleared when pre-attach toggle cancels open")
+        let store4 = MacrosStudioStore(backend: FakeMacrosStudioBackend())
+        host3.attach(store: store4, activatePendingOpen: false)
+        XCTAssertFalse(host3.isWindowInstantiated, "Re-attaching a different store must release the old controller")
         host2.closeWindow()
         host3.closeWindow()
     }
