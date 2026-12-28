@@ -45,9 +45,9 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             injector: injector,
             capturesRoot: capturesDir,
             lkgConfigURL: lkgURL,
-            isStandaloneProvider: standalone,
             initialConfig: SpeakRuntimeConfig(skin: initialSkin)
         )
+        SpeakTestPlanes.bind(dispatcher, SpeakFakeControlPlane(standaloneProvider: standalone))
         return (vault, controller, registry, dispatcher, lkgURL)
     }
 

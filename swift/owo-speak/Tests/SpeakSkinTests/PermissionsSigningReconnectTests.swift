@@ -283,8 +283,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let disp = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: reg,
-            injector: SpeakInputInjector(controller: controller, skinRegistry: reg),
-            isStandaloneProvider: { true }
+            injector: SpeakInputInjector(controller: controller, skinRegistry: reg)
         )
         let vm = SpeakStudioViewModel(
             actions: SpeakUIActions(dispatcher: disp) { _ in [:] },
@@ -322,8 +321,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let dispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: registry,
-            injector: injector,
-            isStandaloneProvider: { true }
+            injector: injector
         )
 
         // AbilityManifest advertises both canonical speak.request_permission and backward-compatible speak.setup_request.
@@ -649,7 +647,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 )
                 defer { inConn.close(); outConn.close() }
 
-                // Receive queued state.publish frames flushed exclusively by serve(on: inbound), then send ping to terminate.
+                // Receive queued state.publish frames flushed exclusively by serve(), then close so serve exits.
                 while !receivedKeys.items.contains("permissions") {
                     let frame = try MockOwodWire.readEnv(inConn)
                     if case .req(let pid, "state.publish", let p) = frame {
@@ -657,10 +655,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                             receivedKeys.append(k)
                         }
                         try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: inConn)
+                    } else if case .req(let eid, "events.emit", _) = frame {
+                        try MockOwodWire.writeEnv(.resOk(id: eid, result: ["emitted": .bool(true)]), to: inConn)
                     }
                 }
                 try MockOwodWire.writeEnv(.ping(tsMs: 123), to: inConn)
                 _ = try MockOwodWire.readEnv(inConn)
+                inConn.close()
             } catch {
                 serverErr.append(String(describing: error))
             }
@@ -676,7 +677,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             environment: ["OWO_HOME": tmpDir.path]
         )
         defer { stack.close() }
-        let inbound = try XCTUnwrap(stack.inboundSession)
+        XCTAssertNotNil(stack.inboundSession)
 
         // Enqueue a permissions publish from a background thread while serve() runs on this thread.
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
@@ -688,7 +689,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 guiCapable: true
             )
         }
-        try stack.dispatcher.serve(on: inbound, maxRequests: 1, pollIntervalMs: 250)
+        try stack.serve(maxRequests: 1, pollIntervalMs: 250)
         wait(for: [serverDone], timeout: 5.0)
         XCTAssertTrue(serverErr.items.isEmpty, "server errors: \(serverErr.items)")
         XCTAssertTrue(receivedKeys.items.contains("permissions"), "received: \(receivedKeys.items)")
@@ -720,15 +721,16 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: registry,
             injector: injector,
             lkgConfigURL: lkgURL,
-            configWriter: { entries in
-                for e in entries { speakWrites.append(e) }
-            },
-            globalConfigWriter: { entries in
-                for e in entries { globalWrites.append(e) }
-            },
-            isStandaloneProvider: { false },
             initialConfig: SpeakRuntimeConfig(skinOverride: "native-minimal", displayBiome: "slate-dark")
         )
+        SpeakTestPlanes.bind(dispatcher, SpeakFakeControlPlane(
+            onWriteSpeak: { entries in
+                for e in entries { speakWrites.append(e) }
+            },
+            onWriteGlobal: { entries in
+                for e in entries { globalWrites.append(e) }
+            }
+        ))
 
         // Studio ViewModel Theme picker writes global `display.biome` (and resets stale `speak.skin` -> `"auto"`).
         let vm = SpeakStudioViewModel(
@@ -813,15 +815,16 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
             injector: injector,
             lkgConfigURL: lkgURL,
-            configWriter: { entries in
-                for e in entries { speakWrites.append(e) }
-            },
-            globalConfigWriter: { entries in
-                for e in entries { globalWrites.append(e) }
-            },
-            isStandaloneProvider: { false },
             initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayBiome: "graphite")
         )
+        SpeakTestPlanes.bind(staleDispatcher, SpeakFakeControlPlane(
+            onWriteSpeak: { entries in
+                for e in entries { speakWrites.append(e) }
+            },
+            onWriteGlobal: { entries in
+                for e in entries { globalWrites.append(e) }
+            }
+        ))
         let globalCountBeforeAuto = globalWrites.items.count
         let autoReply = try staleDispatcher.dispatchRequest(
             method: "speak.skin_set",
@@ -844,12 +847,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: enforcedRegistry,
             injector: injector,
             lkgConfigURL: lkgURL,
-            globalConfigWriter: { entries in
-                for e in entries { enforcedWrites.append(e) }
-            },
-            isStandaloneProvider: { false },
             initialConfig: SpeakRuntimeConfig(displayBiome: "slate-dark", nativeMinimalOnly: true)
         )
+        SpeakTestPlanes.bind(enforcedDispatcher, SpeakFakeControlPlane(
+            onWriteGlobal: { entries in
+                for e in entries { enforcedWrites.append(e) }
+            }
+        ))
         let enforcedReply = try enforcedDispatcher.dispatchRequest(
             method: "speak.skin_set",
             params: ["skin": .string("pixel-biome")]
@@ -878,12 +882,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
             injector: injector,
             lkgConfigURL: lkgURL,
-            globalConfigWriter: { entries in
-                for e in entries { configOnlyEnforcedWrites.append(e) }
-            },
-            isStandaloneProvider: { false },
             initialConfig: SpeakRuntimeConfig(displayBiome: "slate-dark", nativeMinimalOnly: true)
         )
+        SpeakTestPlanes.bind(configOnlyEnforcedDispatcher, SpeakFakeControlPlane(
+            onWriteGlobal: { entries in
+                for e in entries { configOnlyEnforcedWrites.append(e) }
+            }
+        ))
         XCTAssertTrue(configOnlyEnforcedDispatcher.skinRegistry.isNativeMinimalOnlyEnforced)
         XCTAssertEqual(configOnlyEnforcedDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
         let enforcedDirect = try configOnlyEnforcedDispatcher.applyGlobalDisplayBiome("cyber-arcade")
@@ -897,12 +902,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
             injector: injector,
             lkgConfigURL: lkgURL,
-            configWriter: { entries in
-                for e in entries { normalizedWrites.append(e) }
-            },
-            isStandaloneProvider: { false },
             initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayBiome: "slate-dark")
         )
+        SpeakTestPlanes.bind(normDispatcher, SpeakFakeControlPlane(
+            onWriteSpeak: { entries in
+                for e in entries { normalizedWrites.append(e) }
+            }
+        ))
         _ = try normDispatcher.applyLocalUserSetting(key: "speak.skin", value: .string("AUTO"))
         XCTAssertEqual(normalizedWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
 
@@ -912,10 +918,11 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
             injector: injector,
             lkgConfigURL: lkgURL,
-            globalConfigWriter: { _ in throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "simulated write error") },
-            isStandaloneProvider: { false },
             initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayBiome: "slate-dark")
         )
+        SpeakTestPlanes.bind(failingDispatcher, SpeakFakeControlPlane(
+            onWriteGlobal: { _ in throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "simulated write error") }
+        ))
         if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
             XCTAssertThrowsError(try failingDispatcher.dispatchRequest(
                 method: "speak.skin_set",
@@ -937,9 +944,17 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
             injector: injector,
             lkgConfigURL: lkgURL,
-            isStandaloneProvider: { false },
             initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayBiome: "slate-dark")
         )
+        SpeakTestPlanes.bind(disconnectedDispatcher, SpeakFakeControlPlane(
+            standalone: false,
+            onWriteSpeak: { _ in
+                throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
+            },
+            onWriteGlobal: { _ in
+                throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod global config writer unavailable")
+            }
+        ))
         XCTAssertThrowsError(try disconnectedDispatcher.dispatchRequest(
             method: "speak.skin_set",
             params: ["skin": .string("native-minimal")]
@@ -1013,18 +1028,17 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: registry,
             injector: injector,
             lkgConfigURL: lkgURL,
-            configRefresher: {
-                remoteState.get()
-            },
-            configWriter: { entries in
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayBiome: "slate-dark")
+        )
+        SpeakTestPlanes.bind(dispatcher, SpeakFakeControlPlane(
+            onFetch: { remoteState.get() },
+            onWriteSpeak: { entries in
                 for e in entries { healedWrites.append(e) }
                 if entries.contains(where: { $0.key == "speak.skin" && $0.value == .string("auto") }) {
                     remoteState.set(remoteState.get().clearingSkinOverride())
                 }
-            },
-            isStandaloneProvider: { false },
-            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayBiome: "slate-dark")
-        )
+            }
+        ))
         dispatcher.onSkinChange = { skin in
             skinHistory.append(skin.id)
         }
@@ -1078,19 +1092,20 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             controller: controller,
             skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
             injector: injector,
-            lkgConfigURL: lkgURL,
-            configRefresher: {
+            lkgConfigURL: lkgURL
+        )
+        SpeakTestPlanes.bind(errDispatcher, SpeakFakeControlPlane(
+            onFetch: {
                 SpeakRuntimeConfig(
                     skinOverride: "pixel-biome",
                     displayBiome: "nord-clean"
                 )
             },
-            configWriter: { entries in
+            onWriteSpeak: { entries in
                 for e in entries { healAttempts.append(e) }
                 throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "heal write failed")
-            },
-            isStandaloneProvider: { false }
-        )
+            }
+        ))
         errDispatcher.onConfigRefreshError = { err in
             refreshErrors.append(String(describing: err))
         }
@@ -1112,18 +1127,19 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             controller: controller,
             skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
             injector: injector,
-            lkgConfigURL: lkgURL,
-            configRefresher: {
+            lkgConfigURL: lkgURL
+        )
+        SpeakTestPlanes.bind(persistentStaleDispatcher, SpeakFakeControlPlane(
+            onFetch: {
                 SpeakRuntimeConfig(
                     skinOverride: "pixel-biome",
                     displayBiome: "nord-clean"
                 )
             },
-            configWriter: { entries in
+            onWriteSpeak: { entries in
                 for e in entries { persistentHealWrites.append(e) }
-            },
-            isStandaloneProvider: { false }
-        )
+            }
+        ))
         _ = try persistentStaleDispatcher.refreshRuntimeConfig()
         _ = try persistentStaleDispatcher.refreshRuntimeConfig()
         _ = try persistentStaleDispatcher.refreshRuntimeConfig()
@@ -1537,8 +1553,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let dispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: registry,
-            injector: injector,
-            isStandaloneProvider: { true }
+            injector: injector
         )
 
         let backend = MockPermissionBackend(
@@ -1827,14 +1842,18 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             controller: controller,
             skinRegistry: registry,
             injector: injector,
-            authPermReporter: { payload in
+            authReportQueue: nil
+        )
+        let reportPlane = SpeakFakeControlPlane(
+            standalone: standaloneFlag.get(),
+            onReport: { payload in
                 if failNextReport.get() {
                     throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "auth restarting", retryable: true))
                 }
                 reportedPayloads.append(payload)
-            },
-            isStandaloneProvider: { standaloneFlag.get() }
+            }
         )
+        SpeakTestPlanes.bind(dispatcher, reportPlane)
         dispatcher.onAuthPermReportError = { err in reportErrors.append(String(describing: err)) }
 
         let status1 = SpeakSetupStatus(permissions: snap, extensionStatus: .devBuildNoExtension)
@@ -1860,6 +1879,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         // Standalone mode skips auth.perm_report cleanly.
         standaloneFlag.set(true)
+        reportPlane.standalone = true
         let snap3 = SpeakPermissionsSnapshot(microphone: .granted, speech: .granted, accessibility: .granted, camera: .granted)
         dispatcher.publishPermissionsSnapshot(status: SpeakSetupStatus(permissions: snap3, extensionStatus: .active), guiCapable: true)
         XCTAssertEqual(reportedPayloads.items.count, 2)
@@ -1877,16 +1897,18 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             controller: controller,
             skinRegistry: registry,
             injector: injector,
-            authPermReporter: { payload in
+            authReportQueue: retryQueue
+        )
+        SpeakTestPlanes.bind(retryDispatcher, SpeakFakeControlPlane(
+            standalone: false,
+            onReport: { payload in
                 retryAttempts.increment()
                 if retryFail.get() {
                     throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "auth starting", retryable: true))
                 }
                 retryReports.append(payload)
-            },
-            authReportQueue: retryQueue,
-            isStandaloneProvider: { false }
-        )
+            }
+        ))
         // Pause serial retryQueue inside onAuthPermReportError so slow CI runners cannot fire the retry before resetAuthPermReportGuard().
         retryDispatcher.onAuthPermReportError = { _ in
             if retryErrors.incrementAndGet() == 1 {
@@ -1944,6 +1966,10 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                         try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in1)
                         continue
                     }
+                    if case .req(let eid, "events.emit", _) = outReq {
+                        try MockOwodWire.writeEnv(.resOk(id: eid, result: ["emitted": .bool(true)]), to: in1)
+                        continue
+                    }
                     if case .req(let oid, "service.call", let params) = outReq,
                        params["service_id"]?.stringValue == "auth",
                        params["action"]?.stringValue == "perm_report",
@@ -1969,6 +1995,10 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                         try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in1)
                         continue
                     }
+                    if case .req(let eid, "events.emit", _) = frame {
+                        try MockOwodWire.writeEnv(.resOk(id: eid, result: ["emitted": .bool(true)]), to: in1)
+                        continue
+                    }
                     inboundRpcReplies.append(frame)
                     rpcReplyReceived.fulfill()
                     break
@@ -1992,6 +2022,10 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                         try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in2)
                         continue
                     }
+                    if case .req(let eid, "events.emit", _) = outReq2 {
+                        try MockOwodWire.writeEnv(.resOk(id: eid, result: ["emitted": .bool(true)]), to: in2)
+                        continue
+                    }
                     if case .req(let oid2, "service.call", let params2) = outReq2,
                        params2["service_id"]?.stringValue == "auth",
                        params2["action"]?.stringValue == "perm_report",
@@ -2012,10 +2046,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                             reconnectGuiCapable.append(gui)
                         }
                         try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in2)
+                    } else if case .req(let eid, "events.emit", _) = frame {
+                        try MockOwodWire.writeEnv(.resOk(id: eid, result: ["emitted": .bool(true)]), to: in2)
                     }
                 }
                 try MockOwodWire.writeEnv(.ping(tsMs: 456), to: in2)
                 _ = try MockOwodWire.readEnv(in2)
+                in2.close()
             } catch {
                 serverErr.append(String(describing: error))
             }
@@ -2043,8 +2080,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         stack.dispatcher.publishPermissionsSnapshot(guiCapable: false, watchingTargets: [])
 
         wait(for: [firstReportReceived], timeout: 5.0)
-        let inbound = try XCTUnwrap(stack.inboundSession)
-        try stack.dispatcher.serve(on: inbound, maxRequests: 1, pollIntervalMs: 250)
+        XCTAssertNotNil(stack.inboundSession)
+        try stack.serve(maxRequests: 1, pollIntervalMs: 250)
         wait(for: [rpcReplyReceived], timeout: 5.0)
 
         guard case .resErr(901, let wireErr) = inboundRpcReplies.items.first else {
@@ -2055,8 +2092,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         // Reconnect directly (testing reconnectToOwod self-resetting dedup guard) -> re-sends auth.perm_report and preserves gui_capable=false!
         var reconnectMachine = ReconnectMachine(seed: 42)
-        let reconnected = try stack.reconnectToOwod(machine: &reconnectMachine)
-        try stack.dispatcher.serve(on: reconnected.inbound, maxRequests: 1, pollIntervalMs: 250)
+        _ = try stack.reconnectToOwod(machine: &reconnectMachine)
+        try stack.serve(maxRequests: 1, pollIntervalMs: 250)
         wait(for: [reconnectReportReceived, serverDone], timeout: 5.0)
 
         XCTAssertTrue(serverErr.items.isEmpty, "mock owod errors: \(serverErr.items)")

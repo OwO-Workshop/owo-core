@@ -35,8 +35,7 @@ final class SpeakPermissionsTests: XCTestCase {
         let dispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: registry,
-            injector: SpeakInputInjector(controller: controller, skinRegistry: registry),
-            isStandaloneProvider: { true }
+            injector: SpeakInputInjector(controller: controller, skinRegistry: registry)
         )
         dispatcher.permissions = permissions
 

@@ -1761,6 +1761,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                             return result
                         case .req(let pubID, "state.publish", _):
                             try Self.writeEnvelope(.resOk(id: pubID, result: ["ok": .bool(true)]), to: inConn)
+                        case .req(let emitID, "events.emit", _):
+                            try Self.writeEnvelope(.resOk(id: emitID, result: ["emitted": .bool(true)]), to: inConn)
                         case .req(let rid, "config.get", _):
                             try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: inConn)
                         default:
@@ -1853,8 +1855,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         }
 
         _ = inboundReady.wait(timeout: .now() + 5.0)
-        let inbound = try XCTUnwrap(stack.inboundSession)
-        try stack.dispatcher.serve(on: inbound, maxRequests: 2)
+        XCTAssertNotNil(stack.inboundSession)
+        try stack.serve(maxRequests: 2)
 
         wait(for: [serverDone], timeout: 5.0)
         XCTAssertNil(serverErr.get())
@@ -1955,6 +1957,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                             return result
                         case .req(let pubID, "state.publish", _):
                             try Self.writeEnvelope(.resOk(id: pubID, result: ["ok": .bool(true)]), to: inConn)
+                        case .req(let emitID, "events.emit", _):
+                            try Self.writeEnvelope(.resOk(id: emitID, result: ["emitted": .bool(true)]), to: inConn)
                         case .req(let rid, "config.get", _):
                             try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: inConn)
                         case .req(let rid, "config.set", let cp):
@@ -2027,8 +2031,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(savedLKG.skin, "native-minimal")
 
         _ = inboundReady.wait(timeout: .now() + 5.0)
-        let inbound = try XCTUnwrap(stack.inboundSession)
-        try stack.dispatcher.serve(on: inbound, maxRequests: 1)
+        XCTAssertNotNil(stack.inboundSession)
+        try stack.serve(maxRequests: 1)
 
         wait(for: [serverDone], timeout: 5.0)
         XCTAssertNil(serverErr.get())
@@ -2272,7 +2276,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         XCTAssertTrue(standalone.isStandalone)
         XCTAssertNil(standalone.inboundSession)
-        XCTAssertNil(standalone.outboundSession)
         // Verify standalone runtime stack ALSO defaults to `.liveXPC` (with `.inProcess` reserved for explicit test injection).
         let standaloneXPC = try XCTUnwrap(standalone.controller.asrEngine as? SpeakXPCClient)
         XCTAssertTrue(standaloneXPC.isLiveXPC)
@@ -2997,11 +3000,11 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             controller: controller,
             skinRegistry: skinRegistry,
             injector: injector,
-            lkgConfigURL: lkgURL,
-            configRefresher: {
-                SpeakRuntimeConfig(panelPosition: nextPosition.get() ?? "bottom")
-            }
+            lkgConfigURL: lkgURL
         )
+        SpeakTestPlanes.bind(dispatcher, SpeakFakeControlPlane(
+            onFetch: { SpeakRuntimeConfig(panelPosition: nextPosition.get() ?? "bottom") }
+        ))
         XCTAssertEqual(dispatcher.latestConfig.panelPosition, "bottom")
 
         let appliedPos = LockedStringBox()
@@ -3768,6 +3771,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                         sawLiveConfigSet = true
                     case .req(let pid, "state.publish", _):
                         try Self.writeEnvelope(.resOk(id: pid, result: ["ok": .bool(true)]), to: inConn)
+                    case .req(let eid, "events.emit", _):
+                        try Self.writeEnvelope(.resOk(id: eid, result: ["emitted": .bool(true)]), to: inConn)
                     default:
                         throw OwoCtlError.invalidFrame("unexpected unified-session envelope: \(nextEnv)")
                     }

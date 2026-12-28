@@ -1060,7 +1060,14 @@ public final class SpeakController: @unchecked Sendable {
                 throw OwoCtlError.invalidParams("snippet.upsert requires non-empty string 'trigger' and string 'expansion'")
             }
             let nowMs = Int64(wallClockMs())
-            let id = arguments["id"]?.stringValue ?? "snip-\(nowMs)-\(UUID().uuidString.prefix(8).lowercased())"
+            let id: String
+            if let explicit = arguments["id"]?.stringValue, !explicit.isEmpty {
+                id = explicit
+            } else if let key = context?.idempotencyKey, !key.isEmpty {
+                id = "snip-\(key)"
+            } else {
+                id = "snip-\(nowMs)-\(UUID().uuidString.prefix(8).lowercased())"
+            }
             let enabled: Bool
             if let rawEnabled = arguments["enabled"], rawEnabled != .null {
                 guard let boolVal = rawEnabled.boolValue else {
@@ -1171,7 +1178,7 @@ public final class SpeakController: @unchecked Sendable {
         }
 
         // Overlap audio capture startup on `startupQueue` with Tier 3 OLED overlay lease + hard-mute
-        // acquisition on the caller thread so `InboundPublishQueue.executeSync` stays on `serveThread`
+        // acquisition on the caller thread so sequenced `state.publish` stays on the serve thread
         // (zero deadlock over `owod.sock`) while leading speech is buffered immediately.
         let group = DispatchGroup()
         let captureBox = LockedResultBox<Void>()

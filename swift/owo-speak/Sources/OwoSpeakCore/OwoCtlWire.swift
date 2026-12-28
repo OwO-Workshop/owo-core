@@ -218,10 +218,12 @@ public extension RegisterParams {
 public struct CallContext: Sendable, Equatable {
     public let callStack: [String]
     public let deadlineUnixMs: UInt64?
+    public let idempotencyKey: String?
 
-    public init(callStack: [String] = [], deadlineUnixMs: UInt64? = nil) {
+    public init(callStack: [String] = [], deadlineUnixMs: UInt64? = nil, idempotencyKey: String? = nil) {
         self.callStack = callStack
         self.deadlineUnixMs = deadlineUnixMs
+        self.idempotencyKey = idempotencyKey
     }
 }
 
