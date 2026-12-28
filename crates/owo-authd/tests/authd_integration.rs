@@ -4991,7 +4991,15 @@ fn issue_586_print_alias_camera_copy_and_fleet_health_projection(
 
     let tmp = TempDir::new()?;
     let db_path = tmp.path().join("authd.db");
-    let (store, _) = AuthStore::open(&db_path)?;
+    let (mut store, _) = AuthStore::open(&db_path)?;
+    store.upsert_host_permissions_batch(
+        "local",
+        "dev.owo.printd",
+        &[owo_authd::PermReportEntry {
+            permission: "camera".into(),
+            status: TccStatus::Denied,
+        }],
+    )?;
     let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
 
     svc.perm_report(PermReportRequest {
@@ -5013,8 +5021,8 @@ fn issue_586_print_alias_camera_copy_and_fleet_health_projection(
         host_id: Some("local".into()),
         bundle_id: Some("dev.owo.printd".into()),
     })?;
-    assert_eq!(listed.items.len(), 1);
-    assert_eq!(listed.items[0].bundle_id, "dev.owo.print");
+    assert!(listed.items.iter().any(|item| item.permission == "local_network"));
+    assert!(listed.items.iter().all(|item| item.bundle_id == "dev.owo.print"));
 
     let guide = svc.perm_guide(&PermGuideRequest {
         host_id: Some("local".into()),
@@ -5034,6 +5042,25 @@ fn issue_586_print_alias_camera_copy_and_fleet_health_projection(
             .as_u64()
             .unwrap_or(0)
             >= 2
+    );
+
+    let unpublished = svc.build_state_publications()?;
+    let unpublished_fleet = unpublished
+        .iter()
+        .find(|p| p.key == "fleet.health")
+        .ok_or("missing fleet.health")?;
+    assert_eq!(unpublished_fleet.payload["owod_ok"], serde_json::json!(false));
+
+    let listed_legacy = svc.perm_list(&PermListRequest {
+        host_id: Some("local".into()),
+        bundle_id: Some("dev.owo.print".into()),
+    })?;
+    assert!(
+        listed_legacy
+            .items
+            .iter()
+            .any(|item| item.bundle_id == "dev.owo.print" && item.permission == "camera"),
+        "legacy printd rows must list under canonical dev.owo.print"
     );
     Ok(())
 }

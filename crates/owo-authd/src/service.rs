@@ -2029,13 +2029,22 @@ impl<K: KeychainBackend> AuthService<K> {
         } else {
             None
         };
-        let rows = self
-            .store
-            .list_host_permissions(&host_id, canonical_filter.as_deref())?;
+        let rows = self.store.list_host_permissions(&host_id, None)?;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|rec| {
+                canonical_filter.as_ref().is_none_or(|want| {
+                    owo_ctl::tcc_gate::permissions::canonical_bundle_id(&rec.bundle_id) == *want
+                })
+            })
+            .collect();
         let (missing_count, unstable_dr_count) = count_permission_issues(&rows);
         let items = rows
             .into_iter()
-            .map(HostPermissionItem::from_record)
+            .map(|mut rec| {
+                rec.bundle_id = owo_ctl::tcc_gate::permissions::canonical_bundle_id(&rec.bundle_id);
+                HostPermissionItem::from_record(rec)
+            })
             .collect();
         Ok(PermListResult {
             schema_version: PERMISSIONS_REGISTRY_SCHEMA_VERSION,
@@ -2350,13 +2359,8 @@ impl<K: KeychainBackend> AuthService<K> {
             key != Some(owo_ctl::tcc_gate::permissions::STATE_KEY_FLEET_HEALTH)
                 && !(svc == Some(AUTH_SERVICE_ID) && key == Some(STATE_KEY_PERMISSIONS_LOCAL))
         }));
-        let health_map = health.or_else(|| {
-            let mut map = Map::new();
-            map.insert("services".to_owned(), Value::Array(Vec::new()));
-            Some(map)
-        });
         let summary = owo_ctl::tcc_gate::permissions::summarize_fleet_health(
-            health_map.as_ref(),
+            health.as_ref(),
             &local_entries,
         );
         let summary_state = if !summary.owod_ok

@@ -765,6 +765,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
                             for entry in try controller.allStatePublishes() {
                                 _ = try client.publishState(entry)
                             }
+                            reportAuthPermIfNeeded(client)
                         }
                         try client.sendEnvelope(.resOk(id: id, result: payload))
                         if isQuitRequest {
@@ -775,6 +776,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
                             for entry in try controller.allStatePublishes() {
                                 _ = try client.publishState(entry)
                             }
+                            reportAuthPermIfNeeded(client)
                         }
                         try client.sendEnvelope(.resErr(id: id, error: Self.errorObject(for: err)))
                     }

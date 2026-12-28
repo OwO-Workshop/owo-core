@@ -937,7 +937,7 @@ public final class LiveHotkeyMonitor {
     public private(set) var isStarted = false
 
     public init(
-        trustChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() && CGPreflightPostEventAccess() },
+        trustChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() },
         eventTapInstaller: (@MainActor () -> Bool)? = nil,
         fallbackInstaller: (@MainActor () -> Void)? = nil,
         fallbackTeardown: (@MainActor () -> Void)? = nil

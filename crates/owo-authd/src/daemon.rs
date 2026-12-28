@@ -145,7 +145,6 @@ impl<K: KeychainBackend> AuthDaemon<K> {
     /// Publishes fresh read-only `StateTable` snapshots to `owod` using one-way `notify`
     /// frames so in-flight responses never interleave with request replies.
     pub fn publish_state_snapshots(&mut self) -> Result<(), AuthError> {
-        self.refresh_fleet_health_inputs();
         for params in self.service.build_state_publications()? {
             let map = to_json_map(&params)?;
             let env = Envelope::Notify {
@@ -443,6 +442,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             pending_inbound: VecDeque::from(buffered),
             last_session_wakeups: 0,
         };
+        daemon.refresh_fleet_health_inputs();
         if let Err(err) = daemon.publish_state_snapshots() {
             return Err(Box::new((daemon.into_service(), err)));
         }
@@ -694,6 +694,8 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                     };
                     if updated {
                         let _ = self.publish_state_snapshots();
+                        self.refresh_fleet_health_inputs();
+                        let _ = self.publish_state_snapshots();
                     }
                 }
             }
@@ -802,11 +804,16 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                     ),
                 };
 
-                // Always publish updated state best-effort without ever dropping the RPC reply.
+                // Publish cached snapshots before the reply so observers see consistent state.
+                // Nested service.health/state.get RPCs run after the reply so they cannot delay it.
                 if should_publish {
                     let _ = self.publish_state_snapshots();
                 }
                 write_frame(&mut self.stream, &reply, self.max_frame_bytes)?;
+                if should_publish {
+                    self.refresh_fleet_health_inputs();
+                    let _ = self.publish_state_snapshots();
+                }
                 if let Some(ref switch_res) = ptyd_handoff_payload {
                     self.dispatch_ptyd_auth_handoff(switch_res);
                 }

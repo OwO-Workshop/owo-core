@@ -744,8 +744,9 @@ async fn run_daemon_session_inner(
     *handshaken = true;
 
     let mut ln_status_rx = subscribe_daemon_local_network_status();
-    let mut perm_report_req_id = 3u64;
+    let mut perm_report_req_id = 5u64;
     let mut last_reported_ln: Option<LocalNetworkStatus> = None;
+    let mut pending_perm_report: Option<(u64, LocalNetworkStatus)> = None;
     let initial_ln = *ln_status_rx.borrow();
     if let Some(status) = initial_ln {
         write_json_frame(
@@ -753,7 +754,7 @@ async fn run_daemon_session_inner(
             &build_auth_perm_report_service_call(perm_report_req_id, status),
         )
         .await?;
-        last_reported_ln = Some(status);
+        pending_perm_report = Some((perm_report_req_id, status));
         perm_report_req_id = perm_report_req_id.saturating_add(2);
     }
 
@@ -786,13 +787,14 @@ async fn run_daemon_session_inner(
                 if ln_changed.is_ok()
                     && let Some(status) = next_ln
                     && last_reported_ln != Some(status)
+                    && pending_perm_report.is_none()
                 {
                     write_json_frame(
                         &mut stream,
                         &build_auth_perm_report_service_call(perm_report_req_id, status),
                     )
                     .await?;
-                    last_reported_ln = Some(status);
+                    pending_perm_report = Some((perm_report_req_id, status));
                     perm_report_req_id = perm_report_req_id.saturating_add(2);
                 }
             }
@@ -807,6 +809,19 @@ async fn run_daemon_session_inner(
                             )
                             .await?;
                             last_published = next_payload;
+                        }
+                        let current_ln = *ln_status_rx.borrow();
+                        if pending_perm_report.is_none()
+                            && let Some(status) = current_ln
+                            && last_reported_ln != Some(status)
+                        {
+                            write_json_frame(
+                                &mut stream,
+                                &build_auth_perm_report_service_call(perm_report_req_id, status),
+                            )
+                            .await?;
+                            pending_perm_report = Some((perm_report_req_id, status));
+                            perm_report_req_id = perm_report_req_id.saturating_add(2);
                         }
                     }
                     Err(()) => {
@@ -929,6 +944,32 @@ async fn run_daemon_session_inner(
                                 }),
                             )
                             .await?;
+                        }
+                        let current_ln = *ln_status_rx.borrow();
+                        if pending_perm_report.is_none()
+                            && let Some(status) = current_ln
+                            && last_reported_ln != Some(status)
+                        {
+                            write_json_frame(
+                                &mut stream,
+                                &build_auth_perm_report_service_call(perm_report_req_id, status),
+                            )
+                            .await?;
+                            pending_perm_report = Some((perm_report_req_id, status));
+                            perm_report_req_id = perm_report_req_id.saturating_add(2);
+                        }
+                    }
+                    "res" => {
+                        let Some(id) = frame.get("id").and_then(Value::as_u64) else {
+                            continue;
+                        };
+                        if let Some((pending_id, status)) = pending_perm_report
+                            && pending_id == id
+                        {
+                            pending_perm_report = None;
+                            if frame.get("ok").and_then(Value::as_bool) == Some(true) {
+                                last_reported_ln = Some(status);
+                            }
                         }
                     }
                     _ => {}

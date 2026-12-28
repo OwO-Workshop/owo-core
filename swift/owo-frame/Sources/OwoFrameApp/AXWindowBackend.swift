@@ -18,7 +18,8 @@ public final class LiveFramePermissionBackend: FramePermissionBackend, @unchecke
     @discardableResult
     public func requestAccessibilityPrompt() -> Bool {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        return AXIsProcessTrustedWithOptions(options)
+        _ = AXIsProcessTrustedWithOptions(options)
+        return isAccessibilityTrusted()
     }
 
     @discardableResult

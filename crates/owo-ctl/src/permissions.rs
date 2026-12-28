@@ -187,11 +187,9 @@ pub fn summarize_fleet_health(
     if let Some(projected) = fleet_health_from_state_entries(state_entries) {
         return projected;
     }
-    let Some(health_map) = health else {
-        return FleetHealthSummary::default();
-    };
-    let mut online_daemons = 1usize;
-    let mut total_daemons = 1usize;
+    let owod_ok = health.is_some();
+    let mut online_daemons = usize::from(owod_ok);
+    let mut total_daemons = usize::from(owod_ok);
     let mut installed_commits: BTreeMap<String, String> = BTreeMap::new();
     struct PermActionAgg {
         required_override: Option<bool>,
@@ -299,6 +297,51 @@ pub fn summarize_fleet_health(
                     agg.dr_unstable = agg.dr_unstable || dr_unstable;
                 }
             }
+            if is_auth_perms {
+                for arr_key in ["latched_folders", "paused_scopes"] {
+                    if let Some(entries) = payload.get(arr_key).and_then(Value::as_array) {
+                        for item in entries {
+                            let (owner_key, perm_id) = match item {
+                                Value::String(s) => {
+                                    ("dev.owo.mux".to_owned(), normalize_folder_slug(s))
+                                }
+                                Value::Object(m) => {
+                                    let bid = m
+                                        .get("bundle_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map_or_else(
+                                            || "dev.owo.mux".to_owned(),
+                                            canonical_bundle_id,
+                                        );
+                                    let raw = m
+                                        .get("permission")
+                                        .or_else(|| m.get("id"))
+                                        .or_else(|| m.get("scope"))
+                                        .or_else(|| m.get("folder"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    (bid, normalize_folder_slug(raw))
+                                }
+                                _ => continue,
+                            };
+                            if perm_id.is_empty() {
+                                continue;
+                            }
+                            let agg = perm_aggs.entry((owner_key, perm_id)).or_insert(PermActionAgg {
+                                required_override: Some(true),
+                                non_granted: true,
+                                requires_restart_granted: false,
+                                dr_unstable: false,
+                                latched: true,
+                            });
+                            agg.latched = true;
+                            agg.non_granted = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -314,56 +357,67 @@ pub fn summarize_fleet_health(
         .count();
 
     let mut version_mismatch_count = 0usize;
-    let hub_commit = health_map
-        .get("build_commit")
-        .and_then(Value::as_str)
-        .map(str::to_ascii_lowercase);
-    if let (Some(running), Some(expected)) = (hub_commit.as_deref(), installed_commits.get("core"))
-        && !commits_match(running, expected)
-    {
-        version_mismatch_count = version_mismatch_count.saturating_add(1);
-    }
+    if let Some(health_map) = health {
+        let hub_commit = health_map
+            .get("build_commit")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        if let (Some(running), Some(expected)) = (hub_commit.as_deref(), installed_commits.get("core"))
+            && !commits_match(running, expected)
+        {
+            version_mismatch_count = version_mismatch_count.saturating_add(1);
+        }
 
-    if let Some(services) = health_map.get("services").and_then(Value::as_array) {
-        for svc in services {
-            let Some(obj) = svc.as_object() else {
-                continue;
-            };
-            let sid = obj.get("service_id").and_then(Value::as_str).unwrap_or("");
-            if sid.is_empty() || sid == "owod" || sid == "mux" {
-                continue;
-            }
-            total_daemons = total_daemons.saturating_add(1);
-            let online = obj.get("online").and_then(Value::as_bool).unwrap_or(false);
-            if online {
-                online_daemons = online_daemons.saturating_add(1);
-                let commit = obj
-                    .get("build_commit")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase());
-                let product = match sid {
-                    "speak" => "speak",
-                    "macros" => "macros",
-                    "harness" => "harness",
-                    "frame" => "frame",
-                    _ => "core",
+        if let Some(services) = health_map.get("services").and_then(Value::as_array) {
+            for svc in services {
+                let Some(obj) = svc.as_object() else {
+                    continue;
                 };
-                if let (Some(running), Some(expected)) =
-                    (commit.as_deref(), installed_commits.get(product))
-                    && !commits_match(running, expected)
-                {
-                    version_mismatch_count = version_mismatch_count.saturating_add(1);
+                let sid = obj.get("service_id").and_then(Value::as_str).unwrap_or("");
+                if sid.is_empty() || sid == "owod" || sid == "mux" {
+                    continue;
+                }
+                total_daemons = total_daemons.saturating_add(1);
+                let online = obj.get("online").and_then(Value::as_bool).unwrap_or(false);
+                if online {
+                    online_daemons = online_daemons.saturating_add(1);
+                    let commit = obj
+                        .get("build_commit")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase());
+                    let product = match sid {
+                        "speak" => "speak",
+                        "macros" => "macros",
+                        "harness" => "harness",
+                        "frame" => "frame",
+                        _ => "core",
+                    };
+                    if let (Some(running), Some(expected)) =
+                        (commit.as_deref(), installed_commits.get(product))
+                        && !commits_match(running, expected)
+                    {
+                        version_mismatch_count = version_mismatch_count.saturating_add(1);
+                    }
                 }
             }
         }
     }
 
     FleetHealthSummary {
-        owod_ok: true,
+        owod_ok,
         online_daemons,
         total_daemons,
         version_mismatch_count,
         permissions_needing_action,
+    }
+}
+
+fn normalize_folder_slug(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "documents" | "documents_folder" => "documents_folder".to_owned(),
+        "downloads" | "downloads_folder" => "downloads_folder".to_owned(),
+        "desktop" | "desktop_folder" => "desktop_folder".to_owned(),
+        other => other.to_owned(),
     }
 }
 
@@ -418,5 +472,48 @@ mod tests {
     fn perm_report_args_canonicalize_print_bundle() {
         let args = auth_perm_report_args("dev.owo.printd", "local_network", "denied");
         assert_eq!(args["bundle_id"], json!("dev.owo.print"));
+    }
+
+    #[test]
+    fn fleet_health_counts_latched_folders() {
+        let health = json!({"services": []});
+        let entries = vec![json!({
+            "service_id": "auth",
+            "key": "permissions.local",
+            "payload": {
+                "items": [],
+                "latched_folders": ["documents_folder"]
+            }
+        })];
+        let summary = summarize_fleet_health(health.as_object(), &entries);
+        assert_eq!(summary.permissions_needing_action, 1);
+        assert!(summary.owod_ok);
+    }
+
+    #[test]
+    fn fleet_health_without_hub_health_is_not_ok() {
+        let entries = vec![json!({
+            "service_id": "auth",
+            "key": "permissions.local",
+            "payload": {
+                "items": [
+                    {
+                        "bundle_id": "dev.owo.print",
+                        "permission": "local_network",
+                        "status": "denied",
+                        "required": true
+                    },
+                    {
+                        "bundle_id": "dev.owo.speak",
+                        "permission": "camera",
+                        "status": "denied",
+                        "required": true
+                    }
+                ]
+            }
+        })];
+        let summary = summarize_fleet_health(None, &entries);
+        assert!(!summary.owod_ok);
+        assert_eq!(summary.permissions_needing_action, 2);
     }
 }
