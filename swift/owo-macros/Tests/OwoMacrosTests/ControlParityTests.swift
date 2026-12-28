@@ -238,9 +238,11 @@ final class ControlParityTests: XCTestCase {
         await store.waitForPendingCommand()
         _ = try owner.processInput(UnifiedInputEvent(source: .hardwareKey, key: "b", phase: .down, timestampMs: 5))
         XCTAssertEqual(XCTWaiter.wait(for: [captured], timeout: 0), .completed)
-        await Task.yield()
+        let rebound = await waitUntil(timeoutSec: 2.0) {
+            owner.currentBindings().first?.key == "b"
+        }
         await store.waitForPendingCommand()
-        XCTAssertEqual(owner.currentBindings().first?.key, "b")
+        XCTAssertTrue(rebound)
         XCTAssertEqual(calls, ["set_paused", "capture_start", "upsert"])
     }
 
@@ -425,8 +427,22 @@ final class ControlParityTests: XCTestCase {
             try? inPipe.fileHandleForWriting.close()
         }
 
+        // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var data = Data()
+            func set(_ d: Data) { lock.lock(); data = d; lock.unlock() }
+            func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+        }
+        let errBox = DataBox()
+        let errDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+            errDone.signal()
+        }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        errDone.wait()
+        let errData = errBox.get()
         proc.waitUntilExit()
         return (
             proc.terminationStatus,
@@ -613,13 +629,14 @@ final class ControlParityTests: XCTestCase {
         func shutdownDaemonAndHub() async {
             keepRunning.set(false)
             bridge.requestWake()
-            let deadline = Date().addingTimeInterval(5.0)
-            while !daemonDone.get() && Date() < deadline {
-                try? await Task.sleep(nanoseconds: 15_000_000)
-            }
+            // Terminate isolated owod first so any blocked daemon socket read unblocks immediately.
             if owodProc.isRunning {
                 owodProc.terminate()
                 owodProc.waitUntilExit()
+            }
+            let deadline = Date().addingTimeInterval(5.0)
+            while !daemonDone.get() && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 15_000_000)
             }
         }
 
@@ -679,11 +696,18 @@ final class ControlParityTests: XCTestCase {
             try JSONSerialization.jsonObject(with: bindingJSONData) as? [String: Any]
         )
 
-        // Step A: macros.upsert
+        // Step A: macros.upsert (Studio drives the real MacrosStudioStore human-intent path)
         switch surface {
         case "studio":
-            let saved = try await backend.upsertBinding(parityBinding)
-            XCTAssertEqual(saved.id, "parity_b1")
+            let created = store.addMacro(
+                name: parityBinding.name,
+                trigger: parityBinding.trigger,
+                gesture: parityBinding.gesture,
+                actionKind: .keystroke,
+                actionTarget: "return"
+            )
+            XCTAssertNotNil(created)
+            await store.waitForPendingCommand()
         case "cli":
             let r = try runProcess(executable: owoBin, arguments: ["macros", "upsert", "--json", bindingJSONString], environment: cliEnv)
             XCTAssertEqual(r.exitCode, 0, "cli upsert failed: \(r.stderr)")
@@ -694,21 +718,35 @@ final class ControlParityTests: XCTestCase {
             XCTFail("unknown surface \(surface)")
         }
         let sawBinding = await waitUntil(timeoutSec: 5.0) {
-            store.renderState.macrosTab.rows.map(\.id) == ["parity_b1"]
+            store.renderState.macrosTab.rows.count == 1 && store.renderState.macrosTab.rows[0].name == "Parity Enter"
         }
         XCTAssertTrue(sawBinding, "[\(surface)] Studio render state did not project upserted binding")
-        let bindingsAfterUpsert = try XCTUnwrap(try vault.loadBindings())
+        let createdId = try XCTUnwrap(store.renderState.macrosTab.rows.first?.id)
+        let persistedAfterUpsert = try XCTUnwrap(try vault.loadBindings())
+        // Normalize generated id when comparing across Studio vs explicit-id CLI/MCP payloads.
+        let bindingsAfterUpsert = persistedAfterUpsert.map { b in
+            MacroBinding(
+                id: "normalized",
+                name: b.name,
+                enabled: b.enabled,
+                key: b.key,
+                modifiers: b.modifiers,
+                gesture: b.gesture,
+                trigger: b.trigger,
+                action: b.action
+            )
+        }
 
         // Step B: macros.trigger (verify exactly 1 effect)
         switch surface {
         case "studio":
-            XCTAssertTrue(store.runMacro(id: "parity_b1"))
+            XCTAssertTrue(store.runMacro(id: createdId))
             await store.waitForPendingCommand()
         case "cli":
-            let r = try runProcess(executable: owoBin, arguments: ["macros", "trigger", "--id", "parity_b1"], environment: cliEnv)
+            let r = try runProcess(executable: owoBin, arguments: ["macros", "trigger", "--id", createdId], environment: cliEnv)
             XCTAssertEqual(r.exitCode, 0, "cli trigger failed: \(r.stderr)")
         case "mcp":
-            let (isErr, _) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_trigger", arguments: ["id": "parity_b1"])
+            let (isErr, _) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_trigger", arguments: ["id": createdId])
             XCTAssertFalse(isErr, "mcp trigger failed")
         default:
             break
@@ -719,11 +757,13 @@ final class ControlParityTests: XCTestCase {
         XCTAssertTrue(firedOnce, "[\(surface)] trigger did not execute once")
         let triggerKeystrokes = executor.snapshotKeystrokes().map(\.key)
 
-        // Step C: macros.set_paused true -> false
+        // Step C: macros.set_paused true -> false (Studio drives store.togglePaused())
         func setPaused(_ paused: Bool) async throws {
             switch surface {
             case "studio":
-                _ = try await backend.setPaused(paused)
+                XCTAssertNotEqual(store.renderState.chrome.isDockPauseActive, paused)
+                XCTAssertTrue(store.togglePaused())
+                await store.waitForPendingCommand()
             case "cli":
                 let r = try runProcess(executable: owoBin, arguments: ["macros", "set_paused", "--paused", paused ? "true" : "false"], environment: cliEnv)
                 XCTAssertEqual(r.exitCode, 0, "cli set_paused failed: \(r.stderr)")
@@ -754,7 +794,11 @@ final class ControlParityTests: XCTestCase {
             XCTAssertFalse(store.renderState.chrome.isDockRecordActive)
         }
 
-        // Step D: config.set (accept path for macros.chord_window_ms=120 & macros.seize_wooting_uwu=true)
+        // Step D: config.set (bump an unrelated key first so global config_rev advances — proving Studio
+        // never deadlocks on unrelated services' config_rev increments!)
+        let unrelatedBump = try runProcess(executable: owoBin, arguments: ["config", "set", "logging.level=debug"], environment: cliEnv)
+        XCTAssertEqual(unrelatedBump.exitCode, 0, "unrelated config bump failed: \(unrelatedBump.stderr)")
+
         switch surface {
         case "studio":
             let ok1 = await store.updateSetting(key: MacroLKGConfig.chordWindowKey, value: .int(120))
@@ -819,25 +863,26 @@ final class ControlParityTests: XCTestCase {
             rejectedPreserved = false
         }
 
-        // Step E: macros.delete (and second delete is a no-op with deleted=false)
+        // Step E: macros.delete (Studio drives store.deleteMacro; second delete is a no-op with deleted=false)
         let secondDeleteFalse: Bool
         switch surface {
         case "studio":
-            let first = try await backend.deleteBinding(id: "parity_b1")
-            XCTAssertTrue(first)
-            let second = try await backend.deleteBinding(id: "parity_b1")
+            XCTAssertTrue(store.deleteMacro(id: createdId))
+            await store.waitForPendingCommand()
+            XCTAssertEqual(store.renderState.chrome.feedbackText, "Deleted")
+            let second = try await backend.deleteBinding(id: createdId)
             secondDeleteFalse = (second == false)
         case "cli":
-            let r1 = try runProcess(executable: owoBin, arguments: ["macros", "delete", "--id", "parity_b1"], environment: cliEnv)
+            let r1 = try runProcess(executable: owoBin, arguments: ["macros", "delete", "--id", createdId], environment: cliEnv)
             XCTAssertEqual(r1.exitCode, 0, "cli delete failed: \(r1.stderr)")
-            let r2 = try runProcess(executable: owoBin, arguments: ["macros", "delete", "--id", "parity_b1"], environment: cliEnv)
+            let r2 = try runProcess(executable: owoBin, arguments: ["macros", "delete", "--id", createdId], environment: cliEnv)
             XCTAssertEqual(r2.exitCode, 0, "cli second delete failed: \(r2.stderr)")
             secondDeleteFalse = r2.stdout.contains("\"deleted\": false") || r2.stdout.contains("\"deleted\":false")
         case "mcp":
-            let (e1, p1) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_delete", arguments: ["id": "parity_b1"])
+            let (e1, p1) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_delete", arguments: ["id": createdId])
             XCTAssertFalse(e1)
             XCTAssertEqual(p1["deleted"] as? Bool, true)
-            let (e2, p2) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_delete", arguments: ["id": "parity_b1"])
+            let (e2, p2) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_delete", arguments: ["id": createdId])
             XCTAssertFalse(e2)
             secondDeleteFalse = (p2["deleted"] as? Bool) == false
         default:

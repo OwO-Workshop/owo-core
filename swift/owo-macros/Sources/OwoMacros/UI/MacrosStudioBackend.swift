@@ -112,29 +112,25 @@ public struct MacrosSettingUpdateResult: Sendable, Equatable {
     }
 }
 
-/// Typed reply from `macros.request_permission`.
 public struct MacrosPermissionActionResult: Sendable, Equatable {
     public let permission: MacroPermissionId
     public let status: MacroPermissionStatus?
     public let actionTaken: String
     public let watching: Bool
     public let requiresRestart: Bool
-    public let settingsUrl: String?
 
     public init(
         permission: MacroPermissionId,
         status: MacroPermissionStatus?,
         actionTaken: String,
         watching: Bool = false,
-        requiresRestart: Bool = false,
-        settingsUrl: String? = nil
+        requiresRestart: Bool = false
     ) {
         self.permission = permission
         self.status = status
         self.actionTaken = actionTaken
         self.watching = watching
         self.requiresRestart = requiresRestart
-        self.settingsUrl = settingsUrl
     }
 
     public static func parse(
@@ -146,8 +142,7 @@ public struct MacrosPermissionActionResult: Sendable, Equatable {
             status: payload["status"]?.stringValue.flatMap(MacroPermissionStatus.init(rawValue:)),
             actionTaken: payload["action_taken"]?.stringValue ?? "",
             watching: payload["watching"]?.boolValue ?? false,
-            requiresRestart: payload["requires_restart"]?.boolValue ?? false,
-            settingsUrl: payload["settings_url"]?.stringValue
+            requiresRestart: payload["requires_restart"]?.boolValue ?? false
         )
     }
 }
@@ -224,11 +219,25 @@ public final class MacrosStudioControlBackend: MacrosStudioBackend {
     ) {
         self.currentSnapshot = initialSnapshot
         self.serviceId = serviceId
+        // Fail closed when neither an explicit socketPath nor a closure is supplied so tests
+        // can never accidentally dial the host's live ~/.owo/global/run/owod.sock.
         self.controlCall = controlCall ?? { call in
-            try await callMacrosControl(call, socketPath: socketPath)
+            guard let socketPath else {
+                throw OwoCtlError.remoteError(ErrorObject(
+                    code: .unavailable,
+                    message: "control socketPath required for connected macros call"
+                ))
+            }
+            return try await callMacrosControl(call, socketPath: socketPath)
         }
         self.configSetCall = configSet ?? { key, value, expectedRev in
-            try await callMacrosConfigSet(key: key, value: value, expectedRev: expectedRev, socketPath: socketPath)
+            guard let socketPath else {
+                throw OwoCtlError.remoteError(ErrorObject(
+                    code: .unavailable,
+                    message: "control socketPath required for connected config.set"
+                ))
+            }
+            return try await callMacrosConfigSet(key: key, value: value, expectedRev: expectedRev, socketPath: socketPath)
         }
         self.standaloneCall = standaloneCall
         self.standaloneUpdateSetting = standaloneUpdateSetting
@@ -319,8 +328,13 @@ public final class MacrosStudioControlBackend: MacrosStudioBackend {
     }
 
     public func startCapture() async throws {
+        // Clear any stale captured trigger before awaiting so a fast keypress arriving
+        // while `capture_start` is in-flight is never overwritten by the RPC return.
+        updateSnapshot { $0.capture = MacrosStudioCaptureSnapshot(isActive: false, captured: nil) }
         _ = try await invokeServiceAction("capture_start", arguments: [:])
-        updateSnapshot { $0.capture = MacrosStudioCaptureSnapshot(isActive: true, captured: nil) }
+        if currentSnapshot.capture.captured == nil {
+            updateSnapshot { $0.capture = MacrosStudioCaptureSnapshot(isActive: true, captured: nil) }
+        }
     }
 
     public func stopCapture() async throws {

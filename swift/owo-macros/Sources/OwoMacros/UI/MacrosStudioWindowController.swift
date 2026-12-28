@@ -83,7 +83,6 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
     private var addNameField: NSTextField?
     private var addRecordButton: NSButton?
     private var addGesturePopup: NSPopUpButton?
-    private var addActionKindPopup: NSPopUpButton?
     private var addActionTargetField: NSTextField?
     private var addShellCwdField: NSTextField?
     private var addShellScriptView: NSTextView?
@@ -252,12 +251,10 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
             store.selectTab(tab)
         }
         store.setVisible(true)
-        panel.level = store.renderState.chrome.windowLevel
         if activateApp {
             NSApp?.activate(ignoringOtherApps: true)
         }
         panel.makeKeyAndOrderFront(nil)
-        render(next: store.renderState, forceRebuild: true)
     }
 
     public func close() {
@@ -283,12 +280,9 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
 
     @discardableResult
     public func togglePin() -> NSWindow.Level {
-        let level = store.togglePin()
-        panel.level = level
-        return level
+        store.togglePin()
     }
 
-    /// Programmatically applies a live theme transition to the open Studio window.
     public func applyTheme(biome: String?) {
         store.applyTheme(biome: biome)
     }
@@ -297,6 +291,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
 
     private func render(next: MacrosStudioRenderState, forceRebuild: Bool = false) {
         let prev = lastState
+        lastState = next
         let theme = next.chrome.theme
 
         if forceRebuild || prev?.chrome != next.chrome {
@@ -314,8 +309,6 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
         case .settings:
             renderSettingsTab(next: next.settingsTab, prev: prev?.settingsTab, theme: theme, tabChanged: tabChanged, themeChanged: themeChanged)
         }
-
-        lastState = next
     }
 
     private func renderChrome(_ chrome: MacrosStudioChromeState) {
@@ -422,19 +415,20 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
     }
 
     private func clearContentHost() {
-        for subview in contentHostView.subviews {
-            subview.removeFromSuperview()
-        }
+        isSyncingControls = true
+        defer { isSyncingControls = false }
         macrosListHost = nil
         macrosEditorHost = nil
         addNameField = nil
         addRecordButton = nil
         addGesturePopup = nil
-        addActionKindPopup = nil
         addActionTargetField = nil
         addShellCwdField = nil
         addShellScriptView = nil
         lastKeyReadoutLabel = nil
+        for subview in contentHostView.subviews {
+            subview.removeFromSuperview()
+        }
     }
 
     // MARK: - Tab 1: Macros
@@ -552,7 +546,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
                 let allowBtn = Self.makeButton(title: "Allow", frame: NSRect(x: rowW - 134, y: 8, width: 54, height: 26))
                 allowBtn.identifier = NSUserInterfaceItemIdentifier(bannerState.primaryPermissionId.rawValue)
                 allowBtn.target = self
-                allowBtn.action = #selector(handleBannerAllowTap(_:))
+                allowBtn.action = #selector(handlePermissionAllowTap(_:))
                 Self.styleButton(
                     allowBtn,
                     fill: theme.accent.nsColor,
@@ -568,7 +562,7 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
             let settingsBtn = Self.makeButton(title: "Settings", frame: NSRect(x: rowW - 74, y: 8, width: 66, height: 26))
             settingsBtn.identifier = NSUserInterfaceItemIdentifier(bannerState.primaryPermissionId.rawValue)
             settingsBtn.target = self
-            settingsBtn.action = #selector(handleBannerSettingsTap(_:))
+            settingsBtn.action = #selector(handlePermissionSettingsTap(_:))
             Self.styleButton(
                 settingsBtn,
                 fill: theme.panel.nsColor,
@@ -741,16 +735,18 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
         editor: MacroEditorRenderState,
         theme: MacrosBiomePalette
     ) {
-        for subview in host.subviews {
-            subview.removeFromSuperview()
-        }
+        isSyncingControls = true
+        defer { isSyncingControls = false }
+
         addNameField = nil
         addRecordButton = nil
         addGesturePopup = nil
-        addActionKindPopup = nil
         addActionTargetField = nil
         addShellCwdField = nil
         addShellScriptView = nil
+        for subview in host.subviews {
+            subview.removeFromSuperview()
+        }
 
         let paneW = host.bounds.width
         let rowW = paneW - 28
@@ -915,7 +911,6 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
         self.addNameField = nameField
         self.addRecordButton = recKeyBtn
         self.addGesturePopup = gesturePopup
-        self.addActionKindPopup = actionPopup
     }
 
     private func updateMacrosEditorInPlace(editor: MacroEditorRenderState, theme: MacrosBiomePalette) {
@@ -1054,24 +1049,8 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
         y += 64
 
         let tccCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 92), theme: theme)
-        addPermissionRow(
-            in: tccCard,
-            y: 12,
-            width: cardW,
-            row: next.accessibilityRow,
-            allowAction: #selector(handleAllowAccessibility(_:)),
-            settingsAction: #selector(handleOpenAccessibilitySettings(_:)),
-            theme: theme
-        )
-        addPermissionRow(
-            in: tccCard,
-            y: 50,
-            width: cardW,
-            row: next.inputMonitoringRow,
-            allowAction: #selector(handleAllowInputMonitoring(_:)),
-            settingsAction: #selector(handleOpenInputMonitoringSettings(_:)),
-            theme: theme
-        )
+        addPermissionRow(in: tccCard, y: 12, width: cardW, row: next.accessibilityRow, theme: theme)
+        addPermissionRow(in: tccCard, y: 50, width: cardW, row: next.inputMonitoringRow, theme: theme)
         contentHostView.addSubview(tccCard)
         y += 104
 
@@ -1096,11 +1075,10 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
         y: CGFloat,
         width: CGFloat,
         row: KeypadPermissionRowRenderState,
-        allowAction: Selector,
-        settingsAction: Selector,
         theme: MacrosBiomePalette
     ) {
         let pixelChrome = theme.usesPixelChrome
+        let permIdentifier = NSUserInterfaceItemIdentifier(row.permissionId.rawValue)
         let dot = NSView(frame: NSRect(x: 12, y: y + 9, width: 9, height: 9))
         dot.wantsLayer = true
         dot.layer?.cornerRadius = pixelChrome ? 0 : 4.5
@@ -1122,7 +1100,8 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
                 primaryBtn.action = #selector(handleRelaunchAppTap(_:))
             } else {
                 primaryBtn = Self.makeButton(title: "Allow", frame: NSRect(x: width - 144, y: y + 1, width: 56, height: 26))
-                primaryBtn.action = allowAction
+                primaryBtn.identifier = permIdentifier
+                primaryBtn.action = #selector(handlePermissionAllowTap(_:))
             }
             primaryBtn.target = self
             Self.styleButton(
@@ -1137,8 +1116,9 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
             card.addSubview(primaryBtn)
 
             let settingsBtn = Self.makeButton(title: "Settings", frame: NSRect(x: width - 82, y: y + 1, width: 70, height: 26))
+            settingsBtn.identifier = permIdentifier
             settingsBtn.target = self
-            settingsBtn.action = settingsAction
+            settingsBtn.action = #selector(handlePermissionSettingsTap(_:))
             Self.styleButton(
                 settingsBtn,
                 fill: theme.panel2.nsColor,
@@ -1151,8 +1131,9 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
             card.addSubview(settingsBtn)
         } else {
             let btn = Self.makeButton(title: row.singleButtonTitle ?? "Settings", frame: NSRect(x: width - 104, y: y + 1, width: 92, height: 26))
+            btn.identifier = permIdentifier
             btn.target = self
-            btn.action = settingsAction
+            btn.action = #selector(handlePermissionSettingsTap(_:))
             Self.styleButton(
                 btn,
                 fill: theme.panel2.nsColor,
@@ -1220,7 +1201,8 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
         contentHostView.addSubview(timingCard)
         y += 190
 
-        let vaultCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: 114), theme: theme)
+        let hasError = (next.configSync.pendingErrorText != nil)
+        let vaultCard = Self.makeCard(frame: NSRect(x: 14, y: y, width: cardW, height: hasError ? 136 : 114), theme: theme)
         let syncTitle = Self.makeLabel(frame: NSRect(x: 12, y: 12, width: cardW - 24, height: 18))
         syncTitle.stringValue = next.configSync.titleText
         syncTitle.font = Self.uiFont(size: 12, monospace: pixelChrome, weight: .semibold)
@@ -1253,6 +1235,15 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
             cornerRadius: theme.controlCornerRadius
         )
         vaultCard.addSubview(revealBtn)
+
+        if let pendingErr = next.configSync.pendingErrorText {
+            let errLabel = Self.makeLabel(frame: NSRect(x: 12, y: 100, width: cardW - 24, height: 18))
+            errLabel.stringValue = pendingErr
+            errLabel.font = Self.uiFont(size: 10.5, monospace: pixelChrome, weight: .medium)
+            errLabel.textColor = theme.labelInk(theme.err, on: theme.panel).nsColor
+            errLabel.lineBreakMode = .byTruncatingTail
+            vaultCard.addSubview(errLabel)
+        }
         contentHostView.addSubview(vaultCard)
     }
 
@@ -1338,6 +1329,10 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
 
     @objc private func handleToggleMacroEnabled(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
+        // Keep checkbox controlled by authoritative renderState until the backend confirms.
+        if let row = store.renderState.macrosTab.rows.first(where: { $0.id == id }) {
+            sender.state = row.enabled ? .on : .off
+        }
         _ = store.toggleEnabled(id: id)
     }
 
@@ -1400,9 +1395,12 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
     }
 
     @objc private func handleSeizeToggle(_ sender: NSButton) {
+        let requested = (sender.state == .on)
+        // Revert optimistic AppKit toggle until the backend confirms the authoritative config.
+        sender.state = store.renderState.keypadTab.wootingCard.seizeEnabled ? .on : .off
         _ = store.submitSettingUpdate(
             key: MacroLKGConfig.seizeWootingUwUKey,
-            value: .bool(sender.state == .on)
+            value: .bool(requested)
         )
     }
 
@@ -1410,30 +1408,14 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
         _ = store.resetWootingUwUDefaults()
     }
 
-    @objc private func handleBannerAllowTap(_ sender: NSButton) {
+    @objc private func handlePermissionAllowTap(_ sender: NSButton) {
         let perm = sender.identifier.flatMap { MacroPermissionId(rawValue: $0.rawValue) } ?? .accessibility
         _ = store.requestPermission(perm, mode: .auto)
     }
 
-    @objc private func handleBannerSettingsTap(_ sender: NSButton) {
+    @objc private func handlePermissionSettingsTap(_ sender: NSButton) {
         let perm = sender.identifier.flatMap { MacroPermissionId(rawValue: $0.rawValue) } ?? .accessibility
         _ = store.requestPermission(perm, mode: .openSettings)
-    }
-
-    @objc private func handleAllowAccessibility(_ sender: Any?) {
-        _ = store.requestPermission(.accessibility, mode: .auto)
-    }
-
-    @objc private func handleOpenAccessibilitySettings(_ sender: Any?) {
-        _ = store.requestPermission(.accessibility, mode: .openSettings)
-    }
-
-    @objc private func handleAllowInputMonitoring(_ sender: Any?) {
-        _ = store.requestPermission(.inputMonitoring, mode: .auto)
-    }
-
-    @objc private func handleOpenInputMonitoringSettings(_ sender: Any?) {
-        _ = store.requestPermission(.inputMonitoring, mode: .openSettings)
     }
 
     @objc private func handleRelaunchAppTap(_ sender: Any?) {
@@ -1441,15 +1423,25 @@ public final class MacrosStudioWindowController: NSObject, NSWindowDelegate, NST
     }
 
     @objc private func handleTimingSliderChanged(_ sender: NSSlider) {
-        let value = Int64(sender.doubleValue.rounded())
+        let requestedValue = Int64(sender.doubleValue.rounded())
         let key: String
+        let authoritativeValue: UInt64
         switch sender.tag {
-        case 1: key = MacroLKGConfig.chordWindowKey
-        case 2: key = MacroLKGConfig.doubleTapWindowKey
-        case 3: key = MacroLKGConfig.holdThresholdKey
-        default: return
+        case 1:
+            key = MacroLKGConfig.chordWindowKey
+            authoritativeValue = store.renderState.settingsTab.chordWindowMs
+        case 2:
+            key = MacroLKGConfig.doubleTapWindowKey
+            authoritativeValue = store.renderState.settingsTab.doubleTapWindowMs
+        case 3:
+            key = MacroLKGConfig.holdThresholdKey
+            authoritativeValue = store.renderState.settingsTab.holdThresholdMs
+        default:
+            return
         }
-        _ = store.submitSettingUpdate(key: key, value: .int(value))
+        // Keep slider controlled by authoritative renderState until owod confirms.
+        sender.doubleValue = Double(authoritativeValue)
+        _ = store.submitSettingUpdate(key: key, value: .int(requestedValue))
     }
 
     @objc private func handleRevealVaultTap(_ sender: Any?) {

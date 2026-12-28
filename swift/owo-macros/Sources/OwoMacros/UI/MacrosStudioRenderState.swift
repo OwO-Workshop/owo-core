@@ -49,21 +49,18 @@ public enum MacroDraftActionKind: Int, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Visual tone for header feedback text.
 public enum MacrosStudioFeedbackTone: Sendable, Equatable {
     case none
     case ok
     case error
 }
 
-/// Visual tone for the left-rail connection/pause sync badge.
 public enum MacrosStudioSyncTone: Sendable, Equatable {
     case paused
     case synced
     case standalone
 }
 
-/// Pure left-rail navigation button state.
 public struct MacrosStudioNavItemState: Sendable, Equatable {
     public let tab: MacrosPanelTab
     public let title: String
@@ -76,7 +73,6 @@ public struct MacrosStudioNavItemState: Sendable, Equatable {
     }
 }
 
-/// Pure window chrome, left-rail, and top-header presentation state.
 public struct MacrosStudioChromeState: Sendable, Equatable {
     public let isVisible: Bool
     public let isPinned: Bool
@@ -104,30 +100,25 @@ public struct MacrosStudioChromeState: Sendable, Equatable {
     }
 }
 
-/// Pure Macros-tab permission banner presentation state.
 public struct MacrosPermissionBannerState: Sendable, Equatable {
     public let primaryPermissionId: MacroPermissionId
     public let summaryText: String
     public let showRelaunchButton: Bool
     public let showAllowButton: Bool
-    public let showSettingsButton: Bool
 
     public init(
         primaryPermissionId: MacroPermissionId,
         summaryText: String,
         showRelaunchButton: Bool,
-        showAllowButton: Bool,
-        showSettingsButton: Bool = true
+        showAllowButton: Bool
     ) {
         self.primaryPermissionId = primaryPermissionId
         self.summaryText = summaryText
         self.showRelaunchButton = showRelaunchButton
         self.showAllowButton = showAllowButton
-        self.showSettingsButton = showSettingsButton
     }
 }
 
-/// Pure per-row presentation state in the Macros list.
 public struct MacroRowRenderState: Sendable, Equatable {
     public let id: String
     public let name: String
@@ -139,13 +130,16 @@ public struct MacroRowRenderState: Sendable, Equatable {
     public let recordButtonTitle: String
 }
 
-/// Explicit mode for the Macros inline editor.
 public enum MacroEditorMode: Sendable, Equatable {
     case add
     case edit(id: String)
+
+    public var editingBindingId: String? {
+        if case .edit(let id) = self { return id }
+        return nil
+    }
 }
 
-/// Pure inline Add / Edit Macro form presentation state.
 public struct MacroEditorRenderState: Sendable, Equatable {
     public let mode: MacroEditorMode
     public let draftName: String
@@ -162,18 +156,10 @@ public struct MacroEditorRenderState: Sendable, Equatable {
     public let submitButtonTitle: String
     public let showsCancelButton: Bool
 
-    public var isEditing: Bool {
-        if case .edit = mode { return true }
-        return false
-    }
-
-    public var editingBindingId: String? {
-        if case .edit(let id) = mode { return id }
-        return nil
-    }
+    public var isEditing: Bool { mode.editingBindingId != nil }
+    public var editingBindingId: String? { mode.editingBindingId }
 }
 
-/// Pure Macros-tab presentation state.
 public struct MacrosTabRenderState: Sendable, Equatable {
     public let permissionBanner: MacrosPermissionBannerState?
     public let rows: [MacroRowRenderState]
@@ -181,7 +167,6 @@ public struct MacrosTabRenderState: Sendable, Equatable {
     public let editor: MacroEditorRenderState
 }
 
-/// Pure Wooting UwU device card presentation state.
 public struct WootingCardRenderState: Sendable, Equatable {
     public let title: String
     public let isConnected: Bool
@@ -190,19 +175,18 @@ public struct WootingCardRenderState: Sendable, Equatable {
     public let seizeEnabled: Bool
 }
 
-/// Pure Keypad-tab TCC permission row presentation state.
 public struct KeypadPermissionRowRenderState: Sendable, Equatable {
     public let permissionId: MacroPermissionId
     public let title: String
     public let isGranted: Bool
     public let requiresRestart: Bool
     public let canPrompt: Bool
-    public let showRelaunchButton: Bool
-    public let showAllowButton: Bool
     public let singleButtonTitle: String?
+
+    public var showRelaunchButton: Bool { requiresRestart }
+    public var showAllowButton: Bool { !requiresRestart && canPrompt }
 }
 
-/// Pure Keypad-tab presentation state.
 public struct KeypadTabRenderState: Sendable, Equatable {
     public let wootingCard: WootingCardRenderState
     public let presetSummaryText: String
@@ -211,7 +195,6 @@ public struct KeypadTabRenderState: Sendable, Equatable {
     public let lastKeyEventText: String
 }
 
-/// Pure saved vs applied config sync status for the Settings tab.
 public struct SettingsConfigSyncStatus: Sendable, Equatable {
     public let titleText: String
     public let isSynced: Bool
@@ -221,7 +204,6 @@ public struct SettingsConfigSyncStatus: Sendable, Equatable {
     public let pendingErrorText: String?
 }
 
-/// Pure Settings-tab presentation state.
 public struct SettingsTabRenderState: Sendable, Equatable {
     public let chordWindowMs: UInt64
     public let doubleTapWindowMs: UInt64
@@ -265,9 +247,8 @@ public struct MacrosStudioUIState: Sendable, Equatable {
     }
 }
 
-/// Complete, pure `Sendable, Equatable` render state for OwO Macros Studio.
 public struct MacrosStudioRenderState: Sendable, Equatable {
-    public static let navigationOrder: [MacrosPanelTab] = [.macros, .keypad, .settings]
+    public static let navigationOrder: [MacrosPanelTab] = MacrosPanelTab.allCases
 
     public let chrome: MacrosStudioChromeState
     public let macrosTab: MacrosTabRenderState
@@ -351,20 +332,14 @@ public struct MacrosStudioRenderState: Sendable, Equatable {
                 primaryPermissionId: permId,
                 summaryText: summary,
                 showRelaunchButton: showRelaunch,
-                showAllowButton: showAllow,
-                showSettingsButton: true
+                showAllowButton: showAllow
             )
         } else {
             permissionBanner = nil
         }
 
         // Macros tab: ordered rows
-        let editingId: String?
-        if case .edit(let id) = ui.editorMode {
-            editingId = id
-        } else {
-            editingId = nil
-        }
+        let editingId = ui.editorMode.editingBindingId
 
         let rows = snapshot.bindings.map { binding in
             let isRecTarget = ui.isRecording && ui.recordingTargetBindingId == binding.id
@@ -511,17 +486,13 @@ public struct MacrosStudioRenderState: Sendable, Equatable {
     ) -> KeypadPermissionRowRenderState {
         let requiresRestart = item?.requiresRestart ?? false
         let canPrompt = !granted && !requiresRestart && (item?.canPrompt ?? (permissionId == .accessibility))
-        let showRelaunch = requiresRestart
-        let showAllow = !requiresRestart && canPrompt
-        let singleButtonTitle: String? = (showRelaunch || showAllow) ? nil : (granted ? "Granted" : "Settings")
+        let singleButtonTitle: String? = (requiresRestart || canPrompt) ? nil : (granted ? "Granted" : "Settings")
         return KeypadPermissionRowRenderState(
             permissionId: permissionId,
             title: title,
             isGranted: granted,
             requiresRestart: requiresRestart,
             canPrompt: canPrompt,
-            showRelaunchButton: showRelaunch,
-            showAllowButton: showAllow,
             singleButtonTitle: singleButtonTitle
         )
     }
@@ -550,19 +521,8 @@ public struct MacrosStudioRenderState: Sendable, Equatable {
         case .sendKeystroke(let key, let modifiers):
             let badge = KeyCodeMap.displayLabel(key: key, modifiers: Set(modifiers))
             return "Key \(badge)"
-        case .shellCommand(let command, let args, _, let script):
-            let rawText: String
-            if let script, !script.isEmpty {
-                rawText = script
-            } else if (command == "/bin/zsh" || command == "/bin/sh" || command == "/bin/bash"),
-                      args.count == 2,
-                      (args[0] == "-lc" || args[0] == "-c")
-            {
-                rawText = args[1]
-            } else {
-                let tail = args.isEmpty ? "" : " " + args.joined(separator: " ")
-                rawText = "\(command)\(tail)"
-            }
+        case .shellCommand:
+            let rawText = action.editableShellText ?? ""
             let lines = rawText
                 .components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -664,6 +624,7 @@ public final class MacrosStudioStore {
     public func selectTab(_ tab: MacrosPanelTab) {
         ui.selectedTab = tab
         ui.lastErrorMessage = nil
+        ui.lastSettingErrorMessage = nil
         backend.refreshSnapshot()
         reprojectAndNotify()
     }
@@ -768,13 +729,27 @@ public final class MacrosStudioStore {
 
     @discardableResult
     public func beginRecording(forBindingId bindingId: String?) -> Bool {
-        submitCommand(actionLabel: "capture_start") { [backend] in
+        let prevRecording = ui.isRecording
+        let prevTarget = ui.recordingTargetBindingId
+        let prevFeedback = ui.lastFeedbackMessage
+
+        // Arm recording before awaiting `capture_start` so a fast keypress delivered over the
+        // daemon bridge while the RPC reply is in flight is never dropped.
+        let started = submitCommand(actionLabel: "capture_start") { [backend] in
             try await backend.startCapture()
-        } onSuccess: { [self] _ in
+        } onSuccess: { _ in
+        } onFailure: { [self] _ in
+            ui.isRecording = prevRecording
+            ui.recordingTargetBindingId = prevTarget
+            ui.lastFeedbackMessage = prevFeedback
+        }
+        if started {
             ui.recordingTargetBindingId = bindingId
             ui.isRecording = true
             ui.lastFeedbackMessage = bindingId == nil ? "Press keybind…" : "Press new key…"
+            reprojectAndNotify()
         }
+        return started
     }
 
     @discardableResult
@@ -891,20 +866,18 @@ public final class MacrosStudioStore {
             gesture: ui.draftGesture
         )
 
+        let existingEdit = ui.editorMode.editingBindingId.flatMap { editId in
+            snapshot.bindings.first(where: { $0.id == editId })
+        }
+
         guard let action = buildMacroAction(
             kind: ui.draftActionKind,
             target: ui.draftActionTarget,
-            shellCwd: ui.draftShellCwd
+            shellCwd: ui.draftShellCwd,
+            existingAction: existingEdit?.action
         ) else {
             reprojectAndNotify()
             return nil
-        }
-
-        let existingEdit: MacroBinding?
-        if case .edit(let editId) = ui.editorMode {
-            existingEdit = snapshot.bindings.first(where: { $0.id == editId })
-        } else {
-            existingEdit = nil
         }
 
         let id = existingEdit?.id ?? Self.generateBindingId(fromName: trimmedName)
@@ -979,109 +952,54 @@ public final class MacrosStudioStore {
         value: JSONValue,
         expectedRev: UInt64? = nil
     ) async -> Bool {
-        guard pendingCommand == nil else {
-            ui.lastErrorMessage = "Wait for the current macro action to finish."
-            reprojectAndNotify()
+        var succeeded = false
+        guard enqueueSettingUpdate(key: key, value: value, expectedRev: expectedRev, onComplete: { succeeded = $0 }) else {
             return false
         }
-
-        let submittedWhileSynced = snapshot.isSyncedToOwod
-        let effectiveExpectedRev: UInt64? = submittedWhileSynced
-            ? (expectedRev ?? snapshot.appliedConfig.configRev)
-            : nil
-
-        var succeeded = false
-        let task = Task { @MainActor [self] in
-            do {
-                if submittedWhileSynced && !snapshot.isSyncedToOwod {
-                    throw OwoCtlError.remoteError(ErrorObject(
-                        code: .unavailable,
-                        message: "disconnected from owod before config.set started"
-                    ))
-                }
-                let result = try await backend.updateSetting(
-                    key: key,
-                    value: value,
-                    expectedRev: effectiveExpectedRev
-                )
-                pendingCommand = nil
-                ui.lastErrorMessage = nil
-                ui.lastSettingErrorMessage = nil
-                if snapshot.isSyncedToOwod {
-                    ui.savedConfigRev = result.savedConfigRev
-                } else {
-                    ui.savedConfigRev = nil
-                }
-                if let applied = result.appliedConfig {
-                    snapshot.appliedConfig = applied
-                }
-                succeeded = true
-                reprojectAndNotify()
-            } catch {
-                pendingCommand = nil
-                let message = "Setting update failed: \(error)"
-                ui.lastErrorMessage = message
-                ui.lastSettingErrorMessage = message
-                succeeded = false
-                reprojectAndNotify()
-            }
-        }
-        pendingCommand = task
-        await task.value
+        await waitForPendingCommand()
         return succeeded
     }
 
-    /// Non-blocking UI trigger for AppKit controls (`NSSlider`, `NSButton`) invoking `updateSetting`.
+    /// Non-blocking trigger for AppKit controls (`NSSlider`, `NSButton`) dispatching a setting mutation.
     @discardableResult
     public func submitSettingUpdate(
         key: String,
         value: JSONValue,
         expectedRev: UInt64? = nil
     ) -> Bool {
-        guard pendingCommand == nil else {
-            ui.lastErrorMessage = "Wait for the current macro action to finish."
-            reprojectAndNotify()
-            return false
-        }
-        let submittedWhileSynced = snapshot.isSyncedToOwod
-        let effectiveExpectedRev: UInt64? = submittedWhileSynced
-            ? (expectedRev ?? snapshot.appliedConfig.configRev)
-            : nil
+        enqueueSettingUpdate(key: key, value: value, expectedRev: expectedRev, onComplete: nil)
+    }
 
-        pendingCommand = Task { @MainActor [self] in
-            do {
-                if submittedWhileSynced && !snapshot.isSyncedToOwod {
-                    throw OwoCtlError.remoteError(ErrorObject(
-                        code: .unavailable,
-                        message: "disconnected from owod before config.set started"
-                    ))
-                }
-                let result = try await backend.updateSetting(
-                    key: key,
-                    value: value,
-                    expectedRev: effectiveExpectedRev
-                )
-                pendingCommand = nil
-                ui.lastErrorMessage = nil
-                ui.lastSettingErrorMessage = nil
-                if snapshot.isSyncedToOwod {
-                    ui.savedConfigRev = result.savedConfigRev
-                } else {
-                    ui.savedConfigRev = nil
-                }
-                if let applied = result.appliedConfig {
-                    snapshot.appliedConfig = applied
-                }
-                reprojectAndNotify()
-            } catch {
-                pendingCommand = nil
-                let message = "Setting update failed: \(error)"
-                ui.lastErrorMessage = message
-                ui.lastSettingErrorMessage = message
-                reprojectAndNotify()
+    private func enqueueSettingUpdate(
+        key: String,
+        value: JSONValue,
+        expectedRev: UInt64?,
+        onComplete: (@MainActor (Bool) -> Void)?
+    ) -> Bool {
+        // Pass explicit `expectedRev` through verbatim when connected; omitting it avoids deadlocking
+        // on unrelated products advancing owod's global `config_rev`.
+        let effectiveExpectedRev: UInt64? = snapshot.isSyncedToOwod ? expectedRev : nil
+        return submitCommand(actionLabel: "config.set", errorPrefix: "Setting update failed") { [backend] in
+            try await backend.updateSetting(
+                key: key,
+                value: value,
+                expectedRev: effectiveExpectedRev
+            )
+        } onSuccess: { [self] result in
+            ui.lastSettingErrorMessage = nil
+            if let applied = result.appliedConfig {
+                snapshot.appliedConfig = applied
             }
+            if snapshot.isSyncedToOwod && result.savedConfigRev > snapshot.appliedConfig.configRev {
+                ui.savedConfigRev = result.savedConfigRev
+            } else {
+                ui.savedConfigRev = nil
+            }
+            onComplete?(true)
+        } onFailure: { [self] error in
+            ui.lastSettingErrorMessage = "Setting update failed: \(error)"
+            onComplete?(false)
         }
-        return true
     }
 
     @discardableResult
@@ -1111,6 +1029,7 @@ public final class MacrosStudioStore {
                 ui.lastFeedbackMessage = "Requested \(permission.label)"
             }
             backend.refreshSnapshot()
+            reconcilePermissionResultIfNeeded(result)
         }
     }
 
@@ -1137,8 +1056,14 @@ public final class MacrosStudioStore {
         let previous = snapshot
         snapshot = next
 
-        if next.appliedConfig.displayBiome != previous.appliedConfig.displayBiome {
+        if next.appliedConfig.displayBiome != previous.appliedConfig.displayBiome
+            || next.appliedConfig.configRev != previous.appliedConfig.configRev
+        {
             ui.themeOverrideBiome = nil
+        }
+
+        if next.appliedConfig.configRev > previous.appliedConfig.configRev {
+            ui.lastSettingErrorMessage = nil
         }
 
         if !next.isSyncedToOwod {
@@ -1149,10 +1074,12 @@ public final class MacrosStudioStore {
         }
 
         // If the binding currently being edited was externally deleted, reset edit mode cleanly.
-        if case .edit(let editId) = ui.editorMode,
+        if let editId = ui.editorMode.editingBindingId,
            !next.bindings.contains(where: { $0.id == editId })
         {
             ui.resetEditorToAdd()
+            ui.lastFeedbackMessage = nil
+            ui.lastErrorMessage = nil
         }
 
         // Consume capture completion or external stop pushed by the daemon snapshot.
@@ -1163,24 +1090,28 @@ public final class MacrosStudioStore {
                 ui.isRecording = false
                 ui.recordingTargetBindingId = nil
 
-                if let targetId, let existing = next.bindings.first(where: { $0.id == targetId }) {
-                    let updatedTrigger = KeybindTrigger(
-                        scope: captured.scope,
-                        deviceVid: captured.deviceVid,
-                        devicePid: captured.devicePid,
-                        deviceName: captured.deviceName,
-                        key: captured.key,
-                        modifiers: captured.modifiers,
-                        gesture: existing.gesture
-                    )
-                    let updatedBinding = MacroBinding(
-                        id: existing.id,
-                        name: existing.name,
-                        enabled: existing.enabled,
-                        trigger: updatedTrigger,
-                        action: existing.action
-                    )
-                    pendingRebind = (updatedBinding, updatedTrigger)
+                if let targetId {
+                    if let existing = next.bindings.first(where: { $0.id == targetId }) {
+                        let updatedTrigger = KeybindTrigger(
+                            scope: captured.scope,
+                            deviceVid: captured.deviceVid,
+                            devicePid: captured.devicePid,
+                            deviceName: captured.deviceName,
+                            key: captured.key,
+                            modifiers: captured.modifiers,
+                            gesture: existing.gesture
+                        )
+                        let updatedBinding = MacroBinding(
+                            id: existing.id,
+                            name: existing.name,
+                            enabled: existing.enabled,
+                            trigger: updatedTrigger,
+                            action: existing.action
+                        )
+                        pendingRebind = (updatedBinding, updatedTrigger)
+                    } else {
+                        ui.lastErrorMessage = "Binding was deleted while recording."
+                    }
                 } else {
                     ui.draftTrigger = captured
                     ui.lastFeedbackMessage = "Captured \(captured.displayLabel)"
@@ -1199,12 +1130,55 @@ public final class MacrosStudioStore {
         reprojectAndNotify()
 
         if let (updatedBinding, updatedTrigger) = pendingRebind {
-            _ = submitCommand(actionLabel: "upsert") { [backend] in
-                try await backend.upsertBinding(updatedBinding)
-            } onSuccess: { [self] _ in
-                ui.lastFeedbackMessage = "Bound \(updatedTrigger.displayLabel)"
+            if let inFlight = pendingCommand {
+                Task { @MainActor [weak self] in
+                    await inFlight.value
+                    guard let self else { return }
+                    _ = self.submitCommand(actionLabel: "upsert") { [backend = self.backend] in
+                        try await backend.upsertBinding(updatedBinding)
+                    } onSuccess: { [self] _ in
+                        self.ui.lastFeedbackMessage = "Bound \(updatedTrigger.displayLabel)"
+                    }
+                }
+            } else {
+                _ = submitCommand(actionLabel: "upsert") { [backend] in
+                    try await backend.upsertBinding(updatedBinding)
+                } onSuccess: { [self] _ in
+                    ui.lastFeedbackMessage = "Bound \(updatedTrigger.displayLabel)"
+                }
             }
         }
+    }
+
+    private func reconcilePermissionResultIfNeeded(_ result: MacrosPermissionActionResult) {
+        guard let status = result.status else { return }
+        let currentItem = snapshot.permissions.item(for: result.permission)
+        let alreadyMatches = currentItem?.status == status
+            && currentItem?.requiresRestart == result.requiresRestart
+            && currentItem?.watching == result.watching
+        guard !alreadyMatches else { return }
+
+        let axItem = snapshot.permissions.item(for: .accessibility)
+        let hidItem = snapshot.permissions.item(for: .inputMonitoring)
+        let autoItem = snapshot.permissions.item(for: .automation)
+
+        let axTrusted = (result.permission == .accessibility) ? (status == .granted) : (axItem?.status == .granted)
+        let hidStatus = (result.permission == .inputMonitoring) ? status : (hidItem?.status ?? .denied)
+        let autoStatus = (result.permission == .automation) ? status : (autoItem?.status ?? .notDetermined)
+        let hidRestart = (result.permission == .inputMonitoring) ? result.requiresRestart : (hidItem?.requiresRestart ?? false)
+
+        snapshot.permissions = MacroPermissionsSnapshot.make(
+            accessibilityTrusted: axTrusted,
+            inputMonitoringStatus: hidStatus,
+            automationStatus: autoStatus,
+            guiCapable: snapshot.permissions.guiCapable,
+            inputMonitoringRequired: hidItem?.required ?? true,
+            inputMonitoringRequiresRestart: hidRestart,
+            canPromptAccessibility: axItem?.canPrompt ?? true,
+            watchingAccessibility: (result.permission == .accessibility) ? result.watching : (axItem?.watching ?? false),
+            watchingInputMonitoring: (result.permission == .inputMonitoring) ? result.watching : (hidItem?.watching ?? false),
+            watchingAutomation: (result.permission == .automation) ? result.watching : (autoItem?.watching ?? false)
+        )
     }
 
     // MARK: - Private Helpers
@@ -1212,8 +1186,10 @@ public final class MacrosStudioStore {
     @discardableResult
     private func submitCommand<T>(
         actionLabel: String,
+        errorPrefix: String? = nil,
         operation: @escaping @MainActor () async throws -> T,
-        onSuccess: @escaping @MainActor (T) -> Void
+        onSuccess: @escaping @MainActor (T) -> Void,
+        onFailure: (@MainActor (Error) -> Void)? = nil
     ) -> Bool {
         guard pendingCommand == nil else {
             ui.lastErrorMessage = "Wait for the current macro action to finish."
@@ -1236,7 +1212,9 @@ public final class MacrosStudioStore {
                 reprojectAndNotify()
             } catch {
                 pendingCommand = nil
-                ui.lastErrorMessage = "Macro \(actionLabel) failed: \(error)"
+                let prefix = errorPrefix ?? "Macro \(actionLabel) failed"
+                ui.lastErrorMessage = "\(prefix): \(error)"
+                onFailure?(error)
                 reprojectAndNotify()
             }
         }
@@ -1278,7 +1256,8 @@ public final class MacrosStudioStore {
     private func buildMacroAction(
         kind: MacroDraftActionKind,
         target rawTarget: String,
-        shellCwd: String
+        shellCwd: String,
+        existingAction: MacroAction?
     ) -> MacroAction? {
         let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         switch kind {
@@ -1288,7 +1267,15 @@ public final class MacrosStudioStore {
                 ui.lastErrorMessage = "Use service.action (e.g. speak.dictation_toggle)."
                 return nil
             }
-            return .serviceCall(serviceId: parts[0], action: parts[1], arguments: [:])
+            let preservedArgs: [String: JSONValue]
+            if case .serviceCall(let oldService, let oldAction, let oldArgs) = existingAction,
+               oldService == parts[0], oldAction == parts[1]
+            {
+                preservedArgs = oldArgs
+            } else {
+                preservedArgs = [:]
+            }
+            return .serviceCall(serviceId: parts[0], action: parts[1], arguments: preservedArgs)
         case .keystroke:
             let parsed = MacrosStudioRenderState.parseKeystrokeSpec(trimmed)
             guard !parsed.key.isEmpty else {
@@ -1308,7 +1295,13 @@ public final class MacrosStudioStore {
                 ui.lastErrorMessage = "Enter text to paste or copy."
                 return nil
             }
-            return .clipboardText(text: trimmed, autoPaste: true)
+            let autoPaste: Bool
+            if case .clipboardText(_, let existingAutoPaste) = existingAction {
+                autoPaste = existingAutoPaste
+            } else {
+                autoPaste = true
+            }
+            return .clipboardText(text: trimmed, autoPaste: autoPaste)
         }
     }
 

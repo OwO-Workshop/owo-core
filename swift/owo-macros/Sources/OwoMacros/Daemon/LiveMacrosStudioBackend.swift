@@ -21,11 +21,7 @@ enum LiveMacrosStudioBackend {
             from: dispatcher,
             vault: vault,
             bridge: bridge,
-            previous: MacrosStudioDaemonSnapshot(
-                isSyncedToOwod: bridge.isSyncedToOwod,
-                appliedConfig: bridge.latestConfig,
-                vaultDisplayPath: MacrosStudioDaemonSnapshot.formatDisplayPath(vault.directoryURL.path)
-            )
+            previous: MacrosStudioDaemonSnapshot()
         )
 
         return MacrosStudioControlBackend(

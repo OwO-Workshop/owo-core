@@ -143,8 +143,7 @@ final class FakeMacrosStudioBackend: MacrosStudioBackend {
             status: .denied,
             actionTaken: "prompted",
             watching: true,
-            requiresRestart: false,
-            settingsUrl: permission.settingsURL
+            requiresRestart: false
         )
     }
 
@@ -267,7 +266,7 @@ final class MacrosStudioArchitectureTests: XCTestCase {
         XCTAssertNil(store.renderState.settingsTab.configSync.savedConfigRev)
 
         // Rejected connected config.set must return false, surface error, and keep authoritative 50 ms.
-        let rejected = await store.updateSetting(key: MacroLKGConfig.chordWindowKey, value: .int(120))
+        let rejected = await store.updateSetting(key: MacroLKGConfig.chordWindowKey, value: .int(120), expectedRev: 4)
         XCTAssertFalse(rejected)
         XCTAssertEqual(
             backend.settingCalls,
@@ -281,12 +280,13 @@ final class MacrosStudioArchitectureTests: XCTestCase {
         XCTAssertTrue(store.renderState.chrome.feedbackText.contains("stale expected_rev"))
         XCTAssertNotNil(store.renderState.settingsTab.configSync.pendingErrorText)
 
-        // Accepted connected config.set records savedConfigRev=5 without prematurely mutating appliedConfig.
+        // Default UI update (expectedRev: nil) must pass nil verbatim (never coercing stale appliedConfig.configRev).
         backend.settingHandler = { key, _, _ in
             MacrosSettingUpdateResult(savedConfigRev: 5, changedKeys: [key], appliedConfig: nil)
         }
         let accepted = await store.updateSetting(key: MacroLKGConfig.chordWindowKey, value: .int(120))
         XCTAssertTrue(accepted)
+        XCTAssertNil(backend.settingCalls.last?.expectedRev)
         XCTAssertEqual(store.renderState.chrome.feedbackTone, .none)
         XCTAssertNil(store.renderState.settingsTab.configSync.pendingErrorText)
         XCTAssertEqual(store.renderState.settingsTab.chordWindowMs, 50, "Must wait for daemon snapshot before showing applied value")
@@ -405,6 +405,117 @@ final class MacrosStudioArchitectureTests: XCTestCase {
         XCTAssertNil(store.renderState.macrosTab.editor.draftTrigger)
         XCTAssertEqual(store.renderState.macrosTab.editor.submitButtonTitle, "Add")
         XCTAssertFalse(store.renderState.macrosTab.editor.showsCancelButton)
+        XCTAssertEqual(store.renderState.chrome.feedbackText, "")
+    }
+
+    // MARK: - Review Catch Regressions (Capture Race, Deleted Target, Action Preservation, Fail-Closed Socket)
+
+    @MainActor
+    func testFastCaptureArrivingBeforeStartCaptureReturnsDoesNotDropKeyOrWedgeListening() async {
+        let b1 = MacroBinding(id: "b1", name: "Item", key: "a", gesture: .singleTap, action: .observeOnly(label: "x"))
+        var backendRef: MacrosStudioControlBackend?
+        let capturedKey = KeybindTrigger(scope: .global, key: "f19", modifiers: ["cmd"], gesture: .singleTap)
+        let backend = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(bindings: [b1], isSyncedToOwod: true),
+            controlCall: { call in
+                if call.action == "capture_start" {
+                    // Simulate keypress arriving over daemon bridge BEFORE capture_start resOk returns.
+                    backendRef?.pushCapture(MacrosStudioCaptureSnapshot(isActive: false, captured: capturedKey))
+                    return ["active": .bool(true)]
+                }
+                if call.action == "upsert",
+                   let decoded = try? decodeFromJSONObject(MacroBinding.self, from: call.arguments)
+                {
+                    backendRef?.pushBindings([decoded])
+                }
+                return ["ok": .bool(true)]
+            }
+        )
+        backendRef = backend
+        let store = MacrosStudioStore(backend: backend)
+
+        XCTAssertTrue(store.beginRecording(forBindingId: "b1"))
+        await store.waitForPendingCommand()
+        await Task.yield()
+        await store.waitForPendingCommand()
+
+        XCTAssertFalse(store.renderState.chrome.isDockRecordActive, "UI must not wedge in Listening state")
+        XCTAssertEqual(store.currentSnapshot.bindings.first?.key, "f19")
+    }
+
+    @MainActor
+    func testCaptureTargetDeletedMidRecordingDoesNotCorruptDraftAndEditPreservesActionDetails() async {
+        let svcBinding = MacroBinding(
+            id: "svc1",
+            name: "Buddy Care",
+            key: "f14",
+            gesture: .singleTap,
+            action: .serviceCall(serviceId: "buddy", action: "care", arguments: ["kind": .string("pet")])
+        )
+        let copyOnlyBinding = MacroBinding(
+            id: "clip1",
+            name: "Copy Only",
+            key: "f15",
+            gesture: .singleTap,
+            action: .clipboardText(text: "hello", autoPaste: false)
+        )
+        let backend = FakeMacrosStudioBackend(initialSnapshot: MacrosStudioDaemonSnapshot(
+            bindings: [svcBinding, copyOnlyBinding],
+            isSyncedToOwod: true
+        ))
+        let store = MacrosStudioStore(backend: backend)
+
+        // 1. Deleted recording target must surface an error and NOT write ui.draftTrigger.
+        store.beginRecording(forBindingId: "svc1")
+        await store.waitForPendingCommand()
+        backend.push { snap in
+            snap.bindings.removeAll(where: { $0.id == "svc1" })
+            snap.capture = MacrosStudioCaptureSnapshot(
+                isActive: false,
+                captured: KeybindTrigger(scope: .global, key: "f20", gesture: .singleTap)
+            )
+        }
+        XCTAssertNil(store.renderState.macrosTab.editor.draftTrigger)
+        XCTAssertEqual(store.renderState.chrome.feedbackTone, .error)
+
+        // 2. Editing a serviceCall preserves arguments; editing clipboardText preserves autoPaste == false.
+        backend.push { $0.bindings = [svcBinding, copyOnlyBinding] }
+        XCTAssertTrue(store.beginEditing(id: "svc1"))
+        store.updateDraftName("Buddy Pet")
+        _ = store.saveEditedBinding()
+        await store.waitForPendingCommand()
+        XCTAssertEqual(
+            backend.upsertedBindings.last?.action,
+            .serviceCall(serviceId: "buddy", action: "care", arguments: ["kind": .string("pet")])
+        )
+
+        XCTAssertTrue(store.beginEditing(id: "clip1"))
+        store.updateDraftTarget("world")
+        _ = store.saveEditedBinding()
+        await store.waitForPendingCommand()
+        XCTAssertEqual(
+            backend.upsertedBindings.last?.action,
+            .clipboardText(text: "world", autoPaste: false)
+        )
+    }
+
+    @MainActor
+    func testControlBackendFailsClosedWithoutExplicitSocketPathAndClearsStaleThemeAndErrorOnRevAdvance() async {
+        // Default control backend with nil socketPath and nil closures must never dial host live socket.
+        let unconfigured = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(isSyncedToOwod: true, appliedConfig: MacroLKGConfig(configRev: 2))
+        )
+        let store = MacrosStudioStore(backend: unconfigured)
+        let ok = await store.updateSetting(key: MacroLKGConfig.chordWindowKey, value: .int(90))
+        XCTAssertFalse(ok)
+        XCTAssertNotNil(store.renderState.settingsTab.configSync.pendingErrorText)
+
+        // Theme override + stale setting error must clear when authoritative configRev advances.
+        store.applyTheme(biome: "cyber-arcade")
+        XCTAssertEqual(store.renderState.chrome.theme.id, "cyber-arcade")
+        unconfigured.pushConfig(MacroLKGConfig(displayBiome: "slate-dark", configRev: 3))
+        XCTAssertEqual(store.renderState.chrome.theme.id, "slate-dark")
+        XCTAssertNil(store.renderState.settingsTab.configSync.pendingErrorText)
     }
 
     // MARK: - Pure Equatable Projection Coverage Across All 3 Tabs

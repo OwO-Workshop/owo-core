@@ -357,16 +357,8 @@ private final class MacrosWindowSession {
         _ = studioStore?.togglePaused()
     }
 
-    func applyPause(_ paused: Bool) {
-        studioBackend?.pushPause(paused)
-    }
-
-    func completeCapture(_ trigger: KeybindTrigger) {
-        studioBackend?.pushCapture(MacrosStudioCaptureSnapshot(isActive: false, captured: trigger))
-    }
-
-    func applyBindings(_ bindings: [MacroBinding]) {
-        studioBackend?.pushBindings(bindings)
+    func updateBackend(_ mutate: (inout MacrosStudioDaemonSnapshot) -> Void) {
+        studioBackend?.updateSnapshot(mutate)
     }
 
     func applyDevices(_ devices: [HidDeviceInfo]) {
@@ -375,22 +367,6 @@ private final class MacrosWindowSession {
             let hasUwU = devices.contains(where: \.isWootingUwU)
             statusItemController.apply(isPaused: false, isRecording: false, wootingConnected: hasUwU)
         }
-    }
-
-    func applyInputEvent(_ event: UnifiedInputEvent) {
-        studioBackend?.pushObservedInput(event)
-    }
-
-    func applyConfig(_ config: MacroLKGConfig) {
-        studioBackend?.pushConfig(config)
-    }
-
-    func applyConnection(_ synced: Bool) {
-        studioBackend?.pushConnection(isSynced: synced)
-    }
-
-    func applyPermissions(_ snapshot: MacroPermissionsSnapshot) {
-        studioBackend?.pushPermissions(snapshot)
     }
 
     func stopApp() {
@@ -473,40 +449,29 @@ private func runWindowMode(socketArg: String?) -> Int32 {
     // Hop all background daemon callbacks to MainActor via `Task { @MainActor in ... }`
     // (never `MainActor.assumeIsolated` from background threads).
     bridge.onPauseChanged = { paused in
-        Task { @MainActor in session.applyPause(paused) }
+        Task { @MainActor in session.updateBackend { $0.isPaused = paused } }
     }
     bridge.onCaptured = { trigger in
-        Task { @MainActor in session.completeCapture(trigger) }
+        Task { @MainActor in session.updateBackend { $0.capture = MacrosStudioCaptureSnapshot(isActive: false, captured: trigger) } }
     }
     bridge.onBindingsChanged = { bindings in
-        Task { @MainActor in
-            session.applyBindings(bindings)
-        }
+        Task { @MainActor in session.updateBackend { $0.bindings = bindings } }
     }
     bridge.onDevicesChanged = { devices in
-        Task { @MainActor in
-            session.applyDevices(devices)
-        }
+        Task { @MainActor in session.applyDevices(devices) }
     }
     bridge.onInputObserved = { event in
-        Task { @MainActor in
-            session.applyInputEvent(event)
-        }
+        let formatted = MacrosStudioDaemonSnapshot.formatObservedInput(event)
+        Task { @MainActor in session.updateBackend { $0.lastKeyEventText = formatted } }
     }
     bridge.onConfigUpdated = { config in
-        Task { @MainActor in
-            session.applyConfig(config)
-        }
+        Task { @MainActor in session.updateBackend { $0.appliedConfig = config } }
     }
     bridge.onConnectionChanged = { synced in
-        Task { @MainActor in
-            session.applyConnection(synced)
-        }
+        Task { @MainActor in session.updateBackend { $0.isSyncedToOwod = synced } }
     }
     bridge.onPermissionsUpdated = { snapshot in
-        Task { @MainActor in
-            session.applyPermissions(snapshot)
-        }
+        Task { @MainActor in session.updateBackend { $0.permissions = snapshot } }
     }
 
     // Capture NSWorkspace.shared.notificationCenter on @MainActor before spawning the background daemon thread.

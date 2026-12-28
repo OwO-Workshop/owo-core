@@ -406,10 +406,10 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         wait(for: [deniedExp], timeout: 2.0)
     }
 
-    // MARK: - 3. Studio ViewModel, WindowController & RPC panel_open/panel_close
+    // MARK: - 3. Studio Store, WindowController & RPC panel_open/panel_close
 
     @MainActor
-    func testStudioViewModelTabOrderPinCrudPauseAndPanelRpc() async throws {
+    func testStudioStoreTabOrderPinCrudPauseAndPanelRpc() async throws {
         let root = try makeTempDir(prefix: "owo-studio-vm")
         defer { try? FileManager.default.removeItem(at: root) }
 
