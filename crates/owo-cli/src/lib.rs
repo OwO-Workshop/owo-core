@@ -1,8 +1,10 @@
 //! Thin `owo` CLI library over `owod.sock` (zero `rusqlite` dependency).
 //!
 //! Modules:
-//! - [`rpc_client`]: thin `AF_UNIX` `owo-ctl` v2 wrapper (`service.discover`, `service.call`,
-//!   dynamic dispatch, and plugin opt-in config helpers).
+//! - [`rpc_client`]: single-connection `AF_UNIX` `owo-ctl` v2 transport ([`rpc_client::RpcClient`])
+//!   and unified [`rpc_client::ControlSession`] retry/reconnect/security-halt state machine.
+//! - [`control`]: shared CLI and MCP kernel operations (`discover`, `state`, `config`, `service`,
+//!   `log`) and unified dynamic `service.call` cold-start dispatch.
 //! - [`capture`]: capability-driven `owo capture <svc|all>` discovery & invocation.
 //! - [`mcp`]: sanitized stdio MCP server (`owo mcp`) with third-party plugin gating.
 //! - [`daemon_cmd`]: macOS LaunchAgent lifecycle (`owo daemon <install|start|stop|restart|status>`).
