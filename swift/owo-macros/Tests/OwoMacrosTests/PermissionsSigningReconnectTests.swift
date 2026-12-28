@@ -290,7 +290,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         }
     }
 
-    // MARK: - 1. Persistent Auto-Rearming DaemonInputLoop (Zero-Restart & 0% Idle CPU Once Armed)
+    // MARK: - 1. MacroPermissionRuntime auto-rearm with dumb DaemonInputLoop (Zero-Restart & 0% Idle CPU Once Armed)
 
     func testDaemonInputLoopStaysAliveWhenDeniedAutoRearmsOnNotificationsAndStopsTimerOnceArmed() {
         let hotkey = MutableMockHotkeySource(axTrusted: false)
