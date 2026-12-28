@@ -158,6 +158,21 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         Ok(())
     }
 
+    /// Publishes only `auth:fleet.health` after nested hub reads so a completed mutation
+    /// cannot rewrite unrelated snapshots such as `auth:host.local`.
+    fn publish_fleet_health_snapshot(&mut self) -> Result<(), AuthError> {
+        let params = self.service.build_fleet_health_publication()?;
+        let map = to_json_map(&params)?;
+        let env = Envelope::Notify {
+            method: "state.publish".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: map,
+        };
+        write_frame(&mut self.stream, &env, self.max_frame_bytes)?;
+        Ok(())
+    }
+
     /// Consumes the live session and returns the owned [`AuthService`] (preserving the open
     /// `authd.db` handle across hub reconnects).
     #[must_use]
@@ -695,7 +710,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                     if updated {
                         let _ = self.publish_state_snapshots();
                         self.refresh_fleet_health_inputs();
-                        let _ = self.publish_state_snapshots();
+                        let _ = self.publish_fleet_health_snapshot();
                     }
                 }
             }
@@ -806,13 +821,15 @@ impl<K: KeychainBackend> AuthDaemon<K> {
 
                 // Publish cached snapshots before the reply so observers see consistent state.
                 // Nested service.health/state.get RPCs run after the reply so they cannot delay it.
+                // The follow-up publish writes only fleet.health; rewriting host.local after the
+                // reply would make a later read-only call look like a StateTable mutation.
                 if should_publish {
                     let _ = self.publish_state_snapshots();
                 }
                 write_frame(&mut self.stream, &reply, self.max_frame_bytes)?;
                 if should_publish {
                     self.refresh_fleet_health_inputs();
-                    let _ = self.publish_state_snapshots();
+                    let _ = self.publish_fleet_health_snapshot();
                 }
                 if let Some(ref switch_res) = ptyd_handoff_payload {
                     self.dispatch_ptyd_auth_handoff(switch_res);

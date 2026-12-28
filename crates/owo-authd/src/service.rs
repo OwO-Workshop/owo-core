@@ -2333,7 +2333,7 @@ impl<K: KeychainBackend> AuthService<K> {
         }
     }
 
-    fn build_fleet_health_publication(&self) -> Result<StatePublishParams, AuthError> {
+    pub(crate) fn build_fleet_health_publication(&self) -> Result<StatePublishParams, AuthError> {
         let rows = self
             .store
             .list_host_permissions(RESERVED_HOST_LOCAL, None)?;

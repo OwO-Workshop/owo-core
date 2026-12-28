@@ -5084,3 +5084,72 @@ fn issue_586_print_alias_camera_copy_and_fleet_health_projection(
     );
     Ok(())
 }
+
+#[test]
+fn issue_586_resolve_ref_keeps_host_local_stable() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let db_path = tmp.path().join("authd").join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let auth_thread = thread::spawn(move || daemon.run_until(&stop_bg));
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-586-resolve", None)?;
+    let api_secret = synthetic_api_fixture("ResolveStable");
+
+    // Repeat the login/observe/resolve_ref sequence so a delayed post-reply rewrite of
+    // auth:host.local cannot hide behind a single lucky snapshot.
+    for profile in ["work", "work-2", "work-3"] {
+        let _ = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": "auth",
+                "action": "login",
+                "arguments": {
+                    "host_id": "local",
+                    "provider": "anthropic",
+                    "profile": profile,
+                    "credential": api_secret,
+                    "set_active": false,
+                }
+            }))?,
+        )?;
+        let host_before = cli.call(
+            "state.get",
+            to_map(json!({ "service_id": AUTH_SERVICE_ID, "key": "host.local" }))?,
+        )?;
+        // resolve_ref is read-only and is handled only after the login follow-up finishes.
+        let _ = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": "auth",
+                "action": "resolve_ref",
+                "arguments": {
+                    "host_id": "local",
+                    "provider": "anthropic",
+                    "profile": profile
+                }
+            }))?,
+        )?;
+        let host_after = cli.call(
+            "state.get",
+            to_map(json!({ "service_id": AUTH_SERVICE_ID, "key": "host.local" }))?,
+        )?;
+        assert_eq!(
+            host_before, host_after,
+            "read-only auth.resolve_ref must not rewrite auth:host.local after login {profile}"
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    auth_thread.join().map_err(|_| "authd thread panicked")??;
+    server.stop();
+    Ok(())
+}
+
