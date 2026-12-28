@@ -255,6 +255,22 @@ impl HwDisplayClient {
         }
     }
 
+    /// Updates the process identity stamped on later `hw.lease_acquire` calls.
+    pub fn set_owner(&mut self, owner_pid: i32, pidversion: i32) {
+        self.owner_pid = owner_pid.max(1);
+        self.pidversion = pidversion;
+    }
+
+    /// Updates the lease tier requested by later acquire calls.
+    pub fn set_tier(&mut self, tier: u8) {
+        self.default_tier = tier;
+    }
+
+    /// Drops an in-flight acquire without treating it as a broker error.
+    pub fn abandon_inflight_acquire(&mut self) {
+        self.inflight_acquire = None;
+    }
+
     /// Current gate.
     #[must_use]
     pub const fn gate(&self) -> &DisplayGateState {
@@ -268,7 +284,10 @@ impl HwDisplayClient {
     }
 
     /// Applies a `hw.display_active` payload. Inactive clears lease tracking with zero RPCs.
-    pub fn apply_display_payload(&mut self, payload: &Map<String, Value>) -> Option<HwDisplayIntent> {
+    pub fn apply_display_payload(
+        &mut self,
+        payload: &Map<String, Value>,
+    ) -> Option<HwDisplayIntent> {
         self.gate = DisplayGateState::from_payload(payload);
         if self.gate.broker_restarted {
             self.clear_lease();
@@ -290,10 +309,13 @@ impl HwDisplayClient {
         if now_ms < self.retry_after_ms {
             return None;
         }
-        if let Some((_, sent_ms)) = self.inflight_acquire
-            && now_ms.saturating_sub(sent_ms) < HW_LEASE_INFLIGHT_TIMEOUT_MS
-        {
-            return None;
+        if let Some((inflight_tier, sent_ms)) = self.inflight_acquire {
+            if inflight_tier == self.default_tier
+                && now_ms.saturating_sub(sent_ms) < HW_LEASE_INFLIGHT_TIMEOUT_MS
+            {
+                return None;
+            }
+            self.inflight_acquire = None;
         }
         if self.lease_id.is_some() && self.lease_tier == Some(self.default_tier) {
             let acquired = self.lease_acquired_ms.unwrap_or(0);
@@ -394,12 +416,17 @@ impl HwDisplayClient {
         if self
             .last_draw
             .as_ref()
-            .is_some_and(|(prev_lease, prev_cmds)| prev_lease == &lease_id && prev_cmds == &commands)
+            .is_some_and(|(prev_lease, prev_cmds)| {
+                prev_lease == &lease_id && prev_cmds == &commands
+            })
         {
             return None;
         }
         self.last_draw = Some((lease_id.clone(), commands.clone()));
-        Some(HwDisplayIntent::Draw(DrawRequestParams { lease_id, commands }))
+        Some(HwDisplayIntent::Draw(DrawRequestParams {
+            lease_id,
+            commands,
+        }))
     }
 
     fn clear_lease(&mut self) {
@@ -427,7 +454,10 @@ mod tests {
     use serde_json::json;
 
     fn object(value: Value) -> Result<Map<String, Value>, &'static str> {
-        value.as_object().cloned().ok_or("payload must be an object")
+        value
+            .as_object()
+            .cloned()
+            .ok_or("payload must be an object")
     }
 
     fn active_payload() -> Result<Map<String, Value>, &'static str> {
@@ -450,7 +480,10 @@ mod tests {
         }))?;
         let gate = DisplayGateState::from_payload(&disconnected);
         assert!(gate.active, "Stats parks on broker active, not USB");
-        assert!(!gate.habitat_active(), "Buddy stays dark without the terminal");
+        assert!(
+            !gate.habitat_active(),
+            "Buddy stays dark without the terminal"
+        );
         assert!(gate.raw_active);
         assert!(gate.audio_muted);
 
@@ -459,7 +492,10 @@ mod tests {
             "terminal_connected": true
         }))?;
         let gate = DisplayGateState::from_payload(&virtual_parked);
-        assert!(!gate.active, "Stats stays parked while the virtual terminal is up");
+        assert!(
+            !gate.active,
+            "Stats stays parked while the virtual terminal is up"
+        );
         assert!(gate.habitat_active(), "Buddy wakes on terminal_connected");
 
         let restart = object(json!({
@@ -559,5 +595,39 @@ mod tests {
         let digest = compute_hw_asset_blake3(1, 1, &[0x0201]);
         assert_eq!(digest.len(), 64);
         assert_eq!(digest, compute_hw_asset_blake3(1, 1, &[0x0201]));
+    }
+
+    #[test]
+    fn set_owner_and_tier_stamp_later_acquire() -> Result<(), &'static str> {
+        let mut client = HwDisplayClient::new(
+            "buddy",
+            1,
+            1,
+            1,
+            DEFAULT_HW_LEASE_TTL_MS,
+            AudioPolicy::Allow,
+        );
+        client.apply_display_payload(&active_payload()?);
+        client.set_owner(42, 7);
+        client.set_tier(2);
+        let HwDisplayIntent::LeaseAcquire(params) =
+            client.plan_lease_acquire(0).ok_or("expected acquire")?
+        else {
+            return Err("expected acquire");
+        };
+        assert_eq!(params.owner_pid, 42);
+        assert_eq!(params.pidversion, 7);
+        assert_eq!(params.tier, 2);
+        client.abandon_inflight_acquire();
+        assert!(client.plan_lease_acquire(0).is_some());
+        client.set_tier(1);
+        let HwDisplayIntent::LeaseAcquire(switched) = client
+            .plan_lease_acquire(0)
+            .ok_or("tier switch must replace the in-flight acquire")?
+        else {
+            return Err("expected acquire");
+        };
+        assert_eq!(switched.tier, 1);
+        Ok(())
     }
 }
