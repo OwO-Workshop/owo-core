@@ -26,9 +26,10 @@ use owo_hw_broker::{
     TerminalTransport, TonePacket, ToneRequestParams, VirtualPadTransport,
     VirtualTerminalTransport, BURN_IN_OFFSETS, DEFAULT_PSRAM_BUDGET_BYTES, DISPLAY_HEIGHT,
     DISPLAY_WIDTH, EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS,
-    OP_AUDIO_SET_MUTE, OP_AUDIO_STOP, OP_TONE, PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS,
-    RAW_HID_REPORT_LEN, RAW_HID_USAGE_PAGE, STATE_KEY_DISPLAY_ACTIVE, USB_SETTLE_DELAY_MS,
-    USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
+    MAX_SETTLE_QUEUE_PACKETS, OP_ASSET_BEGIN, OP_ASSET_CHUNK, OP_ASSET_COMMIT, OP_AUDIO_PLAY_CUE,
+    OP_AUDIO_PLAY_TONE, OP_AUDIO_SET_MUTE, OP_AUDIO_SET_VOLUME, OP_AUDIO_STOP, OP_TONE,
+    PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS, RAW_HID_REPORT_LEN, RAW_HID_USAGE_PAGE,
+    STATE_KEY_DISPLAY_ACTIVE, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
@@ -3011,16 +3012,33 @@ fn canonical_wire_spec_matches_rust_constants_and_golden_vectors() -> TestResult
     assert_eq!(spec["draw_wire_version"], 1);
     assert_eq!(spec["max_cobs_packet_bytes"], MAX_COBS_PACKET_BYTES);
     assert_eq!(spec["usb_settle_delay_ms"], USB_SETTLE_DELAY_MS);
+    assert_eq!(spec["max_settle_queue_packets"], MAX_SETTLE_QUEUE_PACKETS);
     assert_eq!(spec["display_width"], DISPLAY_WIDTH);
     assert_eq!(spec["display_height"], DISPLAY_HEIGHT);
     assert_eq!(spec["pad"]["usb_vid"], USB_VID_OWO_PAD);
     assert_eq!(spec["terminal"]["usb_vid"], USB_VID_OWO_TERMINAL);
     assert_eq!(spec["terminal"]["opcodes"]["tone"], OP_TONE);
+    assert_eq!(spec["terminal"]["hw_tone_opcode"], OP_TONE);
+    assert_eq!(
+        spec["terminal"]["opcodes"]["audio_play_tone"],
+        OP_AUDIO_PLAY_TONE
+    );
+    assert_eq!(
+        spec["terminal"]["opcodes"]["audio_play_cue"],
+        OP_AUDIO_PLAY_CUE
+    );
     assert_eq!(
         spec["terminal"]["opcodes"]["audio_set_mute"],
         OP_AUDIO_SET_MUTE
     );
     assert_eq!(spec["terminal"]["opcodes"]["audio_stop"], OP_AUDIO_STOP);
+    assert_eq!(
+        spec["terminal"]["opcodes"]["audio_set_volume"],
+        OP_AUDIO_SET_VOLUME
+    );
+    assert_eq!(spec["terminal"]["opcodes"]["asset_begin"], OP_ASSET_BEGIN);
+    assert_eq!(spec["terminal"]["opcodes"]["asset_chunk"], OP_ASSET_CHUNK);
+    assert_eq!(spec["terminal"]["opcodes"]["asset_commit"], OP_ASSET_COMMIT);
     assert_eq!(spec["pad"]["raw_hid_usage_page"], RAW_HID_USAGE_PAGE);
     let offsets = spec["burn_in_offsets"]
         .as_array()
@@ -3063,6 +3081,14 @@ fn canonical_wire_spec_matches_rust_constants_and_golden_vectors() -> TestResult
             golden["vectors"]["audio_set_mute_tier3"]["cobs_hex"]
                 .as_str()
                 .ok_or("mute")?
+        )?
+    );
+    assert_eq!(
+        encode_audio_set_mute_cobs(false, true)?,
+        hex_to_bytes(
+            golden["vectors"]["audio_set_unmute_tier3"]["cobs_hex"]
+                .as_str()
+                .ok_or("unmute")?
         )?
     );
     assert_eq!(
@@ -3249,6 +3275,33 @@ fn inject_advance_after_settle_resyncs_psram_before_deferred_blit() -> TestResul
         "inject AdvanceMs must resync PSRAM before flushing deferred blit packets"
     );
     assert_eq!(snap.sample_pixel, Some(red));
+    Ok(())
+}
+
+#[test]
+fn drop_pending_asset_packets_removes_truncated_settle_uploads() -> TestResult {
+    let mut terminal =
+        TerminalActor::new(Box::new(VirtualTerminalTransport::new("drop-pending")), 0);
+    let pixels = vec![0xF800u16; 4];
+    let digest = compute_asset_blake3(2, 2, &pixels);
+    let asset_packets = encode_asset_upload_packets(&digest, 2, 2, &pixels)?;
+    let draw_packets =
+        encode_draw_batch_cobs(&[DrawCmd::Clear { color_rgb565: 0 }, DrawCmd::Present])?;
+    let _ = terminal.submit_encoded_packets(asset_packets.clone(), 0)?;
+    let _ = terminal.submit_encoded_packets(draw_packets.clone(), 0)?;
+    assert!(terminal.has_pending_settle_packets());
+    let dropped = terminal.drop_pending_asset_packets();
+    assert_eq!(
+        dropped,
+        asset_packets.len(),
+        "settle-queue OP_ASSET_* packets must be dropped before deferred draws flush"
+    );
+    assert!(
+        terminal.has_pending_settle_packets(),
+        "deferred draw packets must remain after dropping asset packets"
+    );
+    let flushed = terminal.flush_settled(300)?;
+    assert_eq!(flushed, draw_packets.len());
     Ok(())
 }
 
