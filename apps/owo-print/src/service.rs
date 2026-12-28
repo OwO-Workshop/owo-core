@@ -724,7 +724,9 @@ impl PrintService {
             None => Vec::new(),
             Some(dir) => match scan_preset_json_files(dir) {
                 Ok(files) => files.into_iter().map(|f| f.rel_path).collect(),
-                Err(PlateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Err(PlateError::Io { path, source })
+                    if path == dir && source.kind() == io::ErrorKind::NotFound =>
+                {
                     Vec::new()
                 }
                 Err(err) => return Err(ServiceError::Failed(err.to_string())),
