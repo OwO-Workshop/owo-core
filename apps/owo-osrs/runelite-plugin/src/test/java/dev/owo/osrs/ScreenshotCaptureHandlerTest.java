@@ -167,4 +167,70 @@ final class ScreenshotCaptureHandlerTest {
             sched.shutdownNow();
         }
     }
+
+    @Test
+    void stagedInJailCaptureSucceedsWhileDirectExternalOutPathIsRejected(@TempDir Path tempDir) throws Exception {
+        Path capturesRoot = tempDir.resolve("global/captures");
+        Files.createDirectories(capturesRoot);
+        Path externalDir = tempDir.resolve("approved-external");
+        Files.createDirectories(externalDir);
+
+        Path stagedFile = capturesRoot.resolve("osrs-stage-1700000000000-1234-1.png");
+        Files.createFile(stagedFile, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Path directExternal = externalDir.resolve("shot.png");
+
+        BufferedImage frame = new BufferedImage(32, 24, BufferedImage.TYPE_INT_RGB);
+        ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
+        try {
+            // 1. Direct out-of-jail path is strictly rejected by Java with "out_path escapes captures root".
+            CompletableFuture<JsonObject> rejectedReply = new CompletableFuture<>();
+            ScreenshotCaptureHandler rejectHandler = new ScreenshotCaptureHandler(
+                capturesRoot,
+                cb -> {
+                    throw new AssertionError("DrawManager must not run for out-of-jail path");
+                },
+                rejectedReply::complete,
+                sched,
+                3_000L
+            );
+            try {
+                rejectHandler.handleScreenshotCommand("req-ext-direct", directExternal.toString());
+                JsonObject reply = rejectedReply.get(2, TimeUnit.SECONDS);
+                assertFalse(reply.get("ok").getAsBoolean());
+                assertTrue(
+                    reply.get("error").getAsString().contains("out_path escapes captures root"),
+                    "expected jail rejection error, got: " + reply
+                );
+                assertFalse(Files.exists(directExternal));
+            } finally {
+                rejectHandler.shutdown();
+            }
+
+            // 2. Rust-staged path strictly inside global/captures/ succeeds with 0600 PNG + SHA-256.
+            CompletableFuture<JsonObject> okReply = new CompletableFuture<>();
+            ScreenshotCaptureHandler okHandler = new ScreenshotCaptureHandler(
+                capturesRoot,
+                cb -> cb.accept(frame),
+                okReply::complete,
+                sched,
+                3_000L
+            );
+            try {
+                okHandler.handleScreenshotCommand("req-staged", stagedFile.toString());
+                JsonObject reply = okReply.get(5, TimeUnit.SECONDS);
+                assertTrue(reply.get("ok").getAsBoolean(), "expected ok staged capture, got: " + reply);
+                assertEquals(stagedFile.toString(), reply.get("out_path").getAsString());
+                byte[] diskBytes = Files.readAllBytes(stagedFile);
+                assertEquals(ScreenshotCaptureHandler.sha256Hex(diskBytes), reply.get("sha256").getAsString());
+                assertEquals(
+                    PosixFilePermissions.fromString("rw-------"),
+                    Files.getPosixFilePermissions(stagedFile)
+                );
+            } finally {
+                okHandler.shutdown();
+            }
+        } finally {
+            sched.shutdownNow();
+        }
+    }
 }

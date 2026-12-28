@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use owo_osrsd::capture::{MAX_PNG_BYTES, PNG_MAGIC};
+use owo_osrsd::capture::{MAX_PNG_BYTES, PNG_MAGIC, synthetic_png};
 use owo_osrsd::daemon::{ReconnectConfig, connect_and_run_with_shutdown};
 use owo_osrsd::launcher::{BRIDGE_PLUGIN_JAR_NAME, LauncherConfig};
 use owo_osrsd::service::{OSRS_TOOL_NAMES, OsrsService};
@@ -575,33 +575,87 @@ where
     Err(format!("timed out waiting for osrs.session predicate; last={last}").into())
 }
 
-fn synthetic_valid_png(width: u32, height: u32) -> Vec<u8> {
-    fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-        let len = u32::try_from(data.len()).unwrap_or(0);
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(chunk_type);
-        out.extend_from_slice(data);
-        let mut crc_in = Vec::with_capacity(4 + data.len());
-        crc_in.extend_from_slice(chunk_type);
-        crc_in.extend_from_slice(data);
-        let crc = owo_ctl::crc32(&crc_in);
-        out.extend_from_slice(&crc.to_be_bytes());
+/// Mirrors Java `ScreenshotCaptureHandler.validateOutPath` so `FakeBridgeClient` enforces the
+/// exact `<OWO_HOME>/global/captures/` jail contract in integration & Tier 5 tests.
+fn validate_fake_bridge_jailed_out_path(raw_out_path: &str, captures_root: &Path) -> Result<PathBuf, String> {
+    if raw_out_path.trim().is_empty() {
+        return Err("out_path is required".to_owned());
     }
-
-    let mut out = Vec::new();
-    out.extend_from_slice(&PNG_MAGIC);
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    push_chunk(&mut out, b"IHDR", &ihdr);
-    push_chunk(
-        &mut out,
-        b"IDAT",
-        &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
-    );
-    push_chunk(&mut out, b"IEND", &[]);
-    out
+    if raw_out_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("out_path must not contain control characters".to_owned());
+    }
+    let raw_path = Path::new(raw_out_path);
+    if !raw_path.is_absolute() {
+        return Err(format!("out_path must be absolute: {raw_out_path}"));
+    }
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "out_path must not contain '..' traversal: {raw_out_path}"
+        ));
+    }
+    let file_name = raw_path
+        .file_name()
+        .ok_or_else(|| format!("out_path missing filename: {raw_out_path}"))?;
+    if !file_name
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".png")
+    {
+        return Err(format!("out_path must end with .png: {raw_out_path}"));
+    }
+    let root_meta = fs::symlink_metadata(captures_root)
+        .map_err(|err| format!("captures root unavailable: {err}"))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!(
+            "captures root must be a regular non-symlink directory: {}",
+            captures_root.display()
+        ));
+    }
+    let real_root = fs::canonicalize(captures_root)
+        .map_err(|err| format!("failed canonicalizing captures root: {err}"))?;
+    let parent = raw_path
+        .parent()
+        .ok_or_else(|| format!("out_path missing parent: {raw_out_path}"))?;
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|err| format!("out_path parent unavailable: {err}"))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(format!(
+            "out_path parent must be an existing non-symlink directory: {raw_out_path}"
+        ));
+    }
+    let real_parent = fs::canonicalize(parent)
+        .map_err(|err| format!("failed canonicalizing out_path parent: {err}"))?;
+    if !real_parent.starts_with(&real_root) {
+        return Err(format!(
+            "out_path escapes captures root '{}': {raw_out_path}",
+            real_root.display()
+        ));
+    }
+    let mut cursor = Some(parent);
+    while let Some(dir) = cursor {
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("out_path traverses symlink directory: {}", dir.display()));
+        }
+        if dir == captures_root
+            || fs::canonicalize(dir).is_ok_and(|canon| canon == real_root)
+        {
+            break;
+        }
+        cursor = dir.parent();
+    }
+    if let Ok(target_meta) = fs::symlink_metadata(raw_path)
+        && (target_meta.file_type().is_symlink() || !target_meta.is_file())
+    {
+        return Err(format!(
+            "out_path target must be a regular non-symlink file: {raw_out_path}"
+        ));
+    }
+    Ok(real_parent.join(file_name))
 }
 
 fn write_sync_u32_json(writer: &mut impl Write, val: &Value) -> TestResult {
@@ -745,6 +799,7 @@ impl FakeBridgeClient {
                 }
             });
 
+            let captures_root = root.join("global/captures");
             let reader_thread = thread::spawn(move || {
                 let mut next_id: u64 = 7;
                 while let Ok(Some(frame)) = read_sync_u32_json(&mut stdout) {
@@ -773,8 +828,32 @@ impl FakeBridgeClient {
                         let Some(out_path) = payload.get("out_path").and_then(Value::as_str) else {
                             continue;
                         };
+                        let id = next_id;
+                        next_id += 2;
+                        let validated_target =
+                            match validate_fake_bridge_jailed_out_path(out_path, &captures_root) {
+                                Ok(path) => path,
+                                Err(err) => {
+                                    let _ = tx_req.send(json!({
+                                        "type": "req",
+                                        "id": id,
+                                        "method": "service.call",
+                                        "params": {
+                                            "service_id": "osrs",
+                                            "action": "bridge_screenshot_ready",
+                                            "arguments": {
+                                                "request_id": request_id,
+                                                "ok": false,
+                                                "out_path": out_path,
+                                                "error": err
+                                            }
+                                        }
+                                    }));
+                                    continue;
+                                }
+                            };
                         let bytes = match mode {
-                            FakeBridgeScreenshotMode::Valid(w, h) => synthetic_valid_png(w, h),
+                            FakeBridgeScreenshotMode::Valid(w, h) => synthetic_png(w, h),
                             FakeBridgeScreenshotMode::Corrupt => b"corrupted-not-a-png".to_vec(),
                             FakeBridgeScreenshotMode::Oversized => {
                                 let mut big = vec![0u8; MAX_PNG_BYTES + 64];
@@ -782,9 +861,9 @@ impl FakeBridgeClient {
                                 big
                             }
                         };
-                        let _ = fs::write(out_path, &bytes);
-                        let id = next_id;
-                        next_id += 2;
+                        let sha256 = owo_ctl::sha256_hex(&bytes);
+                        let _ = fs::write(&validated_target, &bytes);
+                        let _ = fs::set_permissions(&validated_target, Permissions::from_mode(0o600));
                         let _ = tx_req.send(json!({
                             "type": "req",
                             "id": id,
@@ -795,7 +874,8 @@ impl FakeBridgeClient {
                                 "arguments": {
                                     "request_id": request_id,
                                     "ok": true,
-                                    "out_path": out_path
+                                    "out_path": out_path,
+                                    "sha256": sha256
                                 }
                             }
                         }));
@@ -1149,7 +1229,7 @@ async fn tier5_control_parity_cli_mcp_bridge_stdio_capture_and_lifecycle() -> Te
     })
     .await?;
 
-    // 6. Zero-TCC `owo capture osrs` & `owo capture all`.
+    // 6. Zero-TCC `owo capture osrs` (default + external `--out`) & `owo capture all`.
     let cap_osrs = run_owo_cli_json(&bins, &owo_home, &["capture", "osrs"]).await?;
     assert_eq!(cap_osrs["ok"], json!(true));
     let cap0 = &cap_osrs["captures"][0]["capture"];
@@ -1159,6 +1239,36 @@ async fn tier5_control_parity_cli_mcp_bridge_stdio_capture_and_lifecycle() -> Te
     let png_path = cap0["png_path"].as_str().ok_or("missing png_path")?;
     let png_meta = fs::symlink_metadata(png_path)?;
     assert_eq!(png_meta.permissions().mode() & 0o777, 0o600);
+
+    // External `--out` outside `<OWO_HOME>/global/captures/` succeeds against jailed bridge,
+    // atomically promoting a `0600` PNG with zero leftover staging files.
+    let approved_ext_dir = owo_home.root().join("approved-exports");
+    fs::create_dir_all(&approved_ext_dir)?;
+    fs::set_permissions(&approved_ext_dir, Permissions::from_mode(0o700))?;
+    let captures_dir = owo_home.root().join("global/captures");
+    let before_ext_count = fs::read_dir(&captures_dir)?.count();
+
+    let cli_ext_out = approved_ext_dir.join("cli-shot.png");
+    let cli_ext_arg = cli_ext_out.to_string_lossy().into_owned();
+    let cap_ext_cli =
+        run_owo_cli_json(&bins, &owo_home, &["capture", "osrs", "--out", &cli_ext_arg]).await?;
+    assert_eq!(cap_ext_cli["ok"], json!(true));
+    let cli_ext_cap = &cap_ext_cli["captures"][0]["capture"];
+    assert_eq!(cli_ext_cap["png_path"], json!(cli_ext_arg));
+    assert_eq!(cli_ext_cap["width"], json!(765));
+    assert_eq!(cli_ext_cap["height"], json!(503));
+    assert_eq!(cli_ext_cap["display_mode"], json!("docked"));
+    let expected_sha = owo_ctl::sha256_hex(&synthetic_png(765, 503));
+    assert_eq!(cli_ext_cap["sha256"], json!(expected_sha));
+    assert_eq!(
+        fs::symlink_metadata(&cli_ext_out)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_dir(&captures_dir)?.count(),
+        before_ext_count,
+        "external CLI --out capture must leave zero staging files in global/captures/"
+    );
 
     let cap_all = run_owo_cli_json(&bins, &owo_home, &["capture", "all"]).await?;
     assert_eq!(cap_all["ok"], json!(true));
@@ -1191,10 +1301,44 @@ async fn tier5_control_parity_cli_mcp_bridge_stdio_capture_and_lifecycle() -> Te
     assert_eq!(mcp_status["bridge_connected"], json!(true));
     assert_eq!(mcp_status["world"], json!(301));
 
+    let mcp_ext_out = approved_ext_dir.join("mcp-shot.png");
+    let mcp_ext_arg = mcp_ext_out.to_string_lossy().into_owned();
+    let before_mcp_count = fs::read_dir(&captures_dir)?.count();
+    let mcp_cap = extract_mcp_tool_payload(
+        &mcp.call_tool("owo_osrs_capture", json!({ "out_path": mcp_ext_arg }))
+            .await?,
+    )?;
+    assert_eq!(mcp_cap["png_path"], json!(mcp_ext_arg));
+    assert_eq!(mcp_cap["width"], cli_ext_cap["width"]);
+    assert_eq!(mcp_cap["height"], cli_ext_cap["height"]);
+    assert_eq!(mcp_cap["display_mode"], cli_ext_cap["display_mode"]);
+    assert_eq!(mcp_cap["sha256"], cli_ext_cap["sha256"]);
+    assert_eq!(
+        fs::symlink_metadata(&mcp_ext_out)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_dir(&captures_dir)?.count(),
+        before_mcp_count,
+        "external MCP --out capture must leave zero staging files in global/captures/"
+    );
+
     let mcp_shot =
         extract_mcp_tool_payload(&mcp.call_tool("owo_osrs_screenshot", json!({})).await?)?;
     assert_eq!(mcp_shot["width"], json!(765));
     assert_eq!(mcp_shot["height"], json!(503));
+
+    // Denial invariance: unsafe external --out (traversal / symlink) rejected identically on CLI & MCP.
+    let bad_traversal = format!("{}/../escape.png", approved_ext_dir.display());
+    let cli_bad = run_owo_cli(&bins, &owo_home, &["capture", "osrs", "--out", &bad_traversal]).await?;
+    assert!(!cli_bad.status.success(), "CLI must reject traversal out_path");
+    let mcp_bad = mcp
+        .call_tool("owo_osrs_capture", json!({ "out_path": bad_traversal }))
+        .await?;
+    assert!(
+        extract_mcp_tool_payload(&mcp_bad).is_err(),
+        "MCP must reject traversal out_path"
+    );
 
     // Close via MCP and verify fake bridge observed `osrs.cmd.close` over `--bridge-stdio`.
     let mcp_close = extract_mcp_tool_payload(&mcp.call_tool("owo_osrs_close", json!({})).await?)?;
@@ -1437,6 +1581,64 @@ async fn tier5_offline_fail_closed_and_duplicate_conflict_clean_exit() -> TestRe
     let _ = tx1.send(true);
     d1.await??;
     let _ = owod.stop_gracefully().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_captures_dir_fails_on_symlink_ancestor_and_world_writable_dir() -> TestResult {
+    // 1. World-writable `<OWO_HOME>/global/captures` (0777) -> captures_dir FAIL.
+    let ww_home = TempOwoHome::new("docww")?;
+    let ww_captures = ww_home.root().join("global/captures");
+    fs::set_permissions(&ww_captures, Permissions::from_mode(0o777))?;
+
+    let mut ww_cmd = Command::new(env!("CARGO_BIN_EXE_owo-osrsd"));
+    ww_cmd
+        .args(["--doctor", "--socket"])
+        .arg(ww_home.sock())
+        .arg("--json")
+        .env("HOME", ww_home.root())
+        .env("OWO_HOME", ww_home.root())
+        .env_remove("OWO_CTL_SOCK");
+    let ww_out = run_command_with_timeout(ww_cmd, &ww_home, "doctor-ww", CLI_CMD_TIMEOUT).await?;
+    assert!(!ww_out.status.success());
+    let ww_json: Value = serde_json::from_slice(&ww_out.stdout)?;
+    let ww_check = ww_json["checks"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|c| c["id"] == json!("captures_dir")))
+        .ok_or("missing captures_dir check in doctor output")?;
+    assert_eq!(
+        ww_check["status"],
+        json!("fail"),
+        "world-writable captures dir must report fail, got: {ww_check}"
+    );
+
+    // 2. Symlink `<OWO_HOME>/global` ancestor -> captures_dir FAIL.
+    let sym_home = TempOwoHome::new("docsym")?;
+    let real_global = sym_home.root().join("real-global");
+    fs::create_dir_all(real_global.join("captures"))?;
+    fs::remove_dir_all(sym_home.root().join("global"))?;
+    symlink(&real_global, sym_home.root().join("global"))?;
+
+    let mut sym_cmd = Command::new(env!("CARGO_BIN_EXE_owo-osrsd"));
+    sym_cmd
+        .args(["--doctor", "--socket"])
+        .arg(sym_home.sock())
+        .arg("--json")
+        .env("HOME", sym_home.root())
+        .env("OWO_HOME", sym_home.root())
+        .env_remove("OWO_CTL_SOCK");
+    let sym_out = run_command_with_timeout(sym_cmd, &sym_home, "doctor-sym", CLI_CMD_TIMEOUT).await?;
+    assert!(!sym_out.status.success());
+    let sym_json: Value = serde_json::from_slice(&sym_out.stdout)?;
+    let sym_check = sym_json["checks"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|c| c["id"] == json!("captures_dir")))
+        .ok_or("missing captures_dir check in doctor output")?;
+    assert_eq!(
+        sym_check["status"],
+        json!("fail"),
+        "symlink global ancestor must report fail, got: {sym_check}"
+    );
     Ok(())
 }
 

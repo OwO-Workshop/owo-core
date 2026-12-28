@@ -57,7 +57,7 @@ final class BridgeStdioTransportTest {
     }
 
     @Test
-    void fullHandshakeBufferedSnapshotStageDeltaEventsPingPongAndCallError() throws Exception {
+    void fullHandshakeBufferedSnapshotStageDeltaEventsPingPongAndCallError(@TempDir Path tempDir) throws Exception {
         PipedOutputStream clientToServer = new PipedOutputStream();
         PipedInputStream serverRead = new PipedInputStream(clientToServer, 64 * 1024);
         PipedOutputStream serverToClient = new PipedOutputStream();
@@ -210,12 +210,17 @@ final class BridgeStdioTransportTest {
             OwoCtlFrameCodec.writeFrame(serverToClient, delta);
             assertTrue(stageRemoved.get(3, TimeUnit.SECONDS));
 
-            // 6. Send events.emit osrs.cmd.screenshot and osrs.cmd.close
+            // 6. Send events.emit osrs.cmd.screenshot (strictly inside captures root) and osrs.cmd.close
+            Path capturesRoot = tempDir.resolve("global/captures");
+            Files.createDirectories(capturesRoot);
+            Path stagedPath = capturesRoot.resolve("osrs-stage-42.png");
+            ScreenshotCaptureHandler.validateOutPath(stagedPath.toString(), capturesRoot);
+
             JsonObject capPayload = new JsonObject();
             capPayload.addProperty("request_id", "cap-42");
-            capPayload.addProperty("out_path", "/tmp/fake.png");
+            capPayload.addProperty("out_path", stagedPath.toString());
             sendEventEmit(serverToClient, "osrs.cmd.screenshot", capPayload);
-            assertEquals("cap-42|/tmp/fake.png", screenshotReq.get(3, TimeUnit.SECONDS));
+            assertEquals("cap-42|" + stagedPath, screenshotReq.get(3, TimeUnit.SECONDS));
 
             JsonObject closePayload = new JsonObject();
             closePayload.addProperty("force", true);
