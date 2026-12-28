@@ -347,7 +347,7 @@ impl SurfaceRegistry {
     }
 
     /// Drops print keys missing from a snapshot.
-    pub fn reconcile_print_snapshot_keys(
+    fn reconcile_print_snapshot_keys(
         &mut self,
         seen_print_keys: &HashSet<String>,
     ) -> SurfaceDeltaEffect {
@@ -371,7 +371,7 @@ impl SurfaceRegistry {
     }
 
     /// Drops external-session keys missing from a snapshot.
-    pub fn reconcile_external_snapshot_keys(
+    fn reconcile_external_snapshot_keys(
         &mut self,
         seen_external_keys: &HashSet<String>,
     ) -> SurfaceDeltaEffect {
@@ -398,7 +398,7 @@ impl SurfaceRegistry {
     }
 
     /// Drops registered-adapter keys missing from a snapshot.
-    pub fn reconcile_registered_snapshot_keys(
+    fn reconcile_registered_snapshot_keys(
         &mut self,
         seen_registered_keys: &HashSet<String>,
     ) -> SurfaceDeltaEffect {
@@ -1145,6 +1145,7 @@ mod tests {
     use crate::palette::PaletteRegistry;
     use crate::session_ledger::SessionLedger;
     use crate::shell::BoringShell;
+    use crate::text_editor::DroppedPayload;
     use serde_json::json;
 
     fn print_payload(
@@ -1309,6 +1310,12 @@ mod tests {
         }
         assert!(shell.select_session("mock:demo"));
         assert_eq!(shell.send_terminal_input(b"ls\n")?, 0);
+        let _ = shell.handle_dropped_payload(
+            &DroppedPayload::PlainText(String::new()),
+            (20.0, 20.0),
+            1440,
+            900,
+        );
         let (_scene, hits) = shell.build_scene(1440, 900, 1.0, 1_000)?;
         assert!(hits.iter().any(|hit| hit.id == "registered_viewport"));
         assert_eq!(
@@ -1406,10 +1413,16 @@ mod tests {
             SessionKind::from_wire_slug("external:osrs"),
             SessionKind::ExternalApp("osrs".to_owned())
         );
+        assert_eq!(
+            SessionKind::from_wire_slug("surface:mock"),
+            SessionKind::RegisteredSurface("mock".to_owned())
+        );
         let encoded = serde_json::to_string(&SessionKind::Print)?;
         assert_eq!(encoded, "\"print\"");
         let encoded = serde_json::to_string(&SessionKind::ExternalApp("osrs".to_owned()))?;
         assert_eq!(encoded, "\"external:osrs\"");
+        let encoded = serde_json::to_string(&SessionKind::RegisteredSurface("mock".to_owned()))?;
+        assert_eq!(encoded, "\"surface:mock\"");
         Ok(())
     }
 

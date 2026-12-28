@@ -2579,8 +2579,8 @@ impl LeftRailState {
     }
 
     /// Hydrates folders and sessions from live `owo-ptyd` `session_list` projections (Wave 6 `#12`),
-    /// preserving any live non-PTY tiles (`SessionKind::Print` and `SessionKind::ExternalApp`,
-    /// which are owned by `StateTable` deltas rather than `owo-ptyd`).
+    /// preserving any live non-PTY tiles (`SessionKind::is_non_pty`, owned by `StateTable` deltas
+    /// rather than `owo-ptyd`).
     pub fn replace_sessions(
         &mut self,
         folders: Vec<FolderGroup>,

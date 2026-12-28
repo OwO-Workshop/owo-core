@@ -462,7 +462,7 @@ impl SessionLedger {
         self.entries.values().filter(|e| !e.tracked).count()
     }
 
-    /// Returns `true` when `session_id` is registered as a tracked live or print session.
+    /// Returns `true` when `session_id` is registered as a tracked live session.
     #[must_use]
     pub fn is_tracked(&self, session_id: &str) -> bool {
         self.entries.get(session_id).is_some_and(|e| e.tracked)
