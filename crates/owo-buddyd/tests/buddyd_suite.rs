@@ -16,15 +16,15 @@ use owo_buddyd::{
     hearts_from_happiness, is_model_watch_path, is_pack_watch_path, parse_and_validate_ask_json,
     parse_pmset_low_battery, pre_migration_backup_path, read_sqlite_header_user_version,
     resolve_available_biomes, run_owod_service_loop, sanitize_quip, validate_single_file_buddy_dir,
-    validate_workspace_action, verify_png_complete, BrainEvent, BrainKind, BuddyBrain,
-    BuddyBrainRuntime, BuddyDb, BuddyError, BuddyMigration, BuddyProfileRow, BuddyService,
-    BuddyServiceConfig, CareAction, CodeBrain, DaemonExitReason, DbVersionRecord, DiscoveredModel,
-    HwReply, InferenceDevice, LlmBackend, LlmWorker, LocalLlmBrain, MiniGameFrame, MiniGameInput,
-    NewLedgerEntry, OffBrain, PackWatcher, PropFsm, TamagotchiStats, WorkspaceAction,
-    AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, CONFIG_KEY_QUIP_MIN_DWELL_MS,
-    CRABBY_JUMP_ID, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS,
-    DECAY_INTERVAL_MS, DEFAULT_QUIP_MIN_DWELL_MS, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN,
-    HEARTS_MAX, LAZY_UNLOADED_REASON, MAX_QUIP_CHARS, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG,
+    validate_workspace_action, verify_png_complete, BrainEvent, BrainKind, BuddyBrain, BuddyDb,
+    BuddyError, BuddyMigration, BuddyProfileRow, BuddyService, BuddyServiceConfig, CareAction,
+    DaemonExitReason, DbVersionRecord, DiscoveredModel, HwReply, InferenceDevice, LlmBackend,
+    LlmWorker, MiniGameFrame, MiniGameInput, NewLedgerEntry, PackWatcher, PropFsm, TamagotchiStats,
+    WorkspaceAction, AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID,
+    CONFIG_KEY_QUIP_MIN_DWELL_MS, CRABBY_JUMP_ID, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS,
+    DEBOUNCE_STAGE2_MS, DECAY_INTERVAL_MS, DEFAULT_QUIP_MIN_DWELL_MS, ENERGY_MAX, ENERGY_MIN,
+    HAPPINESS_MIN, HEARTS_MAX, LAZY_UNLOADED_REASON, MAX_QUIP_CHARS, UNTRUSTED_CLOSE_TAG,
+    UNTRUSTED_OPEN_TAG,
 };
 use owo_ctl::{
     read_frame, recv_stream_fd, write_frame, AudioCmd, ClientIdentity, Clock, CtlClient, Envelope,
@@ -472,26 +472,18 @@ fn buddy_db_enforces_0600_wal_fullfsync_migrations_pre_bak_and_downgrade_refusal
 #[test]
 fn buddy_brains_enforce_wildcard_none_reaction_depth_zero_and_self_log_suppression(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Direct CodeBrain wildcard `_ => None` invariant.
-    let code = CodeBrain;
-    assert_eq!(code.kind(), BrainKind::Code);
-    assert!(code.react(&BrainEvent::new("owod", "error")).is_some());
-    assert!(code
-        .react(&BrainEvent::new("macros", "macro.fired"))
+    // Runtime loop guardrails + clean switching across code | local_llm | off.
+    let mut rt = BuddyBrain::new(BrainKind::Code);
+    assert_eq!(rt.kind(), BrainKind::Code);
+    assert!(rt.evaluate(&BrainEvent::new("owod", "error"))?.is_some());
+    assert!(rt
+        .evaluate(&BrainEvent::new("macros", "macro.fired"))?
         .is_some());
     assert_eq!(
-        code.react(&BrainEvent::new("owod", "unknown.custom.event")),
+        rt.evaluate(&BrainEvent::new("owod", "unknown.custom.event"))?,
         None
     );
-    assert_eq!(code.react(&BrainEvent::new("owod", "rpc")), None);
-    assert_eq!(code.react(&BrainEvent::new("buddy", "error")), None);
-    assert_eq!(
-        code.react(&BrainEvent::new("owod", "error").with_reaction_depth(1)),
-        None
-    );
-
-    // Runtime loop guardrails + clean switching across code | local_llm | off.
-    let mut rt = BuddyBrainRuntime::new(BrainKind::Code);
+    assert_eq!(rt.evaluate(&BrainEvent::new("owod", "rpc"))?, None);
 
     // Self-log suppressed cleanly.
     assert_eq!(rt.evaluate(&BrainEvent::new("buddy", "build_green"))?, None);
@@ -512,15 +504,12 @@ fn buddy_brains_enforce_wildcard_none_reaction_depth_zero_and_self_log_suppressi
     fs::set_permissions(&models_dir, fs::Permissions::from_mode(0o700))?;
     let fake_model = models_dir.join("tiny.gguf");
     fs::write(&fake_model, b"GGUF")?;
-    let mut llm = LocalLlmBrain::in_models_dir(
-        models_dir,
-        Some("You are Pincer, snappy crab guard.".to_owned()),
-    )?;
-    llm.set_active(true);
+    let mut llm = BuddyBrain::new_with_models_dir(BrainKind::LocalLlm, models_dir);
+    llm.set_voice_prompt(Some("You are Pincer, snappy crab guard.".to_owned()))?;
     llm.reload_models_sync();
     assert!(!llm.model_loaded());
-    assert!(llm.status().fallback_reason.is_some());
-    rt.set_local_llm(llm);
+    assert!(llm.llm_status().fallback_reason.is_some());
+    rt = llm;
     rt.set_kind(BrainKind::LocalLlm);
     let fallback_react = rt
         .evaluate(&BrainEvent::new("owod", "build_green"))?
@@ -540,7 +529,7 @@ fn buddy_brains_enforce_wildcard_none_reaction_depth_zero_and_self_log_suppressi
 
     // Switch to Off -> always None.
     rt.set_kind(BrainKind::Off);
-    assert_eq!(OffBrain.kind(), BrainKind::Off);
+    assert_eq!(rt.kind(), BrainKind::Off);
     assert_eq!(rt.evaluate(&BrainEvent::new("owod", "error"))?, None);
     assert_eq!(rt.evaluate(&BrainEvent::new("owod", "build_green"))?, None);
 
@@ -1603,12 +1592,11 @@ fn code_brain_uses_buddy_json_quips_pools_with_deterministic_rotation_and_40_cha
         ]),
         extra: Default::default(),
     };
-    let alert_r = CodeBrain::react_with_quips(
-        &BrainEvent::new("owod", "build_fail"),
-        Some(&custom_quips),
-        0,
-    )
-    .ok_or("expected alert reaction")?;
+    let mut alert_brain = BuddyBrain::new(BrainKind::Code);
+    alert_brain.set_buddy_quips(Some(custom_quips));
+    let alert_r = alert_brain
+        .evaluate(&BrainEvent::new("owod", "build_fail"))?
+        .ok_or("expected alert reaction")?;
     let alert_q = alert_r.quip.ok_or("missing sanitized alert quip")?;
     assert!(alert_q.chars().count() <= MAX_QUIP_CHARS);
     assert!(!alert_q.contains('\n'));
@@ -1699,13 +1687,15 @@ fn models_discovery_hardening_rejects_invalid_files_and_watcher_hot_reloads_mode
     let discovered = discover_model_in_dir(&models_dir, 1_000_000)?;
     assert_eq!(discovered.model_name, "qwen.gguf");
 
-    let mut real_llm = LocalLlmBrain::in_models_dir(models_dir.clone(), None)?;
-    real_llm.set_active(true);
+    let mut real_llm = BuddyBrain::new_with_models_dir(BrainKind::LocalLlm, models_dir.clone());
     real_llm.reload_models_sync();
     assert!(!real_llm.model_loaded());
-    assert_eq!(real_llm.status().inference_device, InferenceDevice::None);
+    assert_eq!(
+        real_llm.llm_status().inference_device,
+        InferenceDevice::None
+    );
     assert!(real_llm
-        .status()
+        .llm_status()
         .fallback_reason
         .as_deref()
         .is_some_and(|r| r.contains("GGUF")));
@@ -1734,10 +1724,9 @@ fn models_discovery_hardening_rejects_invalid_files_and_watcher_hot_reloads_mode
     let initial_rev = svc.pack_rev();
 
     let (mock_backend, mock_stats) = MockLlmBackend::new("hot reloaded!");
-    let mock_llm = LocalLlmBrain::with_backend(models_dir.clone(), None, Box::new(mock_backend))?;
-    svc.set_local_llm(mock_llm);
+    svc.set_llm_backend(Box::new(mock_backend));
 
-    // Wait briefly for initial load from set_local_llm, then drop a new model file + fire watcher.
+    // Wait briefly for initial load from set_llm_backend, then drop a new model file + fire watcher.
     for _ in 0..40 {
         if mock_stats.load_calls.load(Ordering::SeqCst) >= 1 {
             break;
@@ -1806,20 +1795,20 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
         Duration::from_millis(120),
         Box::new(mock_backend),
     );
-    let mut llm = LocalLlmBrain::with_worker(worker, None)?;
-    llm.set_active(true);
-    llm.reload_models_sync();
-    assert!(llm.model_loaded());
+    let mut worker = worker;
+    worker.set_enabled(true);
+    worker.reload_models_sync();
+    assert!(worker.model_loaded());
     assert!(stats.loaded.load(Ordering::SeqCst));
-    assert_eq!(llm.status().inference_device, InferenceDevice::Metal);
+    assert_eq!(worker.status().inference_device, InferenceDevice::Metal);
 
     let clock = FakeClock::new(10_000);
     let mut cfg = active_habitat_config(buddy_root);
     cfg.initial_brain = BrainKind::LocalLlm;
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
-    svc.set_local_llm(llm);
-    // Wait for worker load from set_local_llm.
+    svc.set_llm_worker(worker);
+    // Wait for worker load from set_llm_worker.
     for _ in 0..40 {
         if svc.status().model_loaded {
             break;
@@ -2089,8 +2078,7 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
     let (mock_backend, _) = MockLlmBackend::new(
         r#"{"reply":"Heading into deep orbit!","pose":"excited","quip":"blast off!","action":{"type":"set_biome","biome":"space"}}"#,
     );
-    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
-    svc.set_local_llm(mock_llm);
+    svc.set_llm_backend(Box::new(mock_backend));
     let mut llm_brain_args = Map::new();
     llm_brain_args.insert("brain".into(), json!("local_llm"));
     let _ = svc.dispatch_action("buddy.set_brain", &llm_brain_args)?;
@@ -2140,7 +2128,7 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use owo_buddyd::{
         build_ask_prompt, parse_and_validate_ask_json, validate_workspace_action, BuddyAskContext,
-        CodeBrain, WorkspaceAction,
+        BuddyBrain, WorkspaceAction,
     };
 
     let ctx = BuddyAskContext {
@@ -2165,8 +2153,18 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed(
         "default_tile": "shell"
     });
 
-    // 1. CodeBrain launches discovered installed components and fails closed on uninstalled or substring matches.
-    let launch_speak = CodeBrain::ask("launch owo-speak", Some(&ws_ctx), &ctx, 1);
+    let mut code_brain = BuddyBrain::new(BrainKind::Code);
+    code_brain.set_buddy_persona(
+        ctx.buddy_id.clone(),
+        ctx.buddy_label.clone(),
+        ctx.voice_prompt.clone(),
+        ctx.quips.clone(),
+    )?;
+    let biomes = ctx.available_biomes.clone();
+    let buddies = ctx.available_buddies.clone();
+
+    // 1. Code brain launches discovered installed components and fails closed on uninstalled or substring matches.
+    let launch_speak = code_brain.ask("launch owo-speak", Some(&ws_ctx), &biomes, &buddies);
     assert_eq!(
         launch_speak.action,
         Some(WorkspaceAction::LaunchComponent {
@@ -2174,32 +2172,40 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed(
         })
     );
     assert_eq!(
-        CodeBrain::ask("launch nonexistent-app", Some(&ws_ctx), &ctx, 2).action,
+        code_brain
+            .ask("launch nonexistent-app", Some(&ws_ctx), &biomes, &buddies)
+            .action,
         None
     );
     // Word-boundary guard: "sprint" must NOT match component "Print".
     assert_eq!(
-        CodeBrain::ask("start sprint planning", Some(&ws_ctx), &ctx, 2).action,
+        code_brain
+            .ask("start sprint planning", Some(&ws_ctx), &biomes, &buddies)
+            .action,
         None
     );
     // Bare "open speak" stays distinct from "open owo-speak".
     assert_eq!(
-        CodeBrain::ask("open speak", Some(&ws_ctx), &ctx, 2).action,
+        code_brain
+            .ask("open speak", Some(&ws_ctx), &biomes, &buddies)
+            .action,
         None
     );
     assert_eq!(
-        CodeBrain::ask("open owo-speak", Some(&ws_ctx), &ctx, 2).action,
+        code_brain
+            .ask("open owo-speak", Some(&ws_ctx), &biomes, &buddies)
+            .action,
         Some(WorkspaceAction::LaunchComponent {
             service_id: "speak".to_owned()
         })
     );
 
     // 2. CodeBrain creates tiles with `=` flags, quoted setup env assignments, `make` commands, icon, and default flag.
-    let create_tile = CodeBrain::ask(
+    let create_tile = code_brain.ask(
         "create tile Build with script make release --env=staging setup 'export ENV=staging' icon hardware and set as default",
         Some(&ws_ctx),
-        &ctx,
-        3,
+        &biomes,
+        &buddies,
     );
     assert_eq!(
         create_tile.action,
@@ -2215,11 +2221,11 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed(
     );
 
     // Negated "not default" stays false.
-    let not_default = CodeBrain::ask(
+    let not_default = code_brain.ask(
         "create tile Scratch with script ./scratch.sh icon terminal not default",
         Some(&ws_ctx),
-        &ctx,
-        3,
+        &biomes,
+        &buddies,
     );
     assert_eq!(
         not_default.action,
@@ -2235,11 +2241,11 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed(
     );
 
     // 3. Partial edit by ID preserves display name ("Deploy Production") from workspace_context.
-    let edit_tile = CodeBrain::ask(
+    let edit_tile = code_brain.ask(
         "edit tile deploy-prod to use plug icon and make it default",
         Some(&ws_ctx),
-        &ctx,
-        4,
+        &biomes,
+        &buddies,
     );
     assert_eq!(
         edit_tile.action,
@@ -2255,14 +2261,24 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed(
     );
 
     // 4. Word-boundary default tile matching ("DevOps" must NOT match "Dev") and "change default tile shell".
-    let set_devops = CodeBrain::ask("set default tile to DevOps", Some(&ws_ctx), &ctx, 5);
+    let set_devops = code_brain.ask(
+        "set default tile to DevOps",
+        Some(&ws_ctx),
+        &biomes,
+        &buddies,
+    );
     assert_eq!(
         set_devops.action,
         Some(WorkspaceAction::SetDefaultTile {
             tile_id: "devops".to_owned()
         })
     );
-    let change_shell = CodeBrain::ask("change default tile shell", Some(&ws_ctx), &ctx, 6);
+    let change_shell = code_brain.ask(
+        "change default tile shell",
+        Some(&ws_ctx),
+        &biomes,
+        &buddies,
+    );
     assert_eq!(
         change_shell.action,
         Some(WorkspaceAction::SetDefaultTile {
@@ -2415,8 +2431,7 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
     //    `LocalLlm` available for Helper `buddy.ask` even when `buddy.enabled` toggles false,
     //    and `tick()` marks `state_dirty` on load.
     let (mock_backend, mock_stats) = MockLlmBackend::new("not valid json at all");
-    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
-    svc.set_local_llm(mock_llm);
+    svc.set_llm_backend(Box::new(mock_backend));
     for _ in 0..40 {
         if svc.status().model_loaded {
             break;
@@ -2633,8 +2648,7 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled(
     let (mock_backend, mock_stats) = MockLlmBackend::new(
         r#"{"reply":"Switching to the Halloween biome!","pose":"excited","quip":"boo!","action":{"type":"set_biome","biome":"halloween"}}"#,
     );
-    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
-    svc.set_local_llm(mock_llm);
+    svc.set_llm_backend(Box::new(mock_backend));
     for _ in 0..40 {
         if svc.status().model_loaded {
             break;
@@ -2680,8 +2694,7 @@ fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambie
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
 
     let (mock_backend, mock_stats) = MockLlmBackend::new("shipping that fix!");
-    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
-    svc.set_local_llm(mock_llm);
+    svc.set_llm_backend(Box::new(mock_backend));
     for _ in 0..40 {
         if svc.status().model_loaded {
             break;
@@ -2875,8 +2888,7 @@ fn ticket_224_live_owod_loop_subscribes_mux_events_and_publishes_llm_ambient(
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
     let (mock_backend, _mock_stats) = MockLlmBackend::new("metal quip ready!");
-    let mock_llm = LocalLlmBrain::with_backend(models_dir, None, Box::new(mock_backend))?;
-    svc.set_local_llm(mock_llm);
+    svc.set_llm_backend(Box::new(mock_backend));
     for _ in 0..40 {
         if svc.status().model_loaded {
             break;
@@ -3776,8 +3788,7 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
         Duration::from_millis(500),
         Box::new(mock_backend),
     );
-    let lazy_llm = LocalLlmBrain::with_worker(lazy_worker, None)?;
-    svc.set_local_llm(lazy_llm);
+    svc.set_llm_worker(lazy_worker);
     assert!(!svc.status().model_loaded);
     assert!(!mock_stats.loaded.load(Ordering::SeqCst));
     assert_eq!(
@@ -4032,7 +4043,7 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
         Duration::from_millis(500),
         Box::new(rmock),
     );
-    rsvc.set_local_llm(LocalLlmBrain::with_worker(rlazy, None)?);
+    rsvc.set_llm_worker(rlazy);
     let _ = enable_hw_display(&mut rsvc)?;
     let _ = confirm_hw_lease(&mut rsvc, 1, "lease_reload_t1")?;
     assert!(rsvc.habitat_active());
@@ -4061,6 +4072,66 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     assert!(
         !rstats.loaded.load(Ordering::SeqCst),
         "pack_reload must preserve lazy 0 MB LocalLlm standby"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn same_millisecond_care_is_not_overwritten_by_stale_ambient_llm_rewrite(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("same_ms_stale_rewrite");
+    let buddy_root = tmp.path().join("buddy");
+    let models_dir = buddy_root.join("models");
+    let _ = write_stub_model_files(&models_dir)?;
+    let _ = write_pincer_buddy(&buddy_root, 9)?;
+
+    let clock = FakeClock::new(10_000);
+    let mut cfg = active_habitat_config(buddy_root);
+    cfg.initial_brain = BrainKind::LocalLlm;
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+
+    let (mock_backend, mock_stats) = MockLlmBackend::new("stale llm rewrite!");
+    mock_stats.delay_ms.store(40, Ordering::SeqCst);
+    svc.set_llm_backend(Box::new(mock_backend));
+    for _ in 0..40 {
+        if svc.status().model_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(svc.status().model_loaded);
+
+    let (react, _) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert!(react.and_then(|r| r.quip).is_some());
+    let shown_before_care = svc.ambient_state().quip.clone();
+    assert!(shown_before_care.is_some());
+
+    let mut care = Map::new();
+    care.insert("action".into(), json!("pet"));
+    let _ = svc.dispatch_action("buddy.care", &care)?;
+    assert_eq!(svc.ambient_state().quip.as_deref(), Some("*purr* thanks!"));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while mock_stats.generate_calls.load(Ordering::SeqCst) == 0
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        mock_stats.generate_calls.load(Ordering::SeqCst) >= 1,
+        "ambient LLM generation must start for the original build_green quip"
+    );
+    thread::sleep(Duration::from_millis(60));
+
+    let _ = svc.tick()?;
+    clock.advance(50);
+    let _ = svc.tick()?;
+    assert_eq!(
+        svc.ambient_state().quip.as_deref(),
+        Some("*purr* thanks!"),
+        "stale ambient LLM rewrite must not overwrite a same-millisecond care bubble"
     );
 
     Ok(())

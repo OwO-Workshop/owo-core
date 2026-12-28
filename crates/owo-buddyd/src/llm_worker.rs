@@ -61,6 +61,9 @@ pub const LAZY_UNLOADED_REASON: &str = "lazy standby (loads on demand)";
 /// `fallback_reason` recorded when macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` evicts GGUF weights.
 pub const MEMORY_PRESSURE_UNLOAD_REASON: &str = "memory pressure";
 
+/// `fallback_reason` recorded while a lazy/idle reload is in flight.
+pub const LOADING_MODEL_REASON: &str = "loading local_llm model";
+
 /// macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` severity level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPressureLevel {
@@ -72,7 +75,7 @@ pub enum MemoryPressureLevel {
 /// Bounded command channel capacity between `BuddyService` and the inference worker thread.
 pub const WORKER_QUEUE_CAPACITY: usize = 8;
 
-/// Battery percentage threshold (while discharging) below which `LocalLlm` falls back to `CodeBrain`.
+/// Battery percentage threshold (while discharging) below which `LocalLlm` falls back to the code brain.
 pub const LOW_BATTERY_THRESHOLD_PCT: u8 = 20;
 
 /// Hard single-line character cap for OLED/HUD quips.
@@ -473,8 +476,7 @@ pub fn discover_model_in_dir(
     for entry_res in
         fs::read_dir(models_dir).map_err(|err| format!("read models directory failed: {err}"))?
     {
-        let entry =
-            entry_res.map_err(|err| format!("iterate models directory failed: {err}"))?;
+        let entry = entry_res.map_err(|err| format!("iterate models directory failed: {err}"))?;
         let name = match entry.file_name().into_string() {
             Ok(s) => s,
             Err(_) => continue,
@@ -613,7 +615,10 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, St
         .read_to_end(&mut buf)
         .map_err(|err| format!("read '{}' failed: {err}", path.display()))?;
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(format!("'{}' grew past {max_bytes} byte cap", path.display()));
+        return Err(format!(
+            "'{}' grew past {max_bytes} byte cap",
+            path.display()
+        ));
     }
     Ok(buf)
 }
@@ -691,7 +696,7 @@ pub fn detect_low_battery(threshold_pct: u8) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_power_and_pressure {
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{c_char, c_void, CStr};
     use std::ptr::{self, NonNull};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, SyncSender};
@@ -700,9 +705,7 @@ pub(crate) mod macos_power_and_pressure {
 
     use owo_ctl::FdPollerWaker;
 
-    use super::{
-        MEMORY_PRESSURE_UNLOAD_REASON, WorkerCommand, evaluate_power_source_low_battery,
-    };
+    use super::{evaluate_power_source_low_battery, WorkerCommand, MEMORY_PRESSURE_UNLOAD_REASON};
 
     const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const CF_NUMBER_SINT64_TYPE: isize = 4;
@@ -745,11 +748,7 @@ pub(crate) mod macos_power_and_pressure {
             buffer_size: isize,
             encoding: u32,
         ) -> u8;
-        fn CFNumberGetValue(
-            number: *const c_void,
-            the_type: isize,
-            value_ptr: *mut c_void,
-        ) -> u8;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
         fn CFArrayGetCount(the_array: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
         fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
@@ -771,10 +770,7 @@ pub(crate) mod macos_power_and_pressure {
     unsafe extern "C" {
         fn IOPSCopyPowerSourcesInfo() -> *const c_void;
         fn IOPSCopyPowerSourcesList(blob: *const c_void) -> *const c_void;
-        fn IOPSGetPowerSourceDescription(
-            blob: *const c_void,
-            ps: *const c_void,
-        ) -> *const c_void;
+        fn IOPSGetPowerSourceDescription(blob: *const c_void, ps: *const c_void) -> *const c_void;
         fn IOPSNotificationCreateRunLoopSource(
             callback: unsafe extern "C" fn(*mut c_void),
             context: *mut c_void,
@@ -1008,7 +1004,8 @@ pub(crate) mod macos_power_and_pressure {
                         perform: Some(stop_runloop_perform),
                     };
                     // SAFETY: Creates a sticky version-0 `CFRunLoopSource` whose perform stops the loop.
-                    let stop_raw = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &raw mut stop_ctx) };
+                    let stop_raw =
+                        unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &raw mut stop_ctx) };
                     let Some(stop_nn) = NonNull::new(stop_raw) else {
                         let _ = ready_tx.send(None);
                         unsafe {
@@ -1031,16 +1028,8 @@ pub(crate) mod macos_power_and_pressure {
                     unsafe {
                         let _ = CFRetain(rl_nn.as_ptr().cast_const());
                         let _ = CFRetain(stop_nn.as_ptr().cast_const());
-                        CFRunLoopAddSource(
-                            rl_nn.as_ptr(),
-                            src_nn.as_ptr(),
-                            kCFRunLoopDefaultMode,
-                        );
-                        CFRunLoopAddSource(
-                            rl_nn.as_ptr(),
-                            stop_nn.as_ptr(),
-                            kCFRunLoopDefaultMode,
-                        );
+                        CFRunLoopAddSource(rl_nn.as_ptr(), src_nn.as_ptr(), kCFRunLoopDefaultMode);
+                        CFRunLoopAddSource(rl_nn.as_ptr(), stop_nn.as_ptr(), kCFRunLoopDefaultMode);
                     }
                     let _ = ready_tx.send(Some(SendPowerHandles {
                         run_loop: rl_nn,
@@ -1277,7 +1266,8 @@ fn env_key_looks_sensitive(key: &str) -> bool {
 }
 
 fn token_looks_opaque_secret(tok: &str) -> bool {
-    let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
+    let trimmed =
+        tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
     if trimmed.is_empty() || trimmed == owo_ctl::REDACTED {
         return false;
     }
@@ -1407,7 +1397,12 @@ pub fn build_ambient_prompt(req: &AmbientLlmRequest) -> String {
         .as_deref()
         .map(|vp| sanitize_untrusted_text(vp, 280))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("You are {}, a playful OwO coding companion.", req.buddy_label));
+        .unwrap_or_else(|| {
+            format!(
+                "You are {}, a playful OwO coding companion.",
+                req.buddy_label
+            )
+        });
     let safe_service = sanitize_untrusted_text(&req.service, 32);
     let safe_kind = sanitize_untrusted_text(&req.event_kind, 48);
     let safe_msg = sanitize_ambient_summary(&req.message, MAX_AMBIENT_SUMMARY_CHARS);
@@ -1435,11 +1430,15 @@ pub fn build_ask_prompt(req: &AskLlmRequest) -> String {
         .as_deref()
         .map(|vp| sanitize_untrusted_text(vp, 280))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("You are {}, a playful OwO coding companion.", req.buddy_label));
-    let biomes = crate::brain::resolve_available_biomes(
-        req.available_biomes.iter().map(String::as_str),
-    )
-    .join(", ");
+        .unwrap_or_else(|| {
+            format!(
+                "You are {}, a playful OwO coding companion.",
+                req.buddy_label
+            )
+        });
+    let biomes =
+        crate::brain::resolve_available_biomes(req.available_biomes.iter().map(String::as_str))
+            .join(", ");
     let buddies = req.available_buddies.join(", ");
     let safe_prompt = sanitize_untrusted_text(&req.prompt, 500);
     let safe_ctx = req
@@ -1521,6 +1520,7 @@ enum WorkerCommand {
     Ambient {
         req: AmbientLlmRequest,
         timeout: Duration,
+        generation: u64,
     },
     Ask {
         req: AskLlmRequest,
@@ -1538,7 +1538,7 @@ pub struct LlmWorker {
     cmd_tx: Option<SyncSender<WorkerCommand>>,
     thread: Option<JoinHandle<()>>,
     status: Arc<Mutex<LlmStatusSnapshot>>,
-    ambient_out: Arc<Mutex<Option<AmbientLlmResult>>>,
+    ambient_out: Arc<Mutex<Option<(u64, AmbientLlmResult)>>>,
     event_waker: Arc<Mutex<Option<FdPollerWaker>>>,
     #[cfg(target_os = "macos")]
     _memory_pressure: Option<macos_power_and_pressure::MemoryPressureWatcher>,
@@ -1548,7 +1548,7 @@ pub struct LlmWorker {
     ambient_timeout: Duration,
     ask_timeout: Duration,
     last_ambient_submit_ms: Option<u64>,
-    pending_ambient: Option<AmbientLlmRequest>,
+    pending_ambient: Option<(u64, AmbientLlmRequest)>,
     idle_unload_ms: u64,
     last_activity_ms: Option<u64>,
     enabled: bool,
@@ -1718,10 +1718,7 @@ impl LlmWorker {
     /// Returns a lock-fast snapshot of current model load state, device, fallback reason, and latency.
     #[must_use]
     pub fn status(&self) -> LlmStatusSnapshot {
-        self.status
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.status.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     #[must_use]
@@ -1744,6 +1741,7 @@ impl LlmWorker {
                         IDLE_UNLOAD_REASON
                             | LAZY_UNLOADED_REASON
                             | MEMORY_PRESSURE_UNLOAD_REASON
+                            | LOADING_MODEL_REASON
                     )
                 ))
     }
@@ -1805,7 +1803,7 @@ impl LlmWorker {
         self.last_activity_ms = None;
         if let Ok(mut snap) = self.status.lock() {
             if !snap.model_loaded {
-                snap.fallback_reason = Some("loading local_llm model".to_owned());
+                snap.fallback_reason = Some(LOADING_MODEL_REASON.to_owned());
             }
         }
         if let Some(ref tx) = self.cmd_tx {
@@ -1829,7 +1827,7 @@ impl LlmWorker {
         self.last_activity_ms = None;
         if let Ok(mut snap) = self.status.lock() {
             if !snap.model_loaded {
-                snap.fallback_reason = Some("loading local_llm model".to_owned());
+                snap.fallback_reason = Some(LOADING_MODEL_REASON.to_owned());
             }
         }
         let Some(ref tx) = self.cmd_tx else {
@@ -1920,11 +1918,23 @@ impl LlmWorker {
     ///
     /// Returns `true` if dispatched immediately to the worker, `false` if coalesced/skipped.
     pub fn submit_ambient(&mut self, req: AmbientLlmRequest, now_ms: u64) -> bool {
+        self.submit_ambient_for_gen(req, now_ms, 0)
+    }
+
+    /// Submits an ambient request tagged with the originating quip `generation`.
+    pub fn submit_ambient_for_gen(
+        &mut self,
+        req: AmbientLlmRequest,
+        now_ms: u64,
+        generation: u64,
+    ) -> bool {
         if !self.model_loaded() {
             if self.is_available_or_idle() {
-                self.reload_models();
+                if self.status().fallback_reason.as_deref() != Some(LOADING_MODEL_REASON) {
+                    self.reload_models();
+                }
                 self.last_activity_ms = Some(now_ms);
-                self.pending_ambient = Some(req);
+                self.pending_ambient = Some((generation, req));
             }
             return false;
         }
@@ -1934,21 +1944,34 @@ impl LlmWorker {
             .is_some_and(|last| now_ms.saturating_sub(last) < self.ambient_cooldown_ms);
         if within_cooldown {
             // Coalesce bursty events (`pty_out` floods) by keeping only the latest observation.
-            self.pending_ambient = Some(req);
+            self.pending_ambient = Some((generation, req));
             return false;
         }
-        self.dispatch_ambient_now(req, now_ms)
+        self.dispatch_ambient_now(req, now_ms, generation)
+    }
+
+    /// Drops queued ambient work without unloading resident weights.
+    pub fn cancel_pending_ambient(&mut self) {
+        self.pending_ambient = None;
+        if let Ok(mut out) = self.ambient_out.lock() {
+            *out = None;
+        }
     }
 
     /// Flushes any coalesced ambient request whose cooldown elapsed and drains completed output.
     pub fn poll_ambient(&mut self, now_ms: u64) -> Option<AmbientLlmResult> {
+        self.poll_ambient_tagged(now_ms).map(|(_, result)| result)
+    }
+
+    /// Drains a completed ambient result tagged with the originating quip generation.
+    pub fn poll_ambient_tagged(&mut self, now_ms: u64) -> Option<(u64, AmbientLlmResult)> {
         if self.model_loaded() {
             let cooldown_ready = self
                 .last_ambient_submit_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= self.ambient_cooldown_ms);
             if cooldown_ready {
-                if let Some(pending) = self.pending_ambient.take() {
-                    let _ = self.dispatch_ambient_now(pending, now_ms);
+                if let Some((generation, pending)) = self.pending_ambient.take() {
+                    let _ = self.dispatch_ambient_now(pending, now_ms, generation);
                 }
             }
             if self.pending_ambient.is_none() && self.idle_unload_ms > 0 {
@@ -1964,7 +1987,7 @@ impl LlmWorker {
                 }
             }
         } else if self.pending_ambient.is_some()
-            && self.status().fallback_reason.as_deref() != Some("loading local_llm model")
+            && self.status().fallback_reason.as_deref() != Some(LOADING_MODEL_REASON)
         {
             // Clear pending ambient if lazy reload failed or weights were evicted asynchronously
             // so `has_pending_ambient()` never pins the daemon to a 10 Hz poll loop.
@@ -1973,20 +1996,26 @@ impl LlmWorker {
         self.ambient_out.lock().ok().and_then(|mut g| g.take())
     }
 
-    fn dispatch_ambient_now(&mut self, req: AmbientLlmRequest, now_ms: u64) -> bool {
+    fn dispatch_ambient_now(
+        &mut self,
+        req: AmbientLlmRequest,
+        now_ms: u64,
+        generation: u64,
+    ) -> bool {
         let Some(ref tx) = self.cmd_tx else {
             return false;
         };
         match tx.try_send(WorkerCommand::Ambient {
             req: req.clone(),
             timeout: self.ambient_timeout,
+            generation,
         }) {
             Ok(()) => {
                 self.last_ambient_submit_ms = Some(now_ms);
                 true
             }
             Err(TrySendError::Full(_)) => {
-                self.pending_ambient = Some(req);
+                self.pending_ambient = Some((generation, req));
                 false
             }
             Err(TrySendError::Disconnected(_)) => false,
@@ -2047,7 +2076,7 @@ fn worker_loop(
     rx: mpsc::Receiver<WorkerCommand>,
     mut backend: Box<dyn LlmBackend>,
     status: Arc<Mutex<LlmStatusSnapshot>>,
-    ambient_out: Arc<Mutex<Option<AmbientLlmResult>>>,
+    ambient_out: Arc<Mutex<Option<(u64, AmbientLlmResult)>>>,
     event_waker: Arc<Mutex<Option<FdPollerWaker>>>,
 ) {
     while let Ok(cmd) = rx.recv() {
@@ -2095,6 +2124,9 @@ fn worker_loop(
             WorkerCommand::Unload { reason, ack } => {
                 let was_loaded = backend.is_loaded();
                 backend.unload();
+                if let Ok(mut slot) = ambient_out.lock() {
+                    *slot = None;
+                }
                 let preserve_unloaded_reason =
                     !was_loaded && reason == MEMORY_PRESSURE_UNLOAD_REASON;
                 if let Ok(mut snap) = status.lock() {
@@ -2111,7 +2143,11 @@ fn worker_loop(
                     wake_if_attached(&event_waker);
                 }
             }
-            WorkerCommand::Ambient { req, timeout } => {
+            WorkerCommand::Ambient {
+                req,
+                timeout,
+                generation,
+            } => {
                 if !backend.is_loaded() {
                     continue;
                 }
@@ -2128,7 +2164,7 @@ fn worker_loop(
                         }
                         if let Some(quip) = sanitize_quip(&raw) {
                             if let Ok(mut slot) = ambient_out.lock() {
-                                *slot = Some(AmbientLlmResult { quip, latency_ms });
+                                *slot = Some((generation, AmbientLlmResult { quip, latency_ms }));
                             }
                             wake_if_attached(&event_waker);
                         }
@@ -2205,8 +2241,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn inference_device_prefers_available_metal() {
-        let available = !candle_metal_kernels::metal::Device::all().is_empty()
-            && Device::new_metal(0).is_ok();
+        let available =
+            !candle_metal_kernels::metal::Device::all().is_empty() && Device::new_metal(0).is_ok();
         let (device, kind) = select_inference_device();
         assert_eq!(device.is_metal(), available);
         let expected = if available {
@@ -2218,8 +2254,8 @@ mod tests {
     }
 
     #[test]
-    fn decode_token_tensor_is_2d_and_logits_extraction_handles_2d_and_3d()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn decode_token_tensor_is_2d_and_logits_extraction_handles_2d_and_3d(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tok = make_decode_token_tensor(42, &Device::Cpu)?;
         assert_eq!(tok.dims(), &[1, 1]);
 
@@ -2328,9 +2364,7 @@ mod tests {
             ask_req.workspace_context.as_ref(),
             "fallback",
         )?;
-        println!(
-            "PARSED: reply={reply:?} pose={pose:?} quip={quip:?} action={action:?}"
-        );
+        println!("PARSED: reply={reply:?} pose={pose:?} quip={quip:?} action={action:?}");
         assert!(!reply.is_empty());
         assert!(quip.chars().count() <= MAX_QUIP_CHARS);
         assert_eq!(
@@ -2340,8 +2374,8 @@ mod tests {
             })
         );
 
-        // End-to-end BuddyBrainRuntime::ask check with real weights -> brain_used == "local_llm".
-        let mut rt = crate::brain::BuddyBrainRuntime::new_with_models_dir(
+        // End-to-end BuddyBrain::ask check with real weights -> brain_used == "local_llm".
+        let mut rt = crate::brain::BuddyBrain::new_with_models_dir(
             crate::brain::BrainKind::LocalLlm,
             models_dir,
         );
@@ -2377,8 +2411,8 @@ mod tests {
     }
 
     #[test]
-    fn idle_timeout_unloads_weights_and_ask_reloads_transparently()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn idle_timeout_unloads_weights_and_ask_reloads_transparently(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         struct StubIdleBackend {
             loaded: bool,
         }
@@ -2419,10 +2453,8 @@ mod tests {
             }
         }
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "owo-buddyd-idle-llm-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("owo-buddyd-idle-llm-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir)?;
         std::fs::write(tmp_dir.join("tiny.gguf"), b"GGUF")?;
@@ -2480,8 +2512,8 @@ mod tests {
     }
 
     #[test]
-    fn lazy_load_defers_gguf_until_demand_and_memory_pressure_evicts_weights()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn lazy_load_defers_gguf_until_demand_and_memory_pressure_evicts_weights(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingBackend {
@@ -2571,7 +2603,11 @@ mod tests {
         //    and must preserve LAZY_UNLOADED_REASON.
         worker.set_enabled(true);
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(loads.load(Ordering::SeqCst), 0, "lazy worker must not eagerly load GGUF");
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            0,
+            "lazy worker must not eagerly load GGUF"
+        );
         assert!(!worker.model_loaded());
         assert_eq!(
             worker.status().fallback_reason.as_deref(),
@@ -2637,7 +2673,10 @@ mod tests {
             wait_started.elapsed() < Duration::from_secs(1),
             "LlmWorker must wake attached EventReactor promptly on lazy reload completion"
         );
-        assert!(worker.model_loaded(), "ambient trigger must lazily reload GGUF");
+        assert!(
+            worker.model_loaded(),
+            "ambient trigger must lazily reload GGUF"
+        );
         assert_eq!(loads.load(Ordering::SeqCst), 2);
         assert!(worker.poll_ambient(1_100).is_none());
         assert!(!worker.has_pending_ambient());
@@ -2730,7 +2769,9 @@ mod tests {
         assert!(evaluate_power_source_low_battery(true, false, 15, 100, 20));
         assert!(!evaluate_power_source_low_battery(true, false, 20, 100, 20));
         assert!(!evaluate_power_source_low_battery(true, true, 10, 100, 20));
-        assert!(!evaluate_power_source_low_battery(false, false, 10, 100, 20));
+        assert!(!evaluate_power_source_low_battery(
+            false, false, 10, 100, 20
+        ));
         assert!(!evaluate_power_source_low_battery(true, false, 10, 0, 20));
         let src = include_str!("llm_worker.rs");
         assert!(

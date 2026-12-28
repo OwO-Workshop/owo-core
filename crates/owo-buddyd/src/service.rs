@@ -24,8 +24,7 @@ use serde_json::{Map, Value};
 
 use crate::audio::{AudioController, AudioStatus};
 use crate::brain::{
-    is_alert_event_kind, resolve_available_biomes, BrainEvent, BrainKind, BuddyBrainRuntime,
-    BuddyReaction, LocalLlmBrain, BUDDY_SERVICE_ID,
+    resolve_available_biomes, BrainEvent, BrainKind, BuddyBrain, BuddyReaction, BUDDY_SERVICE_ID,
 };
 use crate::care::{CareAction, TamagotchiStats, DECAY_INTERVAL_MS, NAP_RECHARGE_INTERVAL_MS};
 use crate::db::{BuddyDb, BuddyProfileRow, NewLedgerEntry, BUDDY_DB_FILENAME};
@@ -34,7 +33,7 @@ use crate::hw_push::{
     parse_hw_display_state_delta, BuddyHwView, HwDisplayPusher, HwDisplayStateDelta, HwIntent,
     HwPushStatus, HwReply,
 };
-use crate::llm_worker::{InferenceDevice, MODELS_SUBDIR};
+use crate::llm_worker::{InferenceDevice, LlmBackend, MODELS_SUBDIR};
 use crate::minigame::{
     create_minigame, MiniGame, MiniGameFrame, MiniGameInput, MiniGameStepOutcome, CRABBY_JUMP_ID,
 };
@@ -386,7 +385,7 @@ pub struct BuddyService {
     buddy_root: PathBuf,
     db: Option<BuddyDb>,
     watcher: PackWatcher,
-    brain: BuddyBrainRuntime,
+    brain: BuddyBrain,
     audio: AudioController,
     hw: HwDisplayPusher,
     display_biome: String,
@@ -398,11 +397,6 @@ pub struct BuddyService {
     animation: String,
     marker: Option<String>,
     quip: Option<String>,
-    /// When the current quip was shown; ambient events may not replace it within the dwell.
-    quip_shown_at_ms: Option<u64>,
-    /// `quip_shown_at_ms` of the line the latest ambient LLM request was made for.
-    llm_requested_for_shown_at_ms: Option<u64>,
-    quip_min_dwell_ms: u64,
     transient_pose_until_ms: Option<u64>,
     stats: TamagotchiStats,
     sleeping: bool,
@@ -446,7 +440,8 @@ impl BuddyService {
         };
 
         let models_dir = config.buddy_root.join(MODELS_SUBDIR);
-        let brain = BuddyBrainRuntime::new_with_models_dir(config.initial_brain, models_dir);
+        let mut brain = BuddyBrain::new_with_models_dir(config.initial_brain, models_dir);
+        brain.set_quip_min_dwell_ms(DEFAULT_QUIP_MIN_DWELL_MS);
         let initial_llm = brain.llm_status();
         let last_observed_llm_state = (
             initial_llm.model_loaded,
@@ -471,9 +466,6 @@ impl BuddyService {
             animation: "typing".to_owned(),
             marker: None,
             quip: None,
-            quip_shown_at_ms: None,
-            llm_requested_for_shown_at_ms: None,
-            quip_min_dwell_ms: DEFAULT_QUIP_MIN_DWELL_MS,
             transient_pose_until_ms: None,
             stats: TamagotchiStats::default(),
             sleeping: false,
@@ -555,9 +547,14 @@ impl BuddyService {
         self.brain.kind()
     }
 
-    /// Replaces the underlying [`LocalLlmBrain`] instance (for deterministic backend tests).
-    pub fn set_local_llm(&mut self, llm: LocalLlmBrain) {
-        self.brain.set_local_llm(llm);
+    /// Injects a deterministic [`LlmBackend`] for tests through the single brain seam.
+    pub fn set_llm_backend(&mut self, backend: Box<dyn LlmBackend>) {
+        self.brain.set_backend(backend);
+    }
+
+    /// Replaces the underlying [`crate::llm_worker::LlmWorker`] (timeout/lazy tests).
+    pub fn set_llm_worker(&mut self, worker: crate::llm_worker::LlmWorker) {
+        self.brain.set_worker(worker);
     }
 
     /// Synchronously loads local LLM weights if `LocalLlm` is active (used by `--self-check`).
@@ -753,6 +750,8 @@ impl BuddyService {
                 .audio_cmds
                 .extend(self.audio.set_habitat_active(false));
             self.transient_pose_until_ms = None;
+            self.quip = None;
+            self.brain.clear_active_quip();
             self.active_minigame = None;
             self.minigame_game_over_until_ms = None;
             self.minigame_score_recorded = false;
@@ -797,11 +796,11 @@ impl BuddyService {
         // up and the buddy is awake; otherwise it is dropped.
         // shortcut: it rewrites without restarting the dwell, so LocalLlm text can change twice
         // per dwell; restart the dwell here if that reads as flicker live.
-        if let Some(llm_quip) = self.brain.poll_ambient_quip(now_ms) {
-            if !self.sleeping
-                && self.quip.is_some()
-                && self.quip_shown_at_ms == self.llm_requested_for_shown_at_ms
-            {
+        if let Some(llm_quip) = self
+            .brain
+            .poll_ambient_rewrite(now_ms, self.sleeping || !self.habitat_active())
+        {
+            if self.quip.is_some() {
                 self.quip = Some(llm_quip.quip);
                 effects.state_dirty = true;
                 ambient_visual_dirty = true;
@@ -839,7 +838,7 @@ impl BuddyService {
                     self.pose = "cozy".to_owned();
                     self.animation = self.resolve_animation_slug("typing");
                     self.quip = None;
-                    self.quip_shown_at_ms = None;
+                    self.brain.clear_active_quip();
                     self.marker = None;
                     effects.state_dirty = true;
                     ambient_visual_dirty = true;
@@ -968,7 +967,7 @@ impl BuddyService {
         next_ms.map(Duration::from_millis)
     }
 
-    /// Evaluates an observed log event through [`BuddyBrainRuntime`] (enforcing self-log
+    /// Evaluates an observed log event through [`BuddyBrain`] (enforcing self-log
     /// suppression, `reaction_depth == 0`, `_ => None` wildcard, and `habitat_active()` gating).
     pub fn observe_log_event(
         &mut self,
@@ -988,27 +987,18 @@ impl BuddyService {
         } else {
             event
         };
-        let reaction = self.brain.evaluate_at(eval_event, now_ms)?;
-        let Some(react) = reaction else {
+        let observed = self.brain.observe_event(eval_event, now_ms)?;
+        let Some(observed) = observed else {
             return Ok((None, effects));
         };
-
-        // Only speaking reactions touch the bubble, pose and marker, and only once the current
-        // quip has had its minimum dwell, unless this is an alert.
-        let dwell_elapsed = self
-            .quip_shown_at_ms
-            .is_none_or(|shown| now_ms.saturating_sub(shown) >= self.quip_min_dwell_ms);
-        let shown =
-            react.quip.is_some() && (dwell_elapsed || is_alert_event_kind(&eval_event.kind));
+        let react = observed.reaction;
+        let shown = observed.shown;
         if shown {
             self.pose.clone_from(&react.pose);
             self.animation = self.resolve_animation_slug(&react.animation);
             self.marker.clone_from(&react.marker);
             self.quip.clone_from(&react.quip);
-            self.quip_shown_at_ms = Some(now_ms);
-            self.llm_requested_for_shown_at_ms = Some(now_ms);
             self.transient_pose_until_ms = None;
-            self.brain.note_quip_shown(eval_event, &react, now_ms);
         }
 
         if react.xp_delta > 0 || react.happiness_delta != 0 {
@@ -1277,7 +1267,7 @@ impl BuddyService {
         }
         .to_owned();
         self.quip = None;
-        self.quip_shown_at_ms = None;
+        self.brain.clear_active_quip();
         self.marker = None;
         self.transient_pose_until_ms =
             if matches!(resolved.as_str(), "snoozing" | "typing" | "idle") {
@@ -1588,7 +1578,7 @@ impl BuddyService {
             };
             self.animation = self.resolve_animation_slug(target_anim);
             self.quip = Some(ask_res.quip.clone());
-            self.quip_shown_at_ms = Some(now_ms);
+            self.brain.note_external_quip(now_ms);
             self.marker = None;
             self.transient_pose_until_ms = Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
             effects.state_dirty = true;
@@ -1737,7 +1727,7 @@ impl BuddyService {
                     Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
             }
         }
-        self.quip_shown_at_ms = Some(now_ms);
+        self.brain.note_external_quip(now_ms);
 
         self.persist_profile()?;
         if let Some(ref db) = self.db {
@@ -2141,13 +2131,13 @@ impl BuddyService {
                 .as_u64()
                 .filter(|ms| QUIP_MIN_DWELL_RANGE_MS.contains(ms))
             {
-                Some(ms) => self.quip_min_dwell_ms = ms,
+                Some(ms) => self.brain.set_quip_min_dwell_ms(ms),
                 None => eprintln!(
                     "owo-buddyd: ignoring invalid {CONFIG_KEY_QUIP_MIN_DWELL_MS} {raw} \
                      (expected ms in {}..={}); keeping {} ms",
                     QUIP_MIN_DWELL_RANGE_MS.start(),
                     QUIP_MIN_DWELL_RANGE_MS.end(),
-                    self.quip_min_dwell_ms
+                    self.brain.quip_min_dwell_ms()
                 ),
             }
         }

@@ -6962,7 +6962,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
 
     use owo_buddyd::{
         BrainKind, BuddyService, BuddyServiceConfig, DiscoveredModel, InferenceDevice, LlmBackend,
-        LocalLlmBrain, run_owod_service_loop,
+        run_owod_service_loop,
     };
     use owo_ctl::{Clock, ConfigSetEntry, UptimeClock};
     use owo_mux::atlas_cache::BuddyPose;
@@ -7222,15 +7222,10 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     bcfg.buddy_enabled = true;
     bcfg.initial_brain = BrainKind::LocalLlm;
     let (mut bsvc, _) = BuddyService::new_manual(bcfg, buddy_clock)?;
-    let llm_brain = LocalLlmBrain::with_backend(
-        models_dir,
-        None,
-        Box::new(StaticAmbientBackend {
-            loaded: false,
-            reply: "live metal reaction!".to_owned(),
-        }),
-    )?;
-    bsvc.set_local_llm(llm_brain);
+    bsvc.set_llm_backend(Box::new(StaticAmbientBackend {
+        loaded: false,
+        reply: "live metal reaction!".to_owned(),
+    }));
     for _ in 0..40 {
         if bsvc.status().model_loaded {
             break;
