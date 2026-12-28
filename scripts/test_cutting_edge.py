@@ -379,8 +379,8 @@ class Activation(unittest.TestCase):
             self.assertFalse((dest / 'owo-authd').exists())
             self.assertFalse((dest / 'OwO Buddy.app/Contents/stale').exists())
 
-            pkg_mux = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-mux-app.sh']
-            pkg_buddy = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-buddy-app.sh']
+            pkg_mux = [c for c in commands if 'scripts/package-owo.py' in c and '--product' in c and c[c.index('--product') + 1] == 'mux']
+            pkg_buddy = [c for c in commands if 'scripts/package-owo.py' in c and '--product' in c and c[c.index('--product') + 1] == 'buddy']
             self.assertEqual(len(pkg_mux), 1)
             self.assertEqual(len(pkg_buddy), 1)
             self.assertIn('--sign', pkg_mux[0])
@@ -1185,7 +1185,7 @@ class Activation(unittest.TestCase):
             self.assertEqual(commands[1], ('./gradlew', '--no-daemon', 'jar'))
             self.assertEqual(cwds[1], plugin_dir)
             self.assertFalse(any(c[0] == 'swift' for c in commands))
-            pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'apps/owo-osrs/scripts/package-app.sh']
+            pkg_cmds = [c for c in commands if 'scripts/package-owo.py' in c and '--product' in c and c[c.index('--product') + 1] == 'osrs']
             self.assertEqual(len(pkg_cmds), 1)
             self.assertIn('--sign', pkg_cmds[0])
             self.assertIn('--bundle-version', pkg_cmds[0])
@@ -1255,7 +1255,7 @@ class Activation(unittest.TestCase):
 
             self.assertEqual(commands[0], ('cargo', 'build', '--locked', '--release', '--bin', 'owo-printd'))
             self.assertFalse(any(c[0] == 'swift' for c in commands))
-            pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'apps/owo-print/scripts/package-app.sh']
+            pkg_cmds = [c for c in commands if 'scripts/package-owo.py' in c and '--product' in c and c[c.index('--product') + 1] == 'print']
             self.assertEqual(len(pkg_cmds), 1)
             self.assertIn('--sign', pkg_cmds[0])
             self.assertIn('--bundle-version', pkg_cmds[0])
@@ -1604,12 +1604,12 @@ class Activation(unittest.TestCase):
 
             self.assertEqual(commands[0], ('swift', 'build', '-c', 'release', '--product', 'owo-frame'))
             self.assertEqual(cwds[0], pkg)
-            bundle_cmds = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh']
+            bundle_cmds = [c for c in commands if 'scripts/package-owo.py' in c and '--product' in c and c[c.index('--product') + 1] == 'frame']
             self.assertEqual(len(bundle_cmds), 1)
-            self.assertEqual(bundle_cmds[0][:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
-            self.assertTrue(bundle_cmds[0][3].startswith('2.0.0.'))
-            self.assertEqual(bundle_cmds[0][4], str(pkg / '.build/release/owo-frame'))
-            self.assertEqual(bundle_cmds[0][5], str(dest / edge.STAGED_APPS_DIRNAME))
+            self.assertIn('--bundle-version', bundle_cmds[0])
+            self.assertTrue(bundle_cmds[0][bundle_cmds[0].index('--bundle-version') + 1].startswith('2.0.0.'))
+            self.assertIn(str(pkg / '.build/release/owo-frame'), bundle_cmds[0])
+            self.assertEqual(bundle_cmds[0][-1], str(dest / edge.STAGED_APPS_DIRNAME))
             self.assertFalse(any(c[:2] == ('codesign', '--force') for c in commands))
             verify_cmds = [c for c in commands if c[:6] == ('codesign', '--verify', '--deep', '--strict', '-v', '--')]
             self.assertEqual(len(verify_cmds), 1)
@@ -1618,61 +1618,35 @@ class Activation(unittest.TestCase):
             self.assertFalse((dest / 'libexec/owo-frame').exists())
 
     def test_stage_swift_bundle_version_gating_for_macros_and_speak(self):
-        # Macros receives --bundle-version when declared, and fails closed on symlinked bundle-app.sh.
+        # Unified packaging always receives --bundle-version; per-script flag probing is gone.
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             source = Path(tmp) / 'monorepo-src'
             pkg = source / 'swift/owo-macros'
             (pkg / '.build/release').mkdir(parents=True)
             (pkg / '.build/release/owo-macrosd').write_text('bin')
-            (pkg / 'scripts').mkdir()
-            (pkg / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
             dest = self.root / 'staged-macros-bv'
             dest.mkdir()
             commands = []
             with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
                 edge.stage('macros', source, dest)
-            bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
-            self.assertEqual(bundle_cmd[:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
+            bundle_cmd = [c for c in commands if 'scripts/package-owo.py' in c and '--product' in c and c[c.index('--product') + 1] == 'macros'][0]
+            self.assertIn('--bundle-version', bundle_cmd)
 
-            real_script = Path(tmp) / 'outside-bundle.sh'
-            real_script.write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
-            (pkg / 'scripts/bundle-app.sh').unlink()
-            (pkg / 'scripts/bundle-app.sh').symlink_to(real_script)
-            commands.clear()
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'monorepo-speak-src'
+            pkg = source / 'swift/owo-speak'
+            (pkg / '.build/release').mkdir(parents=True)
+            (pkg / '.build/release/owo-speak').write_text('bin')
+            (pkg / '.build/release/owo-core-xpc').write_text('xpc')
+            dest = self.root / 'staged-speak-bv'
+            dest.mkdir()
+            commands = []
             with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
-                edge.stage('macros', source, dest)
-            bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
-            self.assertNotIn('--bundle-version', bundle_cmd)
-
-        # Speak omits --bundle-version when only mentioned in comments or absent, and passes it when a case branch declares it.
-        cases = [
-            ('absent', '#!/usr/bin/env bash\ncase "$1" in\n  --version) ;;\nesac\n', False),
-            ('comment_only', '#!/usr/bin/env bash\n# TODO: add --bundle-version\ncase "$1" in\n  --version) ;;\nesac\n', False),
-            ('case_branch', '#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n', True),
-        ]
-        for label, script_body, supports_bv in cases:
-            with self.subTest(speak_case=label), tempfile.TemporaryDirectory(dir=self.root) as tmp:
-                source = Path(tmp) / 'monorepo-speak-src'
-                pkg = source / 'swift/owo-speak'
-                (pkg / '.build/release').mkdir(parents=True)
-                (pkg / '.build/release/owo-speak').write_text('bin')
-                (pkg / '.build/release/owo-core-xpc').write_text('xpc')
-                (pkg / 'scripts').mkdir()
-                (pkg / 'scripts/bundle-app.sh').write_text(script_body)
-                dest = self.root / f'staged-speak-{label}'
-                dest.mkdir()
-                commands = []
-                with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
-                    edge.stage('speak', source, dest)
-                bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
-                if supports_bv:
-                    self.assertEqual(bundle_cmd[:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
-                    self.assertEqual(bundle_cmd[4], str(pkg / '.build/release/owo-speak'))
-                    self.assertEqual(bundle_cmd[5], str(pkg / '.build/release/owo-core-xpc'))
-                else:
-                    self.assertNotIn('--bundle-version', bundle_cmd)
-                    self.assertEqual(bundle_cmd[2], str(pkg / '.build/release/owo-speak'))
-                    self.assertEqual(bundle_cmd[3], str(pkg / '.build/release/owo-core-xpc'))
+                edge.stage('speak', source, dest)
+            bundle_cmd = [c for c in commands if 'scripts/package-owo.py' in c and '--product' in c and c[c.index('--product') + 1] == 'speak'][0]
+            self.assertIn('--bundle-version', bundle_cmd)
+            self.assertIn(str(pkg / '.build/release/owo-speak'), bundle_cmd)
+            self.assertIn(str(pkg / '.build/release/owo-core-xpc'), bundle_cmd)
 
     def test_stage_all_products_shares_one_cargo_target_and_one_bundle_version(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:

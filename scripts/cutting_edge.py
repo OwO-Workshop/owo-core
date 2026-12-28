@@ -411,17 +411,6 @@ def _build_log_path(source):
     return source.parent / 'build.log'
 
 
-def _bundle_script_supports_bundle_version(source):
-    bundle_script = source / 'scripts' / 'bundle-app.sh'
-    if not bundle_script.is_file() or bundle_script.is_symlink():
-        return False
-    try:
-        text = bundle_script.read_text(encoding='utf-8', errors='ignore')
-    except OSError:
-        return False
-    return bool(re.search(r'(?m)^\s*(?:[^#\n]*\|)?--bundle-version(?:\)|=|\|)', text))
-
-
 def _has_system_extension(app_name, *extra_dirs):
     for container in (*default_app_dirs(), *extra_dirs):
         if container is not None and (Path(container) / app_name / 'Contents/Library/SystemExtensions').exists():
@@ -521,10 +510,12 @@ def stage(products, source, destination):
         stage_manifests(source, destination)
         stage_packs(source, destination)
 
-        run('bash', 'scripts/package-mux-app.sh', '--sign', '--bundle-version', bundle_version,
-            '--binary', source / 'target/release/owo-mux', '--out', staged_apps_dir)
-        run('bash', 'scripts/package-buddy-app.sh', '--sign', '--bundle-version', bundle_version,
-            '--binary', source / 'target/release/owo-buddy-app', '--out', staged_apps_dir)
+        run('python3', '-B', 'scripts/package-owo.py', 'package', '--product', 'mux', '--sign',
+            '--bundle-version', bundle_version, '--binary', source / 'target/release/owo-mux',
+            '--ptyd-binary', source / 'target/release/owo-ptyd', '--out', staged_apps_dir)
+        run('python3', '-B', 'scripts/package-owo.py', 'package', '--product', 'buddy', '--sign',
+            '--bundle-version', bundle_version, '--binary', source / 'target/release/owo-buddy-app',
+            '--out', staged_apps_dir)
 
     for product in active_products:
         if product == 'core':
@@ -539,8 +530,8 @@ def stage(products, source, destination):
             if not (rust_bin.is_file() and os.access(rust_bin, os.X_OK)):
                 raise RuntimeError(f'missing {product} executable')
             pkg_cmd = [
-                'bash', f'{subdir}/scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
-                '--binary', rust_bin,
+                'python3', '-B', 'scripts/package-owo.py', 'package', '--product', product,
+                '--sign', '--bundle-version', bundle_version, '--binary', rust_bin,
             ]
             if product == 'osrs':
                 plugin_dir = source / subdir / 'runelite-plugin'
@@ -556,12 +547,13 @@ def stage(products, source, destination):
             targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
             for name in targets:
                 run('swift', 'build', '-c', 'release', '--product', name, cwd=pkg_dir)
-            bundle_cmd = ['bash', 'scripts/bundle-app.sh']
-            if _bundle_script_supports_bundle_version(pkg_dir):
-                bundle_cmd.extend(['--bundle-version', bundle_version])
+            bundle_cmd = [
+                'python3', '-B', 'scripts/package-owo.py', 'package', '--product', product,
+                '--legacy-swift', '--bundle-version', bundle_version,
+            ]
             bundle_cmd.extend(pkg_dir / '.build/release' / name for name in targets)
             bundle_cmd.append(staged_apps_dir)
-            run(*bundle_cmd, cwd=pkg_dir)
+            run(*bundle_cmd)
         # Companion packaging scripts sign with Hardened Runtime, unified Dev<->Prod DR, and
         # entitlements; never re-sign and strip them. Verify with `-v` so DRs are checked too.
         run('codesign', '--verify', '--deep', '--strict', '-v', '--', app)

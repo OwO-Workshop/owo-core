@@ -78,19 +78,23 @@ cargo test -p owo-mux --locked --all-features --bench buddy_sprites_bench -- --t
 echo "==> [5/8] OwO Mux, Buddy, Print & OSRS .app bundle layout & runtime biome pack checks"
 cargo build -p owo-mux --locked --bin owo-mux
 MUX_BIN_PATH="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/owo-mux"
-bash scripts/package-mux-app.sh --check --no-sign --binary "$MUX_BIN_PATH"
-bash scripts/package-buddy-app.sh --check --no-sign
-bash apps/owo-print/scripts/package-app.sh --check --no-sign
-bash apps/owo-osrs/scripts/package-app.sh --check --no-sign
+python3 -B scripts/package-owo.py package --product mux --check --no-sign --binary "$MUX_BIN_PATH"
+python3 -B scripts/package-owo.py package --product buddy --check --no-sign
+python3 -B scripts/package-owo.py package --product print --check --no-sign
+python3 -B scripts/package-owo.py package --product osrs --check --no-sign
+python3 -B scripts/package-owo.py package --product macros --check --no-sign
+python3 -B scripts/package-owo.py package --product frame --check --no-sign
+python3 -B scripts/package-owo.py package --product speak --check --no-sign
 if [ "$WITH_JAVA" -eq 1 ]; then
   echo "==> [5/8 +java] RuneLite plugin Java 11 tests, JAR build & OwO OSRS.app --plugin-jar check"
   (
     cd "$ROOT_DIR/apps/owo-osrs/runelite-plugin"
     ./gradlew --no-daemon test jar
   )
-  bash apps/owo-osrs/scripts/package-app.sh --check --no-sign \
+  python3 -B scripts/package-owo.py package --product osrs --check --no-sign \
     --plugin-jar "$ROOT_DIR/apps/owo-osrs/runelite-plugin/build/libs/owo-osrs-bridge.jar"
 fi
+python3 -B scripts/test_owo_packaging.py
 python3 -B scripts/test_codesign_owo.py
 # #297 / #537: embedded-fun-assets must stay deleted and all 14 built-in biome packs must validate strictly.
 for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watch.sh scripts/cutting_edge.py; do

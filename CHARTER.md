@@ -167,9 +167,7 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 
 | Repo / Scope | Contents / Role |
 |---|---|
-| `OwO-Workshop/owo-core` (`Cargo.toml`) | 11 workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`) plus `spec/` schemas, fonts, and assets. |
-| `OwO-Workshop/owo-speak` | Native Swift / CoreML / ANE dictation daemon and floating `NSPanel` pill (`service_id = "speak"`). |
+| `OwO-Workshop/owo-core` (`Cargo.toml`) | Unified monorepo: workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`), `apps/{owo-print,owo-osrs}`, `swift/{owo-macros,owo-speak,owo-frame}`, plus `spec/` schemas, fonts, and assets. Shared `.app` packaging, inside-out signing, and Zone-B1 verification live in `scripts/owo_packaging/`. |
 | OwO Hardware *(paused — post-MVP)* | `OwO Pad` (`RP2040`, `VID 0x1209`) & `OwO Terminal` (`ESP32-S3`, `VID 0x303A`) firmware, CAD/ECAD, and hardware tooling (host broker `owo-hw-broker` with `service_id = "hw"` ships in `owo-core`). |
-| `OwO-Workshop/owo-macros` | Native Swift `CGEventTap` + `hw.input.key` macro router (`service_id = "macros"`). |
 | `OwO-Workshop/owo-harness` | Layer 0 agent harness, rules, skills, and workflow tooling (`service_id = "harness"`). |
 | `OwO-Workshop/homebrew-owo` | Homebrew tap and release bottling for The OwO Line v2. |

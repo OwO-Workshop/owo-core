@@ -78,6 +78,9 @@ jobs:
             signing:
               - 'scripts/codesign-owo.sh'
               - 'scripts/test_codesign_owo.py'
+              - 'scripts/package-owo.py'
+              - 'scripts/owo_packaging/**'
+              - 'scripts/test_owo_packaging.py'
             spec:
               - 'spec/**'
             ci_meta:
