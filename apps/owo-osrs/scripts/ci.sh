@@ -20,7 +20,7 @@ cargo clippy --locked --all-targets -- -D warnings
 echo "==> [3/6] RuneLite plugin Java 11 tests & JAR build"
 (
   cd "$ROOT_DIR/runelite-plugin"
-  ./gradlew --no-daemon test jar
+  ./gradlew --no-daemon --dependency-verification=strict test jar
 )
 BRIDGE_JAR="$ROOT_DIR/runelite-plugin/build/libs/owo-osrs-bridge.jar"
 

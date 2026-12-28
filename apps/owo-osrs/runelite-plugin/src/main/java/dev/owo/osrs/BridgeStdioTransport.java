@@ -158,9 +158,13 @@ public final class BridgeStdioTransport {
             conn.close();
         }
         Thread t = loopThread;
-        if (t != null) {
+        if (t != null && t != Thread.currentThread()) {
             t.interrupt();
         }
+    }
+
+    boolean isRunning() {
+        return running.get();
     }
 
     public boolean sendServiceCall(String serviceId, String action, JsonObject arguments) {

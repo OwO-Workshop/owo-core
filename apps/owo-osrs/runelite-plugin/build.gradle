@@ -17,6 +17,11 @@ repositories {
     }
 }
 
+dependencyLocking {
+    lockAllConfigurations()
+    lockMode = LockMode.STRICT
+}
+
 dependencies {
     compileOnly 'net.runelite:client:1.13.9'
     compileOnly 'com.google.code.gson:gson:2.8.5'
@@ -26,7 +31,7 @@ dependencies {
     testImplementation 'com.google.code.gson:gson:2.8.5'
     testImplementation 'org.slf4j:slf4j-api:1.7.25'
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.3'
-    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.3'
 }
 
 tasks.withType(JavaCompile).configureEach {

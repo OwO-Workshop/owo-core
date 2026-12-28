@@ -313,4 +313,8 @@ public final class ScreenshotCaptureHandler {
         closed.set(true);
         encodeExecutor.shutdownNow();
     }
+
+    boolean isShutdown() {
+        return closed.get() && encodeExecutor.isShutdown();
+    }
 }

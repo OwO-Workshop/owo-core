@@ -58,6 +58,9 @@ public final class AlertForwarder {
 
     public void onConnected() {
         synchronized (lock) {
+            if (closed) {
+                return;
+            }
             bridgeConnected = true;
             lastSentJson = null;
             emitDedupLocked();
@@ -240,9 +243,15 @@ public final class AlertForwarder {
         }
     }
 
+    boolean isShutdown() {
+        synchronized (lock) {
+            return closed;
+        }
+    }
+
     /** Emits under {@code lock} so updates stay strictly ordered and dedup only advances on send success. */
     private void emitDedupLocked() {
-        if (!bridgeConnected) {
+        if (!bridgeConnected || closed) {
             return;
         }
         JsonObject payload = buildPayloadLocked();

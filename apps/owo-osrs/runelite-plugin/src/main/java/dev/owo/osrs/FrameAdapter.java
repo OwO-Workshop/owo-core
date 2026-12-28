@@ -1,9 +1,13 @@
 package dev.owo.osrs;
 
 import java.awt.Component;
+import java.awt.Frame;
 import java.awt.Rectangle;
 import java.awt.Window;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.event.WindowEvent;
+import java.awt.event.WindowFocusListener;
 import java.lang.reflect.Field;
 import javax.swing.JFrame;
 import javax.swing.SwingUtilities;
@@ -39,15 +43,23 @@ public interface FrameAdapter {
 
     void dispatchWindowClosing();
 
-    /** Production Swing/AWT adapter backed by RuneLite's {@link JFrame}. */
-    final class AwtFrameAdapter implements FrameAdapter {
+    /** Production Swing/AWT adapter backed by RuneLite's {@link JFrame} and canvas interaction listeners. */
+    final class AwtFrameAdapter extends MouseAdapter implements FrameAdapter, WindowFocusListener {
         private static final Logger log = LoggerFactory.getLogger(AwtFrameAdapter.class);
-        private final JFrame frame;
+        private final Runnable interactionCallback;
+        private volatile JFrame frame;
+        private volatile Component attachedCanvas;
         private ContainableFrame.Mode lastWrittenMode;
 
         public AwtFrameAdapter(JFrame frame) {
+            this.interactionCallback = null;
             this.frame = frame;
             this.lastWrittenMode = readLiveMode(frame);
+        }
+
+        public AwtFrameAdapter(Runnable interactionCallback) {
+            this.interactionCallback = interactionCallback;
+            this.lastWrittenMode = ContainableFrame.Mode.RESIZING;
         }
 
         public static JFrame locateJFrame(Component canvas) {
@@ -71,48 +83,107 @@ public interface FrameAdapter {
             return fallback;
         }
 
-        public JFrame getFrame() {
-            return frame;
+        public static void runOnEdtBestEffort(Runnable task) {
+            if (SwingUtilities.isEventDispatchThread()) {
+                task.run();
+                return;
+            }
+            try {
+                SwingUtilities.invokeAndWait(task);
+            } catch (Throwable t) {
+                log.debug("EDT invokeAndWait fell back to invokeLater: {}", t.toString());
+                SwingUtilities.invokeLater(task);
+            }
+        }
+
+        public FrameAdapter resolveOnEdt(Component canvas) {
+            if (canvas != null && canvas != attachedCanvas) {
+                if (attachedCanvas != null) {
+                    attachedCanvas.removeMouseListener(this);
+                }
+                canvas.addMouseListener(this);
+                attachedCanvas = canvas;
+            }
+            if (frame == null) {
+                JFrame located = locateJFrame(canvas);
+                if (located != null) {
+                    frame = located;
+                    lastWrittenMode = readLiveMode(located);
+                    located.addWindowFocusListener(this);
+                }
+            }
+            return frame != null ? this : null;
+        }
+
+        public void detachOnEdt() {
+            Component canvas = attachedCanvas;
+            attachedCanvas = null;
+            if (canvas != null) {
+                canvas.removeMouseListener(this);
+            }
+            JFrame f = frame;
+            frame = null;
+            if (f != null) {
+                f.removeWindowFocusListener(this);
+            }
         }
 
         @Override
         public Rectangle getBounds() {
-            return frame.getBounds();
+            JFrame f = frame;
+            return f != null ? f.getBounds() : null;
         }
 
         @Override
         public void setBounds(Rectangle bounds) {
-            frame.setBounds(bounds);
+            JFrame f = frame;
+            if (f != null) {
+                f.setBounds(bounds);
+            }
         }
 
         @Override
         public boolean isAlwaysOnTop() {
-            return frame.isAlwaysOnTop();
+            JFrame f = frame;
+            return f != null && f.isAlwaysOnTop();
         }
 
         @Override
         public void setAlwaysOnTop(boolean alwaysOnTop) {
-            frame.setAlwaysOnTop(alwaysOnTop);
+            JFrame f = frame;
+            if (f != null) {
+                f.setAlwaysOnTop(alwaysOnTop);
+            }
         }
 
         @Override
         public int getExtendedState() {
-            return frame.getExtendedState();
+            JFrame f = frame;
+            return f != null ? f.getExtendedState() : Frame.NORMAL;
         }
 
         @Override
         public void setExtendedState(int state) {
-            frame.setExtendedState(state);
+            JFrame f = frame;
+            if (f != null) {
+                f.setExtendedState(state);
+            }
         }
 
         @Override
         public void toFront() {
-            frame.toFront();
+            JFrame f = frame;
+            if (f != null) {
+                f.toFront();
+            }
         }
 
         @Override
         public void toBack() {
-            frame.toBack();
+            JFrame f = frame;
+            if (f != null) {
+                f.toBack();
+            }
         }
 
         @Override
@@ -126,15 +197,37 @@ public interface FrameAdapter {
             if (mode == null) {
                 return;
             }
-            if (frame instanceof ContainableFrame) {
-                ((ContainableFrame) frame).setContainedInScreen(mode);
+            JFrame f = frame;
+            if (f instanceof ContainableFrame) {
+                ((ContainableFrame) f).setContainedInScreen(mode);
             }
             lastWrittenMode = mode;
         }
 
         @Override
         public void dispatchWindowClosing() {
-            frame.dispatchEvent(new WindowEvent(frame, WindowEvent.WINDOW_CLOSING));
+            JFrame f = frame;
+            if (f != null) {
+                f.dispatchEvent(new WindowEvent(f, WindowEvent.WINDOW_CLOSING));
+            }
+        }
+
+        @Override
+        public void mousePressed(MouseEvent e) {
+            if (interactionCallback != null) {
+                interactionCallback.run();
+            }
+        }
+
+        @Override
+        public void windowGainedFocus(WindowEvent e) {
+            if (interactionCallback != null) {
+                interactionCallback.run();
+            }
+        }
+
+        @Override
+        public void windowLostFocus(WindowEvent e) {
         }
 
         private static ContainableFrame.Mode readLiveMode(JFrame frame) {
