@@ -170,23 +170,55 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _onAuthPermReportError: (@Sendable (any Error) -> Void)?
     private var _onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)?
     private var _onCameraOverlayChanged: (@Sendable (Bool) -> Void)?
-    private var _setup: SpeakSetupCoordinator?
-    private var _permissionGuard: SpeakActionPermissionGuard?
-    private var _permissionsStatusProvider: (@Sendable () -> SpeakSetupStatus)?
+    private var _permissions: SpeakPermissions?
     private let authPermLatch = AuthPermReportLatch()
     private var _authPermRetryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
     fileprivate var inboundPublishQueue: InboundPublishQueue?
-    public var setup: SpeakSetupCoordinator? {
-        get { callbackLock.withLock { _setup } }
-        set { callbackLock.withLock { _setup = newValue } }
+    public var permissions: SpeakPermissions? {
+        get { callbackLock.withLock { _permissions } }
+        set { callbackLock.withLock { _permissions = newValue } }
     }
-    public var permissionGuard: SpeakActionPermissionGuard? {
-        get { callbackLock.withLock { _permissionGuard } }
-        set { callbackLock.withLock { _permissionGuard = newValue } }
-    }
-    public var permissionsStatusProvider: (@Sendable () -> SpeakSetupStatus)? {
-        get { callbackLock.withLock { _permissionsStatusProvider } }
-        set { callbackLock.withLock { _permissionsStatusProvider = newValue } }
+
+    /// Builds the single Speak permission owner bound to this dispatcher's StateTable and `auth.perm_report` transport.
+    public func makePermissions(
+        adapter: any TccOsAdapter,
+        cameraExtension: any CameraExtensionPort,
+        guiCapable: Bool,
+        clock: any SpeakClock,
+        activateAppForPrompt: @escaping @Sendable () -> Void = {},
+        onOpenSettingsTab: @escaping @Sendable () -> Void = {},
+        onExecuteAction: @escaping @Sendable (PendingUserAction) -> Void = { _ in },
+        onPermissionError: @escaping @Sendable (String) -> Void = { _ in },
+        onPermissionsChanged: @escaping @Sendable () -> Void = {}
+    ) -> SpeakPermissions {
+        SpeakPermissions(
+            adapter: adapter,
+            cameraExtension: cameraExtension,
+            guiCapable: guiCapable,
+            clock: clock,
+            activateAppForPrompt: activateAppForPrompt,
+            onOpenSettingsTab: onOpenSettingsTab,
+            onExecuteAction: onExecuteAction,
+            onPermissionError: onPermissionError,
+            onPermissionsChanged: onPermissionsChanged,
+            publishState: { [weak self] payload, granted in
+                self?.controller.publishPermissionsState(payload, allRequiredGranted: granted)
+            },
+            authPermReporter: { [weak self] arguments in
+                guard let self else { return }
+                guard let reporter = self.callbackLock.withLock({ self._authPermReporter }) else { return }
+                try reporter(arguments)
+            },
+            authReportQueue: authReportQueue,
+            isStandalone: { [weak self] in self?.isStandalone ?? true },
+            onAuthPermReportError: { [weak self] error in
+                self?.onAuthPermReportError?(error)
+            },
+            onStatePublishError: { [weak self] error in
+                guard let self else { return }
+                self.callbackLock.withLock { self._onStatePublishError }?(error)
+            }
+        )
     }
     public var onAuthPermReportError: (@Sendable (any Error) -> Void)? {
         get { callbackLock.withLock { _onAuthPermReportError } }
@@ -292,15 +324,23 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         watchingTargets explicitWatching: Set<SpeakSetupTarget>? = nil,
         checkedAtUnixMs: UInt64 = SpeakWallClock.nowUnixMs()
     ) {
-        let (activeSetup, statusProvider) = callbackLock.withLock { (_setup, _permissionsStatusProvider) }
-        guard let resolved = explicitStatus ?? activeSetup?.currentStatus() ?? statusProvider?() else { return }
-        let resolvedGuiCapable = guiCapable ?? (activeSetup != nil)
+        let activePermissions = callbackLock.withLock { _permissions }
+        if let activePermissions, explicitStatus == nil {
+            activePermissions.publishSnapshot(
+                guiCapable: guiCapable,
+                watchingTargets: explicitWatching,
+                checkedAtUnixMs: checkedAtUnixMs
+            )
+            return
+        }
+        guard let resolved = explicitStatus ?? activePermissions?.snapshot() else { return }
+        let resolvedGuiCapable = guiCapable ?? (activePermissions?.guiCapable ?? false)
         let watching: Set<SpeakSetupTarget>
         if let explicitWatching {
             watching = explicitWatching
-        } else if let activeSetup {
+        } else if let activePermissions {
             var set: Set<SpeakSetupTarget> = [.accessibility]
-            if let pending = activeSetup.pendingTarget {
+            if let pending = activePermissions.pendingSetupTarget {
                 set.insert(pending)
             }
             watching = set
@@ -325,6 +365,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     /// Resets the `auth.perm_report` deduplication latch across session teardown/reconnect.
     internal func resetAuthPermReportGuard() {
         authPermLatch.reset()
+        permissions?.resetAuthPermReportLatch()
     }
 
     internal var authPermRetryDelaysSec: [TimeInterval] {
@@ -707,7 +748,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 let dictations = (try? controller.vault.listRecords(kind: .dictation)) ?? []
                 let meetings = (try? controller.vault.listRecords(kind: .meeting)) ?? []
                 let snippets = (try? controller.vault.listSnippets()) ?? []
-                let setupStatus = setup?.status()
+                let setupStatus = permissions?.snapshot()
                 studioSnapshot = SpeakStudioCaptureSnapshot(
                     selectedTab: tab,
                     isPinned: false,
@@ -718,7 +759,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                     snippets: snippets.sorted { $0.updated_at_ms > $1.updated_at_ms },
                     config: cfg,
                     isNativeMinimalOnlyEnforced: skinRegistry.isNativeMinimalOnlyEnforced,
-                    permissions: setupStatus?.permissions ?? .current(),
+                    permissions: setupStatus?.permissions ?? SpeakPermissionsSnapshot.from(adapter: LiveMacTccOsAdapter()),
                     cameraExtensionStatus: setupStatus?.extensionStatus ?? .devBuildNoExtension
                 )
             } else {
@@ -736,7 +777,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         case "speak.inject":
             let batch = try JSONValue.object(arguments).decode(SpeakInjectBatchParams.self)
             var preflightAudio: (@Sendable () throws -> Void)?
-            if let guardRef = permissionGuard {
+            if let guardRef = permissions {
                 preflightAudio = { try guardRef.preflightAudioForRPC(action: "speak.inject") }
             }
             let report = try injector.inject(batch: batch, context: callContext, preflightAudio: preflightAudio)
@@ -849,10 +890,10 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             } else {
                 mode = .auto
             }
-            guard let setup else {
+            guard let permissions, permissions.guiCapable else {
                 throw OwoCtlError.invalidParams("Open the Speak app to request permissions")
             }
-            let reply = try setup.requestPermission(target, mode: mode)
+            let reply = try permissions.requestPermission(target, mode: mode)
             publishPermissionsSnapshot()
             return reply
 
@@ -861,10 +902,10 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                   let target = SpeakSetupTarget(rawValue: raw) else {
                 throw OwoCtlError.invalidParams("Expected one valid setup target")
             }
-            guard let setup else {
+            guard let permissions, permissions.guiCapable else {
                 throw OwoCtlError.invalidParams("Open the Speak app to request permissions")
             }
-            try setup.request(target)
+            try permissions.requestSetup(target)
             publishPermissionsSnapshot()
             return ["requested": .string(target.rawValue)]
 
@@ -873,7 +914,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 throw OwoCtlError.invalidParams("speak.camera_overlay_set requires boolean 'enabled'")
             }
             if enabled {
-                try permissionGuard?.preflightCameraForRPC(action: "speak.camera_overlay_set")
+                try permissions?.preflightCameraForRPC(action: "speak.camera_overlay_set")
             }
             _ = try applyLocalUserSetting(key: "speak.camera_overlay", value: .bool(enabled))
             let camCallback = callbackLock.withLock { _onCameraOverlayChanged }
@@ -881,11 +922,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             return try currentCameraStatusPayload()
 
         case "speak.dictation_start", "dictation.start":
-            try permissionGuard?.preflightAudioForRPC(action: "speak.dictation_start")
+            try permissions?.preflightAudioForRPC(action: "speak.dictation_start")
             return try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
 
         case "speak.dictation_toggle", "dictation.toggle":
-            let guardRef = permissionGuard
+            let guardRef = permissions
             let outcome = try controller.toggleDictationWithOutcome(
                 activeTarget: arguments["active_target"]?.stringValue,
                 language: arguments["language"]?.stringValue ?? "en",
@@ -912,7 +953,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
 
         case "speak.meeting_start", "meeting.start":
-            try permissionGuard?.preflightAudioForRPC(action: "speak.meeting_start")
+            try permissions?.preflightAudioForRPC(action: "speak.meeting_start")
             return try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
 
         default:
@@ -935,7 +976,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         )
         var payload = try JSONValue.fromEncodable(overlayState)
         payload["native_minimal_only"] = .bool(appearance.isNativeMinimalOnlyEnforced)
-        payload["setup"] = setup.map { .object($0.payload) } ?? .null
+        payload["setup"] = permissions.map { .object($0.cameraStatusPayload()) } ?? .null
         return payload
     }
 

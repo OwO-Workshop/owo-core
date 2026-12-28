@@ -37,9 +37,12 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let settingsOpened = LockedCounter()
         let changedCount = LockedCounter()
 
-        let guardEngine = SpeakActionPermissionGuard(
-            backend: backend,
+        let guardEngine = SpeakPermissions(
+            adapter: backend,
+            cameraExtension: StaticCameraExtensionPort(),
+            guiCapable: true,
             clock: clock,
+            activateAppForPrompt: { backend.activateAppForPrompt() },
             onOpenSettingsTab: { settingsOpened.increment() },
             onExecuteAction: { executed.append($0) },
             onPermissionError: { errors.append($0) },
@@ -47,7 +50,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
 
         // 1. Both notDetermined -> activates .accessory app, prompts Mic then Speech sequentially, auto-resumes on grant.
-        let startedImmediately = guardEngine.runOrRequestAudioPermissions(
+        let startedImmediately = guardEngine.runOrRequestAudio(
             for: .startDictation(activeTarget: "hotkey:cmd_shift_d", language: "en-US")
         )
         XCTAssertFalse(startedImmediately)
@@ -58,7 +61,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(guardEngine.pendingAction, .startDictation(activeTarget: "hotkey:cmd_shift_d", language: "en-US"))
 
         // Second tap while prompt is in flight must NOT trigger denial or duplicate prompt.
-        XCTAssertFalse(guardEngine.runOrRequestAudioPermissions(
+        XCTAssertFalse(guardEngine.runOrRequestAudio(
             for: .startDictation(activeTarget: "hotkey:cmd_shift_d", language: "en-US")
         ))
         XCTAssertEqual(backend.micPromptCount, 1)
@@ -80,7 +83,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         // 2. Denied Mic -> opens Studio Settings + Privacy_Microphone, auto-resumes on didBecomeActive within 60s TTL.
         backend.set(microphone: .denied, speech: .granted)
-        let startedDenied = guardEngine.runOrRequestAudioPermissions(
+        let startedDenied = guardEngine.runOrRequestAudio(
             for: .startMeeting(title: "Local Meeting", language: "en-US")
         )
         XCTAssertFalse(startedDenied)
@@ -97,12 +100,12 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         // 3. Denied Speech -> expires after 60s TTL and must NOT auto-resume stale action.
         backend.set(microphone: .granted, speech: .denied)
-        _ = guardEngine.runOrRequestAudioPermissions(
+        _ = guardEngine.runOrRequestAudio(
             for: .toggleDictation(activeTarget: "pill:status_badge", language: "en-US")
         )
         XCTAssertEqual(backend.openedSettingsURLs.last, SpeakSetupTarget.speech.settingsURL)
 
-        clock.advance(byMs: SpeakActionPermissionGuard.defaultResumeTTLMs + 1)
+        clock.advance(byMs: SpeakPermissions.defaultResumeTTLMs + 1)
         backend.set(microphone: .granted, speech: .granted)
         XCTAssertFalse(guardEngine.recheckAndResumeIfReady())
         XCTAssertEqual(executed.items.count, 2)
@@ -168,19 +171,22 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         let settingsOpened = LockedCounter()
         let cameraGrantedCallbacks = LockedCounter()
-        let guardEngine = SpeakActionPermissionGuard(
-            backend: backend,
+        let guardEngine = SpeakPermissions(
+            adapter: backend,
+            cameraExtension: StaticCameraExtensionPort(),
+            guiCapable: true,
             clock: ManualSpeakClock(initialMs: 1_000),
+            activateAppForPrompt: { backend.activateAppForPrompt() },
             onOpenSettingsTab: { settingsOpened.increment() },
             onExecuteAction: { _ in }
         )
 
         // Auto-Paste missing Accessibility -> prompts once with prompt: true, never spams on 2nd call.
-        XCTAssertFalse(guardEngine.handleAutoPasteAccessibilityMissing())
+        XCTAssertFalse(guardEngine.checkAutoPasteAccessibility(isInteractive: true))
         XCTAssertEqual(backend.accessibilityPromptFlags, [true])
         XCTAssertEqual(settingsOpened.value, 1)
 
-        XCTAssertFalse(guardEngine.handleAutoPasteAccessibilityMissing())
+        XCTAssertFalse(guardEngine.checkAutoPasteAccessibility(isInteractive: true))
         XCTAssertEqual(backend.accessibilityPromptFlags, [true])
 
         // Camera notDetermined -> prompts and invokes onGranted callback when user approves.
@@ -328,31 +334,23 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(commandNames.contains("speak.setup_request"))
 
         // Async extension completion stays pending until completion closure fires (OSSystemExtensionRequestDelegate parity).
-        let stateBox = LockedSetupBox(
-            permissions: SpeakPermissionsSnapshot(
-                microphone: .notDetermined,
-                speech: .denied,
-                accessibility: .denied,
-                camera: .granted
-            ),
-            extensionStatus: .notInstalled
+        let adapter = FakeTccOsAdapter(
+            accessibilityTrusted: false,
+            postEventTrusted: false,
+            microphone: .notDetermined,
+            speech: .denied,
+            camera: .granted,
+            promptGrantsImmediately: true
         )
-        let pendingCompletion = LockedCompletionBox()
-        let recordedCalls = LockedArray<(SpeakSetupTarget, SpeakPermissionMode)>()
-
-        dispatcher.setup = SpeakSetupCoordinator(
-            status: { stateBox.status },
-            performWithMode: { target, mode, completion in
-                recordedCalls.append((target, mode))
-                if target == .cameraExtension {
-                    pendingCompletion.set(completion)
-                } else {
-                    if target == .microphone && mode == .prompt {
-                        stateBox.grantMic()
-                    }
-                    completion()
-                }
-            }
+        let cameraPort = StaticCameraExtensionPort(
+            snapshot: CameraExtensionSnapshot(extensionStatus: .notInstalled)
+        )
+        cameraPort.holdActivate = true
+        dispatcher.permissions = dispatcher.makePermissions(
+            adapter: adapter,
+            cameraExtension: cameraPort,
+            guiCapable: true,
+            clock: clock
         )
 
         // Publish unified StateTable `permissions` (`schema_version: 1`)
@@ -394,7 +392,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             params: ["permission": .string("camera_extension")]
         )
         XCTAssertEqual(extReply["action_taken"]?.stringValue, "activated")
-        XCTAssertEqual(dispatcher.setup?.pendingTarget, .cameraExtension)
+        XCTAssertEqual(dispatcher.permissions?.pendingSetupTarget, .cameraExtension)
         let afterExtPublish = try XCTUnwrap(published.items.last)
         let afterExtItems = try XCTUnwrap(afterExtPublish.payload["items"]?.arrayValue)
         let extItem = try XCTUnwrap(afterExtItems.first { $0.objectValue?["id"]?.stringValue == "camera_extension" }?.objectValue)
@@ -405,20 +403,17 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             method: "speak.request_permission",
             params: ["permission": .string("speech"), "mode": .string("open_settings")]
         ))
-        pendingCompletion.complete()
-        XCTAssertNil(dispatcher.setup?.pendingTarget)
+        cameraPort.completeActivate()
+        XCTAssertNil(dispatcher.permissions?.pendingSetupTarget)
 
         // mode == .prompt on unactivatable cameraExtension (camera not granted) returns "unavailable" (never opens Settings).
-        let unreadySetup = SpeakSetupCoordinator(
-            status: {
-                SpeakSetupStatus(
-                    permissions: SpeakPermissionsSnapshot(microphone: .granted, speech: .granted, accessibility: .denied, camera: .notDetermined),
-                    extensionStatus: .notInstalled
-                )
-            },
-            performWithMode: { _, _, done in done() }
+        let unready = SpeakPermissions(
+            adapter: FakeTccOsAdapter(microphone: .granted, speech: .granted, camera: .notDetermined),
+            cameraExtension: StaticCameraExtensionPort(snapshot: CameraExtensionSnapshot(extensionStatus: .notInstalled)),
+            guiCapable: true,
+            clock: clock
         )
-        let unreadyReply = try unreadySetup.requestPermission(.cameraExtension, mode: .prompt)
+        let unreadyReply = try unready.requestPermission(.cameraExtension, mode: .prompt)
         XCTAssertEqual(unreadyReply["action_taken"]?.stringValue, "unavailable")
 
         // Backward-compatible alias `speak.setup_request` still works cleanly.
@@ -1554,14 +1549,17 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         let settingsOpened = LockedCounter()
         let permChanged = LockedCounter()
-        let guardEngine = SpeakActionPermissionGuard(
-            backend: backend,
+        let guardEngine = SpeakPermissions(
+            adapter: backend,
+            cameraExtension: StaticCameraExtensionPort(),
+            guiCapable: true,
             clock: clock,
+            activateAppForPrompt: { backend.activateAppForPrompt() },
             onOpenSettingsTab: { settingsOpened.increment() },
             onExecuteAction: { _ in XCTFail("RPC pre-flight must never dispatch deferred UI actions") },
             onPermissionsChanged: { permChanged.increment() }
         )
-        dispatcher.permissionGuard = guardEngine
+        dispatcher.permissions = guardEngine
 
         func sendServiceCall(id: UInt64, action: String, arguments: [String: JSONValue] = [:]) -> WireEnvelope? {
             dispatcher.handleEnvelope(.req(
@@ -1693,13 +1691,16 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             controller: controller,
             timerScheduler: FakeSpeakTimerScheduler()
         )
-        let guardEngine = SpeakActionPermissionGuard(
-            backend: backend,
+        let guardEngine = SpeakPermissions(
+            adapter: backend,
+            cameraExtension: StaticCameraExtensionPort(),
+            guiCapable: true,
             clock: clock,
+            activateAppForPrompt: { backend.activateAppForPrompt() },
             onOpenSettingsTab: { settingsOpened.increment() },
             onExecuteAction: { coordinator.executePendingUserAction($0) }
         )
-        coordinator.permissionGuard = guardEngine
+        coordinator.permissions = guardEngine
         coordinator.syncFromController()
 
         let registry = SpeakSkinRegistry(initialSkin: "native-minimal")
@@ -1708,7 +1709,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinRegistry: registry,
             injector: SpeakInputInjector(coordinator: coordinator, skinRegistry: registry)
         )
-        dispatcher.permissionGuard = guardEngine
+        dispatcher.permissions = guardEngine
 
         // 1. Cold coordinator + dispatcher initialization with undetermined/denied permissions never opens Settings or prompts.
         XCTAssertEqual(settingsOpened.value, 0)
@@ -2011,10 +2012,14 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         defer { stack.close() }
 
         let mockBackend = MockPermissionBackend(microphone: .denied, speech: .granted, accessibility: .denied, camera: .notDetermined)
-        stack.dispatcher.permissionGuard = SpeakActionPermissionGuard(backend: mockBackend, onExecuteAction: { _ in })
-        stack.dispatcher.permissionsStatusProvider = {
-            SpeakSetupStatus(permissions: mockBackend.snapshot(), extensionStatus: .devBuildNoExtension)
-        }
+        stack.dispatcher.permissions = stack.dispatcher.makePermissions(
+            adapter: mockBackend,
+            cameraExtension: StaticCameraExtensionPort(
+                snapshot: CameraExtensionSnapshot(extensionStatus: .devBuildNoExtension)
+            ),
+            guiCapable: false,
+            clock: stack.controller.clock
+        )
         stack.dispatcher.publishPermissionsSnapshot(guiCapable: false, watchingTargets: [])
 
         wait(for: [firstReportReceived], timeout: 5.0)
@@ -2658,7 +2663,7 @@ private final class LockedCompletionBox: @unchecked Sendable {
     }
 }
 
-private final class MockPermissionBackend: SpeakPermissionBackend, @unchecked Sendable {
+private final class MockPermissionBackend: TccOsAdapter, @unchecked Sendable {
     private let lock = NSLock()
     private var mic: SpeakPermission
     private var speech: SpeakPermission
@@ -2700,6 +2705,14 @@ private final class MockPermissionBackend: SpeakPermissionBackend, @unchecked Se
     func snapshot() -> SpeakPermissionsSnapshot {
         lock.withLock { SpeakPermissionsSnapshot(microphone: mic, speech: speech, accessibility: ax, camera: cam) }
     }
+
+    func isAccessibilityTrusted() -> Bool { lock.withLock { ax == .granted } }
+    func isPostEventAccessTrusted() -> Bool { lock.withLock { ax == .granted } }
+    func isScreenRecordingTrusted() -> Bool { false }
+    func isInputMonitoringTrusted() -> Bool { false }
+    func microphoneStatus() -> SpeakPermission { lock.withLock { mic } }
+    func speechStatus() -> SpeakPermission { lock.withLock { speech } }
+    func cameraStatus() -> SpeakPermission { lock.withLock { cam } }
 
     func activateAppForPrompt() {
         lock.withLock { _activateCount += 1 }
@@ -2763,8 +2776,28 @@ private final class MockPermissionBackend: SpeakPermissionBackend, @unchecked Se
         }
     }
 
-    func openSettings(url: String) {
+    @discardableResult
+    func requestAccessibilityPrompt() -> Bool {
+        _ = requestAccessibility(prompt: true)
+        return isAccessibilityTrusted() && isPostEventAccessTrusted()
+    }
+
+    @discardableResult
+    func requestScreenRecordingPrompt() -> Bool { false }
+
+    @discardableResult
+    func openAccessibilitySettings() -> Bool {
+        openSettings(url: SpeakSetupTarget.accessibility.settingsURL)
+        return true
+    }
+
+    @discardableResult
+    func openScreenRecordingSettings() -> Bool { true }
+
+    @discardableResult
+    func openSettings(url: String) -> Bool {
         lock.withLock { _openedURLs.append(url) }
+        return true
     }
 }
 
