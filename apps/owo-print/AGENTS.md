@@ -1,6 +1,6 @@
 # OwO Print v2 (`owo-print-v2`)
 
-Follow workspace rules in `../AGENTS.md` and the OwO Harness rules.
+Follow workspace rules in `../../AGENTS.md` and the OwO Harness rules.
 
 ## Crate Layout
 

@@ -1903,7 +1903,7 @@ fn process_type_parses_valid_variants_and_fails_closed_on_invalid_inputs() -> Te
             .iter()
             .find(|m| m.service_id == svc_id)
             .ok_or_else(|| format!("missing discovered manifest for {svc_id}"))?;
-        assert_eq!(m.launch_process_type, expected);
+        assert_eq!(m.launch_process_type(), expected);
         let xml = render_component_plist(&env, m, &prefix.join(format!("libexec/{svc_id}")))?;
         let expected_tag = format!(
             "<key>ProcessType</key>\n  <string>{}</string>",
@@ -2000,7 +2000,7 @@ fn owod_standard_ptyd_interactive_and_doctor_detects_process_type_drift_edge_cas
         .iter()
         .find(|m| m.service_id == "ptyd")
         .ok_or("missing staged ptyd manifest")?;
-    assert_eq!(ptyd_manifest.launch_process_type, ProcessType::Interactive);
+    assert_eq!(ptyd_manifest.launch_process_type(), ProcessType::Interactive);
 
     let hub_xml = render_owod_plist(&env)?;
     assert!(hub_xml.contains("<key>ProcessType</key>\n  <string>Standard</string>"));

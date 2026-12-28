@@ -1,0 +1,47 @@
+{
+  "digest": "d919ea180d2d05f3af28374718dd19815219cf3f1ce72170f176dae7686093e0",
+  "files": [
+    {
+      "path": "spec/schemas/v2/agent-manifest.schema.json",
+      "sha256": "7b2fb36797ceca87bffd5d2d0e5f66dfe402e7375b26fce3662ea9ac257a2b1f"
+    },
+    {
+      "path": "spec/schemas/v2/audio-pack.schema.json",
+      "sha256": "99d0fab6d8dfc5a10527499016e9b1d6709adbef65edaa9741528bbcdd25debc"
+    },
+    {
+      "path": "spec/schemas/v2/biome-pack.schema.json",
+      "sha256": "1ba4d53405a01132565332551c431c518dcf0c406e465dd8c1b0d520e03c453d"
+    },
+    {
+      "path": "spec/schemas/v2/buddy-personality.schema.json",
+      "sha256": "29aaa5e1747f63c50bc6a9732b5af767456ee04ea7f655383bd55ea342522ca4"
+    },
+    {
+      "path": "spec/schemas/v2/gear-pack.schema.json",
+      "sha256": "b79b4428e75c353229636a82d956c82c671b5beb91606288dae277ec1b528ad3"
+    },
+    {
+      "path": "spec/schemas/v2/owo-component.schema.json",
+      "sha256": "adbbfe59ce7fa72779edbfc7cc38381fbb3b061fd27638f817700ae63dcc9156"
+    },
+    {
+      "path": "spec/schemas/v2/prop-pack.schema.json",
+      "sha256": "d7be66f70b8ad1dc828c3ce21cbcaafd3e8f7fc70353c70d75fbc4d1a2e72f68"
+    },
+    {
+      "path": "spec/schemas/v2/skin-pack.schema.json",
+      "sha256": "25fe0fb47b569945afb98f20b17097b95cd8cf3cb5ffbb34c80369b26b6a65b6"
+    },
+    {
+      "path": "spec/schemas/v2/sprite.schema.json",
+      "sha256": "d638e6b4f940de85dd16c238896b64e8a429c5a003e4c1cc941cfbbd3c3d3ed5"
+    },
+    {
+      "path": "crates/owo-ctl/src/lib.rs",
+      "sha256": "cd74a68d1970959e6808018f2331b354ea8f4395d18ab60389ee32cbb5e19e8b"
+    }
+  ],
+  "protocol_version": "2.0.0",
+  "schema_version": 1
+}

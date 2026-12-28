@@ -85,6 +85,26 @@ private func runDoctor() -> Int32 {
     return MacroDaemonRunner.doctorExitCode(report: report)
 }
 
+private func runAbilityManifest() -> Int32 {
+    do {
+        let manifest = MacroDispatcher.defaultAbilityManifest()
+        try manifest.validate()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(manifest)
+        if let text = String(data: data, encoding: .utf8) {
+            print(text)
+        }
+        return 0
+    } catch {
+        printJSON([
+            "ok": .bool(false),
+            "error": .string("\(error)"),
+        ], toStderr: true)
+        return 1
+    }
+}
+
 private func runSelfCheck() -> Int32 {
     do {
         let clock = ManualClock(initialMs: 1_000)
@@ -629,7 +649,7 @@ private func runMain() -> Int32 {
     case .help:
         printJSON([
             "ok": .bool(true),
-            "usage": .string("owo-macrosd [--window [--socket <path>] | --headless [--socket <path>] [--once] | --socket <path> [--once] | --validate-manifest <path> | --doctor | --self-check]"),
+            "usage": .string("owo-macrosd [--window [--socket <path>] | --headless [--socket <path>] [--once] | --socket <path> [--once] | --validate-manifest <path> | --doctor | --self-check | --manifest]"),
         ])
         return 0
     case .validateManifest(let path):
@@ -638,6 +658,8 @@ private func runMain() -> Int32 {
         return runDoctor()
     case .selfCheck:
         return runSelfCheck()
+    case .manifest:
+        return runAbilityManifest()
     case .headless(let socketArg, let once):
         return runDaemon(socketArg: socketArg, once: once)
     case .window(let socketArg):

@@ -27,6 +27,7 @@ public enum MacrosCLIOptions: Sendable, Equatable {
     case validateManifest(path: String)
     case doctor
     case selfCheck
+    case manifest
     case headless(socketArg: String?, once: Bool)
     case window(socketArg: String?)
 
@@ -50,6 +51,9 @@ public enum MacrosCLIOptions: Sendable, Equatable {
         }
         if args.contains("--self-check") {
             return .selfCheck
+        }
+        if args.contains("--manifest") {
+            return .manifest
         }
 
         var socketArg: String?

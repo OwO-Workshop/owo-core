@@ -22,10 +22,8 @@ It derives from [`CHARTER.md`](../CHARTER.md) (including v2 §9–§10 extension
 
 | Scope | Crates / Role |
 |---|---|
-| `OwO-Workshop/owo-core` | 11 workspace crates (`owo-ctl`, `owo-packs`, `owod`, `owo-cli`, `owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker` [`service_id = "hw"`], `owo-stats`, `owo-mux`, `owo-ssh-bridge`) + `spec/` schemas & assets |
-| `OwO-Workshop/owo-speak` | Native Swift / CoreML / ANE dictation & floating `NSPanel` pill (`service_id = "speak"`) |
-| OwO Hardware *(paused — post-MVP)* | `OwO Pad` (`RP2040`) & `OwO Terminal` (`ESP32-S3`) firmware & hardware stack (host broker `owo-hw-broker` ships in `owo-core`) |
-| `OwO-Workshop/owo-macros` | Native Swift `CGEventTap` + `hw.input.key` macro router (`service_id = "macros"`) |
+| `OwO-Workshop/owo-core` | Cargo workspace crates under `crates/` plus in-tree products `apps/owo-print`, `apps/owo-osrs`, `swift/owo-speak`, `swift/owo-macros`, and `swift/owo-frame` + `spec/` schemas & assets |
+| OwO Hardware *(paused — post-MVP)* | `OwO Pad` (`RP2040`) & `OwO Terminal` (`ESP32-S3`) firmware & hardware stack (host broker `owo-hw-broker` ships in `owo-core`, `service_id = "hw"`) |
 | `OwO-Workshop/owo-harness` | Layer 0 agent harness, rules, skills, and workflow tooling (`service_id = "harness"`) |
 | `OwO-Workshop/homebrew-owo` | Homebrew tap and release bottling |
 

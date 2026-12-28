@@ -225,8 +225,26 @@ impl ComponentLaunchSpec {
     }
 }
 
-/// Validated `owo-component.json` record unifying `owod` and `owo-cli` needs, with raw JSON
-/// object passthrough for CLI-only `storage` and `doctor` sections.
+/// Parsed `storage.sqlite_dbs[]` entry from an `owo-component.json` manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentSqliteDbSpec {
+    pub name: String,
+    pub rel_path: String,
+    pub schema_version: u32,
+    pub backup: bool,
+    pub rollback: bool,
+}
+
+/// Parsed declarative `doctor.checks[]` probe from an `owo-component.json` manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentDoctorCheckSpec {
+    pub id: String,
+    pub kind: String,
+    pub target_rel: Option<String>,
+    pub fix_hint: Option<String>,
+}
+
+/// Validated `owo-component.json` record unifying `owod` and `owo-cli` needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentManifest {
     pub service_id: String,
@@ -242,10 +260,20 @@ pub struct ComponentManifest {
     pub config_schema_rel: Option<String>,
     pub abilities_seed_rel: Option<String>,
     pub launch: Option<ComponentLaunchSpec>,
-    /// Raw `storage` JSON object passthrough for CLI-only storage/backup parsing.
+    /// Raw `storage` JSON object retained for unknown-key inspection.
     pub storage: Option<Map<String, Value>>,
-    /// Raw `doctor` JSON object passthrough for CLI-only doctor probe parsing.
+    /// Raw `doctor` JSON object retained for unknown-key inspection.
     pub doctor: Option<Map<String, Value>>,
+    /// Typed `storage.sqlite_dbs[]` entries.
+    pub sqlite_dbs: Vec<ComponentSqliteDbSpec>,
+    /// Prefix-relative doctor binary (`doctor.bin_rel`).
+    pub doctor_bin_rel: Option<String>,
+    /// Doctor probe argv (`doctor.args`).
+    pub doctor_args: Vec<String>,
+    /// When `true`, `owo doctor --fix` may invoke the component doctor binary.
+    pub doctor_supports_fix: bool,
+    /// Typed `doctor.checks[]` probes.
+    pub doctor_checks: Vec<ComponentDoctorCheckSpec>,
     /// Config key that autostarts this component when flipped to boolean `true`.
     pub autostart_on_config_key: Option<String>,
     /// Prefix-relative private data directory under `$OWO_HOME`.
@@ -348,6 +376,109 @@ impl ComponentManifest {
         };
         let resolved = self.resolve_target_path(rel, app_bundle_dirs)?;
         Ok(Some(resolved.path))
+    }
+
+    /// LaunchAgent label from `launch.label`.
+    #[must_use]
+    pub fn launch_label(&self) -> Option<&str> {
+        self.launch.as_ref().and_then(|launch| launch.label.as_deref())
+    }
+
+    /// Prefix-relative `launch.bin_rel`.
+    #[must_use]
+    pub fn launch_bin_rel(&self) -> Option<&str> {
+        self.launch
+            .as_ref()
+            .and_then(|launch| launch.bin_rel.as_deref())
+    }
+
+    /// Prefix-relative `launch.executable_rel`.
+    #[must_use]
+    pub fn launch_executable_rel(&self) -> Option<&str> {
+        self.launch
+            .as_ref()
+            .and_then(|launch| launch.executable_rel.as_deref())
+    }
+
+    /// Launch argv, or an empty slice when `launch` is absent.
+    #[must_use]
+    pub fn launch_args(&self) -> &[String] {
+        self.launch
+            .as_ref()
+            .map(|launch| launch.args.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Launch environment, or an empty map when `launch` is absent.
+    #[must_use]
+    pub fn launch_env(&self) -> &BTreeMap<String, String> {
+        static EMPTY: BTreeMap<String, String> = BTreeMap::new();
+        self.launch
+            .as_ref()
+            .map(|launch| &launch.env)
+            .unwrap_or(&EMPTY)
+    }
+
+    /// `launch.keep_alive`, defaulting to disabled.
+    #[must_use]
+    pub fn launch_keep_alive(&self) -> KeepAlivePolicy {
+        self.launch
+            .as_ref()
+            .map(|launch| launch.keep_alive)
+            .unwrap_or_default()
+    }
+
+    /// `launch.run_at_load`, defaulting to `false`.
+    #[must_use]
+    pub fn launch_run_at_load(&self) -> bool {
+        self.launch
+            .as_ref()
+            .is_some_and(|launch| launch.run_at_load)
+    }
+
+    /// `launch.on_demand`, defaulting to `false`.
+    #[must_use]
+    pub fn launch_on_demand(&self) -> bool {
+        self.launch.as_ref().is_some_and(|launch| launch.on_demand)
+    }
+
+    /// `launch.process_type`, defaulting to [`ProcessType::Background`].
+    #[must_use]
+    pub fn launch_process_type(&self) -> ProcessType {
+        self.launch
+            .as_ref()
+            .map(|launch| launch.process_type)
+            .unwrap_or_default()
+    }
+
+    /// `launch.associated_bundle_identifiers`, or an empty slice.
+    #[must_use]
+    pub fn launch_associated_bundle_identifiers(&self) -> &[String] {
+        self.launch
+            .as_ref()
+            .map(|launch| launch.associated_bundle_identifiers.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Resolves the prefix-relative daemon binary (`launch.bin_rel`, `launch.executable_rel`,
+    /// or top-level `executable_rel`) against `owning_root`.
+    #[must_use]
+    pub fn resolved_daemon_bin(&self) -> Option<PathBuf> {
+        let rel = self
+            .launch_bin_rel()
+            .or(self.launch_executable_rel())
+            .or(self.executable_rel.as_deref())?;
+        Some(self.owning_root.join(rel))
+    }
+
+    /// Returns `true` when this manifest declares a background daemon LaunchAgent (`launch.label`
+    /// plus a prefix-relative binary) rather than an interactive `.app` bundle.
+    #[must_use]
+    pub fn is_daemon_launch_agent(&self) -> bool {
+        self.launch_label().is_some()
+            && self.resolved_daemon_bin().is_some()
+            && self.bundle_name.is_none()
+            && self.app_bundle_path.is_none()
     }
 }
 
@@ -1377,6 +1508,9 @@ pub fn parse_component_manifest_bytes(
 
     let storage = parse_optional_object_map(obj.get("storage"), "storage", manifest_path)?;
     let doctor = parse_optional_object_map(obj.get("doctor"), "doctor", manifest_path)?;
+    let sqlite_dbs = parse_storage_sqlite_dbs(storage.as_ref(), manifest_path)?;
+    let (doctor_bin_rel, doctor_args, doctor_supports_fix, doctor_checks) =
+        parse_doctor_section(doctor.as_ref(), manifest_path)?;
     let data_dir_rel = storage
         .as_ref()
         .and_then(|m| m.get("data_dir_rel"))
@@ -1451,6 +1585,11 @@ pub fn parse_component_manifest_bytes(
         launch,
         storage,
         doctor,
+        sqlite_dbs,
+        doctor_bin_rel,
+        doctor_args,
+        doctor_supports_fix,
+        doctor_checks,
         autostart_on_config_key,
         data_dir_rel,
         doctor_core_alignment,
@@ -1866,6 +2005,239 @@ fn parse_optional_object_map(
             path.display()
         ))),
     }
+}
+
+const MAX_SQLITE_DBS: usize = 16;
+const MAX_DOCTOR_ARGS: usize = 16;
+const MAX_DOCTOR_CHECKS: usize = 32;
+const MAX_SQLITE_DB_NAME_BYTES: usize = 128;
+const ALLOWED_DOCTOR_CHECK_KINDS: &[&str] = &[
+    "path_exists",
+    "mode_check",
+    "sqlite_header",
+    "socket_dial",
+    "command",
+];
+
+fn validate_sqlite_db_name(name: &str, manifest_path: &Path) -> Result<(), CtlError> {
+    if name.is_empty()
+        || name.len() > MAX_SQLITE_DB_NAME_BYTES
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' storage.sqlite_dbs[].name '{name}' is not a valid filename",
+            manifest_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_storage_sqlite_dbs(
+    storage: Option<&Map<String, Value>>,
+    manifest_path: &Path,
+) -> Result<Vec<ComponentSqliteDbSpec>, CtlError> {
+    let Some(storage) = storage else {
+        return Ok(Vec::new());
+    };
+    let Some(dbs_val) = storage.get("sqlite_dbs") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = dbs_val.as_array() else {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' field 'storage.sqlite_dbs' must be an array",
+            manifest_path.display()
+        )));
+    };
+    if items.len() > MAX_SQLITE_DBS {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' exceeds {MAX_SQLITE_DBS} storage.sqlite_dbs entries",
+            manifest_path.display()
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(rec) = item.as_object() else {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' storage.sqlite_dbs entry must be an object",
+                manifest_path.display()
+            )));
+        };
+        let name = rec.get("name").and_then(Value::as_str).ok_or_else(|| {
+            CtlError::InvalidParams(format!(
+                "component manifest '{}' storage.sqlite_dbs entry missing 'name'",
+                manifest_path.display()
+            ))
+        })?;
+        validate_sqlite_db_name(name, manifest_path)?;
+        let rel_path = rec.get("rel_path").and_then(Value::as_str).ok_or_else(|| {
+            CtlError::InvalidParams(format!(
+                "component manifest '{}' storage.sqlite_dbs entry missing 'rel_path'",
+                manifest_path.display()
+            ))
+        })?;
+        validate_relative_manifest_path(rel_path)?;
+        let schema_v64 = rec
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| {
+                CtlError::InvalidParams(format!(
+                    "component manifest '{}' storage.sqlite_dbs entry missing integer schema_version >= 1",
+                    manifest_path.display()
+                ))
+            })?;
+        let schema_version = u32::try_from(schema_v64).map_err(|_| {
+            CtlError::InvalidParams(format!(
+                "component manifest '{}' schema_version {schema_v64} exceeds u32",
+                manifest_path.display()
+            ))
+        })?;
+        let backup = rec.get("backup").and_then(Value::as_bool).unwrap_or(true);
+        let rollback = rec.get("rollback").and_then(Value::as_bool).unwrap_or(true);
+        out.push(ComponentSqliteDbSpec {
+            name: name.to_owned(),
+            rel_path: rel_path.to_owned(),
+            schema_version,
+            backup,
+            rollback,
+        });
+    }
+    Ok(out)
+}
+
+type ParsedDoctorSection = (
+    Option<String>,
+    Vec<String>,
+    bool,
+    Vec<ComponentDoctorCheckSpec>,
+);
+
+fn parse_doctor_section(
+    doctor: Option<&Map<String, Value>>,
+    manifest_path: &Path,
+) -> Result<ParsedDoctorSection, CtlError> {
+    let Some(doc_obj) = doctor else {
+        return Ok((None, Vec::new(), false, Vec::new()));
+    };
+    let bin_rel = match doc_obj.get("bin_rel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            validate_relative_manifest_path(s)?;
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' field 'doctor.bin_rel' must be a string",
+                manifest_path.display()
+            )));
+        }
+    };
+    let mut doctor_args = Vec::new();
+    if let Some(args_val) = doc_obj.get("args") {
+        let Some(arr) = args_val.as_array() else {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' field 'doctor.args' must be an array",
+                manifest_path.display()
+            )));
+        };
+        if arr.len() > MAX_DOCTOR_ARGS {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' exceeds {MAX_DOCTOR_ARGS} doctor.args entries",
+                manifest_path.display()
+            )));
+        }
+        for item in arr {
+            let Some(arg) = item.as_str() else {
+                return Err(CtlError::InvalidParams(format!(
+                    "component manifest '{}' doctor.args entries must be strings",
+                    manifest_path.display()
+                )));
+            };
+            validate_launch_arg(arg)?;
+            doctor_args.push(arg.to_owned());
+        }
+    }
+    let supports_fix = doc_obj
+        .get("supports_fix")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut checks = Vec::new();
+    if let Some(checks_val) = doc_obj.get("checks") {
+        let Some(arr) = checks_val.as_array() else {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' field 'doctor.checks' must be an array",
+                manifest_path.display()
+            )));
+        };
+        if arr.len() > MAX_DOCTOR_CHECKS {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' exceeds {MAX_DOCTOR_CHECKS} doctor.checks entries",
+                manifest_path.display()
+            )));
+        }
+        for item in arr {
+            let Some(rec) = item.as_object() else {
+                return Err(CtlError::InvalidParams(format!(
+                    "component manifest '{}' doctor.checks entry must be an object",
+                    manifest_path.display()
+                )));
+            };
+            let id = rec
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CtlError::InvalidParams(format!(
+                        "component manifest '{}' doctor.checks entry missing 'id'",
+                        manifest_path.display()
+                    ))
+                })?
+                .to_owned();
+            let kind = rec
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CtlError::InvalidParams(format!(
+                        "component manifest '{}' doctor.checks entry missing 'kind'",
+                        manifest_path.display()
+                    ))
+                })?
+                .to_owned();
+            if !ALLOWED_DOCTOR_CHECK_KINDS.contains(&kind.as_str()) {
+                return Err(CtlError::InvalidParams(format!(
+                    "component manifest '{}' doctor check '{id}' has unsupported kind '{kind}'",
+                    manifest_path.display()
+                )));
+            }
+            let target_rel = match rec.get("target_rel") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    validate_relative_manifest_path(s)?;
+                    Some(s.clone())
+                }
+                Some(_) => {
+                    return Err(CtlError::InvalidParams(format!(
+                        "component manifest '{}' doctor check '{id}' target_rel must be string",
+                        manifest_path.display()
+                    )));
+                }
+            };
+            let fix_hint = rec
+                .get("fix_hint")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            checks.push(ComponentDoctorCheckSpec {
+                id,
+                kind,
+                target_rel,
+                fix_hint,
+            });
+        }
+    }
+    Ok((bin_rel, doctor_args, supports_fix, checks))
 }
 
 /// Safely dereferences a `.../releases/current` symlink while guaranteeing the resolved target
@@ -2474,6 +2846,11 @@ mod tests {
                 .as_ref()
                 .is_some_and(|m| m.contains_key("checks"))
         );
+        assert_eq!(parsed.sqlite_dbs.len(), 1);
+        assert_eq!(parsed.sqlite_dbs[0].name, "ptyd.db");
+        assert_eq!(parsed.doctor_checks.len(), 1);
+        assert_eq!(parsed.doctor_checks[0].kind, "mode_check");
+        assert!(parsed.doctor_supports_fix);
 
         // Top-level bundle_name still fails closed even when launch.bundle_name is valid.
         let bad_top_bundle = serde_json::to_vec(&json!({
@@ -3201,26 +3578,33 @@ mod tests {
             "expected >= 3 invalid owo-component fixtures"
         );
 
-        // All live workspace crates/*/owo-component.json manifests must parse cleanly under StrictV2.
+        // All live workspace crates/*, apps/*, and swift/* owo-component.json manifests
+        // must parse cleanly under StrictV2, including typed storage and doctor sections.
         let mut live_count = 0usize;
-        for entry in fs::read_dir(workspace_root.join("crates"))? {
-            let manifest_path = entry?.path().join(COMPONENT_MANIFEST_FILENAME);
-            if manifest_path.is_file() {
-                let raw = fs::read(&manifest_path)?;
-                let parsed = parse_component_manifest_bytes(
-                    &raw,
-                    &manifest_path,
-                    Path::new("/opt/owo"),
-                    None,
-                    ManifestParseMode::StrictV2,
-                )?;
-                let _ = parsed.to_component_info()?;
-                live_count += 1;
+        for root_name in ["crates", "apps", "swift"] {
+            let root = workspace_root.join(root_name);
+            if !root.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&root)? {
+                let manifest_path = entry?.path().join(COMPONENT_MANIFEST_FILENAME);
+                if manifest_path.is_file() {
+                    let raw = fs::read(&manifest_path)?;
+                    let parsed = parse_component_manifest_bytes(
+                        &raw,
+                        &manifest_path,
+                        Path::new("/opt/owo"),
+                        None,
+                        ManifestParseMode::StrictV2,
+                    )?;
+                    let _ = parsed.to_component_info()?;
+                    live_count += 1;
+                }
             }
         }
         assert!(
-            live_count >= 7,
-            "expected >= 7 workspace owo-component.json manifests, found {live_count}"
+            live_count >= 12,
+            "expected >= 12 workspace owo-component.json manifests, found {live_count}"
         );
 
         // Deeply nested JSON (> MAX_JSON_DEPTH) fails closed.
@@ -3308,6 +3692,127 @@ mod tests {
             PathBuf::from("/tmp/home/global")
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn typed_storage_and_doctor_fail_closed_on_kind_and_traversal() -> TestResult {
+        let manifest_path = Path::new("/tmp/typed-storage.json");
+        let owning_root = Path::new("/opt/owo");
+        let valid = serde_json::to_vec(&json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/owo-ptyd" },
+            "storage": {
+                "sqlite_dbs": [{
+                    "name": "ptyd.db",
+                    "rel_path": "dbs/ptyd.db",
+                    "schema_version": 1,
+                    "backup": true,
+                    "rollback": false
+                }]
+            },
+            "doctor": {
+                "bin_rel": "libexec/owo-ptyd",
+                "args": ["--doctor"],
+                "supports_fix": false,
+                "checks": [{
+                    "id": "ptyd-mode",
+                    "kind": "mode_check",
+                    "target_rel": "ptyd.db",
+                    "fix_hint": "tighten mode"
+                }]
+            }
+        }))?;
+        let parsed = parse_component_manifest_bytes(
+            &valid,
+            manifest_path,
+            owning_root,
+            None,
+            ManifestParseMode::StrictV2,
+        )?;
+        assert_eq!(parsed.sqlite_dbs.len(), 1);
+        assert_eq!(parsed.sqlite_dbs[0].rel_path, "dbs/ptyd.db");
+        assert!(!parsed.sqlite_dbs[0].rollback);
+        assert_eq!(parsed.doctor_bin_rel.as_deref(), Some("libexec/owo-ptyd"));
+        assert_eq!(parsed.doctor_args, vec!["--doctor".to_owned()]);
+        assert_eq!(parsed.doctor_checks[0].id, "ptyd-mode");
+
+        let bad_kind = serde_json::to_vec(&json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/owo-ptyd" },
+            "doctor": {
+                "checks": [{ "id": "bad", "kind": "shell_eval" }]
+            }
+        }))?;
+        let kind_err = parse_component_manifest_bytes(
+            &bad_kind,
+            manifest_path,
+            owning_root,
+            None,
+            ManifestParseMode::StrictV2,
+        )
+        .err()
+        .ok_or("expected invalid doctor.checks[].kind to fail")?;
+        assert!(
+            kind_err.to_string().contains("unsupported kind"),
+            "got {kind_err}"
+        );
+
+        let traversal = serde_json::to_vec(&json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/owo-ptyd" },
+            "storage": {
+                "sqlite_dbs": [{
+                    "name": "ptyd.db",
+                    "rel_path": "../escape.db",
+                    "schema_version": 1
+                }]
+            }
+        }))?;
+        assert!(
+            parse_component_manifest_bytes(
+                &traversal,
+                manifest_path,
+                owning_root,
+                None,
+                ManifestParseMode::StrictV2,
+            )
+            .is_err(),
+            "sqlite rel_path traversal must fail closed"
+        );
+
+        let oversized = serde_json::to_vec(&json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/owo-ptyd" },
+            "storage": {
+                "sqlite_dbs": (0..17).map(|i| json!({
+                    "name": format!("db{i}.db"),
+                    "rel_path": format!("db{i}.db"),
+                    "schema_version": 1
+                })).collect::<Vec<_>>()
+            }
+        }))?;
+        let oversized_err = parse_component_manifest_bytes(
+            &oversized,
+            manifest_path,
+            owning_root,
+            None,
+            ManifestParseMode::StrictV2,
+        )
+        .err()
+        .ok_or("expected oversized storage.sqlite_dbs to fail")?;
+        assert!(
+            oversized_err.to_string().contains("exceeds"),
+            "got {oversized_err}"
+        );
         Ok(())
     }
 }

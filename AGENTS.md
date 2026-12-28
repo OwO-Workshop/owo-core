@@ -9,7 +9,7 @@ This repository is the unified Rust Cargo workspace for **The OwO Line v2 ("Play
 3. **Zero Personal/Machine Paths (`ADR-0002`):** Never commit personal usernames, home directory paths, volume paths, or hardcoded package-manager prefixes into any tracked file.
 4. **Hard Architecture Boundaries:**
    - `crates/owo-cli` MUST have **zero `rusqlite` dependency** (thin RPC wrapper over `owod.sock`).
-   - Zone B1 core crates (`crates/owod`, `crates/owo-ctl`, `crates/owo-packs`, `crates/owo-buddyd`, `crates/owo-hw-broker`, `crates/owo-stats`, `crates/owo-mux`, `crates/owo-authd`, `crates/owo-ptyd`, `crates/owo-ghostty-vt` — 10 crates) MUST have **zero HTTP/network crates** (`reqwest`, `hyper`, `ureq`, `surf`, `isahc`, `awc`) and **zero `std::net::`** usage.
+   - Zone B1 core crates (`crates/owod`, `crates/owo-ctl`, `crates/owo-packs`, `crates/owo-buddyd`, `crates/owo-hw-broker`, `crates/owo-stats`, `crates/owo-mux`, `crates/owo-authd`, `crates/owo-ptyd`, `crates/owo-ghostty-vt` — 10 crates) plus Zone B1 app `apps/owo-osrs` (`owo-osrsd` + RuneLite plugin) MUST have **zero HTTP/network crates** (`reqwest`, `hyper`, `ureq`, `surf`, `isahc`, `awc`) and **zero `std::net::`** usage.
    - Keep `unwrap_used = "deny"`, `expect_used = "deny"`, and `panic = "deny"` clean across the workspace.
 
 ## Verification
@@ -22,11 +22,11 @@ cargo test --workspace
 bash scripts/ci.sh
 ```
 
-`scripts/ci.sh` enforces all **8 gates**: workspace tests (`--locked --all-features`), `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`, schema & component manifest validation (`scripts/validate-schemas.py`), micro-benchmark smoke gate (`buddy_sprites_bench --test`), `.app` bundle layout checks (`python3 -B scripts/package-owo.py package --product <id> --check --no-sign`), the `owo-cli` zero-`rusqlite` boundary check, the 10-crate Zone B1 zero-network/zero-`std::net::` check, and the `ADR-0002` path leak check.
+`scripts/ci.sh` enforces all **8 gates**: workspace tests (`--locked --all-features`), `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`, schema & component manifest validation (`scripts/validate-schemas.py`), micro-benchmark smoke gate (`buddy_sprites_bench --test`), `.app` bundle layout checks for Mux, Buddy, Print, OSRS, Macros, Frame, and Speak (`python3 -B scripts/package-owo.py package --product <id> --check --no-sign`), the `owo-cli` zero-`rusqlite` boundary check, the 10-crate Zone B1 zero-network/zero-`std::net::` check plus `owo-osrsd`, and the `ADR-0002` path leak check.
 
 ## Tier 5 — OwO Control parity
 
-Preserve unit, integration, sim/soak and agent fuzzing. Apply the [parity contract](spec/control-parity/README.md) to every new or changed product and human action, including UI-only changes. Update the inventory, exercise the human entry, CLI and MCP via the same owner through `owod`, and provide replayable evidence in the ticket and PR. Never expand the frozen debt list. Missing or blocked coverage must stay visible.
+Preserve unit, integration, sim/soak and agent fuzzing. Apply the [parity contract](spec/control-parity/README.md) to every new or changed product and human action, including UI-only changes. Update the inventory, exercise the human entry, CLI and MCP via the same owner through `owod`, and provide replayable evidence in the ticket and PR. Keep the parity debt list monotonically shrinking and disjoint from executable `CASES`. Missing or blocked coverage must stay visible.
 
 ## Ticket runbook
 

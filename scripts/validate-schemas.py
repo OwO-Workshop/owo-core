@@ -22,6 +22,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from owo_workspace_spec import discover_component_manifests
+
 EXPECTED_SCHEMA_STEMS = (
     "owo-component",
     "agent-manifest",
@@ -667,15 +673,8 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
     if failures:
         raise SchemaError("Fixture validation failed:\n  " + "\n  ".join(failures))
 
-    # Validate all workspace crates/*/owo-component.json, apps/*/owo-component.json, and
-    # swift/*/owo-component.json manifests against owo-component.schema.json.
-    manifest_files = sorted(
-        [
-            *(repo_root / "crates").glob("*/owo-component.json"),
-            *(repo_root / "apps").glob("*/owo-component.json"),
-            *(repo_root / "swift").glob("*/owo-component.json"),
-        ]
-    )
+    # One shared discovery scan covers crates/*, apps/*, and swift/* manifests.
+    manifest_files = discover_component_manifests(repo_root)
     required_manifests = {
         "crates/owo-authd/owo-component.json",
         "crates/owo-buddyd/owo-component.json",

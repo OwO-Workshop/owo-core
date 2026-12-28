@@ -504,7 +504,7 @@ pub fn render_component_plist(
     manifest: &ComponentManifest,
     resolved_bin: &Path,
 ) -> Result<String, RpcError> {
-    let label_raw = manifest.launch_label.as_deref().ok_or_else(|| {
+    let label_raw = manifest.launch_label().ok_or_else(|| {
         RpcError::InvalidArgument(format!(
             "component '{}' manifest missing launch.label",
             manifest.service_id
@@ -526,12 +526,12 @@ pub fn render_component_plist(
     let bin = xml_escape(&resolved_bin.display().to_string());
     let assoc_xml = render_associated_bundle_ids_xml(
         label_raw,
-        &manifest.launch_associated_bundle_identifiers,
+        manifest.launch_associated_bundle_identifiers(),
     );
 
     let mut prog_args = String::new();
     prog_args.push_str(&format!("    <string>{bin}</string>\n"));
-    for arg in &manifest.launch_args {
+    for arg in manifest.launch_args() {
         let expanded = arg.replace("${OWO_HOME}", &owo_home_raw);
         prog_args.push_str(&format!("    <string>{}</string>\n", xml_escape(&expanded)));
     }
@@ -555,11 +555,11 @@ pub fn render_component_plist(
         );
         apply_updater_env_overrides(env, &mut env_vars)?;
     }
-    for (k, v) in &manifest.launch_env {
+    for (k, v) in manifest.launch_env() {
         env_vars.insert(k.clone(), v.replace("${OWO_HOME}", &owo_home_raw));
     }
     let env_xml = render_env_vars_xml(&env_vars);
-    let keep_alive = match manifest.launch_keep_alive {
+    let keep_alive = match manifest.launch_keep_alive() {
         crate::doctor_backup::KeepAlivePolicy::Bool(true) => "<true/>".to_owned(),
         crate::doctor_backup::KeepAlivePolicy::Bool(false) => "<false/>".to_owned(),
         crate::doctor_backup::KeepAlivePolicy::SuccessfulExit(val) => {
@@ -567,7 +567,7 @@ pub fn render_component_plist(
             format!("<dict>\n    <key>SuccessfulExit</key>\n    {flag}\n  </dict>")
         }
     };
-    let run_at_load = if manifest.launch_run_at_load || is_updater {
+    let run_at_load = if manifest.launch_run_at_load() || is_updater {
         "<true/>"
     } else {
         "<false/>"
@@ -577,7 +577,7 @@ pub fn render_component_plist(
     } else {
         ""
     };
-    let process_type = manifest.launch_process_type.as_plist_str();
+    let process_type = manifest.launch_process_type().as_plist_str();
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1443,7 +1443,7 @@ fn plan_component_plists_with_bins(
             continue;
         }
         let (Some(label), Some(mut bin_path)) = (
-            manifest.launch_label.clone(),
+            manifest.launch_label().map(str::to_owned),
             manifest.resolved_daemon_bin(),
         ) else {
             continue;
@@ -1524,7 +1524,7 @@ fn collect_dev_owo_stop_labels(
 
     if let Ok(manifests) = discover_component_manifests_in_roots(roots) {
         for manifest in manifests {
-            if let Some(lbl) = manifest.launch_label {
+            if let Some(lbl) = manifest.launch_label().map(str::to_owned) {
                 if lbl.starts_with(DEV_OWO_LABEL_PREFIX)
                     && lbl != env.label
                     && (!keep_ptyd || lbl != PTYD_LAUNCHD_LABEL)

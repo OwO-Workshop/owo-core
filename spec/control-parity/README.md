@@ -8,7 +8,7 @@ Keep unit, integration, simulation/soak and agent fuzzing. For every new or chan
 cargo test --locked -p owo-mux --test control_parity -- --nocapture
 ```
 
-The first CI gate also prints this audit and verifies the historical debt checksum. Read the JSON lines for route declarations, gaps and verified cases. A green run only means the registered cases and inventory checks passed.
+The first CI gate also prints this audit and checks that the debt list stays sorted, shrinks monotonically, and stays disjoint from executable `CASES`. Read the JSON lines for route declarations, gaps and verified cases. A green run only means the registered cases and inventory checks passed.
 
 [Inventory](inventory.json) groups actions by service. Each action inherits the group's human surface, observed result and source. Split a group into finer case evidence when controls have different effects. The runner expands `service.action` into expected `owo service action` and `owo_service_action` names. A generated name makes no claim about availability.
 
@@ -18,7 +18,7 @@ The first CI gate also prints this audit and verifies the historical debt checks
 - **blocked** records a missing prerequisite or unavailable replay.
 - **non-action** requires a reason explaining why there is no product intent.
 
-The seven compiled Core manifests must exactly match the Core action inventory. Component IDs under `crates/*/owo-component.json` must match the inventoried Core services. The 68 unverified actions in [the frozen list](debt-ed089b7.txt) were present at ed089b7. Never add entries. An additional action requires an executable case in `CASES`, even after inventory updates. Register new service manifests in the [runner](../../crates/owo-mux/tests/control_parity.rs) too. Remove retired routes from current inventory and case registration.
+The seven compiled Core manifests must exactly match the Core action inventory. Component IDs under `crates/*/owo-component.json` must match the inventoried Core services. Workspace manifests under `apps/*` and `swift/*` must also appear in the inventory. The unverified actions in [the debt list](debt-ed089b7.txt) may only shrink, and they must stay disjoint from executable `CASES`. An additional action requires an executable case in `CASES`, even after inventory updates. Register new service manifests in the [runner](../../crates/owo-mux/tests/control_parity.rs) too. Remove retired routes from current inventory and case registration.
 
 Manifest comparison cannot discover a new UI-only bypass, changed semantics of an existing verb or a new use of a historical name. Review the diff against every button, shortcut, preference, file action and alternate entry point. Require a new replay for every changed intent, including legacy routes. Add unresolved gaps explicitly. Keep approval pending on missing or blocked product evidence.
 
@@ -41,18 +41,17 @@ The updater replay uses the terminal as the human surface. Both the scheduled co
 
 Swift and other companion repos should export their registered command names in product CI, compare against their own versioned inventory and fail on drift. Run the same scenario in XCTest or the native test framework against a temporary hub. Invoke the actual view action, then use `owo` and `owo mcp` against that same service implementation in equivalent fixtures. Publish the same JSON fields with the ticket evidence. Update Core snapshots after review.
 
-Speak and Macros snapshots come from Swift command declarations in `Sources`. Harness entries are projected from MCP tool names in `tools/mcp/src/tools.rs`. Their source fields identify the reviewed commits. Core CI does not fetch or execute sibling repos. The hardware fixture, site and package tap have separate scope notes in the inventory. The CLI, MCP adapter, broker and SSH transport are infrastructure for the service actions. Review any independent human-facing operation they introduce separately.
+Speak, Macros, and Frame snapshots come from structured `--manifest` dumps. Harness entries are projected from MCP tool names in the pinned Harness MCP tools source inside `OwO-Workshop/owo-harness`. Their source fields identify the reviewed commits. Core CI does not fetch or execute sibling repos. The hardware fixture, site and package tap have separate scope notes in the inventory. The CLI, MCP adapter, broker and SSH transport are infrastructure for the service actions. Review any independent human-facing operation they introduce separately.
 
 ## Offline companion comparison
 
-From Core, point the checker at the three local repositories. Use the canonical Harness checkout.
-It reads committed HEADs and ignores uncommitted edits.
+From Core, compare in-repo products with `--monorepo`. Point `--harness` at the canonical Harness checkout. The Harness comparison reads the committed HEAD and ignores uncommitted edits.
 
 ```sh
-python3 -B scripts/check_companions.py --speak ../owo-speak --macros ../owo-macros --harness ../owo-harness
+python3 -B scripts/check_companions.py --monorepo --harness ../owo-harness
 ```
 
-The comparison reads literal Swift command and Rust tool declarations from the files named in the script. It fails on a different revision, changed action list, duplicates or an unrecognized name inside a known constructor. Review moved declarations and dynamic registration separately. CI exercises the comparator with fixtures without requiring sibling repositories. When a pin changes, check the declaration diff and rerun the affected product scenarios before updating the full commit and gap notes.
+The comparison reads structured AbilityManifest dumps from in-repo products (`--manifest` for Swift, compiled dumps for Print and OSRS) and the pinned Harness MCP tool file. It fails on a different revision, changed action list, or duplicates. Review moved declarations and dynamic registration separately. CI exercises the comparator with fixtures without requiring sibling repositories. When a pin changes, check the declaration diff and rerun the affected product scenarios before updating the full commit and gap notes.
 
 These are historical tests under specific conditions. The comparison itself emits only `declared-only`.
 

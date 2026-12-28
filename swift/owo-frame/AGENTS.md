@@ -35,4 +35,4 @@ Keep Tiers 1–4 and verify Tier 5 Control parity for every human and agent acti
 - Merge deploys: no.
 - Autonomous deploy: no.
 - Deploy window and freeze: none.
-- Tracker: GitHub Issues on `OwO-Workshop/owo-core` (`docs/agents/issue-tracker.md` is retained as historical Wave 1–2 archive only).
+- Tracker: GitHub Issues on `OwO-Workshop/owo-core` (`swift/owo-frame/docs/agents/issue-tracker.md` is retained as historical Wave 1–2 archive only).
