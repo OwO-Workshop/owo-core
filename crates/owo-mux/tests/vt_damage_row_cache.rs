@@ -5,12 +5,12 @@ use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::raster::{SceneRasterTarget, TerminalCellMetrics};
 use owo_mux::render_target::{Rect, RenderScene};
 use owo_mux::shell::BoringShell;
-use owo_mux::terminal_pane::TerminalSelection;
 use owo_mux::terminal_surface::{
     OwOMetalSurface, SelectionMode, TerminalRenderOptions, TERM_CELL_WIDTH, TERM_LINE_HEIGHT,
     TERM_PAD_X, TERM_PAD_Y,
 };
 use owo_mux::terminal_vt::{FeedMode, GhosttyVt};
+use owo_mux::terminal_workspace::TerminalSelection;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -36,7 +36,8 @@ fn assert_cached_matches_full_bit_for_bit(
         &mut cached_hits,
     );
 
-    let mut full_scene = RenderScene::new(w, h, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut full_scene =
+        RenderScene::new(w, h, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut full_hits = Vec::new();
     surface.append_surface_scene_in_rect_with_options(
         rect,
@@ -119,10 +120,8 @@ fn partial_row_cached_renders_match_full_grid_bit_for_bit_across_all_states() ->
     let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
     for r in 0..28 {
         surface.feed_bytes(
-            format!(
-                "row-{r:02} \x1b[38;2;200;120;40;48;5;236mstyled\x1b[0m \x1b[7minv\x1b[0m\r\n"
-            )
-            .as_bytes(),
+            format!("row-{r:02} \x1b[38;2;200;120;40;48;5;236mstyled\x1b[0m \x1b[7minv\x1b[0m\r\n")
+                .as_bytes(),
             FeedMode::Live,
             &mut events,
         );
@@ -157,7 +156,11 @@ fn partial_row_cached_renders_match_full_grid_bit_for_bit_across_all_states() ->
     assert_eq!(surface.last_row_cache_rebuilds(), 0);
 
     // 5. Single-row cursor-addressed edit: must rebuild ONLY dirty + old/new cursor rows (<= 2 of 32).
-    surface.feed_bytes(b"\x1b[6;1H\x1b[32mPATCHED_ROW_5\x1b[0m", FeedMode::Live, &mut events);
+    surface.feed_bytes(
+        b"\x1b[6;1H\x1b[32mPATCHED_ROW_5\x1b[0m",
+        FeedMode::Live,
+        &mut events,
+    );
     assert_cached_matches_full_bit_for_bit(
         &mut surface,
         rect,
@@ -304,7 +307,11 @@ fn partial_row_cached_renders_match_full_grid_bit_for_bit_across_all_states() ->
     )?;
 
     // 11. DEC 2026 synchronized update hold + ESU.
-    surface.feed_bytes(b"\x1b[?2026h\x1b[3;1HHELD_TEXT", FeedMode::Live, &mut events);
+    surface.feed_bytes(
+        b"\x1b[?2026h\x1b[3;1HHELD_TEXT",
+        FeedMode::Live,
+        &mut events,
+    );
     assert_cached_matches_full_bit_for_bit(
         &mut surface,
         rect,
@@ -513,7 +520,6 @@ fn boring_shell_build_scene_rebuilds_only_dirty_rows_on_partial_update() -> Test
     for r in 0..20 {
         shell
             .terminal_mut()
-            .screen_mut()
             .feed_bytes(format!("shell-row-{r:02}\r\n").as_bytes());
     }
 
@@ -528,7 +534,6 @@ fn boring_shell_build_scene_rebuilds_only_dirty_rows_on_partial_update() -> Test
     // Edit a single row in place -> build_scene rebuilds <= 2 rows (dirty + old/new cursor).
     shell
         .terminal_mut()
-        .screen_mut()
         .feed_bytes(b"\x1b[4;1HUPDATED_IN_PLACE");
     let _ = shell.build_scene(1440, 900, 1.0, 1_032)?;
     assert!(

@@ -113,8 +113,8 @@ use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall,
 };
-use crate::terminal_pane::{
-    ProgramStatusKind, ProgramStatusState, ReplayFrameDecoder, TerminalError, Vt100Screen,
+use crate::terminal_workspace::{
+    ProgramStatusKind, ProgramStatusState, ReplayFrameDecoder, TerminalError, TerminalSession,
 };
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary, PendingHandoff};
 use crate::{chrome_style_as_str, ChromeStyle, MonitorOverlay};
@@ -208,14 +208,14 @@ struct ScreenTelemetrySnapshot {
 
 fn inspect_screen_telemetry(
     profile_id: &str,
-    screen: &Vt100Screen,
+    screen: &TerminalSession,
     now_unix_ms: u64,
     include_reaction: bool,
 ) -> ScreenTelemetrySnapshot {
-    let visible = screen.visible_lines();
+    let visible = screen.with_vt(|vt| vt.visible_lines());
     let line_refs: Vec<&str> = visible.iter().map(String::as_str).collect();
     let signal = screen
-        .osc_agent_signal()
+        .with_vt(|vt| vt.osc_agent_signal())
         .unwrap_or_else(|| detect_busy_state_for_profile(profile_id, &line_refs));
     let canonical = canonical_profile_id(profile_id);
     let supports_ctx = profile_by_id(canonical).is_some_and(|p| p.capabilities().supports_ctx);
@@ -428,8 +428,8 @@ struct VtScreenFields<'a> {
     resume_id: Option<&'a str>,
 }
 
-fn vt_screen_status_and_fields(screen: &Vt100Screen) -> VtScreenFields<'_> {
-    let ps = screen.last_program_status();
+fn vt_screen_status_and_fields(screen: &TerminalSession) -> VtScreenFields<'_> {
+    let ps = screen.surface().last_program_status();
     let explicit_status = ps
         .map(|p| map_vt_program_status_state(p.state))
         .filter(|s| *s != OscProgramStatusState::Clear);
@@ -443,10 +443,14 @@ fn vt_screen_status_and_fields(screen: &Vt100Screen) -> VtScreenFields<'_> {
     let progress = if suppress_stale_progress {
         None
     } else {
-        ps.and_then(|p| p.progress)
-            .or_else(|| screen.last_progress().and_then(|r| r.progress))
+        ps.and_then(|p| p.progress).or_else(|| {
+            screen
+                .with_vt(|vt| vt.last_progress())
+                .and_then(|r| r.progress)
+        })
     };
     let resume_id = screen
+        .surface()
         .last_session_resume()
         .filter(|r| !r.clear)
         .and_then(|r| r.resume.as_deref().or(r.session_id.as_deref()));
@@ -459,7 +463,10 @@ fn vt_screen_status_and_fields(screen: &Vt100Screen) -> VtScreenFields<'_> {
     }
 }
 
-fn vt_telemetry_matches_screen(cached: Option<&SessionVtTelemetry>, screen: &Vt100Screen) -> bool {
+fn vt_telemetry_matches_screen(
+    cached: Option<&SessionVtTelemetry>,
+    screen: &TerminalSession,
+) -> bool {
     let f = vt_screen_status_and_fields(screen);
     match cached {
         None => {
@@ -495,7 +502,7 @@ fn vt_telemetry_matches_screen(cached: Option<&SessionVtTelemetry>, screen: &Vt1
 }
 
 fn vt_telemetry_from_screen(
-    screen: &Vt100Screen,
+    screen: &TerminalSession,
 ) -> (Option<OscProgramStatusState>, SessionVtTelemetry) {
     let f = vt_screen_status_and_fields(screen);
     let attention_message = f
@@ -1938,12 +1945,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     #[must_use]
     pub fn terminal_cols(&self) -> u16 {
-        self.shell.terminal().screen().cols()
+        self.shell.terminal().with_vt(|vt| vt.cols())
     }
 
     #[must_use]
     pub fn terminal_rows(&self) -> u16 {
-        self.shell.terminal().screen().rows()
+        self.shell.terminal().with_vt(|vt| vt.rows())
     }
 
     #[must_use]
@@ -1970,19 +1977,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn terminal_report_event_types(&self) -> bool {
         self.shell
             .terminal()
-            .screen()
-            .term_mode()
+            .with_vt(|vt| vt.modes())
             .contains(crate::terminal_vt::TermModes::REPORT_EVENT_TYPES)
     }
 
     #[must_use]
     pub fn terminal_scroll_offset(&self) -> usize {
-        self.shell.terminal().scroll_offset()
+        self.shell.terminal().with_vt(|vt| vt.scroll_offset())
     }
 
     #[must_use]
     pub fn terminal_generation(&self) -> u64 {
-        self.shell.terminal().screen().generation()
+        self.shell.terminal().with_vt(|vt| vt.generation())
     }
 
     pub fn set_cmd_held(&mut self, held: bool) {
@@ -2163,7 +2169,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         &mut self,
         cols: u16,
         rows: u16,
-    ) -> Result<crate::terminal_pane::ResizeRequest, crate::terminal_pane::TerminalError> {
+    ) -> Result<crate::terminal_workspace::ResizeRequest, crate::terminal_workspace::TerminalError>
+    {
         self.shell.resize_active_local_terminal_grid(cols, rows)
     }
 
@@ -2480,11 +2487,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .shell
             .terminal_for_session(&key)
             .map_or((0, 0, AgentActivitySignal::Neutral, None, None), |t| {
-                let snap =
-                    inspect_screen_telemetry(&agent_type, t.screen(), current_unix_ms(), false);
+                let snap = inspect_screen_telemetry(&agent_type, t, current_unix_ms(), false);
                 (
-                    t.screen().bell_count(),
-                    t.screen().generation(),
+                    t.with_vt(|vt| vt.bell_count()),
+                    t.with_vt(|vt| vt.generation()),
                     snap.signal,
                     snap.ctx_pct,
                     snap.quota,
@@ -2500,7 +2506,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .shell
             .terminal_for_session(&key)
             .map_or((None, SessionVtTelemetry::default()), |t| {
-                vt_telemetry_from_screen(t.screen())
+                vt_telemetry_from_screen(t)
             });
         let _ = self.shell.set_session_vt_telemetry(&key, vt_meta);
         {
@@ -2611,16 +2617,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             None,
                         ),
                         |t| {
-                            let snap = inspect_screen_telemetry(
-                                agent_type,
-                                t.screen(),
-                                wall_unix_ms,
-                                false,
-                            );
-                            let (ev_st, ev_meta) = vt_telemetry_from_screen(t.screen());
+                            let snap = inspect_screen_telemetry(agent_type, t, wall_unix_ms, false);
+                            let (ev_st, ev_meta) = vt_telemetry_from_screen(t);
                             (
-                                t.screen().bell_count(),
-                                t.screen().generation(),
+                                t.with_vt(|vt| vt.bell_count()),
+                                t.with_vt(|vt| vt.generation()),
                                 t.is_attached(),
                                 t.link_state() == SessionLinkState::Disconnected,
                                 snap.signal,
@@ -2690,7 +2691,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
             if let Some(t) = term {
                 let mut bell_changed = false;
-                let bell_count = t.screen().bell_count();
+                let bell_count = t.with_vt(|vt| vt.bell_count());
                 if bell_count > act.last_bell_count {
                     act.last_bell_count = bell_count;
                     act.last_output_ms = now_ms;
@@ -2701,7 +2702,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         needs_attention_updates.push((sid.clone(), true));
                     }
                 }
-                let next_vt_status = vt_screen_status_and_fields(t.screen()).explicit_status;
+                let next_vt_status = vt_screen_status_and_fields(t).explicit_status;
                 let vt_status_changed = next_vt_status != cur_vt_status;
                 if vt_status_changed {
                     vt_status_updates.push((sid.clone(), next_vt_status));
@@ -2709,17 +2710,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     // (e.g. `OSC 7501;state=clear` observed during state-delta or timer sync).
                     act.telemetry_scan_dirty = true;
                 }
-                if !vt_telemetry_matches_screen(self.shell.session_vt_telemetry(sid), t.screen()) {
-                    let (_, next_vt_meta) = vt_telemetry_from_screen(t.screen());
+                if !vt_telemetry_matches_screen(self.shell.session_vt_telemetry(sid), t) {
+                    let (_, next_vt_meta) = vt_telemetry_from_screen(t);
                     vt_meta_updates.push((sid.clone(), next_vt_meta));
                 }
 
                 let mut osc_changed = vt_status_changed;
                 if polled_bytes > 0 {
-                    let next_gen = t.screen().generation();
+                    let next_gen = t.with_vt(|vt| vt.generation());
                     osc_changed |= t
-                        .screen()
-                        .osc_agent_signal()
+                        .with_vt(|vt| vt.osc_agent_signal())
                         .is_some_and(|s| s != act.activity_signal);
                     if next_gen != act.last_screen_generation || osc_changed {
                         act.last_screen_generation = next_gen;
@@ -2730,7 +2730,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
                 let switched_to_this = session_switched && sid == &active_id;
                 if switched_to_this {
-                    act.last_screen_generation = t.screen().generation();
+                    act.last_screen_generation = t.with_vt(|vt| vt.generation());
                     if !act.telemetry_scan_dirty {
                         act.last_telemetry_scan_ms = None;
                     }
@@ -2740,7 +2740,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .last_telemetry_scan_ms
                     .is_none_or(|prev| now_ms.saturating_sub(prev) >= TELEMETRY_SCAN_INTERVAL_MS);
                 if act.telemetry_scan_dirty && (immediate || interval_elapsed) {
-                    let snap = inspect_screen_telemetry(agent_type, t.screen(), wall_unix_ms, true);
+                    let snap = inspect_screen_telemetry(agent_type, t, wall_unix_ms, true);
                     act.telemetry_scan_dirty = false;
                     act.last_telemetry_scan_ms = Some(now_ms);
                     act.activity_signal = snap.signal;
@@ -2793,14 +2793,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let target_term = self
                     .shell
                     .terminal_for_session(&target)
-                    .filter(|t| t.screen().scroll_offset() > 0);
+                    .filter(|t| t.with_vt(|vt| vt.scroll_offset()) > 0);
                 let is_scrolled = target_term.is_some();
                 let scrolled_update = target_term.filter(|_| can_scan_now).map(|t| {
                     let agent = sessions
                         .iter()
                         .find(|(id, _, _)| id == &target)
                         .map_or("", |(_, _, a)| a.as_str());
-                    inspect_screen_telemetry(agent, t.screen(), wall_unix_ms, false)
+                    inspect_screen_telemetry(agent, t, wall_unix_ms, false)
                 });
                 let target_has_explicit = self.shell.has_explicit_session_telemetry(&target);
                 if let Some(act) = self.session_activity.get_mut(&target) {
@@ -2986,7 +2986,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let prev_title_rev = self.shell.left_rail().title_revision();
         let bg = std::mem::take(&mut self.background_terminal_bytes);
         let was_attached = self.shell.terminal().is_attached() || self.shell.terminal().is_pooled();
-        let prev_active_gen = self.shell.terminal().screen().generation();
+        let prev_active_gen = self.shell.terminal().with_vt(|vt| vt.generation());
         match self.shell.poll_terminal_result() {
             Ok(res) => {
                 let attach_changed = self.shell.terminal().is_attached() != was_attached;
@@ -3009,7 +3009,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let statuses_changed =
                     self.sync_live_session_statuses_split(res.active_bytes, res.bg_bytes);
                 if res.active_bytes > 0
-                    || self.shell.terminal().screen().generation() != prev_active_gen
+                    || self.shell.terminal().with_vt(|vt| vt.generation()) != prev_active_gen
                 {
                     let now_ms = self.clock.now_ms();
                     self.shell.record_pty_output_activity(now_ms);
@@ -3076,7 +3076,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
         let prev_title_rev = self.shell.left_rail().title_revision();
         let was_attached = self.shell.terminal().is_attached() || self.shell.terminal().is_pooled();
-        let prev_generation = self.shell.terminal().screen().generation();
+        let prev_generation = self.shell.terminal().with_vt(|vt| vt.generation());
         match self.shell.poll_terminal_result() {
             Ok(res) => {
                 let attach_changed = self.shell.terminal().is_attached() != was_attached;
@@ -3094,7 +3094,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.sync_live_session_statuses_split(res.active_bytes, res.bg_bytes);
                 let active_changed = res.active_bytes > 0
                     || attach_changed
-                    || self.shell.terminal().screen().generation() != prev_generation;
+                    || self.shell.terminal().with_vt(|vt| vt.generation()) != prev_generation;
                 let meta_changed =
                     res.status_changed || cwd_changed || title_changed || statuses_changed;
                 if res.active_bytes > 0 {
@@ -4340,8 +4340,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         now_ms,
                     },
                     |term, canonical| {
-                        inspect_screen_telemetry(canonical, term.screen(), current_unix_ms(), false)
-                            .ctx_pct
+                        inspect_screen_telemetry(canonical, term, current_unix_ms(), false).ctx_pct
                     },
                 );
                 if matches!(outcome, LayerBOutcome::IgnoredExplicitActive) {
@@ -7049,7 +7048,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let _metric = owo_ctl::metrics::span("mux", "mux.build_scene");
         let _ = self.poll_print_shm();
         if self.shell.terminal().is_pooled() {
-            self.shell.terminal_mut().screen_mut().sync_from_slot();
+            self.shell.terminal_mut().sync_from_slot();
         }
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
@@ -7426,7 +7425,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         out.insert(
             "terminal_scroll_offset".into(),
-            json!(self.shell.terminal().screen().scroll_offset()),
+            json!(self.shell.terminal().with_vt(|vt| vt.scroll_offset())),
         );
         out.insert(
             "selected_session_ids".into(),
@@ -9767,8 +9766,8 @@ impl ConnectedSessionState {
                 (!exists || detached).then(|| (ui_id.clone(), sid))
             })
             .collect();
-        let cols = guard.shell().terminal().screen().cols();
-        let rows = guard.shell().terminal().screen().rows();
+        let cols = guard.shell().terminal().with_vt(|vt| vt.cols());
+        let rows = guard.shell().terminal().with_vt(|vt| vt.rows());
         let helper_thinking_request_id = guard.shell().helper_thinking_request_id();
         let effects = guard.collect_control_effects();
         let force_owod_refresh = guard.take_owod_refresh_requested();
@@ -14994,7 +14993,7 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let shell = guard.shell_mut();
             validate_terminal_action_target(shell, args.get("session"), &invalid)?;
             if let Some(row) = vis_row {
-                if row >= usize::from(shell.terminal().screen().rows()) {
+                if row >= usize::from(shell.terminal().with_vt(|vt| vt.rows())) {
                     return Err((
                         ErrorCode::InvalidParams,
                         "row out of viewport bounds".to_owned(),
@@ -16613,11 +16612,16 @@ mod tests {
         let screen_text: String = rt
             .shell()
             .terminal()
-            .screen()
-            .visible_viewport_rows()
-            .iter()
-            .map(|row| row.iter().map(|c| c.ch).collect::<String>())
-            .collect::<Vec<_>>()
+            .with_vt(|vt| {
+                let rows = usize::from(vt.rows());
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let mut line = String::new();
+                    vt.visit_visible_row(r, &mut |view| line.push(view.ch));
+                    out.push(line);
+                }
+                out
+            })
             .join("\n");
         assert!(
             screen_text.contains("REPLAY_VISIBLE_LINE"),
@@ -16748,10 +16752,7 @@ mod tests {
         let _ = rt.poll_live_data();
         // Queue a DSR reply via feed_bytes and shut down the local write half so drain_readable
         // returns WouldBlock while flush_outbound errors on BrokenPipe.
-        rt.shell_mut()
-            .terminal_mut()
-            .screen_mut()
-            .feed_bytes(b"\x1b[6n");
+        rt.shell_mut().terminal_mut().feed_bytes(b"\x1b[6n");
         let client_fd = rt
             .shell()
             .terminal()
@@ -19848,7 +19849,7 @@ mod tests {
         rt.shell_mut().attach_pty_stream_for_session_with_decoder(
             "sess-bg",
             bg_rx,
-            crate::terminal_pane::ReplayFrameDecoder::Live,
+            crate::terminal_workspace::ReplayFrameDecoder::Live,
         )?;
         rt.session_status_dirty = false;
         let long_vt_title = "Investigating multi-box stream backpressure regression 450";

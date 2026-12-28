@@ -77,7 +77,9 @@ fn pty_fd_wakeup_fires_sub_frame_on_idle_socketpair_and_stays_silent_when_paused
         let (lock, cv) = &*wake_signal;
         let guard = lock.lock().map_err(|_| "wake signal lock")?;
         let (guard, timeout) = cv
-            .wait_timeout_while(guard, Duration::from_millis(250), |count| *count < min_count)
+            .wait_timeout_while(guard, Duration::from_millis(250), |count| {
+                *count < min_count
+            })
             .map_err(|_| "wake condvar wait")?;
         if timeout.timed_out() || *guard < min_count {
             return Err(format!("PTY FD wakeup did not reach count {min_count}").into());
@@ -300,7 +302,7 @@ fn deferred_background_tab_reflow_skips_inactive_tabs_during_live_resize() -> Te
         let bg = shell
             .terminal_for_session(&first_id)
             .ok_or("first session should be cached in background")?;
-        (bg.screen().cols(), bg.screen().rows())
+        (bg.with_vt(|vt| vt.cols()), bg.with_vt(|vt| vt.rows()))
     };
 
     // Live-drag resize updates ONLY the active tab, deferring background tabs.
@@ -309,8 +311,8 @@ fn deferred_background_tab_reflow_skips_inactive_tabs_during_live_resize() -> Te
     let _ = shell.resize_active_local_terminal_grid(target_cols, target_rows)?;
     assert_eq!(
         (
-            shell.terminal().screen().cols(),
-            shell.terminal().screen().rows()
+            shell.terminal().with_vt(|vt| vt.cols()),
+            shell.terminal().with_vt(|vt| vt.rows())
         ),
         (target_cols, target_rows),
         "active tab must resize immediately during live drag"
@@ -319,7 +321,10 @@ fn deferred_background_tab_reflow_skips_inactive_tabs_during_live_resize() -> Te
         .terminal_for_session(&first_id)
         .ok_or("background tab should remain cached")?;
     assert_eq!(
-        (bg_during_drag.screen().cols(), bg_during_drag.screen().rows()),
+        (
+            bg_during_drag.with_vt(|vt| vt.cols()),
+            bg_during_drag.with_vt(|vt| vt.rows())
+        ),
         initial_bg_dims,
         "background tab must NOT reflow during live drag frames"
     );
@@ -330,7 +335,10 @@ fn deferred_background_tab_reflow_skips_inactive_tabs_during_live_resize() -> Te
         .terminal_for_session(&first_id)
         .ok_or("background tab should remain cached")?;
     assert_eq!(
-        (bg_after_end.screen().cols(), bg_after_end.screen().rows()),
+        (
+            bg_after_end.with_vt(|vt| vt.cols()),
+            bg_after_end.with_vt(|vt| vt.rows())
+        ),
         (target_cols, target_rows),
         "background tab should sync once live resize settles"
     );
@@ -347,13 +355,15 @@ fn kitty_repeat_event_kind_forwards_colon_two_on_auto_repeat() -> TestResult {
     )?;
     let (mut pty_peer, mux_side) = UnixStream::pair()?;
     pty_peer.set_nonblocking(true)?;
-    rt.shell_mut().terminal_mut().attach_stream(mux_side)?;
-    rt.shell_mut().terminal_mut().screen_mut().feed_bytes(b"\x1b[>3u");
+    rt.shell_mut().terminal_mut().attach_stream_with_decoder(
+        mux_side,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
+    rt.shell_mut().terminal_mut().feed_bytes(b"\x1b[>3u");
     assert!(rt
         .shell()
         .terminal()
-        .screen()
-        .term_mode()
+        .with_vt(|vt| vt.modes())
         .contains(TermModes::DISAMBIGUATE_ESC_CODES | TermModes::REPORT_EVENT_TYPES));
 
     // Initial non-repeat ArrowRight => press (no `:2`).
@@ -408,10 +418,7 @@ fn kitty_repeat_event_kind_forwards_colon_two_on_auto_repeat() -> TestResult {
         "printable repeat under >3u without REPORT_ALL_KEYS_AS_ESC must emit plain UTF-8"
     );
 
-    rt.shell_mut()
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[>11u");
+    rt.shell_mut().terminal_mut().feed_bytes(b"\x1b[>11u");
     let _ = rt.inject_window_input(
         &batch(vec![InjectEvent::Text { text: "j".into() }]),
         1_440,
@@ -455,7 +462,6 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
     )?;
     rt.shell_mut()
         .terminal_mut()
-        .screen_mut()
         .feed_bytes(b"\x1b[2J\x1b[Halpha bravo_word charlie\r\n");
     let _ = rt.build_scene(1_440, 900, 2.0)?;
     let layout = compute_v16_layout(1_440, 900, rt.shell().right_panel().is_open);
@@ -467,8 +473,12 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
     );
     let grid = rt.shell().terminal().grid_content_rect(pane);
     let word_pt = (
-        grid.x + owo_mux::terminal_surface::TERM_PAD_X + (8.0 * owo_mux::terminal_surface::TERM_CELL_WIDTH),
-        grid.y + owo_mux::terminal_surface::TERM_PAD_Y + (0.5 * owo_mux::terminal_surface::TERM_LINE_HEIGHT),
+        grid.x
+            + owo_mux::terminal_surface::TERM_PAD_X
+            + (8.0 * owo_mux::terminal_surface::TERM_CELL_WIDTH),
+        grid.y
+            + owo_mux::terminal_surface::TERM_PAD_Y
+            + (0.5 * owo_mux::terminal_surface::TERM_LINE_HEIGHT),
     );
 
     // Double-click (PointerDown + PointerClick count=2) selects the word `bravo_word`.
@@ -543,17 +553,14 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
     // Seed scrollback and verify unfocused hover-scroll via `inject_window_scroll`.
     for i in 0..50 {
         let row = format!("scroll_row_{i:02}\r\n");
-        rt.shell_mut()
-            .terminal_mut()
-            .screen_mut()
-            .feed_bytes(row.as_bytes());
+        rt.shell_mut().terminal_mut().feed_bytes(row.as_bytes());
     }
     assert!(rt.shell_mut().on_window_blur());
     assert!(!rt.shell().is_window_active());
-    assert_eq!(rt.shell().terminal().scroll_offset(), 0);
+    assert_eq!(rt.shell().terminal().with_vt(|vt| vt.scroll_offset()), 0);
     let _ = rt.inject_window_scroll(word_pt.0, word_pt.1, 0.0, 4.0, 1_440, 900)?;
     assert!(
-        rt.shell().terminal().scroll_offset() > 0,
+        rt.shell().terminal().with_vt(|vt| vt.scroll_offset()) > 0,
         "hover-scroll over an unfocused window must scroll the hovered terminal viewport"
     );
     assert!(!rt.shell().is_window_active());
@@ -585,7 +592,6 @@ fn cursor_kind_and_overlay_fingerprint_track_terminal_links_and_viewport() -> Te
     let mut shell = BoringShell::with_v16_demo_workspace();
     shell
         .terminal_mut()
-        .screen_mut()
         .feed_bytes(b"\x1b[2J\x1b[Hvisit https://example.com/owo-mux now\r\n");
     let _ = shell.build_scene(1_440, 900, 2.0, 30_000)?;
     let layout = compute_v16_layout(1_440, 900, shell.right_panel().is_open);
@@ -664,11 +670,7 @@ enum ParityEntry {
     Mcp,
 }
 
-fn run_option_as_alt_parity_trace(
-    entry: ParityEntry,
-    key: &str,
-    root: &Path,
-) -> TestResult<Value> {
+fn run_option_as_alt_parity_trace(entry: ParityEntry, key: &str, root: &Path) -> TestResult<Value> {
     let socket = root.join("owod.sock");
     let hub = MicrokernelHub::open(HubConfig::in_dir(root))?;
     let _server = HubServer::bind(&socket, hub)?;
@@ -684,7 +686,10 @@ fn run_option_as_alt_parity_trace(
     app.set_host_wake_callback(Arc::new(move || {
         wakes_cb.fetch_add(1, Ordering::SeqCst);
     }));
-    assert!(!app.left_option_as_alt(), "left_option_as_alt defaults false");
+    assert!(
+        !app.left_option_as_alt(),
+        "left_option_as_alt defaults false"
+    );
     assert!(
         !app.right_option_as_alt(),
         "right_option_as_alt defaults false"
@@ -729,7 +734,7 @@ fn run_option_as_alt_parity_trace(
                         button: Some("left".into()),
                         count: 1,
                         target_id: Some(format!("settings_toggle_{key}")),
-                meta: false,
+                        meta: false,
                     }]),
                     1_440,
                     900,
@@ -839,10 +844,8 @@ fn option_as_alt_tier5_control_parity_across_settings_cli_and_mcp() -> TestResul
             .into_iter()
             .enumerate()
         {
-            let root = std::env::temp_dir().join(format!(
-                "oa-{}-{key_idx}-{entry_idx}",
-                std::process::id()
-            ));
+            let root = std::env::temp_dir()
+                .join(format!("oa-{}-{key_idx}-{entry_idx}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             fs::DirBuilder::new().mode(0o700).create(&root)?;
             let res = run_option_as_alt_parity_trace(entry, key, &root);

@@ -39,7 +39,7 @@ fn click_target(id: &str) -> InjectEvent {
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.into()),
-                meta: false,
+        meta: false,
     }
 }
 
@@ -51,12 +51,12 @@ fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
     }
 }
 
-fn connect_client(socket: &std::path::Path, instance_id: &str) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
-    let mut client = CtlClient::connect_with_policy(
-        socket,
-        Duration::from_secs(3),
-        &PeerAuthPolicy::default(),
-    )?;
+fn connect_client(
+    socket: &std::path::Path,
+    instance_id: &str,
+) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
+    let mut client =
+        CtlClient::connect_with_policy(socket, Duration::from_secs(3), &PeerAuthPolicy::default())?;
     let _ = client.handshake(&HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
@@ -108,7 +108,10 @@ fn shell_reconnect_selects_and_avatar_selects_inactive_before_buddy_picker() -> 
     assert_eq!(shell.left_rail().active_session_id(), "mux-dev");
 
     // 1. Clicking an INACTIVE session's avatar in Fun mode selects it and does NOT open Buddy Picker.
-    let res = shell.inject_batch(&batch(vec![click_target("session_avatar_prod-api")]), &clock)?;
+    let res = shell.inject_batch(
+        &batch(vec![click_target("session_avatar_prod-api")]),
+        &clock,
+    )?;
     assert_eq!(
         shell.left_rail().active_session_id(),
         "prod-api",
@@ -120,7 +123,10 @@ fn shell_reconnect_selects_and_avatar_selects_inactive_before_buddy_picker() -> 
     );
 
     // 2. Clicking the ALREADY-ACTIVE session's avatar opens Buddy Picker for that session.
-    let res2 = shell.inject_batch(&batch(vec![click_target("session_avatar_prod-api")]), &clock)?;
+    let res2 = shell.inject_batch(
+        &batch(vec![click_target("session_avatar_prod-api")]),
+        &clock,
+    )?;
     assert!(
         res2.buddy_picker_open && shell.buddy_picker_open(),
         "clicking already-active session_avatar_<sid> must open Buddy Picker"
@@ -161,7 +167,8 @@ fn shell_reconnect_selects_and_avatar_selects_inactive_before_buddy_picker() -> 
 }
 
 #[test]
-fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_burst() -> TestResult {
+fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_burst() -> TestResult
+{
     let root = std::env::temp_dir().join(format!("owo-399-click-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root)?;
@@ -212,7 +219,12 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         // Part A: 650ms runtime lock stall must NOT drop a session_select click (2000ms budget vs old 500ms).
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
-            guard.inject_window_input(&batch(vec![click_target("session_tile_s2")]), 1440, 900, false)?;
+            guard.inject_window_input(
+                &batch(vec![click_target("session_tile_s2")]),
+                1440,
+                900,
+                false,
+            )?;
             assert_eq!(
                 guard.shell().left_rail().active_session_id(),
                 "s1",
@@ -240,13 +252,33 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
             .ok_or("missing selection_revision")?;
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
-            guard.inject_window_input(&batch(vec![click_target("session_tile_s3")]), 1440, 900, false)?;
+            guard.inject_window_input(
+                &batch(vec![click_target("session_tile_s3")]),
+                1440,
+                900,
+                false,
+            )?;
             // Give the worker thread a moment to pull s3 and block on owod -> mux lock.
             thread::sleep(Duration::from_millis(30));
             // Queue three rapid subsequent Select clicks while worker is busy on s3.
-            guard.inject_window_input(&batch(vec![click_target("session_tile_s4")]), 1440, 900, false)?;
-            guard.inject_window_input(&batch(vec![click_target("session_tile_s1")]), 1440, 900, false)?;
-            guard.inject_window_input(&batch(vec![click_target("session_tile_s4")]), 1440, 900, false)?;
+            guard.inject_window_input(
+                &batch(vec![click_target("session_tile_s4")]),
+                1440,
+                900,
+                false,
+            )?;
+            guard.inject_window_input(
+                &batch(vec![click_target("session_tile_s1")]),
+                1440,
+                900,
+                false,
+            )?;
+            guard.inject_window_input(
+                &batch(vec![click_target("session_tile_s4")]),
+                1440,
+                900,
+                false,
+            )?;
         }
         assert!(
             wait_until(Duration::from_secs(2), || {
@@ -291,7 +323,12 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         let burst_start = Instant::now();
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
-            guard.inject_window_input(&batch(vec![click_target("session_tile_s1")]), 1440, 900, false)?;
+            guard.inject_window_input(
+                &batch(vec![click_target("session_tile_s1")]),
+                1440,
+                900,
+                false,
+            )?;
         }
         assert!(
             wait_until(Duration::from_millis(400), || {
@@ -429,7 +466,11 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
 
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
-            let visible_before = guard.shell().terminal().screen().visible_lines().join("\n");
+            let visible_before = guard
+                .shell()
+                .terminal()
+                .with_vt(|vt| vt.visible_lines())
+                .join("\n");
             assert!(
                 !visible_before.contains("kqueue-owned-bytes"),
                 "run_owod_mux_loop must skip active PTY drain while host_wake && host_polls_pty && !occluded"
@@ -439,7 +480,11 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
                 polled >= b"kqueue-owned-bytes\r\n".len(),
                 "active PTY bytes must remain unread until main host polls (polled={polled})"
             );
-            let visible_after = guard.shell().terminal().screen().visible_lines().join("\n");
+            let visible_after = guard
+                .shell()
+                .terminal()
+                .with_vt(|vt| vt.visible_lines())
+                .join("\n");
             assert!(visible_after.contains("kqueue-owned-bytes"));
 
             // Now occlude the window (AppKit pauses PtyFdWakeup): hub loop MUST resume draining PTYs
@@ -454,8 +499,7 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
                 shared.lock().ok().is_some_and(|g| {
                     g.shell()
                         .terminal()
-                        .screen()
-                        .visible_lines()
+                        .with_vt(|vt| vt.visible_lines())
                         .join("\n")
                         .contains("occluded-bridge-drain")
                 })
@@ -488,10 +532,12 @@ fn sync_live_session_statuses_throttles_bursts_and_bypasses_on_bell_osc_and_swit
 
     let s1 = rt.shell().left_rail().active_session_id().to_owned();
     let _ = rt.shell_mut().set_session_agent_profile(&s1, "agy");
-    let s2 = rt
-        .shell_mut()
-        .left_rail_mut()
-        .create_live_shell_session(None, "worker", "mbp", "worker-ws");
+    let s2 = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "worker",
+        "mbp",
+        "worker-ws",
+    );
     let _ = rt.shell_mut().set_session_agent_profile(&s2, "agy");
     assert!(rt.shell_mut().left_rail_mut().select_session(&s1));
 
@@ -567,7 +613,11 @@ fn sync_live_session_statuses_throttles_bursts_and_bypasses_on_bell_osc_and_swit
     peer_2.write_all(b"\x1b[2J\x1b[Hctx: 77%\r\n")?;
     peer_2.flush()?;
     let _ = rt.poll_active_terminal()?;
-    assert_eq!(ctx_of(&rt, &s2), Some(20), "s2 should be throttled at +30ms");
+    assert_eq!(
+        ctx_of(&rt, &s2),
+        Some(20),
+        "s2 should be throttled at +30ms"
+    );
 
     // Switching to s2 triggers immediate telemetry scan for s2 without bleeding into s1.
     let _ = rt.inject(&batch(vec![click_target(&format!("session_tile_{s2}"))]))?;

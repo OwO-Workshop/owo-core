@@ -27,7 +27,6 @@ use owo_mux::live_data::{
     sample_volumes, workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller,
     LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
 };
-use owo_ptyd::artifacts::{read_file_preview, scan_artifacts_dir, scan_session_artifacts, validate_artifact_path};
 use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
@@ -42,6 +41,9 @@ use owo_mux::shell::{
     AuthShellAction, BoringShell, HelperAgentRequest, HelperLogKind, PtyShellAction, RefreshRequest,
 };
 use owo_mux::top_bar::{AuthFocusItem, AuthProviderStatus, AuthProviderSummary};
+use owo_ptyd::artifacts::{
+    read_file_preview, scan_artifacts_dir, scan_session_artifacts, validate_artifact_path,
+};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -117,7 +119,7 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
     assert_eq!(sess.name, workspace_name_from_cwd(&dir));
     assert_eq!(sess.host, "macbook");
     assert!(!shell.left_rail().habitat().is_alert);
-    assert!(shell.terminal().screen().scrollback().is_empty());
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scrollback_len()), 0);
 
     // 2. Telemetry strip omits CTX / 5H / 7D when no real agent telemetry exists.
     let (base_scene, _) =
@@ -657,12 +659,8 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
 
     // 5. End-to-end runtime application.
     let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new_live(
-        ManualClock::new(100),
-        target,
-        MockAudioBackend::new(),
-        None,
-    )?;
+    let mut rt =
+        MuxRuntime::new_live(ManualClock::new(100), target, MockAudioBackend::new(), None)?;
     let (auth_on, speak_is_on, ptyd_on) = rt.apply_service_health(health_map, true);
     assert!(auth_on);
     assert!(!speak_is_on);
@@ -804,12 +802,8 @@ fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
 #[test]
 fn runtime_merges_cli_and_authd_providers_and_renders_topbar_and_popover() -> TestResult {
     let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new_live(
-        ManualClock::new(100),
-        target,
-        MockAudioBackend::new(),
-        None,
-    )?;
+    let mut rt =
+        MuxRuntime::new_live(ManualClock::new(100), target, MockAudioBackend::new(), None)?;
 
     // Initial live state has zero fake providers.
     assert!(rt.shell().top_bar().auth_providers.is_empty());
@@ -995,8 +989,8 @@ fn ticket_109_cmd_r_and_keycap_r_queue_live_refresh_pty_resize_and_reconnect() -
     assert_eq!(shell.take_refresh_request(), None);
     let actions = shell.take_pty_actions();
     let active_sid = shell.left_rail().active_session_id().to_owned();
-    let expected_cols = shell.terminal().screen().cols();
-    let expected_rows = shell.terminal().screen().rows();
+    let expected_cols = shell.terminal().with_vt(|vt| vt.cols());
+    let expected_rows = shell.terminal().with_vt(|vt| vt.rows());
     assert!(
         actions.iter().any(|a| matches!(
             a,
@@ -1030,7 +1024,7 @@ fn ticket_109_cmd_r_and_keycap_r_queue_live_refresh_pty_resize_and_reconnect() -
             button: Some("left".into()),
             count: 1,
             target_id: None,
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
@@ -1179,10 +1173,7 @@ fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active
         "Cmd+R must request immediate owod service.health/auth.list/ptyd.session_list sync"
     );
     assert!(!rt.take_owod_refresh_requested());
-    assert_eq!(
-        rt.take_refresh_request(),
-        Some(RefreshRequest::LiveRefresh)
-    );
+    assert_eq!(rt.take_refresh_request(), Some(RefreshRequest::LiveRefresh));
 
     let wake_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < wake_deadline && metrics_calls.load(Ordering::SeqCst) < 2 {
@@ -1425,8 +1416,8 @@ fn ticket_109_owod_loop_cmd_r_sends_immediate_health_auth_session_list_and_sigwi
     let (local_pty, _peer_pty) = UnixStream::pair()?;
     rt_raw.attach_live_pty_for_session("local-1", "local-1".into(), local_pty)?;
     let (expected_cols, expected_rows) = {
-        let scr = rt_raw.shell().terminal().screen();
-        (scr.cols(), scr.rows())
+        let scr = rt_raw.shell().terminal();
+        (scr.with_vt(|vt| vt.cols()), scr.with_vt(|vt| vt.rows()))
     };
     let rt = Arc::new(Mutex::new(rt_raw));
 
@@ -1687,7 +1678,7 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
             button: Some("left".into()),
             count: 1,
             target_id: Some("right_tab_files".into()),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
@@ -1728,7 +1719,7 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("right_artifact_{md_idx}")),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
@@ -1761,7 +1752,7 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("right_artifact_{json_idx}")),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
@@ -1797,7 +1788,7 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("right_artifact_{html_idx}")),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
@@ -1819,7 +1810,7 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("right_artifact_{png_idx}")),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     })?;
@@ -1840,7 +1831,7 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("right_artifact_{pdf_idx}")),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     })?;
@@ -2014,12 +2005,8 @@ fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
 
     // 4. End-to-end MuxRuntime::apply_speak_dictations populates Right Panel Speak tab.
     let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new_live(
-        ManualClock::new(100),
-        target,
-        MockAudioBackend::new(),
-        None,
-    )?;
+    let mut rt =
+        MuxRuntime::new_live(ManualClock::new(100), target, MockAudioBackend::new(), None)?;
     assert!(!rt.shell().right_panel().speak_online);
     assert!(rt.shell().right_panel().dictations.is_empty());
 
@@ -2257,7 +2244,7 @@ fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("session_tile_{s2}")),
-                meta: false,
+            meta: false,
         }],
         surface: Some("mux".into()),
         extra: Map::new(),
@@ -2310,8 +2297,14 @@ fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -
         "terminal_viewport",
         "right_panel",
     ] {
-        let min_r = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
-        let pix_r = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        let min_r = boring_rects
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("missing minimal rect")?;
+        let pix_r = fun_rects
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("missing pixel rect")?;
         assert_eq!(
             (min_r.x, min_r.y, min_r.width, min_r.height),
             (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
@@ -2939,7 +2932,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
                     button: Some("right".into()),
                     count: 1,
                     target_id: Some(format!("session_tile_{s1}")),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -2947,7 +2940,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some(format!("ctx_menu_move_{backend_fid}")),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -3152,12 +3145,8 @@ fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> Test
     assert_eq!(canonical_auth_provider_key("tailscale"), "tailscale");
 
     let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new_live(
-        ManualClock::new(100),
-        target,
-        MockAudioBackend::new(),
-        None,
-    )?;
+    let mut rt =
+        MuxRuntime::new_live(ManualClock::new(100), target, MockAudioBackend::new(), None)?;
 
     rt.apply_cli_auth_providers(sample_cli_auth_providers(true, true));
 
@@ -3223,11 +3212,23 @@ fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> Test
     });
     let mapped = map_auth_list_to_providers(alias_list.as_object().ok_or("obj")?, now_ms);
     assert_eq!(mapped.len(), 4);
-    assert!(mapped.iter().find(|p| p.id == "github").is_some_and(|p| p.enabled));
-    assert!(mapped.iter().find(|p| p.id == "gemini").is_some_and(|p| p.enabled));
-    assert!(mapped.iter().find(|p| p.id == "tailscale").is_some_and(|p| p.enabled));
+    assert!(mapped
+        .iter()
+        .find(|p| p.id == "github")
+        .is_some_and(|p| p.enabled));
+    assert!(mapped
+        .iter()
+        .find(|p| p.id == "gemini")
+        .is_some_and(|p| p.enabled));
+    assert!(mapped
+        .iter()
+        .find(|p| p.id == "tailscale")
+        .is_some_and(|p| p.enabled));
     assert!(
-        mapped.iter().find(|p| p.id == "agy").is_some_and(|p| !p.enabled),
+        mapped
+            .iter()
+            .find(|p| p.id == "agy")
+            .is_some_and(|p| !p.enabled),
         "enabling gemini must not silently enable agy"
     );
     Ok(())
@@ -3867,7 +3868,12 @@ fn ticket_192_agent_profile_parser_parity_between_ptyd_and_mux() {
         assert_eq!(parse_ctx_pct_for_profile(profile_id, sample), expected);
     }
 
-    let busy_cases: &[(&str, &[&str], owo_ptyd::AgentActivitySignal, AgentActivitySignal)] = &[
+    let busy_cases: &[(
+        &str,
+        &[&str],
+        owo_ptyd::AgentActivitySignal,
+        AgentActivitySignal,
+    )] = &[
         (
             "agy",
             &["⠋ Thinking... (8s · esc to interrupt)", "> ", "42% ctx"],
@@ -3946,7 +3952,10 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
     assert_eq!(rt.shell().telemetry().ctx_pct, None);
     let _ = rt.shell_mut().monitor_wire_mut().on_cmd_m(false);
     let (init_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-    assert!(!init_scene.texts.iter().any(|t| t.id == "telemetry_label_ctx"));
+    assert!(!init_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "telemetry_label_ctx"));
     assert!(!init_scene.quads.iter().any(|q| q.id == "monitor_pace_sec"));
     assert!(!init_scene
         .texts
@@ -3993,7 +4002,8 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
 
     // 4. Token-ratio update (`120k/200k tokens` -> 60%) + idle prompt settles cleanly after 1_500ms
     //    (not before!), and retains latest observed ctx_pct across non-context lines.
-    peer_1.write_all(b"\x1b[2J\x1b[HAll edits applied.\r\n> \r\n120k/200k tokens \xc2\xb7 agy\r\n")?;
+    peer_1
+        .write_all(b"\x1b[2J\x1b[HAll edits applied.\r\n> \r\n120k/200k tokens \xc2\xb7 agy\r\n")?;
     let _ = rt.poll_active_terminal()?;
     assert_eq!(rt.shell().telemetry().ctx_pct, Some(60));
     assert_eq!(status_of(&rt, &s1), Some(SessionStatus::Running));
@@ -4063,7 +4073,7 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("session_tile_{s2}")),
-                meta: false,
+            meta: false,
         }],
         surface: Some("mux".into()),
         extra: Map::new(),
@@ -4080,10 +4090,7 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
         "plain shell session without context telemetry must omit CTX from bottom strip"
     );
     assert!(
-        !shell_scene
-            .quads
-            .iter()
-            .any(|q| q.id == "monitor_pace_sec")
+        !shell_scene.quads.iter().any(|q| q.id == "monitor_pace_sec")
             && !shell_scene
                 .texts
                 .iter()
@@ -4100,7 +4107,7 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("session_tile_{s1}")),
-                meta: false,
+            meta: false,
         }],
         surface: Some("mux".into()),
         extra: Map::new(),
@@ -4138,7 +4145,7 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
         HelloParams, PeerAuthPolicy, PeerRole, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
         MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
     };
-    use owo_mux::palette::{DEFAULT_BIOME};
+    use owo_mux::palette::DEFAULT_BIOME;
     use owo_mux::runtime_bridge::{run_owod_mux_loop, write_owod_global_config};
     use owo_mux::ChromeStyle;
     use owod::hub::{HubConfig, HubServer, MicrokernelHub};
@@ -4215,7 +4222,10 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     )?
     .with_owo_home(tmp.clone());
     let mut pixel_cfg = Map::new();
-    pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+    pixel_cfg.insert(
+        "display.biome".into(),
+        Value::String("ancient-temple".into()),
+    );
     let _ = rt1_raw.apply_config_map(&pixel_cfg)?;
     assert_eq!(rt1_raw.chrome_style(), ChromeStyle::Pixel);
 
@@ -4291,7 +4301,10 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     )?
     .with_owo_home(tmp.clone());
     let mut sakura_cfg = Map::new();
-    sakura_cfg.insert("display.biome".into(), Value::String(persisted_biome.into()));
+    sakura_cfg.insert(
+        "display.biome".into(),
+        Value::String(persisted_biome.into()),
+    );
     let _ = rt2_raw.apply_config_map(&sakura_cfg)?;
     let rt2 = Arc::new(Mutex::new(rt2_raw));
     let stop2 = Arc::new(AtomicBool::new(false));
@@ -4505,7 +4518,10 @@ fn issue_150_ptyd_overview_delta_syncs_left_rail_and_terminal_link_state_without
         "boxes": [{ "host_id": "mini", "transport": "ssh", "link_state": "disconnected", "in_wake_grace": false }]
     });
     rt.apply_state_delta(Some("ptyd"), "overview", false, disc_overview.as_object());
-    assert_eq!(link_of(&rt, &remote_sid), Some(SessionLinkState::Disconnected));
+    assert_eq!(
+        link_of(&rt, &remote_sid),
+        Some(SessionLinkState::Disconnected)
+    );
     let _ = rt.shell_mut().take_pty_actions();
 
     let click_reconn = InjectBatchParams {
@@ -4515,14 +4531,20 @@ fn issue_150_ptyd_overview_delta_syncs_left_rail_and_terminal_link_state_without
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("session_reconnect_{remote_sid}")),
-                meta: false,
+            meta: false,
         }],
         surface: None,
         extra: Map::new(),
     };
     let _ = rt.shell_mut().inject_batch(&click_reconn, &clock)?;
-    assert_eq!(link_of(&rt, &remote_sid), Some(SessionLinkState::Reconnecting));
-    assert_eq!(rt.shell().terminal().link_state(), SessionLinkState::Reconnecting);
+    assert_eq!(
+        link_of(&rt, &remote_sid),
+        Some(SessionLinkState::Reconnecting)
+    );
+    assert_eq!(
+        rt.shell().terminal().link_state(),
+        SessionLinkState::Reconnecting
+    );
     let actions = rt.shell_mut().take_pty_actions();
     assert!(
         actions
@@ -4624,10 +4646,9 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
         "byte_len": 42,
         "control_master_checked": true
     });
-    assert!(rt.apply_ptyd_file_push_result(
-        &remote_sid,
-        push_reply.as_object().ok_or("push reply")?,
-    ));
+    assert!(
+        rt.apply_ptyd_file_push_result(&remote_sid, push_reply.as_object().ok_or("push reply")?,)
+    );
     let n = remote_pty_peer.read(&mut probe)?;
     assert_eq!(&probe[..n], b"/tmp/local_diagram.png");
 
@@ -4675,7 +4696,12 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
         extra: Map::new(),
     };
     let art_delta = json!({ "artifact": remote_art });
-    rt.apply_state_delta(Some("ptyd"), "artifacts.remote", false, art_delta.as_object());
+    rt.apply_state_delta(
+        Some("ptyd"),
+        "artifacts.remote",
+        false,
+        art_delta.as_object(),
+    );
     rt.shell_mut().right_panel_mut().is_open = true;
     rt.shell_mut().right_panel_mut().active_tab = RightPanelTab::Files;
     let _ = rt.shell_mut().take_pty_actions();
@@ -4687,7 +4713,7 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
             button: Some("left".into()),
             count: 1,
             target_id: Some("right_artifact_0".into()),
-                meta: false,
+            meta: false,
         }],
         surface: None,
         extra: Map::new(),
@@ -4775,8 +4801,8 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
         let ready = Arc::clone(&ptyd_ready);
         let cached_art_str = cached_art.to_string_lossy().into_owned();
         thread::spawn(move || -> Result<(), String> {
-            let mut client = CtlClient::connect(&sock, Duration::from_secs(2))
-                .map_err(|e| e.to_string())?;
+            let mut client =
+                CtlClient::connect(&sock, Duration::from_secs(2)).map_err(|e| e.to_string())?;
             let hello = HelloParams {
                 protocol: PROTOCOL_NAME.to_owned(),
                 protocol_version: PROTOCOL_VERSION,
@@ -4897,7 +4923,8 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                 };
                 match env {
                     Envelope::Ping { ts_ms } => {
-                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                        let _ =
+                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
                     }
                     Envelope::Notify { method, .. } if method == "stream.open" => {
                         let mut tag = [0u8; 4];
@@ -4970,7 +4997,11 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                             _ => json!({}),
                         };
                         let result = reply_val.as_object().cloned().unwrap_or_default();
-                        let _ = write_frame(&mut stream, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES);
+                        let _ = write_frame(
+                            &mut stream,
+                            &Envelope::ResOk { id, result },
+                            MAX_FRAME_BYTES,
+                        );
                     }
                     _ => {}
                 }
@@ -4983,7 +5014,10 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
     while !ptyd_ready.load(Ordering::Acquire) && Instant::now() < ready_deadline {
         thread::sleep(Duration::from_millis(15));
     }
-    assert!(ptyd_ready.load(Ordering::Acquire), "mock ptyd failed to start");
+    assert!(
+        ptyd_ready.load(Ordering::Acquire),
+        "mock ptyd failed to start"
+    );
 
     let rt = Arc::new(Mutex::new(
         MuxRuntime::new_live(
@@ -5076,7 +5110,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                         button: Some("left".into()),
                         count: 1,
                         target_id: Some("session_reconnect_rem-1".into()),
-                meta: false,
+                        meta: false,
                     },
                     InjectEvent::PointerClick {
                         x: 0.0,
@@ -5084,7 +5118,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                         button: Some("left".into()),
                         count: 1,
                         target_id: Some("right_artifact_0".into()),
-                meta: false,
+                        meta: false,
                     },
                 ],
                 surface: None,
@@ -5142,10 +5176,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
         "expected reconnect, file_push, and artifact_pull round-trips to complete"
     );
 
-    let calls = recorded_calls
-        .lock()
-        .map_err(|_| "calls lock")?
-        .clone();
+    let calls = recorded_calls.lock().map_err(|_| "calls lock")?.clone();
     assert!(
         calls
             .iter()
@@ -5163,9 +5194,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
     assert!(
         calls.iter().any(|(act, args)| {
             act == "artifact_pull"
-                && args
-                    .get("artifact")
-                    .and_then(|a| a.get("artifact_id"))
+                && args.get("artifact").and_then(|a| a.get("artifact_id"))
                     == Some(&json!("art-e2e-150"))
         }),
         "expected ptyd artifact_pull call"
@@ -5208,7 +5237,10 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         resolve_git_repo_root(&non_git).is_none(),
         "non-git directory must not report a git root"
     );
-    assert_eq!(resolve_workspace_root(&non_git), fs::canonicalize(&non_git)?);
+    assert_eq!(
+        resolve_workspace_root(&non_git),
+        fs::canonicalize(&non_git)?
+    );
 
     // 2. Per-session artifact scanning isolates sessions and excludes global unrelated files.
     let owo_artifacts = owo_home.join("artifacts");
@@ -5227,7 +5259,10 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         "<h1>Alpha</h1>",
     )?;
     fs::write(
-        ws_alpha.join(".owo").join("artifacts").join("alpha-plan.md"),
+        ws_alpha
+            .join(".owo")
+            .join("artifacts")
+            .join("alpha-plan.md"),
         "# Alpha Plan\n",
     )?;
     fs::write(
@@ -5276,8 +5311,7 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
     );
 
     // Path traversal session identifier must fail closed and never escape into sess-alpha.
-    let traversal_arts =
-        scan_session_artifacts("../sess-alpha", &non_git, Some(&owo_home), 25);
+    let traversal_arts = scan_session_artifacts("../sess-alpha", &non_git, Some(&owo_home), 25);
     assert!(
         traversal_arts.is_empty(),
         "path traversal session identifier must fail closed"
@@ -5383,7 +5417,7 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
             button: Some("left".into()),
             count: 1,
             target_id: Some("session_tile_sess-beta".into()),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
@@ -5428,17 +5462,25 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
             kind: "Markdown".into(),
             updated_label: "just now".into(),
             preview: String::new(),
-            path: Some(tmp.join("ws_alpha").join(".owo").join("artifacts").join("alpha-late.md")),
+            path: Some(
+                tmp.join("ws_alpha")
+                    .join(".owo")
+                    .join("artifacts")
+                    .join("alpha-late.md"),
+            ),
             remote_ref: None,
         }],
     });
     assert!(
-        !rt.shell().right_panel().tickets.iter().any(|t| t.id == "#102"),
+        !rt.shell()
+            .right_panel()
+            .tickets
+            .iter()
+            .any(|t| t.id == "#102"),
         "stale cross-session ticket update must not overwrite active session view"
     );
     assert!(
-        !rt
-            .shell()
+        !rt.shell()
             .right_panel()
             .artifacts
             .iter()
@@ -5502,7 +5544,7 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
             button: Some("left".into()),
             count: 1,
             target_id: Some("session_tile_sess-alpha".into()),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
@@ -5556,7 +5598,10 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
     )?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
     let mut pixel_cfg = Map::new();
-    pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+    pixel_cfg.insert(
+        "display.biome".into(),
+        Value::String("ancient-temple".into()),
+    );
     let _ = rt.apply_config_map(&pixel_cfg)?;
 
     // 1. Full buddy.ambient delta with quip, marker, animation, stats, and Metal local_llm readiness.
@@ -5576,7 +5621,12 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         "inference_device": "metal",
         "fallback_reason": null
     });
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_metal.as_object(),
+    );
 
     assert_eq!(rt.shell().left_rail().habitat().helper_buddy_id(), "cat");
     assert_eq!(
@@ -5597,7 +5647,12 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
 
     // 2. Under #321 single bubble author, Mux never locally clobbers or expires buddyd's bubble.
     let _ = clock.advance(Duration::from_millis(AMBIENT_QUIP_TTL_MS / 2));
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_metal.as_object(),
+    );
     let _ = clock.advance(Duration::from_millis(AMBIENT_QUIP_TTL_MS / 2 + 100));
     let _ = rt.shell_mut().tick_animations(clock.now_ms());
     assert_eq!(
@@ -5627,7 +5682,12 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         "inference_device": "cpu",
         "fallback_reason": "model_missing"
     });
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_sleep.as_object());
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_sleep.as_object(),
+    );
     let (pose, _) = rt
         .shell()
         .left_rail()
@@ -5748,14 +5808,15 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
             button: Some("left".into()),
             count: 1,
             target_id: Some("habitat_buddy".into()),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
     let _ = rt.inject(&open_picker)?;
     assert!(rt.shell().buddy_picker_open());
 
-    let (picker_fallback, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let (picker_fallback, _) =
+        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(
         picker_fallback
             .texts
@@ -5788,7 +5849,12 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
     );
 
     // Switch back to Metal-loaded local_llm -> LOCAL_LLM · METAL.
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_metal.as_object(),
+    );
     let (picker_metal, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(
         picker_metal
@@ -5806,7 +5872,12 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         "brain": "code",
         "model_loaded": false
     });
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_code.as_object());
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_code.as_object(),
+    );
     let (picker_code, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(
         picker_code
@@ -5822,7 +5893,12 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         "active_buddy_id": "cat",
         "brain": "off"
     });
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_off.as_object());
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_off.as_object(),
+    );
     let (picker_off, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(
         picker_off
@@ -5847,9 +5923,16 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
             .contains("exits owo-buddyd"),
         "buddy.brain description must not falsely claim off exits owo-buddyd"
     );
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_metal.as_object(),
+    );
     rt.shell_mut().settings_mut().is_open = true;
-    rt.shell_mut().settings_mut().set_search_query("buddy.brain");
+    rt.shell_mut()
+        .settings_mut()
+        .set_search_query("buddy.brain");
     let (settings_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(
         settings_scene
@@ -5880,8 +5963,10 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
     let hub_dir = tmp.join("hub");
     fs::create_dir_all(&hub_dir)?;
 
-    let mut server =
-        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
 
     let mut inspector = CtlClient::connect_with_policy(
         &sock_path,
@@ -5918,7 +6003,10 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
     {
         let mut guard = rt1.lock().map_err(|_| "rt1 lock")?;
         let mut pixel_cfg = Map::new();
-        pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+        pixel_cfg.insert(
+            "display.biome".into(),
+            Value::String("ancient-temple".into()),
+        );
         let _ = guard.apply_config_map(&pixel_cfg)?;
         assert_eq!(guard.persisted_display_state().buddy_brain, "code");
     }
@@ -5944,7 +6032,7 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("habitat_buddy".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -5952,7 +6040,7 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("buddy_brain_val_pill".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -6100,8 +6188,10 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
     let sock_path = tmp.join("owod.sock");
     let hub_dir = tmp.join("hub");
     fs::create_dir_all(&hub_dir)?;
-    let mut server =
-        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
 
     let recorded_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let buddy_stop = Arc::new(AtomicBool::new(false));
@@ -6192,7 +6282,8 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                 };
                 match env {
                     Envelope::Ping { ts_ms } => {
-                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                        let _ =
+                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
                     }
                     Envelope::Notify { method, .. } if method == "stream.open" => {
                         let mut tag = [0u8; 4];
@@ -6251,7 +6342,10 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
     {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
         let mut pixel_cfg = Map::new();
-        pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+        pixel_cfg.insert(
+            "display.biome".into(),
+            Value::String("ancient-temple".into()),
+        );
         let _ = guard.apply_config_map(&pixel_cfg)?;
     }
 
@@ -6281,7 +6375,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("habitat_bubble".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -6289,7 +6383,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("habitat_buddy".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -6297,7 +6391,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("buddy_opt_neko".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -6305,7 +6399,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("buddy_tab_hat".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -6313,7 +6407,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("buddy_hat_crown".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -6321,7 +6415,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("buddy_picker_hearts".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -6329,7 +6423,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("buddy_anim_celebrate".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -6350,13 +6444,13 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
     assert!(
         calls
             .iter()
-            .any(|(a, args)| a == "care" && args.get("action").and_then(Value::as_str) == Some("pet")),
+            .any(|(a, args)| a == "care"
+                && args.get("action").and_then(Value::as_str) == Some("pet")),
         "clicking non-alert habitat_bubble must dispatch buddy.care pet"
     );
     assert!(
-        calls
-            .iter()
-            .any(|(a, args)| a == "select" && args.get("buddy_id").and_then(Value::as_str) == Some("neko")),
+        calls.iter().any(|(a, args)| a == "select"
+            && args.get("buddy_id").and_then(Value::as_str) == Some("neko")),
         "selecting buddy in Buddy Picker must dispatch buddy.select"
     );
     assert!(
@@ -6367,7 +6461,9 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
     );
     let pet_calls = calls
         .iter()
-        .filter(|(a, args)| a == "care" && args.get("action").and_then(Value::as_str) == Some("pet"))
+        .filter(|(a, args)| {
+            a == "care" && args.get("action").and_then(Value::as_str) == Some("pet")
+        })
         .count();
     assert!(
         pet_calls >= 2,
@@ -6400,12 +6496,12 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
         PROTOCOL_NAME, PROTOCOL_VERSION,
     };
-    use owo_mux::ChromeStyle;
-    use owo_mux::palette::{PaletteDescriptor};
+    use owo_mux::palette::PaletteDescriptor;
     use owo_mux::runtime_bridge::{encode_buddy_shell_action, run_owod_mux_loop};
     use owo_mux::shell::{
         BuddyAskPayload, BuddyShellAction, HelperBrainSelection, HelperWorkspaceAction,
     };
+    use owo_mux::ChromeStyle;
     use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
     // 1. Verify exact buddy.ask RPC encoding matches owo-buddyd/src/service.rs.
@@ -6420,7 +6516,10 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         }),
     });
     assert_eq!(act, "ask");
-    assert_eq!(args.get("prompt").and_then(Value::as_str), Some("make it cozy"));
+    assert_eq!(
+        args.get("prompt").and_then(Value::as_str),
+        Some("make it cozy")
+    );
     assert_eq!(
         args.get("workspace_context")
             .and_then(|v| v.get("biome"))
@@ -6433,8 +6532,10 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
     let sock_path = tmp.join("owod.sock");
     let hub_dir = tmp.join("hub");
     fs::create_dir_all(&hub_dir)?;
-    let mut server =
-        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
 
     let recorded_asks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let buddy_stop = Arc::new(AtomicBool::new(false));
@@ -6519,7 +6620,8 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
                 };
                 match env {
                     Envelope::Ping { ts_ms } => {
-                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                        let _ =
+                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
                     }
                     Envelope::Notify { method, .. } if method == "stream.open" => {
                         let mut tag = [0u8; 4];
@@ -6579,7 +6681,10 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
     while !buddy_ready.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
         thread::sleep(Duration::from_millis(15));
     }
-    assert!(buddy_ready.load(Ordering::SeqCst), "mock buddy peer must register");
+    assert!(
+        buddy_ready.load(Ordering::SeqCst),
+        "mock buddy peer must register"
+    );
 
     let target = MetalOffscreenTarget::new()?;
     let mut rt = MuxRuntime::new_live(
@@ -6618,7 +6723,10 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
     .cloned()
     .ok_or("ambient obj")?;
     rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, Some(&ambient_obj));
-    assert_eq!(rt.shell().helper_brain_selection(), HelperBrainSelection::Auto);
+    assert_eq!(
+        rt.shell().helper_brain_selection(),
+        HelperBrainSelection::Auto
+    );
     assert!(rt.shell().is_helper_brain_buddy_active());
 
     let shared_rt = Arc::new(Mutex::new(rt));
@@ -6674,10 +6782,9 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
     // Wait for non-blocking buddy.ask RPC to complete and execute set_biome -> halloween.
     let done_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < done_deadline {
-        let done = shared_rt
-            .lock()
-            .ok()
-            .is_some_and(|g| !g.shell().is_helper_thinking() && g.shell().active_biome_id() == "halloween");
+        let done = shared_rt.lock().ok().is_some_and(|g| {
+            !g.shell().is_helper_thinking() && g.shell().active_biome_id() == "halloween"
+        });
         if done {
             break;
         }
@@ -6697,7 +6804,13 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         );
         assert_eq!(guard.shell().helper_bubble_text(), "spooky vibes!");
         assert_eq!(
-            guard.shell().left_rail().habitat().ambient().pose.as_deref(),
+            guard
+                .shell()
+                .left_rail()
+                .habitat()
+                .ambient()
+                .pose
+                .as_deref(),
             Some("excited")
         );
         assert!(
@@ -6961,13 +7074,13 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     use std::thread;
 
     use owo_buddyd::{
-        BrainKind, BuddyService, BuddyServiceConfig, DiscoveredModel, InferenceDevice, LlmBackend,
-        run_owod_service_loop,
+        run_owod_service_loop, BrainKind, BuddyService, BuddyServiceConfig, DiscoveredModel,
+        InferenceDevice, LlmBackend,
     };
     use owo_ctl::{Clock, ConfigSetEntry, UptimeClock};
     use owo_mux::atlas_cache::BuddyPose;
     use owo_mux::live_data::{IssuesRefresh, LiveDataUpdate};
-    use owo_mux::palette::{PaletteDescriptor};
+    use owo_mux::palette::PaletteDescriptor;
     use owo_mux::right_panel::TicketEntry;
     use owo_mux::runtime_bridge::{
         classify_pty_output_reaction, run_owod_mux_loop, write_owod_global_config,
@@ -7031,11 +7144,8 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         Some("mux.output_ok")
     );
     assert_eq!(
-        classify_pty_output_reaction(&[
-            "test result: ok",
-            "error[E0308]: mismatched types"
-        ])
-        .map(|(t, _)| t),
+        classify_pty_output_reaction(&["test result: ok", "error[E0308]: mismatched types"])
+            .map(|(t, _)| t),
         Some("mux.output_error")
     );
 
@@ -7116,7 +7226,9 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     err_amb.insert("quip".into(), json!("uh oh — check that error!"));
     rt.shell_mut().apply_buddy_ambient(&err_amb, clock.now_ms());
     rt.shell_mut().right_panel_mut().is_open = true;
-    let _ = rt.shell_mut().build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = rt
+        .shell_mut()
+        .build_scene(1_440, 900, 1.0, clock.now_ms())?;
     assert_eq!(rt.shell().right_panel().buddy_pose, BuddyPose::Alarmed);
     assert_eq!(
         rt.shell().right_panel().buddy_quip.as_deref(),
@@ -7125,12 +7237,11 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
 
     // 3d. Biome switch emits mux.biome_changed; same-biome sync preserves fresh buddy.ambient quip!
     assert!(rt.shell_mut().select_biome("halloween"));
-    assert!(
-        rt.shell_mut()
-            .take_mux_buddy_events()
-            .iter()
-            .any(|e| e.topic == "mux.biome_changed" && e.biome.as_deref() == Some("halloween"))
-    );
+    assert!(rt
+        .shell_mut()
+        .take_mux_buddy_events()
+        .iter()
+        .any(|e| e.topic == "mux.biome_changed" && e.biome.as_deref() == Some("halloween")));
     let mut amb_obj = Map::new();
     amb_obj.insert("pose".into(), json!("happy"));
     amb_obj.insert("animation".into(), json!("celebrate"));
@@ -7191,8 +7302,10 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     let sock_path = tmp.join("owod.sock");
     let hub_dir = tmp.join("hub");
     fs::create_dir_all(&hub_dir)?;
-    let mut server =
-        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
     let _ = write_owod_global_config(
         &sock_path,
         "owo-224-seed",
@@ -7332,8 +7445,10 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
     let hub_dir = tmp.join("hub");
     fs::create_dir_all(&hub_dir)?;
 
-    let mut server =
-        HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
 
     let mux_rt = MuxRuntime::new(
         UptimeClock::new(),
@@ -7408,12 +7523,12 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
                         .and_then(|a| a.get("commands"))
                         .and_then(Value::as_array);
                     cmds.is_some_and(|list| {
-                        let has_next = list
-                            .iter()
-                            .any(|c| c.get("name").and_then(Value::as_str) == Some("mux.session_next"));
-                        let has_prev = list
-                            .iter()
-                            .any(|c| c.get("name").and_then(Value::as_str) == Some("mux.session_prev"));
+                        let has_next = list.iter().any(|c| {
+                            c.get("name").and_then(Value::as_str) == Some("mux.session_next")
+                        });
+                        let has_prev = list.iter().any(|c| {
+                            c.get("name").and_then(Value::as_str) == Some("mux.session_prev")
+                        });
                         has_next && has_prev
                     })
                 });
@@ -7473,7 +7588,9 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
 
 #[test]
 fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> TestResult {
-    use owo_ctl::agent_profile::{parse_agy_usage_json, parse_rfc3339_unix_ms, ProviderQuotaReading};
+    use owo_ctl::agent_profile::{
+        parse_agy_usage_json, parse_rfc3339_unix_ms, ProviderQuotaReading,
+    };
     use owo_mux::live_data::{
         map_ptyd_sessions, parse_ps_table, probe_sessions_agent_telemetry_with_ps,
         SessionPollTarget,
@@ -7556,14 +7673,9 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         })
         .collect();
     let now_ms = parse_rfc3339_unix_ms("2026-12-16T16:12:42Z").ok_or("timestamp")?;
-    for upd in probe_sessions_agent_telemetry_with_ps(
-        &targets,
-        &procs,
-        Some(&tmp),
-        None,
-        None,
-        now_ms,
-    ) {
+    for upd in
+        probe_sessions_agent_telemetry_with_ps(&targets, &procs, Some(&tmp), None, None, now_ms)
+    {
         runtime.apply_live_data_update(upd);
     }
 
@@ -7649,12 +7761,7 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
             }
         }
     });
-    runtime.apply_state_delta(
-        Some("auth"),
-        "quota",
-        false,
-        auth_quota_payload.as_object(),
-    );
+    runtime.apply_state_delta(Some("auth"), "quota", false, auth_quota_payload.as_object());
     let (scene_auth_override, _) = runtime.build_scene(1_440, 900, 1.0)?;
     assert!(scene_auth_override
         .texts
@@ -7676,11 +7783,14 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         .map(|t| t.text.as_str())
         .collect();
     assert_eq!(shell_bar_labels, vec!["CPU", "RAM", "SSD"]);
-    assert!(!scene_shell
-        .quads
-        .iter()
-        .any(|q| q.id == "monitor_pace_sec"));
-    assert!(!runtime.shell().monitor_wire().snapshot().has_agent_telemetry);
+    assert!(!scene_shell.quads.iter().any(|q| q.id == "monitor_pace_sec"));
+    assert!(
+        !runtime
+            .shell()
+            .monitor_wire()
+            .snapshot()
+            .has_agent_telemetry
+    );
 
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
@@ -7811,7 +7921,7 @@ fn ticket_243_ui_session_and_folder_crud_emits_exact_ptyd_actions() -> TestResul
                     button: Some("right".into()),
                     count: 1,
                     target_id: Some(format!("folder_hdr_{created_folder_id}")),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -7819,7 +7929,7 @@ fn ticket_243_ui_session_and_folder_crud_emits_exact_ptyd_actions() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("ctx_menu_folder_new_session".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -7851,7 +7961,7 @@ fn ticket_243_ui_session_and_folder_crud_emits_exact_ptyd_actions() -> TestResul
                     button: Some("right".into()),
                     count: 1,
                     target_id: Some(format!("session_tile_{s2}")),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -7859,7 +7969,7 @@ fn ticket_243_ui_session_and_folder_crud_emits_exact_ptyd_actions() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("ctx_menu_ungroup_session".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -7971,7 +8081,7 @@ fn ticket_243_ui_session_and_folder_crud_emits_exact_ptyd_actions() -> TestResul
                     button: Some("right".into()),
                     count: 1,
                     target_id: Some(format!("folder_hdr_{stacked_fid}")),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -7979,7 +8089,7 @@ fn ticket_243_ui_session_and_folder_crud_emits_exact_ptyd_actions() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("ctx_menu_folder_delete".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -8088,7 +8198,10 @@ fn ticket_243_ptyd_authoritative_sync_beats_persisted_workspace_and_prev_names()
     let f = &rt.shell().left_rail().folders()[0];
     assert_eq!(f.id, "f-ops");
     assert_eq!(f.name, "Ops Live");
-    assert!(f.collapsed, "collapsed UI state must be preserved by folder_id");
+    assert!(
+        f.collapsed,
+        "collapsed UI state must be preserved by folder_id"
+    );
 
     let s1 = rt
         .shell()
@@ -8118,7 +8231,11 @@ fn ticket_243_ptyd_authoritative_sync_beats_persisted_workspace_and_prev_names()
     );
 
     // Subsequent external ptyd rename + ungroup + folder_delete must NOT be clobbered by prev.name/folder.
-    rt.apply_live_ptyd_folders(json!({ "folders": [] }).as_object().ok_or("empty folders")?);
+    rt.apply_live_ptyd_folders(
+        json!({ "folders": [] })
+            .as_object()
+            .ok_or("empty folders")?,
+    );
     assert!(rt.apply_live_ptyd_sessions(
         json!({
             "sessions": [
@@ -8165,8 +8282,8 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
 
     use owo_ctl::{
         ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, UptimeClock,
-        FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-        PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+        FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+        PROTOCOL_VERSION_STR,
     };
     use owo_mux::runtime_bridge::run_owod_mux_loop;
     use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
@@ -8218,7 +8335,10 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(!initial_sid.is_empty(), "initial live PTY must attach on cold boot");
+    assert!(
+        !initial_sid.is_empty(),
+        "initial live PTY must attach on cold boot"
+    );
 
     // 2. Connect an external agent client and mutate sessions/folders via `ptyd.*`.
     let mut agent = CtlClient::connect_with_policy(
@@ -8282,12 +8402,9 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
     let mut synced_rename = false;
     while Instant::now() < sync_deadline {
         if let Ok(guard) = rt.lock() {
-            let has_sess = guard
-                .shell()
-                .left_rail()
-                .sessions()
-                .iter()
-                .any(|s| s.id == initial_sid && s.name == "butt 1" && s.folder_id() == Some(fid.as_str()));
+            let has_sess = guard.shell().left_rail().sessions().iter().any(|s| {
+                s.id == initial_sid && s.name == "butt 1" && s.folder_id() == Some(fid.as_str())
+            });
             let has_folder = guard
                 .shell()
                 .left_rail()
@@ -8307,7 +8424,11 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
     );
 
     // 3. External agent closes ALL sessions ("close all my sessions").
-    let _ = call_ptyd(&mut agent, "session_close", json!({ "session_id": initial_sid }))?;
+    let _ = call_ptyd(
+        &mut agent,
+        "session_close",
+        json!({ "session_id": initial_sid }),
+    )?;
     let empty_deadline = Instant::now() + Duration::from_secs(5);
     let mut emptied = false;
     while Instant::now() < empty_deadline {
@@ -8373,9 +8494,13 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
         "mbp",
         "ws-c",
     );
-    let _ = rt.shell_mut().set_session_agent_profile(&s_claude, "claude");
+    let _ = rt
+        .shell_mut()
+        .set_session_agent_profile(&s_claude, "claude");
     let _ = rt.shell_mut().set_session_agent_profile(&s_codex, "codex");
-    let _ = rt.shell_mut().set_session_agent_profile(&s_shell, "generic_shell");
+    let _ = rt
+        .shell_mut()
+        .set_session_agent_profile(&s_shell, "generic_shell");
     assert!(rt.shell_mut().left_rail_mut().select_session(&s_claude));
 
     let (c1, mut p1) = UnixStream::pair()?;
@@ -8398,7 +8523,7 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
             button: Some("left".into()),
             count: 1,
             target_id: Some(format!("session_tile_{id}")),
-                meta: false,
+            meta: false,
         }],
         surface: Some("mux".into()),
         extra: Map::new(),
@@ -8417,7 +8542,12 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
 
     // 2. Unscoped global stats.card MUST NOT stamp ctx_pct onto the active terminal.
     let unscoped_stats = json!({ "cpu_pct": 14, "ram_pct": 33, "ctx_pct": 88 });
-    rt.apply_state_delta(Some("stats"), "stats.card", false, unscoped_stats.as_object());
+    rt.apply_state_delta(
+        Some("stats"),
+        "stats.card",
+        false,
+        unscoped_stats.as_object(),
+    );
     assert_eq!(rt.shell().telemetry().cpu_pct, 14);
     assert_eq!(
         rt.shell().telemetry().ctx_pct,
@@ -8428,7 +8558,11 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
     // Scoped stats.card with matching session_id updates ONLY that session.
     let scoped_stats = json!({ "session_id": s_claude, "ctx_pct": 63 });
     rt.apply_state_delta(Some("stats"), "stats.card", false, scoped_stats.as_object());
-    assert_eq!(rt.shell().telemetry().ctx_pct, None, "s_codex must stay None");
+    assert_eq!(
+        rt.shell().telemetry().ctx_pct,
+        None,
+        "s_codex must stay None"
+    );
     let _ = rt.inject(&click(&s_claude))?;
     assert_eq!(rt.shell().telemetry().ctx_pct, Some(63));
 
@@ -8460,7 +8594,12 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
             { "id": s_claude, "host_id": "box-remote", "agent_profile": "claude", "ctx_pct": 15 }
         ]
     });
-    rt.apply_state_delta(Some("ptyd"), "overview", false, ptyd_stale_remote.as_object());
+    rt.apply_state_delta(
+        Some("ptyd"),
+        "overview",
+        false,
+        ptyd_stale_remote.as_object(),
+    );
     assert_eq!(
         rt.shell().telemetry().ctx_pct,
         Some(72),
@@ -8473,7 +8612,12 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
             { "id": s_codex, "host_id": "local", "agent_profile": "codex", "ctx_pct": 91 }
         ]
     });
-    rt.apply_state_delta(Some("ptyd"), "overview", false, ptyd_local_bleed.as_object());
+    rt.apply_state_delta(
+        Some("ptyd"),
+        "overview",
+        false,
+        ptyd_local_bleed.as_object(),
+    );
     assert_eq!(
         rt.shell()
             .left_rail()
@@ -8586,7 +8730,8 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
             "sleeping": false
         });
         rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient.as_object());
-        let (scene, hit_rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        let (scene, hit_rects) =
+            rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         let hearts: Vec<_> = scene
             .sprites
             .iter()
@@ -8691,7 +8836,12 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         "stats": { "happiness": 60, "energy": 80, "focus_xp": 0, "hearts": 1 },
         "sleeping": false
     });
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_one.as_object());
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_one.as_object(),
+    );
     assert_eq!(rt.shell().left_rail().habitat().hearts(), 1);
 
     let click_hearts = InjectBatchParams {
@@ -8702,7 +8852,7 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
             button: Some("left".into()),
             count: 1,
             target_id: Some("habitat_hearts".into()),
-                meta: false,
+            meta: false,
         }],
         extra: Map::new(),
     };
@@ -8762,8 +8912,14 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         extra: Map::new(),
     })?;
     let _ = fs::remove_dir_all(&cap_tmp);
-    let fun_rects = fun_capture.layout_rects.as_deref().ok_or("fun layout_rects")?;
-    let boring_rects = boring_capture.layout_rects.as_deref().ok_or("boring layout_rects")?;
+    let fun_rects = fun_capture
+        .layout_rects
+        .as_deref()
+        .ok_or("fun layout_rects")?;
+    let boring_rects = boring_capture
+        .layout_rects
+        .as_deref()
+        .ok_or("boring layout_rects")?;
     for id in [
         "top_bar",
         "left_rail",
@@ -8771,8 +8927,14 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         "terminal_viewport",
         "right_panel",
     ] {
-        let min_r = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
-        let pix_r = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        let min_r = boring_rects
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("missing minimal rect")?;
+        let pix_r = fun_rects
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("missing pixel rect")?;
         assert_eq!(
             (min_r.x, min_r.y, min_r.width, min_r.height),
             (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
@@ -8811,7 +8973,10 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         ]
     });
     let parsed_ws: PersistedMuxWorkspace = serde_json::from_value(legacy_json)?;
-    assert_eq!(parsed_ws.sessions[0].kind, Some(SessionKind::agent("opencode")));
+    assert_eq!(
+        parsed_ws.sessions[0].kind,
+        Some(SessionKind::agent("opencode"))
+    );
     assert_eq!(
         parsed_ws.sessions[1].kind,
         Some(SessionKind::agent("future_coder"))
@@ -8968,16 +9133,21 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         "terminal_viewport",
         "right_panel",
     ] {
-        let min_r = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
-        let pix_r = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        let min_r = boring_rects
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("missing minimal rect")?;
+        let pix_r = fun_rects
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("missing pixel rect")?;
         assert_eq!(
             (min_r.x, min_r.y, min_r.width, min_r.height),
             (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
             "Pixel and Minimal layout rects must stay identical for {id} with Pi session"
         );
     }
-    let (boring_scene, _) =
-        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let (boring_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(boring_scene
         .texts
         .iter()
@@ -9030,7 +9200,8 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
     let fake_pi = pi_dir.join("pi");
     fs::write(&fake_pi, "#!/bin/sh\nexit 0\n")?;
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755))?;
-    let detected = detect_helper_agent_in_path(HelperAgentPreference::Auto, Some(pi_dir.as_os_str()));
+    let detected =
+        detect_helper_agent_in_path(HelperAgentPreference::Auto, Some(pi_dir.as_os_str()));
     assert_eq!(detected.map(|(k, _)| k), Some(HelperAgentKind::Pi));
     assert_eq!(
         HelperAgentPreference::parse("pi"),
@@ -9279,12 +9450,17 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
     assert!(!rt.habitat_active());
 
     rt.shell_mut().top_bar_mut().toggle_palette_popover();
-    let (min_scene, min_rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let (min_scene, min_rects) =
+        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     let biome_cards: Vec<&str> = min_rects
         .iter()
         .filter_map(|r| r.id.strip_prefix("palette_opt_"))
         .collect();
-    assert_eq!(biome_cards.len(), 14, "unified picker must list 4 minimal + 10 pixel biomes");
+    assert_eq!(
+        biome_cards.len(),
+        14,
+        "unified picker must list 4 minimal + 10 pixel biomes"
+    );
     for required in [
         "slate-dark",
         "graphite",
@@ -9337,18 +9513,20 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         "invalid display.biome must preserve LKG biome"
     );
     assert!(
-        !rt.shell()
-            .settings()
-            .entries()
-            .iter()
-            .any(|e| matches!(e.key.as_str(), "display.mode" | "display.palette" | "display.theme")),
+        !rt.shell().settings().entries().iter().any(|e| matches!(
+            e.key.as_str(),
+            "display.mode" | "display.palette" | "display.theme"
+        )),
         "retired legacy keys must not synthesize ghost Settings cards"
     );
     assert!(
         !rt.is_audio_disposed(),
         "subsequent valid keys (display.audio) must still apply after ignored invalid display.biome"
     );
-    assert!(rt.shell_mut().settings_mut().apply_click("settings_val_display.biome_cycle", 10_005));
+    assert!(rt
+        .shell_mut()
+        .settings_mut()
+        .apply_click("settings_val_display.biome_cycle", 10_005));
     rt.shell_mut().sync_shell_from_settings();
     assert_eq!(rt.shell().active_biome_id(), "graphite");
     assert!(rt.shell_mut().select_biome_recorded("slate-dark", 10_006));
@@ -9446,7 +9624,10 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
             .iter()
             .find(|r| r.id == id)
             .ok_or("missing pixel rect")?;
-        assert_eq!((min_r.x, min_r.y, min_r.width, min_r.height), (pix_r.x, pix_r.y, pix_r.width, pix_r.height));
+        assert_eq!(
+            (min_r.x, min_r.y, min_r.width, min_r.height),
+            (pix_r.x, pix_r.y, pix_r.width, pix_r.height)
+        );
         if let Some(w) = exp_w {
             assert!((min_r.width - w).abs() < f64::EPSILON);
         }

@@ -446,7 +446,10 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
     assert!(scene.texts.iter().any(|t| t.text == "OWO-MUX · CLAUDE"));
     assert!(scene.texts.iter().any(|t| t.text == "5H PACE"));
     assert!(scene.texts.iter().any(|t| t.text == "7D PACE"));
-    assert!(scene.texts.iter().any(|t| t.text == "SYSTEM HEALTH & VERSIONS"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text == "SYSTEM HEALTH & VERSIONS"));
     assert!(scene.texts.iter().any(|t| t.text == "7 / 7 ONLINE"));
     for name in &daemon_names {
         assert!(
@@ -837,7 +840,14 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
     settings.toggle_open();
 
     for &(w, h) in &[(f64::NAN, 800.0), (1200.0, f64::INFINITY), (40.0, 40.0)] {
-        let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+        let mut scene = RenderScene::new(
+            200,
+            200,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.chrome_style,
+        );
         let mut hits = Vec::new();
         panel.append_right_panel_scene(0.0, 0.0, w, h, &theme, &mut scene, &mut hits);
         panel.append_ticket_detail_modal(w, h, &theme, &mut scene, &mut hits);
@@ -848,8 +858,14 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
         assert!(hits.is_empty(), "expected no hit rects for ({w}, {h})");
     }
 
-    let mut narrow_scene =
-        RenderScene::new(260, 260, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut narrow_scene = RenderScene::new(
+        260,
+        260,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut narrow_hits = Vec::new();
     panel.append_right_panel_scene(
         0.0,
@@ -1121,7 +1137,14 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     let t_scrolled = panel.scroll_by_px(10_000.0, panel_bounds);
     assert!((t_scrolled - tickets_max).abs() < 1e-6);
 
-    let mut t_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut t_scene = RenderScene::new(
+        340,
+        660,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut t_hits = Vec::new();
     panel.append_right_panel_scene(
         panel_bounds.x,
@@ -1150,7 +1173,14 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     let speak_max = panel.max_scroll_px(panel_bounds);
     assert!(speak_max > 200.0);
     let _ = panel.scroll_by_px(10_000.0, panel_bounds);
-    let mut s_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut s_scene = RenderScene::new(
+        340,
+        660,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     panel.append_right_panel_scene(
         panel_bounds.x,
         panel_bounds.y,
@@ -1182,7 +1212,14 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     panel.set_tab(RightPanelTab::Files);
     assert_eq!(panel.scroll_offset_px(), 0.0);
     panel.select_artifact(0);
-    let mut a0_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut a0_scene = RenderScene::new(
+        340,
+        660,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut a0_hits = Vec::new();
     panel.append_right_panel_scene(
         panel_bounds.x,
@@ -1224,7 +1261,14 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     let art_max = panel.max_scroll_px(panel_bounds);
     assert!(art_max > 200.0);
     let _ = panel.scroll_by_px(10_000.0, panel_bounds);
-    let mut a1_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut a1_scene = RenderScene::new(
+        340,
+        660,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     panel.append_right_panel_scene(
         panel_bounds.x,
         panel_bounds.y,
@@ -1409,7 +1453,14 @@ fn ticket_123_settings_renders_more_than_8_categories_and_shortcuts_do_not_panic
 
     // Selecting the final overflow category in a tight viewport keeps it scrolled into rail bounds.
     settings.select_category("experimental labs");
-    let mut tight_scene = RenderScene::new(900, 420, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut tight_scene = RenderScene::new(
+        900,
+        420,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut tight_hits = Vec::new();
     settings.append_settings_modal_scene(900.0, 420.0, &theme, &mut tight_scene, &mut tight_hits);
     let rail = tight_scene
@@ -1732,7 +1783,10 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
         "live Session Picker must not render legacy 9-model AGENT pills"
     );
     assert!(
-        !scene.texts.iter().any(|t| t.id == "session_picker_agent_lbl"),
+        !scene
+            .texts
+            .iter()
+            .any(|t| t.id == "session_picker_agent_lbl"),
         "live Session Picker must not render AGENT label"
     );
 
@@ -1835,7 +1889,7 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("session_picker_core_live-host-dev-box".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -2243,7 +2297,7 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("session_picker_core_live-host-gpu-ssh".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::KeyTap {
                     key: "p".into(),
@@ -2256,7 +2310,7 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("session_picker_core_live-plugin-synth".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -2380,7 +2434,8 @@ fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult
             .collect()
     };
 
-    let (scene0, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_050)?;
+    let (scene0, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_050)?;
     let rows0 = visible_wire_rows(&scene0);
     let visible_count = rows0.len();
     assert!(
@@ -2408,7 +2463,8 @@ fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult
     let res = shell.inject_batch(&scroll_down(-3.0), &clock)?;
     assert_eq!(res.dispatched[0].action, "scroll:wire_inspector=3");
     assert_eq!(shell.monitor_wire().wire_scroll_offset(), 3);
-    let (scene1, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_060)?;
+    let (scene1, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_060)?;
     assert_eq!(visible_wire_rows(&scene1), expected_slice(3));
 
     // Clamp at max bound (total_frames - visible_count).
@@ -2419,7 +2475,8 @@ fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult
         format!("scroll:wire_inspector={max_offset}")
     );
     assert_eq!(shell.monitor_wire().wire_scroll_offset(), max_offset);
-    let (scene2, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_070)?;
+    let (scene2, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_070)?;
     assert_eq!(visible_wire_rows(&scene2), expected_slice(max_offset));
 
     // Clamp back at 0 on scroll up.
@@ -2651,10 +2708,7 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
                     .collect()
             })
             .unwrap_or_default();
-        let seen = seen_methods
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let seen = seen_methods.lock().map(|m| m.clone()).unwrap_or_default();
         return Err(format!(
             "expected real RPC frames and notifies; recorded={recorded:?}, seen={seen:?}"
         )
@@ -2728,13 +2782,22 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
             .find(|d| d.name == "owo-hw-broker")
             .ok_or("missing owo-hw-broker daemon row")?;
         assert!(owod.online && ptyd.online);
-        assert!(hw.online, "service_id=\"hw\" must show owo-hw-broker online");
+        assert!(
+            hw.online,
+            "service_id=\"hw\" must show owo-hw-broker online"
+        );
         assert_eq!(hw.cpu_pct, 0.0);
         assert_eq!(hw.mem_mb, 0);
         #[cfg(target_os = "macos")]
         {
-            assert!(owod.mem_mb > 0, "live hub_pid must populate owod mem_mb > 0");
-            assert!(ptyd.mem_mb > 0, "live ptyd owner.pid must populate mem_mb > 0");
+            assert!(
+                owod.mem_mb > 0,
+                "live hub_pid must populate owod mem_mb > 0"
+            );
+            assert!(
+                ptyd.mem_mb > 0,
+                "live ptyd owner.pid must populate mem_mb > 0"
+            );
         }
     }
 
@@ -2950,10 +3013,9 @@ fn ticket_145_generic_schema_widgets_hit_rects_click_and_validation() -> TestRes
         "ReadOnly control must stay decoration"
     );
     assert!(
-        !all_hit_ids
-            .iter()
-            .any(|id| id == "settings_ctrl_custom.build_id"
-                || id == "settings_edit_custom.build_id"),
+        !all_hit_ids.iter().any(
+            |id| id == "settings_ctrl_custom.build_id" || id == "settings_edit_custom.build_id"
+        ),
         "ReadOnly control must not emit an interactive hit_rect"
     );
 
@@ -3079,7 +3141,10 @@ fn ticket_145_generic_schema_widgets_hit_rects_click_and_validation() -> TestRes
         Err(SettingsError::InvalidValue(_))
     ));
     assert_eq!(settings.config_rev(), rev_before_bad_num);
-    assert!(settings.active_edit().and_then(|d| d.error.as_ref()).is_some());
+    assert!(settings
+        .active_edit()
+        .and_then(|d| d.error.as_ref())
+        .is_some());
     settings.backspace_edit_text();
     settings.backspace_edit_text();
     settings.append_edit_text("2");
@@ -3253,7 +3318,9 @@ fn ticket_145_history_bar_and_card_preview_redact_secret_uris() -> TestResult {
 fn ticket_145_shell_keyboard_routing_for_inline_edit_and_card_activation() -> TestResult {
     let clock = ManualClock::new(5_000);
     let mut shell = BoringShell::new();
-    let _ = shell.settings_mut().ingest_config_schema(&ticket_145_schema())?;
+    let _ = shell
+        .settings_mut()
+        .ingest_config_schema(&ticket_145_schema())?;
     shell.settings_mut().is_open = true;
     shell.settings_mut().select_category("custom");
 
@@ -3275,7 +3342,8 @@ fn ticket_145_shell_keyboard_routing_for_inline_edit_and_card_activation() -> Te
 
     // 1. Click settings_edit_custom.label via PointerClick on rendered hit rect -> typing mutates
     //    draft (not search_query), backspace edits draft, Escape cancels edit without closing modal.
-    let (_, hits0) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 5_000)?;
+    let (_, hits0) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 5_000)?;
     let edit_rect = find_rect(&hits0, "settings_edit_custom.label")
         .ok_or("missing settings_edit_custom.label hit rect")?;
     let click_res = send_events(
@@ -3313,7 +3381,10 @@ fn ticket_145_shell_keyboard_routing_for_inline_edit_and_card_activation() -> Te
     );
 
     let bs_res = send_events(&mut shell, vec![key_tap("backspace")])?;
-    assert_eq!(bs_res.dispatched[0].action, "key_tap:backspace->settings_edit");
+    assert_eq!(
+        bs_res.dispatched[0].action,
+        "key_tap:backspace->settings_edit"
+    );
     assert_eq!(
         shell.settings().active_edit().map(|d| d.buffer.as_str()),
         Some("alpha-draf")
@@ -3491,7 +3562,7 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.to_owned()),
-                meta: false,
+        meta: false,
     };
     let text = |s: &str| InjectEvent::Text { text: s.to_owned() };
     let cmd_a_bs = |_: ()| {
@@ -3549,8 +3620,12 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
     assert_eq!(shell.default_session_preset(), Some(preset_id.as_str()));
 
     // Verify custom preset card, ★ default button, Edit, × delete button, and icon render inside modal bounds.
-    let (scene, hits) =
-        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_770_000_010_100)?;
+    let (scene, hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        1_770_000_010_100,
+    )?;
     let modal_rect = find_rect(&hits, "session_picker").ok_or("missing session_picker")?;
     for id in [
         format!("session_picker_custom_{preset_id}"),
@@ -3571,7 +3646,10 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
     let icon_px_prefix = format!("{icon_id}_px_");
     assert!(
         scene.sprites.iter().any(|s| s.id == icon_id)
-            || scene.quads.iter().any(|q| q.id.starts_with(&icon_px_prefix)),
+            || scene
+                .quads
+                .iter()
+                .any(|q| q.id.starts_with(&icon_px_prefix)),
         "custom tile card must render its chosen PxIcon"
     );
     assert!(scene.texts.iter().any(|t| t.text == "CUSTOM PRESETS"));
@@ -3591,9 +3669,11 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
     )?;
     assert!(!launch_res.session_picker_open);
     let modal_actions = shell.take_pty_actions();
-    assert!(matches!(modal_actions.as_slice(), [PtyShellAction::CreateSession {
+    assert!(
+        matches!(modal_actions.as_slice(), [PtyShellAction::CreateSession {
         preset_id: Some(id), title, agent: Some(agent), program: None, args, ..
-    }] if id == &preset_id && title == "Sprint 42" && agent == "agy" && args.is_empty()));
+    }] if id == &preset_id && title == "Sprint 42" && agent == "agy" && args.is_empty())
+    );
     assert_eq!(std::fs::read_dir(&parent_dir)?.count(), 0);
 
     // Single-tap dispatches one launch by ID. Only ptyd creates directories.
@@ -3612,9 +3692,11 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
     assert!(shell.has_pending_chords());
     assert!(shell.poll_pending_chords(1_770_000_010_000 + owo_mux::headless::DOUBLE_TAP_WINDOW_MS));
     let quick_actions = shell.take_pty_actions();
-    assert!(matches!(quick_actions.as_slice(), [PtyShellAction::CreateSession {
+    assert!(
+        matches!(quick_actions.as_slice(), [PtyShellAction::CreateSession {
         preset_id: Some(id), title, program: None, args, ..
-    }] if id == &preset_id && title == "Agy + Matt Pocock Skills" && args.is_empty()));
+    }] if id == &preset_id && title == "Agy + Matt Pocock Skills" && args.is_empty())
+    );
     assert_eq!(std::fs::read_dir(&parent_dir)?.count(), 0);
 
     // 5. Reopen Cmd+N x2 and delete the custom preset; default resets cleanly to shell.
@@ -3695,7 +3777,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("settings_cat_mux".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -3730,7 +3812,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("settings_preset_default_agy-fast".into()),
-                meta: false,
+                    meta: false,
                 },
                 InjectEvent::KeyTap {
                     key: "escape".into(),
@@ -3794,7 +3876,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("settings_val_mux.default_session_preset_cycle".into()),
-                meta: false,
+                    meta: false,
                 },
             ],
             extra: Map::new(),
@@ -3826,7 +3908,8 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
 }
 
 #[test]
-fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_collision() -> TestResult {
+fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_collision() -> TestResult
+{
     use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 
     let mut shell = BoringShell::with_v16_live_workspace(None, None);
@@ -3918,7 +4001,14 @@ fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_colli
         "dynamic auth card height ({}) must grow beyond legacy 104.0px for 18 providers",
         card.height
     );
-    for pid in ["gemini", "agy", "anthropic", "openai", "openrouter", "pi_cloud"] {
+    for pid in [
+        "gemini",
+        "agy",
+        "anthropic",
+        "openai",
+        "openrouter",
+        "pi_cloud",
+    ] {
         let chip = find_rect(&hits, &format!("settings_auth_prov_{pid}"))
             .ok_or_else(|| format!("missing chip hitbox for {pid}"))?;
         assert!(
@@ -3993,7 +4083,8 @@ fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_colli
 }
 
 #[test]
-fn monitor_renders_pe_cluster_cpu_header_core_labels_and_activity_monitor_ram_legend() -> TestResult {
+fn monitor_renders_pe_cluster_cpu_header_core_labels_and_activity_monitor_ram_legend() -> TestResult
+{
     let registry = common::registry_with_shipped_biomes();
     let boring = registry.resolve("slate-dark");
     let mut mw = MonitorWireState::new();
@@ -4026,7 +4117,10 @@ fn monitor_renders_pe_cluster_cpu_header_core_labels_and_activity_monitor_ram_le
         &mut hits,
     );
     assert!(
-        scene.texts.iter().any(|t| t.text == "P:0% E:100% | 12 CORES"),
+        scene
+            .texts
+            .iter()
+            .any(|t| t.text == "P:0% E:100% | 12 CORES"),
         "heterogeneous P/E topology must display P:0% E:100% | 12 CORES"
     );
     assert!(scene.texts.iter().any(|t| t.text == "E0"));
@@ -4161,11 +4255,9 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
         .any(|t| t.id == "right_ctx_agent_context_status"
             && t.text.contains("Printing 64%")
             && t.text.contains("benchy.3mf")));
-    assert!(print_scene
-        .texts
-        .iter()
-        .any(|t| t.id == "right_ctx_agent_context_temps"
-            && t.text == "Nozzle 220/220C · Bed 60/60C"));
+    assert!(print_scene.texts.iter().any(
+        |t| t.id == "right_ctx_agent_context_temps" && t.text == "Nozzle 220/220C · Bed 60/60C"
+    ));
     assert!(print_scene
         .quads
         .iter()
@@ -4648,11 +4740,9 @@ fn ticket_594_hidden_contextual_slot_stays_inactive_while_visible_slot_wakes() -
         let obj = payload.as_object().ok_or("payload obj")?;
         let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
         shell.print_views.insert(device.to_owned(), pv);
-        shell.left_rail_mut().upsert_print_session(
-            &format!("print:{device}"),
-            device,
-            "printing",
-        );
+        shell
+            .left_rail_mut()
+            .upsert_print_session(&format!("print:{device}"), device, "printing");
     }
     let _ = shell.inject_batch(
         &InjectBatchParams {
@@ -4689,13 +4779,16 @@ fn ticket_594_hidden_contextual_slot_stays_inactive_while_visible_slot_wakes() -
     )?;
     let visible_active = shell
         .terminal_for_session("ctx-h2c")
-        .map(|term| term.screen().slot().is_active())
+        .map(|term| term.surface().slot().is_active())
         .unwrap_or(false);
     let hidden_active = shell
         .terminal_for_session("ctx-x1c")
-        .map(|term| term.screen().slot().is_active())
+        .map(|term| term.surface().slot().is_active())
         .unwrap_or(true);
-    assert!(visible_active, "visible contextual slot must be pool-active");
+    assert!(
+        visible_active,
+        "visible contextual slot must be pool-active"
+    );
     assert!(
         !hidden_active,
         "hidden contextual slot must stay inactive with zero wakeups"

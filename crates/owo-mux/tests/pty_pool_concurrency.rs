@@ -17,11 +17,11 @@ use owo_mux::pty_pool::{shard_index_for_session, PtyWorkerPool, SessionSlot};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::runtime_bridge::{MuxRuntime, PTY_IDLE_TIMEOUT_MS};
 use owo_mux::shell::BoringShell;
-use owo_mux::terminal_pane::{
+use owo_mux::terminal_vt::GhosttyVt;
+use owo_mux::terminal_workspace::{
     ProgramStatusKind, ProgramStatusState, ProgressState, ReplayFrameDecoder,
     MAX_FRAMED_REPLAY_BYTES, PTY_REPLAY_HEADER_MAGIC, PTY_REPLAY_HEADER_VERSION,
 };
-use owo_mux::terminal_vt::GhosttyVt;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -128,8 +128,7 @@ fn thirty_concurrent_streaming_ptys_parse_in_parallel_with_zero_hidden_tab_wakeu
             let tab_idx = i + 1;
             let expected = format!("HIDDEN-{tab_idx:02}-LINE-{:02}", LINES_PER_SESSION - 1);
             shell.terminal_for_session(sid).is_some_and(|t| {
-                t.screen()
-                    .visible_lines()
+                t.with_vt(|vt| vt.visible_lines())
                     .iter()
                     .any(|line| line.contains(&expected))
             })
@@ -154,7 +153,7 @@ fn thirty_concurrent_streaming_ptys_parse_in_parallel_with_zero_hidden_tab_wakeu
         let term = shell
             .terminal_for_session(sid)
             .ok_or("missing hidden session terminal")?;
-        let slot = term.screen().slot();
+        let slot = term.surface().slot();
         assert!(slot.bg_generation() > 0, "hidden tab must bump bg_gen");
         assert!(
             slot.total_parsed_bytes() > 0,
@@ -208,8 +207,7 @@ fn thirty_concurrent_streaming_ptys_parse_in_parallel_with_zero_hidden_tab_wakeu
     );
     assert!(shell
         .terminal()
-        .screen()
-        .visible_lines()
+        .with_vt(|vt| vt.visible_lines())
         .iter()
         .any(|l| l.contains("ACTIVE-TAB-LIVE-MARKER")));
 
@@ -237,8 +235,7 @@ fn thirty_concurrent_streaming_ptys_parse_in_parallel_with_zero_hidden_tab_wakeu
     active_peer.flush()?;
     assert!(wait_until(Duration::from_secs(3), || {
         shell.terminal_for_session(&active_id).is_some_and(|t| {
-            t.screen()
-                .visible_lines()
+            t.with_vt(|vt| vt.visible_lines())
                 .iter()
                 .any(|l| l.contains("OLD-ACTIVE-NOW-HIDDEN"))
         })
@@ -396,12 +393,11 @@ fn fail_closed_owor_headers_and_peer_eof_update_link_state_and_epoch() -> TestRe
 
     // 3. Async malformed OWOR header over socket: zero parsed bytes, detaches, bumps epoch.
     let (client_async, mut peer_async) = UnixStream::pair()?;
-    rt.shell_mut()
-        .attach_pty_stream_for_session_with_decoder(
-            &active_id,
-            client_async,
-            ReplayFrameDecoder::new_framed(),
-        )?;
+    rt.shell_mut().attach_pty_stream_for_session_with_decoder(
+        &active_id,
+        client_async,
+        ReplayFrameDecoder::new_framed(),
+    )?;
     let epoch_before = rt.pty_attachment_epoch();
     let _ = rt.poll_live_data();
     peer_async.write_all(bad_magic)?;
@@ -410,12 +406,12 @@ fn fail_closed_owor_headers_and_peer_eof_update_link_state_and_epoch() -> TestRe
         !rt.shell().terminal().is_attached()
     }));
     assert_eq!(
-        rt.shell().terminal().screen().slot().total_parsed_bytes(),
+        rt.shell().terminal().surface().slot().total_parsed_bytes(),
         0,
         "rejected async OWOR header bytes must not be counted as parsed"
     );
     assert_eq!(
-        rt.shell().terminal().screen().slot().take_active_bytes(),
+        rt.shell().terminal().surface().slot().take_active_bytes(),
         0,
         "rejected async OWOR header must not count as active bytes"
     );
@@ -592,7 +588,7 @@ fn mux_runtime_isolates_hidden_control_bytes_and_preserves_overflowed_osc_metada
     assert!(wait_until(Duration::from_secs(2), || {
         rt.shell()
             .terminal_for_session(&hidden_id)
-            .is_some_and(|t| t.screen().slot().total_parsed_bytes() >= 12)
+            .is_some_and(|t| t.surface().slot().total_parsed_bytes() >= 12)
     }));
     assert_eq!(wake_count.load(Ordering::SeqCst), wakes_before);
     let ctrl_res = rt.poll_terminal_result()?;
@@ -619,14 +615,14 @@ fn mux_runtime_isolates_hidden_control_bytes_and_preserves_overflowed_osc_metada
     let expected_total = rt
         .shell()
         .terminal_for_session(&hidden_id)
-        .map_or(0, |t| t.screen().slot().total_parsed_bytes())
+        .map_or(0, |t| t.surface().slot().total_parsed_bytes())
         + flood.len() as u64;
     hidden_peer.write_all(&flood)?;
     hidden_peer.flush()?;
     assert!(wait_until(Duration::from_secs(3), || {
         rt.shell()
             .terminal_for_session(&hidden_id)
-            .is_some_and(|t| t.screen().slot().total_parsed_bytes() >= expected_total)
+            .is_some_and(|t| t.surface().slot().total_parsed_bytes() >= expected_total)
     }));
     assert_eq!(wake_count.load(Ordering::SeqCst), wakes_before);
     let _ = rt.poll_terminal_result()?;
@@ -696,12 +692,10 @@ fn pooled_sessions_preserve_osc_signals_and_owor_replay_framing() -> TestResult 
     );
     shell.set_pty_worker_pool(Arc::clone(&pool));
     let active_id = shell.left_rail().active_session_id().to_owned();
-    let hidden_id = shell.left_rail_mut().create_live_shell_session(
-        None,
-        "hidden-osc",
-        "test-host",
-        "ws",
-    );
+    let hidden_id =
+        shell
+            .left_rail_mut()
+            .create_live_shell_session(None, "hidden-osc", "test-host", "ws");
     assert!(shell.left_rail_mut().select_session(&active_id));
 
     // Attach active session with OWOR v1 framed initial bytes (replay suppresses DSR + OSC 52,
@@ -728,7 +722,10 @@ fn pooled_sessions_preserve_osc_signals_and_owor_replay_framing() -> TestResult 
         }
         reply_buf.ends_with(b"R")
     });
-    assert!(got_dsr, "expected live DSR reply from shard, got {reply_buf:?}");
+    assert!(
+        got_dsr,
+        "expected live DSR reply from shard, got {reply_buf:?}"
+    );
     assert_eq!(
         reply_buf.iter().filter(|&&b| b == b'R').count(),
         1,
@@ -758,7 +755,7 @@ fn pooled_sessions_preserve_osc_signals_and_owor_replay_framing() -> TestResult 
     assert!(wait_until(Duration::from_secs(2), || {
         shell
             .terminal_for_session(&hidden_id)
-            .is_some_and(|t| t.screen().slot().total_parsed_bytes() >= osc_stream.len() as u64)
+            .is_some_and(|t| t.surface().slot().total_parsed_bytes() >= osc_stream.len() as u64)
     }));
     assert_eq!(
         wake_count.load(Ordering::SeqCst),
@@ -778,17 +775,19 @@ fn pooled_sessions_preserve_osc_signals_and_owor_replay_framing() -> TestResult 
         .terminal_for_session(&hidden_id)
         .ok_or("missing hidden terminal")?;
     let ps = hidden_term
+        .surface()
         .last_program_status()
         .ok_or("missing OSC 7501 ProgramStatus")?;
     assert_eq!(ps.kind, ProgramStatusKind::Permission);
     assert_eq!(ps.state, ProgramStatusState::Blocked);
     assert_eq!(ps.title, "building-463");
     let prog = hidden_term
-        .last_progress()
+        .with_vt(|vt| vt.last_progress())
         .ok_or("missing OSC 9;4 ProgressReport")?;
     assert_eq!(prog.state, ProgressState::Set);
     assert_eq!(prog.progress, Some(72));
     let resume = hidden_term
+        .surface()
         .last_session_resume()
         .ok_or("missing OSC 7577 SessionResume")?;
     assert_eq!(resume.app.as_deref(), Some("claude-code"));

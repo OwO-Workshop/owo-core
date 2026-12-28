@@ -12,7 +12,7 @@ use std::time::Instant;
 use owo_ctl::LayoutRect;
 use owo_mux::atlas_cache::{decode_png_rgba, AtlasError, AtlasSpriteSheet};
 use owo_mux::mux_skin::MuxSkin;
-use owo_mux::palette::{PaletteRegistry};
+use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign,
@@ -735,7 +735,7 @@ fn build_fun_ancient_temple_2880x1800_scene(
         );
         term_bytes.extend_from_slice(line.as_bytes());
     }
-    shell.terminal_mut().screen_mut().feed_bytes(&term_bytes);
+    shell.terminal_mut().feed_bytes(&term_bytes);
     let (scene, _rects) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, now_ms)?;
     Ok(scene)

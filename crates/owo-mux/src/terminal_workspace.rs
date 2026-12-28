@@ -1,4 +1,4 @@
-//! VT100 terminal screen buffer & `stream.open` `socketpair` PTY I/O pane
+//! Terminal session workspace: one [`TerminalSession`] per PTY, owned by [`TerminalWorkspace`].
 //! (`OwO-Workshop/owo-core-v2#10`, `CHARTER.md` §§3, 9).
 //!
 //! Connects directly to a local `AF_UNIX` `socketpair` FD handed off by `owod` `stream.open`
@@ -9,35 +9,35 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use owo_ctl::agent_profile::AgentActivitySignal;
 use owo_ctl::LayoutRect;
 
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
 use crate::pty_pool::{PtyPoolHandle, PtyWorkerPool, SessionSlot};
-use crate::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
-use crate::raster::TerminalCellMetrics;
+pub use crate::pty_transport::{
+    MAX_FRAMED_REPLAY_BYTES, PTY_REPLAY_HEADER_LEN, PTY_REPLAY_HEADER_MAGIC,
+    PTY_REPLAY_HEADER_VERSION, ReplayFrameDecoder,
+};
+use crate::pty_transport::{PTY_MAX_POLL_READ_BYTES, PtyTransport};
+use crate::raster::{TerminalCellMetrics, terminal_pixel_dims_with_metrics};
 use crate::render_target::{
-    push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad,
-    SceneText, TextAlign, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
+    ColorRgba, PIXEL_SCROLLBAR_WIDTH, PixelScrollbarParams, Rect, RenderScene, SceneQuad,
+    SceneText, TextAlign, Z_PANEL, push_pixel_scrollbar,
 };
 pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
-use crate::terminal_surface::{OwOMetalSurface, TERM_PAD_X, TERM_PAD_Y};
-pub use crate::terminal_vt::{
-    parse_osc7_cwd, validate_hyperlink_uri, ProgramStatus, ProgramStatusKind, ProgramStatusState,
-    ProgressReport, ProgressState, Rgb, SemanticPromptEvent, SemanticPromptKind, SessionResume,
-    TerminalColor, TerminalError, MAX_VIEWER_SCROLLBACK_BYTES,
+use crate::terminal_link::{link_at_slot, same_link_target_slot};
+use crate::terminal_surface::{
+    OwOMetalSurface, TERM_PAD_X, TERM_PAD_Y, main_frame_rect, sanitize_pane, telemetry_frame_rect,
 };
 use crate::terminal_vt::{
-    vt_palette_from_theme, CellView, CursorShape, CursorState, FeedMode, GhosttyVt, TermModes,
-    UnderlineStyle, VtDamage, VtEvent,
+    CellView, FeedMode, GhosttyVt, TermModes, UnderlineStyle, VtEvent, sanitize_terminal_title,
+    vt_palette_from_theme,
 };
-
-/// Exact height of the standalone `.v16-telemetry.v16-frame` strip in logical points.
-pub const TELEMETRY_STRIP_HEIGHT: f64 = 30.0;
-
-/// Exact backdrop-visible vertical gap between `.v16-main.v16-frame` and `.v16-telemetry.v16-frame`.
-pub const TELEMETRY_STRIP_GAP: f64 = 8.0;
+pub use crate::terminal_vt::{
+    MAX_VIEWER_SCROLLBACK_BYTES, ProgramStatus, ProgramStatusKind, ProgramStatusState,
+    ProgressReport, ProgressState, Rgb, SemanticPromptEvent, SemanticPromptKind, SessionResume,
+    TerminalColor, TerminalError, parse_osc7_cwd, validate_hyperlink_uri,
+};
 
 /// Cap on queued automated terminal query replies (`PtyWrite` / color / size) to prevent
 /// unbounded memory growth if a noisy/detached PTY spams DSR/OSC queries.
@@ -45,157 +45,6 @@ const MAX_PENDING_PTY_WRITES: usize = 64 * 1024;
 
 /// Maximum Unicode scalar characters retained for OSC 0/2/133/7501 dynamic activity titles.
 const MAX_TERMINAL_TITLE_CHARS: usize = 96;
-
-/// Maximum input bytes scanned when sanitizing untrusted OSC title/command payloads.
-const MAX_OSC_TITLE_SCAN_BYTES: usize = 2_048;
-
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-fn clamp_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn is_sensitive_command_key(raw_key: &str) -> bool {
-    let key = raw_key.trim_start_matches('-').to_ascii_lowercase();
-    if key.is_empty() {
-        return false;
-    }
-    const SENSITIVE_SUBSTRS: &[&str] = &[
-        "secret",
-        "token",
-        "password",
-        "passwd",
-        "api_key",
-        "apikey",
-        "api-key",
-        "private_key",
-        "private-key",
-        "credential",
-        "auth_key",
-        "access_key",
-    ];
-    SENSITIVE_SUBSTRS.iter().any(|needle| key.contains(needle))
-}
-
-fn redact_command_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut prev_was_basic = false;
-    for (idx, tok) in text.split(' ').enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        if prev_was_basic && !tok.is_empty() {
-            out.push_str("[REDACTED]");
-            prev_was_basic = false;
-            continue;
-        }
-        if tok.eq_ignore_ascii_case("basic") {
-            out.push_str(tok);
-            prev_was_basic = true;
-            continue;
-        }
-        prev_was_basic = false;
-        if let Some((k, v)) = tok.split_once('=') {
-            if !v.is_empty() && is_sensitive_command_key(k) {
-                out.push_str(k);
-                out.push_str("=[REDACTED]");
-                continue;
-            }
-        }
-        out.push_str(tok);
-    }
-    out
-}
-
-/// Strips control and Unicode bidi characters **before** redacting secrets (defeating bidi-split
-/// credential reconstitution), scrubs known secrets and sensitive `KEY=value`/`Basic` tokens,
-/// collapses whitespace, and caps output length for OSC 0/2/133/7501 titles and commands.
-#[must_use]
-pub(crate) fn sanitize_terminal_title(raw: &str, max_chars: usize) -> Option<String> {
-    if raw.trim().is_empty() || max_chars == 0 {
-        return None;
-    }
-    let bounded = clamp_utf8_prefix(raw, MAX_OSC_TITLE_SCAN_BYTES);
-    let mut normalized = String::with_capacity(bounded.len().min(MAX_OSC_TITLE_SCAN_BYTES));
-    let mut prev_space = true;
-    for ch in bounded.chars() {
-        if is_bidi_control(ch) {
-            continue;
-        }
-        if ch.is_control() || ch.is_whitespace() {
-            if !prev_space {
-                normalized.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        normalized.push(ch);
-        prev_space = false;
-    }
-    let normalized_trimmed = normalized.trim();
-    if normalized_trimmed.is_empty() {
-        return None;
-    }
-    let redacted = owo_ctl::redact_text(normalized_trimmed);
-    let scrubbed = redact_command_secrets(&redacted);
-    let capped: String = scrubbed.chars().take(max_chars).collect();
-    let trimmed = capped.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-fn finite_or_zero(v: f64) -> f64 {
-    if v.is_finite() {
-        v
-    } else {
-        0.0
-    }
-}
-
-fn sanitize_pane(pane: Rect) -> Rect {
-    Rect::new(
-        finite_or_zero(pane.x),
-        finite_or_zero(pane.y),
-        finite_or_zero(pane.width).max(0.0),
-        finite_or_zero(pane.height).max(0.0),
-    )
-}
-
-/// Computes the flush `.v16-main.v16-frame` rectangle inside the center terminal column.
-///
-/// Exposed for Wave 3 biome ornament mounting (corner vines, snow caps, brass screws) with
-/// pixel accuracy. Layout is identical across Boring and Fun modes (`CHARTER.md` §3.4).
-#[must_use]
-pub fn main_frame_rect(pane: Rect) -> Rect {
-    let p = sanitize_pane(pane);
-    let tele_h = TELEMETRY_STRIP_HEIGHT.min(p.height);
-    let gap = if p.height > tele_h {
-        TELEMETRY_STRIP_GAP.min(p.height - tele_h)
-    } else {
-        0.0
-    };
-    Rect::new(p.x, p.y, p.width, (p.height - tele_h - gap).max(0.0))
-}
-
-/// Computes the flush `.v16-telemetry.v16-frame` rectangle (`height: 30px`) positioned
-/// `8px` below [`main_frame_rect`] and flush with the bottom of the center column.
-#[must_use]
-pub fn telemetry_frame_rect(pane: Rect) -> Rect {
-    let p = sanitize_pane(pane);
-    let tele_h = TELEMETRY_STRIP_HEIGHT.min(p.height);
-    Rect::new(p.x, p.y + p.height - tele_h, p.width, tele_h)
-}
 
 /// Telemetry values displayed in the Variant `#16` `#v16Telemetry` strip.
 ///
@@ -276,129 +125,6 @@ impl TerminalCell {
     }
 }
 
-/// 4-byte magic prefix for `#345` replay-framed PTY `stream.open` streams (`pty-framed.<id>`).
-pub const PTY_REPLAY_HEADER_MAGIC: &[u8; 4] = b"OWOR";
-/// Protocol version encoded in the 16-byte `OWOR` replay-boundary header.
-pub const PTY_REPLAY_HEADER_VERSION: u32 = 1;
-/// Fixed byte length of the `OWOR` replay header (`magic[4] || version_be[4] || replay_bytes_be[8]`).
-pub const PTY_REPLAY_HEADER_LEN: usize = 16;
-/// Fail-closed upper bound on declared `OWOR` replay byte count (`16 MiB`).
-pub const MAX_FRAMED_REPLAY_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Incremental decoder splitting `owo-ptyd`'s `pty-framed.<session_id>` `OWOR` v1 stream into exact
-/// historical replay bytes (`FeedMode::Replay`) followed by raw live bytes (`FeedMode::Live`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum ReplayFrameDecoder {
-    /// Unframed raw stream (legacy `pty.<session_id>`): every byte is live.
-    #[default]
-    Live,
-    /// Accumulating the initial 16-byte `OWOR` v1 header across arbitrary socket reads.
-    ReadingHeader {
-        buf: [u8; PTY_REPLAY_HEADER_LEN],
-        filled: usize,
-    },
-    /// Consuming exact historical `ScrollbackRing` snapshot bytes before transitioning to `Live`.
-    ReadingReplay { remaining: u64 },
-}
-
-impl ReplayFrameDecoder {
-    /// Creates a decoder expecting a 16-byte `OWOR` v1 header at stream byte `0`.
-    #[must_use]
-    pub const fn new_framed() -> Self {
-        Self::ReadingHeader {
-            buf: [0u8; PTY_REPLAY_HEADER_LEN],
-            filled: 0,
-        }
-    }
-
-    /// Feeds incoming socket bytes, dispatching replay chunks (`FeedMode::Replay`) and live chunks
-    /// (`FeedMode::Live`) to `on_chunk`. Fails closed on invalid `OWOR` magic, version, or length.
-    pub fn feed(
-        &mut self,
-        mut bytes: &[u8],
-        on_chunk: &mut dyn FnMut(FeedMode, &[u8]),
-    ) -> Result<(), TerminalError> {
-        while !bytes.is_empty() {
-            match self {
-                Self::Live => {
-                    on_chunk(FeedMode::Live, bytes);
-                    break;
-                }
-                Self::ReadingHeader { buf, filled } => {
-                    let need = PTY_REPLAY_HEADER_LEN.saturating_sub(*filled);
-                    let take = need.min(bytes.len());
-                    buf[*filled..(*filled + take)].copy_from_slice(&bytes[..take]);
-                    *filled += take;
-                    bytes = &bytes[take..];
-                    if *filled == PTY_REPLAY_HEADER_LEN {
-                        if &buf[0..4] != PTY_REPLAY_HEADER_MAGIC {
-                            return Err(TerminalError::Io(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid OWOR PTY replay header magic",
-                            )));
-                        }
-                        let version = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                        if version != PTY_REPLAY_HEADER_VERSION {
-                            return Err(TerminalError::Io(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("unsupported OWOR PTY replay header version {version}"),
-                            )));
-                        }
-                        let replay_bytes = u64::from_be_bytes([
-                            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-                        ]);
-                        if replay_bytes > MAX_FRAMED_REPLAY_BYTES {
-                            return Err(TerminalError::Io(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("OWOR replay_bytes {replay_bytes} exceeds cap"),
-                            )));
-                        }
-                        *self = if replay_bytes == 0 {
-                            Self::Live
-                        } else {
-                            Self::ReadingReplay {
-                                remaining: replay_bytes,
-                            }
-                        };
-                    }
-                }
-                Self::ReadingReplay { remaining } => {
-                    let take = (*remaining).min(bytes.len() as u64) as usize;
-                    if take > 0 {
-                        on_chunk(FeedMode::Replay, &bytes[..take]);
-                        *remaining -= take as u64;
-                        bytes = &bytes[take..];
-                    }
-                    if *remaining == 0 {
-                        *self = Self::Live;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Computes pixel dimensions `(xpixel, ypixel)` for `TIOCSWINSZ` from `(cols, rows)` using `metrics`.
-#[must_use]
-pub fn terminal_pixel_dims_with_metrics(
-    cols: u16,
-    rows: u16,
-    metrics: TerminalCellMetrics,
-) -> (u16, u16) {
-    let xpixel = ((f64::from(cols) * metrics.cell_width).round() as u32).min(u32::from(u16::MAX))
-        as u16;
-    let ypixel = ((f64::from(rows) * metrics.line_height).round() as u32).min(u32::from(u16::MAX))
-        as u16;
-    (xpixel, ypixel)
-}
-
-/// Computes pixel dimensions `(xpixel, ypixel)` for `TIOCSWINSZ` from `(cols, rows)` at default metrics.
-#[must_use]
-pub fn terminal_pixel_dims(cols: u16, rows: u16) -> (u16, u16) {
-    terminal_pixel_dims_with_metrics(cols, rows, TerminalCellMetrics::default())
-}
-
 /// Structured PTY resize request ready for `service.call("ptyd", "session_resize", ...)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResizeRequest {
@@ -430,7 +156,7 @@ fn strip_bracketed_paste_markers(text: &str) -> String {
 /// When `bracketed` (`CSI ? 2004 h`) is enabled, strips embedded `\x1b[200~` and `\x1b[201~`
 /// markers (including nested/smuggled forms) and frames the payload in `\x1b[200~...\x1b[201~`.
 #[must_use]
-pub fn format_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
+fn format_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
     if !bracketed {
         return text.as_bytes().to_vec();
     }
@@ -444,63 +170,128 @@ pub fn format_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
     framed
 }
 
-/// Inclusive cell-coordinate selection inside the VT100 terminal buffer.
-///
-/// Row indices are absolute (`0..scrollback_len + rows`) on the primary screen,
-/// or `0..rows` while the alternate screen buffer is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TerminalSelection {
-    pub anchor: (usize, u16),
-    pub focus: (usize, u16),
-}
+pub(crate) use crate::terminal_surface::contrast_on;
+pub use crate::terminal_surface::{TerminalRenderOptions, TerminalSelection};
 
-impl TerminalSelection {
-    /// Returns `(start, end)` ordered lexicographically by `(row, col)`.
-    #[must_use]
-    pub const fn normalized(self) -> ((usize, u16), (usize, u16)) {
-        if self.anchor.0 < self.focus.0
-            || (self.anchor.0 == self.focus.0 && self.anchor.1 <= self.focus.1)
-        {
-            (self.anchor, self.focus)
-        } else {
-            (self.focus, self.anchor)
-        }
-    }
-}
-
-/// Terminal screen buffer facade backed by a Seam 2 [`OwOMetalSurface`],
-/// reading visible cells and scrollback on demand directly from the shared VT grid.
+/// Interactive VT100 terminal pane backed by an `owod` `stream.open` `AF_UNIX` `socketpair`.
 #[derive(Debug)]
-pub struct Vt100Screen {
+pub struct TerminalSession {
+    session_id: String,
+    session_name: String,
     surface: OwOMetalSurface,
     pending_pty_writes: VecDeque<u8>,
     pending_clipboard_store: Option<String>,
     pending_cwd_change: Option<(String, String)>,
     active_command: Option<String>,
     title_signal_dirty: bool,
+    transport: PtyTransport,
+    replay_decoder: ReplayFrameDecoder,
+    pool_handle: Option<PtyPoolHandle>,
+    last_seen_bg_gen: u64,
+    last_resize: Option<ResizeRequest>,
+    telemetry: TelemetryStripData,
+    cpu_cluster_pcts: Option<(u8, u8)>,
+    show_agent_gauges: bool,
 }
 
-impl Vt100Screen {
-    fn from_vt(vt: GhosttyVt) -> Self {
+impl TerminalSession {
+    fn from_vt(session_id: impl Into<String>, vt: GhosttyVt) -> Self {
+        let session_id = session_id.into();
         Self {
+            session_name: session_id.clone(),
+            session_id,
             surface: OwOMetalSurface::new(vt),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
             pending_cwd_change: None,
             active_command: None,
             title_signal_dirty: false,
+            transport: PtyTransport::new(),
+            replay_decoder: ReplayFrameDecoder::Live,
+            pool_handle: None,
+            last_seen_bg_gen: 0,
+            last_resize: None,
+            telemetry: TelemetryStripData::default(),
+            cpu_cluster_pcts: None,
+            show_agent_gauges: false,
         }
     }
 
-    /// Creates an infallible default `80x24` VT100 screen grid.
-    #[must_use]
-    pub fn default_80x24() -> Self {
-        Self::from_vt(GhosttyVt::default_80x24())
+    fn blank_vt(session_id: impl Into<String>, cols: u16, rows: u16) -> Self {
+        match GhosttyVt::new(cols, rows) {
+            Ok(vt) => Self::from_vt(session_id, vt),
+            Err(_) => Self::from_vt(session_id, GhosttyVt::default_80x24()),
+        }
     }
 
-    /// Creates a blank VT100 screen grid (`cols >= 1`, `rows >= 1`).
-    pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
-        Ok(Self::from_vt(GhosttyVt::new(cols, rows)?))
+    fn reset_vt_preserving_view(&mut self) -> Result<(), TerminalError> {
+        let palette = self.surface.with_vt(GhosttyVt::palette);
+        let grid_rect = self.surface.grid_content_rect();
+        let metrics = self.surface.cell_metrics();
+        let cols = self.cols();
+        let rows = self.rows();
+        self.surface = OwOMetalSurface::new(GhosttyVt::new(cols, rows)?);
+        self.surface.with_vt_mut(|vt| vt.set_palette(palette));
+        self.surface.set_grid_content_rect(grid_rect);
+        self.surface.set_cell_metrics(metrics);
+        self.pending_pty_writes.clear();
+        self.pending_clipboard_store = None;
+        self.pending_cwd_change = None;
+        self.active_command = None;
+        self.title_signal_dirty = false;
+        Ok(())
+    }
+
+    /// Executes `f` while holding the underlying [`GhosttyVt`] mutex once.
+    pub fn with_vt<R>(&self, f: impl FnOnce(&GhosttyVt) -> R) -> R {
+        self.surface.with_vt(f)
+    }
+
+    /// Executes `f` while holding the underlying [`GhosttyVt`] mutex once.
+    pub fn with_vt_mut<R>(&mut self, f: impl FnOnce(&mut GhosttyVt) -> R) -> R {
+        self.surface.with_vt_mut(f)
+    }
+
+    /// Creates an infallible default `80x24` terminal pane for initial shell boot.
+    #[must_use]
+    fn default_80x24(session_id: impl Into<String>) -> Self {
+        let session_id = session_id.into();
+        let mut session = Self::blank_vt(session_id.clone(), 80, 24);
+        session.feed_bytes(
+            format!(
+                "$ owo session attach {session_id}\r\n[OK] attached via stream.open socketpair (0% hub CPU)\r\n$ "
+            )
+            .as_bytes(),
+        );
+        session
+    }
+
+    pub fn new(session_id: impl Into<String>, cols: u16, rows: u16) -> Result<Self, TerminalError> {
+        let session_id = session_id.into();
+        let mut session = Self::from_vt(session_id.clone(), GhosttyVt::new(cols, rows)?);
+        session.feed_bytes(
+            format!(
+                "$ owo session attach {session_id}\r\n[OK] attached via stream.open socketpair (0% hub CPU)\r\n$ "
+            )
+            .as_bytes(),
+        );
+        Ok(session)
+    }
+
+    /// Creates a completely blank `80x24` terminal pane for live mode (`OwO-Workshop/owo-core-v2#95`)
+    /// with zero seeded demo lines, streaming 100% real `owo-ptyd` bytes once attached.
+    #[must_use]
+    fn default_empty_80x24(session_id: impl Into<String>) -> Self {
+        Self::blank_vt(session_id, 80, 24)
+    }
+
+    /// Creates a completely blank `cols x rows` terminal pane for live mode with zero seeded lines.
+    pub fn new_empty(
+        session_id: impl Into<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, TerminalError> {
+        Ok(Self::from_vt(session_id, GhosttyVt::new(cols, rows)?))
     }
 
     /// Borrows the Seam 2 [`OwOMetalSurface`] owning viewport interaction state.
@@ -514,17 +305,79 @@ impl Vt100Screen {
         &mut self.surface
     }
 
+    /// Attaches a `stream.open` `socketpair` `UnixStream` in non-blocking mode for raw VT100 I/O.
+    #[cfg(test)]
+    fn attach_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
+        self.attach_stream_with_decoder(stream, ReplayFrameDecoder::Live)
+    }
+
+    /// Attaches a `stream.open` `socketpair` `UnixStream` with an explicit [`ReplayFrameDecoder`]
+    /// (`pty-framed.<session_id>` `OWOR` v1 replay boundary or legacy raw stream).
+    pub fn attach_stream_with_decoder(
+        &mut self,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+    ) -> Result<(), TerminalError> {
+        if let Some(handle) = self.pool_handle.take() {
+            handle.detach();
+        }
+        self.transport.attach(stream)?;
+        self.reset_vt_preserving_view()?;
+        self.replay_decoder = decoder;
+        self.last_seen_bg_gen = 0;
+        Ok(())
+    }
+
+    /// Attaches `stream` + `decoder` to a [`PtyWorkerPool`] shard, feeding `initial_bytes`
+    /// either through `decoder` (`initial_is_raw_replay == false`) or directly in
+    /// `FeedMode::Replay` (`initial_is_raw_replay == true`) atomically before shard registration.
+    pub fn attach_stream_pooled_with_initial(
+        &mut self,
+        pool: &Arc<PtyWorkerPool>,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+        is_active: bool,
+    ) -> Result<(), TerminalError> {
+        if let Some(handle) = self.pool_handle.take() {
+            handle.detach();
+        }
+        self.transport.detach();
+        self.reset_vt_preserving_view()?;
+        let slot = Arc::clone(self.slot());
+        let handle = pool.attach_session_with_initial(
+            &self.session_id,
+            slot,
+            stream,
+            decoder,
+            initial_bytes,
+            initial_is_raw_replay,
+            is_active,
+        )?;
+        self.sync_from_slot();
+        self.transport.set_link_state(SessionLinkState::Connected);
+        self.pool_handle = Some(handle);
+        self.replay_decoder = ReplayFrameDecoder::Live;
+        self.last_seen_bg_gen = 0;
+        Ok(())
+    }
+
     /// Returns the shared [`SessionSlot`] backing this terminal screen.
     #[must_use]
-    pub fn slot(&self) -> &Arc<SessionSlot> {
+    fn slot(&self) -> &Arc<SessionSlot> {
         self.surface.slot()
     }
-
-    /// Executes `f` while holding the underlying [`GhosttyVt`] mutex once.
-    pub fn with_vt<R>(&self, f: impl FnOnce(&GhosttyVt) -> R) -> R {
-        self.surface.with_vt(f)
+    /// Reassemble only actual soft wraps, including adjacent off-screen scrollback rows.
+    #[must_use]
+    pub fn link_at(&self, row: u16, col: u16) -> Option<String> {
+        link_at_slot(self.slot(), row, col)
     }
-
+    /// Returns `true` when visible cells `a` and `b` land on the same link target.
+    #[must_use]
+    pub fn same_link_target(&self, a: (u16, u16), b: (u16, u16)) -> bool {
+        same_link_target_slot(self.slot(), a, b)
+    }
     /// Drains queued [`VtEvent`]s emitted by a [`PtyWorkerPool`] shard, refreshes cached metadata,
     /// and reconciles viewport selection/search state.
     pub fn sync_from_slot(&mut self) {
@@ -544,92 +397,40 @@ impl Vt100Screen {
             }
         }
     }
-
     #[must_use]
-    pub fn cols(&self) -> u16 {
+    fn cols(&self) -> u16 {
         self.surface.with_vt(GhosttyVt::cols)
     }
-
-    /// Returns the latest native OSC `21337`/`7501` agent status notification observed on this PTY.
-    #[must_use]
-    pub fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
-        self.surface.with_vt(GhosttyVt::osc_agent_signal)
-    }
-
     /// Returns the latest structured Rex `OSC 7501` / `OSC 21337` program status report, if active.
     #[must_use]
-    pub fn last_program_status(&self) -> Option<&ProgramStatus> {
+    fn last_program_status(&self) -> Option<&ProgramStatus> {
         self.surface.last_program_status()
     }
-
-    /// Returns the latest `OSC 9;4` terminal progress report, if active.
-    #[must_use]
-    pub fn last_progress(&self) -> Option<ProgressReport> {
-        self.surface.with_vt(GhosttyVt::last_progress)
-    }
-
     /// Returns the latest validated `OSC 7577` session resume metadata, if active.
     #[must_use]
-    pub fn last_session_resume(&self) -> Option<&SessionResume> {
+    #[cfg(test)]
+    fn last_session_resume(&self) -> Option<&SessionResume> {
         self.surface.last_session_resume()
     }
-
     #[must_use]
-    pub fn rows(&self) -> u16 {
+    fn rows(&self) -> u16 {
         self.surface.with_vt(GhosttyVt::rows)
     }
-
-    /// Monotonic generation bumped once per committed grid/viewport mutation.
     #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.surface.with_vt(GhosttyVt::generation)
-    }
-
-    /// Drains and resets accumulated viewport damage from the VT engine.
-    pub fn take_damage(&mut self) -> VtDamage {
-        self.surface.with_vt_mut(GhosttyVt::take_damage)
-    }
-
-    #[must_use]
-    pub fn cursor(&self) -> (u16, u16) {
+    #[cfg(test)]
+    fn cursor(&self) -> (u16, u16) {
         let cur = self.surface.with_vt(GhosttyVt::cursor);
         (cur.row, cur.col)
     }
-
-    /// Full cursor snapshot (position, shape, visibility, wide-cell span).
-    #[must_use]
-    pub fn cursor_state(&self) -> CursorState {
-        self.surface.with_vt(GhosttyVt::cursor)
-    }
-
-    /// Active terminal mode bitflags (`APP_CURSOR`, `ALT_SCREEN`, `KITTY_KEYBOARD_PROTOCOL`,
-    /// `FOCUS_IN_OUT`, `MOUSE_MODE`, `SGR_MOUSE`, `BRACKETED_PASTE`, etc.).
-    #[must_use]
-    pub fn term_mode(&self) -> TermModes {
-        self.surface.with_vt(GhosttyVt::modes)
-    }
-
-    /// Active DECSCUSR cursor shape (`Block`, `Beam`, `Underline`, `HollowBlock`, `Hidden`).
-    #[must_use]
-    pub fn cursor_shape(&self) -> CursorShape {
-        self.surface.with_vt(GhosttyVt::cursor).shape
-    }
-
-    /// Updates the RGB color palette used to answer OSC 10/11/12/4 color queries.
-    pub fn set_theme_colors(&mut self, theme: &ResolvedTheme) {
-        let palette = vt_palette_from_theme(theme);
-        self.surface.with_vt_mut(|vt| vt.set_palette(palette));
-    }
-
     /// Returns `true` while a `?2026h` synchronized update frame is actively buffered.
     #[must_use]
-    pub fn is_synchronized_update_active(&self) -> bool {
+    #[cfg(test)]
+    fn is_synchronized_update_active(&self) -> bool {
         self.surface
             .with_vt(GhosttyVt::is_synchronized_update_active)
     }
-
     /// Flushes a `?2026h` synchronized update if its safety deadline (`150ms`) has elapsed.
-    pub fn flush_expired_sync_update(&mut self) -> bool {
+    fn flush_expired_sync_update(&mut self) -> bool {
         let mut events = Vec::new();
         let flushed = self.surface.flush_expired_sync_update(&mut events);
         if flushed {
@@ -637,48 +438,34 @@ impl Vt100Screen {
         }
         flushed
     }
-
-    /// Immediately flushes any buffered `?2026h` synchronized update bytes to the screen grid.
-    pub fn force_flush_sync_update(&mut self) {
-        let mut events = Vec::new();
-        self.surface.force_flush_sync_update(&mut events);
-        self.apply_vt_events(events);
-    }
-
     /// Drains all outbound terminal query replies (`PtyWrite`, OSC 10/11, `CSI 14/18 t`)
     /// generated by the VT engine so callers can flush them into the PTY write queue.
     pub fn take_pending_pty_writes(&mut self) -> Vec<u8> {
         self.pending_pty_writes.drain(..).collect()
     }
-
     /// Returns `true` when terminal query replies are waiting to be written back to the PTY.
     #[must_use]
-    pub fn has_pending_pty_writes(&self) -> bool {
+    fn has_pending_pty_writes(&self) -> bool {
         !self.pending_pty_writes.is_empty()
     }
-
     /// Drains the latest OSC 52 clipboard payload emitted by the terminal application, if any.
     pub fn take_pending_clipboard_store(&mut self) -> Option<String> {
         self.pending_clipboard_store.take()
     }
-
     /// Drains the latest OSC 7 `(path, host)` working-directory change emitted by the terminal, if any.
     pub fn take_pending_cwd_change(&mut self) -> Option<(String, String)> {
         self.pending_cwd_change.take()
     }
-
     /// Returns `true` (and clears the flag) when an OSC 0/2 title, OSC 7501 status, or OSC 133
     /// command event updated this screen since the previous sync (zero-alloc steady state).
     pub fn take_pending_title_signal_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.title_signal_dirty, false)
     }
-
     /// Latest active command string reported via `OSC 133;B/C`, cleared on `OSC 133;A/D` or reset.
     #[must_use]
     pub fn active_command(&self) -> Option<&str> {
         self.active_command.as_deref()
     }
-
     /// Active `OSC 7501` / `OSC 21337` program status title when non-Clear and non-empty.
     #[must_use]
     pub fn active_program_title(&self) -> Option<&str> {
@@ -689,11 +476,11 @@ impl Vt100Screen {
         let trimmed = ps.title.trim();
         (!trimmed.is_empty()).then_some(trimmed)
     }
-
     /// Derives a sanitized dynamic activity title from retained OSC signals in precedence order:
     /// active `OSC 7501` `ProgramStatus.title` -> `OSC 0/2` terminal title -> `OSC 133` active command.
     #[must_use]
-    pub fn inferred_activity_title(&self) -> Option<String> {
+    #[cfg(test)]
+    fn inferred_activity_title(&self) -> Option<String> {
         if let Some(title) = self
             .active_program_title()
             .and_then(|t| sanitize_terminal_title(t, MAX_TERMINAL_TITLE_CHARS))
@@ -710,25 +497,25 @@ impl Vt100Screen {
             .as_deref()
             .and_then(|c| sanitize_terminal_title(c, MAX_TERMINAL_TITLE_CHARS))
     }
-
     #[must_use]
-    pub fn title(&self) -> Option<&str> {
+    #[cfg(test)]
+    fn title(&self) -> Option<&str> {
         self.surface.title()
     }
-
-    pub(crate) fn cwd_host(&self) -> &str {
+    #[cfg(test)]
+    fn cwd_host(&self) -> &str {
         self.surface.cwd_host()
     }
-
     /// Current working directory reported via `OSC 7;file://host/path`.
     #[must_use]
-    pub fn cwd(&self) -> Option<&str> {
+    #[cfg(test)]
+    fn cwd(&self) -> Option<&str> {
         self.surface.cwd()
     }
-
     /// Returns the validated OSC-8 hyperlink URI attached to active grid cell `(row, col)`.
     #[must_use]
-    pub fn cell_hyperlink(&self, row: u16, col: u16) -> Option<String> {
+    #[cfg(test)]
+    fn cell_hyperlink(&self, row: u16, col: u16) -> Option<String> {
         self.surface.with_vt(|vt| {
             if row >= vt.rows() || col >= vt.cols() {
                 return None;
@@ -739,79 +526,47 @@ impl Vt100Screen {
                 .map(|h| h.uri)
         })
     }
-
-    #[must_use]
-    pub fn bell_count(&self) -> u64 {
-        self.surface.with_vt(GhosttyVt::bell_count)
-    }
-
-    /// Returns `true` while the VT100 alternate screen buffer (`?1049h`/`?1047h`/`?47h`) is active.
-    #[must_use]
-    pub fn in_alternate_screen(&self) -> bool {
-        self.surface
-            .with_vt(GhosttyVt::modes)
-            .contains(TermModes::ALT_SCREEN)
-    }
-
-    /// Returns `true` when DEC private cursor visibility (`?25h`) is enabled.
-    #[must_use]
-    pub fn cursor_visible(&self) -> bool {
-        self.surface
-            .with_vt(GhosttyVt::modes)
-            .contains(TermModes::SHOW_CURSOR)
-    }
-
     /// Returns `true` when DEC bracketed paste mode (`?2004h`) is enabled.
     #[must_use]
-    pub fn bracketed_paste(&self) -> bool {
+    fn bracketed_paste(&self) -> bool {
         self.surface
             .with_vt(GhosttyVt::modes)
             .contains(TermModes::BRACKETED_PASTE)
     }
-
     /// Returns `true` when X10/VT200 mouse click reporting (`?1000h`) is enabled.
     #[must_use]
-    pub fn mouse_x10(&self) -> bool {
+    #[cfg(test)]
+    fn mouse_x10(&self) -> bool {
         self.surface
             .with_vt(GhosttyVt::modes)
             .contains(TermModes::MOUSE_REPORT_CLICK)
     }
-
     /// Returns `true` when SGR extended mouse coordinate encoding (`?1006h`) is enabled.
     #[must_use]
-    pub fn mouse_sgr(&self) -> bool {
+    #[cfg(test)]
+    fn mouse_sgr(&self) -> bool {
         self.surface
             .with_vt(GhosttyVt::modes)
             .contains(TermModes::SGR_MOUSE)
     }
-
     /// Returns `true` when any TUI mouse reporting mode (`?1000`/`?1002`/`?1003`) is enabled.
     #[must_use]
-    pub fn mouse_reporting_enabled(&self) -> bool {
+    #[cfg(test)]
+    fn mouse_reporting_enabled(&self) -> bool {
         self.surface
             .with_vt(GhosttyVt::modes)
             .intersects(TermModes::MOUSE_MODE)
     }
-
-    /// Returns `true` when alternate-screen mouse-wheel translation (`?1007h`) should emit
-    /// cursor keys (`ArrowUp`/`ArrowDown`) instead of scrolling local scrollback.
-    #[must_use]
-    pub fn alternate_scroll_enabled(&self) -> bool {
-        let modes = self.surface.with_vt(GhosttyVt::modes);
-        modes.contains(TermModes::ALT_SCREEN)
-            && !modes.intersects(TermModes::MOUSE_MODE)
-            && modes.contains(TermModes::ALTERNATE_SCROLL)
-    }
-
     /// Active 0-based inclusive DECSTBM scroll region `(top, bottom)`.
     #[must_use]
-    pub fn scroll_region(&self) -> (u16, u16) {
+    #[cfg(test)]
+    fn scroll_region(&self) -> (u16, u16) {
         self.surface.with_vt(GhosttyVt::scroll_region)
     }
-
     /// Encodes a mouse event at 0-based grid `(col_0, row_0)` for the PTY when mouse reporting is active.
     #[must_use]
-    pub fn encode_mouse_event(
+    #[cfg(test)]
+    fn encode_mouse_event(
         &self,
         button: TerminalMouseButton,
         action: TerminalMouseAction,
@@ -826,10 +581,10 @@ impl Vt100Screen {
             row_0,
         )
     }
-
     /// Encodes a mouse event with modifier bits (`Shift`/`Alt`/`Ctrl`) respecting `?1000`/`?1002`/`?1003`/`?1006`.
     #[must_use]
-    pub fn encode_mouse_event_with_mods(
+    #[cfg(test)]
+    fn encode_mouse_event_with_mods(
         &self,
         button: TerminalMouseButton,
         action: TerminalMouseAction,
@@ -844,96 +599,21 @@ impl Vt100Screen {
             button, action, mods, col_0, row_0, cols, rows, modes,
         )
     }
-
     /// Returns the active viewport cell selection, if any.
     #[must_use]
-    pub fn selection(&self) -> Option<TerminalSelection> {
+    #[cfg(test)]
+    fn selection(&self) -> Option<TerminalSelection> {
         self.surface.selection()
     }
-
     /// Sets the active viewport cell selection, clamping endpoints to valid coordinates.
-    pub fn set_selection(&mut self, selection: TerminalSelection) {
+    #[cfg(test)]
+    fn set_selection(&mut self, selection: TerminalSelection) {
         self.surface.set_selection(selection);
     }
-
     /// Clears the active viewport cell selection.
-    pub fn clear_selection(&mut self) {
+    fn clear_selection(&mut self) {
         self.surface.clear_selection();
     }
-
-    /// Maps a visible viewport row (`0..self.rows()`) to its absolute buffer row index.
-    #[must_use]
-    pub fn visible_row_to_abs(&self, row_idx: usize) -> Option<usize> {
-        self.surface.with_vt(|vt| vt.visible_row_to_abs(row_idx))
-    }
-
-    /// Zero-copy visitation of every cell in 0-based visible row `vis_row` (snapshots and unlocks
-    /// before invoking `f` so re-entrant callbacks cannot deadlock).
-    pub fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
-        self.surface.slot().visit_visible_row(vis_row, f);
-    }
-
-    /// Extracts trimmed lines for the active viewport selection, joined by `\n`.
-    #[must_use]
-    pub fn selected_text(&self) -> Option<String> {
-        self.surface.selected_text()
-    }
-
-    /// Returns up to `max_lines` most recent primary scrollback lines (oldest to newest),
-    /// computed on demand directly from the VT grid.
-    #[must_use]
-    pub fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String> {
-        self.surface
-            .with_vt(|vt| vt.recent_scrollback_tail(max_lines))
-    }
-
-    /// Materializes primary scrollback lines on demand from the VT grid.
-    #[must_use]
-    pub fn scrollback(&self) -> VecDeque<String> {
-        self.surface.with_vt(|vt| {
-            let len = vt.scrollback_len();
-            if len == 0 {
-                VecDeque::new()
-            } else {
-                vt.recent_scrollback_tail(len).into()
-            }
-        })
-    }
-
-    /// Number of retained scrollback lines in the primary history buffer.
-    #[must_use]
-    pub fn scrollback_len(&self) -> usize {
-        self.surface.with_vt(GhosttyVt::scrollback_len)
-    }
-
-    /// Approximate retained scrollback memory footprint in bytes (capped at `MAX_VIEWER_SCROLLBACK_BYTES`).
-    #[must_use]
-    pub fn scrollback_bytes(&self) -> usize {
-        self.surface.with_vt(GhosttyVt::scrollback_bytes)
-    }
-
-    /// Current scrollback viewport offset (`0` = pinned to live bottom, `> 0` = scrolled up).
-    #[must_use]
-    pub fn scroll_offset(&self) -> usize {
-        self.surface.with_vt(GhosttyVt::scroll_offset)
-    }
-
-    /// Scrolls the viewport up (`delta > 0`) into scrollback or down (`delta < 0`) toward live bottom.
-    pub fn scroll_lines(&mut self, delta: isize) {
-        self.surface.with_vt_mut(|vt| vt.scroll_lines(delta));
-    }
-
-    /// Pins the terminal viewport back to the live bottom (`scroll_offset = 0`).
-    pub fn scroll_to_bottom(&mut self) {
-        self.surface.with_vt_mut(GhosttyVt::scroll_to_bottom);
-    }
-
-    /// Clears visible grid contents, saved scrollback history, and selection on the primary
-    /// screen, resetting DECSTBM and cursor to `(0, 0)`. No-op while alternate screen is active.
-    pub fn clear_scrollback(&mut self) {
-        self.surface.clear_scrollback();
-    }
-
     /// Materializes visible row `row_idx` (`0..self.rows()`) on demand via `GhosttyVt::visit_visible_row`.
     #[must_use]
     pub fn viewport_row_cells(&self, row_idx: usize) -> Option<Vec<TerminalCell>> {
@@ -948,7 +628,6 @@ impl Vt100Screen {
             Some(out)
         })
     }
-
     /// Materializes all `rows` visible grid rows on demand via `GhosttyVt::visit_visible_row`.
     #[must_use]
     pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
@@ -966,47 +645,31 @@ impl Vt100Screen {
             out
         })
     }
-
     #[must_use]
-    pub fn line_text(&self, row: u16) -> Option<String> {
+    #[cfg(test)]
+    fn line_text(&self, row: u16) -> Option<String> {
         self.surface.with_vt(|vt| vt.line_text(row))
     }
-
     /// Returns visible screen lines with trailing spaces preserved up to the cursor on the active line.
     #[must_use]
-    pub fn visible_lines(&self) -> Vec<String> {
+    #[cfg(test)]
+    fn visible_lines(&self) -> Vec<String> {
         self.surface.with_vt(GhosttyVt::visible_lines)
     }
-
-    /// Resizes the VT100 grid with full reflow and scrollback preservation.
-    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-        self.surface.resize(cols, rows)
-    }
-
     /// Feeds raw VT100/UTF-8 bytes from a PTY `socketpair` into the VT engine.
     pub fn feed_bytes(&mut self, data: &[u8]) {
         self.feed_bytes_with_mode(data, FeedMode::Live);
     }
-
-    /// Feeds historical scrollback bytes into the VT engine while discarding terminal query
-    /// replies (`DSR`/`DA1`/`DA2`/`Kitty`/`OSC 10-12`/`CSI 14-18 t`) and stale `OSC 52` clipboard
-    /// writes so session reattach never injects stale replies into live PTY stdin or overwrites clipboard.
-    pub fn feed_replay_bytes(&mut self, data: &[u8]) {
-        self.feed_bytes_with_mode(data, FeedMode::Replay);
-    }
-
     fn feed_bytes_with_mode(&mut self, data: &[u8], mode: FeedMode) {
         let mut events = Vec::new();
         self.surface.feed_bytes(data, mode, &mut events);
         self.apply_vt_events(events);
     }
-
     fn push_pty_reply(&mut self, bytes: &[u8]) {
         if self.pending_pty_writes.len().saturating_add(bytes.len()) <= MAX_PENDING_PTY_WRITES {
             self.pending_pty_writes.extend(bytes);
         }
     }
-
     fn apply_vt_events(&mut self, events: Vec<VtEvent>) {
         for event in events {
             match event {
@@ -1054,132 +717,17 @@ impl Vt100Screen {
             }
         }
     }
-}
-
-pub use crate::terminal_surface::TerminalRenderOptions;
-
-/// Interactive VT100 terminal pane backed by an `owod` `stream.open` `AF_UNIX` `socketpair`.
-#[derive(Debug)]
-pub struct PtyStreamTerminal {
-    session_id: String,
-    session_name: String,
-    screen: Vt100Screen,
-    transport: PtyTransport,
-    replay_decoder: ReplayFrameDecoder,
-    pool_handle: Option<PtyPoolHandle>,
-    last_seen_bg_gen: u64,
-    last_resize: Option<ResizeRequest>,
-    telemetry: TelemetryStripData,
-    cpu_cluster_pcts: Option<(u8, u8)>,
-    show_agent_gauges: bool,
-}
-
-impl PtyStreamTerminal {
-    /// Creates an infallible default `80x24` terminal pane for initial shell boot.
-    #[must_use]
-    pub fn default_80x24(session_id: impl Into<String>) -> Self {
-        let mut screen = Vt100Screen::default_80x24();
-        let session_id = session_id.into();
-        screen.feed_bytes(
-            format!(
-                "$ owo session attach {session_id}\r\n[OK] attached via stream.open socketpair (0% hub CPU)\r\n$ "
-            )
-            .as_bytes(),
-        );
-        Self {
-            session_name: session_id.clone(),
-            session_id,
-            screen,
-            transport: PtyTransport::new(),
-            replay_decoder: ReplayFrameDecoder::Live,
-            pool_handle: None,
-            last_seen_bg_gen: 0,
-            last_resize: None,
-            telemetry: TelemetryStripData::default(),
-            cpu_cluster_pcts: None,
-            show_agent_gauges: false,
-        }
-    }
-
-    pub fn new(session_id: impl Into<String>, cols: u16, rows: u16) -> Result<Self, TerminalError> {
-        let mut screen = Vt100Screen::new(cols, rows)?;
-        let session_id = session_id.into();
-        screen.feed_bytes(
-            format!(
-                "$ owo session attach {session_id}\r\n[OK] attached via stream.open socketpair (0% hub CPU)\r\n$ "
-            )
-            .as_bytes(),
-        );
-        Ok(Self {
-            session_name: session_id.clone(),
-            session_id,
-            screen,
-            transport: PtyTransport::new(),
-            replay_decoder: ReplayFrameDecoder::Live,
-            pool_handle: None,
-            last_seen_bg_gen: 0,
-            last_resize: None,
-            telemetry: TelemetryStripData::default(),
-            cpu_cluster_pcts: None,
-            show_agent_gauges: false,
-        })
-    }
-
-    /// Creates a completely blank `80x24` terminal pane for live mode (`OwO-Workshop/owo-core-v2#95`)
-    /// with zero seeded demo lines, streaming 100% real `owo-ptyd` bytes once attached.
-    #[must_use]
-    pub fn default_empty_80x24(session_id: impl Into<String>) -> Self {
-        let session_id = session_id.into();
-        Self {
-            session_name: session_id.clone(),
-            session_id,
-            screen: Vt100Screen::default_80x24(),
-            transport: PtyTransport::new(),
-            replay_decoder: ReplayFrameDecoder::Live,
-            pool_handle: None,
-            last_seen_bg_gen: 0,
-            last_resize: None,
-            telemetry: TelemetryStripData::default(),
-            cpu_cluster_pcts: None,
-            show_agent_gauges: false,
-        }
-    }
-
-    /// Creates a completely blank `cols x rows` terminal pane for live mode with zero seeded lines.
-    pub fn new_empty(
-        session_id: impl Into<String>,
-        cols: u16,
-        rows: u16,
-    ) -> Result<Self, TerminalError> {
-        let session_id = session_id.into();
-        Ok(Self {
-            session_name: session_id.clone(),
-            session_id,
-            screen: Vt100Screen::new(cols, rows)?,
-            transport: PtyTransport::new(),
-            replay_decoder: ReplayFrameDecoder::Live,
-            pool_handle: None,
-            last_seen_bg_gen: 0,
-            last_resize: None,
-            telemetry: TelemetryStripData::default(),
-            cpu_cluster_pcts: None,
-            show_agent_gauges: false,
-        })
-    }
-
     #[must_use]
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
-
-    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+    fn set_session_id(&mut self, session_id: impl Into<String>) {
         let next = session_id.into();
         if self.session_name == self.session_id {
             self.session_name.clone_from(&next);
         }
         self.session_id = next;
     }
-
     /// Display name of the active session.
     #[must_use]
     pub fn session_name(&self) -> &str {
@@ -1189,455 +737,150 @@ impl PtyStreamTerminal {
             &self.session_name
         }
     }
-
     /// Sets the active session display name.
     pub fn set_session_name(&mut self, name: impl Into<String>) {
         self.session_name = name.into();
     }
-
-    /// Attaches a `stream.open` `socketpair` `UnixStream` in non-blocking mode for raw VT100 I/O.
-    pub fn attach_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
-        self.attach_stream_with_decoder(stream, ReplayFrameDecoder::Live)
-    }
-
-    /// Attaches a `stream.open` `socketpair` `UnixStream` with an explicit [`ReplayFrameDecoder`]
-    /// (`pty-framed.<session_id>` `OWOR` v1 replay boundary or legacy raw stream).
-    pub fn attach_stream_with_decoder(
-        &mut self,
-        stream: UnixStream,
-        decoder: ReplayFrameDecoder,
-    ) -> Result<(), TerminalError> {
-        if let Some(handle) = self.pool_handle.take() {
-            handle.detach();
-        }
-        self.transport.attach(stream)?;
-        let palette = self.screen.surface().with_vt(GhosttyVt::palette);
-        let grid_rect = self.screen.surface().grid_content_rect();
-        let metrics = self.screen.surface().cell_metrics();
-        let mut fresh = Vt100Screen::new(self.screen.cols(), self.screen.rows())?;
-        fresh.surface_mut().with_vt_mut(|vt| vt.set_palette(palette));
-        fresh.surface_mut().set_grid_content_rect(grid_rect);
-        fresh.surface_mut().set_cell_metrics(metrics);
-        self.screen = fresh;
-        self.replay_decoder = decoder;
-        self.last_seen_bg_gen = 0;
-        Ok(())
-    }
-
-    /// Attaches `stream` + `decoder` directly to a [`PtyWorkerPool`] P-core shard (`#463`).
-    ///
-    /// Any `initial_bytes` are decoded synchronously into the fresh VT slot before the shard
-    /// registers `stream`, guaranteeing strict byte ordering and fail-closed `OWOR` validation.
-    pub fn attach_stream_pooled(
-        &mut self,
-        pool: &Arc<PtyWorkerPool>,
-        stream: UnixStream,
-        decoder: ReplayFrameDecoder,
-        initial_bytes: &[u8],
-        is_active: bool,
-    ) -> Result<(), TerminalError> {
-        self.attach_stream_pooled_with_initial(
-            pool,
-            stream,
-            decoder,
-            initial_bytes,
-            false,
-            is_active,
-        )
-    }
-
-    /// Attaches `stream` + `decoder` to a [`PtyWorkerPool`] shard, feeding `initial_bytes`
-    /// either through `decoder` (`initial_is_raw_replay == false`) or directly in
-    /// `FeedMode::Replay` (`initial_is_raw_replay == true`) atomically before shard registration.
-    pub fn attach_stream_pooled_with_initial(
-        &mut self,
-        pool: &Arc<PtyWorkerPool>,
-        stream: UnixStream,
-        decoder: ReplayFrameDecoder,
-        initial_bytes: &[u8],
-        initial_is_raw_replay: bool,
-        is_active: bool,
-    ) -> Result<(), TerminalError> {
-        if let Some(handle) = self.pool_handle.take() {
-            handle.detach();
-        }
-        self.transport.detach();
-        let palette = self.screen.surface().with_vt(GhosttyVt::palette);
-        let grid_rect = self.screen.surface().grid_content_rect();
-        let metrics = self.screen.surface().cell_metrics();
-        let mut fresh = Vt100Screen::new(self.screen.cols(), self.screen.rows())?;
-        fresh.surface_mut().with_vt_mut(|vt| vt.set_palette(palette));
-        fresh.surface_mut().set_grid_content_rect(grid_rect);
-        fresh.surface_mut().set_cell_metrics(metrics);
-        let slot = Arc::clone(fresh.slot());
-        let handle = pool.attach_session_with_initial(
-            &self.session_id,
-            slot,
-            stream,
-            decoder,
-            initial_bytes,
-            initial_is_raw_replay,
-            is_active,
-        )?;
-        fresh.sync_from_slot();
-        self.transport.set_link_state(SessionLinkState::Connected);
-        self.screen = fresh;
-        self.pool_handle = Some(handle);
-        self.replay_decoder = ReplayFrameDecoder::Live;
-        self.last_seen_bg_gen = 0;
-        Ok(())
-    }
-
     /// Updates whether this terminal's [`SessionSlot`] is currently the visible active tab.
     pub fn set_pool_active(&mut self, active: bool) {
-        self.screen.slot().set_active(active);
+        self.slot().set_active(active);
     }
-
     /// Returns `true` when this terminal's PTY stream is owned by a [`PtyWorkerPool`] shard.
     #[must_use]
     pub const fn is_pooled(&self) -> bool {
         self.pool_handle.is_some()
     }
-
     pub fn detach_stream(&mut self) {
         if let Some(handle) = self.pool_handle.take() {
             handle.detach();
         }
         self.transport.detach();
         self.replay_decoder = ReplayFrameDecoder::Live;
-        self.screen.clear_selection();
+        self.clear_selection();
     }
-
-    /// Borrows the Seam 2 [`OwOMetalSurface`] owning viewport interaction state.
-    #[must_use]
-    pub const fn surface(&self) -> &OwOMetalSurface {
-        self.screen.surface()
-    }
-
-    /// Mutably borrows the Seam 2 [`OwOMetalSurface`].
-    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface {
-        self.screen.surface_mut()
-    }
-
     /// Returns the exact `grid_content_rect` for `pane` given current offline-banner visibility.
     #[must_use]
     pub fn grid_content_rect(&self, pane: Rect) -> Rect {
         let pane = sanitize_pane(pane);
         terminal_viewport_layout(pane, self.is_offline_banner_visible()).grid_content_rect
     }
-
-    /// Returns the exact logical cursor rectangle inside `pane` for IME candidate positioning.
-    #[must_use]
-    pub fn cursor_viewport_rect(&self, pane: Rect) -> Option<Rect> {
-        self.screen
-            .surface()
-            .cursor_viewport_rect_in_rect(self.grid_content_rect(pane))
-    }
-
     /// Feeds raw bytes from a `pty-framed.<session_id>` stream through the active `OWOR` decoder,
     /// routing the exact replay prefix into `FeedMode::Replay` and trailing live bytes into `FeedMode::Live`.
     pub fn feed_framed_bytes(&mut self, data: &[u8]) -> Result<(), TerminalError> {
-        let screen = &mut self.screen;
-        self.replay_decoder.feed(data, &mut |mode, chunk| match mode {
-            FeedMode::Replay => screen.feed_replay_bytes(chunk),
-            FeedMode::Live => screen.feed_bytes(chunk),
-        })
+        let mut decoder = std::mem::replace(&mut self.replay_decoder, ReplayFrameDecoder::Live);
+        let mut chunks: Vec<(FeedMode, Vec<u8>)> = Vec::new();
+        let result = decoder.feed(data, &mut |mode, chunk| {
+            chunks.push((mode, chunk.to_vec()));
+        });
+        self.replay_decoder = decoder;
+        result?;
+        for (mode, chunk) in chunks {
+            match mode {
+                FeedMode::Replay => self.feed_replay_bytes(&chunk),
+                FeedMode::Live => self.feed_bytes(&chunk),
+            }
+        }
+        Ok(())
     }
-
     /// Updates the RGB palette used by OSC 10/11/12/4 terminal color queries.
-    pub fn set_theme_colors(&mut self, theme: &ResolvedTheme) {
-        self.screen.set_theme_colors(theme);
+    fn set_theme_colors(&mut self, theme: &ResolvedTheme) {
+        let palette = vt_palette_from_theme(theme);
+        self.surface.with_vt_mut(|vt| vt.set_palette(palette));
     }
-
-    /// Drains the latest OSC 52 clipboard payload emitted by the terminal application, if any.
-    pub fn take_pending_clipboard_store(&mut self) -> Option<String> {
-        self.screen.take_pending_clipboard_store()
-    }
-
-    /// Drains the latest OSC 7 `(path, host)` working-directory change emitted by the terminal, if any.
-    pub fn take_pending_cwd_change(&mut self) -> Option<(String, String)> {
-        self.screen.take_pending_cwd_change()
-    }
-
-    /// Returns `true` (and clears the flag) when an OSC 0/2, 7501, or 133 signal updated
-    /// dynamic title/command metadata on this terminal pane.
-    pub fn take_pending_title_signal_dirty(&mut self) -> bool {
-        self.screen.take_pending_title_signal_dirty()
-    }
-
-    /// Active `OSC 7501` / `OSC 21337` program status title when non-Clear and non-empty.
-    #[must_use]
-    pub fn active_program_title(&self) -> Option<&str> {
-        self.screen.active_program_title()
-    }
-
-    /// Current terminal window title set via `OSC 0` / `OSC 2`, if any.
-    #[must_use]
-    pub fn title(&self) -> Option<&str> {
-        self.screen.title()
-    }
-
-    /// Latest active command string reported via `OSC 133;B/C`, if any.
-    #[must_use]
-    pub fn active_command(&self) -> Option<&str> {
-        self.screen.active_command()
-    }
-
-    /// Derives a sanitized dynamic activity title from OSC 7501 / OSC 0-2 / OSC 133 signals.
-    #[must_use]
-    pub fn inferred_activity_title(&self) -> Option<String> {
-        self.screen.inferred_activity_title()
-    }
-
     /// Feeds historical scrollback bytes during attach/reattach without emitting terminal query
     /// replies into the live PTY or overwriting the clipboard via stale `OSC 52`.
     pub fn feed_replay_bytes(&mut self, data: &[u8]) {
-        self.screen.feed_replay_bytes(data);
+        self.feed_bytes_with_mode(data, FeedMode::Replay);
     }
-
-    /// Clears visible grid contents, saved scrollback history, and selection on the primary
-    /// screen, resetting DECSTBM and cursor to `(0, 0)`. No-op while alternate screen is active.
-    pub fn clear_scrollback(&mut self) {
-        self.screen.clear_scrollback();
-    }
-
-    /// Returns `true` when alternate-screen wheel-to-cursor translation (`?1007h`) is active.
-    #[must_use]
-    pub fn alternate_scroll_enabled(&self) -> bool {
-        self.screen.alternate_scroll_enabled()
-    }
-
     /// Number of queued outbound bytes waiting for socket writability (e.g. during large pastes).
     #[must_use]
     pub fn pending_outbound_len(&self) -> usize {
         if self.pool_handle.is_some() {
-            self.screen.slot().pending_outbound_len()
+            self.slot().pending_outbound_len()
         } else {
             self.transport.pending_outbound_len()
         }
     }
-
     #[must_use]
     pub fn is_attached(&self) -> bool {
         if self.pool_handle.is_some() {
-            self.screen.slot().is_attached()
+            self.slot().is_attached()
         } else {
             self.transport.is_attached()
         }
     }
-
     /// Returns the raw Unix file descriptor of the attached PTY `socketpair`, if any.
     #[must_use]
     pub fn attached_fd(&self) -> Option<i32> {
         if self.pool_handle.is_some() {
-            self.screen.slot().attached_fd()
+            self.slot().attached_fd()
         } else {
             self.transport.attached_fd()
         }
     }
-
     #[must_use]
     pub fn link_state(&self) -> SessionLinkState {
         if self.pool_handle.is_some() {
-            self.screen.slot().link_state()
+            self.slot().link_state()
         } else {
             self.transport.link_state()
         }
     }
-
     pub fn set_link_state(&mut self, state: SessionLinkState) {
         self.transport.set_link_state(state);
-        self.screen.slot().set_link_state(state);
+        self.slot().set_link_state(state);
     }
-
-    #[must_use]
-    pub const fn screen(&self) -> &Vt100Screen {
-        &self.screen
-    }
-
-    pub fn screen_mut(&mut self) -> &mut Vt100Screen {
-        &mut self.screen
-    }
-
-    /// Returns the latest structured Rex `OSC 7501` / `OSC 21337` program status report, if active.
-    #[must_use]
-    pub fn last_program_status(&self) -> Option<&ProgramStatus> {
-        self.screen.last_program_status()
-    }
-
-    /// Returns the latest `OSC 9;4` terminal progress report, if active.
-    #[must_use]
-    pub fn last_progress(&self) -> Option<ProgressReport> {
-        self.screen.last_progress()
-    }
-
-    /// Returns the latest validated `OSC 7577` session resume metadata, if active.
-    #[must_use]
-    pub fn last_session_resume(&self) -> Option<&SessionResume> {
-        self.screen.last_session_resume()
-    }
-
-    #[must_use]
-    pub fn last_resize(&self) -> Option<&ResizeRequest> {
-        self.last_resize.as_ref()
-    }
-
     #[must_use]
     pub const fn telemetry(&self) -> &TelemetryStripData {
         &self.telemetry
     }
-
     /// Sets explicit Apple Silicon `(p_core_pct, e_core_pct)` cluster percentages for the
     /// telemetry strip `CPU` gauge (overrides live sampler cache for deterministic tests).
     pub fn set_cpu_cluster_pcts(&mut self, pcts: Option<(u8, u8)>) {
         self.cpu_cluster_pcts = pcts;
     }
-
     /// Updates bottom `#v16Telemetry` values (`None` for `CTX`/`5H`/`7D` silently omits the bar
     /// unless `show_agent_gauges` is enabled).
     pub fn set_telemetry(&mut self, snapshot: TelemetryStripData) {
         self.telemetry = snapshot;
     }
-
-    /// Whether the telemetry strip displays all 6 agent gauges (`CTX`/`5H`/`7D`/`CPU`/`RAM`/`SSD`).
-    #[must_use]
-    pub const fn show_agent_gauges(&self) -> bool {
-        self.show_agent_gauges
-    }
-
     /// Enables or disables 6-gauge agent telemetry mode (plain shell sessions keep 3 gauges).
     pub fn set_show_agent_gauges(&mut self, show: bool) {
         self.show_agent_gauges = show;
     }
-
-    #[must_use]
-    pub fn scroll_offset(&self) -> usize {
-        self.screen.scroll_offset()
-    }
-
-    pub fn scroll_lines(&mut self, delta: isize) {
-        self.screen.scroll_lines(delta);
-    }
-
-    pub fn scroll_to_bottom(&mut self) {
-        self.screen.scroll_to_bottom();
-    }
-
-    #[must_use]
-    pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
-        self.screen.visible_viewport_rows()
-    }
-
-    /// Returns `true` when DEC bracketed paste mode (`?2004h`) is enabled on this PTY.
-    #[must_use]
-    pub fn bracketed_paste(&self) -> bool {
-        self.screen.bracketed_paste()
-    }
-
     /// Writes clipboard/pasted text to the attached PTY, framing with `\x1b[200~...\x1b[201~`
     /// (with embedded markers stripped) when bracketed paste mode (`?2004h`) is enabled.
     pub fn send_paste(&mut self, text: &str) -> Result<usize, TerminalError> {
         if text.is_empty() {
             return Ok(0);
         }
-        let payload = format_pty_paste(text, self.screen.bracketed_paste());
+        let payload = format_pty_paste(text, self.bracketed_paste());
         self.send_input(&payload)
     }
-
-    #[must_use]
-    pub fn selection(&self) -> Option<TerminalSelection> {
-        self.screen.selection()
-    }
-
-    pub fn set_selection(&mut self, selection: TerminalSelection) {
-        self.screen.set_selection(selection);
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.screen.clear_selection();
-    }
-
-    #[must_use]
-    pub fn selected_text(&self) -> Option<String> {
-        self.screen.selected_text()
-    }
-
-    /// Maps a logical viewport point inside `pane` to 0-based visible `(row, col)` grid coordinates
-    /// using the exact cell geometry of [`OwOMetalSurface`].
-    #[must_use]
-    pub fn viewport_point_to_grid_cell(&self, pane: Rect, pt: (f64, f64)) -> Option<(u16, u16)> {
-        self.screen
-            .surface()
-            .point_to_grid_cell_in_rect(self.grid_content_rect(pane), pt)
-    }
-
-    /// Maps a logical viewport point inside `pane` to `(abs_row, col)` using the exact
-    /// grid geometry of [`append_vt100_grid`].
-    #[must_use]
-    pub fn viewport_point_to_cell(&self, pane: Rect, pt: (f64, f64)) -> Option<(usize, u16)> {
-        let (vis_row, col) = self.viewport_point_to_grid_cell(pane, pt)?;
-        let abs_row = self.screen.visible_row_to_abs(usize::from(vis_row))?;
-        Some((abs_row, col))
-    }
-
-    /// Encodes a pointer or scroll event over `pane` into VT100 mouse bytes when mouse reporting is active.
-    #[must_use]
-    pub fn encode_viewport_mouse(
-        &self,
-        pane: Rect,
-        pt: (f64, f64),
-        button: TerminalMouseButton,
-        action: TerminalMouseAction,
-    ) -> Option<Vec<u8>> {
-        self.encode_viewport_mouse_with_mods(
-            pane,
-            pt,
-            button,
-            action,
-            TerminalModifiers::default(),
-        )
-    }
-
-    /// Encodes a pointer, drag, hover, or scroll event with modifier bits (`Shift`/`Alt`/`Ctrl`).
-    #[must_use]
-    pub fn encode_viewport_mouse_with_mods(
-        &self,
-        pane: Rect,
-        pt: (f64, f64),
-        button: TerminalMouseButton,
-        action: TerminalMouseAction,
-        mods: TerminalModifiers,
-    ) -> Option<Vec<u8>> {
-        if !self.screen.mouse_reporting_enabled() {
-            return None;
-        }
-        let (vis_row, col) = self.viewport_point_to_grid_cell(pane, pt)?;
-        self.screen
-            .encode_mouse_event_with_mods(button, action, mods, col, vis_row)
-    }
-
     fn enqueue_screen_pty_replies(&mut self) {
-        if self.screen.has_pending_pty_writes() {
-            let replies = self.screen.take_pending_pty_writes();
+        if self.has_pending_pty_writes() {
+            let replies = self.take_pending_pty_writes();
             self.transport.enqueue_outbound(&replies);
         }
     }
-
     /// Drains as many queued outbound bytes as the non-blocking PTY socket accepts without
     /// ever dropping unwritten bytes on `WouldBlock`.
     pub fn flush_outbound(&mut self) -> Result<usize, TerminalError> {
         self.transport.flush_outbound()
     }
-
     /// Enqueues interactive user keystrokes or pastes into the non-truncating outbound PTY queue
     /// and flushes immediately while preserving any `WouldBlock` remainder for subsequent polls.
     pub fn send_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
-        if let Some(ref handle) = self.pool_handle {
-            if self.screen.has_pending_pty_writes() {
-                let replies = self.screen.take_pending_pty_writes();
-                let _ = handle.send_outbound(&replies)?;
+        if self.pool_handle.is_some() {
+            if self.has_pending_pty_writes() {
+                let replies = self.take_pending_pty_writes();
+                if let Some(handle) = self.pool_handle.as_ref() {
+                    let _ = handle.send_outbound(&replies)?;
+                }
             }
-            return handle.send_outbound(bytes);
+            if let Some(handle) = self.pool_handle.as_ref() {
+                return handle.send_outbound(bytes);
+            }
         }
         if !self.transport.is_attached() {
             return Err(TerminalError::NotAttached);
@@ -1645,16 +888,15 @@ impl PtyStreamTerminal {
         self.enqueue_screen_pty_replies();
         self.transport.send(bytes)
     }
-
     /// Syncs output & events produced asynchronously by a [`PtyWorkerPool`] shard without doing
     /// any socket reads or VT parsing on Thread 1.
     ///
     /// Returns `(active_bytes, bg_bytes, status_changed)`.
     pub fn sync_pooled_output(&mut self) -> Result<(usize, usize, bool), TerminalError> {
-        let Some(ref handle) = self.pool_handle else {
+        if self.pool_handle.is_none() {
             return Ok((0, 0, false));
-        };
-        let slot = Arc::clone(self.screen.slot());
+        }
+        let slot = Arc::clone(self.slot());
         let active_bytes = slot.take_active_bytes();
         let bg_bytes = slot.take_bg_bytes();
         let active_dirty = slot.take_active_dirty();
@@ -1672,16 +914,19 @@ impl PtyStreamTerminal {
             || slot.has_pending_events();
         if needs_sync {
             self.last_seen_bg_gen = bg_gen;
-            self.screen.sync_from_slot();
+            self.sync_from_slot();
         }
 
-        if still_attached && self.screen.has_pending_pty_writes() {
-            let replies = self.screen.take_pending_pty_writes();
-            let _ = handle.send_outbound(&replies);
+        if still_attached && self.has_pending_pty_writes() {
+            let replies = self.take_pending_pty_writes();
+            if let Some(handle) = self.pool_handle.as_ref() {
+                let _ = handle.send_outbound(&replies);
+            }
         }
 
         if !still_attached {
-            self.transport.set_link_state(SessionLinkState::Disconnected);
+            self.transport
+                .set_link_state(SessionLinkState::Disconnected);
             self.pool_handle = None;
         }
 
@@ -1690,7 +935,6 @@ impl PtyStreamTerminal {
         }
         Ok((active_bytes, bg_bytes, status_changed || !still_attached))
     }
-
     /// Drains all currently readable bytes from the non-blocking `socketpair` into one coalesced
     /// buffer before feeding the VT engine once (eliminating per-chunk rebuild amplification),
     /// flushes expired `?2026` synchronized updates, and writes back queued outbound bytes and
@@ -1701,7 +945,7 @@ impl PtyStreamTerminal {
             return Ok(active.saturating_add(bg));
         }
         if !self.transport.is_attached() {
-            let flushed_sync = self.screen.flush_expired_sync_update();
+            let flushed_sync = self.flush_expired_sync_update();
             return Ok(usize::from(flushed_sync));
         }
 
@@ -1720,7 +964,7 @@ impl PtyStreamTerminal {
                 decode_err = Some(err);
             }
         }
-        let flushed_sync = self.screen.flush_expired_sync_update();
+        let flushed_sync = self.flush_expired_sync_update();
 
         if let Some(err) = decode_err {
             return Err(err);
@@ -1734,26 +978,18 @@ impl PtyStreamTerminal {
         }
         Ok(total.max(usize::from(flushed_sync)))
     }
-
     /// Returns the active font-measured cell metrics for this terminal surface.
     #[must_use]
-    pub const fn cell_metrics(&self) -> TerminalCellMetrics {
-        self.screen.surface().cell_metrics()
+    const fn cell_metrics(&self) -> TerminalCellMetrics {
+        self.surface().cell_metrics()
     }
-
     /// Updates font-measured cell metrics for hit-testing, cursor geometry, and rendering.
-    pub fn set_cell_metrics(&mut self, metrics: TerminalCellMetrics) {
-        self.screen.surface_mut().set_cell_metrics(metrics);
+    fn set_cell_metrics(&mut self, metrics: TerminalCellMetrics) {
+        self.surface_mut().set_cell_metrics(metrics);
     }
-
-    /// Advances playing Kitty Graphics animations to `now_ms`, returning next frame timestamp in ms.
-    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
-        self.screen.surface_mut().tick_kitty_animations(now_ms)
-    }
-
     /// Resizes the VT100 screen grid and records a [`ResizeRequest`] (including pixel dims) for `owo-ptyd`.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<ResizeRequest, TerminalError> {
-        self.screen.resize(cols, rows)?;
+        self.surface.resize(cols, rows)?;
         let (xpixel, ypixel) = terminal_pixel_dims_with_metrics(cols, rows, self.cell_metrics());
         let req = ResizeRequest {
             session_id: self.session_id.clone(),
@@ -1765,85 +1001,27 @@ impl PtyStreamTerminal {
         self.last_resize = Some(req.clone());
         Ok(req)
     }
-
-    /// Builds canonical center column quads by delegating to [`Self::append_terminal_scene`],
-    /// preserving backwards compatibility with zero layout drift.
-    #[must_use]
-    pub fn build_quads(
-        &self,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        theme: &ResolvedTheme,
-        monitor_open: bool,
-    ) -> Vec<SceneQuad> {
-        let mut scene = RenderScene::new(
-            (x + w).max(1.0).ceil() as u32,
-            (y + h).max(1.0).ceil() as u32,
-            1.0,
-            theme.tokens.bg,
-            &theme.skin,
-            theme.chrome_style,
-        );
-        let mut hits = Vec::new();
-        self.append_terminal_scene(x, y, w, h, theme, &mut scene, &mut hits);
-        if monitor_open {
-            for quad in &mut scene.quads {
-                if quad.id == "telemetry_bar" {
-                    quad.color = theme.tokens.panel_2;
-                    quad.border_color = Some(theme.tokens.accent);
-                }
-            }
-        }
-        scene.quads
-    }
-
-    /// Appends the full Variant `#16` Center Terminal and `#v16Telemetry`
-    /// Strip scene: flush `.v16-main.v16-frame`, `8px` backdrop-visible gap, and flush `30px`
-    /// `.v16-telemetry.v16-frame` with 6 agent gauges or 3 shell gauges.
-    // Pre-existing 8-parameter public signature locked for shell.rs compatibility.
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_terminal_scene(
-        &self,
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
-        theme: &ResolvedTheme,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        self.append_terminal_scene_with_focus(
-            Rect::new(x, y, width, height),
-            theme,
-            true,
-            scene,
-            hit_rects,
-        );
-    }
-
     /// Returns `true` when the offline/reconnecting link banner is shown above the VT100 grid.
     #[must_use]
-    pub fn is_offline_banner_visible(&self) -> bool {
+    fn is_offline_banner_visible(&self) -> bool {
         self.telemetry.link_offline || self.link_state() != SessionLinkState::Connected
     }
-
     /// Computes the exact VT100 `(cols, rows)` fitting `pane_rect` for this terminal's
     /// current offline banner visibility and active cell metrics.
     #[must_use]
-    pub fn grid_for_pane(&self, pane_rect: Rect) -> (u16, u16) {
+    #[cfg(test)]
+    fn grid_for_pane(&self, pane_rect: Rect) -> (u16, u16) {
         terminal_grid_for_pane_with_metrics(
             pane_rect,
             self.is_offline_banner_visible(),
             self.cell_metrics(),
         )
     }
-
     /// Appends the center terminal scene with explicit viewport focus state so callers can
     /// render a solid cursor + subtle active viewport border when driving the PTY directly,
     /// or a hollow outline cursor when sidebars or overlays hold keyboard focus.
-    pub fn append_terminal_scene_with_focus(
+    #[cfg(test)]
+    fn append_terminal_scene_with_focus(
         &self,
         pane_rect: Rect,
         theme: &ResolvedTheme,
@@ -1860,9 +1038,9 @@ impl PtyStreamTerminal {
             hit_rects,
         );
     }
-
     /// Appends the center terminal scene with explicit viewport focus and deterministic cursor blink phase.
-    pub fn append_terminal_scene_with_focus_and_blink(
+    #[cfg(test)]
+    fn append_terminal_scene_with_focus_and_blink(
         &self,
         pane_rect: Rect,
         theme: &ResolvedTheme,
@@ -1883,7 +1061,6 @@ impl PtyStreamTerminal {
             hit_rects,
         );
     }
-
     /// Appends the center terminal scene using explicit focus, blink, and empty-status options.
     pub fn append_terminal_scene_with_options(
         &self,
@@ -1902,19 +1079,12 @@ impl PtyStreamTerminal {
             scene,
             hit_rects,
             |grid_rect, scene, hit_rects| {
-                self.screen
-                    .surface()
-                    .append_surface_scene_in_rect_with_options(
-                        grid_rect,
-                        opts,
-                        theme,
-                        scene,
-                        hit_rects,
-                    );
+                self.surface().append_surface_scene_in_rect_with_options(
+                    grid_rect, opts, theme, scene, hit_rects,
+                );
             },
         );
     }
-
     /// Appends the center terminal scene using `take_damage()` + per-row [`CachedRowDrawList`]
     /// caching (`#463`), rebuilding only dirty + old/new cursor rows on `VtDamage::Partial`.
     pub fn append_terminal_scene_with_options_cached(
@@ -1934,14 +1104,9 @@ impl PtyStreamTerminal {
             scene,
             hit_rects,
             |grid_rect, scene, hit_rects| {
-                self.screen
-                    .surface_mut()
+                self.surface_mut()
                     .append_surface_scene_in_rect_with_options_cached(
-                        grid_rect,
-                        opts,
-                        theme,
-                        scene,
-                        hit_rects,
+                        grid_rect, opts, theme, scene, hit_rects,
                     );
             },
         );
@@ -1961,16 +1126,15 @@ struct TerminalPaneChromeState {
 }
 
 impl TerminalPaneChromeState {
-    fn from_terminal(term: &PtyStreamTerminal) -> Self {
-        let (in_alt_screen, scrollback_len, visible_rows, scroll_offset) =
-            term.screen.with_vt(|vt| {
-                (
-                    vt.modes().contains(TermModes::ALT_SCREEN),
-                    vt.scrollback_len(),
-                    usize::from(vt.rows()),
-                    vt.scroll_offset(),
-                )
-            });
+    fn from_terminal(term: &TerminalSession) -> Self {
+        let (in_alt_screen, scrollback_len, visible_rows, scroll_offset) = term.with_vt(|vt| {
+            (
+                vt.modes().contains(TermModes::ALT_SCREEN),
+                vt.scrollback_len(),
+                usize::from(vt.rows()),
+                vt.scroll_offset(),
+            )
+        });
         Self {
             show_offline: term.is_offline_banner_visible(),
             link_state: term.link_state(),
@@ -2169,7 +1333,7 @@ fn terminal_viewport_layout(pane: Rect, show_offline: bool) -> TerminalViewportL
 /// at the supplied [`TerminalCellMetrics`], accounting for the telemetry strip, frame inset,
 /// offline banner, and terminal grid padding.
 #[must_use]
-pub fn terminal_grid_for_pane_with_metrics(
+pub(crate) fn terminal_grid_for_pane_with_metrics(
     pane: Rect,
     show_offline: bool,
     metrics: TerminalCellMetrics,
@@ -2203,7 +1367,8 @@ pub fn terminal_grid_for_pane_with_metrics(
 /// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
 /// at default `13pt` `0xProto` metrics.
 #[must_use]
-pub fn terminal_grid_for_pane(pane: Rect, show_offline: bool) -> (u16, u16) {
+#[cfg(test)]
+fn terminal_grid_for_pane(pane: Rect, show_offline: bool) -> (u16, u16) {
     terminal_grid_for_pane_with_metrics(pane, show_offline, TerminalCellMetrics::default())
 }
 
@@ -2330,7 +1495,7 @@ enum TelemetryGaugeItem {
 /// Formats the `#v16Telemetry` CPU gauge value text (`P:X% E:Y%` on Apple Silicon clusters,
 /// falling back to `{overall}%` when cluster breakdown is unavailable).
 #[must_use]
-pub fn format_cpu_cluster_value(overall_pct: u8, cluster_pcts: Option<(u8, u8)>) -> String {
+fn format_cpu_cluster_value(overall_pct: u8, cluster_pcts: Option<(u8, u8)>) -> String {
     match cluster_pcts {
         Some((p, e)) => format!("P:{}% E:{}%", p.min(100), e.min(100)),
         None => format!("{}%", overall_pct.min(100)),
@@ -2600,19 +1765,289 @@ fn telemetry_gauge_color(pct: u8, base_tone: TelemetryTone, theme: &ResolvedThem
     }
 }
 
-pub(crate) fn contrast_on(bg: ColorRgba) -> ColorRgba {
-    let luma = 0.299 * f64::from(bg.r) + 0.587 * f64::from(bg.g) + 0.114 * f64::from(bg.b);
-    if luma > 140.0 {
-        ColorRgba::rgb(0x10, 0x14, 0x1c)
-    } else {
-        ColorRgba::rgb(0xff, 0xff, 0xff)
+/// Owns every live and parked terminal session for one mux shell.
+pub struct TerminalWorkspace {
+    sessions: std::collections::HashMap<String, TerminalSession>,
+    active_session_id: String,
+    missing_active_fallback: TerminalSession,
+    cell_metrics: crate::raster::TerminalCellMetrics,
+    theme_palette: Option<crate::palette::ResolvedTheme>,
+    host_telemetry: TelemetryStripData,
+    dims: (u16, u16),
+    live_workspace: bool,
+    clock: crate::clock::MuxClock,
+    pty_pool: Option<std::sync::Arc<crate::pty_pool::PtyWorkerPool>>,
+}
+
+impl TerminalWorkspace {
+    /// Creates a workspace with one blank or demo session as the active tab.
+    #[must_use]
+    pub fn new(active_session_id: impl Into<String>, live_workspace: bool) -> Self {
+        let active_session_id = active_session_id.into();
+        let mut session = if live_workspace {
+            TerminalSession::default_empty_80x24(active_session_id.clone())
+        } else {
+            TerminalSession::default_80x24(active_session_id.clone())
+        };
+        let mut sessions = std::collections::HashMap::new();
+        session.set_pool_active(true);
+        sessions.insert(active_session_id.clone(), session);
+        Self {
+            sessions,
+            active_session_id,
+            missing_active_fallback: TerminalSession::default_empty_80x24(""),
+            cell_metrics: crate::raster::TerminalCellMetrics::default(),
+            theme_palette: None,
+            host_telemetry: TelemetryStripData::default(),
+            dims: (80, 24),
+            live_workspace,
+            clock: crate::clock::MuxClock::uptime(),
+            pty_pool: None,
+        }
+    }
+
+    #[must_use]
+    pub fn active_session_id(&self) -> &str {
+        &self.active_session_id
+    }
+
+    fn restore_active_session(&mut self) {
+        if self.sessions.contains_key(&self.active_session_id) {
+            return;
+        }
+        let id = self.active_session_id.clone();
+        let mut fresh = self.fresh_session(&id);
+        self.apply_shared_defaults(&mut fresh);
+        self.sessions.insert(id, fresh);
+    }
+
+    #[must_use]
+    pub fn active_session(&self) -> &TerminalSession {
+        match self.sessions.get(&self.active_session_id) {
+            Some(session) => session,
+            None => &self.missing_active_fallback,
+        }
+    }
+
+    pub fn active_session_mut(&mut self) -> &mut TerminalSession {
+        self.restore_active_session();
+        let id = self.active_session_id.clone();
+        if self.sessions.contains_key(&id) {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                return session;
+            }
+        }
+        &mut self.missing_active_fallback
+    }
+
+    #[must_use]
+    pub fn session(&self, session_id: &str) -> Option<&TerminalSession> {
+        self.sessions.get(session_id)
+    }
+
+    pub fn session_mut(&mut self, session_id: &str) -> Option<&mut TerminalSession> {
+        self.sessions.get_mut(session_id)
+    }
+
+    pub fn insert_session(&mut self, session: TerminalSession) {
+        self.insert_session_owned(session);
+    }
+
+    fn apply_shared_defaults(&mut self, session: &mut TerminalSession) {
+        session.set_cell_metrics(self.cell_metrics);
+        if let Some(theme) = self.theme_palette.as_ref() {
+            session.set_theme_colors(theme);
+        }
+        session.set_telemetry(self.host_telemetry);
+        session.with_vt_mut(|vt| vt.set_clock(self.clock.clone()));
+    }
+
+    fn insert_session_owned(&mut self, mut session: TerminalSession) {
+        self.apply_shared_defaults(&mut session);
+        let id = session.session_id().to_owned();
+        session.set_pool_active(id == self.active_session_id);
+        if let Some(prev) = self.sessions.insert(id, session) {
+            let mut prev = prev;
+            prev.detach_stream();
+        }
+    }
+
+    fn fresh_session(&self, session_id: &str) -> TerminalSession {
+        let created = if self.live_workspace {
+            TerminalSession::new_empty(session_id, self.dims.0, self.dims.1)
+        } else {
+            TerminalSession::new(session_id, self.dims.0, self.dims.1)
+        };
+        match created {
+            Ok(session) => session,
+            Err(_) => {
+                if self.live_workspace {
+                    TerminalSession::default_empty_80x24(session_id)
+                } else {
+                    TerminalSession::default_80x24(session_id)
+                }
+            }
+        }
+    }
+
+    /// Selects `session_id` as the sole pool-active session, creating it when missing.
+    pub fn select_active(&mut self, session_id: &str) -> &mut TerminalSession {
+        if let Some(prev) = self.sessions.get_mut(&self.active_session_id) {
+            prev.set_pool_active(false);
+        }
+        if !self.sessions.contains_key(session_id) {
+            let mut fresh = self.fresh_session(session_id);
+            self.apply_shared_defaults(&mut fresh);
+            self.sessions.insert(session_id.to_owned(), fresh);
+        }
+        self.active_session_id = session_id.to_owned();
+        if let Some(active) = self.sessions.get_mut(session_id) {
+            active.set_pool_active(true);
+            let _ = active.sync_pooled_output();
+        }
+        self.enforce_pool_active_exclusivity();
+        self.active_session_mut()
+    }
+
+    pub fn ensure_session(&mut self, session_id: &str) -> &mut TerminalSession {
+        if !self.sessions.contains_key(session_id) {
+            let mut fresh = self.fresh_session(session_id);
+            self.apply_shared_defaults(&mut fresh);
+            fresh.set_pool_active(session_id == self.active_session_id);
+            self.sessions.insert(session_id.to_owned(), fresh);
+        }
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            return session;
+        }
+        &mut self.missing_active_fallback
+    }
+
+    fn enforce_pool_active_exclusivity(&mut self) {
+        let active = self.active_session_id.clone();
+        for (id, session) in self.sessions.iter_mut() {
+            session.set_pool_active(id == &active);
+        }
+    }
+
+    pub fn set_theme_colors(&mut self, theme: &crate::palette::ResolvedTheme) {
+        self.theme_palette = Some(theme.clone());
+        for session in self.sessions.values_mut() {
+            session.set_theme_colors(theme);
+        }
+    }
+
+    pub fn set_cell_metrics(&mut self, metrics: crate::raster::TerminalCellMetrics) {
+        self.cell_metrics = metrics;
+        for session in self.sessions.values_mut() {
+            session.set_cell_metrics(metrics);
+        }
+    }
+
+    pub fn set_host_telemetry(&mut self, telemetry: TelemetryStripData) {
+        self.host_telemetry = telemetry;
+        for session in self.sessions.values_mut() {
+            let mut next = *session.telemetry();
+            next.cpu_pct = telemetry.cpu_pct;
+            next.ram_pct = telemetry.ram_pct;
+            next.ssd_pct = telemetry.ssd_pct;
+            session.set_telemetry(next);
+        }
+    }
+
+    pub fn resize_all(&mut self, cols: u16, rows: u16) {
+        self.dims = (cols, rows);
+        for session in self.sessions.values_mut() {
+            let _ = session.resize(cols, rows);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_clock(&mut self, clock: crate::clock::MuxClock) {
+        self.clock = clock.clone();
+        for session in self.sessions.values_mut() {
+            session.with_vt_mut(|vt| vt.set_clock(clock.clone()));
+        }
+    }
+
+    pub fn rekey_session(&mut self, old_id: &str, new_id: &str) -> bool {
+        if old_id == new_id || self.sessions.contains_key(new_id) {
+            return false;
+        }
+        let Some(mut session) = self.sessions.remove(old_id) else {
+            return false;
+        };
+        session.set_session_id(new_id);
+        self.sessions.insert(new_id.to_owned(), session);
+        if self.active_session_id == old_id {
+            self.active_session_id = new_id.to_owned();
+        }
+        true
+    }
+
+    pub fn remove_session(&mut self, session_id: &str) -> Option<TerminalSession> {
+        let mut session = self.sessions.remove(session_id)?;
+        session.detach_stream();
+        if self.active_session_id == session_id {
+            self.active_session_id.clear();
+        }
+        Some(session)
+    }
+
+    pub fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) {
+        let drop_ids: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|id| !keep(id))
+            .cloned()
+            .collect();
+        for id in drop_ids {
+            let _ = self.remove_session(&id);
+        }
+        self.enforce_pool_active_exclusivity();
+    }
+
+    pub fn detach_all(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.detach_stream();
+        }
+    }
+
+    #[must_use]
+    pub fn attached_pty_fds(&self) -> Vec<(String, i32)> {
+        self.sessions
+            .iter()
+            .filter_map(|(id, session)| session.attached_fd().map(|fd| (id.clone(), fd)))
+            .collect()
+    }
+
+    pub fn set_pty_pool(&mut self, pool: std::sync::Arc<crate::pty_pool::PtyWorkerPool>) {
+        self.pty_pool = Some(pool);
+    }
+
+    #[must_use]
+    pub fn pty_pool(&self) -> Option<&std::sync::Arc<crate::pty_pool::PtyWorkerPool>> {
+        self.pty_pool.as_ref()
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    fn pool_active_count(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|session| session.slot().is_active())
+            .count()
+    }
+
+    pub fn sessions_mut(&mut self) -> impl Iterator<Item = (&String, &mut TerminalSession)> {
+        self.sessions.iter_mut()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::{PaletteRegistry, DEFAULT_BIOME};
+    use crate::palette::{DEFAULT_BIOME, PaletteRegistry};
+    use std::io::Write;
 
     #[test]
     fn terminal_grid_for_pane_matches_rendered_rows_without_clipping() -> Result<(), TerminalError>
@@ -2628,7 +2063,7 @@ mod tests {
         ];
         for pane in panes {
             for show_offline in [false, true] {
-                let mut term = PtyStreamTerminal::default_empty_80x24("grid-check");
+                let mut term = TerminalSession::default_empty_80x24("grid-check");
                 let mut tele = *term.telemetry();
                 tele.link_offline = show_offline;
                 term.set_telemetry(tele);
@@ -2640,7 +2075,7 @@ mod tests {
                 let last_row = rows.saturating_sub(1);
                 let marker = "ROW_END";
                 let seq = format!("\x1b[2J\x1b[{rows};1H{marker}\x1b[{rows};{cols}H");
-                term.screen_mut().feed_bytes(seq.as_bytes());
+                term.feed_bytes(seq.as_bytes());
 
                 let mut scene = RenderScene::new(
                     1_440,
@@ -2706,7 +2141,7 @@ mod tests {
                 // Verify `rows` is the exact maximum: row index `rows` must NOT render.
                 let _ = term.resize(cols, rows + 1)?;
                 let extra_seq = format!("\x1b[2J\x1b[{};1HEXTRA_ROW", rows + 1);
-                term.screen_mut().feed_bytes(extra_seq.as_bytes());
+                term.feed_bytes(extra_seq.as_bytes());
                 let mut extra_scene = RenderScene::new(
                     1_440,
                     900,
@@ -2737,13 +2172,15 @@ mod tests {
 
     #[test]
     fn vt100_dec_private_mouse_modes_and_sgr_encoding() -> Result<(), TerminalError> {
-        let mut screen = Vt100Screen::new(80, 24)?;
+        let mut screen = TerminalSession::new_empty("vt", 80, 24)?;
         assert!(!screen.mouse_x10());
         assert!(!screen.mouse_sgr());
         assert!(!screen.mouse_reporting_enabled());
-        assert!(screen
-            .encode_mouse_event(TerminalMouseButton::Left, TerminalMouseAction::Press, 4, 2)
-            .is_none());
+        assert!(
+            screen
+                .encode_mouse_event(TerminalMouseButton::Left, TerminalMouseAction::Press, 4, 2)
+                .is_none()
+        );
 
         // Enable ?1000 (VT200 mouse) and ?1006 (SGR extended format).
         screen.feed_bytes(b"\x1b[?1000;1006h");
@@ -2794,15 +2231,17 @@ mod tests {
         // Disable ?1000 -> stops mouse reporting completely.
         screen.feed_bytes(b"\x1b[?1000l");
         assert!(!screen.mouse_reporting_enabled());
-        assert!(screen
-            .encode_mouse_event(TerminalMouseButton::Left, TerminalMouseAction::Press, 0, 0)
-            .is_none());
+        assert!(
+            screen
+                .encode_mouse_event(TerminalMouseButton::Left, TerminalMouseAction::Press, 0, 0)
+                .is_none()
+        );
         Ok(())
     }
 
     #[test]
     fn vt100_osc7_cwd_and_osc8_hyperlinks_fail_closed() -> Result<(), TerminalError> {
-        let mut screen = Vt100Screen::new(40, 6)?;
+        let mut screen = TerminalSession::new_empty("vt", 40, 6)?;
         assert_eq!(screen.cwd(), None);
 
         // OSC-7 CWD tracking (BEL and ST terminators + percent decoding).
@@ -2857,7 +2296,7 @@ mod tests {
 
     #[test]
     fn vt100_decstbm_scroll_regions_su_sd_il_dl() -> Result<(), TerminalError> {
-        let mut screen = Vt100Screen::new(20, 6)?;
+        let mut screen = TerminalSession::new_empty("vt", 20, 6)?;
         screen.feed_bytes(b"ROW1\r\nROW2\r\nROW3\r\nROW4\r\nROW5\r\nROW6");
         assert_eq!(screen.line_text(0).as_deref(), Some("ROW1"));
         assert_eq!(screen.line_text(5).as_deref(), Some("ROW6"));
@@ -2912,14 +2351,13 @@ mod tests {
     fn vt100_italic_underline_wide_glyphs_and_fallback_rendering() -> Result<(), TerminalError> {
         let registry = PaletteRegistry::new();
         let theme = registry.resolve(DEFAULT_BIOME);
-        let mut term = PtyStreamTerminal::new_empty("attr-check", 40, 8)?;
-        term.screen_mut().feed_bytes(
+        let mut term = TerminalSession::new_empty("attr-check", 40, 8)?;
+        term.feed_bytes(
             "\x1b[3mital\x1b[23m \x1b[4mulin\x1b[24m 你a \u{250C}\u{2500}\u{E0B0} \x1b]8;;https://owo.sh\x07web\x1b]8;;\x07"
                 .as_bytes(),
         );
 
         let row0 = term
-            .screen()
             .viewport_row_cells(0)
             .ok_or(TerminalError::NotAttached)?;
         assert!(row0[0].italic && !row0[0].underline);
@@ -2932,7 +2370,7 @@ mod tests {
         assert!(row0[11].wide_continuation);
         assert_eq!(row0[12].ch, 'a');
         assert_eq!(
-            term.screen().line_text(0).as_deref(),
+            term.line_text(0).as_deref(),
             Some("ital ulin 你a ┌─\u{E0B0} web")
         );
 
@@ -2971,10 +2409,7 @@ mod tests {
         // Box-drawing and Powerline glyphs route to pixel-snapped procedural sprites in SceneText
         // (zero 176B SDF `term_glyph_*` SceneQuads emitted).
         assert!(
-            !scene
-                .quads
-                .iter()
-                .any(|q| q.id.starts_with("term_glyph_")),
+            !scene.quads.iter().any(|q| q.id.starts_with("term_glyph_")),
             "procedural sprite path must emit zero legacy term_glyph_* quads"
         );
         assert!(
@@ -2997,9 +2432,9 @@ mod tests {
     }
 
     #[test]
-    fn ticket_450_vt100_retains_osc02_title_osc7501_status_and_osc133_semantic_prompt(
-    ) -> Result<(), TerminalError> {
-        let mut screen = Vt100Screen::new(80, 24)?;
+    fn ticket_450_vt100_retains_osc02_title_osc7501_status_and_osc133_semantic_prompt()
+    -> Result<(), TerminalError> {
+        let mut screen = TerminalSession::new_empty("vt", 80, 24)?;
         // Steady-state plain output does not flip title_signal_dirty.
         screen.feed_bytes(b"plain output\r\n");
         assert!(!screen.take_pending_title_signal_dirty());
@@ -3043,9 +2478,7 @@ mod tests {
         screen.feed_bytes(
             b"\x1b]2;sk-\xe2\x80\x8eant-api03-secretvalue1234567890 API_KEY=topsecret Basic dXNlcjpwYXNz\x07",
         );
-        let redacted = screen
-            .inferred_activity_title()
-            .unwrap_or_default();
+        let redacted = screen.inferred_activity_title().unwrap_or_default();
         assert!(
             redacted.contains("[REDACTED]")
                 && !redacted.contains("secretvalue")
@@ -3066,7 +2499,7 @@ mod tests {
         assert_eq!(screen.active_command(), None);
         assert_eq!(screen.inferred_activity_title(), None);
 
-        let mut replay_screen = Vt100Screen::new(80, 24)?;
+        let mut replay_screen = TerminalSession::new_empty("vt", 80, 24)?;
         replay_screen.feed_replay_bytes(b"\x1b]0;Recovered Title\x07");
         assert!(replay_screen.take_pending_title_signal_dirty());
         assert_eq!(
@@ -3078,9 +2511,9 @@ mod tests {
     }
 
     #[test]
-    fn surface_mut_mutations_keep_vt100_screen_cached_metadata_coherent() -> Result<(), TerminalError>
-    {
-        let mut screen = Vt100Screen::new(80, 24)?;
+    fn surface_mut_mutations_keep_vt100_screen_cached_metadata_coherent()
+    -> Result<(), TerminalError> {
+        let mut screen = TerminalSession::new_empty("vt", 80, 24)?;
         let mut events = Vec::new();
         screen.surface_mut().feed_bytes(
             b"\x1b]2;via-surface-mut\x07\x1b]7;file://localhost/tmp/s529\x07\
@@ -3119,5 +2552,361 @@ mod tests {
         screen.surface_mut().clear_scrollback();
         assert_eq!(screen.title(), Some("cleared-flush-title"));
         Ok(())
+    }
+
+    fn attach_pair(
+        workspace: &mut TerminalWorkspace,
+        session_id: &str,
+    ) -> Result<UnixStream, TerminalError> {
+        let (client, peer) = UnixStream::pair().map_err(TerminalError::Io)?;
+        workspace.ensure_session(session_id).attach_stream(client)?;
+        Ok(peer)
+    }
+
+    fn assert_pool_active_exclusivity(workspace: &TerminalWorkspace) {
+        assert!(
+            workspace.pool_active_count() <= 1,
+            "pool_active_count={} for active={}",
+            workspace.pool_active_count(),
+            workspace.active_session_id()
+        );
+        if let Some(active) = workspace.session(workspace.active_session_id()) {
+            assert!(
+                active.slot().is_active(),
+                "active session {} must be pool-active",
+                workspace.active_session_id()
+            );
+            assert_eq!(workspace.pool_active_count(), 1);
+        }
+    }
+
+    #[test]
+    fn terminal_workspace_counterexample_pool_broadcast_rekey_remove_and_sync_gate()
+    -> Result<(), TerminalError> {
+        let mut workspace = TerminalWorkspace::new("s1", true);
+        workspace.ensure_session("s2");
+        workspace.ensure_session("s3");
+        let _s1_peer = attach_pair(&mut workspace, "s1")?;
+        let mut s2_peer = attach_pair(&mut workspace, "s2")?;
+        let _s3_peer = attach_pair(&mut workspace, "s3")?;
+        let _ = workspace.select_active("s1");
+        assert_pool_active_exclusivity(&workspace);
+
+        let registry = PaletteRegistry::new();
+        let theme = registry.resolve(DEFAULT_BIOME);
+        let metrics = crate::raster::TerminalCellMetrics {
+            font_size: 13.0,
+            cell_width: 9.0,
+            line_height: 18.0,
+            scale: 1.0,
+        };
+        let host = TelemetryStripData {
+            ctx_pct: None,
+            five_h_pct: None,
+            seven_d_pct: None,
+            pace_delta_pct: None,
+            cpu_pct: 41,
+            ram_pct: 52,
+            ssd_pct: 63,
+            link_offline: false,
+        };
+
+        // (a) Switch active s1 -> s2.
+        let _ = workspace.select_active("s2");
+        assert_eq!(workspace.active_session_id(), "s2");
+        assert_pool_active_exclusivity(&workspace);
+        assert!(
+            !workspace
+                .session("s1")
+                .is_some_and(|session| session.slot().is_active())
+        );
+        assert!(
+            !workspace
+                .session("s3")
+                .is_some_and(|session| session.slot().is_active())
+        );
+
+        // (b) Broadcast theme, metrics, and host telemetry to every session.
+        workspace.set_theme_colors(&theme);
+        workspace.set_cell_metrics(metrics);
+        workspace.set_host_telemetry(host);
+        for id in ["s1", "s2", "s3"] {
+            let session = workspace.session(id).ok_or(TerminalError::NotAttached)?;
+            assert_eq!(session.cell_metrics(), metrics);
+            assert_eq!(session.telemetry().cpu_pct, 41);
+            assert_eq!(session.telemetry().ram_pct, 52);
+            assert_eq!(session.telemetry().ssd_pct, 63);
+        }
+        let _ = workspace.select_active("s1");
+        assert_eq!(
+            workspace
+                .session("s1")
+                .ok_or(TerminalError::NotAttached)?
+                .cell_metrics(),
+            metrics
+        );
+        let _ = workspace.select_active("s2");
+        assert_pool_active_exclusivity(&workspace);
+
+        // (c) Rekey active s2 -> s2_renamed and write output to parked s1 and active s2_renamed.
+        let s2_fd = workspace
+            .session("s2")
+            .and_then(TerminalSession::attached_fd)
+            .ok_or(TerminalError::NotAttached)?;
+        if let Some(session) = workspace.session_mut("s2") {
+            session.feed_bytes(b"keep-scrollback");
+            session.set_selection(TerminalSelection {
+                anchor: (0, 0),
+                focus: (0, 4),
+            });
+        }
+        assert!(workspace.rekey_session("s2", "s2_renamed"));
+        assert_eq!(workspace.active_session_id(), "s2_renamed");
+        assert!(workspace.session("s2").is_none());
+        let renamed = workspace
+            .session("s2_renamed")
+            .ok_or(TerminalError::NotAttached)?;
+        assert_eq!(renamed.attached_fd(), Some(s2_fd));
+        assert_eq!(renamed.line_text(0).as_deref(), Some("keep-scrollback"));
+        assert!(renamed.selection().is_some());
+        assert_pool_active_exclusivity(&workspace);
+
+        if let Some(session) = workspace.session_mut("s1") {
+            session.feed_bytes(b"\r\nparked-s1");
+            assert!(
+                session
+                    .visible_lines()
+                    .iter()
+                    .any(|line| line.contains("parked-s1"))
+            );
+        }
+        s2_peer
+            .write_all(b"\r\nlive-s2")
+            .map_err(TerminalError::Io)?;
+        if let Some(session) = workspace.session_mut("s2_renamed") {
+            let _ = session.poll_output()?;
+            assert!(
+                session
+                    .visible_lines()
+                    .iter()
+                    .any(|line| line.contains("live-s2"))
+            );
+        }
+
+        // (d) Switch s2_renamed -> s3 and remove s1; FD must detach.
+        let s1_fd = workspace
+            .session("s1")
+            .and_then(TerminalSession::attached_fd)
+            .ok_or(TerminalError::NotAttached)?;
+        let _ = workspace.select_active("s3");
+        assert_pool_active_exclusivity(&workspace);
+        let removed = workspace.remove_session("s1");
+        assert!(removed.is_some());
+        assert!(workspace.session("s1").is_none());
+        assert!(
+            workspace
+                .attached_pty_fds()
+                .iter()
+                .all(|(id, fd)| id != "s1" && *fd != s1_fd)
+        );
+        if let Some(removed) = removed.as_ref() {
+            assert!(!removed.is_attached());
+            assert_eq!(removed.attached_fd(), None);
+        }
+
+        // Subsequent sessions inherit broadcast defaults.
+        let fresh = workspace.ensure_session("s4");
+        assert_eq!(fresh.cell_metrics(), metrics);
+        assert_eq!(fresh.telemetry().cpu_pct, 41);
+        assert!(!fresh.slot().is_active());
+        assert_pool_active_exclusivity(&workspace);
+
+        // (e) ?2026h without ?2026l expires on the simulated clock with 0ms wall sleep.
+        let clock = crate::clock::MuxClock::manual(1_000);
+        workspace.set_clock(clock.clone());
+        let started = std::time::Instant::now();
+        if let Some(session) = workspace.session_mut("s3") {
+            session.feed_bytes(b"\x1b[?2026hSYNCFRAME");
+            assert!(session.is_synchronized_update_active());
+            assert!(
+                !session
+                    .line_text(0)
+                    .unwrap_or_default()
+                    .contains("SYNCFRAME")
+            );
+            assert!(!session.flush_expired_sync_update());
+        }
+        clock.advance_ms(150);
+        if let Some(session) = workspace.session_mut("s3") {
+            assert!(session.flush_expired_sync_update());
+            assert!(!session.is_synchronized_update_active());
+            assert!(
+                session
+                    .visible_lines()
+                    .iter()
+                    .any(|line| line.contains("SYNCFRAME"))
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "?2026h expiry must not wait on wall-clock sleep"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_workspace_drains_osc_events_and_resolves_links_without_shell()
+    -> Result<(), TerminalError> {
+        let mut workspace = TerminalWorkspace::new("osc", true);
+        let session = workspace.active_session_mut();
+        session.feed_bytes(b"\x1b]0;osc-title\x07");
+        assert!(session.take_pending_title_signal_dirty());
+        assert_eq!(session.title(), Some("osc-title"));
+        session.feed_bytes(b"\x1b]7;file://localhost/tmp/owo600\x07");
+        assert_eq!(
+            session.take_pending_cwd_change(),
+            Some(("/tmp/owo600".into(), "localhost".into()))
+        );
+        session.feed_bytes(b"\x1b]52;c;b3dvNjAw\x07");
+        assert_eq!(
+            session.take_pending_clipboard_store().as_deref(),
+            Some("owo600")
+        );
+        session.feed_bytes(b"\x1b]133;C;cmdline_url=cargo%20test\x07");
+        assert_eq!(session.active_command(), Some("cargo test"));
+        session.feed_bytes(b"\x1b]7501;state=working:app=claude:title=QXVkaXRpbmcgYXV0aA==\x07");
+        assert_eq!(session.active_program_title(), Some("Auditing auth"));
+        session.feed_bytes(b"go \x1b]8;;https://example.com\x07link\x1b]8;;\x07");
+        assert_eq!(
+            session.link_at(0, 3).as_deref(),
+            Some("https://example.com")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_workspace_stress_cycle_rekey_remove_keeps_pool_active_exclusive()
+    -> Result<(), TerminalError> {
+        let mut workspace = TerminalWorkspace::new("c0", true);
+        for idx in 1..8 {
+            workspace.ensure_session(&format!("c{idx}"));
+        }
+        for round in 0..32 {
+            let id = format!("c{}", round % 8);
+            let _ = workspace.select_active(&id);
+            assert_pool_active_exclusivity(&workspace);
+            if round % 5 == 0 {
+                let renamed = format!("c{}_r{round}", round % 8);
+                let current = workspace.active_session_id().to_owned();
+                assert!(workspace.rekey_session(&current, &renamed));
+                assert_eq!(workspace.active_session_id(), renamed);
+                assert_pool_active_exclusivity(&workspace);
+                assert!(workspace.rekey_session(&renamed, &current));
+            }
+        }
+        let _ = workspace.remove_session("c7");
+        workspace.retain_sessions(|id| id != "c6");
+        assert_pool_active_exclusivity(&workspace);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_module_dag_has_zero_cycles_and_no_legacy_wrappers() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let files = [
+            "terminal_vt.rs",
+            "pty_transport.rs",
+            "pty_pool.rs",
+            "terminal_link.rs",
+            "terminal_surface.rs",
+            "terminal_workspace.rs",
+            "shell.rs",
+        ];
+        let allowed: &[(&str, &[&str])] = &[
+            ("terminal_vt.rs", &[]),
+            ("pty_transport.rs", &["terminal_vt"]),
+            ("pty_pool.rs", &["pty_transport", "terminal_vt"]),
+            ("terminal_link.rs", &["pty_pool", "terminal_vt"]),
+            (
+                "terminal_surface.rs",
+                &["pty_pool", "terminal_link", "terminal_vt"],
+            ),
+            (
+                "terminal_workspace.rs",
+                &[
+                    "pty_pool",
+                    "pty_transport",
+                    "terminal_link",
+                    "terminal_surface",
+                    "terminal_vt",
+                ],
+            ),
+            (
+                "shell.rs",
+                &[
+                    "pty_pool",
+                    "pty_transport",
+                    "terminal_link",
+                    "terminal_surface",
+                    "terminal_vt",
+                    "terminal_workspace",
+                ],
+            ),
+        ];
+        for (file, deps) in allowed {
+            let raw = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+            let text = raw.split("#[cfg(test)]").next().unwrap_or("");
+            assert!(
+                !text.contains("Vt100Screen") && !text.contains("PtyStreamTerminal"),
+                "{file} still names a deleted wrapper"
+            );
+            assert!(
+                !text.contains("session_terminals"),
+                "{file} still names session_terminals"
+            );
+            assert!(
+                !text.contains("mem::replace(&mut self.terminal"),
+                "{file} still swaps the active terminal"
+            );
+            for module in [
+                "terminal_vt",
+                "pty_transport",
+                "pty_pool",
+                "terminal_link",
+                "terminal_surface",
+                "terminal_workspace",
+                "terminal_pane",
+                "shell",
+            ] {
+                let edge = format!("crate::{module}");
+                if text.contains(&edge) && module != file.trim_end_matches(".rs") {
+                    assert!(
+                        deps.contains(&module),
+                        "{file} imports {module}, which is outside the DAG"
+                    );
+                }
+            }
+        }
+        assert!(
+            !root.join("terminal_pane.rs").exists(),
+            "terminal_pane.rs must be deleted"
+        );
+        let workspace =
+            std::fs::read_to_string(root.join("terminal_workspace.rs")).unwrap_or_default();
+        let pub_methods = workspace
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with("pub fn ")
+                    || trimmed.starts_with("pub(crate) fn ")
+                    || trimmed.starts_with("pub const fn ")
+                    || trimmed.starts_with("pub(crate) const fn ")
+            })
+            .count();
+        assert!(
+            pub_methods <= 68,
+            "terminal_workspace.rs pub/pub(crate) methods={pub_methods} exceeds 68"
+        );
+        let _ = files;
     }
 }

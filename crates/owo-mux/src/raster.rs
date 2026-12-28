@@ -55,6 +55,20 @@ impl Default for TerminalCellMetrics {
     }
 }
 
+/// Computes pixel dimensions `(xpixel, ypixel)` for `TIOCSWINSZ` from `(cols, rows)` using `metrics`.
+#[must_use]
+pub fn terminal_pixel_dims_with_metrics(
+    cols: u16,
+    rows: u16,
+    metrics: TerminalCellMetrics,
+) -> (u16, u16) {
+    let xpixel =
+        ((f64::from(cols) * metrics.cell_width).round() as u32).min(u32::from(u16::MAX)) as u16;
+    let ypixel =
+        ((f64::from(rows) * metrics.line_height).round() as u32).min(u32::from(u16::MAX)) as u16;
+    (xpixel, ypixel)
+}
+
 /// Clamps a terminal font size in logical points into `8.0..=36.0` (defaulting to `13.0` on NaN/inf).
 #[must_use]
 pub fn clamp_terminal_font_size(size: f64) -> f64 {

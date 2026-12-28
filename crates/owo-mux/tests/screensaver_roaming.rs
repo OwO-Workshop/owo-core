@@ -28,8 +28,10 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn new_fun_runtime(
     clock: ManualClock,
     biome_id: &str,
-) -> Result<MuxRuntime<MetalOffscreenTarget, ManualClock, MockAudioBackend>, Box<dyn std::error::Error>>
-{
+) -> Result<
+    MuxRuntime<MetalOffscreenTarget, ManualClock, MockAudioBackend>,
+    Box<dyn std::error::Error>,
+> {
     let target = MetalOffscreenTarget::new()?;
     let mut rt = MuxRuntime::new(clock, target, MockAudioBackend::new())?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
@@ -40,7 +42,13 @@ fn new_fun_runtime(
     );
     rt.shell_mut().right_panel_mut().is_open = true;
     // Mark one session as NeedsAttention so PerchSessionCard has an active alert card.
-    if let Some(sid) = rt.shell().left_rail().sessions().first().map(|s| s.id.clone()) {
+    if let Some(sid) = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .first()
+        .map(|s| s.id.clone())
+    {
         rt.shell_mut().left_rail_mut().set_session_live_status(
             &sid,
             SessionStatus::NeedsAttention,
@@ -426,9 +434,10 @@ fn streaming_output_keeps_buddy_clear_of_cursor_and_reduce_motion_pauses_roaming
     let cursor = rt
         .shell()
         .terminal()
-        .cursor_viewport_rect(term_pane)
+        .surface()
+        .cursor_viewport_rect_in_rect(rt.shell().terminal().grid_content_rect(term_pane))
         .ok_or("expected visible terminal cursor rect")?;
-    let line_h = rt.shell().terminal().cell_metrics().line_height;
+    let line_h = rt.shell().terminal().surface().cell_metrics().line_height;
 
     let mut inspected_safely = false;
     for _ in 0..8 {
@@ -492,7 +501,10 @@ fn streaming_output_keeps_buddy_clear_of_cursor_and_reduce_motion_pauses_roaming
     rt.shell_mut().set_reduce_motion(false, clock.now_ms());
     let _ = rt.stop_screensaver(ScreensaverStopReason::Manual);
     let after_stop = wakes.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(after_stop >= 1, "stop_screensaver must wake live host for ExitPoof");
+    assert!(
+        after_stop >= 1,
+        "stop_screensaver must wake live host for ExitPoof"
+    );
     let _ = rt.start_screensaver(ScreensaverTrigger::Manual);
     let after_start = wakes.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
@@ -504,7 +516,8 @@ fn streaming_output_keeps_buddy_clear_of_cursor_and_reduce_motion_pauses_roaming
 }
 
 #[test]
-fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and_exit() -> TestResult {
+fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and_exit() -> TestResult
+{
     let clock = ManualClock::new(30_000);
     let mut rt = new_fun_runtime(clock, "ancient-temple")?;
     let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
@@ -534,7 +547,10 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
     for _ in 0..22 {
         let (scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
         let (hab, roam) = buddy_counts(&scene);
-        assert!(hab + roam <= 1, "Buddy duplicated during EntryPoof: hab={hab}, roam={roam}");
+        assert!(
+            hab + roam <= 1,
+            "Buddy duplicated during EntryPoof: hab={hab}, roam={roam}"
+        );
         let has_vanish = scene
             .quads
             .iter()
@@ -548,11 +564,17 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
             "EntryPoof vanish and reappear smoke must not overlap"
         );
         if has_vanish {
-            assert!(!saw_entry_reappear, "EntryPoof vanish must precede reappear");
+            assert!(
+                !saw_entry_reappear,
+                "EntryPoof vanish must precede reappear"
+            );
             saw_entry_vanish = true;
         }
         if hab == 0 && roam == 0 && !has_vanish && !has_reappear {
-            assert!(saw_entry_vanish && !saw_entry_reappear, "EntryPoof hidden beat must sit between vanish and reappear");
+            assert!(
+                saw_entry_vanish && !saw_entry_reappear,
+                "EntryPoof hidden beat must sit between vanish and reappear"
+            );
             saw_entry_hidden = true;
         }
         if has_reappear {
@@ -593,7 +615,10 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
     for _ in 0..420 {
         let (scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
         let (hab, roam) = buddy_counts(&scene);
-        assert!(hab == 0 && roam <= 1, "Buddy duplicated during Roaming: hab={hab}, roam={roam}");
+        assert!(
+            hab == 0 && roam <= 1,
+            "Buddy duplicated during Roaming: hab={hab}, roam={roam}"
+        );
         let has_from = scene
             .quads
             .iter()
@@ -612,7 +637,10 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
         }
         if in_move_window {
             if roam == 0 && !has_from && !has_to {
-                assert!(saw_move_vanish && !saw_move_reappear, "Inter-spot hidden beat must sit between vanish and reappear");
+                assert!(
+                    saw_move_vanish && !saw_move_reappear,
+                    "Inter-spot hidden beat must sit between vanish and reappear"
+                );
                 saw_move_hidden = true;
             } else if let Some(spr) = scene
                 .sprites
@@ -660,7 +688,10 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
     for _ in 0..24 {
         let (scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
         let (hab, roam) = buddy_counts(&scene);
-        assert!(hab + roam <= 1, "Buddy duplicated during ExitPoof: hab={hab}, roam={roam}");
+        assert!(
+            hab + roam <= 1,
+            "Buddy duplicated during ExitPoof: hab={hab}, roam={roam}"
+        );
         let has_vanish = scene
             .quads
             .iter()
@@ -678,7 +709,10 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
             saw_exit_vanish = true;
         }
         if hab == 0 && roam == 0 && !has_vanish && !has_reappear {
-            assert!(saw_exit_vanish && !saw_exit_reappear, "ExitPoof hidden beat must sit between vanish and reappear");
+            assert!(
+                saw_exit_vanish && !saw_exit_reappear,
+                "ExitPoof hidden beat must sit between vanish and reappear"
+            );
             saw_exit_hidden = true;
         }
         if has_reappear {
@@ -691,8 +725,7 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
             .find(|s| s.id == "screensaver_buddy_sprite")
         {
             assert!(
-                (spr.x - last_roam_pos.0).abs() <= 2.0
-                    && (spr.y - last_roam_pos.1).abs() <= 6.0,
+                (spr.x - last_roam_pos.0).abs() <= 2.0 && (spr.y - last_roam_pos.1).abs() <= 6.0,
                 "ExitPoof moved Buddy mid-air to ({}, {}) away from last roam pos {:?}",
                 spr.x,
                 spr.y,
@@ -738,7 +771,11 @@ fn metal_capture_proof_frames_across_biomes_and_boring_mode() -> TestResult {
             host_id: None,
             extra: Map::new(),
         })?;
-        assert!(out_path.is_file(), "expected captured PNG at {}", out_path.display());
+        assert!(
+            out_path.is_file(),
+            "expected captured PNG at {}",
+            out_path.display()
+        );
         Ok(res)
     };
 

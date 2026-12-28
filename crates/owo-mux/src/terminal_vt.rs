@@ -20,6 +20,115 @@ pub use owo_ghostty_vt::{
 use crate::palette::ResolvedTheme;
 use crate::render_target::ColorRgba;
 
+/// Maximum input bytes scanned when sanitizing untrusted OSC title/command payloads.
+const MAX_OSC_TITLE_SCAN_BYTES: usize = 2_048;
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn clamp_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_sensitive_command_key(raw_key: &str) -> bool {
+    let key = raw_key.trim_start_matches('-').to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    const SENSITIVE_SUBSTRS: &[&str] = &[
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "api-key",
+        "private_key",
+        "private-key",
+        "credential",
+        "auth_key",
+        "access_key",
+    ];
+    SENSITIVE_SUBSTRS.iter().any(|needle| key.contains(needle))
+}
+
+fn redact_command_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_was_basic = false;
+    for (idx, tok) in text.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if prev_was_basic && !tok.is_empty() {
+            out.push_str("[REDACTED]");
+            prev_was_basic = false;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("basic") {
+            out.push_str(tok);
+            prev_was_basic = true;
+            continue;
+        }
+        prev_was_basic = false;
+        if let Some((k, v)) = tok.split_once('=') {
+            if !v.is_empty() && is_sensitive_command_key(k) {
+                out.push_str(k);
+                out.push_str("=[REDACTED]");
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+/// Strips control and Unicode bidi characters **before** redacting secrets (defeating bidi-split
+/// credential reconstitution), scrubs known secrets and sensitive `KEY=value`/`Basic` tokens,
+/// collapses whitespace, and caps output length for OSC 0/2/133/7501 titles and commands.
+#[must_use]
+pub fn sanitize_terminal_title(raw: &str, max_chars: usize) -> Option<String> {
+    if raw.trim().is_empty() || max_chars == 0 {
+        return None;
+    }
+    let bounded = clamp_utf8_prefix(raw, MAX_OSC_TITLE_SCAN_BYTES);
+    let mut normalized = String::with_capacity(bounded.len().min(MAX_OSC_TITLE_SCAN_BYTES));
+    let mut prev_space = true;
+    for ch in bounded.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        normalized.push(ch);
+        prev_space = false;
+    }
+    let normalized_trimmed = normalized.trim();
+    if normalized_trimmed.is_empty() {
+        return None;
+    }
+    let redacted = owo_ctl::redact_text(normalized_trimmed);
+    let scrubbed = redact_command_secrets(&redacted);
+    let capped: String = scrubbed.chars().take(max_chars).collect();
+    let trimmed = capped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Parses an OSC-7 `file://host/path` URI (or bare absolute path) into its decoded local path.
 #[must_use]
 pub fn parse_osc7_cwd(raw: &str) -> Option<String> {
@@ -109,7 +218,10 @@ pub fn vt_palette_from_theme(theme: &ResolvedTheme) -> VtPaletteRgb {
         bg: to_rgb(t.term_bg),
         cursor: to_rgb(t.accent),
         ansi: std::array::from_fn(|i| {
-            to_rgb(resolve_terminal_color(TerminalColor::Indexed(i as u8), theme))
+            to_rgb(resolve_terminal_color(
+                TerminalColor::Indexed(i as u8),
+                theme,
+            ))
         }),
     }
 }
@@ -205,31 +317,29 @@ pub use ghostty_adapter::GhosttyVt;
 /// Isolated `libghostty-vt` adapter module wrapping
 /// [`owo_ghostty_vt::GhosttyTerminal`], `selection.h`, and `search.h`.
 mod ghostty_adapter {
-    use std::alloc::{handle_alloc_error, Layout};
+    use crate::clock::{Clock, MuxClock};
+    use std::alloc::{Layout, handle_alloc_error};
     use std::collections::HashMap;
     use std::fmt;
     use std::io;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use owo_ctl::agent_profile::AgentActivitySignal;
     use owo_ghostty_vt::{
-        register_png_decoder, DecodedPng, GhosttyTerminal, GridPoint, GridPointSpace,
-        TerminalSearch, VtError, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
-        DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
+        DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, DEFAULT_SYNC_UPDATE_TIMEOUT_MS, DecodedPng,
+        GhosttyTerminal, GridPoint, GridPointSpace, TerminalSearch, VtError, register_png_decoder,
     };
 
     use super::{
-        CellView, CommandOutputSpan, CursorState, FeedMode, HyperlinkTarget, ProgramStatus,
-        ProgressReport, RowSemanticPrompt, SessionResume, TermModes, TerminalError,
-        TerminalImagePlacement, VtDamage, VtEvent, VtPaletteRgb, VtVisitCounters,
-        MAX_VIEWER_SCROLLBACK_BYTES,
+        CellView, CommandOutputSpan, CursorState, FeedMode, HyperlinkTarget,
+        MAX_VIEWER_SCROLLBACK_BYTES, ProgramStatus, ProgressReport, RowSemanticPrompt,
+        SessionResume, TermModes, TerminalError, TerminalImagePlacement, VtDamage, VtEvent,
+        VtPaletteRgb, VtVisitCounters,
     };
 
     /// Maximum bytes buffered inside a single DEC 2026 synchronized update frame (`4 MiB`).
     const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
-    const SYNC_TIMEOUT: Duration = Duration::from_millis(DEFAULT_SYNC_UPDATE_TIMEOUT_MS);
     /// Maximum decoded RGBA8 bytes for a single inline Kitty PNG (`16 MiB`, well within `64 MiB` budget).
     const MAX_KITTY_PNG_DECODED_BYTES: usize = 16 * 1024 * 1024;
     /// Per-terminal Kitty Graphics decoded image storage ceiling (`40 MiB`, matching GPU dedicated budget).
@@ -279,7 +389,7 @@ mod ghostty_adapter {
         csi_overflow: bool,
         pending_csi: Vec<u8>,
         active: bool,
-        started_at: Option<Instant>,
+        started_at_ms: Option<u64>,
         buf: Vec<u8>,
     }
 
@@ -292,7 +402,7 @@ mod ghostty_adapter {
                 csi_overflow: false,
                 pending_csi: Vec::new(),
                 active: false,
-                started_at: None,
+                started_at_ms: None,
                 buf: Vec::new(),
             }
         }
@@ -301,11 +411,11 @@ mod ghostty_adapter {
             self.active
         }
 
-        fn is_expired(&self) -> bool {
+        fn is_expired(&self, now_ms: u64) -> bool {
             self.active
-                && self
-                    .started_at
-                    .is_some_and(|t| t.elapsed() >= SYNC_TIMEOUT)
+                && self.started_at_ms.is_some_and(|started| {
+                    now_ms.saturating_sub(started) >= DEFAULT_SYNC_UPDATE_TIMEOUT_MS
+                })
         }
 
         fn reset(&mut self) {
@@ -314,13 +424,13 @@ mod ghostty_adapter {
             self.csi_overflow = false;
             self.pending_csi.clear();
             self.active = false;
-            self.started_at = None;
+            self.started_at_ms = None;
             self.buf.clear();
         }
 
         fn take_buffered(&mut self) -> Vec<u8> {
             self.active = false;
-            self.started_at = None;
+            self.started_at_ms = None;
             std::mem::take(&mut self.buf)
         }
 
@@ -437,7 +547,7 @@ mod ghostty_adapter {
         kitty_images: HashMap<(u32, u64), CachedKittyImage>,
         kitty_placements: Vec<TerminalImagePlacement>,
         sync_gate: SyncFrameGate,
-        started_at: Instant,
+        clock: MuxClock,
         visit_rows_calls: AtomicUsize,
         visit_row_calls: AtomicUsize,
         visible_row_to_abs_calls: AtomicUsize,
@@ -461,7 +571,7 @@ mod ghostty_adapter {
     }
 
     impl GhosttyVt {
-        /// Creates an `80x24` `GhosttyVt` instance (matching `Vt100Screen::default_80x24`).
+        /// Creates an `80x24` `GhosttyVt` instance (matching `TerminalSession::default_80x24`).
         #[must_use]
         pub fn default_80x24() -> Self {
             match Self::new(80, 24) {
@@ -502,7 +612,7 @@ mod ghostty_adapter {
                 kitty_images: HashMap::new(),
                 kitty_placements: Vec::new(),
                 sync_gate: SyncFrameGate::new(),
-                started_at: Instant::now(),
+                clock: MuxClock::uptime(),
                 visit_rows_calls: AtomicUsize::new(0),
                 visit_row_calls: AtomicUsize::new(0),
                 visible_row_to_abs_calls: AtomicUsize::new(0),
@@ -531,12 +641,14 @@ mod ghostty_adapter {
         #[must_use]
         pub fn sync_update_remaining_ms(&self) -> Option<u64> {
             if self.sync_gate.is_active() {
-                let remaining = self
-                    .sync_gate
-                    .started_at
-                    .map_or(SYNC_TIMEOUT, |t| SYNC_TIMEOUT.saturating_sub(t.elapsed()));
-                let ms = u64::try_from(remaining.as_millis()).unwrap_or(DEFAULT_SYNC_UPDATE_TIMEOUT_MS);
-                Some(ms.max(5))
+                let remaining = self.sync_gate.started_at_ms.map_or(
+                    DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
+                    |started| {
+                        DEFAULT_SYNC_UPDATE_TIMEOUT_MS
+                            .saturating_sub(self.now_ms().saturating_sub(started))
+                    },
+                );
+                Some(remaining.max(5))
             } else if self.inner.is_synchronized_update_active() {
                 Some(DEFAULT_SYNC_UPDATE_TIMEOUT_MS)
             } else {
@@ -555,7 +667,12 @@ mod ghostty_adapter {
         }
 
         fn now_ms(&self) -> u64 {
-            u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+            self.clock.now_ms()
+        }
+
+        /// Injects a deterministic or live clock used by `?2026h` expiry and VT timestamps.
+        pub fn set_clock(&mut self, clock: MuxClock) {
+            self.clock = clock;
         }
 
         fn sync_kitty_placements(&mut self) {
@@ -579,12 +696,17 @@ mod ghostty_adapter {
                 return;
             }
 
-            let raw_placements = self.inner.render_state().image_placements().unwrap_or_default();
+            let raw_placements = self
+                .inner
+                .render_state()
+                .image_placements()
+                .unwrap_or_default();
             let mut next_placements = Vec::with_capacity(raw_placements.len());
             if let Some(kg) = self.inner.kitty_graphics() {
                 // Evict cached RGBA buffers for images deleted or replaced in Ghostty storage.
                 self.kitty_images.retain(|&(img_id, img_gen), _| {
-                    kg.image(img_id).is_some_and(|img| img.generation() == img_gen)
+                    kg.image(img_id)
+                        .is_some_and(|img| img.generation() == img_gen)
                 });
                 for p in raw_placements {
                     if p.pixel_width == 0 || p.pixel_height == 0 {
@@ -779,15 +901,17 @@ mod ghostty_adapter {
                         live_batch.clear();
                     }
                     self.sync_gate.active = true;
-                    self.sync_gate.started_at = Some(Instant::now());
+                    self.sync_gate.started_at_ms = Some(self.clock.now_ms());
                     self.sync_gate.buf.clear();
                     self.sync_gate
                         .buf
                         .extend_from_slice(&self.sync_gate.pending_csi);
                     self.sync_gate.pending_csi.clear();
                     self.sync_gate.buf.push(b);
-                } else if matches!(self.sync_gate.state, SyncScanState::Esc | SyncScanState::Csi)
-                    && !self.sync_gate.csi_overflow
+                } else if matches!(
+                    self.sync_gate.state,
+                    SyncScanState::Esc | SyncScanState::Csi
+                ) && !self.sync_gate.csi_overflow
                 {
                     // Hold potential BSU prefix across chunk boundaries so split `\x1b[?202` + `6h`
                     // never leaks into `GhosttyTerminal` or bumps `generation()` prematurely.
@@ -862,7 +986,7 @@ mod ghostty_adapter {
         }
 
         pub fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
-            if self.sync_gate.is_expired() {
+            if self.sync_gate.is_expired(self.now_ms()) {
                 self.force_flush_sync_update(out_events);
                 return true;
             }

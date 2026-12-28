@@ -38,7 +38,10 @@ fn make_temp_dir(prefix: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(dir)
 }
 
-fn connect_admin(sock: &Path, id: &str) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
+fn connect_admin(
+    sock: &Path,
+    id: &str,
+) -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
     let mut client = CtlClient::connect(sock, Duration::from_secs(3))?;
     let _ = client.handshake(&HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
@@ -109,11 +112,16 @@ fn visible_screen_text(
             let _ = g.poll_active_terminal();
             g.shell()
                 .terminal()
-                .screen()
-                .visible_viewport_rows()
-                .iter()
-                .map(|row| row.iter().map(|c| c.ch).collect::<String>())
-                .collect::<Vec<_>>()
+                .with_vt(|vt| {
+                    let rows = usize::from(vt.rows());
+                    let mut out = Vec::with_capacity(rows);
+                    for r in 0..rows {
+                        let mut line = String::new();
+                        vt.visit_visible_row(r, &mut |view| line.push(view.ch));
+                        out.push(line);
+                    }
+                    out
+                })
                 .join("\n")
         },
     )
@@ -167,7 +175,10 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
     }
 
     // 2. Start temp owod + real owo-ptyd, create two PTY sessions, verify Mux connects and attaches.
-    let mut server1 = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server1 = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
     let mut ptyd1 = PtydDaemon::start(
         sock_path.clone(),
         PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
@@ -197,8 +208,16 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
         let ready = rt.lock().is_ok_and(|g| {
             g.hub_connection_state() == HubConnectionState::Connected
                 && g.is_session_control_connected()
-                && g.shell().left_rail().sessions().iter().any(|s| s.id == "sess-a")
-                && g.shell().left_rail().sessions().iter().any(|s| s.id == "sess-b")
+                && g.shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .any(|s| s.id == "sess-a")
+                && g.shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .any(|s| s.id == "sess-b")
         });
         if ready {
             break;
@@ -260,7 +279,10 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
 
     // 4. Restart owod on the same socket path with NO Mux restart!
     let restart_t0 = Instant::now();
-    let mut server2 = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server2 = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
     let mut admin2 = connect_admin(&sock_path, "admin-308-2")?;
     wait_for_service(&mut admin2, "mux", Duration::from_secs(8))?;
     wait_for_service(&mut admin2, "ptyd", Duration::from_secs(8))?;
@@ -362,7 +384,10 @@ fn ticket_318_buddy_shm_attaches_in_fun_respects_buddy_enabled_and_surfaces_forc
     fs::create_dir_all(&buddy_dir)?;
     let sock_path = tmp.join("owod.sock");
 
-    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
     let mut admin = connect_admin(&sock_path, "admin-318")?;
     let _ = admin.call(
         "config.set",
@@ -462,8 +487,10 @@ fn ticket_318_buddy_shm_attaches_in_fun_respects_buddy_enabled_and_surfaces_forc
     let fail_dir = tmp.join("hub-fail");
     fs::create_dir_all(&fail_dir)?;
     let fail_sock = tmp.join("owod-fail.sock");
-    let mut fail_server =
-        HubServer::bind(&fail_sock, MicrokernelHub::open(HubConfig::in_dir(&fail_dir))?)?;
+    let mut fail_server = HubServer::bind(
+        &fail_sock,
+        MicrokernelHub::open(HubConfig::in_dir(&fail_dir))?,
+    )?;
     let mut fail_admin = connect_admin(&fail_sock, "admin-318-fail")?;
     let _ = fail_admin.call(
         "config.set",
@@ -530,7 +557,10 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
     fs::create_dir_all(&hub_dir)?;
     let sock_path = tmp.join("owod.sock");
 
-    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
 
     let stream_opens = Arc::new(AtomicUsize::new(0));
     let stream_closes = Arc::new(AtomicUsize::new(0));
@@ -642,11 +672,13 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
                 };
                 match env {
                     Envelope::Ping { ts_ms } => {
-                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                        let _ =
+                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
                     }
                     Envelope::Notify { method, .. } if method == "stream.open" => {
                         let mut tag = [0u8; 4];
-                        if let Ok((_, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket) {
+                        if let Ok((_, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket)
+                        {
                             opens.fetch_add(1, Ordering::SeqCst);
                             held.push(UnixStream::from(fd));
                             if held.len() > 8 {
@@ -853,7 +885,10 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
     fs::create_dir_all(&hub_dir)?;
     let sock_path = tmp.join("owod.sock");
 
-    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
     let ptyd_service = PtydService::open(PtydConfig::in_dir(&tmp.join("ptyd")))?;
     let mut ptyd_daemon = PtydDaemon::start(sock_path.clone(), ptyd_service)?;
     let ptyd_deadline = Instant::now() + Duration::from_secs(5);
@@ -932,7 +967,11 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
     if let Ok(mut guard) = rt.lock() {
         guard.set_last_ptyd_error(Some("UNAVAILABLE: transient error".to_owned()));
     }
-    let _ = call_ptyd(&mut admin, "session_close", json!({ "session_id": active_sid }))?;
+    let _ = call_ptyd(
+        &mut admin,
+        "session_close",
+        json!({ "session_id": active_sid }),
+    )?;
     let empty_deadline = Instant::now() + Duration::from_secs(5);
     let mut emptied = false;
     while Instant::now() < empty_deadline {
@@ -948,7 +987,10 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(emptied, "external close-all must empty left_rail and detach terminal");
+    assert!(
+        emptied,
+        "external close-all must empty left_rail and detach terminal"
+    );
     thread::sleep(Duration::from_millis(400));
     let after = call_ptyd(&mut admin, "session_list", json!({}))?;
     assert!(
@@ -984,7 +1026,10 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
     fs::create_dir_all(&hub_dir)?;
     let sock_path = tmp.join("owod.sock");
 
-    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
 
     let create_session_ids: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let opened_streams: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1091,11 +1136,13 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
                 };
                 match env {
                     Envelope::Ping { ts_ms } => {
-                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                        let _ =
+                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
                     }
                     Envelope::Notify { method, params, .. } if method == "stream.open" => {
                         let mut tag = [0u8; 4];
-                        if let Ok((_, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket) {
+                        if let Ok((_, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket)
+                        {
                             if let Some(topic) = params.get("topic").and_then(Value::as_str) {
                                 if let Ok(mut g) = opens.lock() {
                                     g.push(topic.to_owned());
@@ -1302,7 +1349,10 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
         3,
         "expected exactly 3 session_create calls (boot None, explicit conflicted Some, retry None)"
     );
-    assert_eq!(recorded_sids[0], None, "auto-bootstrap must send session_id=None");
+    assert_eq!(
+        recorded_sids[0], None,
+        "auto-bootstrap must send session_id=None"
+    );
     assert!(
         recorded_sids[1].is_some(),
         "explicit Cmd+N initially sends its UI session_id"

@@ -3,14 +3,14 @@
 
 #![cfg(target_os = "macos")]
 
+use owo_mux::ChromeStyle;
 use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
-    classify_glyph_fallback, iter_cell_grid_clusters, terminal_cell_width, CellGridSpan,
-    CellGridStyle, ColorRgba, GlyphFallback, MuxRenderTarget, Rect, RenderScene, RenderedFrame,
-    SceneText, TextAlign, UnderlineStyle, Z_PANEL,
+    CellGridSpan, CellGridStyle, ColorRgba, GlyphFallback, MuxRenderTarget, Rect, RenderScene,
+    RenderedFrame, SceneText, TextAlign, UnderlineStyle, Z_PANEL, classify_glyph_fallback,
+    iter_cell_grid_clusters, terminal_cell_width,
 };
-use owo_mux::ChromeStyle;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -18,7 +18,14 @@ const CELL_ADVANCE: f32 = 8.06;
 const FONT_SIZE: f64 = 13.0;
 const ROW_H: f64 = 20.0;
 
-fn count_non_bg_pixels(frame: &RenderedFrame, bg: ColorRgba, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+fn count_non_bg_pixels(
+    frame: &RenderedFrame,
+    bg: ColorRgba,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> usize {
     let mut count = 0usize;
     let max_x = x1.min(frame.width);
     let max_y = y1.min(frame.height);
@@ -34,18 +41,24 @@ fn count_non_bg_pixels(frame: &RenderedFrame, bg: ColorRgba, x0: u32, y0: u32, x
     count
 }
 
-fn peak_channel_delta(frame: &RenderedFrame, bg: ColorRgba, x0: u32, y0: u32, x1: u32, y1: u32) -> u8 {
+fn peak_channel_delta(
+    frame: &RenderedFrame,
+    bg: ColorRgba,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> u8 {
     let mut peak = 0u8;
     let max_x = x1.min(frame.width);
     let max_y = y1.min(frame.height);
     for y in y0..max_y {
         for x in x0..max_x {
             if let Some(px) = frame.pixel_at(x, y) {
-                let d = px
-                    .r
-                    .abs_diff(bg.r)
-                    .max(px.g.abs_diff(bg.g))
-                    .max(px.b.abs_diff(bg.b));
+                let d =
+                    px.r.abs_diff(bg.r)
+                        .max(px.g.abs_diff(bg.g))
+                        .max(px.b.abs_diff(bg.b));
                 if d > peak {
                     peak = d;
                 }
@@ -240,14 +253,8 @@ fn fallback_unicode_glyphs_never_drift_trailing_ascii_off_cell_grid() -> TestRes
 
     for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
         // Fallback symbols in cols 0..9 on row 1 must actually render visible pixels.
-        let fallback_ink = count_non_bg_pixels(
-            frame,
-            bg,
-            (origin_x * scale) as u32,
-            80,
-            ascii_x0,
-            120,
-        );
+        let fallback_ink =
+            count_non_bg_pixels(frame, bg, (origin_x * scale) as u32, 80, ascii_x0, 120);
         assert!(
             fallback_ink > 40,
             "{label}: fallback Unicode symbols must render visibly (got {fallback_ink} px)"
@@ -604,7 +611,10 @@ fn cell_grid_handles_invalid_advance_combining_clusters_and_clipping() -> TestRe
     }
 
     let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
-    assert!(mad < 2.0, "edge-case Metal vs CPU parity drifted: MAD={mad:.3}");
+    assert!(
+        mad < 2.0,
+        "edge-case Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
     Ok(())
 }
 
@@ -724,7 +734,13 @@ fn nerdfont_pua_and_powerline_bypass_hollow_box_and_ascii_substitution() -> Test
         );
     }
     for ch in [
-        '\u{E0A0}', '\u{E0A1}', '\u{E0A2}', '\u{E0A3}', '\u{F123}', '\u{F8FF}', '\u{F024B}',
+        '\u{E0A0}',
+        '\u{E0A1}',
+        '\u{E0A2}',
+        '\u{E0A3}',
+        '\u{F123}',
+        '\u{F8FF}',
+        '\u{F024B}',
     ] {
         assert_eq!(
             classify_glyph_fallback(ch),
@@ -838,8 +854,16 @@ fn styled_underlines_and_custom_underline_color_render_distinctly_with_parity() 
     let mut scene = RenderScene::new(260, 210, scale, bg, "clean-studio", ChromeStyle::Minimal);
     let base = CellGridStyle::new(CELL_ADVANCE);
     let styles = [
-        ("single", 10.0, base.with_underline_style(UnderlineStyle::Single)),
-        ("double", 42.0, base.with_underline_style(UnderlineStyle::Double)),
+        (
+            "single",
+            10.0,
+            base.with_underline_style(UnderlineStyle::Single),
+        ),
+        (
+            "double",
+            42.0,
+            base.with_underline_style(UnderlineStyle::Double),
+        ),
         (
             "curly",
             74.0,
@@ -858,7 +882,11 @@ fn styled_underlines_and_custom_underline_color_render_distinctly_with_parity() 
             base.with_underline_style(UnderlineStyle::Dashed)
                 .with_underline_color(Some(cyan)),
         ),
-        ("none", 170.0, base.with_underline_style(UnderlineStyle::None)),
+        (
+            "none",
+            170.0,
+            base.with_underline_style(UnderlineStyle::None),
+        ),
     ];
     for (id, y, style) in styles {
         scene.push_text(SceneText::cell_grid(
@@ -1115,7 +1143,7 @@ fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestR
 
 #[test]
 fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestResult {
-    use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
+    use owo_mux::palette::{DEFAULT_BIOME, PaletteRegistry};
     use owo_mux::raster::measure_terminal_font_metrics;
     use owo_mux::terminal_surface::OwOMetalSurface;
     use owo_mux::terminal_vt::GhosttyVt;
@@ -1182,7 +1210,14 @@ fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestRes
     );
     let mut surf = OwOMetalSurface::new(vt);
     surf.set_grid_content_rect(Rect::new(0.0, 0.0, 360.0, 120.0));
-    let mut vt_scene = RenderScene::new(360, 120, scale, theme.tokens.term_bg, &theme.skin, theme.chrome_style);
+    let mut vt_scene = RenderScene::new(
+        360,
+        120,
+        scale,
+        theme.tokens.term_bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut hits = Vec::new();
     surf.append_surface_scene(true, &theme, &mut vt_scene, &mut hits);
 
@@ -1196,8 +1231,7 @@ fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestRes
         "cursor inside `->` must split/disable ligatures on the operator span under the cursor"
     );
     let has_intact_ligature_run = vt_scene.texts.iter().any(|t| {
-        t.cell_grid_style().is_some_and(|s| !s.disable_ligatures)
-            && t.display_text().contains("->")
+        t.cell_grid_style().is_some_and(|s| !s.disable_ligatures) && t.display_text().contains("->")
     });
     assert!(
         has_intact_ligature_run,
@@ -1334,12 +1368,12 @@ fn configurable_font_family_and_graceful_fallback_to_0xproto() -> TestResult {
 }
 
 #[test]
-fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_and_parity(
-) -> TestResult {
+fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_and_parity()
+-> TestResult {
     use owo_mux::headless::encode_rgba_png;
     use owo_mux::palette::PaletteRegistry;
     use owo_mux::render_target::rasterize_procedural_sprite;
-    use owo_mux::terminal_pane::PtyStreamTerminal;
+    use owo_mux::terminal_workspace::TerminalSession;
 
     // 1. Unit-level fidelity checks across every procedural category at 1x (8x21) and 2x (16x42).
     for (w, h) in [(8u32, 21u32), (16u32, 42u32)] {
@@ -1364,7 +1398,11 @@ fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_
         // Anti-aliased diagonals (`╱╲╳`) must span full cell height with AA pixels.
         for ch in ['╱', '╲', '╳'] {
             let m = rasterize_procedural_sprite(ch, w, h).ok_or("missing diagonal")?;
-            assert_eq!(m.height, h, "diagonal U+{:04X} must reach top/bottom cell edges", ch as u32);
+            assert_eq!(
+                m.height, h,
+                "diagonal U+{:04X} must reach top/bottom cell edges",
+                ch as u32
+            );
             assert!(
                 m.alpha.iter().any(|&a| a > 0 && a < 255),
                 "diagonal U+{:04X} @ {w}x{h} must be anti-aliased",
@@ -1431,7 +1469,7 @@ fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_
     // 2. End-to-end terminal showcase: box-drawing, rounded corners, dashes, diagonals, shades,
     //    Powerline, Braille, and Legacy Computing sextants at BOTH 1x and 2x scales.
     let theme = PaletteRegistry::new().resolve("slate-dark");
-    let mut term = PtyStreamTerminal::new("sprites-354", 60, 12)?;
+    let mut term = TerminalSession::new("sprites-354", 60, 12)?;
     let showcase = concat!(
         "\x1b[2J\x1b[H\x1b[?25l",
         "\x1b[38;2;120;210;255m╭──────────────┬──────────────┬──────────────╮\x1b[0m\r\n",
@@ -1446,7 +1484,7 @@ fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_
         "\x1b[38;2;56;189;248m\u{E0B6}\x1b[48;2;56;189;248m\x1b[38;2;13;17;23m owo-mux \x1b[48;2;52;211;153m\x1b[38;2;56;189;248m\u{E0B0}\x1b[38;2;13;17;23m main \x1b[48;2;192;132;252m\x1b[38;2;52;211;153m\u{E0B0}\x1b[38;2;13;17;23m 120Hz \x1b[0m\x1b[38;2;192;132;252m\u{E0B4}\x1b[0m  ",
         "\x1b[38;2;251;191;36m\u{E0B2}\x1b[48;2;251;191;36m\x1b[38;2;13;17;23m OK \x1b[0m\x1b[38;2;251;191;36m\u{E0B0}\x1b[0m"
     );
-    term.screen_mut().feed_bytes(showcase.as_bytes());
+    term.feed_bytes(showcase.as_bytes());
 
     let mut gpu = MetalSceneRenderer::new()?;
     let mut cpu = SceneRasterTarget::new()?;
@@ -1462,7 +1500,17 @@ fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_
             ChromeStyle::Minimal,
         );
         let mut hits = Vec::new();
-        term.append_terminal_scene_with_focus(pane_rect, &theme, false, &mut scene, &mut hits);
+        term.append_terminal_scene_with_options(
+            pane_rect,
+            &theme,
+            owo_mux::terminal_workspace::TerminalRenderOptions {
+                viewport_focused: false,
+                cursor_blink_visible: true,
+                empty_placeholder: None,
+            },
+            &mut scene,
+            &mut hits,
+        );
 
         // Quad-count reduction: 0 legacy `term_glyph_*` SDF SceneQuads (the 200+ box/block cells
         // in this showcase previously emitted 300+ 176B SDF SceneQuads!).
@@ -1525,7 +1573,8 @@ fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_
 
         if scale == 2.0 {
             if let Ok(path) = std::env::var("OWO_PROOF_SPRITES_PNG") {
-                let png = encode_rgba_png(gpu_frame.width, gpu_frame.height, &gpu_frame.rgba_pixels)?;
+                let png =
+                    encode_rgba_png(gpu_frame.width, gpu_frame.height, &gpu_frame.rgba_pixels)?;
                 std::fs::write(path, png)?;
             }
         }

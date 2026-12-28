@@ -21,9 +21,9 @@ use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::{MuxRuntime, run_owod_mux_loop};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -74,8 +74,8 @@ fn run_font_size_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Val
     }));
     // Sync initial 1440x900 grid so we can verify cols/rows shrink cleanly when zooming in.
     app.shell_mut().sync_terminal_grid_for_viewport(1_440, 900);
-    let initial_cols = app.shell().terminal().screen().cols();
-    let initial_rows = app.shell().terminal().screen().rows();
+    let initial_cols = app.shell().terminal().with_vt(|vt| vt.cols());
+    let initial_rows = app.shell().terminal().with_vt(|vt| vt.rows());
     assert!((app.terminal_font_size() - 13.0).abs() < 1e-6);
 
     let rt = Arc::new(Mutex::new(app));
@@ -158,8 +158,8 @@ fn run_font_size_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Val
             let persisted_size = cfg["config"]["mux.font_size"].as_f64();
             let guard = rt.lock().map_err(|_| "Mux lock")?;
             let live_size = guard.terminal_font_size();
-            let cols_shrunk = guard.shell().terminal().screen().cols() < initial_cols;
-            let rows_shrunk = guard.shell().terminal().screen().rows() < initial_rows;
+            let cols_shrunk = guard.shell().terminal().with_vt(|vt| vt.cols()) < initial_cols;
+            let rows_shrunk = guard.shell().terminal().with_vt(|vt| vt.rows()) < initial_rows;
             Ok(persisted_size.is_some_and(|v| (v - 15.0).abs() < 1e-6)
                 && (live_size - 15.0).abs() < 1e-6
                 && cols_shrunk
@@ -200,8 +200,8 @@ fn run_font_size_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Val
             "status_size": rpc_status["font_size"].as_f64(),
             "status_cell_width": rpc_status["cell_width"].as_f64(),
             "status_line_height": rpc_status["line_height"].as_f64(),
-            "cols": guard.shell().terminal().screen().cols(),
-            "rows": guard.shell().terminal().screen().rows(),
+            "cols": guard.shell().terminal().with_vt(|vt| vt.cols()),
+            "rows": guard.shell().terminal().with_vt(|vt| vt.rows()),
             "cell_width": metrics.cell_width,
             "line_height": metrics.line_height,
         }))
@@ -273,7 +273,7 @@ fn run_font_family_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<V
                         button: Some("left".into()),
                         count: 1,
                         target_id: Some("settings_edit_mux.font_family".into()),
-                meta: false,
+                        meta: false,
                     }]),
                     1_440,
                     900,
@@ -367,8 +367,8 @@ fn run_font_family_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<V
             "persisted_family": cfg["config"]["mux.font_family"],
             "live_family": guard.terminal_font_family(),
             "status_family": rpc_status["font_family"],
-            "cols": guard.shell().terminal().screen().cols(),
-            "rows": guard.shell().terminal().screen().rows(),
+            "cols": guard.shell().terminal().with_vt(|vt| vt.cols()),
+            "rows": guard.shell().terminal().with_vt(|vt| vt.rows()),
         }))
     })();
 
@@ -448,8 +448,8 @@ fn cmd_zoom_shortcuts_recompute_grid_and_reset_to_default() -> TestResult {
     let mut shell = BoringShell::new();
     let clock = ManualClock::new(100);
     shell.sync_terminal_grid_for_viewport(1_440, 900);
-    let base_cols = shell.terminal().screen().cols();
-    let base_rows = shell.terminal().screen().rows();
+    let base_cols = shell.terminal().with_vt(|vt| vt.cols());
+    let base_rows = shell.terminal().with_vt(|vt| vt.rows());
     let base_size = shell.terminal_font_size();
     assert!((base_size - 13.0).abs() < 1e-6);
 
@@ -472,8 +472,8 @@ fn cmd_zoom_shortcuts_recompute_grid_and_reset_to_default() -> TestResult {
         900,
     );
     assert!((shell.terminal_font_size() - 15.0).abs() < 1e-6);
-    assert!(shell.terminal().screen().cols() < base_cols);
-    assert!(shell.terminal().screen().rows() < base_rows);
+    assert!(shell.terminal().with_vt(|vt| vt.cols()) < base_cols);
+    assert!(shell.terminal().with_vt(|vt| vt.rows()) < base_rows);
     let actions = shell.take_pty_actions();
     let resize_dims = actions.iter().rev().find_map(|a| match a {
         owo_mux::shell::PtyShellAction::ResizeSession { cols, rows, .. } => Some((*cols, *rows)),
@@ -482,15 +482,15 @@ fn cmd_zoom_shortcuts_recompute_grid_and_reset_to_default() -> TestResult {
     assert_eq!(
         resize_dims,
         Some((
-            shell.terminal().screen().cols(),
-            shell.terminal().screen().rows()
+            shell.terminal().with_vt(|vt| vt.cols()),
+            shell.terminal().with_vt(|vt| vt.rows())
         )),
         "zoom must queue PtyShellAction::ResizeSession matching zoomed (cols, rows)"
     );
     let zoomed_metrics = shell.terminal_cell_metrics();
-    let (xp, yp) = owo_mux::terminal_pane::terminal_pixel_dims_with_metrics(
-        shell.terminal().screen().cols(),
-        shell.terminal().screen().rows(),
+    let (xp, yp) = owo_mux::raster::terminal_pixel_dims_with_metrics(
+        shell.terminal().with_vt(|vt| vt.cols()),
+        shell.terminal().with_vt(|vt| vt.rows()),
         zoomed_metrics,
     );
     assert!(xp > 0 && yp > 0);
@@ -526,8 +526,8 @@ fn cmd_zoom_shortcuts_recompute_grid_and_reset_to_default() -> TestResult {
         900,
     );
     assert!((shell.terminal_font_size() - 13.0).abs() < 1e-6);
-    assert_eq!(shell.terminal().screen().cols(), base_cols);
-    assert_eq!(shell.terminal().screen().rows(), base_rows);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.cols()), base_cols);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.rows()), base_rows);
     Ok(())
 }
 
@@ -548,7 +548,9 @@ fn settings_ui_font_size_stepper_bounds_and_null_reset() -> TestResult {
 
     // 2. Minimum/maximum schema bounds (8.0..=36.0) must reject out-of-range values.
     assert!(
-        settings.set_value("mux.font_size", json!(4.0), 220).is_err(),
+        settings
+            .set_value("mux.font_size", json!(4.0), 220)
+            .is_err(),
         "mux.font_size below 8.0 must be rejected by schema bounds"
     );
     assert!(
@@ -557,9 +559,11 @@ fn settings_ui_font_size_stepper_bounds_and_null_reset() -> TestResult {
             .is_err(),
         "mux.font_size above 36.0 must be rejected by schema bounds"
     );
-    assert!(settings
-        .set_value("mux.font_family", json!("  Menlo  "), 240)
-        .is_ok());
+    assert!(
+        settings
+            .set_value("mux.font_family", json!("  Menlo  "), 240)
+            .is_ok()
+    );
     assert_eq!(settings.terminal_font_family(), "Menlo");
 
     // 3. Explicit Value::Null in owod config.get map resets both keys cleanly to defaults.

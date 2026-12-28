@@ -15,10 +15,9 @@ use owo_ctl::{
 use serde_json::{json, Map, Value};
 
 use crate::monitor_wire::MuxTccProbeEntry;
-use crate::raster::TerminalCellMetrics;
+use crate::raster::{TerminalCellMetrics, terminal_pixel_dims_with_metrics};
 use crate::runtime_bridge::MUX_SERVICE_ID;
 use crate::shell::{AuthShellAction, BuddyShellAction, MuxBuddyEvent};
-use crate::terminal_pane::terminal_pixel_dims_with_metrics;
 
 /// Pending RPC timeout expressed as monotonic milliseconds from [`crate::clock::Clock`].
 pub(crate) const PENDING_RPC_TIMEOUT_MS: u64 = 15_000;

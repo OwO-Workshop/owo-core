@@ -45,7 +45,7 @@ use owo_mux::render_target::{
 };
 use owo_mux::settings_view::{SettingScope, SettingWidget, SettingsError, SettingsViewState};
 use owo_mux::shell::{BoringShell, MuxSlotId, WindowSurfaceSeam};
-use owo_mux::terminal_pane::{PtyStreamTerminal, TerminalError};
+use owo_mux::terminal_workspace::{TerminalError, TerminalSession};
 use owo_mux::top_bar::{AuthProviderStatus, AuthSwitchOutcome, TOP_BAR_ITEM_COUNT};
 use owo_mux::ChromeStyle;
 use owo_mux::MonitorOverlay;
@@ -607,8 +607,11 @@ fn inline_rename_new_folder_and_safe_ungroup_folder_delete() -> Result<(), Rende
 #[test]
 fn vt100_terminal_stream_open_socketpair_io_and_resize() -> Result<(), Box<dyn std::error::Error>> {
     let (mux_end, mut ptyd_end) = UnixStream::pair()?;
-    let mut term = PtyStreamTerminal::new("mux-dev", 80, 24)?;
-    term.attach_stream(mux_end)?;
+    let mut term = TerminalSession::new("mux-dev", 80, 24)?;
+    term.attach_stream_with_decoder(
+        mux_end,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
     assert!(term.is_attached());
 
     // Simulate PTY output with ANSI colors, cursor positioning, and OSC window title.
@@ -617,8 +620,8 @@ fn vt100_terminal_stream_open_socketpair_io_and_resize() -> Result<(), Box<dyn s
 
     let read_bytes = term.poll_output()?;
     assert!(read_bytes > 0);
-    assert_eq!(term.screen().title(), Some("owo-mux-dev"));
-    let lines = term.screen().visible_lines();
+    assert_eq!(term.surface().title(), Some("owo-mux-dev"));
+    let lines = term.with_vt(|vt| vt.visible_lines());
     assert_eq!(lines[0], "PASS build ok");
     assert_eq!(lines[1], "$ ");
 
@@ -634,8 +637,8 @@ fn vt100_terminal_stream_open_socketpair_io_and_resize() -> Result<(), Box<dyn s
     assert_eq!(req.session_id, "mux-dev");
     assert_eq!(req.cols, 120);
     assert_eq!(req.rows, 40);
-    assert_eq!(term.screen().cols(), 120);
-    assert_eq!(term.screen().rows(), 40);
+    assert_eq!(term.with_vt(|vt| vt.cols()), 120);
+    assert_eq!(term.with_vt(|vt| vt.rows()), 40);
     Ok(())
 }
 
@@ -781,7 +784,7 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
             button: Some("left".into()),
             count: 1,
             target_id: Some("folder_delete_Lab".into()),
-                meta: false,
+            meta: false,
         }]),
         &clock,
     )?;
@@ -796,8 +799,11 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
 
     // 6. VT100 oversized OSC (>512B), 24-bit truecolor SGR, DEC private CSI, UTF-8 spacing, EOF detach.
     let (mux_end, mut ptyd_end) = UnixStream::pair()?;
-    let mut term = PtyStreamTerminal::new("vt-reg", 80, 24)?;
-    term.attach_stream(mux_end)?;
+    let mut term = TerminalSession::new("vt-reg", 80, 24)?;
+    term.attach_stream_with_decoder(
+        mux_end,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
     let long_osc = format!("\x1b]52;c;{}\x07", "A".repeat(600));
     ptyd_end.write_all(long_osc.as_bytes())?;
     ptyd_end.write_all(b"\x1b[38;2;0;7;31m\x1b[?u\xe2\x9c\x93 ")?;
@@ -805,7 +811,7 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
     drop(ptyd_end);
     let _ = term.poll_output()?;
     assert!(!term.is_attached(), "EOF must detach stream");
-    assert_eq!(term.screen().visible_lines()[0], "✓ ");
+    assert_eq!(term.with_vt(|vt| vt.visible_lines())[0], "✓ ");
 
     // 7. Settings: optional properties in component manifest, owod integer bounds, empty secret ref,
     //    value preservation across reload, and unified display.biome (no display.mode/display.palette).
@@ -878,7 +884,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
             button: Some("left".into()),
             count: 1,
             target_id: Some("top_bar_auth".into()),
-                meta: false,
+            meta: false,
         }]),
         &clock,
     )?;
@@ -973,7 +979,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
             button: Some("left".into()),
             count: 1,
             target_id: Some("folder_delete_Lab".into()),
-                meta: false,
+            meta: false,
         }]),
         &clock,
     )?;
@@ -1105,7 +1111,6 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
     // Feed live lines into the attached terminal screen.
     shell
         .terminal_mut()
-        .screen_mut()
         .feed_bytes(b"alpha beta gamma\r\ndelta epsilon\r\nzeta eta");
 
     let (initial_scene, initial_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
@@ -1264,10 +1269,7 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
     for i in 0..(usize::from(rows) + 4) {
         bulk.push_str(&format!("\r\nsb-line-{i:02}"));
     }
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(bulk.as_bytes());
+    shell.terminal_mut().feed_bytes(bulk.as_bytes());
     let _ = shell.inject_batch(
         &batch(vec![InjectEvent::Scroll {
             x: vp_rect.x + 40.0,
@@ -1277,7 +1279,7 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
         }]),
         &clock,
     )?;
-    assert!(shell.terminal().scroll_offset() > 0);
+    assert!(shell.terminal().with_vt(|vt| vt.scroll_offset()) > 0);
     let _ = shell.inject_batch(
         &batch(vec![
             InjectEvent::PointerDown {
@@ -1307,7 +1309,7 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
     );
 
     // Bracketed paste through BoringShell::paste_clipboard vs unframed single-key InjectEvent::Text.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?2004h");
+    shell.terminal_mut().feed_bytes(b"\x1b[?2004h");
     let _ = shell.paste_clipboard("hello\x1b[201~world")?;
     let mut buf = [0u8; 256];
     let n = peer.read(&mut buf)?;
@@ -1319,7 +1321,7 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
     assert_eq!(&buf[..n], b"x");
 
     // Disabling ?2004l returns paste_clipboard to raw bytes.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?2004l");
+    shell.terminal_mut().feed_bytes(b"\x1b[?2004l");
     let _ = shell.paste_clipboard("raw-paste")?;
     let n = peer.read(&mut buf)?;
     assert_eq!(&buf[..n], b"raw-paste");

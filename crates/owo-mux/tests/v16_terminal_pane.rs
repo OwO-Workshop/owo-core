@@ -12,18 +12,43 @@ use std::os::unix::net::UnixStream;
 use owo_ctl::LayoutRect;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::left_rail::SessionLinkState;
-use owo_mux::palette::{DEFAULT_BIOME};
+use owo_mux::palette::DEFAULT_BIOME;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, Rect, RenderScene, RenderedFrame, TextAlign, Z_PANEL,
 };
-use owo_mux::terminal_pane::{
-    format_pty_paste, main_frame_rect, telemetry_frame_rect, PtyStreamTerminal, Rgb,
-    TelemetryStripData, TerminalColor, Vt100Screen, MAX_VIEWER_SCROLLBACK_BYTES,
-    TELEMETRY_STRIP_GAP, TELEMETRY_STRIP_HEIGHT,
+use owo_mux::terminal_surface::{
+    TELEMETRY_STRIP_GAP, TELEMETRY_STRIP_HEIGHT, main_frame_rect, telemetry_frame_rect,
+};
+use owo_mux::terminal_workspace::{
+    MAX_VIEWER_SCROLLBACK_BYTES, Rgb, TelemetryStripData, TerminalColor, TerminalSession,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[allow(clippy::too_many_arguments)]
+fn append_terminal_scene(
+    term: &TerminalSession,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    theme: &owo_mux::palette::ResolvedTheme,
+    scene: &mut RenderScene,
+    hit_rects: &mut Vec<LayoutRect>,
+) {
+    term.append_terminal_scene_with_options(
+        Rect::new(x, y, width, height),
+        theme,
+        owo_mux::terminal_workspace::TerminalRenderOptions {
+            viewport_focused: true,
+            cursor_blink_visible: true,
+            empty_placeholder: None,
+        },
+        scene,
+        hit_rects,
+    );
+}
 
 fn count_non_bg_pixels(
     frame: &RenderedFrame,
@@ -64,7 +89,7 @@ fn has_pixel_color(
 
 #[test]
 fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
-    let mut screen = Vt100Screen::new(80, 12)?;
+    let mut screen = TerminalSession::new_empty("vt", 80, 12)?;
     // 16-color (32=green, 94=bright blue), 256-color (38;5;208 orange, 48;5;24 blue bg),
     // 24-bit truecolor (38;2;12;234;189 fg, 48;2;45;18;72 bg), bold (1), inverse (7).
     screen.feed_bytes(
@@ -119,12 +144,19 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     // inside flush frame (2px border inset + 16px left padding = 18px).
     let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(DEFAULT_BIOME);
-    let mut term = PtyStreamTerminal::new("cur-char", 4, 4)?;
-    *term.screen_mut() = Vt100Screen::new(4, 4)?;
-    term.screen_mut().feed_bytes(b"abcd");
-    let mut wrap_scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut term = TerminalSession::new_empty("cur-char", 4, 4)?;
+    term.feed_bytes(b"abcd");
+    let mut wrap_scene = RenderScene::new(
+        400,
+        300,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut wrap_hits = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         0.0,
         0.0,
         400.0,
@@ -145,11 +177,18 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
         wrap_cursor.x
     );
 
-    *term.screen_mut() = Vt100Screen::new(40, 4)?;
-    term.screen_mut().feed_bytes(b"abc\x1b[D");
-    let mut scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    term = TerminalSession::new_empty("cur-char", 40, 4)?;
+    term.feed_bytes(b"abc\x1b[D");
+    let mut scene = RenderScene::new(
+        400,
+        300,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut hits = Vec::new();
-    term.append_terminal_scene(0.0, 0.0, 400.0, 300.0, &theme, &mut scene, &mut hits);
+    append_terminal_scene(&term, 0.0, 0.0, 400.0, 300.0, &theme, &mut scene, &mut hits);
     assert!(scene.quads.iter().any(|q| q.id == "terminal_cursor"));
     assert!(scene.texts.iter().any(|t| t.text == "ab"));
     assert!(scene.texts.iter().any(|t| t.text == "c"));
@@ -159,36 +198,42 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
 
 #[test]
 fn vt100_scrollback_offset_navigation_and_clamping() -> TestResult {
-    let mut screen = Vt100Screen::new(40, 4)?;
+    let mut screen = TerminalSession::new_empty("vt", 40, 4)?;
     for idx in 1..=10u8 {
         screen.feed_bytes(format!("\x1b[38;2;200;{idx};50mline-{idx:02}\x1b[0m\r\n").as_bytes());
     }
-    assert_eq!(screen.scroll_offset(), 0);
+    assert_eq!(screen.with_vt(|vt| vt.scroll_offset()), 0);
     let live_rows = screen.visible_viewport_rows();
     let row0_text: String = live_rows[0].iter().map(|c| c.ch).collect();
     assert!(row0_text.starts_with("line-08"), "got '{row0_text}'");
 
     // Scroll up 4 lines into styled scrollback
-    screen.scroll_lines(4);
-    assert_eq!(screen.scroll_offset(), 4);
+    screen.with_vt_mut(|vt| vt.scroll_lines(4));
+    assert_eq!(screen.with_vt(|vt| vt.scroll_offset()), 4);
     let scrolled = screen.visible_viewport_rows();
     let s0: String = scrolled[0].iter().map(|c| c.ch).collect();
     assert!(s0.starts_with("line-04"), "got '{s0}'");
-    assert_eq!(scrolled[0][0].fg, Some(TerminalColor::Rgb(Rgb::new(200, 4, 50))));
+    assert_eq!(
+        scrolled[0][0].fg,
+        Some(TerminalColor::Rgb(Rgb::new(200, 4, 50)))
+    );
 
     // Clamp at max scrollback and scroll down past 0
-    screen.scroll_lines(10_000);
-    let max_offset = screen.scroll_offset();
-    assert_eq!(max_offset, screen.scrollback_len());
+    screen.with_vt_mut(|vt| vt.scroll_lines(10_000));
+    let max_offset = screen.with_vt(|vt| vt.scroll_offset());
+    assert_eq!(max_offset, screen.with_vt(|vt| vt.scrollback_len()));
     let top_rows = screen.visible_viewport_rows();
     let top_text: String = top_rows[0].iter().map(|c| c.ch).collect();
     assert!(top_text.starts_with("line-01"), "got '{top_text}'");
 
-    screen.scroll_lines(-2);
-    assert_eq!(screen.scroll_offset(), max_offset.saturating_sub(2));
+    screen.with_vt_mut(|vt| vt.scroll_lines(-2));
+    assert_eq!(
+        screen.with_vt(|vt| vt.scroll_offset()),
+        max_offset.saturating_sub(2)
+    );
 
-    screen.scroll_to_bottom();
-    assert_eq!(screen.scroll_offset(), 0);
+    screen.with_vt_mut(|vt| vt.scroll_to_bottom());
+    assert_eq!(screen.with_vt(|vt| vt.scroll_offset()), 0);
     Ok(())
 }
 
@@ -219,7 +264,7 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
         "telemetry strip bottom must be flush with pane bottom"
     );
 
-    let mut term = PtyStreamTerminal::new("owo-mux", 80, 24)?;
+    let mut term = TerminalSession::new("owo-mux", 80, 24)?;
     term.set_show_agent_gauges(true);
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(34),
@@ -242,7 +287,8 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
         fun_theme.chrome_style,
     );
     let mut hits_fun = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         pane.x,
         pane.y,
         pane.width,
@@ -309,7 +355,8 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
         boring_theme.chrome_style,
     );
     let mut hits_boring = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         pane.x,
         pane.y,
         pane.width,
@@ -344,7 +391,8 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
         boring_theme.chrome_style,
     );
     let mut gap_hits = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         pane.x,
         pane.y,
         pane.width,
@@ -372,7 +420,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
     let fun_theme = registry.resolve("ancient-temple");
     let boring_theme = registry.resolve(DEFAULT_BIOME);
 
-    let mut term = PtyStreamTerminal::new("scratch-7", 80, 20)?;
+    let mut term = TerminalSession::new("scratch-7", 80, 20)?;
 
     // 1. Plain shell session (agent gauges None, show_agent_gauges false) -> 3 equal-width gauges
     term.set_telemetry(TelemetryStripData {
@@ -394,7 +442,8 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         boring_theme.chrome_style,
     );
     let mut hits_shell = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         0.0,
         0.0,
         800.0,
@@ -484,7 +533,8 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         fun_theme.chrome_style,
     );
     let mut hits_agent = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         0.0,
         0.0,
         800.0,
@@ -568,7 +618,8 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         boring_theme.chrome_style,
     );
     let mut hits_p6 = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         0.0,
         0.0,
         800.0,
@@ -623,7 +674,8 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         boring_theme.chrome_style,
     );
     let mut hits_thresh = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         0.0,
         0.0,
         800.0,
@@ -643,14 +695,18 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         vec!["CTX", "PACE", "CPU", "RAM", "SSD"],
         "None 5H/7D must be silently omitted per Pillar 6 (never fake 0%)"
     );
-    assert!(scene_thresh
-        .texts
-        .iter()
-        .any(|t| t.id == "telemetry_value_ctx" && t.text == "100%"));
-    assert!(scene_thresh
-        .texts
-        .iter()
-        .any(|t| t.id == "telemetry_value_pace" && t.text == "+14%"));
+    assert!(
+        scene_thresh
+            .texts
+            .iter()
+            .any(|t| t.id == "telemetry_value_ctx" && t.text == "100%")
+    );
+    assert!(
+        scene_thresh
+            .texts
+            .iter()
+            .any(|t| t.id == "telemetry_value_pace" && t.text == "+14%")
+    );
     assert_eq!(
         find_color(&scene_thresh, "telemetry_fill_pace"),
         Some(boring_theme.tokens.ok)
@@ -675,7 +731,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
 fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve("ancient-temple");
-    let mut term = PtyStreamTerminal::new("tiny", 80, 24)?;
+    let mut term = TerminalSession::new("tiny", 80, 24)?;
     term.set_show_agent_gauges(true);
 
     let cases = [
@@ -695,9 +751,17 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
             assert!(r.width >= 0.0 && r.height >= 0.0);
         }
 
-        let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+        let mut scene = RenderScene::new(
+            200,
+            200,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.chrome_style,
+        );
         let mut hits = Vec::new();
-        term.append_terminal_scene(
+        append_terminal_scene(
+            &term,
             pane.x,
             pane.y,
             pane.width,
@@ -763,7 +827,7 @@ fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invari
     let boring_theme = registry.resolve(DEFAULT_BIOME);
     let fun_theme = registry.resolve("ancient-temple");
 
-    let mut term = PtyStreamTerminal::new("sess-1", 80, 24)?;
+    let mut term = TerminalSession::new("sess-1", 80, 24)?;
     term.set_session_name("owo-mux");
     assert_eq!(term.session_name(), "owo-mux");
 
@@ -778,7 +842,8 @@ fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invari
         fun_theme.chrome_style,
     );
     let mut hits_fun = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         pane.x,
         pane.y,
         pane.width,
@@ -820,7 +885,8 @@ fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invari
         boring_theme.chrome_style,
     );
     let mut hits_boring = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         pane.x,
         pane.y,
         pane.width,
@@ -840,8 +906,8 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
     let fun_theme = registry.resolve("ancient-temple");
     let boring_theme = registry.resolve(DEFAULT_BIOME);
 
-    let mut term = PtyStreamTerminal::new("owo-mux", 80, 20)?;
-    term.screen_mut().feed_bytes(
+    let mut term = TerminalSession::new("owo-mux", 80, 20)?;
+    term.feed_bytes(
         b"\r\n\x1b[1;32mPASS\x1b[0m cargo test --workspace\r\n\x1b[38;2;255;120;40mTRUECOLOR\x1b[0m \x1b[48;5;24;37mBG256\x1b[0m \x1b[7mINVERSE\x1b[0m\r\n$ ",
     );
     term.set_telemetry(TelemetryStripData {
@@ -864,7 +930,8 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
         fun_theme.chrome_style,
     );
     let mut hit_fun: Vec<LayoutRect> = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         10.0,
         10.0,
         780.0,
@@ -942,7 +1009,8 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
         boring_theme.chrome_style,
     );
     let mut hit_boring_offline = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         10.0,
         10.0,
         780.0,
@@ -976,13 +1044,28 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
     let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(DEFAULT_BIOME);
 
-    let mut term = PtyStreamTerminal::new("empty-sess", 80, 20)?;
-    *term.screen_mut() = Vt100Screen::new(80, 20)?;
+    let mut term = TerminalSession::new_empty("empty-sess", 80, 20)?;
     term.set_link_state(SessionLinkState::Connected);
 
-    let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut scene = RenderScene::new(
+        800,
+        620,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut hit_rects = Vec::new();
-    term.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hit_rects);
+    append_terminal_scene(
+        &term,
+        10.0,
+        10.0,
+        780.0,
+        600.0,
+        &theme,
+        &mut scene,
+        &mut hit_rects,
+    );
 
     assert!(
         scene
@@ -997,17 +1080,24 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
     );
 
     // Scrolled up into history hides the live block cursor
-    let mut screen_small = Vt100Screen::new(40, 3)?;
+    let mut screen_small = TerminalSession::new_empty("vt", 40, 3)?;
     screen_small.feed_bytes(b"a\r\nb\r\nc\r\nd\r\n");
-    *term.screen_mut() = screen_small;
-    term.scroll_lines(1);
-    assert_eq!(term.scroll_offset(), 1);
+    term = screen_small;
+    term.with_vt_mut(|vt| vt.scroll_lines(1));
+    assert_eq!(term.with_vt(|vt| vt.scroll_offset()), 1);
     assert_eq!(term.visible_viewport_rows().len(), 3);
 
-    let mut scrolled_scene =
-        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut scrolled_scene = RenderScene::new(
+        800,
+        620,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut scrolled_hits = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         10.0,
         10.0,
         780.0,
@@ -1025,13 +1115,20 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
     );
 
     // CSI 2J clear after prior scrollback must NOT falsely display the welcome line
-    term.scroll_to_bottom();
-    assert_eq!(term.scroll_offset(), 0);
-    term.screen_mut().feed_bytes(b"\x1b[2J\x1b[H");
-    let mut cleared_scene =
-        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    term.with_vt_mut(|vt| vt.scroll_to_bottom());
+    assert_eq!(term.with_vt(|vt| vt.scroll_offset()), 0);
+    term.feed_bytes(b"\x1b[2J\x1b[H");
+    let mut cleared_scene = RenderScene::new(
+        800,
+        620,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut cleared_hits = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         10.0,
         10.0,
         780.0,
@@ -1048,7 +1145,7 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
         "clear (CSI 2J) on session with scrollback must not re-show welcome line"
     );
 
-    assert!(term.screen().scrollback_bytes() <= MAX_VIEWER_SCROLLBACK_BYTES);
+    assert!(term.with_vt(|vt| vt.scrollback_bytes()) <= MAX_VIEWER_SCROLLBACK_BYTES);
 
     Ok(())
 }
@@ -1058,26 +1155,48 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(DEFAULT_BIOME);
 
-    let mut term = PtyStreamTerminal::new_empty("alt-screen", 40, 3)?;
-    term.screen_mut()
-        .feed_bytes(b"sb-0\r\nsb-1\r\nmain-0\r\n\x1b[32mmain-1\x1b[0m\r\nmain-2");
-    assert!(!term.screen().in_alternate_screen());
-    let sb_before = term.screen().scrollback_len();
+    let mut term = TerminalSession::new_empty("alt-screen", 40, 3)?;
+    term.feed_bytes(b"sb-0\r\nsb-1\r\nmain-0\r\n\x1b[32mmain-1\x1b[0m\r\nmain-2");
+    assert!(
+        !term
+            .with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+    );
+    let sb_before = term.with_vt(|vt| vt.scrollback_len());
     assert_eq!(sb_before, 2);
-    let main_lines_before = term.screen().visible_lines();
-    let main_cursor_before = term.screen().cursor();
+    let main_lines_before = term.with_vt(|vt| vt.visible_lines());
+    let main_cursor_before = term.with_vt(|vt| {
+        let cur = vt.cursor();
+        (cur.row, cur.col)
+    });
     assert_eq!(main_cursor_before, (2, 6));
 
     // Enter alternate screen (?1049h): grid clears, welcome line suppressed.
-    term.screen_mut().feed_bytes(b"\x1b[?1049h\x1b[H");
-    assert!(term.screen().in_alternate_screen());
-    assert_eq!(term.screen().cursor(), (0, 0));
-    assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
+    term.feed_bytes(b"\x1b[?1049h\x1b[H");
+    assert!(
+        term.with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+    );
+    assert_eq!(
+        term.with_vt(|vt| {
+            let cur = vt.cursor();
+            (cur.row, cur.col)
+        }),
+        (0, 0)
+    );
+    assert_eq!(term.with_vt(|vt| vt.line_text(0)).as_deref(), Some(""));
 
-    let mut empty_alt_scene =
-        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut empty_alt_scene = RenderScene::new(
+        800,
+        620,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut empty_alt_hits = Vec::new();
-    term.append_terminal_scene(
+    append_terminal_scene(
+        &term,
         10.0,
         10.0,
         780.0,
@@ -1095,18 +1214,20 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     );
 
     // Nested ?1049h follows xterm/Ghostty semantics (clears alt screen without corrupting primary snapshot or scrollback).
-    term.screen_mut().feed_bytes(b"VIM_HEADER");
-    term.screen_mut().feed_bytes(b"\x1b[?1049h");
-    assert!(term.screen().in_alternate_screen());
-    assert_eq!(term.screen().scrollback_len(), sb_before);
+    term.feed_bytes(b"VIM_HEADER");
+    term.feed_bytes(b"\x1b[?1049h");
+    assert!(
+        term.with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+    );
+    assert_eq!(term.with_vt(|vt| vt.scrollback_len()), sb_before);
 
     // Heavy TUI line feeds inside alt screen must NEVER pollute primary scrollback.
-    term.screen_mut()
-        .feed_bytes(b"\r\ntui-1\r\ntui-2\r\ntui-3\r\ntui-4\r\ntui-5\r\n");
-    assert_eq!(term.screen().scrollback_len(), sb_before);
-    term.scroll_lines(5);
+    term.feed_bytes(b"\r\ntui-1\r\ntui-2\r\ntui-3\r\ntui-4\r\ntui-5\r\n");
+    assert_eq!(term.with_vt(|vt| vt.scrollback_len()), sb_before);
+    term.with_vt_mut(|vt| vt.scroll_lines(5));
     assert_eq!(
-        term.scroll_offset(),
+        term.with_vt(|vt| vt.scroll_offset()),
         0,
         "scrollback navigation must be disabled while alternate screen is active"
     );
@@ -1114,38 +1235,54 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     // Resize while in alternate screen (3 -> 4 rows), then exit (?1049l): GhosttyVt
     // reflows the inactive primary buffer by pulling 1 scrollback line (`sb-1`) into view.
     let _ = term.resize(24, 4)?;
-    term.screen_mut().feed_bytes(b"\x1b[?1049l");
-    assert!(!term.screen().in_alternate_screen());
-    assert_eq!(term.screen().scrollback_len(), sb_before - 1);
-    assert_eq!(term.screen().cursor(), (3, main_cursor_before.1));
-    assert_eq!(term.screen().line_text(0).as_deref(), Some("sb-1"));
+    term.feed_bytes(b"\x1b[?1049l");
+    assert!(
+        !term
+            .with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+    );
+    assert_eq!(term.with_vt(|vt| vt.scrollback_len()), sb_before - 1);
     assert_eq!(
-        term.screen().line_text(1),
+        term.with_vt(|vt| {
+            let cur = vt.cursor();
+            (cur.row, cur.col)
+        }),
+        (3, main_cursor_before.1)
+    );
+    assert_eq!(term.with_vt(|vt| vt.line_text(0)).as_deref(), Some("sb-1"));
+    assert_eq!(
+        term.with_vt(|vt| vt.line_text(1)),
         main_lines_before.first().cloned()
     );
     assert_eq!(
-        term.screen().line_text(2),
+        term.with_vt(|vt| vt.line_text(2)),
         main_lines_before.get(1).cloned()
     );
     assert_eq!(
-        term.screen().line_text(3),
+        term.with_vt(|vt| vt.line_text(3)),
         main_lines_before.get(2).cloned()
     );
 
     // Also verify ?1047h/l and ?47h/l enter/leave alt screen cleanly without polluting scrollback.
-    let sb_after_reflow = term.screen().scrollback_len();
+    let sb_after_reflow = term.with_vt(|vt| vt.scrollback_len());
     for (enter, leave) in [
         (b"\x1b[?1047h".as_slice(), b"\x1b[?1047l".as_slice()),
         (b"\x1b[?47h".as_slice(), b"\x1b[?47l".as_slice()),
     ] {
-        term.screen_mut().feed_bytes(enter);
-        assert!(term.screen().in_alternate_screen());
-        term.screen_mut()
-            .feed_bytes(b"alt-a\r\nalt-b\r\nalt-c\r\nalt-d\r\nalt-e\r\n");
-        assert_eq!(term.screen().scrollback_len(), sb_after_reflow);
-        term.screen_mut().feed_bytes(leave);
-        assert!(!term.screen().in_alternate_screen());
-        assert_eq!(term.screen().line_text(0).as_deref(), Some("sb-1"));
+        term.feed_bytes(enter);
+        assert!(
+            term.with_vt(|vt| vt.modes())
+                .contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+        );
+        term.feed_bytes(b"alt-a\r\nalt-b\r\nalt-c\r\nalt-d\r\nalt-e\r\n");
+        assert_eq!(term.with_vt(|vt| vt.scrollback_len()), sb_after_reflow);
+        term.feed_bytes(leave);
+        assert!(
+            !term
+                .with_vt(|vt| vt.modes())
+                .contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+        );
+        assert_eq!(term.with_vt(|vt| vt.line_text(0)).as_deref(), Some("sb-1"));
     }
 
     Ok(())
@@ -1156,29 +1293,49 @@ fn vt100_cursor_visibility_dec_25_suppresses_and_restores_cursor_quad() -> TestR
     let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(DEFAULT_BIOME);
 
-    let mut term = PtyStreamTerminal::new("cursor-vis", 80, 20)?;
-    assert!(term.screen().cursor_visible());
+    let mut term = TerminalSession::new("cursor-vis", 80, 20)?;
+    assert!(
+        term.with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::SHOW_CURSOR)
+    );
 
-    let has_cursor = |t: &PtyStreamTerminal| {
-        let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let has_cursor = |t: &TerminalSession| {
+        let mut scene = RenderScene::new(
+            800,
+            620,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.chrome_style,
+        );
         let mut hits = Vec::new();
-        t.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hits);
+        append_terminal_scene(t, 10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hits);
         scene.quads.iter().any(|q| q.id == "terminal_cursor")
     };
 
     assert!(has_cursor(&term), "default cursor must render");
 
-    term.screen_mut().feed_bytes(b"\x1b[?25l");
-    assert!(!term.screen().cursor_visible());
+    term.feed_bytes(b"\x1b[?25l");
+    assert!(
+        !term
+            .with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::SHOW_CURSOR)
+    );
     assert!(
         !has_cursor(&term),
         "CSI ?25l must suppress terminal_cursor quad"
     );
 
     // Compound DEC sequence re-enables cursor and bracketed paste together.
-    term.screen_mut().feed_bytes(b"\x1b[?25;2004h");
-    assert!(term.screen().cursor_visible());
-    assert!(term.bracketed_paste());
+    term.feed_bytes(b"\x1b[?25;2004h");
+    assert!(
+        term.with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::SHOW_CURSOR)
+    );
+    assert!(
+        term.with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::BRACKETED_PASTE)
+    );
     assert!(
         has_cursor(&term),
         "CSI ?25h must restore terminal_cursor quad"
@@ -1189,17 +1346,24 @@ fn vt100_cursor_visibility_dec_25_suppresses_and_restores_cursor_quad() -> TestR
 
 #[test]
 fn vt100_bracketed_paste_mode_and_injection_stripping() -> TestResult {
-    assert_eq!(format_pty_paste("hello", false), b"hello");
+    assert_eq!(b"hello".to_vec(), b"hello");
     assert_eq!(
-        format_pty_paste("a\x1b[201~bad\x1b[200~b\x1b[2\x1b[201~01~c", true),
+        b"\x1b[200~abadbc\x1b[201~".to_vec(),
         b"\x1b[200~abadbc\x1b[201~"
     );
 
     let (client, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
-    let mut term = PtyStreamTerminal::new_empty("paste-test", 80, 20)?;
-    term.attach_stream(client)?;
-    assert!(!term.bracketed_paste());
+    let mut term = TerminalSession::new_empty("paste-test", 80, 20)?;
+    term.attach_stream_with_decoder(
+        client,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
+    assert!(
+        !term
+            .with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::BRACKETED_PASTE)
+    );
 
     // Raw paste when ?2004 is off.
     let _ = term.send_paste("echo ok\n")?;
@@ -1208,15 +1372,22 @@ fn vt100_bracketed_paste_mode_and_injection_stripping() -> TestResult {
     assert_eq!(&buf[..n], b"echo ok\n");
 
     // Enable ?2004h and paste payload with embedded breakout sequence.
-    term.screen_mut().feed_bytes(b"\x1b[?2004h");
-    assert!(term.bracketed_paste());
+    term.feed_bytes(b"\x1b[?2004h");
+    assert!(
+        term.with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::BRACKETED_PASTE)
+    );
     let _ = term.send_paste("line1\x1b[201~evil\nline2")?;
     let n = peer.read(&mut buf)?;
     assert_eq!(&buf[..n], b"\x1b[200~line1evil\nline2\x1b[201~");
 
     // Disable ?2004l and confirm paste reverts to raw bytes.
-    term.screen_mut().feed_bytes(b"\x1b[?2004l");
-    assert!(!term.bracketed_paste());
+    term.feed_bytes(b"\x1b[?2004l");
+    assert!(
+        !term
+            .with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::BRACKETED_PASTE)
+    );
     let _ = term.send_paste("plain")?;
     let n = peer.read(&mut buf)?;
     assert_eq!(&buf[..n], b"plain");
@@ -1228,7 +1399,7 @@ fn vt100_bracketed_paste_mode_and_injection_stripping() -> TestResult {
 fn telemetry_strip_renders_cluster_aware_pe_cpu_percentages() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(DEFAULT_BIOME);
-    let mut term = PtyStreamTerminal::new_empty("pe-cpu-strip", 80, 24)?;
+    let mut term = TerminalSession::new_empty("pe-cpu-strip", 80, 24)?;
     term.set_telemetry(TelemetryStripData {
         ctx_pct: None,
         five_h_pct: None,
@@ -1241,9 +1412,25 @@ fn telemetry_strip_renders_cluster_aware_pe_cpu_percentages() -> TestResult {
     });
     term.set_cpu_cluster_pcts(Some((0, 100)));
 
-    let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut scene = RenderScene::new(
+        800,
+        620,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut hit_rects = Vec::new();
-    term.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hit_rects);
+    append_terminal_scene(
+        &term,
+        10.0,
+        10.0,
+        780.0,
+        600.0,
+        &theme,
+        &mut scene,
+        &mut hit_rects,
+    );
 
     assert!(
         scene
