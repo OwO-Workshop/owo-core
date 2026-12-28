@@ -465,6 +465,7 @@ pub(crate) fn drain_late_stream_open_reply(
     send_stream_close(stream, max_frame_bytes, sid, "late_timeout");
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_req<W: io::Write>(
     stream: &mut W,
@@ -795,6 +796,7 @@ pub(crate) fn request_pty_session_create<W: io::Write>(
     )
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_auth_perm_call<W: io::Write>(
     stream: &mut W,
@@ -940,6 +942,7 @@ pub(crate) fn publish_mux_state<W: io::Write>(
     write_frame(stream, &env, max_frame_bytes)
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_service_call_empty<W: io::Write>(
     stream: &mut W,
@@ -1215,6 +1218,7 @@ pub(crate) fn request_pty_stream_open<W: io::Write>(
     )
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_stream_open_with_framing<W: io::Write>(
     stream: &mut W,
@@ -1264,6 +1268,7 @@ pub(crate) fn request_pty_stream_open_with_framing<W: io::Write>(
     )
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_session_resize<W: io::Write>(
     stream: &mut W,
@@ -1390,6 +1395,7 @@ pub(crate) fn request_pty_session_rename<W: io::Write>(
     )
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_session_set_cwd<W: io::Write>(
     stream: &mut W,
@@ -1464,6 +1470,7 @@ pub(crate) fn request_pty_session_move<W: io::Write>(
     )
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_folder_create<W: io::Write>(
     stream: &mut W,
@@ -1555,6 +1562,7 @@ pub(crate) fn request_pty_folder_delete<W: io::Write>(
     )
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_pty_reconnect<W: io::Write>(
     stream: &mut W,
@@ -1797,7 +1805,6 @@ mod tests {
 
     #[test]
     fn sweep_expired_pending_reqs_handles_timeouts_retry_after_and_shm_backoff() -> TestResult {
-        // Anchor forward from `base` so Instant arithmetic never underflows on fresh VMs.
         let base = 1_000_u64;
         let stale = base;
         let fresh = base + 18_000;
@@ -1957,7 +1964,6 @@ mod tests {
         assert_eq!(pending.len(), 1, "fresh entry must remain pending");
         assert!(pending.contains_key(&35));
 
-        // Second buddy SHM timeout must advance backoff attempt further.
         let now2 = now + 30_000;
         pending.insert(
             37,
@@ -2013,7 +2019,6 @@ mod tests {
             assert_eq!(flags.pty_retry_after, Some(now2 + 2_000));
         }
 
-        // Remaining distinct branches: LogUnsubscribe, non-edit PtyPresetSync, non-buddy ServiceStart.
         pending.insert(51, in_flight(PendingMuxReq::LogUnsubscribe, base));
         pending.insert(
             53,
@@ -2164,7 +2169,6 @@ mod tests {
                 value: None,
             }]
         );
-        // Duplicate click while in-flight must be suppressed by the pending gate.
         let _ = shell.inject_batch(&allow_click, &clock)?;
         assert!(shell.take_helper_approval_actions().is_empty());
 
@@ -2539,7 +2543,6 @@ mod tests {
     fn wire_round_trip_pty_requests() -> TestResult {
         let mut h = WireHarness::new();
 
-        // Local create: clamps cols/rows and populates retry_args when explicit session_id is set.
         let cli_args = vec!["-l".to_owned()];
         let (create_id, args) = h.assert_ptyd_call("session_create", |b, n, p| {
             request_pty_session_create(
@@ -2588,7 +2591,6 @@ mod tests {
             .ok_or("expected retry_args")?
             .contains_key("session_id"));
 
-        // Preset create omits program/args and retry_args.
         let (preset_id, preset_args) = h.assert_ptyd_call("session_create", |b, n, p| {
             request_pty_session_create(
                 b,
@@ -2626,7 +2628,6 @@ mod tests {
             })
         ));
 
-        // Remote SSH create omits local program/args and forwards host_id/transport/ssh_target.
         let (_, ssh_args) = h.assert_ptyd_call("session_create", |b, n, p| {
             request_pty_session_create(
                 b,
@@ -2834,7 +2835,6 @@ mod tests {
         let dir = ShmTestDir::new("owo-mux-proto-late")?;
         let (mut rx_sock, mut tx_sock) = UnixStream::pair()?;
 
-        // 1. Late `transport == "fd"` reply: drains FD + 4-byte tag so follow-up frame stays aligned.
         let (fd_a, _fd_b) = UnixStream::pair()?;
         let owned: OwnedFd = fd_a.into();
         send_stream_fd(tx_sock.as_raw_fd(), &55u32.to_be_bytes(), owned.as_fd())?;
@@ -2872,7 +2872,6 @@ mod tests {
         assert_eq!(params.get("stream_id"), Some(&json!(55)));
         assert_eq!(params.get("reason"), Some(&json!("late_timeout")));
 
-        // 2. Late `transport == "shm"` reply: drains SHM FD and emits stream.close.
         let (_writer, shm_fd) = ShmRegion::create_unlinked(&dir.0, 4_096)?;
         send_stream_fd(tx_sock.as_raw_fd(), &56u32.to_be_bytes(), shm_fd.as_fd())?;
         drop(shm_fd);
@@ -2907,7 +2906,6 @@ mod tests {
         assert_eq!(method, METHOD_STREAM_CLOSE);
         assert_eq!(params.get("stream_id"), Some(&json!(56)));
 
-        // 3. Non-stream ResOk is a strict no-op (writes nothing to peer).
         let empty = Map::new();
         drain_late_stream_open_reply(&mut rx_sock, MAX_FRAME_BYTES, &empty);
         tx_sock.set_nonblocking(true)?;
@@ -2924,7 +2922,6 @@ mod tests {
         let dir = ShmTestDir::new("owo-mux-proto-shm")?;
         let (mut rx_sock, mut tx_sock) = UnixStream::pair()?;
 
-        // Happy path: explicit fd_kind = "shm".
         let (_w1, fd1) = ShmRegion::create_unlinked(&dir.0, 4_096)?;
         send_stream_fd(tx_sock.as_raw_fd(), &12u32.to_be_bytes(), fd1.as_fd())?;
         drop(fd1);
@@ -2935,7 +2932,6 @@ mod tests {
         assert_eq!(sid, 12);
         drop(got_fd);
 
-        // Happy path: absent fd_kind is allowed per protocol contract.
         let (_w2, fd2) = ShmRegion::create_unlinked(&dir.0, 4_096)?;
         send_stream_fd(tx_sock.as_raw_fd(), &13u32.to_be_bytes(), fd2.as_fd())?;
         drop(fd2);
@@ -2946,7 +2942,6 @@ mod tests {
         assert_eq!(sid2, 13);
         drop(got_fd2);
 
-        // Tag mismatch drains FD, returns close_sid = Some(14), and preserves framing sync.
         let (_w3, fd3) = ShmRegion::create_unlinked(&dir.0, 4_096)?;
         send_stream_fd(tx_sock.as_raw_fd(), &99u32.to_be_bytes(), fd3.as_fd())?;
         drop(fd3);
@@ -2958,7 +2953,6 @@ mod tests {
         assert_eq!(close_sid, Some(14));
         assert!(err_msg.contains("tag mismatch"));
 
-        // Unexpected transport == "fd" drains socket FD so follow-up frame decodes cleanly.
         let (sock_a, _sock_b) = UnixStream::pair()?;
         let sock_fd: OwnedFd = sock_a.into();
         send_stream_fd(tx_sock.as_raw_fd(), &15u32.to_be_bytes(), sock_fd.as_fd())?;
