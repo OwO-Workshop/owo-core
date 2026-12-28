@@ -196,14 +196,7 @@ def dump_rust_abilities(service: str, repo_root: Path | None = None) -> list[str
 def _swift_binary(spec: dict, repo_root: Path) -> Path:
     package = repo_root / spec["package"]
     product = spec["product"]
-    candidates = [
-        package / ".build/debug" / product,
-        package / ".build/release" / product,
-        repo_root / "target/debug" / product,
-    ]
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
+    # Always rebuild so a leftover .build binary cannot hide a command rename.
     build = _run(
         ["swift", "build", "--package-path", str(package), "--product", product],
         cwd=repo_root,

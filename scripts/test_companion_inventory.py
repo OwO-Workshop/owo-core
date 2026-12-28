@@ -208,6 +208,35 @@ class CompanionAudit(unittest.TestCase):
             with self.assertRaises(spec.SpecError):
                 spec.check_spec_artifact(root)
 
+    def test_swift_dump_rebuilds_before_using_existing_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / "swift/owo-frame"
+            binary = package / ".build/debug/owo-frame"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("stale", encoding="utf-8")
+            binary.chmod(0o755)
+            calls = []
+
+            def fake_run(cmd, cwd, env=None):
+                calls.append(cmd)
+
+                class Proc:
+                    returncode = 0
+                    stdout = ""
+                    stderr = ""
+
+                if cmd[:2] == ["swift", "build"]:
+                    binary.write_text("fresh", encoding="utf-8")
+                    binary.chmod(0o755)
+                return Proc()
+
+            with patch.object(spec, "_run", side_effect=fake_run):
+                path = spec._swift_binary(spec.WORKSPACE_PRODUCTS["frame"], root)
+            self.assertEqual(path, binary)
+            self.assertEqual(binary.read_text(encoding="utf-8"), "fresh")
+            self.assertTrue(any(cmd[:2] == ["swift", "build"] for cmd in calls))
+
     def test_debt_growth_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
