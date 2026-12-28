@@ -123,10 +123,6 @@ public struct SpeakPermissionsSnapshot: Sendable, Hashable {
             camera: adapter.cameraStatus()
         )
     }
-
-    public static func current() -> Self {
-        from(adapter: LiveMacTccOsAdapter())
-    }
 }
 
 public struct SpeakSetupStatus: Sendable {
