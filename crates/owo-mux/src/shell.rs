@@ -6498,8 +6498,8 @@ impl BoringShell {
 
     /// Synchronizes [`RightPanelState::ctx_agent`] with the active session:
     /// - Active `print:<device_id>` (`SessionKind::Print`) shows the tab-less Contextual Agent
-    ///   grounded in the active [`crate::print_view::PrintViewState`], preserving per-printer
-    ///   draft and conversation history across session switches.
+    ///   grounded in the active [`crate::print_view::PrintViewState`], preserving the per-printer
+    ///   PTY binding across session switches.
     /// - Non-print sessions clear `right_panel.ctx_agent` so `Tickets | Speak | Artifacts` render
     ///   unchanged.
     fn sync_print_context_agent(&mut self) {

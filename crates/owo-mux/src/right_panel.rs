@@ -144,7 +144,7 @@ const CTX_AGENT_MAX_LOG_LINES: usize = 12;
 /// Tab-less Contextual Agent panel state (`Figma 6:587` `RightPanel_ContextAgent (316px)`).
 ///
 /// Replaces the workspace `Tickets | Speak | Artifacts` tab strip for active `SessionKind::Print`
-/// sessions while grounding prompts and live status in the focused printer.
+/// sessions and hosts the embedded contextual PTY viewport plus live printer status.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextualAgentState {
     pub device_id: String,
@@ -248,7 +248,7 @@ impl ContextualAgentState {
         h
     }
 
-    /// Computes `(composer_rect, text_rect, rule_y, max_cols)` for `ctx_agent_input`.
+    /// Computes the reserved lower band used to keep the live-context card above the PTY viewport.
     fn input_geometry(&self, bounds: Rect) -> (Rect, Rect, f64, usize) {
         let safe_w = if bounds.width.is_finite() {
             bounds.width.max(24.0)
@@ -477,7 +477,7 @@ pub struct RightPanelState {
     /// When `Some`, replaces the `Tickets | Speak | Artifacts` tab strip with the tab-less
     /// Contextual Agent panel (`Figma 6:587` `RightPanel_ContextAgent (316px)`).
     pub ctx_agent: Option<ContextualAgentState>,
-    /// Whether the Contextual Agent multi-line `TextEditor` composer (`ctx_agent_input`) owns focus.
+    /// Whether the Contextual Agent terminal viewport (`ctx_agent_terminal`) owns focus.
     pub ctx_agent_focused: bool,
     /// Per-tab vertical scroll offsets in logical pixels (`[Tickets, Speak, Files/Artifacts]`).
     scroll_offsets_px: [f64; 3],
@@ -650,8 +650,8 @@ impl RightPanelState {
         self.ctx_agent.is_some()
     }
 
-    /// Maps a logical viewport point inside `panel_rect` to `(visual_row, visual_col, max_cols)`
-    /// inside the Contextual Agent `TextEditor`, if active.
+    /// Maps a logical viewport point inside `panel_rect` to the reserved lower-band coordinates,
+    /// if the contextual panel is active.
     #[must_use]
     pub fn ctx_agent_point_to_visual(
         &self,
@@ -2943,7 +2943,7 @@ impl RightPanelState {
             }
         }
 
-        // 3. Embedded PTY viewport replaces the former chat feed and composer.
+        // 3. Embedded PTY viewport.
         let term_top = (ctx_y + ctx_h + 6.0).min(bounds.bottom() - 24.0);
         let term_h = (bounds.bottom() - term_top - 6.0).max(24.0);
         let term_quad = SceneQuad::new(
