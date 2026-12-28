@@ -62,7 +62,7 @@ pub const PAD_HEARTBEAT_INTERVAL_MS: u64 = 500;
 /// Firmware timeout after which `OwO Pad` drops back to standard USB HID keyboard mode.
 pub const PAD_HEARTBEAT_TIMEOUT_MS: u64 = 1_500;
 
-/// 3-key chord detection window (`<= 60 ms`, `CHARTER.md` §6).
+/// Host 3-key chord window (`<= 60 ms`, `CHARTER.md` §6). Classification lives in Macros `GestureEngine`.
 pub const PAD_CHORD_WINDOW_MS: u64 = 60;
 
 /// Espressif ESP32-S3 USB Vendor ID for `OwO Terminal` (`CHARTER.md` §6).

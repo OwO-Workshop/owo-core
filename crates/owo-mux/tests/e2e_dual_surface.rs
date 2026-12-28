@@ -784,7 +784,7 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Inject 3-key chord <= 60ms (`k1 + 20ms + k2 + 20ms + k3 = 40ms`) on virtual OwO Pad!
+    // Inject three raw pad edges <= 60ms (`k1 + 20ms + k2 + 20ms + k3 = 40ms`); GestureEngine classifies the chord.
     let _ = call_service(
         &mut admin,
         "hw",

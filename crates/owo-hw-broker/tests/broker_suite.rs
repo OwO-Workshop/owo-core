@@ -218,7 +218,7 @@ fn standalone_pad_operates_with_zero_terminals_and_tracks_heartbeat_fallback() -
     assert!(!broker.pad().firmware_fallback_expected());
     assert!(!broker.pad().is_heartbeat_timed_out(1_000));
 
-    // Inject k1 + k2 + k3 chord within <= 60 ms while 0 Terminals are connected.
+    // Inject k1 + k2 + k3 raw edges within <= 60 ms while 0 Terminals are connected.
     let inject = broker.inject(&InjectBatchParams {
         surface: Some("hw".into()),
         events: vec![
@@ -1536,7 +1536,7 @@ fn sim_window_bridge_true_press_hold_chord_and_atomic_snapshot() -> TestResult {
         "hold duration between press and release must be preserved"
     );
 
-    // True 3-key chord across separate press events within <= 60 ms.
+    // Three raw key-down edges within <= 60 ms; GestureEngine classifies the chord.
     assert!(bridge.push_key_event(PadKey::K1, true));
     let (_, _) = broker.tick(Duration::ZERO)?;
     let _ = broker.advance_ms(20);
