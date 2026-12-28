@@ -407,8 +407,8 @@ if [ "$no_sign" -eq 1 ]; then
   sign_flag="--no-sign"
 fi
 
-bash "$ROOT_DIR/scripts/package-mux-app.sh" "$sign_flag" --bundle-version "$bundle_version" --binary "$mux_src_bin" --out "$staged_apps_dir"
-bash "$ROOT_DIR/scripts/package-buddy-app.sh" "$sign_flag" --bundle-version "$bundle_version" --binary "$buddy_src_bin" --out "$staged_apps_dir"
+python3 -B "$ROOT_DIR/scripts/package-owo.py" package --product mux "$sign_flag" --bundle-version "$bundle_version" --binary "$mux_src_bin" --out "$staged_apps_dir"
+python3 -B "$ROOT_DIR/scripts/package-owo.py" package --product buddy "$sign_flag" --bundle-version "$bundle_version" --binary "$buddy_src_bin" --out "$staged_apps_dir"
 
 rev_dir="$releases_dir/$rev"
 mv "$staging_dir" "$rev_dir"

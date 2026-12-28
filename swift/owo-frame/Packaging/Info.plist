@@ -28,5 +28,7 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>OwO Frame captures the screen only when you run a screenshot action.</string>
 </dict>
 </plist>

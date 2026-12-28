@@ -370,18 +370,12 @@ if [ "$UNSIGNED" -eq 0 ]; then
 fi
 
 if [ "$RUN_LINT" -eq 1 ]; then
-  if [ -z "$LINT_ENTITLEMENTS_PATH" ]; then
-    for candidate in \
-      "$WS_ROOT/../homebrew-owo/scripts/lint-entitlements.sh" \
-      "$WS_ROOT/../homebrew-owo-v2/scripts/lint-entitlements.sh"; do
-      if [ -f "$candidate" ]; then
-        LINT_ENTITLEMENTS_PATH="$candidate"
-        break
-      fi
-    done
+  if [ -n "$LINT_ENTITLEMENTS_PATH" ]; then
+    [ -f "$LINT_ENTITLEMENTS_PATH" ] || { echo "ERROR: lint-entitlements.sh not found at ${LINT_ENTITLEMENTS_PATH}" >&2; exit 1; }
+    bash "$LINT_ENTITLEMENTS_PATH" --artifacts "$OUT_DIR"
+  else
+    python3 -B "$WS_ROOT/scripts/package-owo.py" lint --app "$DEST_APP"
   fi
-  [ -n "$LINT_ENTITLEMENTS_PATH" ] && [ -f "$LINT_ENTITLEMENTS_PATH" ] || { echo "ERROR: lint-entitlements.sh not found at ${LINT_ENTITLEMENTS_PATH:-<auto>}" >&2; exit 1; }
-  bash "$LINT_ENTITLEMENTS_PATH" --artifacts "$OUT_DIR"
 fi
 
 if [ -n "$NOTARIZE_PROFILE" ]; then
