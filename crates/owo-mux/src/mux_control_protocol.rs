@@ -838,6 +838,7 @@ pub(crate) fn request_service_call<W: io::Write>(
     )
 }
 
+// Why: mux control-writer context is four args (stream, next_req_id, pending, max_frame_bytes) plus request fields and now_ms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_auth_perm_call<W: io::Write>(
     stream: &mut W,
