@@ -4,13 +4,15 @@
 //! `--load-filaments`).
 
 use std::collections::HashSet;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::core::config::{ensure_private_dir, resolve_owo_home};
+use crate::core::error::PrintError;
 use crate::slicer::backend::StagingDir;
 use crate::slicer::discovery::has_control_or_bidi;
 use crate::slicer::error::{PlateError, SlicerError};
@@ -18,6 +20,19 @@ use crate::slicer::error::{PlateError, SlicerError};
 pub const MAX_PRESET_BYTES: u64 = 1024 * 1024;
 const MAX_PRESET_NAME_LEN: usize = 256;
 const MAX_INHERIT_DEPTH: usize = 16;
+
+/// Maximum subdirectory depth scanned by [`scan_preset_json_files`] (depth 2 supports both
+/// `machine/foo.json` and `h2c/machine/foo.json`).
+pub const MAX_PRESET_SCAN_DEPTH: u8 = 2;
+
+/// A single regular non-symlink `.json` preset file discovered by [`scan_preset_json_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedPresetFile {
+    /// Forward-slash normalized path relative to the scanned root.
+    pub rel_path: String,
+    /// Full filesystem path to the preset file.
+    pub path: PathBuf,
+}
 
 /// Relative path under `$OWO_HOME` (or `~/.owo`) for seeded H2C starter presets.
 pub const DEFAULT_PROFILES_REL_PATH: &str = "products/print/profiles/h2c";
@@ -50,18 +65,13 @@ pub struct SeededH2cPresets {
 /// Resolves `$OWO_HOME/products/print/profiles/h2c` (or `~/.owo/products/print/profiles/h2c`).
 #[must_use]
 pub fn default_h2c_profiles_dir() -> Option<PathBuf> {
-    if let Some(owo_home) = std::env::var_os("OWO_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(owo_home).join(DEFAULT_PROFILES_REL_PATH));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".owo").join(DEFAULT_PROFILES_REL_PATH))
+    resolve_owo_home().map(|root| root.join(DEFAULT_PROFILES_REL_PATH))
 }
 
 /// Seeds the embedded H2C starter presets into `root` (`0700` dirs, `0600` files) without
 /// overwriting existing user-modified preset files. Rejects symlinked directories or files.
 pub fn seed_h2c_presets(root: &Path) -> Result<SeededH2cPresets, PlateError> {
-    ensure_safe_dir(root)?;
+    ensure_profiles_dir(root)?;
     let machine = seed_one_preset(root, H2C_MACHINE_REL, EMBEDDED_H2C_MACHINE_PRESET)?;
     let process = seed_one_preset(root, H2C_PROCESS_REL, EMBEDDED_H2C_PROCESS_PRESET)?;
     let filament = seed_one_preset(root, H2C_FILAMENT_REL, EMBEDDED_H2C_FILAMENT_PRESET)?;
@@ -82,37 +92,91 @@ pub fn seed_default_h2c_presets() -> Result<SeededH2cPresets, PlateError> {
     seed_h2c_presets(&root)
 }
 
-fn ensure_safe_dir(dir: &Path) -> Result<(), PlateError> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(PlateError::UnsafePath {
-                    path: dir.to_path_buf(),
-                    reason: "profiles directory must be a non-symlink directory".to_owned(),
-                });
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let mut builder = DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(dir).map_err(|source| PlateError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-            Ok(())
-        }
-        Err(source) => Err(PlateError::Io {
+fn ensure_profiles_dir(dir: &Path) -> Result<(), PlateError> {
+    ensure_private_dir(dir).map_err(|err| match err {
+        PrintError::Io(source) => PlateError::Io {
             path: dir.to_path_buf(),
             source,
-        }),
+        },
+        other => PlateError::UnsafePath {
+            path: dir.to_path_buf(),
+            reason: other.to_string(),
+        },
+    })
+}
+
+/// Scans `root` for regular non-symlink `.json` preset files up to [`MAX_PRESET_SCAN_DEPTH`]
+/// subdirectory levels, returning entries sorted by relative path.
+///
+/// Rejects symlinked or non-directory roots fail-closed and skips symlinked child entries.
+pub fn scan_preset_json_files(root: &Path) -> Result<Vec<ScannedPresetFile>, PlateError> {
+    let root_meta = fs::symlink_metadata(root).map_err(|source| PlateError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(PlateError::UnsafePath {
+            path: root.to_path_buf(),
+            reason: "profiles directory must be a regular non-symlink directory".to_owned(),
+        });
     }
+
+    let mut out = Vec::new();
+    scan_preset_json_dir(root, root, 0, &mut out)?;
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(out)
+}
+
+fn scan_preset_json_dir(
+    root: &Path,
+    dir: &Path,
+    depth: u8,
+    out: &mut Vec<ScannedPresetFile>,
+) -> Result<(), PlateError> {
+    let entries = fs::read_dir(dir).map_err(|source| PlateError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| PlateError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|source| PlateError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if depth < MAX_PRESET_SCAN_DEPTH {
+                scan_preset_json_dir(root, &path, depth + 1, out)?;
+            }
+            continue;
+        }
+        if meta.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(ScannedPresetFile { rel_path, path });
+        }
+    }
+    Ok(())
 }
 
 fn seed_one_preset(root: &Path, rel: &str, contents: &str) -> Result<PathBuf, PlateError> {
     let target = root.join(rel);
     if let Some(parent) = target.parent() {
-        ensure_safe_dir(parent)?;
+        ensure_profiles_dir(parent)?;
     }
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
@@ -765,6 +829,85 @@ mod tests {
 
         let filament = load_preset(&root.join("filament/owo-pla-h2c.json"))?;
         assert_eq!(filament.kind, PresetKind::Filament);
+        Ok(())
+    }
+
+    #[test]
+    fn seed_h2c_presets_tightens_existing_0755_dir_to_0700()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-printd-profiles-0700-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("machine"))?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(root.join("machine"), fs::Permissions::from_mode(0o755))?;
+
+        let _seeded = seed_h2c_presets(&root)?;
+        assert_eq!(
+            fs::symlink_metadata(&root)?.permissions().mode() & 0o777,
+            0o700,
+            "existing profiles root must be tightened to 0700"
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("machine"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "existing machine preset dir must be tightened to 0700"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_preset_json_files_rejects_symlink_root_skips_symlink_children_and_enforces_depth_2()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "owo-printd-scan-presets-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("profiles");
+        fs::create_dir_all(root.join("h2c/machine"))?;
+        fs::create_dir_all(root.join("machine"))?;
+        fs::create_dir_all(root.join("a/b/c"))?;
+        fs::write(root.join("top.json"), EMBEDDED_H2C_MACHINE_PRESET)?;
+        fs::write(root.join("machine/m.json"), EMBEDDED_H2C_MACHINE_PRESET)?;
+        fs::write(root.join("h2c/machine/custom.json"), EMBEDDED_H2C_MACHINE_PRESET)?;
+        fs::write(root.join("a/b/c/too_deep.json"), EMBEDDED_H2C_MACHINE_PRESET)?;
+        fs::write(root.join("ignore.txt"), b"not json")?;
+
+        // Symlinked file and symlinked directory children must be skipped.
+        symlink(root.join("top.json"), root.join("linked.json"))?;
+        let external = base.join("external");
+        fs::create_dir_all(&external)?;
+        fs::write(external.join("outside.json"), EMBEDDED_H2C_MACHINE_PRESET)?;
+        symlink(&external, root.join("linked_dir"))?;
+
+        // Symlinked root must fail closed with UnsafePath.
+        let sym_root = base.join("sym_profiles");
+        symlink(&root, &sym_root)?;
+        assert!(matches!(
+            scan_preset_json_files(&sym_root),
+            Err(PlateError::UnsafePath { .. })
+        ));
+
+        let found = scan_preset_json_files(&root)?;
+        let rels: Vec<&str> = found.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec!["h2c/machine/custom.json", "machine/m.json", "top.json"]
+        );
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }

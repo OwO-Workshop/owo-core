@@ -4,7 +4,6 @@
 
 use thiserror::Error;
 
-use crate::core::lan_ip::LanIpError;
 use crate::core::printer_id::PrinterIdError;
 
 /// Top-level error type for OwO Print core domain, firewall, config, and backend operations.
@@ -78,8 +77,4 @@ pub enum PrintError {
     /// Printer id failed validation.
     #[error(transparent)]
     PrinterId(#[from] PrinterIdError),
-
-    /// IP literal failed LAN validation.
-    #[error(transparent)]
-    LanIp(#[from] LanIpError),
 }

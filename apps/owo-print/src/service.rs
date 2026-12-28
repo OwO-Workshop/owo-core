@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::bambu::mqtt::schema::format_hms_code;
 use crate::core::backend::PrinterBackend;
 use crate::core::domain::{
     AmsMapping, AmsSlotRef, LightMode, PrinterCommand, PrinterModel, PrinterTelemetry,
@@ -27,12 +26,12 @@ use crate::models::ModelLibrary;
 use crate::shm_camera::ShmCameraWriter;
 use crate::slicer::backend::StagingDir;
 use crate::slicer::{
-    InspectLimits, InspectOptions, LoadedTray, PartFilament, ProjectSettingsSummary,
+    InspectLimits, InspectOptions, LoadedTray, PartFilament, PlateError, ProjectSettingsSummary,
     SLICE_GCODE_FORBIDDEN_COMMANDS, SliceRequest, SlicedArchiveManifest, SlicedPlateManifest,
     SlicerBackend, SlotMapError, SlotMappingPlan, TraySource, build_objects,
     canonicalize_output_path, inspect_3mf_reader, inspect_plate_gcode_safety_reader, loaded_trays,
     match_tray_by_color, model_settings_config, plan_filament_slots, plate_filaments,
-    seed_default_h2c_presets, seed_h2c_presets, stage_with_model_settings,
+    scan_preset_json_files, seed_default_h2c_presets, seed_h2c_presets, stage_with_model_settings,
     topology_from_telemetry, unique_slice_output_path,
 };
 
@@ -424,10 +423,7 @@ pub fn build_print_view_state_payload(
             .take(MAX_STATUS_HMS_ALERTS)
             .map(|alert| {
                 let mut obj = Map::new();
-                obj.insert(
-                    "code".to_owned(),
-                    Value::String(format_hms_code(alert.attr, alert.code)),
-                );
+                obj.insert("code".to_owned(), Value::String(alert.formatted_code()));
                 obj.insert("severity".to_owned(), json!(alert.severity));
                 if let Some(msg) = alert
                     .message
@@ -724,13 +720,16 @@ impl PrintService {
     }
 
     fn call_list_profiles(&self) -> Result<Map<String, Value>, ServiceError> {
-        let mut profiles = Vec::new();
-        if let Some(ref dir) = self.profiles_dir
-            && dir.is_dir()
-        {
-            collect_json_profiles(dir, dir, 0, &mut profiles);
-        }
-        profiles.sort();
+        let profiles = match self.profiles_dir.as_deref() {
+            None => Vec::new(),
+            Some(dir) => match scan_preset_json_files(dir) {
+                Ok(files) => files.into_iter().map(|f| f.rel_path).collect(),
+                Err(PlateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                    Vec::new()
+                }
+                Err(err) => return Err(ServiceError::Failed(err.to_string())),
+            },
+        };
         let mut out = Map::new();
         out.insert(
             "profiles".to_owned(),
@@ -1551,36 +1550,6 @@ fn validate_local_job_archive(
     }))
 }
 
-fn collect_json_profiles(root: &Path, dir: &Path, depth: u8, out: &mut Vec<String>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() && depth < 2 {
-            collect_json_profiles(root, &path, depth + 1, out);
-        } else if meta.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push(rel);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1834,6 +1803,59 @@ mod tests {
         // Offline payload with oversized device_id/device_name must also stay <= 4,096 B.
         let offline_huge = build_print_view_state_payload(&huge_name, &huge_name, None);
         assert!(serde_json::to_vec(&offline_huge)?.len() <= PRINT_STATE_MAX_BYTES);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn call_list_profiles_rejects_symlinked_root_skips_symlink_child_and_lists_depth2()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "owo-printd-service-profiles-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+
+        let models = ModelLibrary::open(base.join("models"))?;
+        let real_profiles = base.join("real_profiles");
+        let nested = real_profiles.join("h2c/machine");
+        fs::create_dir_all(&nested)?;
+        let custom_json = nested.join("custom.json");
+        fs::write(&custom_json, crate::slicer::EMBEDDED_H2C_MACHINE_PRESET)?;
+        let too_deep = real_profiles.join("a/b/c");
+        fs::create_dir_all(&too_deep)?;
+        fs::write(
+            too_deep.join("deep.json"),
+            crate::slicer::EMBEDDED_H2C_MACHINE_PRESET,
+        )?;
+        symlink(&custom_json, real_profiles.join("linked.json"))?;
+
+        // Fixture (a): symlinked profiles_dir root must be rejected (never list presets via root symlink).
+        let symlink_root = base.join("symlink_profiles");
+        symlink(&real_profiles, &symlink_root)?;
+        let mut sym_svc = PrintService::new(models.clone());
+        sym_svc.set_profiles_dir(symlink_root.clone());
+        let sym_res = sym_svc.handle_call("print.list_profiles", &Map::new()).await;
+        assert!(
+            sym_res.is_err(),
+            "call_list_profiles must reject symlinked profiles_dir root, got {sym_res:?}"
+        );
+
+        // Fixture (b): real profiles_dir lists depth-2 regular .json and skips symlinked child & depth-3.
+        let mut real_svc = PrintService::new(models);
+        real_svc.set_profiles_dir(real_profiles.clone());
+        let real_res = real_svc
+            .handle_call("print.list_profiles", &Map::new())
+            .await?;
+        assert_eq!(
+            real_res.get("profiles"),
+            Some(&json!(["h2c/machine/custom.json"]))
+        );
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }
