@@ -699,6 +699,7 @@ impl HwBroker {
     /// Constructs an [`HwBroker`] with explicit [`PadTransport`] and [`TerminalTransport`]
     /// implementations (defaulting virtual/sim adapters to [`AlwaysGrantedPermissionBackend`] so
     /// headless tests never touch macOS TCC).
+    // Why: constructor takes explicit pad and terminal transports plus clock, budget, and watch flags.
     #[allow(clippy::too_many_arguments)]
     pub fn with_transports(
         adapter_mode: AdapterMode,
@@ -730,6 +731,7 @@ impl HwBroker {
     }
 
     /// Constructs an [`HwBroker`] with explicit transports and an injectable [`PermissionBackend`].
+    // Why: constructor injects pad, terminal, and permission backends plus clock, budget, and watch flags.
     #[allow(clippy::too_many_arguments)]
     pub fn with_transports_and_permissions(
         adapter_mode: AdapterMode,
