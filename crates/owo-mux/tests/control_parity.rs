@@ -3,6 +3,8 @@
 mod clipboard;
 #[path = "control_parity/session_switch.rs"]
 mod session_switch;
+#[path = "control_parity/mixed_surfaces.rs"]
+mod mixed_surfaces;
 #[path = "control_parity/links.rs"]
 mod links;
 #[path = "control_parity/presets.rs"]
@@ -740,4 +742,9 @@ fn auth_permissions_tier5_parity() -> Result {
 #[test]
 fn ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scraping() -> Result {
     telemetry::ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scraping()
+}
+
+#[test]
+fn mixed_surface_session_parity() -> Result {
+    mixed_surfaces::replay()
 }

@@ -462,7 +462,7 @@ impl SessionLedger {
         self.entries.values().filter(|e| !e.tracked).count()
     }
 
-    /// Returns `true` when `session_id` is registered as a tracked live or print session.
+    /// Returns `true` when `session_id` is registered as a tracked live session.
     #[must_use]
     pub fn is_tracked(&self, session_id: &str) -> bool {
         self.entries.get(session_id).is_some_and(|e| e.tracked)
@@ -1428,20 +1428,19 @@ impl SessionLedger {
     }
 
     /// Atomically prunes dead sessions across both [`CwdSlot`] and [`TelemetrySlot`] while
-    /// preserving all live PTY sessions (`live_ids`) and non-PTY sessions (`non_pty_ids`, i.e.
-    /// `SessionKind::Print` and `SessionKind::ExternalApp`) across `ptyd` refreshes (`#455`,
-    /// `#526`, `#553`).
+    /// preserving every live session ID supplied by the caller (PTY IDs plus
+    /// [`crate::surface_registry::SurfaceRegistry::all_live_session_ids`]) across `ptyd`
+    /// refreshes (`#455`, `#526`, `#553`, `#602`).
     ///
-    /// Invalid session IDs in `live_ids`/`non_pty_ids` are ignored fail-closed. Valid IDs are
-    /// marked tracked so live/non-PTY sessions never consume the [`MAX_UNTRACKED_SESSIONS`] orphan
-    /// budget. Returns the number of dead entries pruned.
-    pub fn retain_live<'a, L, P>(&mut self, live_ids: L, non_pty_ids: P) -> usize
+    /// Invalid session IDs in `live_ids` are ignored fail-closed. Valid IDs are marked tracked
+    /// so live sessions never consume the [`MAX_UNTRACKED_SESSIONS`] orphan budget. Returns the
+    /// number of dead entries pruned.
+    pub fn retain_live<'a, L>(&mut self, live_ids: L) -> usize
     where
         L: IntoIterator<Item = &'a str>,
-        P: IntoIterator<Item = &'a str>,
     {
         let mut keep: HashSet<&'a str> = HashSet::new();
-        for id in live_ids.into_iter().chain(non_pty_ids) {
+        for id in live_ids {
             if is_valid_session_id(id) {
                 keep.insert(id);
             }
@@ -2698,7 +2697,7 @@ mod tests {
 
         // Refresh reports only `live-1` (plus an invalid ID that must be ignored) while
         // `print:bambu-a1` is passed in `print_ids`.
-        let pruned = ledger.retain_live(["live-1", "bad\u{202E}id"], ["print:bambu-a1"]);
+        let pruned = ledger.retain_live(["live-1", "bad\u{202E}id", "print:bambu-a1"]);
         assert_eq!(pruned, 2, "must prune both dead-1 and orphan-dead");
 
         assert!(ledger.cwd_slot("dead-1").is_none());

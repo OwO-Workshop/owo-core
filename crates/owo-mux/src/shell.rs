@@ -17,89 +17,89 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use owo_ctl::agent_profile::{
-    OscProgramStatusKind, OscProgramStatusState, ProviderQuotaReading, SessionTelemetry,
-    normalize_agent_slug,
+    normalize_agent_slug, OscProgramStatusKind, OscProgramStatusState, ProviderQuotaReading,
+    SessionTelemetry,
 };
 use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 use owo_ctl::{
     CaptureRequest, CaptureResult, Clock, CtlError, InjectBatchParams, InjectEvent, LayoutRect,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::anim::{OrganicAnim, SeededAnimation, derive_anim_seed};
+use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{
-    ALL_BUDDIES, AtlasError, AtlasSpriteSheet, BuddyBadge, BuddyCatalog, BuddyEntryMeta, BuddyPose,
-    BuddyStyle,
+    AtlasError, AtlasSpriteSheet, BuddyBadge, BuddyCatalog, BuddyEntryMeta, BuddyPose, BuddyStyle,
+    ALL_BUDDIES,
 };
 use crate::biome_art::{self, PrimaryFrameRects};
 use crate::clock::is_within_window;
 use crate::headless::{
-    CaptureModal, CapturePopover, DOUBLE_TAP_WINDOW_MS, DispatchedInput, HOLD_DELETE_THRESHOLD_MS,
-    HeadlessCaptureState, HeadlessMuxHost, InputInjector, LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH,
-    SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
-    resolve_owo_home,
+    resolve_owo_home, CaptureModal, CapturePopover, DispatchedInput, HeadlessCaptureState,
+    HeadlessMuxHost, InputInjector, DOUBLE_TAP_WINDOW_MS, HOLD_DELETE_THRESHOLD_MS,
+    LEFT_RAIL_WIDTH, RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y,
+    STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use crate::left_rail::{
-    DropTarget, FolderGroup, HabitatPropSide, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT, KeybarKeyId,
+    resolve_habitat_hat, DropTarget, FolderGroup, HabitatPropSide, KeybarKeyId,
     LeftRailRenderOptions, LeftRailState, SessionDropOutcome, SessionItem, SessionKind,
-    SessionLinkState, SessionStatus, resolve_habitat_hat,
+    SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
 };
 use crate::live_data::{
-    LivePtyFolderMeta, LivePtySessionMeta, local_hostname, user_home_dir, workspace_name_from_cwd,
+    local_hostname, user_home_dir, workspace_name_from_cwd, LivePtyFolderMeta, LivePtySessionMeta,
 };
 use crate::monitor_wire::{
-    MonitorAction, MonitorWireState, format_attention_kind, format_cost_usd,
-    format_token_breakdown, sanitize_telemetry_display,
+    format_attention_kind, format_cost_usd, format_token_breakdown, sanitize_telemetry_display,
+    MonitorAction, MonitorWireState,
 };
-use crate::pack_loader::{RuntimePackLoadReport, load_buddy_sheet_from_dir, load_runtime_packs};
-use crate::palette::{DEFAULT_BIOME, PaletteRegistry, ResolvedTheme};
+use crate::pack_loader::{load_buddy_sheet_from_dir, load_runtime_packs, RuntimePackLoadReport};
+use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BIOME};
 use crate::pty_pool::{PollTerminalResult, PtyWorkerPool};
 use crate::px_icon::{
-    BuddyAccessory, BuddyHat, PxIcon, buddy_accessory_preview_sprite, buddy_hat_preview_sprite,
+    buddy_accessory_preview_sprite, buddy_hat_preview_sprite, BuddyAccessory, BuddyHat, PxIcon,
 };
 use crate::raster::{
-    DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_SIZE, TerminalCellMetrics,
     clamp_terminal_font_size, measure_terminal_font_metrics, normalize_terminal_font_family,
+    TerminalCellMetrics, DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_SIZE,
 };
 use crate::render_target::{
-    BoringSlotBridge, ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
-    DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, MuxSlotBridge, Rect, RenderError, RenderScene,
-    SceneQuad, SceneText, TextAlign, Z_BACKDROP, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, Z_POPOVER,
+    BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, Rect, RenderError, RenderScene,
+    SceneQuad, SceneText, TextAlign, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
+    DEFAULT_CAPTURE_WIDTH, Z_BACKDROP, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, Z_POPOVER,
 };
 use crate::right_panel::{
-    AgentLogKind, ContextualAgentState, RightPanelState, RightPanelTab, contrast_on_accent,
-    is_light_theme, modal_scrim_color, push_px_icon_themed,
+    contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed, AgentLogKind,
+    ContextualAgentState, RightPanelState, RightPanelTab,
 };
 use crate::session_ledger::{
-    CwdUpdate, ExplicitUsageOutcome, LayerBOutcome, LayerBProbe, SessionLedger,
-    TelemetryRejectReason, is_valid_session_id,
+    is_valid_session_id, CwdUpdate, ExplicitUsageOutcome, LayerBOutcome, LayerBProbe,
+    SessionLedger, TelemetryRejectReason,
+};
+use crate::session_presets::{
+    is_builtin_preset_id, is_valid_agent_kind, is_valid_preset_icon, sanitize_folder_prefix,
+    slugify_preset_id, split_command_args, validate_preset_list, PRESET_ICON_SLUGS,
 };
 pub use crate::session_presets::{CustomSessionPreset, SessionPresetError, SessionWorkspaceMode};
-use crate::session_presets::{
-    PRESET_ICON_SLUGS, is_builtin_preset_id, is_valid_agent_kind, is_valid_preset_icon,
-    sanitize_folder_prefix, slugify_preset_id, split_command_args, validate_preset_list,
-};
 use crate::settings_view::SettingsViewState;
 use crate::terminal_input::{
-    TerminalKey, TerminalKeyEventKind, TerminalModifiers, encode_focus_event, encode_key_event,
-    is_appkit_function_pua,
+    encode_focus_event, encode_key_event, is_appkit_function_pua, TerminalKey,
+    TerminalKeyEventKind, TerminalModifiers,
 };
-use crate::terminal_surface::{SurfaceScrollAction, main_frame_rect};
+use crate::terminal_surface::{main_frame_rect, SurfaceScrollAction};
 use crate::terminal_vt::{
-    PromptJumpDirection, PromptJumpResult, TermModes, sanitize_terminal_title,
+    sanitize_terminal_title, PromptJumpDirection, PromptJumpResult, TermModes,
 };
 use crate::terminal_workspace::{
-    ReplayFrameDecoder, ResizeRequest, TelemetryStripData, TerminalError, TerminalMouseAction,
-    TerminalMouseButton, TerminalRenderOptions, TerminalSession, TerminalWorkspace,
-    terminal_grid_for_pane_with_metrics,
+    terminal_grid_for_pane_with_metrics, ReplayFrameDecoder, ResizeRequest, TelemetryStripData,
+    TerminalError, TerminalMouseAction, TerminalMouseButton, TerminalRenderOptions,
+    TerminalSession, TerminalWorkspace,
 };
 use crate::text_editor::{
-    DroppedPayload, FormattedDrop, TextEditor, TextEditorRenderSpec, append_text_editor_visuals,
-    format_dropped_payload, text_editor_point_to_visual,
+    append_text_editor_visuals, format_dropped_payload, text_editor_point_to_visual,
+    DroppedPayload, FormattedDrop, TextEditor, TextEditorRenderSpec,
 };
 use crate::top_bar::{AuthFocusItem, TopBarState};
-use crate::{ChromeStyle, MonitorOverlay, chrome_style_as_str};
+use crate::{chrome_style_as_str, ChromeStyle, MonitorOverlay};
 
 /// Double-tap arrow window unified with [`DOUBLE_TAP_WINDOW_MS`] (`300ms`).
 pub const ARROW_DOUBLE_TAP_WINDOW_MS: u64 = DOUBLE_TAP_WINDOW_MS;
@@ -1757,11 +1757,10 @@ pub struct BoringShell {
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
     terminal_status: TerminalBootstrapStatus,
     habitat_slot: Box<dyn MuxSlotBridge>,
-    pub print_views: BTreeMap<String, crate::print_view::PrintViewState>,
+    surfaces: crate::surface_registry::SurfaceRegistry,
     print_ctx_agents: BTreeMap<String, ContextualAgentState>,
     ctx_agent_selecting: bool,
     ctx_agent_request_ids: HashMap<u64, String>,
-    pub external_views: BTreeMap<String, crate::external_view::ExternalAppViewState>,
     buddy_ctx_agent: ContextualAgentState,
     context_agent_pref: String,
     context_agent_effort: String,
@@ -1998,11 +1997,10 @@ impl BoringShell {
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
-            print_views: BTreeMap::new(),
+            surfaces: crate::surface_registry::SurfaceRegistry::new(),
             print_ctx_agents: BTreeMap::new(),
             ctx_agent_selecting: false,
             ctx_agent_request_ids: HashMap::new(),
-            external_views: BTreeMap::new(),
             buddy_ctx_agent: ContextualAgentState::for_buddy("Workspace"),
             context_agent_pref: "auto".to_owned(),
             context_agent_effort: "low".to_owned(),
@@ -2155,11 +2153,10 @@ impl BoringShell {
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
-            print_views: BTreeMap::new(),
+            surfaces: crate::surface_registry::SurfaceRegistry::new(),
             print_ctx_agents: BTreeMap::new(),
             ctx_agent_selecting: false,
             ctx_agent_request_ids: HashMap::new(),
-            external_views: BTreeMap::new(),
             buddy_ctx_agent: ContextualAgentState::for_buddy("Workspace"),
             context_agent_pref: "auto".to_owned(),
             context_agent_effort: "low".to_owned(),
@@ -3286,10 +3283,10 @@ impl BoringShell {
         } else if is_paste && self.any_overlay_open() {
             Ok("paste:blocked".to_owned())
         } else if !self.any_overlay_open() {
-            if self.is_active_session_print() {
+            if self.active_is_print_surface() {
                 return Ok(format!("{prefix}:print_readonly"));
             }
-            if self.is_active_session_external_app() {
+            if !self.active_accepts_pty_input() {
                 return Ok(format!("{prefix}:external_app_readonly"));
             }
             if self.focused_panel.is_some() {
@@ -4048,7 +4045,7 @@ impl BoringShell {
 
     fn queue_close_session_action(&mut self, sid: &str, external_svc: Option<String>) {
         if let Some(service_id) = external_svc {
-            self.external_views.remove(sid);
+            self.surfaces.external_views_mut().remove(sid);
             self.lock_outbox()
                 .pty_actions
                 .push(PtyShellAction::CloseExternalApp { service_id });
@@ -5643,8 +5640,8 @@ impl BoringShell {
     ) -> crate::screensaver_roam::RoamLayoutSnapshot {
         use crate::left_rail::HABITAT_STAGE_MIN_X;
         use crate::screensaver_roam::{
-            RoamLayoutSnapshot, RoamLedge, RoamLedgeKind, STREAMING_OUTPUT_COOLDOWN_MS,
-            SessionCardAnchor,
+            RoamLayoutSnapshot, RoamLedge, RoamLedgeKind, SessionCardAnchor,
+            STREAMING_OUTPUT_COOLDOWN_MS,
         };
         use crate::terminal_surface::telemetry_frame_rect;
 
@@ -6412,7 +6409,7 @@ impl BoringShell {
     #[must_use]
     pub fn active_print_view(&self) -> Option<&crate::print_view::PrintViewState> {
         let device_id = self.active_print_device_id()?;
-        self.print_views.get(device_id)
+        self.surfaces.print_views().get(device_id)
     }
 
     /// Returns the owning `service_id` when a `SessionKind::ExternalApp` tile is focused.
@@ -6428,7 +6425,7 @@ impl BoringShell {
     pub fn active_external_view(&self) -> Option<&crate::external_view::ExternalAppViewState> {
         let active = self.left_rail.active_session()?;
         active.kind.external_app_service_id()?;
-        self.external_views.get(&active.id)
+        self.surfaces.external_views().get(&active.id)
     }
 
     /// Returns the OS PID of the currently focused docked external app (when known and `> 0`),
@@ -6440,8 +6437,7 @@ impl BoringShell {
             .filter(|&pid| pid > 0)
     }
 
-    pub(crate) fn remove_external_session(&mut self, session_id: &str) -> bool {
-        self.external_views.remove(session_id);
+    pub(crate) fn remove_registered_session(&mut self, session_id: &str) -> bool {
         self.cleanup_removed_session_state(session_id);
         let was_active = self.left_rail.active_session_id() == session_id;
         if self.left_rail.delete_session(session_id) && was_active {
@@ -6452,30 +6448,11 @@ impl BoringShell {
         false
     }
 
-    pub(crate) fn clear_external_sessions_for_service(&mut self, service_id: &str) -> bool {
-        let target_svc = service_id.trim();
-        self.external_views.retain(|_, v| {
-            !target_svc.is_empty() && !v.service_id.eq_ignore_ascii_case(target_svc)
-        });
-        let ext_ids: Vec<String> = self
-            .left_rail
-            .sessions()
-            .iter()
-            .filter(|s| {
-                s.kind.external_app_service_id().is_some_and(|svc| {
-                    target_svc.is_empty() || svc.eq_ignore_ascii_case(target_svc)
-                })
-            })
-            .map(|s| s.id.clone())
-            .collect();
-        for sid in &ext_ids {
-            self.cleanup_removed_session_state(sid);
-        }
-        let was_active = self
-            .active_external_service_id()
-            .is_some_and(|svc| target_svc.is_empty() || svc.eq_ignore_ascii_case(target_svc));
-        self.left_rail.remove_external_sessions(target_svc);
-        if was_active {
+    pub(crate) fn remove_external_session(&mut self, session_id: &str) -> bool {
+        self.surfaces.external_views_mut().remove(session_id);
+        self.cleanup_removed_session_state(session_id);
+        let was_active = self.left_rail.active_session_id() == session_id;
+        if self.left_rail.delete_session(session_id) && was_active {
             self.sync_terminal_session();
             self.anim_dirty = true;
             return true;
@@ -6484,12 +6461,12 @@ impl BoringShell {
     }
 
     fn ordered_print_views(&self, limit: usize) -> Vec<&crate::print_view::PrintViewState> {
-        let mut out = Vec::with_capacity(self.print_views.len().min(limit));
+        let mut out = Vec::with_capacity(self.surfaces.print_views().len().min(limit));
         let active_id = self.active_print_view().map(|pv| {
             out.push(pv);
             pv.device_id.as_str()
         });
-        for pv in self.print_views.values() {
+        for pv in self.surfaces.print_views().values() {
             if out.len() >= limit {
                 break;
             }
@@ -6501,7 +6478,7 @@ impl BoringShell {
     }
 
     pub(crate) fn remove_print_device(&mut self, device_id: &str) -> bool {
-        self.print_views.remove(device_id);
+        self.surfaces.print_views_mut().remove(device_id);
         self.print_ctx_agents.remove(device_id);
         self.ctx_agent_request_ids.retain(|_, dev| dev != device_id);
         if self
@@ -6525,8 +6502,9 @@ impl BoringShell {
         false
     }
 
+    #[cfg(test)]
     pub(crate) fn clear_print_devices(&mut self) -> bool {
-        self.print_views.clear();
+        self.surfaces.print_views_mut().clear();
         self.print_ctx_agents.clear();
         self.ctx_agent_request_ids.clear();
         self.right_panel.ctx_agent = None;
@@ -6541,8 +6519,9 @@ impl BoringShell {
         for sid in &print_ids {
             self.cleanup_removed_session_state(sid);
         }
-        let was_active_print = self.is_active_session_print();
-        self.left_rail.remove_print_sessions();
+        let was_active_print = self.active_is_print_surface();
+        self.left_rail
+            .remove_surface_tiles_matching(|s| s.kind == SessionKind::Print);
         if was_active_print {
             self.sync_terminal_session();
             self.anim_dirty = true;
@@ -6552,7 +6531,7 @@ impl BoringShell {
     }
 
     fn print_device_exists(&self, device_id: &str) -> bool {
-        self.print_views.contains_key(device_id)
+        self.surfaces.print_views().contains_key(device_id)
             || self.left_rail.sessions().iter().any(|s| {
                 s.kind == SessionKind::Print
                     && s.id
@@ -6580,20 +6559,24 @@ impl BoringShell {
     /// - Non-print sessions clear `right_panel.ctx_agent` so `Tickets | Speak | Artifacts` render
     ///   unchanged.
     fn sync_print_context_agent(&mut self) {
-        if !self.is_active_session_print() {
+        let Some(descriptor) = self.active_context_descriptor() else {
             if self.right_panel.ctx_agent.is_some() || self.right_panel.ctx_agent_focused {
                 self.stash_active_ctx_agent();
             }
+            return;
+        };
+        if !self.active_is_print_surface() {
+            self.sync_registered_context_agent(&descriptor);
             return;
         }
 
         let device_id = self
             .active_print_device_id()
-            .unwrap_or("default")
+            .unwrap_or(descriptor.device_id.as_str())
             .to_owned();
 
         let (session_name, status_badge, context_status_line, context_temps_line, ams_slots) =
-            if let Some(pv) = self.print_views.get(&device_id) {
+            if let Some(pv) = self.surfaces.print_views().get(&device_id) {
                 let name = if pv.device_name.trim().is_empty() {
                     self.left_rail
                         .active_session()
@@ -6677,6 +6660,56 @@ impl BoringShell {
         );
     }
 
+    fn sync_registered_context_agent(
+        &mut self,
+        descriptor: &crate::surface_registry::SurfaceContextDescriptor,
+    ) {
+        if self
+            .right_panel
+            .ctx_agent
+            .as_ref()
+            .is_some_and(|existing| existing.device_id != descriptor.device_id)
+        {
+            self.stash_active_ctx_agent();
+        }
+        let agent = if let Some(active) = self.right_panel.ctx_agent.as_mut() {
+            active
+        } else {
+            let restored = self
+                .print_ctx_agents
+                .remove(&descriptor.device_id)
+                .unwrap_or_else(|| {
+                    ContextualAgentState::for_print(
+                        descriptor.device_id.clone(),
+                        descriptor.title.clone(),
+                    )
+                });
+            self.right_panel.ctx_agent.insert(restored)
+        };
+        agent.session_name = descriptor.title.clone();
+        agent.status_badge = if descriptor.badge.is_empty() {
+            "CONTEXT".to_owned()
+        } else {
+            descriptor.badge.clone()
+        };
+        agent.context_status_line = descriptor.status_summary.clone();
+        agent.context_temps_line = descriptor.temps_line.clone();
+        agent.ams_slots = descriptor.ams_slots.clone();
+        agent.context_key = descriptor.key.clone();
+        if let Some(sid) = self.contextual_pty_by_key.get(&descriptor.key).cloned() {
+            let pill = self.context_agent_pill();
+            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
+                agent.pty_session_id = Some(sid);
+                agent.agent_pill = pill;
+            }
+        }
+        self.queue_contextual_ensure(
+            &descriptor.key,
+            &format!("{} Agent", descriptor.title),
+            descriptor.status_summary.clone(),
+        );
+    }
+
     /// Applies `context_agent.agent` / `context_agent.effort` from `owod` config.
     pub fn set_context_agent_config(
         &mut self,
@@ -6701,7 +6734,7 @@ impl BoringShell {
     }
 
     fn build_print_contextual_briefing(&self, device_id: &str) -> String {
-        let (name, status_json) = if let Some(pv) = self.print_views.get(device_id) {
+        let (name, status_json) = if let Some(pv) = self.surfaces.print_views().get(device_id) {
             (pv.device_name.clone(), pv.helper_context_json().to_string())
         } else {
             (device_id.to_owned(), "{}".to_owned())
@@ -6974,7 +7007,7 @@ impl BoringShell {
 
     fn live_print_picker_entries(&self) -> Vec<(&str, &str, &str)> {
         let mut by_device: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
-        for (device_id, pv) in &self.print_views {
+        for (device_id, pv) in self.surfaces.print_views() {
             if !device_id.is_empty() {
                 by_device.insert(
                     device_id.as_str(),
@@ -7004,9 +7037,9 @@ impl BoringShell {
         let sid = format!("{}{device_id}", crate::print_view::PRINT_SESSION_ID_PREFIX);
         let mut exists = self.left_rail.sessions().iter().any(|s| s.id == sid);
         if !exists {
-            if let Some(pv) = self.print_views.get(device_id) {
+            if let Some(pv) = self.surfaces.print_views().get(device_id) {
                 self.left_rail
-                    .upsert_print_session(&sid, &pv.device_name, &pv.state);
+                    .upsert_surface_tile(crate::surface_registry::print_tile_projection(pv));
                 exists = true;
             }
         }
@@ -7720,7 +7753,7 @@ impl BoringShell {
     pub fn hydrate_live_pty_sessions(&mut self, sessions: &[LivePtySessionMeta]) {
         let restored = self.lock_outbox().workspace_restore.take();
         let prev_active_id = self.left_rail.active_session_id().to_owned();
-        let prev_active_is_non_pty = self.is_active_session_non_pty();
+        let prev_active_is_non_pty = !self.active_accepts_pty_input();
         let existing_sessions: HashMap<String, SessionItem> = self
             .left_rail
             .sessions()
@@ -7765,16 +7798,12 @@ impl BoringShell {
             })
             .unwrap_or_default();
 
-        let non_pty_ids: Vec<String> = self
-            .left_rail
-            .sessions()
-            .iter()
-            .filter(|s| s.kind.is_non_pty())
-            .map(|s| s.id.clone())
-            .collect();
+        let surface_ids = self.live_surface_session_ids();
         let _ = self.session_ledger.retain_live(
-            sessions.iter().map(|s| s.session_id.as_str()),
-            non_pty_ids.iter().map(String::as_str),
+            sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .chain(surface_ids.iter().map(String::as_str)),
         );
 
         let home_dir = self.home_dir.clone();
@@ -8332,28 +8361,59 @@ impl BoringShell {
     }
 
     #[must_use]
-    pub fn is_active_session_print(&self) -> bool {
+    pub fn surfaces(&self) -> &crate::surface_registry::SurfaceRegistry {
+        &self.surfaces
+    }
+
+    pub fn surfaces_mut(&mut self) -> &mut crate::surface_registry::SurfaceRegistry {
+        &mut self.surfaces
+    }
+
+    /// Live non-PTY IDs from the registry plus any surviving left-rail surface tiles.
+    #[must_use]
+    pub fn live_surface_session_ids(&self) -> Vec<String> {
+        let mut ids = self.surfaces.all_live_session_ids();
+        for session in self.left_rail.sessions() {
+            if session.kind.is_non_pty() && !ids.iter().any(|id| id == &session.id) {
+                ids.push(session.id.clone());
+            }
+        }
+        ids
+    }
+
+    #[must_use]
+    pub fn active_accepts_pty_input(&self) -> bool {
+        self.left_rail.active_session().is_none_or(|s| {
+            crate::surface_registry::SurfaceRegistry::capabilities_for_kind(&s.kind)
+                .accepts_pty_input
+        })
+    }
+
+    #[must_use]
+    pub fn active_is_print_surface(&self) -> bool {
         self.left_rail
             .active_session()
             .is_some_and(|s| s.kind == SessionKind::Print)
     }
 
     #[must_use]
-    pub fn is_active_session_external_app(&self) -> bool {
+    pub fn active_is_docked_stage(&self) -> bool {
         self.left_rail
             .active_session()
             .is_some_and(|s| matches!(s.kind, SessionKind::ExternalApp(_)))
     }
 
     #[must_use]
-    pub fn is_active_session_non_pty(&self) -> bool {
-        self.left_rail
-            .active_session()
-            .is_some_and(|s| s.kind.is_non_pty())
+    pub fn active_context_descriptor(
+        &self,
+    ) -> Option<crate::surface_registry::SurfaceContextDescriptor> {
+        let active = self.left_rail.active_session()?;
+        self.surfaces
+            .context_descriptor_for_session(&active.id, &active.kind)
     }
 
     pub fn send_terminal_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
-        if self.is_active_session_non_pty() {
+        if !self.active_accepts_pty_input() {
             return Ok(0);
         }
         let written = self.terminal_mut().send_input(bytes)?;
@@ -9979,6 +10039,16 @@ impl BoringShell {
         );
     }
 
+    #[must_use]
+    fn active_center_surface(&self) -> crate::surface_registry::CenterSurface<'_> {
+        match self.left_rail.active_session() {
+            Some(active) => self
+                .surfaces
+                .center_surface_for_session(&active.id, &active.kind),
+            None => crate::surface_registry::CenterSurface::Terminal,
+        }
+    }
+
     fn append_primary_panes(
         &self,
         logical_width: u32,
@@ -9993,18 +10063,11 @@ impl BoringShell {
 
         // 3. Center flush Terminal + 8px gap + flush 6-gauge #v16Telemetry Strip
         let [cx, cy, cw, ch] = layout.terminal;
-        if self.is_active_session_print() {
-            crate::print_view::append_print_center_scene(
+        let center = self.active_center_surface();
+        if !matches!(center, crate::surface_registry::CenterSurface::Terminal) {
+            self.surfaces.render_center(
+                &center,
                 Rect::new(cx, cy, cw, ch),
-                self.active_print_view(),
-                theme,
-                scene,
-                hit_rects,
-            );
-        } else if self.is_active_session_external_app() {
-            crate::external_view::append_external_center_scene(
-                Rect::new(cx, cy, cw, ch),
-                self.active_external_view(),
                 theme,
                 scene,
                 hit_rects,
@@ -10042,18 +10105,11 @@ impl BoringShell {
 
         // 3. Center flush Terminal using take_damage() + CachedRowDrawList (#463)
         let [cx, cy, cw, ch] = layout.terminal;
-        if self.is_active_session_print() {
-            crate::print_view::append_print_center_scene(
+        let center = self.active_center_surface();
+        if !matches!(center, crate::surface_registry::CenterSurface::Terminal) {
+            self.surfaces.render_center(
+                &center,
                 Rect::new(cx, cy, cw, ch),
-                self.active_print_view(),
-                theme,
-                scene,
-                hit_rects,
-            );
-        } else if self.is_active_session_external_app() {
-            crate::external_view::append_external_center_scene(
-                Rect::new(cx, cy, cw, ch),
-                self.active_external_view(),
                 theme,
                 scene,
                 hit_rects,
@@ -14247,7 +14303,7 @@ impl BoringShell {
         // (explicit detail fields are already projected by `sync_active_agent_telemetry`).
         {
             let tele = *self.terminal().telemetry();
-            let is_non_pty = self.is_active_session_non_pty();
+            let is_non_pty = !self.active_accepts_pty_input();
             let snap = self.monitor_wire.snapshot_mut();
             if self.live_workspace {
                 if is_non_pty {
@@ -14699,20 +14755,7 @@ impl BoringShell {
         for host in &self.live_remote_hosts {
             h.bytes(host.host_id.as_bytes());
         }
-        h.u64(self.print_views.len() as u64);
-        for dev_id in self.print_views.keys() {
-            h.bytes(dev_id.as_bytes());
-        }
-        h.u64(self.external_views.len() as u64);
-        for (sid, ext) in &self.external_views {
-            h.bytes(sid.as_bytes());
-            h.bytes(ext.state.as_bytes());
-            h.bytes(ext.subtitle.as_bytes());
-            h.u64(u64::from(ext.pid));
-            h.u64(u64::from(ext.docked));
-            h.u64(u64::from(ext.needs_attention));
-            h.u64(u64::from(ext.world.unwrap_or(0)));
-        }
+        h.bytes(&self.surfaces.fingerprint_bytes());
         h.u64(self.live_plugin_slots.len() as u64);
         for p in &self.live_plugin_slots {
             h.bytes(p.service_id.as_bytes());
@@ -15949,7 +15992,7 @@ impl BoringShell {
     }
 
     fn write_pty_or_mark_offline(&mut self, bytes: &[u8]) {
-        if self.is_active_session_non_pty() {
+        if !self.active_accepts_pty_input() {
             return;
         }
         if let Err(err) = self.terminal_mut().send_input(bytes) {
@@ -15961,7 +16004,7 @@ impl BoringShell {
     }
 
     fn paste_pty_or_mark_offline(&mut self, text: &str) {
-        if self.is_active_session_non_pty() {
+        if !self.active_accepts_pty_input() {
             return;
         }
         if let Err(err) = self.terminal_mut().send_paste(text) {
@@ -16894,13 +16937,15 @@ impl BoringShell {
                                 .is_some_and(|svc| svc.eq_ignore_ascii_case(&plugin.service_id))
                                 && s.status != SessionStatus::Error
                                 && self
-                                    .external_views
+                                    .surfaces
+                                    .external_views()
                                     .get(&s.id)
                                     .is_none_or(|v| v.is_focusable_running())
                         })
                         .map(|s| s.id.clone())
                         .or_else(|| {
-                            self.external_views
+                            self.surfaces
+                                .external_views()
                                 .values()
                                 .find(|v| {
                                     v.service_id.eq_ignore_ascii_case(&plugin.service_id)
@@ -16910,14 +16955,11 @@ impl BoringShell {
                         });
                     if let Some(ext_sid) = existing_ext_sid {
                         if !self.left_rail.sessions().iter().any(|s| s.id == ext_sid) {
-                            if let Some(view) = self.external_views.get(&ext_sid).cloned() {
-                                let sub = view.rail_subtitle();
-                                self.left_rail.upsert_external_session(
-                                    &view.session_id,
-                                    &view.service_id,
-                                    &view.title,
-                                    &sub,
-                                    view.rail_state_tag(),
+                            if let Some(view) =
+                                self.surfaces.external_views().get(&ext_sid).cloned()
+                            {
+                                self.left_rail.upsert_surface_tile(
+                                    crate::surface_registry::external_tile_projection(&view),
                                 );
                             }
                         }
@@ -17396,7 +17438,7 @@ impl BoringShell {
                     let rows = self.terminal().with_vt(|vt| vt.rows());
                     let _ = self.resize_active_terminal(cols, rows);
                     if !self.terminal().is_attached()
-                        && !self.is_active_session_non_pty()
+                        && self.active_accepts_pty_input()
                         && (self.live_workspace || self.live_pty_enabled)
                     {
                         self.lock_outbox()
@@ -19801,7 +19843,7 @@ impl BoringShell {
             }
             "keycap_slash" => self.apply_key_tap("/", &["cmd".into()], false, now_ms),
             "terminal_reconnect" => {
-                if self.is_active_session_non_pty() {
+                if !self.active_accepts_pty_input() {
                     return "click:terminal_reconnect:ignored_non_pty".to_owned();
                 }
                 let sid = self.terminal().session_id().to_owned();
@@ -20522,7 +20564,7 @@ impl BoringShell {
                 self.session_picker_name_selecting = false;
                 if other.starts_with("session_tile_")
                     && count >= 2
-                    && !self.is_active_session_non_pty()
+                    && self.active_accepts_pty_input()
                 {
                     let _ = self.left_rail.start_rename_session(sid);
                     return format!("dblclick:session_tile:{sid}->rename");
@@ -22772,8 +22814,8 @@ mod helper_intent_tests {
     #[test]
     fn ticket_415_habitat_motion_stays_in_8hz_ambient_pacing() {
         use crate::frame_pacing::{
-            ActivityDemand, FUN_AMBIENT_ACTIVE_HZ, FramePacer, FunAmbientState, PresentDriver,
-            PresentWakeContext, compute_frame_demand,
+            compute_frame_demand, ActivityDemand, FramePacer, FunAmbientState, PresentDriver,
+            PresentWakeContext, FUN_AMBIENT_ACTIVE_HZ,
         };
 
         let mut shell = BoringShell::with_v16_demo_workspace();
@@ -22984,8 +23026,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn osc7_cwd_sync_updates_session_cwds_and_queues_coalesced_ptyd_action()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn osc7_cwd_sync_updates_session_cwds_and_queues_coalesced_ptyd_action(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("owo-mux-osc7-{}", std::process::id()));
         let dir_a = root.join("repo-a");
         let dir_b = root.join("repo-b");
@@ -23045,8 +23087,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn cmd_click_toggles_multi_select_and_plain_click_or_escape_clears()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn cmd_click_toggles_multi_select_and_plain_click_or_escape_clears(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_demo_workspace();
         let clock = owo_ctl::UptimeClock;
         let sessions: Vec<String> = shell
@@ -23139,8 +23181,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn broadcast_overlay_renders_and_sends_input_to_all_selected_sessions()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn broadcast_overlay_renders_and_sends_input_to_all_selected_sessions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_demo_workspace();
         let clock = owo_ctl::UptimeClock;
         let s0 = shell.left_rail().sessions()[0].id.clone();
@@ -23149,12 +23191,10 @@ mod helper_intent_tests {
         // Not visible in single-select.
         let (scene_single, _) =
             shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 2_000)?;
-        assert!(
-            !scene_single
-                .quads
-                .iter()
-                .any(|q| q.id == "broadcast_overlay")
-        );
+        assert!(!scene_single
+            .quads
+            .iter()
+            .any(|q| q.id == "broadcast_overlay"));
 
         // Cmd+Click s1 -> 2 sessions selected -> broadcast overlay appears.
         shell.inject_batch(
@@ -23174,24 +23214,18 @@ mod helper_intent_tests {
         )?;
         let (scene_multi, rects_multi) =
             shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 2_000)?;
-        assert!(
-            scene_multi
-                .quads
-                .iter()
-                .any(|q| q.id == "broadcast_overlay")
-        );
-        assert!(
-            scene_multi
-                .texts
-                .iter()
-                .any(|t| t.id == "broadcast_header" && t.text == "2 sessions selected")
-        );
+        assert!(scene_multi
+            .quads
+            .iter()
+            .any(|q| q.id == "broadcast_overlay"));
+        assert!(scene_multi
+            .texts
+            .iter()
+            .any(|t| t.id == "broadcast_header" && t.text == "2 sessions selected"));
         assert!(rects_multi.iter().any(|r| r.id == "broadcast_send_btn"));
-        assert!(
-            rects_multi
-                .iter()
-                .any(|r| r.id == "broadcast_close_all_btn")
-        );
+        assert!(rects_multi
+            .iter()
+            .any(|r| r.id == "broadcast_close_all_btn"));
         assert!(rects_multi.iter().any(|r| r.id == "broadcast_clear_btn"));
 
         // Type "echo hix", Backspace -> "echo hi", Enter -> broadcasts "echo hi\n" to s0 and s1.
@@ -23271,8 +23305,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn broadcast_close_all_queues_session_close_and_clears_selection()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn broadcast_close_all_queues_session_close_and_clears_selection(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_demo_workspace();
         let clock = owo_ctl::UptimeClock;
         let s0 = shell.left_rail().sessions()[0].id.clone();
@@ -23317,8 +23351,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn multi_select_broadcast_overlay_preserves_layout_invariance()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn multi_select_broadcast_overlay_preserves_layout_invariance(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_demo_workspace();
         let _ = crate::pack_loader::load_biome_pack_dir(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -23370,8 +23404,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn cmd_down_and_up_double_tap_jump_attention_sessions_and_wrap()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn cmd_down_and_up_double_tap_jump_attention_sessions_and_wrap(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_demo_workspace();
         let ids: Vec<String> = shell
             .left_rail()
@@ -23490,8 +23524,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn cmd_down_double_tap_is_noop_without_attention_and_preserves_single_tap()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn cmd_down_double_tap_is_noop_without_attention_and_preserves_single_tap(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_demo_workspace();
         let ids: Vec<String> = shell
             .left_rail()
@@ -23544,16 +23578,20 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn ticket_455_hydrate_live_pty_sessions_preserves_print_tiles_focus_and_skips_reconnect()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn ticket_455_hydrate_live_pty_sessions_preserves_print_tiles_focus_and_skips_reconnect(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".to_owned()));
         shell.live_pty_enabled = true;
-        shell
-            .left_rail_mut()
-            .upsert_print_session("print:x1c-lab", "X1C Lab", "printing");
-        shell
-            .left_rail_mut()
-            .upsert_print_session("print:a1-mini", "A1 Mini", "idle");
+        shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args(
+                "print:x1c-lab",
+                "X1C Lab",
+                "printing",
+            ),
+        );
+        shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args("print:a1-mini", "A1 Mini", "idle"),
+        );
         assert!(shell.select_session("print:x1c-lab"));
         assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
 
@@ -23596,7 +23634,7 @@ mod helper_intent_tests {
             vec!["local-1", "local-2", "print:x1c-lab", "print:a1-mini"]
         );
         assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
-        assert!(shell.is_active_session_print());
+        assert!(shell.active_is_print_surface());
         let post_hydrate_actions = shell.take_pty_actions();
         assert!(
             !post_hydrate_actions
@@ -23627,9 +23665,13 @@ mod helper_intent_tests {
         );
 
         // 4. Clicking session_reconnect_ on an offline print tile must leave it Disconnected and queue zero ReconnectActive.
-        shell
-            .left_rail_mut()
-            .upsert_print_session("print:offline-lab", "Offline Lab", "offline");
+        shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args(
+                "print:offline-lab",
+                "Offline Lab",
+                "offline",
+            ),
+        );
         let _ = shell.apply_prefixed_click("session_reconnect_print:offline-lab", 1, 120);
         let offline_tile = shell
             .left_rail()
@@ -23660,9 +23702,13 @@ mod helper_intent_tests {
         assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
 
         let mut fresh_shell = BoringShell::with_v16_live_workspace(None, Some("mbp".to_owned()));
-        fresh_shell
-            .left_rail_mut()
-            .upsert_print_session("print:x1c-lab", "X1C Lab", "printing");
+        fresh_shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args(
+                "print:x1c-lab",
+                "X1C Lab",
+                "printing",
+            ),
+        );
         fresh_shell.hydrate_live_pty_sessions(&[]);
         assert!(
             !fresh_shell.session_selection_initialized,
@@ -23671,13 +23717,11 @@ mod helper_intent_tests {
         fresh_shell.apply_persisted_workspace(ws);
         fresh_shell.hydrate_live_pty_sessions(&[live_meta("local-1")]);
         assert_eq!(fresh_shell.left_rail().active_session_id(), "local-1");
-        assert!(
-            fresh_shell
-                .left_rail()
-                .sessions()
-                .iter()
-                .any(|s| s.id == "print:x1c-lab" && s.kind == crate::left_rail::SessionKind::Print)
-        );
+        assert!(fresh_shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "print:x1c-lab" && s.kind == crate::left_rail::SessionKind::Print));
 
         // 6. When a PTY session is focused, print tiles remain preserved while PTY stays focused.
         assert!(shell.select_session("print:a1-mini"));
@@ -23686,13 +23730,11 @@ mod helper_intent_tests {
         assert!(shell.select_session("local-1"));
         shell.hydrate_live_pty_sessions(&[live_meta("local-1")]);
         assert_eq!(shell.left_rail().active_session_id(), "local-1");
-        assert!(
-            shell
-                .left_rail()
-                .sessions()
-                .iter()
-                .any(|s| s.id == "print:x1c-lab" && s.kind == crate::left_rail::SessionKind::Print)
-        );
+        assert!(shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "print:x1c-lab" && s.kind == crate::left_rail::SessionKind::Print));
         Ok(())
     }
 
@@ -23731,14 +23773,24 @@ mod helper_intent_tests {
             camera_frame: None,
             ..crate::print_view::PrintViewState::default()
         };
-        shell.print_views.insert("x1c-lab".to_owned(), x1c);
-        shell.print_views.insert("a1-mini".to_owned(), a1);
         shell
-            .left_rail_mut()
-            .upsert_print_session("print:x1c-lab", "Bambu X1C", "printing");
+            .surfaces_mut()
+            .print_views_mut()
+            .insert("x1c-lab".to_owned(), x1c);
         shell
-            .left_rail_mut()
-            .upsert_print_session("print:a1-mini", "A1 Mini", "idle");
+            .surfaces_mut()
+            .print_views_mut()
+            .insert("a1-mini".to_owned(), a1);
+        shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args(
+                "print:x1c-lab",
+                "Bambu X1C",
+                "printing",
+            ),
+        );
+        shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args("print:a1-mini", "A1 Mini", "idle"),
+        );
 
         // 1. Center-pane renders active printer independently and remains strictly read-only.
         assert!(shell.select_session("print:x1c-lab"));
@@ -23749,47 +23801,35 @@ mod helper_intent_tests {
         let (x1c_scene, x1c_hits) = shell
             .build_scene(1200, 800, 1.0, 5_100)
             .map_err(|_| "build_scene x1c")?;
-        assert!(
-            x1c_scene
-                .sprites
-                .iter()
-                .any(|s| s.id == "print_camera_frame")
-        );
-        assert!(
-            x1c_scene
-                .texts
-                .iter()
-                .any(|t| t.id == "print_telemetry_stage" && t.text == "PRINTING 67%")
-        );
-        assert!(
-            x1c_hits
-                .iter()
-                .filter(|h| h.id.starts_with("print_"))
-                .all(|h| h.kind.as_deref() != Some("button"))
-        );
+        assert!(x1c_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "print_camera_frame"));
+        assert!(x1c_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "print_telemetry_stage" && t.text == "PRINTING 67%"));
+        assert!(x1c_hits
+            .iter()
+            .filter(|h| h.id.starts_with("print_"))
+            .all(|h| h.kind.as_deref() != Some("button")));
 
         assert!(shell.select_session("print:a1-mini"));
         let (a1_scene, _) = shell
             .build_scene(1200, 800, 1.0, 5_200)
             .map_err(|_| "build_scene a1")?;
-        assert!(
-            !a1_scene
-                .sprites
-                .iter()
-                .any(|s| s.id == "print_camera_frame")
-        );
-        assert!(
-            a1_scene
-                .texts
-                .iter()
-                .any(|t| t.id == "print_camera_offline")
-        );
-        assert!(
-            a1_scene
-                .texts
-                .iter()
-                .any(|t| t.id == "print_telemetry_stage" && t.text == "READY 0%")
-        );
+        assert!(!a1_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "print_camera_frame"));
+        assert!(a1_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "print_camera_offline"));
+        assert!(a1_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "print_telemetry_stage" && t.text == "READY 0%"));
 
         // 2. Helper summary + Buddy workspace_context put the active printer first even when it sorts later.
         assert!(shell.select_session("print:x1c-lab"));
@@ -23929,7 +23969,7 @@ mod helper_intent_tests {
         ));
 
         shell.clear_print_devices();
-        assert!(!shell.is_active_session_print());
+        assert!(!shell.active_is_print_surface());
         let _ = shell.take_pty_actions();
         shell.set_live_plugin_slots(vec![LivePluginSlot {
             service_id: "print".into(),
@@ -23966,10 +24006,17 @@ mod helper_intent_tests {
             state: "printing".into(),
             ..crate::print_view::PrintViewState::default()
         };
-        shell.print_views.insert("x1c-lab".into(), x1c);
         shell
-            .left_rail_mut()
-            .upsert_print_session("print:x1c-lab", "Bambu X1C", "printing");
+            .surfaces_mut()
+            .print_views_mut()
+            .insert("x1c-lab".into(), x1c);
+        shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args(
+                "print:x1c-lab",
+                "Bambu X1C",
+                "printing",
+            ),
+        );
         assert!(shell.select_session("print:x1c-lab"));
         assert_eq!(shell.active_print_device_id(), Some("x1c-lab"));
         assert!(shell.select_session(&initial_sid));
@@ -24101,8 +24148,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn ticket_450_osc_title_sync_manual_rename_pinning_and_helper_scrollback_routing()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn ticket_450_osc_title_sync_manual_rename_pinning_and_helper_scrollback_routing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("owo-mux-450-shell-{}", std::process::id()));
         let repo_a = root.join("alpha-service");
         let repo_b = root.join("beta-cli");
@@ -24247,11 +24294,9 @@ mod helper_intent_tests {
             title_pinned: false,
         }]);
         assert!(restored_shell.left_rail().is_session_title_pinned(&s1));
-        assert!(
-            !restored_shell
-                .left_rail_mut()
-                .set_session_dynamic_title(&s1, Some("Clobber Attempt"))
-        );
+        assert!(!restored_shell
+            .left_rail_mut()
+            .set_session_dynamic_title(&s1, Some("Clobber Attempt")));
         assert_eq!(
             restored_shell.left_rail().effective_title_for_id(&s1),
             Some("Payments On-Call")
@@ -24316,8 +24361,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn ticket_531_delete_session_cleans_synced_pty_dims_and_session_ledger()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn ticket_531_delete_session_cleans_synced_pty_dims_and_session_ledger(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_live_workspace(
             Some(std::path::PathBuf::from("/tmp/owo-531-delete-root")),
             Some("dev-mac".into()),
@@ -24367,8 +24412,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn ticket_531_hydrate_live_pty_sessions_prunes_dead_telemetry_and_preserves_print_and_pinned()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn ticket_531_hydrate_live_pty_sessions_prunes_dead_telemetry_and_preserves_print_and_pinned(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_live_workspace(
             Some(std::path::PathBuf::from("/tmp/owo-531-hydrate-root")),
             Some("dev-mac".into()),
@@ -24377,9 +24422,9 @@ mod helper_intent_tests {
         let dead_id = "s-dead";
         let print_id = "print:x1c-531";
 
-        shell
-            .left_rail_mut()
-            .upsert_print_session(print_id, "X1C 531", "printing");
+        shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args(print_id, "X1C 531", "printing"),
+        );
         let _ = shell.session_ledger_mut().mark_tracked(print_id);
         assert!(shell.set_session_vt_telemetry(
             print_id,
@@ -24446,13 +24491,11 @@ mod helper_intent_tests {
         assert!(shell.left_rail().is_session_title_pinned(live_id));
 
         // Print session survives both LeftRailState and SessionLedger retention.
-        assert!(
-            shell
-                .left_rail()
-                .sessions()
-                .iter()
-                .any(|s| s.id == print_id)
-        );
+        assert!(shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == print_id));
         assert!(shell.session_ledger().is_tracked(print_id));
         assert_eq!(
             shell
@@ -24466,18 +24509,16 @@ mod helper_intent_tests {
         let encoded = serde_json::to_string(&persisted)?;
         let decoded: PersistedMuxWorkspace = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, persisted);
-        assert!(
-            decoded
-                .sessions
-                .iter()
-                .any(|s| s.session_id == live_id && s.title_pinned)
-        );
+        assert!(decoded
+            .sessions
+            .iter()
+            .any(|s| s.session_id == live_id && s.title_pinned));
         Ok(())
     }
 
     #[test]
-    fn ticket_531_fallback_ctx_setters_cannot_desync_left_rail_while_explicit_owns_session()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn ticket_531_fallback_ctx_setters_cannot_desync_left_rail_while_explicit_owns_session(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut shell = BoringShell::with_v16_live_workspace(
             Some(std::path::PathBuf::from("/tmp/owo-531-explicit-guard")),
             Some("dev-mac".into()),
@@ -24506,20 +24547,18 @@ mod helper_intent_tests {
         assert_eq!(shell.telemetry().ctx_pct, Some(61));
 
         // Explicit ctx_pct: null: fallback set_session_ctx_pct must never resurrect ctx_pct.
-        assert!(
-            shell
-                .set_session_explicit_telemetry_with_null(
-                    &sid,
-                    SessionTelemetry {
-                        source: owo_ctl::agent_profile::TelemetrySource::Explicit,
-                        agent: Some("claude".into()),
-                        ctx_pct: None,
-                        ..SessionTelemetry::default()
-                    },
-                    true,
-                )
-                .is_ok()
-        );
+        assert!(shell
+            .set_session_explicit_telemetry_with_null(
+                &sid,
+                SessionTelemetry {
+                    source: owo_ctl::agent_profile::TelemetrySource::Explicit,
+                    agent: Some("claude".into()),
+                    ctx_pct: None,
+                    ..SessionTelemetry::default()
+                },
+                true,
+            )
+            .is_ok());
         assert!(!shell.set_session_ctx_pct(&sid, 88));
         assert_eq!(shell.session_ledger().effective_ctx_pct(&sid), None);
         assert_eq!(

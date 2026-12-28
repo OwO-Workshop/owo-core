@@ -210,13 +210,13 @@ fn multi_monitor_cocoa_to_awt_top_left_logical_covers_all_five_topologies() {
 fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_close_and_cmd_n2(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut rail = LeftRailState::default_seeded();
-    rail.upsert_external_session(
+    rail.upsert_surface_tile(owo_mux::surface_registry::external_tile_from_rail_args(
         "osrs:main",
         "osrs",
         "Old School RuneScape",
         "World 330 - GE",
         "attn",
-    );
+    ));
     let tile = rail
         .sessions()
         .iter()
@@ -264,7 +264,7 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
     let _ = ledger.mark_tracked("pty-1");
     let _ = ledger.mark_tracked("osrs:main");
     let _ = ledger.mark_tracked("stale-pty");
-    let pruned = ledger.retain_live(["pty-1"], ["osrs:main"]);
+    let pruned = ledger.retain_live(["pty-1", "osrs:main"]);
     assert_eq!(pruned, 1);
     assert!(ledger.is_tracked("pty-1"));
     assert!(ledger.is_tracked("osrs:main"));
@@ -339,13 +339,15 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
     .ok_or("expected valid external view")?;
     let rail_sub = view.rail_subtitle();
     let rail_state = view.rail_state_tag().to_owned();
-    shell.external_views.insert("osrs:main".to_owned(), view);
-    shell.left_rail_mut().upsert_external_session(
-        "osrs:main",
-        "osrs",
-        "Old School RuneScape",
-        &rail_sub,
-        &rail_state,
+    shell.surfaces_mut().insert_external_view(view);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::external_tile_from_rail_args(
+            "osrs:main",
+            "osrs",
+            "Old School RuneScape",
+            &rail_sub,
+            &rail_state,
+        ),
     );
     shell.set_live_plugin_slots(vec![LivePluginSlot {
         service_id: "osrs".to_owned(),
@@ -378,8 +380,8 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
         "expected focus on existing osrs:main tile, got {:?}",
         focus_outcome.dispatched
     );
-    assert!(shell.is_active_session_external_app());
-    assert!(shell.is_active_session_non_pty());
+    assert!(shell.active_is_docked_stage());
+    assert!(!shell.active_accepts_pty_input());
     assert_eq!(shell.active_external_pid(), Some(42424));
     assert_eq!(shell.take_pending_external_activate_pid(), Some(42424));
     assert!(shell.take_pty_actions().is_empty());
@@ -402,14 +404,26 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
     // Empty rail auto-selects newly inserted ExternalApp tile, and existing PTY tiles cannot be overwritten.
     let mut empty_rail = LeftRailState::default_seeded();
     empty_rail.replace_sessions(Vec::new(), Vec::new(), None);
-    empty_rail.upsert_external_session("osrs:main", "osrs", "OSRS", "World 330", "running");
+    empty_rail.upsert_surface_tile(owo_mux::surface_registry::external_tile_from_rail_args(
+        "osrs:main",
+        "osrs",
+        "OSRS",
+        "World 330",
+        "running",
+    ));
     assert_eq!(empty_rail.active_session_id(), "osrs:main");
     let mut protected_rail = LeftRailState::default_seeded();
     let existing_pty_id = protected_rail.sessions()[0].id.clone();
-    protected_rail.upsert_external_session(&existing_pty_id, "osrs", "Hijack", "bad", "running");
+    protected_rail.upsert_surface_tile(owo_mux::surface_registry::external_tile_from_rail_args(
+        &existing_pty_id,
+        "osrs",
+        "Hijack",
+        "bad",
+        "running",
+    ));
     assert!(
         !protected_rail.sessions()[0].kind.is_non_pty(),
-        "upsert_external_session must never overwrite a live PTY tile"
+        "upsert_surface_tile must never overwrite a live PTY tile"
     );
 
     // Hold-to-delete on ExternalApp tile routes to CloseExternalApp (service.call("osrs", "close")).
@@ -459,13 +473,15 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
     .ok_or("valid error view")?;
     let err_sub = err_view.rail_subtitle();
     let err_tag = err_view.rail_state_tag().to_owned();
-    shell.external_views.insert("osrs:main".to_owned(), err_view);
-    shell.left_rail_mut().upsert_external_session(
-        "osrs:main",
-        "osrs",
-        "Old School RuneScape",
-        &err_sub,
-        &err_tag,
+    shell.surfaces_mut().insert_external_view(err_view);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::external_tile_from_rail_args(
+            "osrs:main",
+            "osrs",
+            "Old School RuneScape",
+            &err_sub,
+            &err_tag,
+        ),
     );
     let _ = shell.inject_batch(
         &inject_batch(vec![InjectEvent::KeyTap {
@@ -490,12 +506,14 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
 
     // Solo ExternalApp tab can still be closed interactively (m1).
     let mut solo_shell = BoringShell::with_v16_live_workspace(Some(PathBuf::from("/tmp")), None);
-    solo_shell.left_rail_mut().upsert_external_session(
-        "osrs:main",
-        "osrs",
-        "Old School RuneScape",
-        "World 330",
-        "running",
+    solo_shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::external_tile_from_rail_args(
+            "osrs:main",
+            "osrs",
+            "Old School RuneScape",
+            "World 330",
+            "running",
+        ),
     );
     let _ = solo_shell.inject_batch(
         &inject_batch(vec![InjectEvent::PointerHold {
