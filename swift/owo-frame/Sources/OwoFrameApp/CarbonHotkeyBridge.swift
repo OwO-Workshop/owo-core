@@ -51,7 +51,30 @@ public final class CarbonHotkeyBridge: FrameHotkeySource, @unchecked Sendable {
 
     @discardableResult
     public func register(handler: @escaping @Sendable (SnapZone) -> Void) -> Bool {
-        unregister()
+        runOnMainIfNeeded {
+            self.registerOnMain(handler: handler)
+        }
+    }
+
+    public func unregister() {
+        let hasActiveHandles: Bool = lock.withLock {
+            !hotKeyRefs.isEmpty || eventHandlerRef != nil || handler != nil || _isRegistered || _hasConflict
+        }
+        guard hasActiveHandles else { return }
+        runOnMainIfNeeded {
+            self.unregisterOnMain()
+        }
+    }
+
+    private func runOnMainIfNeeded<T: Sendable>(_ work: @Sendable () -> T) -> T {
+        if Thread.isMainThread {
+            return work()
+        }
+        return DispatchQueue.main.sync(execute: work)
+    }
+
+    private func registerOnMain(handler: @escaping @Sendable (SnapZone) -> Void) -> Bool {
+        unregisterOnMain()
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -120,7 +143,7 @@ public final class CarbonHotkeyBridge: FrameHotkeySource, @unchecked Sendable {
         return !refs.isEmpty && !sawConflict
     }
 
-    public func unregister() {
+    private func unregisterOnMain() {
         let (refs, eventHandler): ([EventHotKeyRef], EventHandlerRef?) = lock.withLock {
             let r = hotKeyRefs
             let e = eventHandlerRef

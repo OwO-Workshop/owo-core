@@ -104,10 +104,15 @@ public protocol FrameWindowBackend: Sendable {
 /// - Strictly 1 backend mutation (`applyBounds`) per successful mutating intent (`frame.snap` / `frame.window_set_bounds`).
 /// - Strictly 0 backend mutations on rejected, unauthorized, invalid, or draining calls.
 /// - Strictly idempotent snapping: snapping to the same zone twice keeps the exact target zone frame.
+/// - Single-owner schema, strict decoding, permission gating, and drain/rollback enforcement via `FrameCommandRegistry`.
 public final class FrameController: @unchecked Sendable {
     public static let canonicalServiceId = "frame"
     public static let canonicalVersion = "2.0.0"
     private static let drainFinalizationGraceSeconds: TimeInterval = 2.0
+    /// UTF-8 byte cap for `frame.status.last_error` so published StateTable payloads stay under `MAX_STATE_PAYLOAD_BYTES`.
+    private static let maxRecordedErrorUTF8Bytes = 200
+    /// UTF-8 byte cap for `frame.status.last_error_op_id`.
+    private static let maxRecordedOpIdUTF8Bytes = 64
 
     private let serialLock = NSCondition()
     public let windowBackend: any FrameWindowBackend
@@ -122,11 +127,17 @@ public final class FrameController: @unchecked Sendable {
     private var _hotkeyConflict: Bool = false
     private var _agentInputEnabled: Bool
     private var _isDraining: Bool = false
+    private var _isQuitting: Bool = false
     private var _inFlightCaptures: Int = 0
     private var _lastSnapZone: SnapZone?
     private var _snapCount: UInt64 = 0
+    private var _errorCount: UInt64 = 0
+    private var _lastCommandLatencyUs: UInt64 = 0
+    private var _lastError: String?
+    private var _lastErrorOpId: String?
     private var _onQuitRequested: (@Sendable () -> Void)?
     private var _onCloseWindowsRequested: (@Sendable () -> Void)?
+    private var _onDrainStateChanged: (@Sendable (Bool) -> Void)?
     private var _onStateChanged: (@Sendable () -> Void)?
 
     public init(
@@ -140,6 +151,7 @@ public final class FrameController: @unchecked Sendable {
         clock: any FrameClock = SystemFrameClock(),
         onQuitRequested: (@Sendable () -> Void)? = nil,
         onCloseWindowsRequested: (@Sendable () -> Void)? = nil,
+        onDrainStateChanged: (@Sendable (Bool) -> Void)? = nil,
         onStateChanged: (@Sendable () -> Void)? = nil
     ) {
         self.windowBackend = windowBackend
@@ -152,6 +164,7 @@ public final class FrameController: @unchecked Sendable {
         self.clock = clock
         self._onQuitRequested = onQuitRequested
         self._onCloseWindowsRequested = onCloseWindowsRequested
+        self._onDrainStateChanged = onDrainStateChanged
         self._onStateChanged = onStateChanged
     }
 
@@ -171,6 +184,10 @@ public final class FrameController: @unchecked Sendable {
         serialLock.withLock { _isDraining }
     }
 
+    public var isQuitting: Bool {
+        serialLock.withLock { _isQuitting }
+    }
+
     public var inFlightCaptureCount: Int {
         serialLock.withLock { _inFlightCaptures }
     }
@@ -179,12 +196,32 @@ public final class FrameController: @unchecked Sendable {
         serialLock.withLock { _snapCount }
     }
 
+    public var errorCount: UInt64 {
+        serialLock.withLock { _errorCount }
+    }
+
+    public var lastCommandLatencyUs: UInt64 {
+        serialLock.withLock { _lastCommandLatencyUs }
+    }
+
+    public var lastError: String? {
+        serialLock.withLock { _lastError }
+    }
+
+    public var lastErrorOpId: String? {
+        serialLock.withLock { _lastErrorOpId }
+    }
+
     public func setQuitHandler(_ handler: (@Sendable () -> Void)?) {
         serialLock.withLock { _onQuitRequested = handler }
     }
 
     public func setCloseWindowsHandler(_ handler: (@Sendable () -> Void)?) {
         serialLock.withLock { _onCloseWindowsRequested = handler }
+    }
+
+    public func setDrainStateChangedHandler(_ handler: (@Sendable (Bool) -> Void)?) {
+        serialLock.withLock { _onDrainStateChanged = handler }
     }
 
     public func setStateChangedHandler(_ handler: (@Sendable () -> Void)?) {
@@ -201,586 +238,140 @@ public final class FrameController: @unchecked Sendable {
         notify?()
     }
 
+    /// Records a UI/runtime dispatch failure (e.g. `owod` `policyDenied` or timeout before reaching `handleCommand`)
+    /// into `frame.status` telemetry so zero errors vanish silently.
+    public func recordOperationError(
+        opId: String,
+        action: String,
+        error: Error,
+        incrementCount: Bool = true
+    ) {
+        let summary = Self.boundedUTF8String("\(action): \(error)", limit: Self.maxRecordedErrorUTF8Bytes)
+        let boundedOp = Self.boundedUTF8String(opId, limit: Self.maxRecordedOpIdUTF8Bytes)
+        serialLock.withLock {
+            if incrementCount {
+                _errorCount &+= 1
+            }
+            _lastError = summary
+            _lastErrorOpId = boundedOp
+        }
+        notifyStateChanged()
+    }
+
+    /// Reverses an active `update.drain` after an aborted update, restoring command acceptance and hotkeys.
+    /// Fails closed once `lifecycle.quit` has committed.
+    public func rollbackDrain() throws {
+        let drainHandler: (@Sendable (Bool) -> Void)? = try serialLock.withLock {
+            if _isQuitting {
+                throw FrameError.serviceDraining
+            }
+            _isDraining = false
+            return _onDrainStateChanged
+        }
+        drainHandler?(false)
+        notifyStateChanged()
+    }
+
     // MARK: - AbilityManifest v2
 
-    /// Returns the validated `AbilityManifest` v2 for `service_id: "frame"`.
+    /// Returns the validated `AbilityManifest` v2 derived directly from `FrameCommandRegistry`.
     public static func abilityManifest() -> AbilityManifest {
-        let emptyInput: [String: JSONValue] = [
-            "type": .string("object"),
-            "additionalProperties": .bool(false),
-            "properties": .object([:]),
-        ]
-        let rectSchema: [String: JSONValue] = [
-            "type": .string("object"),
-            "required": .array([.string("x"), .string("y"), .string("width"), .string("height")]),
-            "additionalProperties": .bool(false),
-            "properties": .object([
-                "x": .object(["type": .string("number")]),
-                "y": .object(["type": .string("number")]),
-                "width": .object(["type": .string("number"), "exclusiveMinimum": .int(0)]),
-                "height": .object(["type": .string("number"), "exclusiveMinimum": .int(0)]),
-            ]),
-        ]
-
-        return AbilityManifest(
-            commands: [
-                CommandSpec(
-                    name: "frame.status",
-                    description: "Return read-only health, Accessibility trust, hotkey registration, and display count for OwO Frame.",
-                    inputSchema: emptyInput,
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([
-                            .string("service_id"),
-                            .string("accessibility_trusted"),
-                            .string("hotkeys_registered"),
-                            .string("hotkey_conflict"),
-                        ]),
-                        "additionalProperties": .bool(true),
-                        "properties": .object([
-                            "service_id": .object(["type": .string("string")]),
-                            "version": .object(["type": .string("string")]),
-                            "accessibility_trusted": .object(["type": .string("boolean")]),
-                            "screen_recording_trusted": .object(["type": .string("boolean")]),
-                            "agent_input_enabled": .object(["type": .string("boolean")]),
-                            "hotkeys_registered": .object(["type": .string("boolean")]),
-                            "hotkey_conflict": .object(["type": .string("boolean")]),
-                            "draining": .object(["type": .string("boolean")]),
-                            "screen_count": .object(["type": .string("integer"), "minimum": .int(0)]),
-                            "snap_count": .object(["type": .string("integer"), "minimum": .int(0)]),
-                        ]),
-                    ],
-                    riskTier: .readOnly,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "frame.screen_list",
-                    description: "List connected macOS displays with frame and visible_frame in AX global top-left logical points.",
-                    inputSchema: emptyInput,
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("screens")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "screens": .object(["type": .string("array")]),
-                        ]),
-                    ],
-                    riskTier: .readOnly,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "frame.window_list",
-                    description: "List visible macOS application windows with optional screen_id, app, and on_screen_only filters.",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "screen_id": .object(["type": .string("integer"), "minimum": .int(0)]),
-                            "app": .object(["type": .string("string"), "minLength": .int(1)]),
-                            "on_screen_only": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("windows")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "windows": .object(["type": .string("array")]),
-                        ]),
-                    ],
-                    riskTier: .readOnly,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "frame.snap",
-                    description: "Idempotently snap the focused or specified window to left, right, top, bottom, or maximize.",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("zone")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "zone": .object([
-                                "type": .string("string"),
-                                "enum": .array(SnapZone.allCases.map { .string($0.rawValue) }),
-                            ]),
-                            "window_id": .object(["type": .string("integer"), "minimum": .int(1)]),
-                            "screen_id": .object(["type": .string("integer"), "minimum": .int(1)]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([
-                            .string("window_id"),
-                            .string("screen_id"),
-                            .string("zone"),
-                            .string("requested"),
-                            .string("bounds"),
-                        ]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "window_id": .object(["type": .string("integer")]),
-                            "screen_id": .object(["type": .string("integer")]),
-                            "zone": .object(["type": .string("string")]),
-                            "requested": .object(rectSchema),
-                            "bounds": .object(rectSchema),
-                            "reversible": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    riskTier: .write,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "frame.window_set_bounds",
-                    description: "Move and resize the focused or specified window to exact AX global logical point bounds.",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("x"), .string("y"), .string("width"), .string("height")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "window_id": .object(["type": .string("integer"), "minimum": .int(1)]),
-                            "x": .object(["type": .string("number")]),
-                            "y": .object(["type": .string("number")]),
-                            "width": .object(["type": .string("number"), "exclusiveMinimum": .int(0)]),
-                            "height": .object(["type": .string("number"), "exclusiveMinimum": .int(0)]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("window_id"), .string("requested"), .string("bounds")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "window_id": .object(["type": .string("integer")]),
-                            "requested": .object(rectSchema),
-                            "bounds": .object(rectSchema),
-                            "reversible": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    riskTier: .write,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "frame.screenshot",
-                    description: "Lazily capture a screen, window, or region PNG to ~/.owo/global/captures/ with exact bounds_points and effective_scale metadata.",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "target": .object([
-                                "type": .string("string"),
-                                "enum": .array(ScreenshotTarget.allCases.map { .string($0.rawValue) }),
-                            ]),
-                            "screen_id": .object(["type": .string("integer"), "minimum": .int(1)]),
-                            "window_id": .object(["type": .string("integer"), "minimum": .int(1)]),
-                            "rect": .object(rectSchema),
-                            "max_dim": .object(["type": .string("integer"), "minimum": .int(1)]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([
-                            .string("path"),
-                            .string("bounds_points"),
-                            .string("image_width"),
-                            .string("image_height"),
-                            .string("backing_scale"),
-                            .string("effective_scale_x"),
-                            .string("effective_scale_y"),
-                            .string("target"),
-                        ]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "path": .object(["type": .string("string")]),
-                            "bounds_points": .object(rectSchema),
-                            "image_width": .object(["type": .string("integer"), "minimum": .int(1)]),
-                            "image_height": .object(["type": .string("integer"), "minimum": .int(1)]),
-                            "backing_scale": .object(["type": .string("number")]),
-                            "effective_scale_x": .object(["type": .string("number")]),
-                            "effective_scale_y": .object(["type": .string("number")]),
-                            "target": .object(["type": .string("string")]),
-                            "screen_id": .object(["type": .string("integer")]),
-                            "window_id": .object(["type": .string("integer")]),
-                        ]),
-                    ],
-                    riskTier: .readOnly,
-                    requiresApproval: false,
-                    idempotent: false
-                ),
-                CommandSpec(
-                    name: "frame.window_focus",
-                    description: "Activate and raise a macOS window by window_id or app name/bundle identifier.",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "window_id": .object(["type": .string("integer"), "minimum": .int(1)]),
-                            "app": .object(["type": .string("string"), "minLength": .int(1)]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("window_id"), .string("app"), .string("window"), .string("reversible")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "window_id": .object(["type": .string("integer")]),
-                            "app": .object(["type": .string("string")]),
-                            "title": .object(["type": .string("string")]),
-                            "window": .object(["type": .string("object")]),
-                            "reversible": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    riskTier: .write,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "frame.click",
-                    description: "Synthesize a mouse click at global AX logical points (requires Accessibility TCC and Allow Agent Input).",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("x"), .string("y")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "x": .object(["type": .string("number")]),
-                            "y": .object(["type": .string("number")]),
-                            "button": .object([
-                                "type": .string("string"),
-                                "enum": .array(MouseButton.allCases.map { .string($0.rawValue) }),
-                            ]),
-                            "clicks": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(3)]),
-                            "modifiers": .object([
-                                "type": .string("array"),
-                                "items": .object([
-                                    "type": .string("string"),
-                                    "enum": .array(InputModifier.allCases.map { .string($0.rawValue) }),
-                                ]),
-                            ]),
-                            "restore_cursor": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([
-                            .string("action"),
-                            .string("x"),
-                            .string("y"),
-                            .string("button"),
-                            .string("clicks"),
-                            .string("restore_cursor"),
-                            .string("reversible"),
-                        ]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "action": .object(["type": .string("string")]),
-                            "x": .object(["type": .string("number")]),
-                            "y": .object(["type": .string("number")]),
-                            "button": .object(["type": .string("string")]),
-                            "clicks": .object(["type": .string("integer")]),
-                            "modifiers": .object(["type": .string("array")]),
-                            "restore_cursor": .object(["type": .string("boolean")]),
-                            "reversible": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    riskTier: .privileged,
-                    requiresApproval: true,
-                    idempotent: false
-                ),
-                CommandSpec(
-                    name: "frame.scroll",
-                    description: "Synthesize a pixel scroll event at global AX logical points (requires Accessibility TCC and Allow Agent Input).",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("x"), .string("y")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "x": .object(["type": .string("number")]),
-                            "y": .object(["type": .string("number")]),
-                            "dx": .object(["type": .string("integer")]),
-                            "dy": .object(["type": .string("integer")]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([
-                            .string("action"),
-                            .string("x"),
-                            .string("y"),
-                            .string("dx"),
-                            .string("dy"),
-                            .string("reversible"),
-                        ]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "action": .object(["type": .string("string")]),
-                            "x": .object(["type": .string("number")]),
-                            "y": .object(["type": .string("number")]),
-                            "dx": .object(["type": .string("integer")]),
-                            "dy": .object(["type": .string("integer")]),
-                            "reversible": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    riskTier: .privileged,
-                    requiresApproval: true,
-                    idempotent: false
-                ),
-                CommandSpec(
-                    name: "frame.set_agent_input",
-                    description: "Arm or disarm the service-side Allow Agent Input safety gate for frame.click and frame.scroll.",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("enabled")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "enabled": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("agent_input_enabled"), .string("reversible")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "agent_input_enabled": .object(["type": .string("boolean")]),
-                            "reversible": .object(["type": .string("boolean")]),
-                        ]),
-                    ],
-                    riskTier: .privileged,
-                    requiresApproval: true,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "frame.request_permission",
-                    description: "Request, open Settings for, or recheck macOS Accessibility or Screen Recording permissions.",
-                    inputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("permission")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "permission": .object([
-                                "type": .string("string"),
-                                "enum": .array(FramePermissionId.allCases.map { .string($0.rawValue) }),
-                            ]),
-                            "mode": .object([
-                                "type": .string("string"),
-                                "enum": .array([
-                                    .string("auto"),
-                                    .string("prompt"),
-                                    .string("open_settings"),
-                                    .string("recheck"),
-                                ]),
-                            ]),
-                        ]),
-                    ],
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([
-                            .string("permission"),
-                            .string("status"),
-                            .string("action_taken"),
-                            .string("watching"),
-                            .string("requires_restart"),
-                            .string("settings_url"),
-                        ]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "permission": .object(["type": .string("string")]),
-                            "status": .object(["type": .string("string")]),
-                            "action_taken": .object(["type": .string("string")]),
-                            "watching": .object(["type": .string("boolean")]),
-                            "requires_restart": .object(["type": .string("boolean")]),
-                            "settings_url": .object(["type": .string("string")]),
-                        ]),
-                    ],
-                    riskTier: .privileged,
-                    requiresApproval: false,
-                    idempotent: false
-                ),
-                CommandSpec(
-                    name: "lifecycle.quit",
-                    description: "Gracefully terminate OwO Frame.",
-                    inputSchema: emptyInput,
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("quitting")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object(["quitting": .object(["type": .string("boolean")])]),
-                    ],
-                    riskTier: .write,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "lifecycle.close_windows",
-                    description: "Close any auxiliary OwO Frame windows while keeping the menu-bar service alive.",
-                    inputSchema: emptyInput,
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("closed")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object(["closed": .object(["type": .string("boolean")])]),
-                    ],
-                    riskTier: .write,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "update.prepare",
-                    description: "Verify OwO Frame is ready for an in-place OwO updater swap.",
-                    inputSchema: emptyInput,
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("ready")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "ready": .object(["type": .string("boolean")]),
-                            "service_id": .object(["type": .string("string")]),
-                        ]),
-                    ],
-                    riskTier: .write,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-                CommandSpec(
-                    name: "update.drain",
-                    description: "Drain OwO Frame in preparation for an update restart.",
-                    inputSchema: emptyInput,
-                    outputSchema: [
-                        "type": .string("object"),
-                        "required": .array([.string("drained")]),
-                        "additionalProperties": .bool(false),
-                        "properties": .object([
-                            "drained": .object(["type": .string("boolean")]),
-                            "service_id": .object(["type": .string("string")]),
-                        ]),
-                    ],
-                    riskTier: .write,
-                    requiresApproval: false,
-                    idempotent: true
-                ),
-            ]
-        )
+        FrameCommandRegistry.abilityManifest()
     }
 
     // MARK: - Command Dispatch
 
-    /// Handles a `service.call` routed to `service_id: "frame"` (accepting bare `action` or `frame.<action>`).
+    /// Handles a `service.call` routed to `service_id: "frame"` (mapping bare actions including `quit`/`close_windows`).
     public func handleServiceCall(
         action: String,
         arguments: [String: JSONValue]
     ) throws -> [String: JSONValue] {
-        let normalized = action.contains(".") ? action : "\(Self.canonicalServiceId).\(action)"
+        let normalized = FrameCommandRegistry.canonicalCommandName(forServiceAction: action)
         return try handleCommand(name: normalized, arguments: arguments)
     }
 
-    /// Handles either a fully qualified command (`frame.*`, `lifecycle.*`, `update.*`) or bare `frame` action.
+    /// Handles any registered `frame.*`, `lifecycle.*`, or `update.*` command through `FrameCommandRegistry`.
     public func handleCommand(
         name: String,
         arguments: [String: JSONValue]
     ) throws -> [String: JSONValue] {
-        switch name {
-        case "frame.status":
-            try requireNoUnexpectedKeys(arguments, allowed: [], command: name)
-            return statusPayload()
-
-        case "frame.screen_list":
-            try requireNoUnexpectedKeys(arguments, allowed: [], command: name)
-            let screens = try windowBackend.screens()
-            let encoded = try screens.map { try JSONValue.object(encodeToJSONObject($0)) }
-            return ["screens": .array(encoded)]
-
-        case "frame.window_list":
-            try requireNoUnexpectedKeys(arguments, allowed: ["screen_id", "app", "on_screen_only"], command: name)
-            let screenID = try optionalUInt32(arguments, key: "screen_id")
-            let appFilter = try optionalNonEmptyString(arguments, key: "app")
-            let onScreenOnly = try optionalBool(arguments, key: "on_screen_only") ?? true
-            let windows = try windowBackend.windows(screenID: screenID, app: appFilter, onScreenOnly: onScreenOnly)
-            let encoded = try windows.map { try JSONValue.object(encodeToJSONObject($0)) }
-            return ["windows": .array(encoded)]
-
-        case "frame.snap":
-            return try handleSnap(arguments: arguments)
-
-        case "frame.window_set_bounds":
-            return try handleWindowSetBounds(arguments: arguments)
-
-        case "frame.screenshot":
-            return try handleScreenshot(arguments: arguments)
-
-        case "frame.window_focus":
-            return try handleWindowFocus(arguments: arguments)
-
-        case "frame.click":
-            return try handleClick(arguments: arguments)
-
-        case "frame.scroll":
-            return try handleScroll(arguments: arguments)
-
-        case "frame.set_agent_input":
-            return try handleSetAgentInput(arguments: arguments)
-
-        case "frame.request_permission":
-            return try handleRequestPermission(arguments: arguments)
-
-        case "lifecycle.quit":
-            try requireNoUnexpectedKeys(arguments, allowed: [], command: name)
-            let quitHandler: (@Sendable () -> Void)? = serialLock.withLock {
-                _isDraining = true
-                return _onQuitRequested
-            }
-            _ = waitForInFlightCapturesToDrain()
-            quitHandler?()
-            notifyStateChanged()
-            return ["quitting": .bool(true)]
-
-        case "lifecycle.close_windows":
-            try requireNoUnexpectedKeys(arguments, allowed: [], command: name)
-            let closeHandler = serialLock.withLock { _onCloseWindowsRequested }
-            closeHandler?()
-            return ["closed": .bool(true)]
-
-        case "update.prepare":
-            try requireNoUnexpectedKeys(arguments, allowed: [], command: name)
-            return [
-                "ready": .bool(true),
-                "service_id": .string(Self.canonicalServiceId),
-            ]
-
-        case "update.drain":
-            try requireNoUnexpectedKeys(arguments, allowed: [], command: name)
-            serialLock.withLock {
-                _isDraining = true
-            }
-            let drained = waitForInFlightCapturesToDrain()
-            notifyStateChanged()
-            guard drained else {
-                throw FrameError.captureTimeout(timeoutMs: captureTimeoutMs)
-            }
-            return [
-                "drained": .bool(true),
-                "service_id": .string(Self.canonicalServiceId),
-            ]
-
-        default:
-            throw OwoCtlError.remoteError(ErrorObject(
+        let startedNs = DispatchTime.now().uptimeNanoseconds
+        guard let descriptor = FrameCommandRegistry.byName[name] else {
+            let err = OwoCtlError.remoteError(ErrorObject(
                 code: .methodNotFound,
                 message: "Unknown command '\(name)' for service 'frame'"
             ))
+            recordCommandOutcome(command: name, startedNs: startedNs, error: err)
+            throw err
+        }
+
+        do {
+            try enforceDeclaredPolicies(descriptor)
+            let result = try descriptor.invoke(self, arguments)
+            recordCommandOutcome(command: name, startedNs: startedNs, error: nil)
+            return result
+        } catch {
+            recordCommandOutcome(command: name, startedNs: startedNs, error: error)
+            throw error
         }
     }
 
-    // MARK: - Mutating Operations (Serialized, Fail-Closed, 1 Effect Per Intent)
-
-    private func handleSnap(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireNoUnexpectedKeys(arguments, allowed: ["zone", "window_id", "screen_id"], command: "frame.snap")
-        guard let zoneRaw = arguments["zone"]?.stringValue, let zone = SnapZone(rawValue: zoneRaw) else {
-            throw FrameError.invalidArguments("frame.snap requires valid string 'zone' (left|right|top|bottom|maximize)")
+    /// Applies the registry-owned drain and permission policy before handler invocation.
+    /// Handlers still re-check under `serialLock` so the commit-time gate cannot race a concurrent drain.
+    private func enforceDeclaredPolicies(_ descriptor: FrameCommandDescriptor) throws {
+        if descriptor.drainPolicy == .rejectWhileDraining, isDraining {
+            throw FrameError.serviceDraining
         }
-        let requestedWindowId = try optionalPositiveUInt32(arguments, key: "window_id")
-        let requestedScreenId = try optionalPositiveUInt32(arguments, key: "screen_id")
+        switch descriptor.permissionPolicy {
+        case .none:
+            break
+        case .accessibility:
+            guard permissions.isAccessibilityTrusted() else {
+                throw FrameError.accessibilityPermissionDenied
+            }
+        case .screenRecordingLazy:
+            guard permissions.isScreenRecordingTrusted() else {
+                _ = permissions.handleActionTimeMissingPermission(.screenRecording)
+                throw FrameError.screenRecordingPermissionDenied
+            }
+        case .accessibilityAndAgentInput:
+            guard permissions.isAccessibilityTrusted() else {
+                throw FrameError.accessibilityPermissionDenied
+            }
+            guard agentInputEnabled else {
+                throw FrameError.agentInputDisabled
+            }
+        }
+    }
 
+    // MARK: - Typed Command Handlers (Invoked by FrameCommandRegistry)
+
+    func handleScreenList() throws -> [String: JSONValue] {
+        let screens = try windowBackend.screens()
+        let encoded = try screens.map { try JSONValue.object(encodeToJSONObject($0)) }
+        return ["screens": .array(encoded)]
+    }
+
+    func handleWindowList(_ input: WindowListInput) throws -> [String: JSONValue] {
+        let windows: [WindowInfo] = try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
+            guard permissions.isAccessibilityTrusted() else {
+                throw FrameError.accessibilityPermissionDenied
+            }
+            return try windowBackend.windows(
+                screenID: input.screenId,
+                app: input.app,
+                onScreenOnly: input.onScreenOnly ?? true
+            )
+        }
+        let encoded = try windows.map { try JSONValue.object(encodeToJSONObject($0)) }
+        return ["windows": .array(encoded)]
+    }
+
+    func handleSnap(_ input: SnapInput) throws -> [String: JSONValue] {
+        let zone = input.zone
         let reply: [String: JSONValue] = try serialLock.withLock {
             if _isDraining {
                 throw FrameError.serviceDraining
@@ -795,7 +386,7 @@ public final class FrameController: @unchecked Sendable {
             }
 
             let targetWindow: WindowInfo
-            if let wid = requestedWindowId {
+            if let wid = input.windowId {
                 guard let found = try windowBackend.window(windowID: wid) else {
                     throw FrameError.windowNotFound(wid)
                 }
@@ -812,7 +403,7 @@ public final class FrameController: @unchecked Sendable {
             }
 
             let targetScreen: DisplayInfo
-            if let sid = requestedScreenId {
+            if let sid = input.screenId {
                 guard let found = screens.first(where: { $0.displayId == sid }) else {
                     throw FrameError.screenNotFound(sid)
                 }
@@ -861,22 +452,8 @@ public final class FrameController: @unchecked Sendable {
         return reply
     }
 
-    private func handleWindowSetBounds(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireNoUnexpectedKeys(
-            arguments,
-            allowed: ["window_id", "x", "y", "width", "height"],
-            command: "frame.window_set_bounds"
-        )
-        let requestedWindowId = try optionalPositiveUInt32(arguments, key: "window_id")
-        let x = try requiredFiniteDouble(arguments, key: "x")
-        let y = try requiredFiniteDouble(arguments, key: "y")
-        let width = try requiredFiniteDouble(arguments, key: "width")
-        let height = try requiredFiniteDouble(arguments, key: "height")
-        guard width > 0, height > 0 else {
-            throw FrameError.invalidArguments("frame.window_set_bounds requires width > 0 and height > 0")
-        }
-        let targetRect = ScreenRect(x: x, y: y, width: width, height: height)
-
+    func handleWindowSetBounds(_ input: WindowSetBoundsInput) throws -> [String: JSONValue] {
+        let targetRect = input.targetRect
         let reply: [String: JSONValue] = try serialLock.withLock {
             if _isDraining {
                 throw FrameError.serviceDraining
@@ -886,7 +463,7 @@ public final class FrameController: @unchecked Sendable {
             }
 
             let targetWindow: WindowInfo
-            if let wid = requestedWindowId {
+            if let wid = input.windowId {
                 guard let found = try windowBackend.window(windowID: wid) else {
                     throw FrameError.windowNotFound(wid)
                 }
@@ -918,50 +495,8 @@ public final class FrameController: @unchecked Sendable {
         return reply
     }
 
-    private func handleScreenshot(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireNoUnexpectedKeys(
-            arguments,
-            allowed: ["target", "screen_id", "window_id", "rect", "max_dim"],
-            command: "frame.screenshot"
-        )
-        let target: ScreenshotTarget
-        if let rawTargetVal = arguments["target"], rawTargetVal != .null {
-            guard let rawTarget = rawTargetVal.stringValue,
-                  let parsed = ScreenshotTarget(rawValue: rawTarget)
-            else {
-                throw FrameError.invalidArguments("frame.screenshot 'target' must be one of screen|window|region")
-            }
-            target = parsed
-        } else {
-            target = .screen
-        }
-
-        let screenID = try optionalPositiveUInt32(arguments, key: "screen_id")
-        let windowID = try optionalPositiveUInt32(arguments, key: "window_id")
-        let rect = try optionalScreenRect(arguments, key: "rect")
-        let maxDim = try optionalPositiveInt(arguments, key: "max_dim")
-
-        switch target {
-        case .screen:
-            if windowID != nil {
-                throw FrameError.invalidArguments("frame.screenshot target 'screen' does not accept 'window_id'")
-            }
-            if rect != nil {
-                throw FrameError.invalidArguments("frame.screenshot target 'screen' does not accept 'rect'")
-            }
-        case .window:
-            if rect != nil {
-                throw FrameError.invalidArguments("frame.screenshot target 'window' does not accept 'rect'")
-            }
-        case .region:
-            guard let rect, rect.isFiniteAndValid else {
-                throw FrameError.invalidArguments("frame.screenshot target 'region' requires a valid positive 'rect'")
-            }
-            if windowID != nil {
-                throw FrameError.invalidArguments("frame.screenshot target 'region' does not accept 'window_id'")
-            }
-        }
-
+    func handleScreenshot(_ input: ScreenshotInput) throws -> [String: JSONValue] {
+        let target = input.effectiveTarget
         if isDraining {
             throw FrameError.serviceDraining
         }
@@ -969,7 +504,6 @@ public final class FrameController: @unchecked Sendable {
         // Strictly lazy Screen Recording TCC preflight.
         guard permissions.isScreenRecordingTrusted() else {
             _ = permissions.handleActionTimeMissingPermission(.screenRecording)
-            notifyStateChanged()
             throw FrameError.screenRecordingPermissionDenied
         }
 
@@ -995,7 +529,7 @@ public final class FrameController: @unchecked Sendable {
         }
 
         let resolveFocusedWindowID: (@Sendable () -> UInt32?)?
-        if target == .window, windowID == nil, permissions.isAccessibilityTrusted() {
+        if target == .window, input.windowId == nil, permissions.isAccessibilityTrusted() {
             let wb = self.windowBackend
             resolveFocusedWindowID = {
                 // Deliberate fallback: if AX focus lookup fails or times out, fall back to frontmost SCWindow.
@@ -1013,11 +547,11 @@ public final class FrameController: @unchecked Sendable {
             let result = try FrameCapturePipeline.capture(
                 backend: captureBackend,
                 target: target,
-                screenID: screenID,
-                windowID: windowID,
+                screenID: input.screenId,
+                windowID: input.windowId,
                 resolveFocusedWindowID: resolveFocusedWindowID,
-                rect: rect,
-                maxDimension: maxDim,
+                rect: input.rect?.rect,
+                maxDimension: input.maxDim,
                 outputDirectory: captureDirectory,
                 clock: clock,
                 timeoutMs: captureTimeoutMs
@@ -1025,9 +559,159 @@ public final class FrameController: @unchecked Sendable {
             return try encodeToJSONObject(result)
         } catch let err as FrameError where err == .screenRecordingPermissionDenied {
             _ = permissions.handleActionTimeMissingPermission(.screenRecording)
-            notifyStateChanged()
             throw err
         }
+    }
+
+    func handleWindowFocus(_ input: WindowFocusInput) throws -> [String: JSONValue] {
+        let focused: WindowInfo = try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
+            guard permissions.isAccessibilityTrusted() else {
+                throw FrameError.accessibilityPermissionDenied
+            }
+            return try windowBackend.focusWindow(windowID: input.windowId, app: input.app)
+        }
+        return [
+            "window_id": .uint(UInt64(focused.windowId)),
+            "app": .string(focused.app),
+            "title": .string(focused.title),
+            "window": .object(try encodeToJSONObject(focused)),
+            "reversible": .bool(true),
+        ]
+    }
+
+    func handleClick(_ input: ClickInput) throws -> [String: JSONValue] {
+        let result: InputActionResult = try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
+            guard permissions.isAccessibilityTrusted() else {
+                throw FrameError.accessibilityPermissionDenied
+            }
+            guard _agentInputEnabled else {
+                throw FrameError.agentInputDisabled
+            }
+            guard let inputBackend else {
+                throw FrameError.inputBackendUnavailable
+            }
+            return try inputBackend.click(
+                x: input.x,
+                y: input.y,
+                button: input.button ?? .left,
+                clicks: input.clicks ?? 1,
+                modifiers: input.modifiers ?? [],
+                restoreCursor: input.restoreCursor ?? true
+            )
+        }
+        return try encodeToJSONObject(result)
+    }
+
+    func handleScroll(_ input: ScrollInput) throws -> [String: JSONValue] {
+        let result: InputActionResult = try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
+            guard permissions.isAccessibilityTrusted() else {
+                throw FrameError.accessibilityPermissionDenied
+            }
+            guard _agentInputEnabled else {
+                throw FrameError.agentInputDisabled
+            }
+            guard let inputBackend else {
+                throw FrameError.inputBackendUnavailable
+            }
+            return try inputBackend.scroll(
+                x: input.x,
+                y: input.y,
+                deltaX: input.dx ?? 0,
+                deltaY: input.dy ?? 0
+            )
+        }
+        return try encodeToJSONObject(result)
+    }
+
+    func handleSetAgentInput(_ input: SetAgentInputInput) throws -> [String: JSONValue] {
+        try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
+            _agentInputEnabled = input.enabled
+        }
+        notifyStateChanged()
+        return [
+            "agent_input_enabled": .bool(input.enabled),
+            "reversible": .bool(true),
+        ]
+    }
+
+    func handleRequestPermission(_ input: RequestPermissionInput) throws -> [String: JSONValue] {
+        try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
+        }
+        let result = permissions.requestPermission(
+            permission: input.permission,
+            mode: input.mode ?? .auto
+        )
+        notifyStateChanged()
+        return try encodeToJSONObject(result)
+    }
+
+    func handleLifecycleQuit() -> [String: JSONValue] {
+        let (drainHandler, quitHandler): ((@Sendable (Bool) -> Void)?, (@Sendable () -> Void)?) =
+            serialLock.withLock {
+                _isDraining = true
+                _isQuitting = true
+                return (_onDrainStateChanged, _onQuitRequested)
+            }
+        drainHandler?(true)
+        _ = waitForInFlightCapturesToDrain()
+        quitHandler?()
+        notifyStateChanged()
+        return ["quitting": .bool(true)]
+    }
+
+    func handleLifecycleCloseWindows() -> [String: JSONValue] {
+        let closeHandler = serialLock.withLock { _onCloseWindowsRequested }
+        closeHandler?()
+        return ["closed": .bool(true)]
+    }
+
+    func handleUpdatePrepare() -> [String: JSONValue] {
+        let (draining, inFlight) = serialLock.withLock { (_isDraining, _inFlightCaptures) }
+        return [
+            "ready": .bool(!draining && inFlight == 0),
+            "service_id": .string(Self.canonicalServiceId),
+            "draining": .bool(draining),
+            "in_flight_operations": .int(Int64(inFlight)),
+        ]
+    }
+
+    func handleUpdateDrain(_ input: UpdateDrainInput) throws -> [String: JSONValue] {
+        if input.rollback == true {
+            try rollbackDrain()
+            return [
+                "drained": .bool(false),
+                "service_id": .string(Self.canonicalServiceId),
+            ]
+        }
+        let drainHandler: (@Sendable (Bool) -> Void)? = serialLock.withLock {
+            _isDraining = true
+            return _onDrainStateChanged
+        }
+        drainHandler?(true)
+        let drained = waitForInFlightCapturesToDrain()
+        notifyStateChanged()
+        guard drained else {
+            throw FrameError.captureTimeout(timeoutMs: captureTimeoutMs)
+        }
+        return [
+            "drained": .bool(true),
+            "service_id": .string(Self.canonicalServiceId),
+        ]
     }
 
     private func waitForInFlightCapturesToDrain() -> Bool {
@@ -1044,181 +728,39 @@ public final class FrameController: @unchecked Sendable {
         return true
     }
 
-    private func handleWindowFocus(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireNoUnexpectedKeys(arguments, allowed: ["window_id", "app"], command: "frame.window_focus")
-        let windowID = try optionalPositiveUInt32(arguments, key: "window_id")
-        let app = try optionalNonEmptyString(arguments, key: "app")
-        guard windowID != nil || app != nil else {
-            throw FrameError.invalidArguments("frame.window_focus requires at least one of 'window_id' or 'app'")
-        }
-
-        let focused: WindowInfo = try serialLock.withLock {
-            if _isDraining {
-                throw FrameError.serviceDraining
+    private func recordCommandOutcome(command: String, startedNs: UInt64, error: Error?) {
+        let elapsedUs = (DispatchTime.now().uptimeNanoseconds &- startedNs) / 1_000
+        let shouldNotify: Bool = serialLock.withLock {
+            _lastCommandLatencyUs = elapsedUs
+            if let error {
+                _errorCount &+= 1
+                _lastError = Self.boundedUTF8String("\(command): \(error)", limit: Self.maxRecordedErrorUTF8Bytes)
+                return true
             }
-            guard permissions.isAccessibilityTrusted() else {
-                throw FrameError.accessibilityPermissionDenied
-            }
-            return try windowBackend.focusWindow(windowID: windowID, app: app)
+            return false
         }
-        return [
-            "window_id": .uint(UInt64(focused.windowId)),
-            "app": .string(focused.app),
-            "title": .string(focused.title),
-            "window": .object(try encodeToJSONObject(focused)),
-            "reversible": .bool(true),
-        ]
+        if shouldNotify {
+            notifyStateChanged()
+        }
     }
 
-    private func handleClick(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireNoUnexpectedKeys(
-            arguments,
-            allowed: ["x", "y", "button", "clicks", "modifiers", "restore_cursor"],
-            command: "frame.click"
-        )
-        let x = try requiredFiniteDouble(arguments, key: "x")
-        let y = try requiredFiniteDouble(arguments, key: "y")
-
-        let button: MouseButton
-        if let rawButtonVal = arguments["button"], rawButtonVal != .null {
-            guard let rawButton = rawButtonVal.stringValue,
-                  let parsed = MouseButton(rawValue: rawButton)
-            else {
-                throw FrameError.invalidArguments("frame.click 'button' must be one of left|right|middle")
-            }
-            button = parsed
-        } else {
-            button = .left
+    /// Truncates `value` to at most `limit` UTF-8 bytes without splitting an extended grapheme cluster.
+    private static func boundedUTF8String(_ value: String, limit: Int) -> String {
+        if value.utf8.count <= limit {
+            return value
         }
-
-        let clicks: Int
-        if let rawClicksVal = arguments["clicks"], rawClicksVal != .null {
-            let parsed = try requiredInt(rawClicksVal, key: "clicks")
-            guard (1...3).contains(parsed) else {
-                throw FrameError.invalidArguments("frame.click 'clicks' must be in 1...3")
+        var end = value.startIndex
+        var used = 0
+        while end < value.endIndex {
+            let next = value.index(after: end)
+            let added = value[end..<next].utf8.count
+            if used + added > limit {
+                break
             }
-            clicks = parsed
-        } else {
-            clicks = 1
+            used += added
+            end = next
         }
-
-        let modifiers: [InputModifier]
-        if let rawModsVal = arguments["modifiers"], rawModsVal != .null {
-            guard let arr = rawModsVal.arrayValue else {
-                throw FrameError.invalidArguments("frame.click 'modifiers' must be an array of strings")
-            }
-            modifiers = try arr.map { elem in
-                guard let str = elem.stringValue, let mod = InputModifier(rawValue: str) else {
-                    throw FrameError.invalidArguments("frame.click modifier must be one of shift|control|option|command")
-                }
-                return mod
-            }
-        } else {
-            modifiers = []
-        }
-
-        let restoreCursor = try optionalBool(arguments, key: "restore_cursor") ?? true
-
-        let result: InputActionResult = try serialLock.withLock {
-            if _isDraining {
-                throw FrameError.serviceDraining
-            }
-            guard permissions.isAccessibilityTrusted() else {
-                throw FrameError.accessibilityPermissionDenied
-            }
-            guard _agentInputEnabled else {
-                throw FrameError.agentInputDisabled
-            }
-            guard let inputBackend else {
-                throw FrameError.inputBackendUnavailable
-            }
-            return try inputBackend.click(
-                x: x,
-                y: y,
-                button: button,
-                clicks: clicks,
-                modifiers: modifiers,
-                restoreCursor: restoreCursor
-            )
-        }
-        return try encodeToJSONObject(result)
-    }
-
-    private func handleScroll(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireNoUnexpectedKeys(arguments, allowed: ["x", "y", "dx", "dy"], command: "frame.scroll")
-        let x = try requiredFiniteDouble(arguments, key: "x")
-        let y = try requiredFiniteDouble(arguments, key: "y")
-        let dx: Int
-        if let rawDx = arguments["dx"], rawDx != .null {
-            dx = try requiredInt(rawDx, key: "dx")
-        } else {
-            dx = 0
-        }
-        let dy: Int
-        if let rawDy = arguments["dy"], rawDy != .null {
-            dy = try requiredInt(rawDy, key: "dy")
-        } else {
-            dy = 0
-        }
-
-        let result: InputActionResult = try serialLock.withLock {
-            if _isDraining {
-                throw FrameError.serviceDraining
-            }
-            guard permissions.isAccessibilityTrusted() else {
-                throw FrameError.accessibilityPermissionDenied
-            }
-            guard _agentInputEnabled else {
-                throw FrameError.agentInputDisabled
-            }
-            guard let inputBackend else {
-                throw FrameError.inputBackendUnavailable
-            }
-            return try inputBackend.scroll(x: x, y: y, deltaX: dx, deltaY: dy)
-        }
-        return try encodeToJSONObject(result)
-    }
-
-    private func handleSetAgentInput(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireNoUnexpectedKeys(arguments, allowed: ["enabled"], command: "frame.set_agent_input")
-        guard let enabledVal = arguments["enabled"], let enabled = enabledVal.boolValue else {
-            throw FrameError.invalidArguments("frame.set_agent_input requires boolean 'enabled'")
-        }
-        try serialLock.withLock {
-            if _isDraining {
-                throw FrameError.serviceDraining
-            }
-            _agentInputEnabled = enabled
-        }
-        notifyStateChanged()
-        return [
-            "agent_input_enabled": .bool(enabled),
-            "reversible": .bool(true),
-        ]
-    }
-
-    private func handleRequestPermission(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
-        try requireNoUnexpectedKeys(arguments, allowed: ["permission", "mode"], command: "frame.request_permission")
-        guard let rawPerm = arguments["permission"]?.stringValue,
-              let permission = FramePermissionId(rawValue: rawPerm)
-        else {
-            throw FrameError.invalidArguments("frame.request_permission requires 'permission' (accessibility|screen_recording)")
-        }
-        let mode: FramePermissionRequestMode
-        if let rawModeVal = arguments["mode"], rawModeVal != .null {
-            guard let rawMode = rawModeVal.stringValue,
-                  let parsed = FramePermissionRequestMode(rawValue: rawMode)
-            else {
-                throw FrameError.invalidArguments("Unsupported mode (expected auto|prompt|open_settings|recheck)")
-            }
-            mode = parsed
-        } else {
-            mode = .auto
-        }
-
-        let result = permissions.requestPermission(permission: permission, mode: mode)
-        notifyStateChanged()
-        return try encodeToJSONObject(result)
+        return String(value[..<end])
     }
 
     // MARK: - StateTable Projections (strictly <= 4096 B each)
@@ -1227,23 +769,44 @@ public final class FrameController: @unchecked Sendable {
         let axTrusted = permissions.isAccessibilityTrusted()
         let srTrusted = permissions.isScreenRecordingTrusted()
         let screenCount = (try? windowBackend.screens().count) ?? 0
-        let (hotkeysReg, conflict, agentInput, draining, lastZone, snaps) = serialLock.withLock {
-            (_hotkeysRegistered, _hotkeyConflict, _agentInputEnabled, _isDraining, _lastSnapZone, _snapCount)
+        let snap = serialLock.withLock {
+            (
+                hotkeysReg: _hotkeysRegistered,
+                conflict: _hotkeyConflict,
+                agentInput: _agentInputEnabled,
+                draining: _isDraining,
+                lastZone: _lastSnapZone,
+                snaps: _snapCount,
+                inFlight: _inFlightCaptures,
+                errors: _errorCount,
+                latencyUs: _lastCommandLatencyUs,
+                lastErr: _lastError,
+                lastErrOpId: _lastErrorOpId
+            )
         }
         var payload: [String: JSONValue] = [
             "service_id": .string(Self.canonicalServiceId),
             "version": .string(Self.canonicalVersion),
             "accessibility_trusted": .bool(axTrusted),
             "screen_recording_trusted": .bool(srTrusted),
-            "agent_input_enabled": .bool(agentInput),
-            "hotkeys_registered": .bool(hotkeysReg),
-            "hotkey_conflict": .bool(conflict),
-            "draining": .bool(draining),
+            "agent_input_enabled": .bool(snap.agentInput),
+            "hotkeys_registered": .bool(snap.hotkeysReg),
+            "hotkey_conflict": .bool(snap.conflict),
+            "draining": .bool(snap.draining),
             "screen_count": .int(Int64(screenCount)),
-            "snap_count": .uint(snaps),
+            "snap_count": .uint(snap.snaps),
+            "in_flight_operations": .int(Int64(snap.inFlight)),
+            "error_count": .uint(snap.errors),
+            "last_command_latency_us": .uint(snap.latencyUs),
         ]
-        if let lastZone {
+        if let lastZone = snap.lastZone {
             payload["last_snap_zone"] = .string(lastZone.rawValue)
+        }
+        if let lastErr = snap.lastErr {
+            payload["last_error"] = .string(lastErr)
+        }
+        if let lastErrOpId = snap.lastErrOpId {
+            payload["last_error_op_id"] = .string(lastErrOpId)
         }
         return payload
     }
@@ -1312,121 +875,5 @@ public final class FrameController: @unchecked Sendable {
     private func notifyStateChanged() {
         let handler = serialLock.withLock { _onStateChanged }
         handler?()
-    }
-
-    // MARK: - Strict Argument Validation Helpers
-
-    private func requireNoUnexpectedKeys(
-        _ arguments: [String: JSONValue],
-        allowed: Set<String>,
-        command: String
-    ) throws {
-        for key in arguments.keys where !allowed.contains(key) {
-            throw FrameError.invalidArguments("\(command) received unexpected argument '\(key)'")
-        }
-    }
-
-    private func optionalUInt32(_ arguments: [String: JSONValue], key: String) throws -> UInt32? {
-        guard let val = arguments[key], val != .null else { return nil }
-        guard let raw = val.uintValue, let parsed = UInt32(exactly: raw) else {
-            throw FrameError.invalidArguments("'\(key)' must be an unsigned 32-bit integer")
-        }
-        return parsed
-    }
-
-    private func optionalPositiveUInt32(_ arguments: [String: JSONValue], key: String) throws -> UInt32? {
-        guard let val = try optionalUInt32(arguments, key: key) else { return nil }
-        guard val > 0 else {
-            throw FrameError.invalidArguments("'\(key)' must be >= 1")
-        }
-        return val
-    }
-
-    private func optionalNonEmptyString(_ arguments: [String: JSONValue], key: String) throws -> String? {
-        guard let val = arguments[key], val != .null else { return nil }
-        guard let str = val.stringValue, !str.isEmpty else {
-            throw FrameError.invalidArguments("'\(key)' must be a non-empty string")
-        }
-        return str
-    }
-
-    private func optionalBool(_ arguments: [String: JSONValue], key: String) throws -> Bool? {
-        guard let val = arguments[key], val != .null else { return nil }
-        guard let b = val.boolValue else {
-            throw FrameError.invalidArguments("'\(key)' must be a boolean")
-        }
-        return b
-    }
-
-    private func requiredInt(_ val: JSONValue, key: String) throws -> Int {
-        switch val {
-        case .int(let i):
-            guard i >= Int64(Int.min), i <= Int64(Int.max) else {
-                throw FrameError.invalidArguments("'\(key)' is out of integer range")
-            }
-            return Int(i)
-        case .uint(let u):
-            guard u <= UInt64(Int.max) else {
-                throw FrameError.invalidArguments("'\(key)' is out of integer range")
-            }
-            return Int(u)
-        default:
-            throw FrameError.invalidArguments("'\(key)' must be an integer")
-        }
-    }
-
-    private func optionalPositiveInt(_ arguments: [String: JSONValue], key: String) throws -> Int? {
-        guard let val = arguments[key], val != .null else { return nil }
-        let parsed: Int
-        switch val {
-        case .int(let i):
-            guard i >= 1, i <= Int64(Int.max) else {
-                throw FrameError.invalidArguments("'\(key)' must be an integer >= 1")
-            }
-            parsed = Int(i)
-        case .uint(let u):
-            guard u >= 1, u <= UInt64(Int.max) else {
-                throw FrameError.invalidArguments("'\(key)' must be an integer >= 1")
-            }
-            parsed = Int(u)
-        default:
-            throw FrameError.invalidArguments("'\(key)' must be an integer >= 1")
-        }
-        return parsed
-    }
-
-    private func optionalScreenRect(_ arguments: [String: JSONValue], key: String) throws -> ScreenRect? {
-        guard let val = arguments[key], val != .null else { return nil }
-        guard let obj = val.objectValue else {
-            throw FrameError.invalidArguments("'\(key)' must be an object with x, y, width, height")
-        }
-        try requireNoUnexpectedKeys(obj, allowed: ["x", "y", "width", "height"], command: key)
-        let x = try requiredFiniteDouble(obj, key: "x")
-        let y = try requiredFiniteDouble(obj, key: "y")
-        let width = try requiredFiniteDouble(obj, key: "width")
-        let height = try requiredFiniteDouble(obj, key: "height")
-        let rect = ScreenRect(x: x, y: y, width: width, height: height)
-        guard rect.isFiniteAndValid else {
-            throw FrameError.invalidArguments("'\(key)' must have finite coordinates and positive width and height")
-        }
-        return rect
-    }
-
-    private func requiredFiniteDouble(_ arguments: [String: JSONValue], key: String) throws -> Double {
-        guard let val = arguments[key] else {
-            throw FrameError.invalidArguments("Missing required numeric argument '\(key)'")
-        }
-        let parsed: Double
-        switch val {
-        case .double(let d): parsed = d
-        case .int(let i): parsed = Double(i)
-        case .uint(let u): parsed = Double(u)
-        default:
-            throw FrameError.invalidArguments("'\(key)' must be a finite number")
-        }
-        guard parsed.isFinite else {
-            throw FrameError.invalidArguments("'\(key)' must be finite")
-        }
-        return parsed
     }
 }

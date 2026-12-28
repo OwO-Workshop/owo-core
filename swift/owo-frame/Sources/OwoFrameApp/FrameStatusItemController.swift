@@ -7,18 +7,15 @@ import OwoFrameCore
 public struct FrameStatusBarPresentation: Sendable, Equatable {
     public let accessibilityTrusted: Bool
     public let hotkeyConflict: Bool
-    public let connectedToOwod: Bool
     public let agentInputEnabled: Bool
 
     public init(
         accessibilityTrusted: Bool,
         hotkeyConflict: Bool,
-        connectedToOwod: Bool,
         agentInputEnabled: Bool = false
     ) {
         self.accessibilityTrusted = accessibilityTrusted
         self.hotkeyConflict = hotkeyConflict
-        self.connectedToOwod = connectedToOwod
         self.agentInputEnabled = agentInputEnabled
     }
 
@@ -49,7 +46,9 @@ public struct FrameStatusBarPresentation: Sendable, Equatable {
 
 /// Native AppKit `NSStatusItem` controller for `OwO Frame.app` (`LSUIElement = true`).
 ///
-/// Opens a clean `NSMenu` on left or right click. Uses `installStatusItem: false` in headless tests.
+/// Pure presentation and intent-trigger shell: opens a clean `NSMenu` on left or right click
+/// and forwards user intents without computing domain state transitions from cached UI snapshots.
+/// Uses `installStatusItem: false` in headless tests.
 @MainActor
 public final class FrameStatusItemController: NSObject {
     public static let glyphSize = NSSize(width: 16, height: 16)
@@ -57,7 +56,7 @@ public final class FrameStatusItemController: NSObject {
     private var statusItem: NSStatusItem?
 
     public var onSnap: @MainActor (SnapZone) -> Void
-    public var onToggleAgentInput: @MainActor (Bool) -> Void
+    public var onToggleAgentInput: @MainActor () -> Void
     public var onGrantAccessibility: @MainActor () -> Void
     public var onRetryHotkeys: @MainActor () -> Void
     public var onQuit: @MainActor () -> Void
@@ -69,10 +68,9 @@ public final class FrameStatusItemController: NSObject {
         installStatusItem: Bool = true,
         accessibilityTrusted: Bool = true,
         hotkeyConflict: Bool = false,
-        connectedToOwod: Bool = false,
         agentInputEnabled: Bool = false,
         onSnap: @escaping @MainActor (SnapZone) -> Void = { _ in },
-        onToggleAgentInput: @escaping @MainActor (Bool) -> Void = { _ in },
+        onToggleAgentInput: @escaping @MainActor () -> Void = {},
         onGrantAccessibility: @escaping @MainActor () -> Void = {},
         onRetryHotkeys: @escaping @MainActor () -> Void = {},
         onQuit: @escaping @MainActor () -> Void = {}
@@ -85,7 +83,6 @@ public final class FrameStatusItemController: NSObject {
         let initial = FrameStatusBarPresentation(
             accessibilityTrusted: accessibilityTrusted,
             hotkeyConflict: hotkeyConflict,
-            connectedToOwod: connectedToOwod,
             agentInputEnabled: agentInputEnabled
         )
         self.currentPresentation = initial
@@ -107,13 +104,11 @@ public final class FrameStatusItemController: NSObject {
     public func apply(
         accessibilityTrusted: Bool,
         hotkeyConflict: Bool,
-        connectedToOwod: Bool,
         agentInputEnabled: Bool? = nil
     ) {
         currentPresentation = FrameStatusBarPresentation(
             accessibilityTrusted: accessibilityTrusted,
             hotkeyConflict: hotkeyConflict,
-            connectedToOwod: connectedToOwod,
             agentInputEnabled: agentInputEnabled ?? currentPresentation.agentInputEnabled
         )
         renderStatusButton()
@@ -133,7 +128,7 @@ public final class FrameStatusItemController: NSObject {
     }
 
     public func triggerToggleAgentInput() {
-        onToggleAgentInput(!currentPresentation.agentInputEnabled)
+        onToggleAgentInput()
     }
 
     public func triggerGrantAccessibility() {

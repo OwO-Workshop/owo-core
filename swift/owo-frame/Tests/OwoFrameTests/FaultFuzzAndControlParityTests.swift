@@ -334,7 +334,7 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
         XCTAssertEqual(controller.snapCount, 40)
     }
 
-    // MARK: - Tier 5: OwO Control Parity (Menu Bar + Hotkey + CLI + MCP over real AF_UNIX owod hub)
+    // MARK: - Tier 5: OwO Control Parity (Real FrameAppRuntime: Menu Bar + Hotkey + CLI + MCP over AF_UNIX hub)
 
     @MainActor
     func testControlParityAcrossMenuBarHotkeyCliAndMcpViaIsolatedOwodHub() throws {
@@ -347,37 +347,37 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
         let clock = ManualFrameClock(initialMs: 1_000)
         let permissions = PermissionCoordinator(backend: permBackend, clock: clock, guiCapable: true)
         let controller = FrameController(windowBackend: windowBackend, permissions: permissions, clock: clock)
-        let session = FrameDaemonSession(socketPath: hub.socketPath, controller: controller, standaloneFallback: false)
-
-        let daemonThread = Thread {
-            _ = session.run(pollIntervalMs: 10)
-        }
-        daemonThread.start()
-        defer { session.requestStop() }
-
-        XCTAssertTrue(hub.waitForProductRegistration(timeoutSec: 3.0))
-
-        // Shared router used by Menu Bar UI and Global Hotkeys (connected to owod).
         let router = FrameActionRouter(
             controller: controller,
-            isConnectedToOwod: true,
+            isConnectedToOwod: false,
             socketPath: hub.socketPath
         )
-
-        let statusUI = FrameStatusItemController(installStatusItem: false, accessibilityTrusted: true, connectedToOwod: true)
-        var lastUIError: Error?
-        statusUI.onSnap = { zone in
-            do {
-                _ = try router.dispatch(action: "snap", arguments: ["zone": .string(zone.rawValue)])
-            } catch {
-                lastUIError = error
-            }
-        }
-
         let hotkeySource = MockHotkeySource()
-        hotkeySource.register { zone in
-            _ = try? router.dispatch(action: "snap", arguments: ["zone": .string(zone.rawValue)])
+        let statusUI = FrameStatusItemController(installStatusItem: false, accessibilityTrusted: true)
+
+        let recordedErrors = TestAtomicBox<[FrameRuntimeErrorEvent]>([])
+        let runtime = FrameAppRuntime(
+            controller: controller,
+            router: router,
+            hotkeySource: hotkeySource,
+            statusController: statusUI,
+            socketPath: hub.socketPath,
+            standaloneFallback: false,
+            errorSink: { event in
+                recordedErrors.mutate { $0.append(event) }
+            },
+            onTerminate: {}
+        )
+        runtime.start(startDaemon: true, pollIntervalMs: 10)
+        defer { runtime.stop() }
+
+        XCTAssertTrue(hub.waitForProductRegistration(timeoutSec: 3.0))
+        let connectDeadline = Date().addingTimeInterval(2.0)
+        while !router.isConnectedToOwod && Date() < connectDeadline {
+            usleep(5_000)
         }
+        XCTAssertTrue(router.isConnectedToOwod)
+        XCTAssertTrue(hotkeySource.isRegistered)
 
         func exerciseSurface(_ name: String, zone: SnapZone, invoke: () throws -> Void) throws -> ParitySurfaceOutcome {
             // Reset starting window state to identical starting bounds before each surface run.
@@ -402,10 +402,13 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
             let outcomes: [ParitySurfaceOutcome] = [
                 try exerciseSurface("menu_bar", zone: zone) {
                     statusUI.triggerSnap(zone)
-                    XCTAssertNil(lastUIError)
+                    runtime.waitForPendingDispatches()
+                    XCTAssertTrue(recordedErrors.get().isEmpty)
                 },
                 try exerciseSurface("hotkey", zone: zone) {
                     hotkeySource.fire(zone)
+                    runtime.waitForPendingDispatches()
+                    XCTAssertTrue(recordedErrors.get().isEmpty)
                 },
                 try exerciseSurface("owo_cli", zone: zone) {
                     _ = try callClientWithIdentity(
@@ -425,14 +428,17 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
             try ControlParityComparator.verify(outcomes, expectedEffectsPerIntent: 1)
         }
 
-        // Verify ALL 12 calls actually traversed the AF_UNIX owod hub!
+        // Verify ALL 12 calls traversed the AF_UNIX owod hub through real FrameAppRuntime wiring.
         XCTAssertEqual(hub.forwardedClientCalls.count, 12)
 
-        // Verify 0 mutations on rejected and timed-out connected calls (router MUST NOT retry locally!).
+        // Verify 0 mutations on rejected and timed-out connected calls AND structured error surfacing.
         let mutationsBeforeFaults = windowBackend.mutationCount
         hub.setRejectNextClientError(ErrorObject(code: .policyDenied, message: "policy rejected"))
-        XCTAssertThrowsError(try router.dispatch(action: "snap", arguments: ["zone": .string("top")]))
+        statusUI.triggerSnap(.top)
+        runtime.waitForPendingDispatches()
         XCTAssertEqual(windowBackend.mutationCount, mutationsBeforeFaults, "Rejected call must cause 0 mutations")
+        XCTAssertEqual(recordedErrors.get().count, 1)
+        XCTAssertEqual(recordedErrors.get().first?.errorCode, ErrorCode.policyDenied.rawValue)
 
         let fastTimeoutRouter = FrameActionRouter(
             controller: controller,
@@ -445,11 +451,12 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
         XCTAssertThrowsError(try fastTimeoutRouter.dispatch(action: "snap", arguments: ["zone": .string("bottom")]))
         XCTAssertEqual(windowBackend.mutationCount, mutationsBeforeFaults, "Timed-out call must cause 0 mutations")
 
-        // Negative Tier 5 comparator test: inject duplicate effect and prove comparator catches it!
+        // Negative Tier 5 comparator test: inject duplicate effect and prove comparator catches it.
         windowBackend.injectDuplicateMutation = true
         defer { windowBackend.injectDuplicateMutation = false }
         let duplicatedOutcome = try exerciseSurface("menu_bar_duplicate", zone: .left) {
             statusUI.triggerSnap(.left)
+            runtime.waitForPendingDispatches()
         }
         XCTAssertThrowsError(try ControlParityComparator.verify([duplicatedOutcome], expectedEffectsPerIntent: 1)) { err in
             XCTAssertEqual(
@@ -475,42 +482,35 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
             agentInputEnabled: false,
             permissions: permissions
         )
-        let session = FrameDaemonSession(socketPath: hub.socketPath, controller: controller, standaloneFallback: false)
-
-        let daemonThread = Thread {
-            _ = session.run(pollIntervalMs: 10)
-        }
-        daemonThread.start()
-        defer { session.requestStop() }
-
-        XCTAssertTrue(hub.waitForProductRegistration(timeoutSec: 3.0))
-        XCTAssertEqual(hub.stateTable["status"]?.payload["agent_input_enabled"], .bool(false))
-
-        let router = FrameActionRouter(controller: controller, isConnectedToOwod: true, socketPath: hub.socketPath)
+        let router = FrameActionRouter(controller: controller, isConnectedToOwod: false, socketPath: hub.socketPath)
         let statusUI = FrameStatusItemController(
             installStatusItem: false,
             accessibilityTrusted: true,
-            connectedToOwod: true,
             agentInputEnabled: false
         )
-        var lastUIError: Error?
-        statusUI.onToggleAgentInput = { enabled in
-            do {
-                _ = try router.dispatch(
-                    action: "set_agent_input",
-                    arguments: ["enabled": .bool(enabled)],
-                    triggerPermissionPromptIfDenied: false
-                )
-                statusUI.apply(
-                    accessibilityTrusted: true,
-                    hotkeyConflict: false,
-                    connectedToOwod: true,
-                    agentInputEnabled: controller.agentInputEnabled
-                )
-            } catch {
-                lastUIError = error
-            }
+        let recordedErrors = TestAtomicBox<[FrameRuntimeErrorEvent]>([])
+        let runtime = FrameAppRuntime(
+            controller: controller,
+            router: router,
+            hotkeySource: MockHotkeySource(),
+            statusController: statusUI,
+            socketPath: hub.socketPath,
+            standaloneFallback: false,
+            errorSink: { event in
+                recordedErrors.mutate { $0.append(event) }
+            },
+            onTerminate: {}
+        )
+        runtime.start(startDaemon: true, pollIntervalMs: 10)
+        defer { runtime.stop() }
+
+        XCTAssertTrue(hub.waitForProductRegistration(timeoutSec: 3.0))
+        let connectDeadline = Date().addingTimeInterval(2.0)
+        while !router.isConnectedToOwod && Date() < connectDeadline {
+            usleep(5_000)
         }
+        XCTAssertTrue(router.isConnectedToOwod)
+        XCTAssertEqual(hub.stateTable["status"]?.payload["agent_input_enabled"], .bool(false))
 
         // Disabled click via CLI fails closed with 0 effects.
         XCTAssertThrowsError(try callClientWithIdentity(
@@ -520,10 +520,13 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
         ))
         XCTAssertEqual(inputBackend.clicks.count, 0)
 
-        // 1. Toggle ON via Menu Bar (routed through owod) -> StateTable + controller + CLI + MCP agree.
+        // 1. Toggle ON via Menu Bar through real FrameAppRuntime -> StateTable + controller + CLI + MCP agree.
         statusUI.triggerToggleAgentInput()
-        XCTAssertNil(lastUIError)
+        runtime.waitForPendingDispatches()
+        runtime.syncStatusUI()
+        XCTAssertTrue(recordedErrors.get().isEmpty)
         XCTAssertTrue(controller.agentInputEnabled)
+        XCTAssertTrue(statusUI.currentPresentation.agentInputEnabled)
         XCTAssertEqual(hub.stateTable["status"]?.payload["agent_input_enabled"], .bool(true))
 
         // 2. Click via CLI and MCP -> strictly 1 effect per intent with identical payload.
@@ -556,6 +559,14 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
         )
         XCTAssertTrue(controller.agentInputEnabled)
         XCTAssertEqual(hub.stateTable["status"]?.payload["agent_input_enabled"], .bool(true))
+
+        statusUI.triggerToggleAgentInput()
+        runtime.waitForPendingDispatches()
+        runtime.syncStatusUI()
+        XCTAssertTrue(recordedErrors.get().isEmpty)
+        XCTAssertFalse(controller.agentInputEnabled)
+        XCTAssertFalse(statusUI.currentPresentation.agentInputEnabled)
+        XCTAssertEqual(hub.stateTable["status"]?.payload["agent_input_enabled"], .bool(false))
 
         // Rejected & timed-out click calls cause strictly 0 mutations.
         let clicksBeforeFaults = inputBackend.clicks.count

@@ -5,6 +5,29 @@ import OwoCtlSwift
 import OwoFrameCore
 @testable import owo_frame
 
+/// Thread-safe value box for strict Swift 6 concurrency assertions in tests.
+final class TestAtomicBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ initial: Value) {
+        self.value = initial
+    }
+
+    func get() -> Value {
+        lock.withLock { value }
+    }
+
+    func set(_ newValue: Value) {
+        lock.withLock { value = newValue }
+    }
+
+    @discardableResult
+    func mutate<R>(_ body: (inout Value) -> R) -> R {
+        lock.withLock { body(&value) }
+    }
+}
+
 final class MockPermissionBackend: FramePermissionBackend, @unchecked Sendable {
     private let lock = NSLock()
     private var _axTrusted: Bool
@@ -673,6 +696,7 @@ final class MockOwodHub: @unchecked Sendable {
     private var _registeredManifest: AbilityManifest?
     private var _stateTable: [String: StatePublishParams] = [:]
     private var _forwardedClientCalls: [(instanceId: String, call: ServiceCallParams)] = []
+    private var _emittedLogs: [LogEmitParams] = []
     private var _rejectNextClientError: ErrorObject?
     private var _dropNextClientCallWithoutReply = false
 
@@ -697,6 +721,10 @@ final class MockOwodHub: @unchecked Sendable {
 
     var forwardedClientCalls: [(instanceId: String, call: ServiceCallParams)] {
         lock.withLock { _forwardedClientCalls }
+    }
+
+    var emittedLogs: [LogEmitParams] {
+        lock.withLock { _emittedLogs }
     }
 
     func setRejectNextClientError(_ error: ErrorObject?) {
@@ -732,12 +760,26 @@ final class MockOwodHub: @unchecked Sendable {
     func waitForProductRegistration(timeoutSec: TimeInterval = 3.0) -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSec)
         while Date() < deadline {
+            drainProductFrames()
             if registeredManifest != nil && stateTable["status"] != nil && stateTable["permissions"] != nil {
                 return true
             }
             usleep(10_000)
         }
         return false
+    }
+
+    func waitForEmittedLogs(count: Int, timeoutSec: TimeInterval = 2.0) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while Date() < deadline {
+            drainProductFrames()
+            if emittedLogs.count >= count {
+                return true
+            }
+            usleep(10_000)
+        }
+        drainProductFrames()
+        return emittedLogs.count >= count
     }
 
     /// Sends a direct server RPC (e.g. `lifecycle.quit`, `update.prepare`, `update.drain`) to the connected product.
@@ -837,8 +879,25 @@ final class MockOwodHub: @unchecked Sendable {
                 lock.withLock { _stateTable[st.key] = st }
                 try? writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
             }
+        case .notify("log.emit", _, _, let params):
+            if let log = try? decodeFromJSONObject(LogEmitParams.self, from: params) {
+                lock.withLock { _emittedLogs.append(log) }
+            }
         default:
             break
+        }
+    }
+
+    private func drainProductFrames() {
+        productConnLock.withLock {
+            guard let pConn = productConn else { return }
+            while (try? pConn.pollReadable(timeoutMs: 0)) == true {
+                if let pending = try? readEnvelope(from: pConn) {
+                    handleProductFrame(pending, on: pConn)
+                } else {
+                    break
+                }
+            }
         }
     }
 
