@@ -4,24 +4,6 @@ import OwoCtlSwift
 import OwoKit
 import OwoMacros
 
-/// System Settings privacy panes linked from the Studio UI.
-public enum MacrosSystemSettingsPane: String, Sendable, Equatable {
-    case accessibility
-    case inputMonitoring
-    case automation
-
-    public var urlString: String {
-        switch self {
-        case .accessibility:
-            return MacroPermissionId.accessibility.settingsURL
-        case .inputMonitoring:
-            return MacroPermissionId.inputMonitoring.settingsURL
-        case .automation:
-            return MacroPermissionId.automation.settingsURL
-        }
-    }
-}
-
 /// Immutable capture state projected from the daemon into Studio UI.
 public struct MacrosStudioCaptureSnapshot: Sendable, Equatable {
     public let isActive: Bool
@@ -174,7 +156,7 @@ public protocol MacrosStudioBackend: AnyObject {
     ) async throws -> MacrosSettingUpdateResult
 
     func copyToClipboard(_ text: String) -> Bool
-    func openSystemSettings(_ pane: MacrosSystemSettingsPane)
+    func openSystemSettings(_ permission: MacroPermissionId)
     func revealVault()
 }
 
@@ -201,7 +183,7 @@ public final class MacrosStudioControlBackend: MacrosStudioBackend {
     private let standaloneUpdateSetting: StandaloneSettingUpdate?
     private let refreshProvider: SnapshotRefreshProvider?
     private let copyToClipboardHandler: @MainActor (String) -> Bool
-    private let openSystemSettingsHandler: @MainActor (MacrosSystemSettingsPane) -> Void
+    private let openSystemSettingsHandler: @MainActor (MacroPermissionId) -> Void
     private let revealVaultHandler: @MainActor () -> Void
 
     public init(
@@ -214,7 +196,9 @@ public final class MacrosStudioControlBackend: MacrosStudioBackend {
         standaloneUpdateSetting: StandaloneSettingUpdate? = nil,
         refreshProvider: SnapshotRefreshProvider? = nil,
         copyToClipboard: @escaping @MainActor (String) -> Bool = MacrosStudioControlBackend.defaultCopyToClipboard,
-        openSystemSettings: @escaping @MainActor (MacrosSystemSettingsPane) -> Void = MacrosStudioControlBackend.defaultOpenSystemSettings,
+        openSystemSettings: @escaping @MainActor (MacroPermissionId) -> Void = { permission in
+            _ = LiveSystemTCCAdapter.defaultOpenSettings(permission.settingsURL)
+        },
         revealVault: @escaping @MainActor () -> Void = {}
     ) {
         self.currentSnapshot = initialSnapshot
@@ -396,8 +380,8 @@ public final class MacrosStudioControlBackend: MacrosStudioBackend {
         copyToClipboardHandler(text)
     }
 
-    public func openSystemSettings(_ pane: MacrosSystemSettingsPane) {
-        openSystemSettingsHandler(pane)
+    public func openSystemSettings(_ permission: MacroPermissionId) {
+        openSystemSettingsHandler(permission)
     }
 
     public func revealVault() {
@@ -426,12 +410,6 @@ public final class MacrosStudioControlBackend: MacrosStudioBackend {
         let pb = NSPasteboard.general
         pb.clearContents()
         return pb.setString(text, forType: .string)
-    }
-
-    public static func defaultOpenSystemSettings(_ pane: MacrosSystemSettingsPane) {
-        if let url = URL(string: pane.urlString) {
-            NSWorkspace.shared.open(url)
-        }
     }
 
     public static func defaultRevealVault(at url: URL) {

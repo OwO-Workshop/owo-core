@@ -121,6 +121,40 @@ final class MacroPermissionRuntimeTests: XCTestCase {
             studioBackend.contains("x-apple.systempreferences:com.apple.preference.security?Privacy_"),
             "Studio must not duplicate Settings URLs"
         )
+        XCTAssertFalse(studioBackend.contains("MacrosSystemSettingsPane"), "MacrosSystemSettingsPane must be deleted")
+        XCTAssertFalse(studioBackend.contains("defaultOpenSystemSettings"), "Studio must not keep a second Settings opener")
+        let inputTypes = try String(
+            contentsOf: Self.packageRoot.appendingPathComponent("Sources/OwoMacros/Core/InputTypes.swift"),
+            encoding: .utf8
+        )
+        let hidSource = try String(
+            contentsOf: Self.packageRoot.appendingPathComponent("Sources/OwoMacros/Core/HidKeypadSource.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(
+            inputTypes.contains("CGEventTapHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe"),
+            "production hotkey source must not own TCC probe/prompt methods"
+        )
+        XCTAssertFalse(
+            hidSource.contains("IOHIDManagerKeypadSource: HidKeypadSource, MacroInputMonitoringProbe"),
+            "production HID source must not own TCC probe/prompt methods"
+        )
+        XCTAssertFalse(runnerContainsRearmAPI(), "runtime must not keep setRearmHandler")
+    }
+
+    func testWatchTTLExpiresAfter120Seconds() {
+        let clock = ManualClock(initialMs: 1_000)
+        let adapter = FakeSystemTCCAdapter(
+            accessibilityTrusted: false,
+            inputMonitoring: .denied,
+            automation: .denied
+        )
+        let runtime = MacroPermissionRuntime(adapter: adapter, clock: clock, guiCapable: true)
+        let result = runtime.requestPermission(permission: .accessibility, mode: .auto)
+        XCTAssertEqual(result.watching, true)
+        XCTAssertEqual(runtime.currentSnapshot().item(for: .accessibility)?.watching, true)
+        clock.advance(ms: MacroPermissionRuntime.defaultWatchTTLMs)
+        XCTAssertEqual(runtime.currentSnapshot().item(for: .accessibility)?.watching, false)
     }
 
     func testAuthPermReportReconnectReplayWithoutSockets() throws {
@@ -301,6 +335,18 @@ final class MacroPermissionRuntimeTests: XCTestCase {
         XCTAssertEqual(adapter.accessibilityPromptCount, 0)
         XCTAssertEqual(adapter.inputMonitoringPromptCount, 0)
         XCTAssertEqual(adapter.openedSettingsURLs, [])
+    }
+
+    private func runnerContainsRearmAPI() -> Bool {
+        let runtime = (try? String(
+            contentsOf: Self.packageRoot.appendingPathComponent("Sources/OwoMacros/Core/MacroPermissionRuntime.swift"),
+            encoding: .utf8
+        )) ?? ""
+        let engine = (try? String(
+            contentsOf: Self.packageRoot.appendingPathComponent("Sources/OwoMacros/Core/PermissionEngine.swift"),
+            encoding: .utf8
+        )) ?? ""
+        return runtime.contains("setRearmHandler") || engine.contains("setRearmHandler") || engine.contains("onRearmRequested")
     }
 
     private static var packageRoot: URL {

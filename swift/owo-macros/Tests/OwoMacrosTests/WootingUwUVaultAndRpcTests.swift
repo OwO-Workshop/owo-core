@@ -515,12 +515,7 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
     // MARK: - 4. Selective CGEventTap Swallowing & Fail-Closed TCC
 
     func testCGEventTapSelectiveSwallowingAndFailClosedInputMonitoring() {
-        let tap = CGEventTapHotkeySource(
-            trustChecker: { true },
-            inputMonitoringChecker: { false }
-        )
-        XCTAssertTrue(tap.isAccessibilityTrusted())
-        XCTAssertFalse(tap.isInputMonitoringTrusted())
+        let tap = CGEventTapHotkeySource(trustChecker: { true })
 
         // Empty swallow table never blocks anything.
         XCTAssertFalse(tap.shouldSwallow(key: "z", modifiers: []))
@@ -538,7 +533,6 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
 
         // IOHIDManagerKeypadSource fails closed when Input Monitoring TCC is denied.
         let deniedHid = IOHIDManagerKeypadSource(trustChecker: { false })
-        XCTAssertFalse(deniedHid.isInputMonitoringTrusted())
         XCTAssertThrowsError(try deniedHid.start(onEvent: { _ in }, onDevicesChanged: { _ in })) { err in
             XCTAssertEqual(err as? HidKeypadError, .inputMonitoringPermissionDenied)
         }

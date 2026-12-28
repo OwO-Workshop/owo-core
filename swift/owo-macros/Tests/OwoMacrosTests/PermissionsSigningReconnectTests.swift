@@ -466,14 +466,12 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             private let lock = NSLock()
             var openedURLs: [String] = []
             var activations = 0
-            var rearms = 0
             var snapshots: [MacroPermissionsSnapshot] = []
             func recordOpen(_ u: String) { lock.lock(); openedURLs.append(u); lock.unlock() }
             func recordActivate() { lock.lock(); activations += 1; lock.unlock() }
-            func recordRearm() { lock.lock(); rearms += 1; lock.unlock() }
             func recordSnap(_ s: MacroPermissionsSnapshot) { lock.lock(); snapshots.append(s); lock.unlock() }
-            func read() -> ([String], Int, Int, [MacroPermissionsSnapshot]) {
-                lock.lock(); defer { lock.unlock() }; return (openedURLs, activations, rearms, snapshots)
+            func read() -> ([String], Int, [MacroPermissionsSnapshot]) {
+                lock.lock(); defer { lock.unlock() }; return (openedURLs, activations, snapshots)
             }
         }
         let spy = SpyState()
@@ -485,7 +483,6 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             openSettingsURL: { url in spy.recordOpen(url); return true },
             activateAppBeforePrompt: { spy.recordActivate() },
             unixTimeProvider: { 1_700_000_000_000 },
-            onRearmRequested: { spy.recordRearm() },
             onSnapshotChanged: { spy.recordSnap($0) }
         )
 

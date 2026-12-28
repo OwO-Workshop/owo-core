@@ -337,7 +337,6 @@ public final class MacroPermissionRuntime: @unchecked Sendable {
     private var pendingSnapshot: MacroPermissionsSnapshot?
     private var authOnline = false
     private var pendingAuthReport: AuthPermReportLatch.PreparedReport?
-    private var rearmHandler: (@Sendable () -> Void)?
 
     public var hidRequiresRestart: Bool {
         lock.withLock { hidRequiresRestartStorage }
@@ -467,10 +466,6 @@ public final class MacroPermissionRuntime: @unchecked Sendable {
         lock.withLock { pendingSnapshot = nil }
     }
 
-    public func setRearmHandler(_ handler: (@Sendable () -> Void)?) {
-        lock.withLock { rearmHandler = handler }
-    }
-
     public func attachArming(_ port: any MacroInputArmingPort) {
         lock.withLock { arming = port }
     }
@@ -522,10 +517,6 @@ public final class MacroPermissionRuntime: @unchecked Sendable {
 
     /// One arming pass: probe TCC, command the dumb input loop, latch macOS 15 restart.
     public func attemptArming() {
-        if let rearm = lock.withLock({ rearmHandler }) {
-            rearm()
-            return
-        }
         if let arming = lock.withLock({ arming }) {
             arming.scheduleArmingPass { [weak self] in
                 self?.performArmingPass()

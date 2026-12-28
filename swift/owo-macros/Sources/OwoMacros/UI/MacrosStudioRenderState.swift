@@ -1011,13 +1011,7 @@ public final class MacrosStudioStore {
             try await backend.requestPermission(permission, mode: mode)
         } onSuccess: { [self] result in
             if result.actionTaken == "settings_url_returned" {
-                let pane: MacrosSystemSettingsPane
-                switch permission {
-                case .accessibility: pane = .accessibility
-                case .inputMonitoring: pane = .inputMonitoring
-                case .automation: pane = .automation
-                }
-                backend.openSystemSettings(pane)
+                backend.openSystemSettings(permission)
             }
             if result.requiresRestart {
                 ui.lastFeedbackMessage = "Restart OwO Macros for \(permission.label)"

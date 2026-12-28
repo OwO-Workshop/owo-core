@@ -226,7 +226,6 @@ final class OwoMacrosTests: XCTestCase {
 
     func testUnifiedInputConvergenceAndFailClosedCGEventTap() throws {
         let untrustedTap = CGEventTapHotkeySource(trustChecker: { false })
-        XCTAssertFalse(untrustedTap.isAccessibilityTrusted())
         XCTAssertThrowsError(try untrustedTap.start { _ in }) { err in
             XCTAssertEqual(err as? GlobalHotkeyError, .accessibilityPermissionDenied)
         }

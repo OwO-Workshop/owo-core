@@ -118,10 +118,9 @@ public extension MacroInputMonitoringProbe {
 
 /// Production macOS `IOHIDManager` keypad listener with automatic Wooting UwU (`0x31E3`) recognition,
 /// hotplug tracking, optional exclusive seize (`kIOHIDOptionsTypeSeizeDevice`), and clean TCC fallback.
-public final class IOHIDManagerKeypadSource: HidKeypadSource, MacroInputMonitoringProbe, @unchecked Sendable {
+public final class IOHIDManagerKeypadSource: HidKeypadSource, @unchecked Sendable {
     public typealias TrustChecker = @Sendable () -> Bool
     public typealias AccessStatusChecker = @Sendable () -> MacroPermissionStatus
-    public typealias AccessRequester = @Sendable () -> Bool
 
     private final class CallbackBox: @unchecked Sendable {
         let clock: MacroClock
@@ -269,7 +268,6 @@ public final class IOHIDManagerKeypadSource: HidKeypadSource, MacroInputMonitori
 
     private let clock: MacroClock
     private let accessStatusChecker: AccessStatusChecker
-    private let accessRequester: AccessRequester
     private let lock = NSLock()
     private var seizeWootingUwU: Bool
     private var manager: IOHIDManager?
@@ -287,15 +285,11 @@ public final class IOHIDManagerKeypadSource: HidKeypadSource, MacroInputMonitori
     public init(
         clock: MacroClock = UptimeClock(),
         seizeWootingUwU: Bool = false,
-        accessStatusChecker: @escaping AccessStatusChecker = IOHIDManagerKeypadSource.defaultInputMonitoringAccessStatus,
-        accessRequester: @escaping AccessRequester = {
-            IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-        }
+        accessStatusChecker: @escaping AccessStatusChecker = IOHIDManagerKeypadSource.defaultInputMonitoringAccessStatus
     ) {
         self.clock = clock
         self.seizeWootingUwU = seizeWootingUwU
         self.accessStatusChecker = accessStatusChecker
-        self.accessRequester = accessRequester
     }
 
     public convenience init(
@@ -306,25 +300,12 @@ public final class IOHIDManagerKeypadSource: HidKeypadSource, MacroInputMonitori
         self.init(
             clock: clock,
             seizeWootingUwU: seizeWootingUwU,
-            accessStatusChecker: { trustChecker() ? .granted : .denied },
-            accessRequester: trustChecker
+            accessStatusChecker: { trustChecker() ? .granted : .denied }
         )
     }
 
     deinit {
         stop()
-    }
-
-    public func isInputMonitoringTrusted() -> Bool {
-        accessStatusChecker() == .granted
-    }
-
-    public func inputMonitoringAccessStatus() -> MacroPermissionStatus {
-        accessStatusChecker()
-    }
-
-    public func requestInputMonitoringAccess() -> Bool {
-        accessRequester()
     }
 
     public func connectedDevices() -> [HidDeviceInfo] {

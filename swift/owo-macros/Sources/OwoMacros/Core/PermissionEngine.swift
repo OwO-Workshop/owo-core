@@ -276,7 +276,6 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
 
     public typealias OpenSettingsHandler = @Sendable (String) -> Bool
     public typealias ActivateAppHandler = @Sendable () -> Void
-    public typealias RearmHandler = @Sendable () -> Void
     public typealias SnapshotHandler = @Sendable (MacroPermissionsSnapshot) -> Void
     public typealias UnixTimeProvider = @Sendable () -> UInt64
     public typealias AppleEventsStatusChecker = @Sendable () -> MacroPermissionStatus
@@ -295,7 +294,6 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         openSettingsURL: @escaping OpenSettingsHandler = { _ in false },
         activateAppBeforePrompt: @escaping ActivateAppHandler = {},
         unixTimeProvider: @escaping UnixTimeProvider = { UInt64(max(0, Date().timeIntervalSince1970 * 1_000)) },
-        onRearmRequested: RearmHandler? = nil,
         onSnapshotChanged: SnapshotHandler? = nil
     ) {
         _ = unixTimeProvider
@@ -316,13 +314,6 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
             hasHidSource: hidSource != nil,
             onSnapshotChanged: onSnapshotChanged
         )
-        if let onRearmRequested {
-            runtime.setRearmHandler(onRearmRequested)
-        }
-    }
-
-    public func setRearmHandler(_ handler: RearmHandler?) {
-        runtime.setRearmHandler(handler)
     }
 
     public func inputMonitoringStatus() -> MacroPermissionStatus {
