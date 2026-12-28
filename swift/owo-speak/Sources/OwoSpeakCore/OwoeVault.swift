@@ -727,7 +727,7 @@ public final class SpeakVault: @unchecked Sendable {
         }
     }
 
-    /// Atomic `0600` file writer refusing symlinks on both destination and temp files.
+    /// Atomic `0600` file writer refusing symlinks on both destination and temp files via `OwoKit.SafeFileStore`.
     public static func atomicWrite0600(data: Data, to destination: URL, ensureSecureParent: Bool = true) throws {
         do {
             try SafeFileStore.atomicWrite0600(

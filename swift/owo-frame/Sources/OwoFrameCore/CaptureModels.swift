@@ -172,7 +172,7 @@ public enum FrameCaptureMath {
     }
 }
 
-/// Secure `0700` directory + atomic `0600` `O_NOFOLLOW` file storage for screenshot captures.
+/// Secure `0700` directory + atomic `0600` `O_NOFOLLOW` file storage for screenshot captures via `OwoKit.SafeFileStore`.
 public enum FrameCaptureStorage {
     /// Resolves `~/.owo/global/captures` via `$OWO_HOME/global/captures` -> `$HOME/.owo/global/captures`.
     public static func defaultCaptureDirectory(

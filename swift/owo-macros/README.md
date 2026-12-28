@@ -48,7 +48,7 @@ First run seeds only these five device-scoped Wooting UwU bindings (zero global 
 ## Menu-Bar UI, Vault & RPC Surface
 
 - **Menu-Bar `NSStatusItem` & Variant C Studio Window**: Monochrome top-bar status item (with connected/paused/recording indicators) and a minimal pinnable `660x462` Studio Window with three tabs (`Macros`, `Keypad`, `Settings`) plus press-to-record keybind capture.
-- **Hardened `MacroVault`**: Stores `macros.json` and `lkg-config.json` under `~/.owo/products/macros/` using `0700` directories, `0600` atomic writes, `O_NOFOLLOW`, and ancestor symlink refusal.
+- **Hardened `MacroVault`**: Stores `macros.json` and `lkg-config.json` under `~/.owo/products/macros/` through `OwoKit.SafeFileStore` (`0700` directories, `0600` atomic writes, `O_NOFOLLOW`, and ancestor symlink refusal).
 - **15 `macros.*` RPCs** (exposed over `owod` `service_id: "macros"`):
   - `macros.status`, `macros.list`, `macros.upsert`, `macros.delete`, `macros.trigger`
   - `macros.set_paused`, `macros.reset_wooting`, `macros.request_permission`

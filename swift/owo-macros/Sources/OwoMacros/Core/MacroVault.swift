@@ -333,8 +333,8 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
 
 // MARK: - MacroVault (`~/.owo/products/macros/`, 0700/0600, O_NOFOLLOW + Ancestor Symlink Refusal)
 
-/// Hardened local JSON vault storing `macros.json` and `lkg-config.json` under `~/.owo/products/macros/`
-/// with `0700` directory, `0600` atomic file writes, `O_NOFOLLOW`, and ancestor symlink refusal.
+/// Hardened local JSON vault storing `macros.json` and `lkg-config.json` under `~/.owo/products/macros/`.
+/// File I/O goes through `OwoKit.SafeFileStore` (`0700` parent, `0600` atomic writes, `O_NOFOLLOW`, ancestor symlink refusal).
 public final class MacroVault: Sendable {
     public static let macrosFileName = "macros.json"
     public static let lkgConfigFileName = "lkg-config.json"
