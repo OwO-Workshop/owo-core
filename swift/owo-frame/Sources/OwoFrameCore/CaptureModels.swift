@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import OwoCtlSwift
@@ -60,16 +61,74 @@ public struct ScreenshotResult: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Injectable screenshot capture backend seam (mocked in tests; backed by ScreenCaptureKit in app).
+/// Shareable window surface metadata returned by `FrameCaptureSnapshot.surfaces`.
+public struct CaptureWindowSurface: Sendable, Equatable, Hashable {
+    public let windowId: UInt32
+    public let bounds: ScreenRect
+    public let isOnScreen: Bool
+    public let layer: Int
+    public let hasOwner: Bool
+
+    public init(
+        windowId: UInt32,
+        bounds: ScreenRect,
+        isOnScreen: Bool = true,
+        layer: Int = 0,
+        hasOwner: Bool = true
+    ) {
+        self.windowId = windowId
+        self.bounds = bounds
+        self.isOnScreen = isOnScreen
+        self.layer = layer
+        self.hasOwner = hasOwner
+    }
+}
+
+/// Shareable display and window snapshot returned by the raw-pixel capture OS port.
+public struct CaptureSurfaceSnapshot: Sendable, Equatable, Hashable {
+    public let displays: [DisplayInfo]
+    public let windows: [CaptureWindowSurface]
+
+    public init(displays: [DisplayInfo], windows: [CaptureWindowSurface]) {
+        self.displays = displays
+        self.windows = windows
+    }
+}
+
+/// Raw pixel buffer and backing scale returned by the raw-pixel capture OS port.
+public struct RawCaptureImage: @unchecked Sendable {
+    public let image: CGImage
+    public let backingScale: Double
+
+    public init(image: CGImage, backingScale: Double) {
+        self.image = image
+        self.backingScale = backingScale
+    }
+}
+
+/// Immutable per-capture surface snapshot opened by `FrameCaptureBackend.openSnapshot()`.
+///
+/// Scoping pixel grabs to a single snapshot eliminates mutable cross-capture `SCShareableContent`
+/// caches, prevents concurrent overwrite races, and releases OS handles when the capture finishes.
+public protocol FrameCaptureSnapshot: Sendable {
+    var surfaces: CaptureSurfaceSnapshot { get }
+    func captureDisplayImage(
+        displayID: UInt32,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        downscaled: Bool
+    ) async throws -> RawCaptureImage
+    func captureWindowImage(
+        windowID: UInt32,
+        maxDimension: Int?
+    ) async throws -> RawCaptureImage
+}
+
+/// Narrow raw-pixel OS port for screenshot capture (backed by `ScreenCaptureKit` in the app
+/// and synthetic pixel buffers in tests). Target resolution, clipping, cropping, downscaling,
+/// PNG encoding, clock-stamped `0600` persistence, and bounded timeout live in `FrameCapturePipeline`.
 public protocol FrameCaptureBackend: Sendable {
-    func capture(
-        target: ScreenshotTarget,
-        screenID: UInt32?,
-        windowID: UInt32?,
-        rect: ScreenRect?,
-        maxDimension: Int?,
-        outputDirectory: URL
-    ) throws -> ScreenshotResult
+    func openSnapshot() async throws -> any FrameCaptureSnapshot
 }
 
 /// Pure scaling and coordinate helpers for screenshot captures.

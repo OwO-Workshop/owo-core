@@ -15,6 +15,7 @@ public enum FrameError: Error, Sendable, Equatable, CustomStringConvertible {
     case axTimeout(String)
     case axOperationFailed(String)
     case captureBackendUnavailable
+    case captureTimeout(timeoutMs: Int)
     case captureFailed(String)
     case inputBackendUnavailable
     case inputOperationFailed(String)
@@ -32,7 +33,7 @@ public enum FrameError: Error, Sendable, Equatable, CustomStringConvertible {
             return .invalidParams
         case .windowNotModifiable:
             return .conflict
-        case .axTimeout:
+        case .axTimeout, .captureTimeout:
             return .timeout
         }
     }
@@ -63,6 +64,8 @@ public enum FrameError: Error, Sendable, Equatable, CustomStringConvertible {
             return "Accessibility operation failed: \(detail)"
         case .captureBackendUnavailable:
             return "Screenshot capture backend is not configured."
+        case .captureTimeout(let timeoutMs):
+            return "Screenshot capture timed out after \(timeoutMs)ms."
         case .captureFailed(let detail):
             return "Screenshot capture failed: \(detail)"
         case .inputBackendUnavailable:
@@ -100,12 +103,14 @@ public protocol FrameWindowBackend: Sendable {
 public final class FrameController: @unchecked Sendable {
     public static let canonicalServiceId = "frame"
     public static let canonicalVersion = "2.0.0"
+    private static let drainFinalizationGraceSeconds: TimeInterval = 2.0
 
-    private let serialLock = NSLock()
+    private let serialLock = NSCondition()
     public let windowBackend: any FrameWindowBackend
     public let captureBackend: (any FrameCaptureBackend)?
     public let inputBackend: (any FrameInputBackend)?
     public let captureDirectory: URL
+    public let captureTimeoutMs: Int
     public let permissions: PermissionCoordinator
     public let clock: any FrameClock
 
@@ -113,6 +118,7 @@ public final class FrameController: @unchecked Sendable {
     private var _hotkeyConflict: Bool = false
     private var _agentInputEnabled: Bool
     private var _isDraining: Bool = false
+    private var _inFlightCaptures: Int = 0
     private var _lastSnapZone: SnapZone?
     private var _snapCount: UInt64 = 0
     private var _onQuitRequested: (@Sendable () -> Void)?
@@ -124,6 +130,7 @@ public final class FrameController: @unchecked Sendable {
         captureBackend: (any FrameCaptureBackend)? = nil,
         inputBackend: (any FrameInputBackend)? = nil,
         captureDirectory: URL = FrameCaptureStorage.defaultCaptureDirectory(),
+        captureTimeoutMs: Int = FrameCapturePipeline.defaultTimeoutMs,
         agentInputEnabled: Bool = false,
         permissions: PermissionCoordinator,
         clock: any FrameClock = SystemFrameClock(),
@@ -135,6 +142,7 @@ public final class FrameController: @unchecked Sendable {
         self.captureBackend = captureBackend
         self.inputBackend = inputBackend
         self.captureDirectory = captureDirectory
+        self.captureTimeoutMs = max(1, captureTimeoutMs)
         self._agentInputEnabled = agentInputEnabled
         self.permissions = permissions
         self.clock = clock
@@ -157,6 +165,10 @@ public final class FrameController: @unchecked Sendable {
 
     public var isDraining: Bool {
         serialLock.withLock { _isDraining }
+    }
+
+    public var inFlightCaptureCount: Int {
+        serialLock.withLock { _inFlightCaptures }
     }
 
     public var snapCount: UInt64 {
@@ -714,6 +726,7 @@ public final class FrameController: @unchecked Sendable {
                 _isDraining = true
                 return _onQuitRequested
             }
+            _ = waitForInFlightCapturesToDrain()
             quitHandler?()
             notifyStateChanged()
             return ["quitting": .bool(true)]
@@ -736,7 +749,11 @@ public final class FrameController: @unchecked Sendable {
             serialLock.withLock {
                 _isDraining = true
             }
+            let drained = waitForInFlightCapturesToDrain()
             notifyStateChanged()
+            guard drained else {
+                throw FrameError.captureTimeout(timeoutMs: captureTimeoutMs)
+            }
             return [
                 "drained": .bool(true),
                 "service_id": .string(Self.canonicalServiceId),
@@ -952,14 +969,50 @@ public final class FrameController: @unchecked Sendable {
             throw FrameError.captureBackendUnavailable
         }
 
+        // Fence capture admission atomically against `_isDraining` under `serialLock`
+        // so `update.drain` blocks new captures and waits cleanly for active ones.
+        try serialLock.withLock {
+            if _isDraining {
+                throw FrameError.serviceDraining
+            }
+            _inFlightCaptures += 1
+        }
+        defer {
+            serialLock.withLock {
+                _inFlightCaptures = max(0, _inFlightCaptures - 1)
+                if _inFlightCaptures == 0 {
+                    serialLock.broadcast()
+                }
+            }
+        }
+
+        let resolveFocusedWindowID: (@Sendable () -> UInt32?)?
+        if target == .window, windowID == nil, permissions.isAccessibilityTrusted() {
+            let wb = self.windowBackend
+            resolveFocusedWindowID = {
+                // Deliberate fallback: if AX focus lookup fails or times out, fall back to frontmost SCWindow.
+                do {
+                    return try wb.focusedWindow()?.windowId
+                } catch {
+                    return nil
+                }
+            }
+        } else {
+            resolveFocusedWindowID = nil
+        }
+
         do {
-            let result = try captureBackend.capture(
+            let result = try FrameCapturePipeline.capture(
+                backend: captureBackend,
                 target: target,
                 screenID: screenID,
                 windowID: windowID,
+                resolveFocusedWindowID: resolveFocusedWindowID,
                 rect: rect,
                 maxDimension: maxDim,
-                outputDirectory: captureDirectory
+                outputDirectory: captureDirectory,
+                clock: clock,
+                timeoutMs: captureTimeoutMs
             )
             return try encodeToJSONObject(result)
         } catch let err as FrameError where err == .screenRecordingPermissionDenied {
@@ -967,6 +1020,20 @@ public final class FrameController: @unchecked Sendable {
             notifyStateChanged()
             throw err
         }
+    }
+
+    private func waitForInFlightCapturesToDrain() -> Bool {
+        let deadline = Date().addingTimeInterval(
+            Double(captureTimeoutMs) / 1_000.0 + Self.drainFinalizationGraceSeconds
+        )
+        serialLock.lock()
+        defer { serialLock.unlock() }
+        while _inFlightCaptures > 0 {
+            if !serialLock.wait(until: deadline) {
+                return false
+            }
+        }
+        return true
     }
 
     private func handleWindowFocus(arguments: [String: JSONValue]) throws -> [String: JSONValue] {
