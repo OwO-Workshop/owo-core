@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
@@ -83,7 +82,7 @@ public final class SpeakPanelHost {
     private let canvasView: SpeakSkinCanvasView
     private let layout: SpeakSkinLayout
     private let hoverExitDelaySeconds: TimeInterval
-    private let hoverExitTimerFactory: DoneAutoResetScheduler.TimerFactory
+    private let hoverExitTimerFactory: SpeakMainTimerFactory
     private var currentSkin: any SpeakSkin
     private var currentState: SpeakState = .idle
     private var currentMeetingActive = false
@@ -102,6 +101,7 @@ public final class SpeakPanelHost {
     private var targetListeningBands: [Float] = [Float](repeating: 0.0, count: 8)
     private var shadowNeedsInvalidationOnSettle = false
 
+    public var onUIEvent: (@MainActor (SpeakInteractionEvent) -> Void)?
     public var onCancelTap: @MainActor () -> Void
     public var onStatusTap: @MainActor () -> Void
     public var onStartDictation: @MainActor () -> Void
@@ -256,18 +256,20 @@ public final class SpeakPanelHost {
         skin: any SpeakSkin,
         layout: SpeakSkinLayout = SpeakSkinLayout(),
         position: SpeakPanelPosition = .bottom,
+        onUIEvent: (@MainActor (SpeakInteractionEvent) -> Void)? = nil,
         onCancelTap: @escaping @MainActor () -> Void = {},
         onStatusTap: @escaping @MainActor () -> Void = {},
         onStartDictation: @escaping @MainActor () -> Void = {},
         onStartMeeting: @escaping @MainActor () -> Void = {},
         hoverExitDelaySeconds: TimeInterval = SpeakPanelHost.hoverExitGraceDuration,
-        hoverExitTimerFactory: @escaping DoneAutoResetScheduler.TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
+        hoverExitTimerFactory: @escaping SpeakMainTimerFactory = SpeakDetachedDispatch.defaultMainTimerFactory
     ) {
         self.currentSkin = skin
         self.layout = layout
         self.currentPosition = position
         self.hoverExitDelaySeconds = hoverExitDelaySeconds
         self.hoverExitTimerFactory = hoverExitTimerFactory
+        self.onUIEvent = onUIEvent
         self.onCancelTap = onCancelTap
         self.onStatusTap = onStatusTap
         self.onStartDictation = onStartDictation
@@ -342,10 +344,10 @@ public final class SpeakPanelHost {
         self.vibrancyView = vibrancy
         self.canvasView = canvas
         self.restingOriginY = initialFrame.origin.y
-        canvas.onCancelTap = { [weak self] in self?.onCancelTap() }
-        canvas.onStatusTap = { [weak self] in self?.onStatusTap() }
-        canvas.onStartDictation = { [weak self] in self?.onStartDictation() }
-        canvas.onStartMeeting = { [weak self] in self?.onStartMeeting() }
+        canvas.onCancelTap = { [weak self] in self?.dispatchCancelTap() }
+        canvas.onStatusTap = { [weak self] in self?.dispatchStatusTap() }
+        canvas.onStartDictation = { [weak self] in self?.dispatchStartDictation() }
+        canvas.onStartMeeting = { [weak self] in self?.dispatchStartMeeting() }
         canvas.onHoverChange = { [weak self] hovered in self?.handlePointerHoverChanged(hovered) }
         canvas.onHoverActionChange = { [weak self] actionID in self?.setHoveredActionID(actionID) }
         canvas.onPointerInteraction = { [weak self] in self?.handlePointerInteraction() }
@@ -497,22 +499,60 @@ public final class SpeakPanelHost {
         }
         switch hit.id {
         case SpeakSkinLayout.hoverDictateButtonID:
-            onStartDictation()
+            dispatchStartDictation()
         case SpeakSkinLayout.hoverMeetingButtonID:
-            onStartMeeting()
+            dispatchStartMeeting()
         case "cancel_button":
-            onCancelTap()
+            dispatchCancelTap()
         case "status_badge":
-            onStatusTap()
+            dispatchStatusTap()
         case "pill_container":
             if morphAnimator.targetMode != .hoverActions {
-                onStatusTap()
+                dispatchStatusTap()
             }
         default:
             break
         }
         handlePointerInteraction()
         return hit.id
+    }
+
+    private func dispatchCancelTap() {
+        if let onUIEvent {
+            onUIEvent(.uiCancel)
+            return
+        }
+        onCancelTap()
+    }
+
+    private func dispatchStatusTap() {
+        if let onUIEvent {
+            if currentMeetingActive {
+                onUIEvent(.uiStopMeeting)
+            } else if currentState.isListening {
+                onUIEvent(.uiStopDictation)
+            } else {
+                onUIEvent(.uiStartDictation(target: "pill:status_badge"))
+            }
+            return
+        }
+        onStatusTap()
+    }
+
+    private func dispatchStartDictation() {
+        if let onUIEvent {
+            onUIEvent(.uiStartDictation(target: "pill:hover_dictate"))
+            return
+        }
+        onStartDictation()
+    }
+
+    private func dispatchStartMeeting() {
+        if let onUIEvent {
+            onUIEvent(.uiStartMeeting(title: "Local Meeting", target: "pill:hover_meeting"))
+            return
+        }
+        onStartMeeting()
     }
 
     /// Advances the morph interpolator to an explicit uptime timestamp (used by the 60fps tick and unit tests).
@@ -1015,866 +1055,3 @@ private final class SpeakSkinCanvasView: NSView {
     }
 }
 
-/// Action emitted by `LiveHotkeyStateMachine` for global/local keyboard dictation and meeting triggers.
-public enum LiveHotkeyAction: Sendable, Equatable {
-    case none
-    case startDictation(trigger: String)
-    case stopDictation
-    case cancelDictation
-    case toggleMeeting(trigger: String)
-}
-
-/// Decision emitted for a `keyDown` event, pairing the controller action with whether `CGEventTap` must swallow the event.
-public struct LiveHotkeyDecision: Sendable, Equatable {
-    public let action: LiveHotkeyAction
-    public let shouldConsume: Bool
-
-    public init(action: LiveHotkeyAction, shouldConsume: Bool) {
-        self.action = action
-        self.shouldConsume = shouldConsume
-    }
-}
-
-/// Pure, testable push-to-talk (`Fn` hold), double-tap `Fn` / `⌘⇧D` hands-free toggle, triple-tap `Fn` meeting toggle, and `Esc` cancel state machine.
-public struct LiveHotkeyStateMachine: Sendable, Equatable {
-    public static let fnKeyCode: UInt16 = 63
-    /// `D`: ⌘⇧D toggles dictation. ⌘O belongs to OwO Macros, so Speak never touches it.
-    public static let dictationKeyCode: UInt16 = 2
-    public static let escKeyCode: UInt16 = 53
-    public static let defaultMinHoldDurationMs: UInt64 = 180
-    public static let defaultDoubleTapWindowMs: UInt64 = 350
-    private static let relevantModifiers: NSEvent.ModifierFlags = [.function, .option, .command, .control, .shift]
-
-    private enum Mode: Sendable, Equatable {
-        case idle
-        case holdFn(pressedAtMs: UInt64)
-        case pendingFnDoubleTap(releasedAtMs: UInt64)
-        case dictationChordToggle(
-            startedAtMs: UInt64?,
-            lockedHandsFree: Bool,
-            fnSecondTapPressedAtMs: UInt64? = nil,
-            fnSecondTapReleasedAtMs: UInt64? = nil
-        )
-        case meetingActive(fnTapCount: Int, fnPressedAtMs: UInt64?, lastTapReleasedAtMs: UInt64?)
-    }
-
-    public let minHoldDurationMs: UInt64
-    public let doubleTapWindowMs: UInt64
-    private var mode: Mode = .idle
-
-    public init(
-        minHoldDurationMs: UInt64 = LiveHotkeyStateMachine.defaultMinHoldDurationMs,
-        doubleTapWindowMs: UInt64 = LiveHotkeyStateMachine.defaultDoubleTapWindowMs
-    ) {
-        self.minHoldDurationMs = minHoldDurationMs
-        self.doubleTapWindowMs = doubleTapWindowMs
-    }
-
-    public var isLockedHandsFree: Bool {
-        if case .dictationChordToggle(_, let locked, _, _) = mode {
-            return locked
-        }
-        return false
-    }
-
-    public var isPendingFnDoubleTap: Bool {
-        if case .pendingFnDoubleTap = mode {
-            return true
-        }
-        return false
-    }
-
-    public var isMeetingActive: Bool {
-        if case .meetingActive = mode {
-            return true
-        }
-        return false
-    }
-
-    public func pendingFnDoubleTapRemainingMs(nowMs: UInt64) -> UInt64? {
-        guard case .pendingFnDoubleTap(let releasedAtMs) = mode else {
-            return nil
-        }
-        if nowMs < releasedAtMs {
-            return doubleTapWindowMs
-        }
-        let elapsedMs = nowMs - releasedAtMs
-        return elapsedMs >= doubleTapWindowMs ? 0 : (doubleTapWindowMs - elapsedMs)
-    }
-
-    /// Maps `CGEventFlags` onto the `NSEvent.ModifierFlags` bits evaluated by `LiveHotkeyStateMachine`.
-    public static func modifierFlags(from cgFlags: CGEventFlags) -> NSEvent.ModifierFlags {
-        var flags: NSEvent.ModifierFlags = []
-        if cgFlags.contains(.maskCommand) { flags.insert(.command) }
-        if cgFlags.contains(.maskShift) { flags.insert(.shift) }
-        if cgFlags.contains(.maskAlternate) { flags.insert(.option) }
-        if cgFlags.contains(.maskControl) { flags.insert(.control) }
-        if cgFlags.contains(.maskSecondaryFn) { flags.insert(.function) }
-        return flags
-    }
-
-    public mutating func reset() {
-        mode = .idle
-    }
-
-    public mutating func syncExternalState(isListening: Bool, isMeetingActive: Bool = false) {
-        if isMeetingActive {
-            if case .meetingActive = mode {
-                return
-            }
-            mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
-            return
-        }
-        if isListening {
-            switch mode {
-            case .idle, .meetingActive:
-                mode = .dictationChordToggle(startedAtMs: nil, lockedHandsFree: true)
-            case .holdFn, .pendingFnDoubleTap, .dictationChordToggle:
-                break
-            }
-        } else {
-            mode = .idle
-        }
-    }
-
-    public mutating func handlePendingFnDoubleTapTimeout(nowMs: UInt64) -> LiveHotkeyAction {
-        guard case .pendingFnDoubleTap(let releasedAtMs) = mode else {
-            return .none
-        }
-        guard nowMs >= releasedAtMs, (nowMs - releasedAtMs) >= doubleTapWindowMs else {
-            return .none
-        }
-        mode = .idle
-        return .cancelDictation
-    }
-
-    public mutating func handleFlagsChanged(
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        nowMs: UInt64
-    ) -> LiveHotkeyAction {
-        let masked = modifiers.intersection(Self.relevantModifiers)
-        // Check `.function` release before keyCode so overlapping modifier events never wedge hold or tap tracking.
-        if !masked.contains(.function) {
-            switch mode {
-            case .holdFn(let pressedAtMs):
-                let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
-                if heldMs < minHoldDurationMs {
-                    guard doubleTapWindowMs > 0 else {
-                        mode = .idle
-                        return .cancelDictation
-                    }
-                    // Keep listening active across the double-tap window so a 2nd Fn press locks hands-free without bouncing.
-                    mode = .pendingFnDoubleTap(releasedAtMs: nowMs)
-                    return .none
-                }
-                mode = .idle
-                return .stopDictation
-            case .dictationChordToggle(let startedAtMs, let lockedHandsFree, let secondTapPressedAtMs?, _):
-                let heldMs = nowMs >= secondTapPressedAtMs ? (nowMs - secondTapPressedAtMs) : 0
-                let secondTapReleasedAtMs: UInt64? =
-                    (masked.isEmpty && heldMs < minHoldDurationMs && doubleTapWindowMs > 0) ? nowMs : nil
-                mode = .dictationChordToggle(
-                    startedAtMs: startedAtMs,
-                    lockedHandsFree: lockedHandsFree,
-                    fnSecondTapPressedAtMs: nil,
-                    fnSecondTapReleasedAtMs: secondTapReleasedAtMs
-                )
-                return .none
-            case .meetingActive(let tapCount, let pressedAtMs?, _):
-                let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
-                if masked.isEmpty && heldMs < minHoldDurationMs && doubleTapWindowMs > 0 {
-                    let nextCount = tapCount + 1
-                    if nextCount >= 3 {
-                        mode = .idle
-                        return .toggleMeeting(trigger: "hotkey:fn_triple")
-                    }
-                    mode = .meetingActive(
-                        fnTapCount: nextCount,
-                        fnPressedAtMs: nil,
-                        lastTapReleasedAtMs: nowMs
-                    )
-                } else {
-                    mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
-                }
-                return .none
-            case .idle, .pendingFnDoubleTap, .dictationChordToggle, .meetingActive:
-                break
-            }
-        }
-        if !masked.isEmpty && masked != .function {
-            switch mode {
-            case .meetingActive:
-                mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
-            case .dictationChordToggle(let startedAtMs, let lockedHandsFree, _, _):
-                mode = .dictationChordToggle(startedAtMs: startedAtMs, lockedHandsFree: lockedHandsFree)
-            case .idle, .holdFn, .pendingFnDoubleTap:
-                break
-            }
-            return .none
-        }
-        guard keyCode == Self.fnKeyCode else { return .none }
-        if masked == .function {
-            switch mode {
-            case .idle:
-                mode = .holdFn(pressedAtMs: nowMs)
-                return .startDictation(trigger: "hotkey:fn_hold")
-            case .pendingFnDoubleTap(let releasedAtMs):
-                if nowMs >= releasedAtMs, (nowMs - releasedAtMs) <= doubleTapWindowMs {
-                    mode = .dictationChordToggle(
-                        startedAtMs: nowMs,
-                        lockedHandsFree: true,
-                        fnSecondTapPressedAtMs: nowMs,
-                        fnSecondTapReleasedAtMs: nil
-                    )
-                    return .none
-                }
-                mode = .holdFn(pressedAtMs: nowMs)
-                return .none
-            case .dictationChordToggle(_, let lockedHandsFree, let secondTapPressedAtMs, let secondTapReleasedAtMs)
-                where lockedHandsFree:
-                guard secondTapPressedAtMs == nil else { return .none }
-                if let releasedAtMs = secondTapReleasedAtMs,
-                   nowMs >= releasedAtMs,
-                   (nowMs - releasedAtMs) <= doubleTapWindowMs
-                {
-                    mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
-                    return .toggleMeeting(trigger: "hotkey:fn_triple")
-                }
-                mode = .idle
-                return .stopDictation
-            case .meetingActive(let tapCount, let pressedAtMs, let lastTapReleasedAtMs):
-                guard pressedAtMs == nil else { return .none }
-                let validCount: Int
-                if tapCount > 0,
-                   let lastRelease = lastTapReleasedAtMs,
-                   nowMs >= lastRelease,
-                   (nowMs - lastRelease) <= doubleTapWindowMs
-                {
-                    validCount = tapCount
-                } else {
-                    validCount = 0
-                }
-                mode = .meetingActive(fnTapCount: validCount, fnPressedAtMs: nowMs, lastTapReleasedAtMs: nil)
-                return .none
-            case .holdFn, .dictationChordToggle:
-                return .none
-            }
-        }
-        return .none
-    }
-
-    public mutating func evaluateKeyDown(
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool,
-        nowMs: UInt64
-    ) -> LiveHotkeyDecision {
-        // Active meetings pass Esc, Cmd+Shift+D, and all other keys through without interrupting the recording.
-        if case .meetingActive = mode {
-            mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
-            return LiveHotkeyDecision(action: .none, shouldConsume: false)
-        }
-
-        let masked = modifiers.intersection(Self.relevantModifiers)
-
-        // Esc cancels active dictation without pasting (only intercepted while listening).
-        if keyCode == Self.escKeyCode && masked.isEmpty {
-            guard mode != .idle else {
-                return LiveHotkeyDecision(action: .none, shouldConsume: false)
-            }
-            if isRepeat {
-                return LiveHotkeyDecision(action: .none, shouldConsume: true)
-            }
-            mode = .idle
-            return LiveHotkeyDecision(action: .cancelDictation, shouldConsume: true)
-        }
-
-        // Strict ⌘⇧D interception: plain 'd' and every other D chord (⌘D, ⌘⌥⇧D, etc.) always pass through.
-        let isHoldingFn: Bool
-        if case .holdFn = mode { isHoldingFn = true } else { isHoldingFn = false }
-        let dictationModifiers: NSEvent.ModifierFlags = [.command, .shift]
-        let isDictationChord = (keyCode == Self.dictationKeyCode)
-            && (masked == dictationModifiers || (isHoldingFn && masked == dictationModifiers.union(.function)))
-        guard isDictationChord else {
-            if case .dictationChordToggle(let startedAtMs, let lockedHandsFree, _, _) = mode {
-                mode = .dictationChordToggle(startedAtMs: startedAtMs, lockedHandsFree: lockedHandsFree)
-            }
-            return LiveHotkeyDecision(action: .none, shouldConsume: false)
-        }
-
-        // Always swallow ⌘⇧D (including repeats and double-tap lock) so the focused app never sees it.
-        guard !isRepeat else {
-            return LiveHotkeyDecision(action: .none, shouldConsume: true)
-        }
-
-        switch mode {
-        case .idle:
-            mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: false)
-            return LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true)
-        case .holdFn, .pendingFnDoubleTap:
-            // Promote to hands-free locked toggle so releasing Fn or pending timeout does not cut off dictation.
-            mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: true)
-            return LiveHotkeyDecision(action: .none, shouldConsume: true)
-        case .dictationChordToggle(let startedAtMs, let lockedHandsFree, _, _):
-            // 2nd ⌘⇧D (or 2nd D while holding ⌘⇧) within doubleTapWindowMs locks hands-free instead of immediately stopping.
-            if !lockedHandsFree,
-               let startMs = startedAtMs,
-               nowMs >= startMs,
-               (nowMs - startMs) <= doubleTapWindowMs
-            {
-                mode = .dictationChordToggle(startedAtMs: startMs, lockedHandsFree: true)
-                return LiveHotkeyDecision(action: .none, shouldConsume: true)
-            }
-            mode = .idle
-            return LiveHotkeyDecision(action: .stopDictation, shouldConsume: true)
-        case .meetingActive:
-            return LiveHotkeyDecision(action: .none, shouldConsume: false)
-        }
-    }
-
-    public mutating func handleKeyDown(
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool,
-        nowMs: UInt64 = 0
-    ) -> LiveHotkeyAction {
-        evaluateKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat, nowMs: nowMs).action
-    }
-}
-
-/// Active global hotkey monitor backed by `CGEventTap` (swallowing `⌘⇧D` and active `Esc` before focused apps see them),
-/// with automatic graceful fallback to `NSEvent` global/local monitors when `CGEventTap` cannot be created.
-@MainActor
-public final class LiveHotkeyMonitor {
-    private final class TapCallbackBox {
-        weak var monitor: LiveHotkeyMonitor?
-        var tapPort: CFMachPort?
-
-        init(monitor: LiveHotkeyMonitor) {
-            self.monitor = monitor
-        }
-    }
-
-    private var machine = LiveHotkeyStateMachine()
-    private var pendingStarts = 0
-    private var pendingMeetingToggles = 0
-    private var clock: (any SpeakClock)?
-    private var onAction: (@MainActor (LiveHotkeyAction) -> Void)?
-    private let timerFactory: DoneAutoResetScheduler.TimerFactory
-    private var pendingFnDoubleTapGeneration: UInt64 = 0
-    private var cancelPendingFnDoubleTap: (@MainActor () -> Void)?
-
-    private var tapPort: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var retainedBox: Unmanaged<TapCallbackBox>?
-
-    private var globalMonitor: Any?
-    private var localMonitor: Any?
-    private var hasFallbackInstalled = false
-    private let trustChecker: @MainActor () -> Bool
-    private let customTapInstaller: (@MainActor () -> Bool)?
-    private let customFallbackInstaller: (@MainActor () -> Void)?
-    private let customFallbackTeardown: (@MainActor () -> Void)?
-
-    public private(set) var isUsingEventTap = false
-    public private(set) var isStarted = false
-    public var isPendingFnDoubleTap: Bool { machine.isPendingFnDoubleTap }
-    public var isLockedHandsFree: Bool { machine.isLockedHandsFree }
-    public var isMeetingActive: Bool { machine.isMeetingActive }
-    public var hasPendingFnDoubleTapTimer: Bool { cancelPendingFnDoubleTap != nil }
-
-    public init(
-        trustChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() },
-        eventTapInstaller: (@MainActor () -> Bool)? = nil,
-        fallbackInstaller: (@MainActor () -> Void)? = nil,
-        fallbackTeardown: (@MainActor () -> Void)? = nil,
-        timerFactory: @escaping DoneAutoResetScheduler.TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
-    ) {
-        self.trustChecker = trustChecker
-        self.customTapInstaller = eventTapInstaller
-        self.customFallbackInstaller = fallbackInstaller
-        self.customFallbackTeardown = fallbackTeardown
-        self.timerFactory = timerFactory
-    }
-
-    public func syncState(_ state: SpeakState, isMeetingActive: Bool = false) {
-        guard pendingMeetingToggles == 0 else { return }
-        if isMeetingActive {
-            machine.syncExternalState(isListening: state.isListening, isMeetingActive: true)
-            cancelPendingFnDoubleTapTimer()
-            return
-        }
-        switch state {
-        case .listening:
-            machine.syncExternalState(isListening: true, isMeetingActive: false)
-        case .idle, .transcribing, .done, .error:
-            if pendingStarts == 0 {
-                machine.syncExternalState(isListening: false, isMeetingActive: false)
-                cancelPendingFnDoubleTapTimer()
-            }
-        }
-    }
-
-    public func beginStart() {
-        pendingStarts += 1
-    }
-
-    public func finishStart(isListening: Bool) {
-        pendingStarts = max(0, pendingStarts - 1)
-        if !isListening && pendingStarts == 0 && pendingMeetingToggles == 0 {
-            machine.syncExternalState(isListening: false)
-            cancelPendingFnDoubleTapTimer()
-        }
-    }
-
-    public func beginMeetingToggle() {
-        pendingMeetingToggles += 1
-    }
-
-    public func finishMeetingToggle(isListening: Bool, isMeetingActive: Bool) {
-        pendingMeetingToggles = max(0, pendingMeetingToggles - 1)
-        if pendingMeetingToggles == 0 {
-            machine.syncExternalState(isListening: isListening, isMeetingActive: isMeetingActive)
-            if !isListening || isMeetingActive {
-                cancelPendingFnDoubleTapTimer()
-            }
-        }
-    }
-
-    @discardableResult
-    public func start(
-        clock: any SpeakClock,
-        onAction: @escaping @MainActor (LiveHotkeyAction) -> Void,
-        onFallbackWarning: ((String) -> Void)? = nil
-    ) -> Bool {
-        stop()
-        self.clock = clock
-        self.onAction = onAction
-        self.isStarted = true
-
-        let installed = customTapInstaller?() ?? installCGEventTap()
-        if installed {
-            isUsingEventTap = true
-            return true
-        }
-
-        isUsingEventTap = false
-        onFallbackWarning?(
-            "Warning: CGEventTap unavailable (grant Accessibility permission to swallow ⌘⇧D); falling back to NSEvent monitor."
-        )
-        if let customFallbackInstaller {
-            customFallbackInstaller()
-        } else {
-            installNSEventFallbackMonitors()
-        }
-        hasFallbackInstalled = true
-        return false
-    }
-
-    /// Live-upgrades an active `NSEvent` fallback monitor to `CGEventTap` once Accessibility trust is granted,
-    /// without dropping `clock`, `onAction`, or `LiveHotkeyStateMachine` state.
-    @discardableResult
-    public func upgradeToEventTapIfTrusted() -> Bool {
-        guard isStarted, !isUsingEventTap, trustChecker() else {
-            return false
-        }
-        let installed = customTapInstaller?() ?? installCGEventTap()
-        guard installed else {
-            return false
-        }
-        teardownNSEventFallbackMonitors()
-        isUsingEventTap = true
-        return true
-    }
-
-    private func teardownNSEventFallbackMonitors() {
-        if hasFallbackInstalled {
-            hasFallbackInstalled = false
-            customFallbackTeardown?()
-        }
-        if let token = globalMonitor {
-            NSEvent.removeMonitor(token)
-            globalMonitor = nil
-        }
-        if let token = localMonitor {
-            NSEvent.removeMonitor(token)
-            localMonitor = nil
-        }
-    }
-
-    public func stop() {
-        cancelPendingFnDoubleTapTimer()
-        pendingStarts = 0
-        pendingMeetingToggles = 0
-        machine.reset()
-        if let port = tapPort {
-            CGEvent.tapEnable(tap: port, enable: false)
-            CFMachPortInvalidate(port)
-            tapPort = nil
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            runLoopSource = nil
-        }
-        if let boxRef = retainedBox {
-            retainedBox = nil
-            boxRef.release()
-        }
-        teardownNSEventFallbackMonitors()
-        isUsingEventTap = false
-        isStarted = false
-        onAction = nil
-        clock = nil
-    }
-
-    private func installCGEventTap() -> Bool {
-        let box = TapCallbackBox(monitor: self)
-        let retained = Unmanaged.passRetained(box)
-        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
-
-        let callback: CGEventTapCallBack = { _, type, event, refcon in
-            guard let refcon else { return Unmanaged.passUnretained(event) }
-            let box = Unmanaged<TapCallbackBox>.fromOpaque(refcon).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let port = box.tapPort {
-                    CGEvent.tapEnable(tap: port, enable: true)
-                }
-                return Unmanaged.passUnretained(event)
-            }
-            let rawKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
-            guard rawKeyCode >= 0, rawKeyCode <= Int64(UInt16.max) else {
-                return Unmanaged.passUnretained(event)
-            }
-            let keyCode = UInt16(rawKeyCode)
-            let modifiers = LiveHotkeyStateMachine.modifierFlags(from: event.flags)
-            let isRepeat = (type == .keyDown) ? (event.getIntegerValueField(.keyboardEventAutorepeat) != 0) : false
-
-            let shouldConsume = MainActor.assumeIsolated { () -> Bool in
-                guard let monitor = box.monitor else { return false }
-                return monitor.handleCGEvent(type: type, keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
-            }
-            return shouldConsume ? nil : Unmanaged.passUnretained(event)
-        }
-
-        // `.defaultTap` is required so returning `nil` swallows ⌘⇧D before focused apps see it.
-        guard let port = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: callback,
-            userInfo: retained.toOpaque()
-        ) else {
-            retained.release()
-            return false
-        }
-
-        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
-            CFMachPortInvalidate(port)
-            retained.release()
-            return false
-        }
-
-        box.tapPort = port
-        self.tapPort = port
-        self.runLoopSource = source
-        self.retainedBox = retained
-
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
-        return true
-    }
-
-    private func handleCGEvent(
-        type: CGEventType,
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool
-    ) -> Bool {
-        switch type {
-        case .flagsChanged:
-            return handleFlagsChanged(keyCode: keyCode, modifiers: modifiers)
-        case .keyDown:
-            return handleKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
-        default:
-            return false
-        }
-    }
-
-    private func installNSEventFallbackMonitors() {
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
-            let type = event.type
-            let keyCode = event.keyCode
-            let flags = event.modifierFlags
-            let isRepeat = (type == .keyDown) ? event.isARepeat : false
-            MainActor.assumeIsolated {
-                _ = self?.handleNSEvent(type: type, keyCode: keyCode, modifiers: flags, isRepeat: isRepeat)
-            }
-        }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
-            let type = event.type
-            let keyCode = event.keyCode
-            let flags = event.modifierFlags
-            let isRepeat = (type == .keyDown) ? event.isARepeat : false
-            let consume = MainActor.assumeIsolated { () -> Bool in
-                self?.handleNSEvent(type: type, keyCode: keyCode, modifiers: flags, isRepeat: isRepeat) ?? false
-            }
-            return consume ? nil : event
-        }
-    }
-
-    private func handleNSEvent(
-        type: NSEvent.EventType,
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool
-    ) -> Bool {
-        switch type {
-        case .flagsChanged:
-            return handleFlagsChanged(keyCode: keyCode, modifiers: modifiers)
-        case .keyDown:
-            return handleKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
-        default:
-            return false
-        }
-    }
-
-    /// Deterministic flags-changed entry point (reused by `CGEventTap`, `NSEvent` fallback, and unit tests).
-    @discardableResult
-    public func handleFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
-        guard let clock, let onAction else { return false }
-        let wasPending = machine.isPendingFnDoubleTap
-        let action = machine.handleFlagsChanged(keyCode: keyCode, modifiers: modifiers, nowMs: clock.nowMs())
-        let isPending = machine.isPendingFnDoubleTap
-        if !wasPending && isPending {
-            schedulePendingFnDoubleTapTimer(delayMs: machine.doubleTapWindowMs)
-        } else if wasPending && !isPending {
-            cancelPendingFnDoubleTapTimer()
-        }
-        if action != .none {
-            onAction(action)
-        }
-        return false
-    }
-
-    /// Deterministic key-down entry point (reused by `CGEventTap`, `NSEvent` fallback, and unit tests).
-    @discardableResult
-    public func handleKeyDown(
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool = false
-    ) -> Bool {
-        guard let clock, let onAction else { return false }
-        let wasPending = machine.isPendingFnDoubleTap
-        let decision = machine.evaluateKeyDown(
-            keyCode: keyCode,
-            modifiers: modifiers,
-            isRepeat: isRepeat,
-            nowMs: clock.nowMs()
-        )
-        if wasPending && !machine.isPendingFnDoubleTap {
-            cancelPendingFnDoubleTapTimer()
-        }
-        if decision.action != .none {
-            onAction(decision.action)
-        }
-        return decision.shouldConsume
-    }
-
-    private func schedulePendingFnDoubleTapTimer(delayMs: UInt64) {
-        cancelPendingFnDoubleTapTimer()
-        let expectedGeneration = pendingFnDoubleTapGeneration
-        let delaySeconds = TimeInterval(delayMs) / 1_000.0
-        let cancel = timerFactory(delaySeconds) { [weak self] in
-            self?.handlePendingFnDoubleTapTimerFired(expectedGeneration: expectedGeneration)
-        }
-        if pendingFnDoubleTapGeneration == expectedGeneration {
-            cancelPendingFnDoubleTap = cancel
-        } else {
-            cancel()
-        }
-    }
-
-    private func cancelPendingFnDoubleTapTimer() {
-        pendingFnDoubleTapGeneration &+= 1
-        let pending = cancelPendingFnDoubleTap
-        cancelPendingFnDoubleTap = nil
-        pending?()
-    }
-
-    private func handlePendingFnDoubleTapTimerFired(expectedGeneration: UInt64) {
-        guard pendingFnDoubleTapGeneration == expectedGeneration else { return }
-        pendingFnDoubleTapGeneration &+= 1
-        cancelPendingFnDoubleTap = nil
-        guard let clock, let onAction else { return }
-        let nowMs = clock.nowMs()
-        let action = machine.handlePendingFnDoubleTapTimeout(nowMs: nowMs)
-        if action != .none {
-            onAction(action)
-            return
-        }
-        if let remainingMs = machine.pendingFnDoubleTapRemainingMs(nowMs: nowMs), remainingMs > 0 {
-            // Reschedule if the dispatch timer fired slightly early relative to `clock.nowMs()`.
-            schedulePendingFnDoubleTapTimer(delayMs: remainingMs)
-        }
-    }
-}
-
-/// Schedules an automatic `.done` -> `.idle` (~1.8s) or `.error` -> `.idle` (~5.0s) pill reset,
-/// cancelling any pending timer whenever a newer state arrives.
-@MainActor
-public final class DoneAutoResetScheduler {
-    public typealias TimerFactory = @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> @MainActor () -> Void
-
-    private let delaySeconds: TimeInterval
-    private let errorDelaySeconds: TimeInterval
-    private let scheduleTimer: TimerFactory
-    private var generation: UInt64 = 0
-    private var cancelPending: (@MainActor () -> Void)?
-
-    public init(
-        delaySeconds: TimeInterval = 1.8,
-        errorDelaySeconds: TimeInterval = 5.0,
-        scheduleTimer: @escaping TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
-    ) {
-        self.delaySeconds = delaySeconds
-        self.errorDelaySeconds = errorDelaySeconds
-        self.scheduleTimer = scheduleTimer
-    }
-
-    public var hasPendingReset: Bool {
-        cancelPending != nil
-    }
-
-    public func handleStateChange(_ state: SpeakState, onReset: @escaping @MainActor () -> Void) {
-        cancel()
-        let resetDelay: TimeInterval
-        switch state {
-        case .done:
-            resetDelay = delaySeconds
-        case .error:
-            resetDelay = errorDelaySeconds
-        case .idle, .listening, .transcribing:
-            return
-        }
-        generation &+= 1
-        let expectedGeneration = generation
-        cancelPending = scheduleTimer(resetDelay) { [weak self] in
-            guard let self, self.generation == expectedGeneration else { return }
-            self.cancelPending = nil
-            onReset()
-        }
-    }
-
-    public func cancel() {
-        generation &+= 1
-        let pending = cancelPending
-        cancelPending = nil
-        pending?()
-    }
-
-    public static func defaultTimerFactory(
-        delay: TimeInterval,
-        action: @escaping @MainActor () -> Void
-    ) -> @MainActor () -> Void {
-        let item = DispatchWorkItem {
-            MainActor.assumeIsolated {
-                action()
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
-        return {
-            item.cancel()
-        }
-    }
-}
-
-/// Non-isolated dispatch, timer, thread, and callback-bridge helpers so `@MainActor` UI setup
-/// never forms `@MainActor`-isolated closures that execute on background queues under Swift 6.
-public enum SpeakDetachedDispatch {
-    public static func async(
-        on queue: DispatchQueue,
-        _ work: @escaping @Sendable () -> Void
-    ) {
-        queue.async(execute: work)
-    }
-
-    public static func makeRepeatingTimer(
-        on queue: DispatchQueue,
-        intervalMs: Int,
-        handler: @escaping @Sendable () -> Void
-    ) -> DispatchSourceTimer {
-        let clampedMs = max(1, intervalMs)
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(clampedMs), repeating: .milliseconds(clampedMs))
-        timer.setEventHandler(handler: handler)
-        timer.resume()
-        return timer
-    }
-
-    @discardableResult
-    public static func startThread(
-        name: String,
-        _ work: @escaping @Sendable () -> Void
-    ) -> Thread {
-        let thread = Thread {
-            work()
-        }
-        thread.name = name
-        thread.start()
-        return thread
-    }
-
-    public static func makeMainRepeatingTimer(
-        intervalMs: Int,
-        handler: @escaping @MainActor @Sendable () -> Void
-    ) -> DispatchSourceTimer {
-        let clampedMs = max(1, intervalMs)
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(clampedMs), repeating: .milliseconds(clampedMs))
-        timer.setEventHandler {
-            MainActor.assumeIsolated {
-                handler()
-            }
-        }
-        timer.resume()
-        return timer
-    }
-
-    public static func bridgeToMainActor(
-        _ onMain: @escaping @MainActor @Sendable () -> Void
-    ) -> @Sendable () -> Void {
-        {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    onMain()
-                }
-            }
-        }
-    }
-
-    public static func bridgeToMainActor<T>(
-        _ onMain: @escaping @MainActor @Sendable () -> Void
-    ) -> @Sendable (T) -> Void {
-        { _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    onMain()
-                }
-            }
-        }
-    }
-
-    public static func bridgeToMainActorValue<T: Sendable>(
-        _ onMain: @escaping @MainActor @Sendable (T) -> Void
-    ) -> @Sendable (T) -> Void {
-        { value in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    onMain(value)
-                }
-            }
-        }
-    }
-}
