@@ -4,8 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{Read, Seek};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 
 use md5::{Digest, Md5};
@@ -16,7 +17,7 @@ use serde_json::Value as JsonValue;
 use zip::ZipArchive;
 
 use crate::core::error::PrintError;
-use crate::core::safety::TempCaps;
+use crate::core::safety::{GcodePolicy, HeaterKind, TempCaps};
 use crate::slicer::discovery::has_control_or_nul;
 use crate::slicer::error::InspectError;
 
@@ -34,33 +35,6 @@ pub const MAX_PNG_DIMENSION: u32 = 16_384;
 pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 pub const SENTINEL_UNUSED_FILAMENT_ID: u32 = 255;
 pub const MAX_FORBIDDEN_GCODE_HITS: usize = 64;
-
-/// Dangerous `(letter, major)` G-code commands that should never appear in a sliced `.gcode.3mf`
-/// plate (laser/spindle activation, raw pin writes, PID/thermal tuning, factory reset, firmware
-/// update, thermal-runaway halt clearing, and probe/home offset overrides).
-///
-/// Stock Bambu Lab H2C start/end motion and status commands (`M201`, `M203`, `M211`, `M500`,
-/// `M1002`) are intentionally excluded so genuine H2C sliced plates pass cleanly.
-pub const SLICE_GCODE_FORBIDDEN_COMMANDS: &[(char, u32)] = &[
-    ('M', 3),
-    ('M', 4),
-    ('M', 42),
-    ('M', 92),
-    ('M', 121),
-    ('M', 206),
-    ('M', 290),
-    ('M', 301),
-    ('M', 302),
-    ('M', 303),
-    ('M', 304),
-    ('M', 306),
-    ('M', 428),
-    ('M', 502),
-    ('M', 851),
-    ('M', 906),
-    ('M', 997),
-    ('M', 999),
-];
 
 const UNIX_FILE_TYPE_MASK: u32 = 0o170_000;
 const UNIX_SYMLINK_MODE: u32 = 0o120_000;
@@ -150,37 +124,57 @@ impl PlateGcodeSafetyReport {
                 self.forbidden_commands.len()
             )));
         }
-        check_peak_temp(
+        caps.validate_peak(
             self.plate_index,
-            "nozzle",
+            HeaterKind::Nozzle,
             self.peak_nozzle_temp_c,
-            caps.nozzle_c,
         )?;
-        check_peak_temp(self.plate_index, "bed", self.peak_bed_temp_c, caps.bed_c)?;
-        check_peak_temp(
+        caps.validate_peak(self.plate_index, HeaterKind::Bed, self.peak_bed_temp_c)?;
+        caps.validate_peak(
             self.plate_index,
-            "chamber",
+            HeaterKind::Chamber,
             self.peak_chamber_temp_c,
-            caps.chamber_c,
         )?;
         Ok(())
     }
 }
 
-fn check_peak_temp(
-    plate_index: u32,
-    heater: &str,
-    peak: Option<f64>,
-    cap_c: u16,
-) -> Result<(), PrintError> {
-    if let Some(temp) = peak
-        && (!temp.is_finite() || temp < 0.0 || temp > f64::from(cap_c))
-    {
-        return Err(PrintError::SafetyRejected(format!(
-            "plate {plate_index} peak {heater} temperature {temp} C exceeds 0..={cap_c} C limit"
-        )));
+/// FD-pinned `.gcode.3mf` that passed one `ZipArchive` verification pass.
+#[derive(Debug)]
+pub struct VerifiedJobArchive {
+    /// Open archive handle, rewound to byte 0 after verification.
+    pub file: File,
+    /// Byte length of the verified archive.
+    pub file_size: u64,
+    /// Basename used as the remote upload filename.
+    pub filename: String,
+    /// 1-based plate index that was verified.
+    pub plate_index: u32,
+    /// Parsed sliced-archive manifest when requested.
+    pub manifest: Option<SlicedArchiveManifest>,
+    /// Plate G-code safety report from the same ZIP pass.
+    pub safety_report: PlateGcodeSafetyReport,
+}
+
+/// Options for [`verify_job_archive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyJobOptions {
+    /// Inspector limits applied to the archive.
+    pub limits: InspectLimits,
+    /// When `true`, parse slice/project/model metadata into [`VerifiedJobArchive::manifest`].
+    pub read_manifest: bool,
+    /// When `true`, verify optional `Metadata/plate_<N>.gcode.md5` against the plate G-code.
+    pub verify_md5: bool,
+}
+
+impl Default for VerifyJobOptions {
+    fn default() -> Self {
+        Self {
+            limits: InspectLimits::default(),
+            read_manifest: true,
+            verify_md5: true,
+        }
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -277,11 +271,13 @@ pub fn inspect_3mf_with_options(
     path: &Path,
     options: &InspectOptions,
 ) -> Result<SlicedArchiveManifest, InspectError> {
-    let (file, archive_size) = open_validated_archive(path, &options.limits)?;
+    let (file, archive_size) = open_regular_nofollow(path, options.limits.max_archive_file_bytes)?;
     inspect_3mf_reader(file, archive_size, options)
 }
 
-fn open_validated_archive(path: &Path, limits: &InspectLimits) -> Result<(File, u64), InspectError> {
+/// Opens `path` once with `O_NOFOLLOW | O_NONBLOCK`, rejecting symlinks, non-files, and oversized
+/// archives before any ZIP parse.
+pub fn open_regular_nofollow(path: &Path, max_bytes: u64) -> Result<(File, u64), InspectError> {
     if path.as_os_str().is_empty()
         || has_control_or_nul(path.as_os_str())
         || path.components().any(|c| matches!(c, Component::ParentDir))
@@ -291,31 +287,31 @@ fn open_validated_archive(path: &Path, limits: &InspectLimits) -> Result<(File, 
         });
     }
 
-    let sym_meta = fs::symlink_metadata(path)?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(InspectError::ZipSymlink {
-            entry: path.display().to_string(),
-        });
-    }
-    if !sym_meta.is_file() {
-        return Err(InspectError::MalformedMetadata {
-            entry: path.display().to_string(),
-            detail: "archive path is not a regular file".to_owned(),
-        });
-    }
-    if sym_meta.len() > limits.max_archive_file_bytes {
-        return Err(InspectError::ArchiveTooLarge {
-            actual_bytes: sym_meta.len(),
-            max_bytes: limits.max_archive_file_bytes,
-        });
-    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(InspectError::ZipSymlink {
+                entry: path.display().to_string(),
+            });
+        }
+        Err(err) => return Err(InspectError::from(err)),
+    };
 
-    let file = File::open(path)?;
     let file_meta = file.metadata()?;
     if !file_meta.is_file() {
         return Err(InspectError::MalformedMetadata {
             entry: path.display().to_string(),
             detail: "opened archive is not a regular file".to_owned(),
+        });
+    }
+    if file_meta.len() > max_bytes {
+        return Err(InspectError::ArchiveTooLarge {
+            actual_bytes: file_meta.len(),
+            max_bytes,
         });
     }
 
@@ -392,7 +388,16 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
     }
 
     let mut archive = ZipArchive::new(reader)?;
-    let entry_indices = index_validated_zip_entries(&mut archive, archive_size_bytes, limits)?;
+    inspect_opened_archive(&mut archive, archive_size_bytes, options)
+}
+
+fn inspect_opened_archive<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    archive_size_bytes: u64,
+    options: &InspectOptions,
+) -> Result<SlicedArchiveManifest, InspectError> {
+    let limits = &options.limits;
+    let entry_indices = index_validated_zip_entries(archive, archive_size_bytes, limits)?;
 
     let mut manifest = SlicedArchiveManifest::default();
     let mut cumulative_bytes: u64 = 0;
@@ -400,7 +405,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
 
     if let Some(&idx) = entry_indices.get("Metadata/slice_info.config") {
         let bytes = read_bounded_entry(
-            &mut archive,
+            archive,
             idx,
             "Metadata/slice_info.config",
             limits.max_config_entry_bytes,
@@ -412,7 +417,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
 
     if let Some(&idx) = entry_indices.get("Metadata/project_settings.config") {
         let bytes = read_bounded_entry(
-            &mut archive,
+            archive,
             idx,
             "Metadata/project_settings.config",
             limits.max_config_entry_bytes,
@@ -427,7 +432,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
 
     if let Some(&idx) = entry_indices.get("Metadata/model_settings.config") {
         let bytes = read_bounded_entry(
-            &mut archive,
+            archive,
             idx,
             "Metadata/model_settings.config",
             limits.max_config_entry_bytes,
@@ -442,7 +447,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
         let md5_entry_name = format!("Metadata/plate_{}.gcode.md5", plate.index);
         if let Some(&md5_idx) = entry_indices.get(&md5_entry_name) {
             let md5_bytes = read_bounded_entry(
-                &mut archive,
+                archive,
                 md5_idx,
                 &md5_entry_name,
                 MAX_MD5_ENTRY_BYTES,
@@ -461,7 +466,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
                 None
             };
             let header_info = inspect_gcode_entry(
-                &mut archive,
+                archive,
                 gcode_idx,
                 &gcode_entry_name,
                 limits,
@@ -510,7 +515,7 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
 
             if let Some((png_name, png_idx)) = chosen {
                 let png_bytes = read_bounded_entry(
-                    &mut archive,
+                    archive,
                     png_idx,
                     png_name,
                     limits.max_png_entry_bytes,
@@ -543,21 +548,125 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
     Ok(manifest)
 }
 
+/// Opens `path` once, verifies ZIP structure, plate G-code safety, and optional manifest metadata
+/// in a single `ZipArchive` pass, then rewinds the pinned FD for upload.
+pub fn verify_job_archive(
+    path: &Path,
+    plate_index: u32,
+    temp_caps: &TempCaps,
+    options: &VerifyJobOptions,
+) -> Result<VerifiedJobArchive, InspectError> {
+    if plate_index == 0 {
+        return Err(InspectError::MalformedMetadata {
+            entry: "Metadata/plate_0.gcode".to_owned(),
+            detail: "plate_index must be >= 1".to_owned(),
+        });
+    }
+    let (mut file, file_size) = open_regular_nofollow(path, options.limits.max_archive_file_bytes)?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("job.gcode.3mf")
+        .to_owned();
+
+    let inspect_options = InspectOptions {
+        limits: options.limits,
+        verify_md5: options.verify_md5,
+        extract_thumbnails: false,
+        require_sliced: false,
+    };
+    let forbidden = GcodePolicy::SlicedPlate.forbidden_commands();
+
+    let (manifest, safety_report) = {
+        let mut archive = ZipArchive::new(&mut file)?;
+        let manifest = if options.read_manifest {
+            Some(inspect_opened_archive(
+                &mut archive,
+                file_size,
+                &inspect_options,
+            )?)
+        } else {
+            None
+        };
+        let safety_report = scan_opened_archive_plate_safety(
+            &mut archive,
+            file_size,
+            plate_index,
+            &forbidden,
+            &options.limits,
+        )?;
+        (manifest, safety_report)
+    };
+
+    safety_report
+        .validate_against(temp_caps)
+        .map_err(|err| InspectError::MalformedMetadata {
+            entry: format!("Metadata/plate_{plate_index}.gcode"),
+            detail: err.to_string(),
+        })?;
+
+    file.seek(SeekFrom::Start(0))?;
+    Ok(VerifiedJobArchive {
+        file,
+        file_size,
+        filename,
+        plate_index,
+        manifest,
+        safety_report,
+    })
+}
+
+/// Returns `true` when the archive contains `Metadata/plate_<plate_index>.gcode`.
+pub fn archive_has_plate_gcode<R: Read + Seek>(
+    reader: R,
+    archive_size_bytes: u64,
+    plate_index: u32,
+) -> Result<bool, InspectError> {
+    if plate_index == 0 {
+        return Ok(false);
+    }
+    let limits = InspectLimits::default();
+    if archive_size_bytes > limits.max_archive_file_bytes {
+        return Err(InspectError::ArchiveTooLarge {
+            actual_bytes: archive_size_bytes,
+            max_bytes: limits.max_archive_file_bytes,
+        });
+    }
+    let mut archive = ZipArchive::new(reader)?;
+    let entry_indices = index_validated_zip_entries(&mut archive, archive_size_bytes, &limits)?;
+    Ok(entry_indices.contains_key(&format!("Metadata/plate_{plate_index}.gcode")))
+}
+
 /// Streams `Metadata/plate_<plate_index>.gcode` from a `.gcode.3mf` file and extracts peak heater
-/// temperatures (`M104`/`M109`, `M140`/`M190`, `M141`/`M191`) plus any forbidden commands.
+/// temperatures (`M104`/`M109`, `M140`/`M190`, `M141`/`M191`) plus sliced-plate forbidden commands.
 pub fn inspect_plate_gcode_safety(
     path: &Path,
     plate_index: u32,
-    forbidden: &[(char, u32)],
 ) -> Result<PlateGcodeSafetyReport, InspectError> {
     let limits = InspectLimits::default();
-    let (file, archive_size) = open_validated_archive(path, &limits)?;
-    inspect_plate_gcode_safety_reader(file, archive_size, plate_index, forbidden, &limits)
+    let (file, archive_size) = open_regular_nofollow(path, limits.max_archive_file_bytes)?;
+    inspect_plate_gcode_safety_reader(file, archive_size, plate_index, &limits)
 }
 
 /// Streaming reader variant of [`inspect_plate_gcode_safety`] with bounded memory and ZIP-bomb
 /// ratio checks.
 pub fn inspect_plate_gcode_safety_reader<R: Read + Seek>(
+    reader: R,
+    archive_size_bytes: u64,
+    plate_index: u32,
+    limits: &InspectLimits,
+) -> Result<PlateGcodeSafetyReport, InspectError> {
+    let forbidden = GcodePolicy::SlicedPlate.forbidden_commands();
+    inspect_plate_gcode_safety_reader_with_forbidden(
+        reader,
+        archive_size_bytes,
+        plate_index,
+        &forbidden,
+        limits,
+    )
+}
+
+fn inspect_plate_gcode_safety_reader_with_forbidden<R: Read + Seek>(
     reader: R,
     archive_size_bytes: u64,
     plate_index: u32,
@@ -578,15 +687,30 @@ pub fn inspect_plate_gcode_safety_reader<R: Read + Seek>(
     }
 
     let mut archive = ZipArchive::new(reader)?;
-    let entry_indices = index_validated_zip_entries(&mut archive, archive_size_bytes, limits)?;
+    scan_opened_archive_plate_safety(
+        &mut archive,
+        archive_size_bytes,
+        plate_index,
+        forbidden,
+        limits,
+    )
+}
+
+fn scan_opened_archive_plate_safety<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    archive_size_bytes: u64,
+    plate_index: u32,
+    forbidden: &[(char, u32)],
+    limits: &InspectLimits,
+) -> Result<PlateGcodeSafetyReport, InspectError> {
+    let entry_indices = index_validated_zip_entries(archive, archive_size_bytes, limits)?;
     let target_name = format!("Metadata/plate_{plate_index}.gcode");
-    let gcode_idx = entry_indices
-        .get(&target_name)
-        .copied()
-        .ok_or_else(|| InspectError::MalformedMetadata {
+    let gcode_idx = entry_indices.get(&target_name).copied().ok_or_else(|| {
+        InspectError::MalformedMetadata {
             entry: target_name.clone(),
             detail: "plate G-code entry not found in archive".to_owned(),
-        })?;
+        }
+    })?;
 
     let mut entry = archive.by_index(gcode_idx)?;
     let compressed_size = entry.compressed_size();
@@ -605,12 +729,13 @@ pub fn inspect_plate_gcode_safety_reader<R: Read + Seek>(
         if read_n == 0 {
             break;
         }
-        streamed = streamed
-            .checked_add(read_n as u64)
-            .ok_or_else(|| InspectError::ZipBombExceeded {
-                entry: target_name.clone(),
-                detail: "G-code safety stream byte counter overflow".to_owned(),
-            })?;
+        streamed =
+            streamed
+                .checked_add(read_n as u64)
+                .ok_or_else(|| InspectError::ZipBombExceeded {
+                    entry: target_name.clone(),
+                    detail: "G-code safety stream byte counter overflow".to_owned(),
+                })?;
         if streamed > limits.max_archive_file_bytes {
             return Err(InspectError::ZipBombExceeded {
                 entry: target_name.clone(),
@@ -677,9 +802,14 @@ pub fn inspect_plate_gcode_safety_reader<R: Read + Seek>(
     Ok(report)
 }
 
-/// Scans an in-memory G-code payload for peak heater temperatures and forbidden commands.
+/// Scans an in-memory G-code payload for peak heater temperatures and sliced-plate forbidden commands.
 #[must_use]
-pub fn scan_gcode_safety(
+pub fn scan_gcode_safety(plate_index: u32, gcode: &str) -> PlateGcodeSafetyReport {
+    let forbidden = GcodePolicy::SlicedPlate.forbidden_commands();
+    scan_gcode_safety_with_forbidden(plate_index, gcode, &forbidden)
+}
+
+fn scan_gcode_safety_with_forbidden(
     plate_index: u32,
     gcode: &str,
     forbidden: &[(char, u32)],
@@ -717,13 +847,6 @@ fn scan_gcode_line_bytes(
 ) {
     let line = String::from_utf8_lossy(line_bytes);
     scan_gcode_line_str(&line, forbidden, report);
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HeaterKind {
-    Nozzle,
-    Bed,
-    Chamber,
 }
 
 fn record_heater_temp(slot: &mut Option<f64>, temp: f64) {
@@ -792,12 +915,7 @@ fn scan_gcode_line_str(
                 // `T<n>` following `M104`/`M109` selects the target extruder and must not clear
                 // `active_heater` before the subsequent `S<temp>` / `R<temp>` parameter.
                 if !(cmd_letter == 'T' && active_heater == Some(HeaterKind::Nozzle)) {
-                    active_heater = match (cmd_letter, major) {
-                        ('M', 104 | 109) => Some(HeaterKind::Nozzle),
-                        ('M', 140 | 190) => Some(HeaterKind::Bed),
-                        ('M', 141 | 191) => Some(HeaterKind::Chamber),
-                        _ => None,
-                    };
+                    active_heater = TempCaps::heater_kind_for_command(cmd_letter, major);
                 }
             } else if let Some(heater) = active_heater
                 && matches!(letter, 'S' | 'R')
@@ -1849,4 +1967,188 @@ fn parse_model_settings_xml(
     }
 
     Ok(state.bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Result<Self, std::io::Error> {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("owo-inspect-{label}-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) -> Result<(), Box<dyn std::error::Error>> {
+        let file = File::create(path)?;
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in entries {
+            writer.start_file(*name, opts)?;
+            writer.write_all(data)?;
+        }
+        writer.finish()?;
+        Ok(())
+    }
+
+    fn clean_archive(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        write_zip(
+            path,
+            &[
+                (
+                    "Metadata/slice_info.config",
+                    br#"<?xml version="1.0"?><config><plate><metadata key="index" value="1"/></plate></config>"#,
+                ),
+                ("Metadata/plate_1.gcode", b"M104 S220\nG1 X1\n"),
+            ],
+        )
+    }
+
+    #[test]
+    fn open_regular_nofollow_rejects_symlink_path() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDirGuard::new("symlink")?;
+        let target = tmp.path.join("job.gcode.3mf");
+        clean_archive(&target)?;
+        let link = tmp.path.join("link.gcode.3mf");
+        symlink(&target, &link)?;
+        let err = open_regular_nofollow(&link, MAX_ARCHIVE_FILE_BYTES)
+            .err()
+            .ok_or("symlink path must be rejected")?;
+        assert!(matches!(err, InspectError::ZipSymlink { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_job_archive_rewinds_fd_and_returns_manifest_and_safety()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDirGuard::new("verify")?;
+        let path = tmp.path.join("job.gcode.3mf");
+        clean_archive(&path)?;
+        let caps = TempCaps::for_model(&crate::core::domain::PrinterModel::H2C);
+        let mut verified = verify_job_archive(&path, 1, &caps, &VerifyJobOptions::default())?;
+        assert_eq!(verified.plate_index, 1);
+        assert!(verified.manifest.is_some());
+        assert_eq!(verified.safety_report.peak_nozzle_temp_c, Some(220.0));
+        let mut buf = Vec::new();
+        verified.file.read_to_end(&mut buf)?;
+        assert!(!buf.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_rejects_zip_bomb_symlink_entry_duplicate_casefold_xml_depth_and_md5_mismatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDirGuard::new("adversarial")?;
+        let caps = TempCaps::for_model(&crate::core::domain::PrinterModel::X1C);
+
+        let bomb = tmp.path.join("bomb.gcode.3mf");
+        write_zip(
+            &bomb,
+            &[
+                ("Metadata/plate_1.gcode", &[0u8; 16 * 1024]),
+                ("Metadata/slice_info.config", b"<config/>"),
+            ],
+        )?;
+        assert!(inspect_3mf(&bomb).is_err());
+
+        let symlink_zip = tmp.path.join("symlink-entry.gcode.3mf");
+        {
+            let file = File::create(&symlink_zip)?;
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("Metadata/plate_1.gcode", opts)?;
+            writer.write_all(b"G1 X1\n")?;
+            writer.add_symlink("Metadata/link.gcode", "Metadata/plate_1.gcode", opts)?;
+            writer.finish()?;
+        }
+        assert!(inspect_3mf(&symlink_zip).is_err());
+
+        let dup = tmp.path.join("dup.gcode.3mf");
+        write_zip(
+            &dup,
+            &[
+                ("Metadata/plate_1.gcode", b"G1 X1\n"),
+                ("metadata/plate_1.gcode", b"G1 X2\n"),
+            ],
+        )?;
+        assert!(inspect_3mf(&dup).is_err());
+
+        let deep = tmp.path.join("deep.gcode.3mf");
+        let mut xml = String::from("<config>");
+        for _ in 0..70 {
+            xml.push_str("<n>");
+        }
+        for _ in 0..70 {
+            xml.push_str("</n>");
+        }
+        xml.push_str("</config>");
+        write_zip(
+            &deep,
+            &[
+                ("Metadata/slice_info.config", xml.as_bytes()),
+                ("Metadata/plate_1.gcode", b"G1 X1\n"),
+            ],
+        )?;
+        assert!(inspect_3mf(&deep).is_err());
+
+        let md5 = tmp.path.join("md5.gcode.3mf");
+        write_zip(
+            &md5,
+            &[
+                ("Metadata/plate_1.gcode", b"G1 X1\n"),
+                (
+                    "Metadata/plate_1.gcode.md5",
+                    b"00000000000000000000000000000000",
+                ),
+                (
+                    "Metadata/slice_info.config",
+                    br#"<?xml version="1.0"?><config><plate><metadata key="index" value="1"/></plate></config>"#,
+                ),
+            ],
+        )?;
+        assert!(
+            verify_job_archive(&md5, 1, &caps, &VerifyJobOptions::default()).is_err(),
+            "MD5 mismatch must fail closed"
+        );
+
+        let overtemp = tmp.path.join("hot.gcode.3mf");
+        write_zip(
+            &overtemp,
+            &[("Metadata/plate_1.gcode", b"M104 T0 S310\nG1 X1\n")],
+        )?;
+        assert!(verify_job_archive(&overtemp, 1, &caps, &VerifyJobOptions::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sliced_plate_scan_allows_stock_commands_and_rejects_hard_blocks() {
+        let safe = scan_gcode_safety(1, "M1002\nM201 X1\nM500\nM104 S220\n");
+        assert!(safe.forbidden_commands.is_empty());
+        let blocked = scan_gcode_safety(1, "M42 P1\nM303 S200\nM999\n");
+        assert_eq!(blocked.forbidden_commands.len(), 3);
+    }
 }

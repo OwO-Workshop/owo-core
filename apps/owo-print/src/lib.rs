@@ -9,6 +9,7 @@
 pub mod bambu;
 pub mod core;
 pub mod daemon;
+pub mod job_prep;
 pub mod models;
 pub mod service;
 pub mod shm_camera;

@@ -32,10 +32,11 @@ pub use inspect::{
     MAX_FORBIDDEN_GCODE_HITS, MAX_GCODE_HEADER_BYTES, MAX_MD5_ENTRY_BYTES, MAX_PNG_DIMENSION,
     MAX_PNG_ENTRY_BYTES, MAX_XML_DEPTH, MAX_ZIP_ENTRY_COUNT, MIN_RATIO_CHECK_BYTES,
     ModelExtruderBinding, PNG_SIGNATURE, PlateGcodeSafetyReport, PlateObject, PlateThumbnail,
-    ProjectSettingsSummary, SENTINEL_UNUSED_FILAMENT_ID, SLICE_GCODE_FORBIDDEN_COMMANDS,
-    SlicedArchiveManifest, SlicedPlateManifest, inspect_3mf, inspect_3mf_reader,
-    inspect_3mf_with_options, inspect_plate_gcode_safety, inspect_plate_gcode_safety_reader,
-    scan_gcode_safety,
+    ProjectSettingsSummary, SENTINEL_UNUSED_FILAMENT_ID, SlicedArchiveManifest,
+    SlicedPlateManifest, VerifiedJobArchive, VerifyJobOptions, archive_has_plate_gcode,
+    inspect_3mf, inspect_3mf_reader, inspect_3mf_with_options, inspect_plate_gcode_safety,
+    inspect_plate_gcode_safety_reader, open_regular_nofollow, scan_gcode_safety,
+    verify_job_archive,
 };
 pub use model_settings::{
     BuildObject, MAX_PART_FILAMENT, PartFilament, build_objects, model_settings_config,

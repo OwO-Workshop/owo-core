@@ -50,5 +50,6 @@ pub use local_network::{
 };
 pub use printer_id::{PrinterId, PrinterIdError};
 pub use safety::{
-    GCODE_HARD_BLOCKLIST, GcodeFilter, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES, TempCaps,
+    GCODE_HARD_BLOCKLIST, GcodeFilter, GcodePolicy, HeaterKind, MAX_GCODE_LINE_BYTES,
+    MAX_GCODE_LINES, SLICED_PLATE_STOCK_COMMANDS, TempCaps,
 };
