@@ -20,10 +20,7 @@ use std::time::Duration;
 use owo_osrsd::bridge_stdio::run_bridge_stdio;
 use owo_osrsd::capture::{CapturesDirHealth, inspect_captures_dir};
 use owo_osrsd::daemon::{connect_and_run, default_peer_auth_policy, resolve_socket_path};
-use owo_osrsd::launcher::{
-    LauncherConfig, collect_repository_jars, expand_owo_home, validate_executable_path,
-    validate_jar_path,
-};
+use owo_osrsd::launcher::{LauncherConfig, expand_owo_home, validate_jar_path};
 use owo_osrsd::service::OsrsService;
 use serde::Serialize;
 
@@ -104,7 +101,7 @@ fn check_owod_socket(socket_path: &Path) -> DoctorCheck {
 
 fn check_runelite_jre(cfg: &LauncherConfig) -> DoctorCheck {
     let raw = cfg.raw_executable_path();
-    match validate_executable_path(&raw, "osrs.jre_path") {
+    match cfg.probe_runelite_jre() {
         Ok(canonical) => DoctorCheck {
             id: "runelite_jre",
             status: DoctorStatus::Pass,
@@ -131,7 +128,7 @@ fn check_runelite_repo(cfg: &LauncherConfig) -> DoctorCheck {
             detail: "HOME unset; cannot inspect ~/.runelite/repository2".to_owned(),
         };
     };
-    match collect_repository_jars(&repo_dir) {
+    match cfg.probe_repository_jars() {
         Ok(jars) => DoctorCheck {
             id: "runelite_repo",
             status: DoctorStatus::Pass,

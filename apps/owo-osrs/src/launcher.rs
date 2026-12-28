@@ -6,10 +6,12 @@
 
 use std::env;
 use std::fs::{self, Metadata, OpenOptions};
+use std::future::Future;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -120,6 +122,19 @@ impl LauncherConfig {
             return rl.clone();
         }
         Path::new(DEFAULT_RUNELITE_APP_PATH).join(RUNELITE_APP_JRE_REL)
+    }
+
+    /// Shared JRE preflight used by launch planning and `--doctor`.
+    pub fn probe_runelite_jre(&self) -> Result<PathBuf, OsrsError> {
+        validate_executable_path(&self.raw_executable_path(), "osrs.jre_path")
+    }
+
+    /// Shared repository JAR preflight used by launch planning and `--doctor`.
+    pub fn probe_repository_jars(&self) -> Result<Vec<PathBuf>, OsrsError> {
+        let repo_dir = self.effective_repo_dir().ok_or_else(|| {
+            OsrsError::Unavailable("cannot resolve RuneLite repository2 directory".to_owned())
+        })?;
+        collect_repository_jars(&repo_dir)
     }
 
     /// Resolves the candidate bundled `owo-osrs-bridge.jar` path alongside `owo-osrsd`.
@@ -538,13 +553,8 @@ pub struct LaunchPlan {
 /// Validates overrides, resolves repository JARs, stages `owo-osrs-bridge.jar` if present,
 /// and builds the exact direct-JRE argv (zero shell, zero globbing).
 pub fn build_launch_plan(config: &LauncherConfig) -> Result<LaunchPlan, OsrsError> {
-    let raw_exec = config.raw_executable_path();
-    let executable = validate_executable_path(&raw_exec, "osrs.jre_path")?;
-
-    let repo_dir = config.effective_repo_dir().ok_or_else(|| {
-        OsrsError::Unavailable("cannot resolve RuneLite repository2 directory".to_owned())
-    })?;
-    let mut jars = collect_repository_jars(&repo_dir)?;
+    let executable = config.probe_runelite_jre()?;
+    let mut jars = config.probe_repository_jars()?;
     if let Some(ref play_kit) = config.play_kit_jar {
         let validated_jar = validate_jar_path(play_kit, "osrs.play_kit_jar")?;
         if !jars.contains(&validated_jar) {
@@ -708,6 +718,119 @@ pub async fn stop_managed_child(
     let _ = signal_process_group(managed.pgid, libc::SIGKILL);
     let _ = managed.child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), managed.child.wait()).await;
+    Ok(StopEscalation::SigKill)
+}
+
+/// Future returned by [`ManagedProcess`] wait/kill operations.
+pub type ProcessFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Running RuneLite process owned by [`crate::supervisor::RuneLiteSupervisor`].
+pub trait ManagedProcess: Send {
+    /// OS process identifier of the managed child.
+    fn pid(&self) -> u32;
+    /// Dedicated process-group identifier (`pgid == pid` after `setpgid(0, 0)`).
+    fn pgid(&self) -> libc::pid_t;
+    /// Waits until the child exits. Cancel-safe: dropping the future does not reap the child.
+    fn wait_exit(&mut self) -> ProcessFuture<'_, Result<(), OsrsError>>;
+    /// Non-blocking exit check used before escalation.
+    fn try_exited(&mut self) -> Result<bool, OsrsError>;
+    /// Sends `sig` to the child's process group, treating `ESRCH` as already exited.
+    fn signal_group(&self, sig: libc::c_int) -> io::Result<()>;
+    /// Best-effort immediate kill of the child process itself.
+    fn kill_now(&mut self) -> ProcessFuture<'_, ()>;
+    /// Notifies a test double that `osrs.cmd.close` was issued. Production runners ignore this.
+    fn begin_close(&self) {}
+}
+
+/// Spawns a [`ManagedProcess`] from a validated [`LaunchPlan`].
+pub trait ProcessRunner: Send + Sync {
+    /// Starts RuneLite (or a test double) for `plan`.
+    fn spawn(&self, plan: &LaunchPlan) -> Result<Box<dyn ManagedProcess>, OsrsError>;
+}
+
+/// Production [`ProcessRunner`] wrapping `tokio::process::Command`, `setpgid(0, 0)`, and `killpg`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PosixProcessRunner;
+
+struct PosixManagedProcess {
+    managed: ManagedChild,
+}
+
+impl ManagedProcess for PosixManagedProcess {
+    fn pid(&self) -> u32 {
+        self.managed.pid
+    }
+
+    fn pgid(&self) -> libc::pid_t {
+        self.managed.pgid
+    }
+
+    fn wait_exit(&mut self) -> ProcessFuture<'_, Result<(), OsrsError>> {
+        Box::pin(async move {
+            self.managed
+                .child
+                .wait()
+                .await
+                .map(|_| ())
+                .map_err(|err| OsrsError::Internal(format!("child wait failed: {err}")))
+        })
+    }
+
+    fn try_exited(&mut self) -> Result<bool, OsrsError> {
+        self.managed
+            .try_wait()
+            .map(|status| status.is_some())
+            .map_err(|err| OsrsError::Internal(format!("try_wait failed: {err}")))
+    }
+
+    fn signal_group(&self, sig: libc::c_int) -> io::Result<()> {
+        signal_process_group(self.managed.pgid, sig)
+    }
+
+    fn kill_now(&mut self) -> ProcessFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.managed.child.kill().await;
+        })
+    }
+}
+
+impl ProcessRunner for PosixProcessRunner {
+    fn spawn(&self, plan: &LaunchPlan) -> Result<Box<dyn ManagedProcess>, OsrsError> {
+        let managed = spawn_managed_child(plan)?;
+        Ok(Box::new(PosixManagedProcess { managed }))
+    }
+}
+
+/// Stops any [`ManagedProcess`] with the same graceful / `SIGTERM` / `SIGKILL` escalation
+/// used by [`stop_managed_child`].
+pub async fn stop_managed_process(
+    managed: &mut dyn ManagedProcess,
+    force: bool,
+    close_grace: Duration,
+    sigterm_grace: Duration,
+) -> Result<StopEscalation, OsrsError> {
+    if managed.try_exited()? {
+        return Ok(StopEscalation::AlreadyExited);
+    }
+
+    managed.begin_close();
+
+    if !force {
+        if let Ok(waited) = tokio::time::timeout(close_grace, managed.wait_exit()).await {
+            waited?;
+            return Ok(StopEscalation::GracefulEvent);
+        }
+
+        let _ = managed.signal_group(libc::SIGTERM);
+        if let Ok(waited) = tokio::time::timeout(sigterm_grace, managed.wait_exit()).await {
+            waited?;
+            return Ok(StopEscalation::SigTerm);
+        }
+    }
+
+    let _ = managed.signal_group(libc::SIGKILL);
+    managed.kill_now().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), managed.wait_exit()).await;
     Ok(StopEscalation::SigKill)
 }
 
