@@ -33,6 +33,18 @@ pub const MAX_DRAW_TEXT_SCALE: u8 = 16;
 /// Burn-in pixel shift cadence on idle (`60 s`, ±2 px cycle).
 pub const BURN_IN_SHIFT_PERIOD_MS: u64 = 60_000;
 
+/// Deterministic 8-step ±2 px burn-in offsets matching `spec/hardware-wire/wire.json`.
+pub const BURN_IN_OFFSETS: [(i16, i16); 8] = [
+    (0, 0),
+    (1, 0),
+    (2, 0),
+    (2, 1),
+    (0, 2),
+    (-2, 1),
+    (-2, 0),
+    (-1, -1),
+];
+
 /// Software `600x450` RGB565 framebuffer shared identically by headless CI and live simulator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rgb565Framebuffer {
@@ -80,18 +92,8 @@ impl Rgb565Framebuffer {
 
     /// Updates the deterministic ±2px/60s idle burn-in shift offset from monotonic uptime.
     pub fn update_burn_in_shift(&mut self, idle_ms: u64) {
-        const OFFSETS: [(i16, i16); 8] = [
-            (0, 0),
-            (1, 0),
-            (2, 0),
-            (2, 1),
-            (0, 2),
-            (-2, 1),
-            (-2, 0),
-            (-1, -1),
-        ];
-        let step = ((idle_ms / BURN_IN_SHIFT_PERIOD_MS) as usize) % OFFSETS.len();
-        self.burn_in_offset = OFFSETS[step];
+        let step = ((idle_ms / BURN_IN_SHIFT_PERIOD_MS) as usize) % BURN_IN_OFFSETS.len();
+        self.burn_in_offset = BURN_IN_OFFSETS[step];
     }
 
     /// Reads the RGB565 pixel at `(x, y)`, returning `None` if out of bounds.
