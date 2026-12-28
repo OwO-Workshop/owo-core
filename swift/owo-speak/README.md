@@ -77,7 +77,7 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
 - **Isolated local vault**: Stored under `~/.owo/products/speak/` (`0700` directories, `0600` files) for dictations, meetings, and snippets.
 - **Snippets & trigger expansion**: Deterministic phrase-trigger replacement applied to transcripts.
 - **Opt-in encryption**: `AES-256-GCM` `.owoe` vault encryption backed by macOS Keychain.
-- **`owod` control plane (`OwoCtlSwift`)**: Exposes 28 `speak.*` RPC commands over `0600` `AF_UNIX` (`owod.sock`) — dictation, meetings, snippets, panel, skin, permissions, camera overlay, capture, inject, and status — plus lock-free `rms.f32x32.v1` shared-memory audio meter streaming (`4 KiB` seqlock slot over `SCM_RIGHTS`).
+- **`owod` control plane (`OwodProductLink` / `OwoDaemonHost`)**: Exposes 28 `speak.*` RPC commands over `0600` `AF_UNIX` (`owod.sock`) — dictation, meetings, snippets, panel, skin, permissions, camera overlay, capture, inject, and status — plus lock-free `rms.f32x32.v1` shared-memory audio meter streaming (`4 KiB` seqlock slot over `SCM_RIGHTS`).
 
 ## Verification
 

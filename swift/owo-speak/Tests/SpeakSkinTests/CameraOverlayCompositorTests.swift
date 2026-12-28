@@ -505,7 +505,6 @@ final class CameraOverlayCompositorTests: XCTestCase {
             injector: injector,
             capturesRoot: tmp.appendingPathComponent("captures"),
             lkgConfigURL: lkgURL,
-            isStandaloneProvider: { true },
             initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayBiome: "space", displayPalette: "nord-clean")
         )
 
@@ -538,8 +537,9 @@ final class CameraOverlayCompositorTests: XCTestCase {
         let connected = SpeakServiceDispatcher(
             controller: controller, skinRegistry: registry, injector: injector,
             capturesRoot: tmp.appendingPathComponent("captures"), lkgConfigURL: lkgURL,
-            isStandaloneProvider: { false }, initialConfig: dispatcher.latestConfig
+            initialConfig: dispatcher.latestConfig
         )
+        SpeakTestPlanes.bind(connected, SpeakFakeControlPlane(standalone: false))
         let timedOutAdapter = FakeTccOsAdapter(
             microphone: .denied,
             speech: .restricted,

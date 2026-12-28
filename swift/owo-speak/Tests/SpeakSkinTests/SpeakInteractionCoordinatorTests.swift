@@ -721,9 +721,9 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         let connectedDispatcher = SpeakServiceDispatcher(
             controller: env.controller,
             skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
-            injector: env.injector,
-            isStandaloneProvider: { false }
+            injector: env.injector
         )
+        SpeakTestPlanes.bind(connectedDispatcher, SpeakFakeControlPlane(standalone: false))
         let uiActions = SpeakUIActions(dispatcher: connectedDispatcher) { req in
             dispatchedCalls.append(req)
             return try dispatcher.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(req))

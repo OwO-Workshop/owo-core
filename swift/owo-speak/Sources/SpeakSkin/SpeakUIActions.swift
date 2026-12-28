@@ -16,7 +16,7 @@ public struct SpeakUIActions: Sendable {
         self.send = send
     }
 
-    public init(stack: SpeakDaemonStack) {
+    public init(stack: OwodProductLink) {
         self.init(dispatcher: stack.dispatcher) { request in
             try stack.callAsUIClient(request)
         }
@@ -25,10 +25,15 @@ public struct SpeakUIActions: Sendable {
     var vaultDirectory: URL { dispatcher.controller.vault.rootDirectory }
 
     /// Choose once, before sending. A disconnect or timeout may follow an owner commit.
-    public func call(_ action: String, _ arguments: [String: JSONValue] = [:]) throws -> [String: JSONValue] {
+    public func call(
+        _ action: String,
+        _ arguments: [String: JSONValue] = [:],
+        idempotencyKey: String? = nil
+    ) throws -> [String: JSONValue] {
         let request = ServiceCallParams(
             serviceId: OwoCtlConstants.speakServiceID, action: action, arguments: arguments,
-            timeoutMs: 30_000
+            timeoutMs: 30_000,
+            idempotencyKey: idempotencyKey ?? UUID().uuidString.lowercased()
         )
         if dispatcher.isStandalone {
             return try dispatcher.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(request))

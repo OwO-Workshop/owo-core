@@ -342,7 +342,7 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         let callerThreadID = ObjectIdentifier(Thread.current)
 
         // Deterministic two-way rendezvous barrier: both acquireOverlayLease (on caller thread, preserving
-        // InboundPublishQueue.executeSync serveThread semantics) and startCapture (on startupQueue) must
+        // SpeakPublishQueue serve-thread semantics) and startCapture (on startupQueue) must
         // enter concurrently to cross-signal each other (serial execution would time out and fail).
         let hardMuteEntered = DispatchSemaphore(value: 0)
         let captureEntered = DispatchSemaphore(value: 0)
@@ -380,7 +380,7 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         XCTAssertEqual(lease.tier, 3)
         XCTAssertTrue(coordinator.snapshot.isMuted)
         XCTAssertTrue(audio.isCapturing)
-        XCTAssertTrue(broker.didRunOnCallerThread, "hardMute.enterListening must stay on caller/serveThread to preserve InboundPublishQueue direct dispatch")
+        XCTAssertTrue(broker.didRunOnCallerThread, "hardMute.enterListening must stay on caller/serveThread to preserve SpeakPublishQueue direct dispatch")
         XCTAssertTrue(broker.didOverlapWithCapture, "hardMute.enterListening and audioSource.startCapture must overlap concurrently")
         XCTAssertTrue(audio.didOverlapWithHardMute, "audioSource.startCapture and hardMute.enterListening must overlap concurrently")
         XCTAssertEqual(states.items.count, 1)

@@ -157,12 +157,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     public let shmDirectory: URL
     private var nextStreamID: UInt32 = 1
     private var _latestConfig: SpeakRuntimeConfig
-    private var _configRefresher: (@Sendable () throws -> SpeakRuntimeConfig)?
-    private var _configWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)?
-    private var _globalConfigWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)?
-    private var _authPermReporter: (@Sendable ([String: JSONValue]) throws -> Void)?
+    private weak var _controlPlane: (any SpeakControlPlanePort)?
     private let authReportQueue: DispatchQueue?
-    private var _isStandaloneProvider: (@Sendable () -> Bool)?
     private var _onSkinChange: (@Sendable (any SpeakSkin) -> Void)?
     private var _onConfigApplied: (@Sendable (SpeakRuntimeConfig) -> Void)?
     private var _onConfigRefreshError: (@Sendable (any Error) -> Void)?
@@ -173,7 +169,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _permissions: SpeakPermissions?
     private let authPermLatch = AuthPermReportLatch()
     private var _authPermRetryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
-    fileprivate var inboundPublishQueue: InboundPublishQueue?
     public var permissions: SpeakPermissions? {
         get { callbackLock.withLock { _permissions } }
         set { callbackLock.withLock { _permissions = newValue } }
@@ -206,8 +201,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             },
             authPermReporter: { [weak self] arguments in
                 guard let self else { return }
-                guard let reporter = self.callbackLock.withLock({ self._authPermReporter }) else { return }
-                try reporter(arguments)
+                guard let plane = self.callbackLock.withLock({ self._controlPlane }) else { return }
+                try plane.reportAuthPermissions(arguments)
             },
             authReportQueue: authReportQueue,
             isStandalone: { [weak self] in self?.isStandalone ?? true },
@@ -237,13 +232,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         capturesRoot: URL? = nil,
         lkgConfigURL: URL? = nil,
         shmDirectory: URL? = nil,
-        configRefresher: (@Sendable () throws -> SpeakRuntimeConfig)? = nil,
-        configWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)? = nil,
-        globalConfigWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)? = nil,
-        authPermReporter: (@Sendable ([String: JSONValue]) throws -> Void)? = nil,
-        authReportQueue: DispatchQueue? = nil,
+        authReportQueue: DispatchQueue? = DispatchQueue(label: "dev.owo-workshop.owo-speak.auth-perm-report", qos: .utility),
         onStatePublishError: (@Sendable (any Error) -> Void)? = nil,
-        isStandaloneProvider: (@Sendable () -> Bool)? = nil,
         initialConfig: SpeakRuntimeConfig = .defaultConfig
     ) {
         self.controller = controller
@@ -252,15 +242,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self.capturesRoot = capturesRoot
         self.lkgConfigURL = lkgConfigURL
         self.shmDirectory = shmDirectory ?? controller.vault.rootDirectory.appendingPathComponent("shm", isDirectory: true)
-        self._configRefresher = configRefresher
-        self._configWriter = configWriter
-        self._globalConfigWriter = globalConfigWriter
-        self._authPermReporter = authPermReporter
         self.authReportQueue = authReportQueue
         self._onStatePublishError = onStatePublishError
-        self._isStandaloneProvider = isStandaloneProvider
         self._latestConfig = initialConfig
-        self.inboundPublishQueue = nil
         if initialConfig.nativeMinimalOnly {
             _ = skinRegistry.setConfigNativeMinimalOnly(true)
         }
@@ -280,10 +264,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 
     public var isStandalone: Bool {
-        let (provider, hasWriter) = callbackLock.withLock {
-            (_isStandaloneProvider, _configWriter != nil || _globalConfigWriter != nil)
-        }
-        return provider?() ?? !hasWriter
+        callbackLock.withLock { _controlPlane }?.isStandalone ?? true
+    }
+
+    public func bindControlPlane(_ plane: any SpeakControlPlanePort) {
+        callbackLock.withLock { _controlPlane = plane }
     }
 
     public var onSkinChange: (@Sendable (any SpeakSkin) -> Void)? {
@@ -379,7 +364,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         expectedGeneration: UInt64? = nil
     ) {
         guard !isStandalone else { return }
-        guard let reporter = callbackLock.withLock({ _authPermReporter }) else { return }
+        guard let plane = callbackLock.withLock({ _controlPlane }) else { return }
         let startGeneration = expectedGeneration ?? authPermLatch.currentGeneration
 
         let sendIfChanged: @Sendable () -> Void = { [weak self] in
@@ -394,7 +379,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
             guard prepared.token.generation == startGeneration else { return }
             do {
-                try reporter(prepared.arguments)
+                try plane.reportAuthPermissions(prepared.arguments)
                 _ = self.authPermLatch.markReported(prepared.token)
             } catch {
                 let (errHandler, retryDelays) = self.callbackLock.withLock {
@@ -452,13 +437,13 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
             var committed = next
             if !standalone {
-                guard let writer = callbackLock.withLock({ _globalConfigWriter }) else {
+                guard let writer = callbackLock.withLock({ _controlPlane }) else {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod global config writer unavailable")
                 }
-                try writer([SpeakConfigEntry(key: "display.biome", value: .string(next.displayBiome))])
+                try writer.writeGlobalConfig([SpeakConfigEntry(key: "display.biome", value: .string(next.displayBiome))])
                 if current.skinOverride != nil {
                     do {
-                        try writer([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+                        try writer.writeGlobalConfig([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
                     } catch {
                         let errHandler = callbackLock.withLock { _onConfigRefreshError }
                         errHandler?(error)
@@ -489,11 +474,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let next = try current.updatingSpeakSetting(key: key, value: value, markStandaloneDirty: standalone)
 
             if !standalone {
-                guard let writer = callbackLock.withLock({ _configWriter }) else {
+                guard let writer = callbackLock.withLock({ _controlPlane }) else {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
                 }
                 let wireValue = next.jsonValue(forSpeakKey: key) ?? value
-                try writer([SpeakConfigEntry(key: key, value: wireValue)])
+                try writer.writeSpeakConfig([SpeakConfigEntry(key: key, value: wireValue)])
             }
 
             let saved = standalone ? next : next.clearingStandaloneDirtyKeys()
@@ -563,9 +548,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             return config
         }
         guard !isStandalone else { return config }
-        let (writer, errHandler): ((@Sendable ([SpeakConfigEntry]) throws -> Void)?, (@Sendable (any Error) -> Void)?) =
+        let (writer, errHandler): ((any SpeakControlPlanePort)?, (@Sendable (any Error) -> Void)?) =
             callbackLock.withLock {
-                guard !_didAttemptStaleSkinHeal, let resolvedWriter = _configWriter ?? _globalConfigWriter else {
+                guard !_didAttemptStaleSkinHeal, let resolvedWriter = _controlPlane else {
                     return (nil, nil)
                 }
                 _didAttemptStaleSkinHeal = true
@@ -573,7 +558,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
         guard let writer else { return config }
         do {
-            try writer([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+            try writer.writeSpeakConfig([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
             return config.clearingSkinOverride()
         } catch {
             errHandler?(error)
@@ -587,10 +572,10 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     public func refreshRuntimeConfig() throws -> SpeakRuntimeConfig {
         let (fresh, callbacks) = try configMutationLock.withLock {
             () throws -> (SpeakRuntimeConfig, AppliedConfigCallbacks) in
-            guard let refresher = callbackLock.withLock({ _configRefresher }) else {
+            guard let refresher = callbackLock.withLock({ _controlPlane }) else {
                 throw OwoCtlError.invalidParams("no config refresher wired for config.changed reload")
             }
-            let fetched = try refresher()
+            let fetched = try refresher.fetchRuntimeConfig()
             let healed = clearStaleSkinOverrideIfNeeded(fetched)
             if let lkgConfigURL {
                 try SpeakRuntimeConfig.saveLKG(healed, to: lkgConfigURL)
@@ -672,7 +657,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
         case .notify(let method, _, _, let params):
             if Self.isConfigChangedNotification(method: method, params: params),
-               callbackLock.withLock({ _configRefresher != nil }) {
+               callbackLock.withLock({ _controlPlane != nil }) {
                 do {
                     _ = try refreshRuntimeConfig()
                 } catch {
@@ -733,7 +718,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             commandName = "\(call.serviceId).\(call.action)"
             arguments = call.arguments
             let stack = call.callStack + (call.callStack.contains(OwoCtlConstants.speakServiceID) ? [] : [OwoCtlConstants.speakServiceID])
-            callContext = CallContext(callStack: stack, deadlineUnixMs: call.deadlineUnixMs)
+            callContext = CallContext(
+                callStack: stack,
+                deadlineUnixMs: call.deadlineUnixMs,
+                idempotencyKey: call.idempotencyKey
+            )
         } else {
             commandName = method
             arguments = params
@@ -817,10 +806,10 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                     let standalone = isStandalone
                     let current = latestConfig
                     if !standalone, current.skinOverride != nil {
-                        guard let writer = callbackLock.withLock({ _configWriter ?? _globalConfigWriter }) else {
+                        guard let writer = callbackLock.withLock({ _controlPlane }) else {
                             throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
                         }
-                        try writer([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+                        try writer.writeSpeakConfig([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
                     }
                     let cleared = current.clearingSkinOverride()
                     if let lkgConfigURL, cleared != current {
@@ -989,21 +978,15 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         onIdleTick: (@Sendable () -> Void)? = nil
     ) throws {
         let effectivePollIntervalMs: Int32 = pollIntervalMs ?? (onIdleTick == nil ? -1 : 50)
-        inboundPublishQueue?.enterServeThread(Thread.current)
-        defer {
-            inboundPublishQueue?.leaveServeThread(Thread.current)
-        }
         var handled = 0
         while maxRequests.map({ handled < $0 }) ?? true {
-            inboundPublishQueue?.drain(on: session)
             let incoming: WireFrame?
             do {
                 incoming = try session.waitForNextFrameOrWake(
                     timeoutMs: effectivePollIntervalMs,
-                    wakePipe: inboundPublishQueue?.wakePipe
+                    wakePipe: nil
                 )
             } catch OwoCtlError.timeout {
-                inboundPublishQueue?.drain(on: session)
                 onIdleTick?()
                 continue
             } catch OwoCtlError.ioError(_, let code, _) where code == ECONNRESET || code == EPIPE || code == EBADF {
@@ -1012,7 +995,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 break
             }
 
-            inboundPublishQueue?.drain(on: session)
             guard let incoming else {
                 onIdleTick?()
                 continue
@@ -1035,7 +1017,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                     }
                     handled += 1
                 }
-                inboundPublishQueue?.drain(on: session)
                 onIdleTick?()
             }
         }
@@ -1060,672 +1041,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         } catch {
             let errHandler = callbackLock.withLock { _onConfigRefreshError }
             errHandler?(error)
-        }
-    }
-}
-
-/// Serializes `state.publish` calls onto the single `serve` thread owning `inbound` (required by `owod` `is_live_owner`
-/// session verification) while waking the poll loop via `OwoKit.WakePipe` so zero concurrent thread sharing occurs.
-fileprivate final class InboundPublishQueue: @unchecked Sendable {
-    private struct Item {
-        let id: UInt64
-        let params: StatePublishParams
-        let isAsync: Bool
-        let completion: (@Sendable (Result<Void, Error>) -> Void)?
-    }
-
-    private let lock = NSLock()
-    private var nextID: UInt64 = 1
-    private var items: [Item] = []
-    private var serveThread: Thread?
-    let wakePipe: WakePipe
-
-    init() throws {
-        self.wakePipe = try WakePipe()
-    }
-
-    func enterServeThread(_ thread: Thread) {
-        lock.withLock { serveThread = thread }
-    }
-
-    func leaveServeThread(_ thread: Thread) {
-        let leftover: [Item] = lock.withLock {
-            if serveThread === thread {
-                serveThread = nil
-            }
-            let out = items
-            items.removeAll(keepingCapacity: false)
-            return out
-        }
-        let err = OwoCtlError.ioError(context: "state.publish", code: ENOTCONN, message: "inbound serve loop stopped")
-        for item in leftover {
-            item.completion?(.failure(err))
-        }
-    }
-
-    func failAllPending(_ error: Error) {
-        let leftover: [Item] = lock.withLock {
-            let out = items
-            items.removeAll(keepingCapacity: false)
-            return out
-        }
-        for item in leftover {
-            item.completion?(.failure(error))
-        }
-    }
-
-    func enqueueAsync(
-        params: StatePublishParams,
-        sessionProvider: () -> OwoSpeakCtlSession<UnixSocketStream>?,
-        onError: (@Sendable (any Error) -> Void)?
-    ) {
-        guard let session = sessionProvider() else { return }
-        let shouldRunDirect: Bool = lock.withLock {
-            if let active = serveThread, active === Thread.current {
-                return true
-            }
-            // Keep only the latest async snapshot per key so offline/pre-serve queues stay bounded.
-            items.removeAll { $0.isAsync && $0.params.key == params.key }
-            let id = nextID
-            nextID &+= 1
-            items.append(Item(id: id, params: params, isAsync: true, completion: { result in
-                if case .failure(let err) = result {
-                    onError?(err)
-                }
-            }))
-            if items.count > 64, let oldestAsync = items.firstIndex(where: \.isAsync) {
-                items.remove(at: oldestAsync)
-            }
-            return false
-        }
-        if shouldRunDirect {
-            do {
-                try session.publishState(params)
-            } catch {
-                onError?(error)
-            }
-            return
-        }
-        wakePipe.signal()
-    }
-
-    func executeSync(
-        params: StatePublishParams,
-        sessionProvider: () -> OwoSpeakCtlSession<UnixSocketStream>?
-    ) throws {
-        let sem = DispatchSemaphore(value: 0)
-        let box = SyncResultBox()
-
-        enum SyncPlan {
-            case runDirect
-            case waitQueued(id: UInt64)
-        }
-
-        // Atomically check `serveThread` and enqueue under a single lock so `leaveServeThread` cannot race.
-        let plan: SyncPlan = lock.withLock {
-            guard let active = serveThread else { return .runDirect }
-            if active === Thread.current { return .runDirect }
-            let id = nextID
-            nextID &+= 1
-            items.append(Item(id: id, params: params, isAsync: false, completion: { result in
-                box.set(result)
-                sem.signal()
-            }))
-            return .waitQueued(id: id)
-        }
-
-        switch plan {
-        case .runDirect:
-            guard let session = sessionProvider() else {
-                throw OwoCtlError.ioError(context: "state.publish", code: ENOTCONN, message: "owod disconnected")
-            }
-            try session.publishState(params)
-        case .waitQueued(let itemID):
-            wakePipe.signal()
-            if sem.wait(timeout: .now() + .seconds(5)) == .timedOut {
-                lock.withLock {
-                    items.removeAll { $0.id == itemID }
-                }
-                throw OwoCtlError.timeout("state.publish timed out waiting for inbound serve loop")
-            }
-            if let outcome = box.get() {
-                try outcome.get()
-            }
-        }
-    }
-
-    func drain(on session: OwoSpeakCtlSession<UnixSocketStream>) {
-        let batch: [Item] = lock.withLock {
-            guard !items.isEmpty else { return [] }
-            let out = items
-            items.removeAll(keepingCapacity: true)
-            return out
-        }
-        for item in batch {
-            do {
-                try session.publishState(item.params)
-                item.completion?(.success(()))
-            } catch {
-                item.completion?(.failure(error))
-            }
-        }
-    }
-}
-
-private final class SyncResultBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var result: Result<Void, Error>?
-    func set(_ value: Result<Void, Error>) { lock.withLock { result = value } }
-    func get() -> Result<Void, Error>? { lock.withLock { result } }
-}
-
-/// RPC transport adapter routing `state.publish` through `InboundPublishQueue` so no background thread
-/// ever shares `inbound` concurrently with the `serve` loop.
-private final class InboundQueuedStateTransport: OwoSpeakRPCTransport, @unchecked Sendable {
-    private let bridge: SpeakSessionBridge
-    private let queue: InboundPublishQueue
-
-    init(bridge: SpeakSessionBridge, queue: InboundPublishQueue) {
-        self.bridge = bridge
-        self.queue = queue
-    }
-
-    func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
-        if method == "state.publish" {
-            let parsed = try JSONValue.object(params).decode(StatePublishParams.self)
-            try queue.executeSync(params: parsed) { bridge.inbound }
-            return ["ok": .bool(true)]
-        }
-        guard let session = bridge.inbound ?? bridge.outbound else {
-            throw OwoCtlError.ioError(context: method, code: ENOTCONN, message: "owod session disconnected")
-        }
-        return try session.sendRequest(method: method, params: params)
-    }
-}
-
-/// Thread-safe holder enabling atomic live swap of `owod` sessions across `ReconnectMachine` reconnects.
-private final class SpeakSessionBridge: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _inbound: OwoSpeakCtlSession<UnixSocketStream>?
-    private var _outbound: OwoSpeakCtlSession<UnixSocketStream>?
-    private var _hello: HelloResult?
-    private var _registration: RegisterResult?
-
-    init(
-        inbound: OwoSpeakCtlSession<UnixSocketStream>?,
-        outbound: OwoSpeakCtlSession<UnixSocketStream>?,
-        hello: HelloResult?,
-        registration: RegisterResult?
-    ) {
-        self._inbound = inbound
-        self._outbound = outbound
-        self._hello = hello
-        self._registration = registration
-    }
-
-    var inbound: OwoSpeakCtlSession<UnixSocketStream>? { lock.withLock { _inbound } }
-    var outbound: OwoSpeakCtlSession<UnixSocketStream>? { lock.withLock { _outbound } }
-    var hello: HelloResult? { lock.withLock { _hello } }
-    var registration: RegisterResult? { lock.withLock { _registration } }
-
-    func replace(
-        inbound: OwoSpeakCtlSession<UnixSocketStream>?,
-        outbound: OwoSpeakCtlSession<UnixSocketStream>?,
-        hello: HelloResult?,
-        registration: RegisterResult?
-    ) {
-        let old = lock.withLock { () -> (OwoSpeakCtlSession<UnixSocketStream>?, OwoSpeakCtlSession<UnixSocketStream>?) in
-            let prev = (_inbound, _outbound)
-            _inbound = inbound
-            _outbound = outbound
-            _hello = hello
-            _registration = registration
-            return prev
-        }
-        old.0?.close()
-        if old.1 !== old.0 {
-            old.1?.close()
-        }
-    }
-}
-
-/// Live or standalone assembled OwO Speak daemon stack with live `ReconnectMachine` session reattachment.
-public final class SpeakDaemonStack: @unchecked Sendable {
-    private let sessionBridge: SpeakSessionBridge
-    private let inboundPublishQueue: InboundPublishQueue
-    private let dynamicBroker: DynamicHardwareOverlayBroker
-    private let lkgConfigURL: URL
-    private let onStartupWarning: (@Sendable (String) -> Void)?
-    private let uiClientLock = NSLock()
-    private var uiClient: OwoSpeakCtlSession<UnixSocketStream>?
-
-    public let resolvedSocketPath: String
-    public let initialConfig: SpeakRuntimeConfig
-    public let rmsShmSlot: RmsShmSlot
-    public let controller: SpeakController
-    public let coordinator: SpeakInteractionCoordinator
-    public let skinRegistry: SpeakSkinRegistry
-    public let dispatcher: SpeakServiceDispatcher
-
-    fileprivate init(
-        sessionBridge: SpeakSessionBridge,
-        inboundPublishQueue: InboundPublishQueue,
-        dynamicBroker: DynamicHardwareOverlayBroker,
-        resolvedSocketPath: String,
-        lkgConfigURL: URL,
-        onStartupWarning: (@Sendable (String) -> Void)?,
-        initialConfig: SpeakRuntimeConfig,
-        rmsShmSlot: RmsShmSlot,
-        controller: SpeakController,
-        coordinator: SpeakInteractionCoordinator,
-        skinRegistry: SpeakSkinRegistry,
-        dispatcher: SpeakServiceDispatcher
-    ) {
-        self.sessionBridge = sessionBridge
-        self.inboundPublishQueue = inboundPublishQueue
-        self.dynamicBroker = dynamicBroker
-        self.resolvedSocketPath = resolvedSocketPath
-        self.lkgConfigURL = lkgConfigURL
-        self.onStartupWarning = onStartupWarning
-        self.initialConfig = initialConfig
-        self.rmsShmSlot = rmsShmSlot
-        self.controller = controller
-        self.coordinator = coordinator
-        self.skinRegistry = skinRegistry
-        self.dispatcher = dispatcher
-    }
-
-    public var inboundSession: OwoSpeakCtlSession<UnixSocketStream>? { sessionBridge.inbound }
-    public var outboundSession: OwoSpeakCtlSession<UnixSocketStream>? { sessionBridge.outbound }
-    public var hello: HelloResult? { sessionBridge.hello }
-    public var registration: RegisterResult? { sessionBridge.registration }
-    public var isStandalone: Bool { inboundSession == nil }
-
-    /// Closes active `owod` sessions, clears attached RMS streams, and falls back to standalone local overlay leases until reconnected.
-    public func detachSessions() {
-        controller.detachAllRmsShmStreams()
-        inboundPublishQueue.failAllPending(
-            OwoCtlError.ioError(context: "state.publish", code: ENOTCONN, message: "owod disconnected")
-        )
-        dynamicBroker.setLiveBroker(nil)
-        sessionBridge.replace(inbound: nil, outbound: nil, hello: nil, registration: nil)
-        closeUIClient()
-        dispatcher.resetStaleSkinHealGuard()
-        dispatcher.resetAuthPermReportGuard()
-    }
-
-    /// Issues a Tier 5 UI `service.call` through one persistent `role=client` session.
-    public func callAsUIClient(_ request: ServiceCallParams) throws -> [String: JSONValue] {
-        let session = try uiClientLock.withLock { () throws -> OwoSpeakCtlSession<UnixSocketStream> in
-            if let uiClient, !uiClient.isPoisoned {
-                return uiClient
-            }
-            uiClient?.close()
-            let connected = try OwoSpeakCtlSession<UnixSocketStream>.connect(
-                path: resolvedSocketPath,
-                timeoutMs: request.timeoutMs ?? 5_000
-            )
-            let identity = ClientIdentity(
-                serviceId: nil,
-                version: OwoCtlConstants.runtimeVersion,
-                pid: UInt32(ProcessInfo.processInfo.processIdentifier),
-                instanceId: "speak-ui-\(UUID().uuidString.prefix(8).lowercased())"
-            )
-            _ = try connected.handshake(HelloParams(role: .client, client: identity))
-            uiClient = connected
-            return connected
-        }
-        return try session.callService(request)
-    }
-
-    private func closeUIClient() {
-        uiClientLock.withLock {
-            uiClient?.close()
-            uiClient = nil
-        }
-    }
-
-    /// Attempts a full `owod` reconnect on one product session (`hello` -> `config.get` -> `events.subscribe` -> `service.register`),
-    /// advancing `ReconnectMachine` and halting fail-closed on host-security violations.
-    public func reconnectToOwod(
-        socketPath: String? = nil,
-        machine: inout ReconnectMachine
-    ) throws -> (inbound: OwoSpeakCtlSession<UnixSocketStream>, hello: HelloResult, registration: RegisterResult) {
-        guard !machine.isSecurityHalted else {
-            throw OwoCtlError.peerAuth("reconnect halted due to prior security violation")
-        }
-        let targetPath = socketPath ?? resolvedSocketPath
-        machine.onConnectStart()
-        do {
-            let connected = try SpeakDaemonBootstrap.connectSessions(
-                socketPath: targetPath,
-                lkgConfigURL: lkgConfigURL,
-                onTransportConnected: { machine.onTransportConnected() },
-                onStartupWarning: onStartupWarning
-            )
-            machine.onHandshakeComplete()
-            sessionBridge.replace(
-                inbound: connected.inbound,
-                outbound: connected.outbound,
-                hello: connected.hello,
-                registration: connected.registration
-            )
-            let stateTransport = InboundQueuedStateTransport(bridge: sessionBridge, queue: inboundPublishQueue)
-            let liveBroker = OwoCtlHardwareOverlayBroker(
-                transport: connected.inbound,
-                stateTransport: stateTransport,
-                onFallbackWarning: onStartupWarning
-            )
-            dynamicBroker.setLiveBroker(liveBroker)
-            dispatcher.resetStaleSkinHealGuard()
-            dispatcher.resetAuthPermReportGuard()
-            dispatcher.applyRuntimeConfig(connected.config)
-            controller.republishCurrentState()
-            dispatcher.publishPermissionsSnapshot()
-            return (connected.inbound, connected.hello, connected.registration)
-        } catch let ctlErr as OwoCtlError {
-            _ = machine.onError(ctlErr)
-            throw ctlErr
-        } catch {
-            _ = machine.onFailure()
-            throw error
-        }
-    }
-
-    public func close() {
-        coordinator.stop()
-        detachSessions()
-    }
-}
-
-/// Bootstraps `OwO Speak` against `owod.sock` (hydrating `config.get`, persisting `0600` LKG, subscribing to
-/// `config.changed`, and registering `AbilityManifest` v2 via `OwoCtlSwift`) or falls back cleanly to standalone
-/// LKG mode when `owod.sock` is absent (`ENOENT`/`ECONNREFUSED`), while staying strictly fail-closed on
-/// symlink/mode tampering.
-///
-/// Defaults `--window` to live on-device audio (`AVAudioEngineCaptureSource` + `AppleOnDeviceASREngine`) unless
-/// `--fixture-audio` or `--xpc-asr` is passed, while keeping `--headless` deterministic on fixture audio + XPC.
-public enum SpeakDaemonBootstrap {
-    /// Outbound socket timeout strictly above all `owod` RPC timeouts (`auth.perm_report`: 2s, `hw.*`: 3s).
-    public static let outboundSocketTimeoutMs: UInt64 = 10_000
-
-    fileprivate struct ConnectedSessions {
-        let inbound: OwoSpeakCtlSession<UnixSocketStream>
-        let outbound: OwoSpeakCtlSession<UnixSocketStream>
-        let hello: HelloResult
-        let registration: RegisterResult
-        let config: SpeakRuntimeConfig
-    }
-
-    fileprivate static func connectSessions(
-        socketPath: String,
-        lkgConfigURL: URL,
-        onTransportConnected: () -> Void = {},
-        onStartupWarning: (@Sendable (String) -> Void)?
-    ) throws -> ConnectedSessions {
-        let inbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: socketPath)
-        onTransportConnected()
-        do {
-            let helloRes = try inbound.handshake(.speakDefault())
-
-            // Hydrate config and subscribe BEFORE `service.register` so inbound `service.call` never races startup RPCs.
-            let localLKG = try SpeakRuntimeConfig.loadLKG(from: lkgConfigURL)
-            let rawRemoteConfig: [String: JSONValue]?
-            let fetchedConfig: SpeakRuntimeConfig
-            do {
-                let raw = try inbound.fetchRawConfig(file: "config")
-                rawRemoteConfig = raw
-                fetchedConfig = SpeakRuntimeConfig.parse(fromConfigResult: raw)
-            } catch OwoCtlError.remoteError {
-                rawRemoteConfig = nil
-                fetchedConfig = localLKG ?? .defaultConfig
-            }
-            do {
-                _ = try inbound.subscribeEvents(EventSubscribeParams(topics: ["config.changed"]))
-            } catch {
-                onStartupWarning?("Warning: owo-speak failed to subscribe to config.changed: \(error)")
-            }
-
-            let manifest = SpeakController.buildAbilityManifest()
-            let reg = try inbound.register(.speakDefault(abilities: manifest))
-
-            // First-connect reconciliation & stale `speak.skin` self-heal run AFTER `service.register`
-            // (owod requires registered role=product for config.set). They execute as separate RPCs so
-            // rejecting a legacy `speak.skin` key never blocks seeding user standalone settings, and
-            // transport/framing errors propagate fail-closed to abort the broken session.
-            var hydratedConfig: SpeakRuntimeConfig
-            if let rawRemoteConfig {
-                if let localLKG, !localLKG.standaloneDirtyKeys.isEmpty {
-                    let plan = SpeakRuntimeConfig.reconcileStandalone(localLKG: localLKG, remoteConfigResult: rawRemoteConfig)
-                    if !plan.entriesToSeed.isEmpty {
-                        do {
-                            _ = try inbound.setConfigEntries(plan.entriesToSeed)
-                            hydratedConfig = plan.mergedConfig
-                        } catch OwoCtlError.remoteError(let errObj) {
-                            onStartupWarning?("Warning: owo-speak failed to seed standalone settings to owod: \(errObj.message)")
-                            hydratedConfig = plan.mergedConfig.withStandaloneDirtyKeys(plan.entriesToSeed.map(\.key))
-                        }
-                    } else {
-                        hydratedConfig = plan.mergedConfig
-                    }
-                } else {
-                    hydratedConfig = fetchedConfig
-                }
-                if hydratedConfig.skinOverride != nil {
-                    do {
-                        _ = try inbound.setConfigEntries([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
-                        hydratedConfig = hydratedConfig.clearingSkinOverride()
-                    } catch OwoCtlError.remoteError(let errObj) {
-                        onStartupWarning?("Warning: owo-speak failed to clear stale speak.skin in owod: \(errObj.message)")
-                    }
-                }
-                try SpeakRuntimeConfig.saveLKG(hydratedConfig, to: lkgConfigURL)
-            } else {
-                hydratedConfig = fetchedConfig
-            }
-
-            // One full-duplex product session owns inbound `service.call` and outbound RPCs.
-            return ConnectedSessions(
-                inbound: inbound,
-                outbound: inbound,
-                hello: helloRes,
-                registration: reg,
-                config: hydratedConfig
-            )
-        } catch {
-            inbound.close()
-            throw error
-        }
-    }
-
-    public static func build(
-        options: SpeakCLIOptions,
-        socketPath: String? = nil,
-        vaultRoot: URL? = nil,
-        lkgConfigURL: URL? = nil,
-        keyStore: any KeyStore = DataProtectionKeychainKeyStore(),
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        xpcServiceName: String = SpeakXPCClient.defaultServiceName,
-        onStatePublishError: (@Sendable (any Error) -> Void)? = nil,
-        onStartupWarning: (@Sendable (String) -> Void)? = nil,
-        asrEngineFactory: ((SpeakRuntimeConfig) throws -> any ASREngine)? = nil
-    ) throws -> SpeakDaemonStack {
-        let resolvedSockPath = try socketPath ?? SpeakPathPolicy.resolveSocketPath(environment: environment)
-        let resolvedLKGURL = lkgConfigURL
-            ?? vaultRoot?.appendingPathComponent("lkg-config.json", isDirectory: false)
-            ?? SpeakRuntimeConfig.defaultLKGURL(environment: environment)
-
-        var connected: ConnectedSessions?
-        let runtimeConfig: SpeakRuntimeConfig
-
-        do {
-            let sessions = try connectSessions(
-                socketPath: resolvedSockPath,
-                lkgConfigURL: resolvedLKGURL,
-                onStartupWarning: onStartupWarning
-            )
-            connected = sessions
-            runtimeConfig = sessions.config
-        } catch OwoCtlError.ioError(_, let code, _) where code == ENOENT || code == ECONNREFUSED {
-            // Standalone LKG fallback when `owod.sock` does not exist or no listener is active.
-            // Symlink and permission violations from `verifySocketFile` are NEVER caught here (fail closed).
-            runtimeConfig = try SpeakRuntimeConfig.loadLKG(from: resolvedLKGURL) ?? .defaultConfig
-        }
-
-        do {
-            let clock = SystemUptimeClock()
-            let useLiveCapture = options.useLiveAudio && !options.useFixtureAudio
-            let useAppleOnDeviceASR = options.useLiveAudio && !options.useXpcAsr
-            let fixtureAudio = useLiveCapture ? nil : FixtureAudioCaptureSource()
-            let audioSource: any AudioCaptureSource = useLiveCapture
-                ? AVAudioEngineCaptureSource()
-                : (fixtureAudio ?? FixtureAudioCaptureSource())
-
-            let vault = try SpeakVault(
-                rootDirectory: vaultRoot,
-                encrypt: runtimeConfig.encrypt,
-                keyStore: keyStore
-            )
-            let shmDir = vault.rootDirectory.appendingPathComponent("shm", isDirectory: true)
-            let (rmsSlot, _) = try RmsShmSlot.createUnlinked(in: shmDir)
-
-            let sessionBridge = SpeakSessionBridge(
-                inbound: connected?.inbound,
-                outbound: connected?.outbound,
-                hello: connected?.hello,
-                registration: connected?.registration
-            )
-            let inboundPublishQueue = try InboundPublishQueue()
-            let stateTransport = InboundQueuedStateTransport(bridge: sessionBridge, queue: inboundPublishQueue)
-            let initialLiveBroker = connected.map {
-                OwoCtlHardwareOverlayBroker(
-                    transport: $0.inbound,
-                    stateTransport: stateTransport,
-                    onFallbackWarning: onStartupWarning
-                )
-            }
-            let dynamicBroker = DynamicHardwareOverlayBroker(live: initialLiveBroker)
-            let leaseCfg = try OverlayLeaseConfig(ttlMs: runtimeConfig.overlayTTLMs)
-            let hardMute = HardMuteCoordinator(broker: dynamicBroker, clock: clock, config: leaseCfg)
-
-            let asrEngine: any ASREngine
-            if let asrEngineFactory {
-                asrEngine = try asrEngineFactory(runtimeConfig)
-            } else if useAppleOnDeviceASR {
-                asrEngine = AppleOnDeviceASREngine()
-            } else {
-                asrEngine = SpeakXPCClient(
-                    mode: .liveXPC(serviceName: xpcServiceName),
-                    computeUnitsName: runtimeConfig.computeUnits,
-                    timeoutSeconds: 15.0
-                )
-            }
-
-            let statePublisher: @Sendable (StatePublishParams) -> Void = { params in
-                inboundPublishQueue.enqueueAsync(
-                    params: params,
-                    sessionProvider: { sessionBridge.inbound },
-                    onError: onStatePublishError
-                )
-            }
-
-            let controller = SpeakController(
-                vault: vault,
-                hardMute: hardMute,
-                audioSource: audioSource,
-                asrEngine: asrEngine,
-                clock: clock,
-                rmsShmSlot: rmsSlot,
-                statePublisher: statePublisher
-            )
-
-            let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: options.nativeMinimalOnly, environment: environment)
-            let explicitOverride = options.skinWasExplicit ? options.skin : nil
-            let skinRegistry = SpeakSkinRegistry(
-                initialSkin: explicitOverride,
-                initialBiome: options.biome ?? runtimeConfig.displayBiome,
-                initialPalette: options.palette ?? runtimeConfig.displayPalette,
-                reduceMotion: runtimeConfig.reduceMotion,
-                skinGuard: skinGuard
-            )
-            _ = skinRegistry.setConfigNativeMinimalOnly(runtimeConfig.nativeMinimalOnly)
-            controller.setActiveSkinID(skinRegistry.currentSkin.id.rawValue)
-
-            let coordinator = SpeakInteractionCoordinator(controller: controller)
-            let injector = SpeakInputInjector(
-                coordinator: coordinator,
-                skinRegistry: skinRegistry,
-                fixtureAudio: fixtureAudio
-            )
-            let refresher: @Sendable () throws -> SpeakRuntimeConfig = {
-                guard let session = sessionBridge.inbound else {
-                    throw OwoCtlError.ioError(context: "config.get", code: ENOTCONN, message: "owod disconnected")
-                }
-                return try session.fetchConfig(file: "config")
-            }
-            let configWriter: @Sendable ([SpeakConfigEntry]) throws -> Void = { entries in
-                guard let session = sessionBridge.inbound else {
-                    throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
-                }
-                _ = try session.setConfigEntries(entries)
-            }
-            let globalConfigWriter: @Sendable ([SpeakConfigEntry]) throws -> Void = { entries in
-                guard let session = sessionBridge.inbound else {
-                    throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
-                }
-                _ = try session.setGlobalConfigEntries(entries)
-            }
-            let authPermReporter: @Sendable ([String: JSONValue]) throws -> Void = { arguments in
-                guard let session = sessionBridge.inbound else {
-                    throw OwoCtlError.ioError(context: "auth.perm_report", code: ENOTCONN, message: "owod disconnected")
-                }
-                let params = ServiceCallParams(
-                    serviceId: AuthPermReport.serviceId,
-                    action: AuthPermReport.action,
-                    arguments: arguments,
-                    timeoutMs: 2_000,
-                    callStack: [OwoCtlConstants.speakServiceID]
-                )
-                _ = try session.callService(params)
-            }
-            let authReportQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.auth-perm-report", qos: .utility)
-            let dispatcher = SpeakServiceDispatcher(
-                controller: controller,
-                skinRegistry: skinRegistry,
-                injector: injector,
-                lkgConfigURL: resolvedLKGURL,
-                shmDirectory: shmDir,
-                configRefresher: refresher,
-                configWriter: configWriter,
-                globalConfigWriter: globalConfigWriter,
-                authPermReporter: authPermReporter,
-                authReportQueue: authReportQueue,
-                onStatePublishError: onStatePublishError,
-                isStandaloneProvider: { sessionBridge.inbound == nil },
-                initialConfig: runtimeConfig
-            )
-            dispatcher.inboundPublishQueue = inboundPublishQueue
-            coordinator.setConfigProvider { [weak dispatcher] in
-                dispatcher?.latestConfig ?? .defaultConfig
-            }
-
-            return SpeakDaemonStack(
-                sessionBridge: sessionBridge,
-                inboundPublishQueue: inboundPublishQueue,
-                dynamicBroker: dynamicBroker,
-                resolvedSocketPath: resolvedSockPath,
-                lkgConfigURL: resolvedLKGURL,
-                onStartupWarning: onStartupWarning,
-                initialConfig: runtimeConfig,
-                rmsShmSlot: rmsSlot,
-                controller: controller,
-                coordinator: coordinator,
-                skinRegistry: skinRegistry,
-                dispatcher: dispatcher
-            )
-        } catch {
-            connected?.inbound.close()
-            throw error
         }
     }
 }

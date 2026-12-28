@@ -149,180 +149,6 @@ private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
     }
 }
 
-private final class DaemonShutdownGate: @unchecked Sendable {
-    enum WaitResult {
-        case stopped
-        case woken
-        case timedOut
-    }
-
-    private let condition = NSCondition()
-    private var stopping = false
-    private var wakePending = false
-
-    var isStopping: Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return stopping
-    }
-
-    func signalStop() {
-        condition.lock()
-        let changed = !stopping
-        stopping = true
-        if changed {
-            condition.broadcast()
-        }
-        condition.unlock()
-    }
-
-    /// Wakes an active reconnect backoff sleep (e.g. from `SocketDirectoryWatcher` or macOS sleep-wake)
-    /// without stopping the daemon or cutting short wake jitter.
-    func signalWake() {
-        condition.lock()
-        if !stopping && !wakePending {
-            wakePending = true
-            condition.broadcast()
-        }
-        condition.unlock()
-    }
-
-    /// Waits up to `delayMs` ms, returning `.stopped`, `.woken`, or `.timedOut`.
-    func waitOrWake(delayMs: UInt64) -> WaitResult {
-        let clampedSec = Double(min(delayMs, UInt64(Int.max / 2))) / 1_000.0
-        let deadline = Date(timeIntervalSinceNow: clampedSec)
-        condition.lock()
-        defer { condition.unlock() }
-        while !stopping && !wakePending {
-            if !condition.wait(until: deadline) {
-                break
-            }
-        }
-        if stopping { return .stopped }
-        if wakePending {
-            wakePending = false
-            return .woken
-        }
-        return .timedOut
-    }
-
-    /// Waits up to `delayMs` ms ignoring `signalWake()`, returning `true` immediately if shutdown was requested.
-    func waitOrStopped(delayMs: UInt64) -> Bool {
-        let clampedSec = Double(min(delayMs, UInt64(Int.max / 2))) / 1_000.0
-        let deadline = Date(timeIntervalSinceNow: clampedSec)
-        condition.lock()
-        defer { condition.unlock() }
-        while !stopping {
-            if !condition.wait(until: deadline) {
-                break
-            }
-        }
-        return stopping
-    }
-}
-
-/// Runs the `owod` serve + `ReconnectMachine` backoff loop with `SocketDirectoryWatcher` -> `onDirEvent()`
-/// fast wakeups until `shutdownGate` signals stop or a terminal `.securityHalted` host-security violation occurs.
-private func runOwodReconnectLoop(
-    stack: SpeakDaemonStack,
-    modeLabel: String,
-    shutdownGate: DaemonShutdownGate
-) {
-    let seed = UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
-    var reconnect = ReconnectMachine(seed: seed)
-
-    let dirWatcher = SocketDirectoryWatcher(
-        socketPath: stack.resolvedSocketPath,
-        queueLabel: "dev.owo-workshop.owo-speak.dir-watcher"
-    ) {
-        shutdownGate.signalWake()
-    }
-    dirWatcher.start()
-    defer { dirWatcher.stop() }
-
-    var pendingDelayMs: UInt64?
-    if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
-        reconnect.onHandshakeComplete()
-        print("owo-speak \(modeLabel) connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
-        serveUntilDisconnect(stack: stack, inbound: inbound, modeLabel: modeLabel)
-        stack.detachSessions()
-        pendingDelayMs = reconnect.onFailure()
-    } else {
-        print("owo-speak \(modeLabel) standalone mode (owod.sock unavailable; using LKG config encrypt=\(stack.controller.vault.isEncryptionEnabled) skin=\(stack.skinRegistry.currentSkin.id.rawValue))")
-        pendingDelayMs = reconnect.onFailure()
-    }
-
-    while !shutdownGate.isStopping {
-        guard !reconnect.isSecurityHalted else {
-            logStderr("Error: owo-speak \(modeLabel) reconnect halted due to security violation (fail-closed).")
-            return
-        }
-        let delayMs = pendingDelayMs ?? reconnect.onFailure()
-        pendingDelayMs = nil
-        switch shutdownGate.waitOrWake(delayMs: delayMs) {
-        case .stopped:
-            return
-        case .woken:
-            reconnect.onDirEvent()
-            if let jitterMs = reconnect.nextWakeJitterMs(), shutdownGate.waitOrStopped(delayMs: jitterMs) {
-                return
-            }
-        case .timedOut:
-            break
-        }
-        do {
-            let conn = try stack.reconnectToOwod(machine: &reconnect)
-            if shutdownGate.isStopping {
-                stack.detachSessions()
-                return
-            }
-            print("owo-speak \(modeLabel) reconnected session=\(conn.hello.sessionId) service=\(conn.registration.serviceId) rev=\(conn.registration.registryRev)")
-            serveUntilDisconnect(stack: stack, inbound: conn.inbound, modeLabel: modeLabel)
-            stack.detachSessions()
-            pendingDelayMs = reconnect.onFailure()
-        } catch let err as OwoCtlError {
-            if reconnect.isSecurityHalted {
-                logStderr("Error: owo-speak \(modeLabel) reconnect halted fail-closed: \(err)")
-                return
-            }
-            if case .waitingBackoff(_, let nextDelay) = reconnect.state {
-                pendingDelayMs = nextDelay
-            }
-            if !shutdownGate.isStopping {
-                let isExpectedOffline: Bool
-                if case .ioError(_, let code, _) = err, code == ENOENT || code == ECONNREFUSED {
-                    isExpectedOffline = true
-                } else {
-                    isExpectedOffline = false
-                }
-                if !isExpectedOffline || reconnect.attempt <= 1 {
-                    logStderr("Warning: owo-speak \(modeLabel) reconnect attempt \(reconnect.attempt) failed: \(err)")
-                }
-            }
-        } catch {
-            if case .waitingBackoff(_, let nextDelay) = reconnect.state {
-                pendingDelayMs = nextDelay
-            }
-            if !shutdownGate.isStopping {
-                logStderr("Warning: owo-speak \(modeLabel) reconnect attempt \(reconnect.attempt) failed: \(error)")
-            }
-        }
-    }
-}
-
-private func serveUntilDisconnect(
-    stack: SpeakDaemonStack,
-    inbound: OwoSpeakCtlSession<UnixSocketStream>,
-    modeLabel: String
-) {
-    do {
-        // Default `onIdleTick == nil` blocks infinitely (`timeoutMs: -1`) at 0 Hz on `owod.sock`.
-        try stack.dispatcher.serve(on: inbound)
-    } catch {
-        logStderr("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)")
-    }
-}
-
 private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     let instanceLock: InstanceLock
     do {
@@ -360,14 +186,13 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     }
     defer { memoryPressureMonitor.stop() }
 
-    let shutdownGate = DaemonShutdownGate()
     let sigQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.headless-signals")
     let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
     let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     let triggerStop: @Sendable () -> Void = {
-        shutdownGate.signalStop()
+        stack.signalStop()
         coordinator.stop()
         stack.inboundSession?.close()
     }
@@ -401,7 +226,7 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
             watchingTargets: []
         )
     }
-    runOwodReconnectLoop(stack: stack, modeLabel: "headless", shutdownGate: shutdownGate)
+    stack.run(modeLabel: "headless")
 }
 
 private func logStderr(_ message: String) {
@@ -410,13 +235,12 @@ private func logStderr(_ message: String) {
 
 private func startWindowServeThread(
     stack: SpeakDaemonStack,
-    shutdownGate: DaemonShutdownGate,
     serveGroup: DispatchGroup
 ) {
     serveGroup.enter()
     SpeakDetachedDispatch.startThread(name: "dev.owo-workshop.owo-speak.serve") {
         defer { serveGroup.leave() }
-        runOwodReconnectLoop(stack: stack, modeLabel: "window", shutdownGate: shutdownGate)
+        stack.run(modeLabel: "window")
     }
 }
 
@@ -450,7 +274,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     }
     defer { memoryPressureMonitor.stop() }
     let serveGroup = DispatchGroup()
-    let shutdownGate = DaemonShutdownGate()
 
     MainActor.assumeIsolated {
         let app = NSApplication.shared
@@ -654,7 +477,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             object: nil,
             queue: nil
         ) { _ in
-            shutdownGate.signalWake()
+            stack.signalWake()
         }
 
         var quitHandler: (@MainActor () -> Void)?
@@ -743,7 +566,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let stopApp: @MainActor () -> Void = {
             guard !didStop else { return }
             didStop = true
-            shutdownGate.signalStop()
+            stack.signalStop()
             coordinator.stop()
             controller.onStateChange = nil
             controller.onDictationDelivered = nil
@@ -799,7 +622,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         sigtermSource.resume()
 
         panelHost.show()
-        startWindowServeThread(stack: stack, shutdownGate: shutdownGate, serveGroup: serveGroup)
+        startWindowServeThread(stack: stack, serveGroup: serveGroup)
 
         if !didStop {
             app.run()
