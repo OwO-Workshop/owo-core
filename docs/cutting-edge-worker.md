@@ -9,8 +9,8 @@ This channel trusts code merged into the official default branches. Enabling it 
 | GitHub repository | Installed development target | Build |
 | --- | --- | --- |
 | OwO-Workshop/owo-core | Control, Mux, Buddy, updater and Core daemons | Cargo release with the lockfile, `scripts/codesign-owo.sh`, monotonic `CFBundleVersion` (`2.0.0.<unix_ts>`), and `scripts/package-owo.py` |
-| OwO-Workshop/owo-speak | Speak and its XPC service | SwiftPM release and the signed app packager (`scripts/bundle-app.sh`) |
-| OwO-Workshop/owo-macros | Macros | SwiftPM release and the signed app packager (`scripts/bundle-app.sh` with runtime, unified DR, and entitlements) |
+| OwO-Workshop/owo-speak | Speak and its XPC service | SwiftPM release and the signed app packager (`swift/owo-speak/scripts/bundle-app.sh`) |
+| OwO-Workshop/owo-macros | Macros | SwiftPM release and the signed app packager (`swift/owo-macros/scripts/bundle-app.sh` with runtime, unified DR, and entitlements) |
 
 ### One Canonical Version & Release Layout
 
@@ -19,7 +19,7 @@ Releases are stored under `$OWO_HOME/global/releases/<YYYYMMDDTHHMMSSZ>-<seq>-<s
 - **Canonical CLI & Daemons:** `bin/{owo,owod}`, `libexec/<daemon>` (`owo-ptyd`, `owo-authd`, `owo-buddyd`, `owo-hw-broker`, `owo-stats`, `owo-updater`, `owo-ssh-bridge`), and `share/owo/components/<service_id>.json`. GUI app binaries (`owo-mux`, `owo-buddy-app`, `owo-speak`, `owo-macrosd`) are never hardlinked into `libexec/` and no root-level daemon duplicates are written.
 - **One Canonical `.app` Bundle on Disk:** GUI `.app` bundles (`OwO Mux.app`, `OwO Buddy.app`, `OwO Speak.app`, `OwO Macros.app`) are swapped into `/Applications/OwO <Name>.app` (falling back to `~/Applications/` only if `/Applications` is unwritable, never both) by native `owo activate --swap-app` using Darwin `renamex_np(RENAME_SWAP)`, pre-swap Designated Requirement continuity verification (`codesign --verify -R`), and `lsregister -u`/`-f`. Previous bundles are archived as non-`.app` directories under `releases/<id>/apps-archive/` with `.metadata_never_index` so LaunchServices and Spotlight never index stale copies.
 - **Homebrew Activation:** `owo activate --from-homebrew` materializes a zero-symlink canonical release under `$OWO_HOME/global/releases/current` using the same `.activate.lock` and `release.json` format.
-- **Signing & Entitlements:** `core` signs binaries and bundles via `scripts/codesign-owo.sh` (preferring `Developer ID Application`, then `Apple Development`, stamping unified Dev↔Prod DR and preserving entitlements). `speak` and `macros` sign through `scripts/package-owo.py` (compatibility shims remain at `scripts/bundle-app.sh`) and are strictly verified without re-signing. A Speak bundle containing `Contents/Library/SystemExtensions` is never replaced.
+- **Signing & Entitlements:** `core` signs binaries and bundles via `scripts/codesign-owo.sh` (preferring `Developer ID Application`, then `Apple Development`, stamping unified Dev↔Prod DR and preserving entitlements). `speak` and `macros` sign through `scripts/package-owo.py` (product packagers remain at `swift/owo-speak/scripts/bundle-app.sh` and `swift/owo-macros/scripts/bundle-app.sh`) and are strictly verified without re-signing. A Speak bundle containing `Contents/Library/SystemExtensions` is never replaced.
 
 ## Durable State, Logs, Env & Watchdog
 

@@ -280,6 +280,25 @@
         "osrs.screenshot",
         "osrs.status"
       ]
+    },
+    {
+      "service": "frame",
+      "source": "swift/owo-frame",
+      "human": "OwO Frame menu-bar app, Carbon global hotkeys, and terminal/MCP window, capture, and guarded input control",
+      "observable": "Live frame.status snapshot, screen and window lists, snapped bounds, ScreenCaptureKit captures, and fail-closed Accessibility/agent-input gates",
+      "actions": [
+        "frame.click",
+        "frame.request_permission",
+        "frame.screen_list",
+        "frame.screenshot",
+        "frame.scroll",
+        "frame.set_agent_input",
+        "frame.snap",
+        "frame.status",
+        "frame.window_focus",
+        "frame.window_list",
+        "frame.window_set_bounds"
+      ]
     }
   ],
   "gaps": [
@@ -318,6 +337,12 @@
       "human": "Live Jagex Account login, docked RuneLite window, and live JVM GPU compositing in OwO Mux",
       "status": "blocked",
       "reason": "Hermetic owod/owo/MCP conformance and bridge-stdio fixtures in OwO-Workshop/owo-osrs verify registration, osrs.session StateTable, process-group lifecycle, and DrawManager PNG validation. Live Jagex Account login and live JVM GPU compositing require manual verification."
+    },
+    {
+      "product": "frame",
+      "human": "Live Accessibility TCC approval, ScreenCaptureKit capture, and physical CGEvent delivery",
+      "status": "blocked",
+      "reason": "Hermetic Frame dumps and inventory registration cover the 11 frame.* Control actions. Live macOS Accessibility approval, ScreenCaptureKit capture, and physical CGEvent delivery remain unverified."
     },
     {
       "product": "owo-hardware",

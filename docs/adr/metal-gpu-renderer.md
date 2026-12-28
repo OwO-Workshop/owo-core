@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (Implemented)
 - **Component:** `crates/owo-mux`
-- **Supersedes:** Early GPUI specifications in `CHARTER.md` (Pillar 3 / Wave 3 Risk Gate) and `design-context/artifacts/v2-master.md`
+- **Supersedes:** Early GPUI specifications in `CHARTER.md` (Pillar 3 / Wave 3 Risk Gate) and the retired v2 master design notes
 
 ## Context
 

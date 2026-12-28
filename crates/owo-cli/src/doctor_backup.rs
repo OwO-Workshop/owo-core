@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub use owo_ctl::manifest::{KeepAlivePolicy, ProcessType};
+pub use owo_ctl::manifest::{
+    ComponentDoctorCheckSpec, ComponentManifest, ComponentSqliteDbSpec, KeepAlivePolicy, ProcessType,
+};
 use owo_ctl::{
     is_valid_service_id, parse_legacy_owo_toml, resolve_socket_path, validate_socket_path,
     CtlError, ErrorCode, ServiceCallParams, LEGACY_TOML_IMPORT_TAG,
@@ -111,81 +113,6 @@ const REQUIRED_LAYOUT_DIRS: &[&str] = &[
     "global/releases",
     "products",
 ];
-
-/// Parsed `storage.sqlite_dbs[]` entry from an `owo-component.json` manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComponentSqliteDbSpec {
-    pub name: String,
-    pub rel_path: String,
-    pub schema_version: u32,
-    pub backup: bool,
-    pub rollback: bool,
-}
-
-/// Parsed declarative `doctor.checks[]` probe from an `owo-component.json` manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComponentDoctorCheckSpec {
-    pub id: String,
-    pub kind: String,
-    pub target_rel: Option<String>,
-    pub fix_hint: Option<String>,
-}
-
-/// Validated `owo-component.json` v2 manifest subset needed for doctor, rollback, backup,
-/// and declarative LaunchAgent bootstrap.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComponentManifest {
-    pub service_id: String,
-    pub version: String,
-    pub manifest_path: PathBuf,
-    pub owning_root: PathBuf,
-    pub app_bundle_path: Option<PathBuf>,
-    pub executable_rel: Option<String>,
-    pub launch_label: Option<String>,
-    pub launch_bin_rel: Option<String>,
-    pub launch_executable_rel: Option<String>,
-    pub launch_args: Vec<String>,
-    pub launch_env: BTreeMap<String, String>,
-    pub launch_keep_alive: KeepAlivePolicy,
-    pub launch_run_at_load: bool,
-    pub launch_on_demand: bool,
-    pub launch_process_type: ProcessType,
-    pub launch_associated_bundle_identifiers: Vec<String>,
-    pub bundle_name: Option<String>,
-    pub sqlite_dbs: Vec<ComponentSqliteDbSpec>,
-    pub doctor_bin_rel: Option<String>,
-    pub doctor_args: Vec<String>,
-    pub doctor_supports_fix: bool,
-    pub doctor_checks: Vec<ComponentDoctorCheckSpec>,
-    /// Prefix-relative private data directory under `$OWO_HOME`.
-    pub data_dir_rel: Option<String>,
-    /// When `true`, include this service in core version/commit alignment.
-    pub doctor_core_alignment: bool,
-}
-
-impl ComponentManifest {
-    /// Resolves the prefix-relative daemon binary path (`launch.bin_rel`, `launch.executable_rel`,
-    /// or top-level `executable_rel`) against `owning_root`.
-    #[must_use]
-    pub fn resolved_daemon_bin(&self) -> Option<PathBuf> {
-        let rel = self
-            .launch_bin_rel
-            .as_deref()
-            .or(self.launch_executable_rel.as_deref())
-            .or(self.executable_rel.as_deref())?;
-        Some(self.owning_root.join(rel))
-    }
-
-    /// Returns `true` when this manifest declares a background daemon LaunchAgent (`launch.label`
-    /// plus a prefix-relative binary) rather than an interactive `.app` bundle.
-    #[must_use]
-    pub fn is_daemon_launch_agent(&self) -> bool {
-        self.launch_label.is_some()
-            && self.resolved_daemon_bin().is_some()
-            && self.bundle_name.is_none()
-            && self.app_bundle_path.is_none()
-    }
-}
 
 /// Priority-ordered roots scanned during multi-root `owo-component.json` discovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1275,7 +1202,7 @@ pub fn discover_component_manifests_in_roots(
     .map_err(map_manifest_err)?;
     discovered
         .into_values()
-        .map(component_manifest_from_ctl)
+        .map(require_strict_manifest_version)
         .collect()
 }
 
@@ -1452,7 +1379,7 @@ fn run_doctor_core(
                         target: Some(path.display().to_string()),
                         message: format!(
                             "valid v2 manifest for '{}' (v{})",
-                            manifest.service_id, manifest.version
+                            manifest.service_id, manifest.version.as_deref().unwrap_or("")
                         ),
                         fix_hint: None,
                     });
@@ -1591,7 +1518,7 @@ fn run_doctor_core(
                         target: Some(manifest_path.display().to_string()),
                         message: format!(
                             "valid v2 bundle manifest for '{}' (v{})",
-                            manifest.service_id, manifest.version
+                            manifest.service_id, manifest.version.as_deref().unwrap_or("")
                         ),
                         fix_hint: None,
                     });
@@ -3852,50 +3779,22 @@ fn list_sorted_with_ext(dir: &Path, ext: &str) -> Result<Vec<PathBuf>, RpcError>
     Ok(out)
 }
 
-fn component_manifest_from_ctl(
-    ctl: owo_ctl::manifest::ComponentManifest,
+fn require_strict_manifest_version(
+    manifest: ComponentManifest,
 ) -> Result<ComponentManifest, RpcError> {
-    let version = ctl.version.ok_or_else(|| {
-        RpcError::InvalidArgument(format!(
+    if manifest.version.as_deref().unwrap_or("").is_empty() {
+        return Err(RpcError::InvalidArgument(format!(
             "component manifest '{}' missing string 'version'",
-            ctl.manifest_path.display()
-        ))
-    })?;
-    let launch = ctl.launch.ok_or_else(|| {
-        RpcError::InvalidArgument(format!(
+            manifest.manifest_path.display()
+        )));
+    }
+    if manifest.launch.is_none() {
+        return Err(RpcError::InvalidArgument(format!(
             "component manifest '{}' missing object 'launch'",
-            ctl.manifest_path.display()
-        ))
-    })?;
-    let sqlite_dbs = parse_storage_sqlite_dbs(ctl.storage.as_ref(), &ctl.manifest_path)?;
-    let parsed_doc = parse_doctor_section(ctl.doctor.as_ref(), &ctl.manifest_path)?;
-
-    Ok(ComponentManifest {
-        service_id: ctl.service_id,
-        version,
-        manifest_path: ctl.manifest_path,
-        owning_root: ctl.owning_root,
-        app_bundle_path: ctl.app_bundle_path,
-        executable_rel: ctl.executable_rel,
-        launch_label: launch.label,
-        launch_bin_rel: launch.bin_rel,
-        launch_executable_rel: launch.executable_rel,
-        launch_args: launch.args,
-        launch_env: launch.env,
-        launch_keep_alive: launch.keep_alive,
-        launch_run_at_load: launch.run_at_load,
-        launch_on_demand: launch.on_demand,
-        launch_process_type: launch.process_type,
-        launch_associated_bundle_identifiers: launch.associated_bundle_identifiers,
-        bundle_name: ctl.bundle_name,
-        sqlite_dbs,
-        doctor_bin_rel: parsed_doc.bin_rel,
-        doctor_args: parsed_doc.args,
-        doctor_supports_fix: parsed_doc.supports_fix,
-        doctor_checks: parsed_doc.checks,
-        data_dir_rel: ctl.data_dir_rel,
-        doctor_core_alignment: ctl.doctor_core_alignment,
-    })
+            manifest.manifest_path.display()
+        )));
+    }
+    Ok(manifest)
 }
 
 fn load_component_manifest(
@@ -3904,7 +3803,7 @@ fn load_component_manifest(
     app_bundle_path: Option<PathBuf>,
     expected_uid: u32,
 ) -> Result<ComponentManifest, RpcError> {
-    let ctl = owo_ctl::manifest::load_component_manifest(
+    let manifest = owo_ctl::manifest::load_component_manifest(
         path,
         owning_root,
         app_bundle_path,
@@ -3912,228 +3811,7 @@ fn load_component_manifest(
         owo_ctl::manifest::ManifestParseMode::StrictV2,
     )
     .map_err(map_manifest_err)?;
-    component_manifest_from_ctl(ctl)
-}
-
-fn parse_storage_sqlite_dbs(
-    storage_obj: Option<&Map<String, Value>>,
-    path: &Path,
-) -> Result<Vec<ComponentSqliteDbSpec>, RpcError> {
-    let Some(storage_obj) = storage_obj else {
-        return Ok(Vec::new());
-    };
-    let Some(dbs_val) = storage_obj.get("sqlite_dbs") else {
-        return Ok(Vec::new());
-    };
-    let Some(items) = dbs_val.as_array() else {
-        return Err(RpcError::InvalidArgument(format!(
-            "manifest '{}' field 'storage.sqlite_dbs' must be an array",
-            path.display()
-        )));
-    };
-    if items.len() > 16 {
-        return Err(RpcError::InvalidArgument(format!(
-            "manifest '{}' exceeds 16 storage.sqlite_dbs entries",
-            path.display()
-        )));
-    }
-
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(rec) = item.as_object() else {
-            return Err(RpcError::InvalidArgument(format!(
-                "manifest '{}' storage.sqlite_dbs entry must be an object",
-                path.display()
-            )));
-        };
-        let name = rec.get("name").and_then(Value::as_str).ok_or_else(|| {
-            RpcError::InvalidArgument(format!(
-                "manifest '{}' storage.sqlite_dbs entry missing 'name'",
-                path.display()
-            ))
-        })?;
-        let _ = validate_safe_filename(name, "storage.sqlite_dbs[].name")?;
-
-        let rel_path = rec.get("rel_path").and_then(Value::as_str).ok_or_else(|| {
-            RpcError::InvalidArgument(format!(
-                "manifest '{}' storage.sqlite_dbs entry missing 'rel_path'",
-                path.display()
-            ))
-        })?;
-        owo_ctl::manifest::validate_relative_manifest_path(rel_path).map_err(map_manifest_err)?;
-
-        let schema_v64 = rec
-            .get("schema_version")
-            .and_then(Value::as_u64)
-            .filter(|&v| v >= 1)
-            .ok_or_else(|| {
-                RpcError::InvalidArgument(format!(
-                    "manifest '{}' storage.sqlite_dbs entry missing integer schema_version >= 1",
-                    path.display()
-                ))
-            })?;
-        let schema_version = u32::try_from(schema_v64).map_err(|_| {
-            RpcError::InvalidArgument(format!(
-                "manifest '{}' schema_version {schema_v64} exceeds u32",
-                path.display()
-            ))
-        })?;
-
-        let backup = rec.get("backup").and_then(Value::as_bool).unwrap_or(true);
-        let rollback = rec.get("rollback").and_then(Value::as_bool).unwrap_or(true);
-
-        out.push(ComponentSqliteDbSpec {
-            name: name.to_owned(),
-            rel_path: rel_path.to_owned(),
-            schema_version,
-            backup,
-            rollback,
-        });
-    }
-    Ok(out)
-}
-
-#[derive(Default)]
-struct ParsedDoctorSection {
-    bin_rel: Option<String>,
-    args: Vec<String>,
-    supports_fix: bool,
-    checks: Vec<ComponentDoctorCheckSpec>,
-}
-
-fn parse_doctor_section(
-    doc_obj: Option<&Map<String, Value>>,
-    path: &Path,
-) -> Result<ParsedDoctorSection, RpcError> {
-    let Some(doc_obj) = doc_obj else {
-        return Ok(ParsedDoctorSection::default());
-    };
-    let bin_rel = match doc_obj.get("bin_rel") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            owo_ctl::manifest::validate_relative_manifest_path(s).map_err(map_manifest_err)?;
-            Some(s.clone())
-        }
-        Some(_) => {
-            return Err(RpcError::InvalidArgument(format!(
-                "manifest '{}' field 'doctor.bin_rel' must be a string",
-                path.display()
-            )));
-        }
-    };
-    let mut doctor_args = Vec::new();
-    if let Some(args_val) = doc_obj.get("args") {
-        let Some(arr) = args_val.as_array() else {
-            return Err(RpcError::InvalidArgument(format!(
-                "manifest '{}' field 'doctor.args' must be an array",
-                path.display()
-            )));
-        };
-        if arr.len() > 16 {
-            return Err(RpcError::InvalidArgument(format!(
-                "manifest '{}' exceeds 16 doctor.args entries",
-                path.display()
-            )));
-        }
-        for item in arr {
-            let Some(arg) = item.as_str() else {
-                return Err(RpcError::InvalidArgument(format!(
-                    "manifest '{}' doctor.args entries must be strings",
-                    path.display()
-                )));
-            };
-            owo_ctl::manifest::validate_launch_arg(arg).map_err(map_manifest_err)?;
-            doctor_args.push(arg.to_owned());
-        }
-    }
-    let supports_fix = doc_obj
-        .get("supports_fix")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let mut checks = Vec::new();
-    if let Some(checks_val) = doc_obj.get("checks") {
-        let Some(arr) = checks_val.as_array() else {
-            return Err(RpcError::InvalidArgument(format!(
-                "manifest '{}' field 'doctor.checks' must be an array",
-                path.display()
-            )));
-        };
-        if arr.len() > 32 {
-            return Err(RpcError::InvalidArgument(format!(
-                "manifest '{}' exceeds 32 doctor.checks entries",
-                path.display()
-            )));
-        }
-        for item in arr {
-            let Some(rec) = item.as_object() else {
-                return Err(RpcError::InvalidArgument(format!(
-                    "manifest '{}' doctor.checks entry must be an object",
-                    path.display()
-                )));
-            };
-            let id = rec
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    RpcError::InvalidArgument(format!(
-                        "manifest '{}' doctor.checks entry missing 'id'",
-                        path.display()
-                    ))
-                })?
-                .to_owned();
-            let kind = rec
-                .get("kind")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    RpcError::InvalidArgument(format!(
-                        "manifest '{}' doctor.checks entry missing 'kind'",
-                        path.display()
-                    ))
-                })?
-                .to_owned();
-            if !matches!(
-                kind.as_str(),
-                "path_exists" | "mode_check" | "sqlite_header" | "socket_dial" | "command"
-            ) {
-                return Err(RpcError::InvalidArgument(format!(
-                    "manifest '{}' doctor check '{id}' has unsupported kind '{kind}'",
-                    path.display()
-                )));
-            }
-            let target_rel = match rec.get("target_rel") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => {
-                    owo_ctl::manifest::validate_relative_manifest_path(s)
-                        .map_err(map_manifest_err)?;
-                    Some(s.clone())
-                }
-                Some(_) => {
-                    return Err(RpcError::InvalidArgument(format!(
-                        "manifest '{}' doctor check '{id}' target_rel must be string",
-                        path.display()
-                    )));
-                }
-            };
-            let fix_hint = rec
-                .get("fix_hint")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            checks.push(ComponentDoctorCheckSpec {
-                id,
-                kind,
-                target_rel,
-                fix_hint,
-            });
-        }
-    }
-
-    Ok(ParsedDoctorSection {
-        bin_rel,
-        args: doctor_args,
-        supports_fix,
-        checks,
-    })
+    require_strict_manifest_version(manifest)
 }
 
 fn check_or_fix_dir_0700(
@@ -4496,8 +4174,8 @@ fn is_prefix_relative_probe_target(manifest: &ComponentManifest, rel: &str) -> b
         || rel.starts_with("Applications/")
         || rel.starts_with("Contents/")
         || manifest.executable_rel.as_deref() == Some(rel)
-        || manifest.launch_bin_rel.as_deref() == Some(rel)
-        || manifest.launch_executable_rel.as_deref() == Some(rel)
+        || manifest.launch_bin_rel() == Some(rel)
+        || manifest.launch_executable_rel() == Some(rel)
 }
 
 fn check_path_exists_probe(
@@ -5416,32 +5094,25 @@ mod tests {
 
         let app = tmp.0.join("OwO Mux.app");
         fs::create_dir_all(app.join("Contents/MacOS"))?;
-        let manifest = ComponentManifest {
-            service_id: "mux".to_owned(),
-            version: "2.0.0".to_owned(),
-            manifest_path: app.join("Contents/Resources/owo-component.json"),
-            owning_root: app.clone(),
-            app_bundle_path: Some(app),
-            executable_rel: Some("Contents/MacOS/owo-mux".to_owned()),
-            launch_label: None,
-            launch_bin_rel: None,
-            launch_executable_rel: None,
-            launch_args: Vec::new(),
-            launch_env: BTreeMap::new(),
-            launch_keep_alive: KeepAlivePolicy::default(),
-            launch_run_at_load: false,
-            launch_on_demand: false,
-            launch_process_type: ProcessType::default(),
-            launch_associated_bundle_identifiers: Vec::new(),
-            bundle_name: Some("OwO Mux.app".to_owned()),
-            sqlite_dbs: Vec::new(),
-            doctor_bin_rel: None,
-            doctor_args: Vec::new(),
-            doctor_supports_fix: false,
-            doctor_checks: Vec::new(),
-            data_dir_rel: None,
-            doctor_core_alignment: false,
-        };
+        let manifest_path = app.join("Contents/Resources/owo-component.json");
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 2,
+            "service_id": "mux",
+            "version": "2.0.0",
+            "bundle_name": "OwO Mux.app",
+            "executable_rel": "Contents/MacOS/owo-mux",
+            "launch": {
+                "bundle_name": "OwO Mux.app",
+                "executable_rel": "Contents/MacOS/owo-mux"
+            }
+        }))?;
+        let manifest = owo_ctl::manifest::parse_component_manifest_bytes(
+            &raw,
+            &manifest_path,
+            &app,
+            Some(app.clone()),
+            owo_ctl::manifest::ManifestParseMode::StrictV2,
+        )?;
         let probe = ComponentDoctorCheckSpec {
             id: "mux-state".to_owned(),
             kind: "path_exists".to_owned(),
@@ -5520,32 +5191,21 @@ mod tests {
         let current_link = owo_home.join("global").join("releases").join("current");
         symlink(&release_dir, &current_link)?;
 
-        let manifest = ComponentManifest {
-            service_id: "hw".to_owned(),
-            version: "2.0.0".to_owned(),
-            manifest_path: current_link.join("share/owo/components/hw.json"),
-            owning_root: current_link.clone(),
-            app_bundle_path: None,
-            executable_rel: Some("bin/owo-hw-broker".to_owned()),
-            launch_label: None,
-            launch_bin_rel: None,
-            launch_executable_rel: None,
-            launch_args: Vec::new(),
-            launch_env: BTreeMap::new(),
-            launch_keep_alive: KeepAlivePolicy::default(),
-            launch_run_at_load: false,
-            launch_on_demand: false,
-            launch_process_type: ProcessType::default(),
-            launch_associated_bundle_identifiers: Vec::new(),
-            bundle_name: None,
-            sqlite_dbs: Vec::new(),
-            doctor_bin_rel: None,
-            doctor_args: Vec::new(),
-            doctor_supports_fix: false,
-            doctor_checks: Vec::new(),
-            data_dir_rel: None,
-            doctor_core_alignment: false,
-        };
+        let manifest_path = current_link.join("share/owo/components/hw.json");
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 2,
+            "service_id": "hw",
+            "version": "2.0.0",
+            "executable_rel": "bin/owo-hw-broker",
+            "launch": { "bin_rel": "bin/owo-hw-broker" }
+        }))?;
+        let manifest = owo_ctl::manifest::parse_component_manifest_bytes(
+            &raw,
+            &manifest_path,
+            &current_link,
+            None,
+            owo_ctl::manifest::ManifestParseMode::StrictV2,
+        )?;
         let probe = ComponentDoctorCheckSpec {
             id: "hw-broker-bin".to_owned(),
             kind: "path_exists".to_owned(),

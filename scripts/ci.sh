@@ -60,10 +60,11 @@ cargo test -p owo-mux --locked --all-features --doc
 echo "==> Tier 5 OwO Control audit and replay evidence"
 python3 -B scripts/test_companion_inventory.py
 python3 -B scripts/check_companions.py --monorepo
+python3 -B scripts/owo_workspace_spec.py debt
+python3 -B scripts/owo_workspace_spec.py artifact
+python3 -B scripts/owo_workspace_spec.py handoff
 python3 -B scripts/test_cutting_edge.py
 python3 -B scripts/test_updater_install.py
-# Keep the historical exception list frozen even if the inventory changes.
-echo '8430e890e1e2fe42130e764cc997f8f1d61879bf53b825c17d367be7cdacf88d  spec/control-parity/debt-ed089b7.txt' | shasum -a 256 -c -
 cargo test --locked --all-features -p owo-mux --test control_parity -- --show-output
 
 echo "==> [2/8] cargo clippy --workspace --locked --all-targets --all-features -- -D warnings"

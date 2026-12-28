@@ -1,6 +1,6 @@
 # OwO OSRS (`owo-osrs`)
 
-Follow workspace rules in `../AGENTS.md` and the OwO Harness rules.
+Follow workspace rules in `../../AGENTS.md` and the OwO Harness rules.
 
 ## Repository Layout
 

@@ -2349,9 +2349,9 @@ fn multi_root_manifest_discovery_and_declarative_launchagent_bootstrap() -> Test
         .iter()
         .find(|m| m.service_id == "ptyd")
         .ok_or("missing ptyd manifest")?;
-    assert_eq!(ptyd.version, "2.1.0");
+    assert_eq!(ptyd.version.as_deref(), Some("2.1.0"));
     assert_eq!(ptyd.owning_root, prefix);
-    assert_eq!(ptyd.launch_label.as_deref(), Some("dev.owo.ptyd"));
+    assert_eq!(ptyd.launch_label(), Some("dev.owo.ptyd"));
     let mux = manifests
         .iter()
         .find(|m| m.service_id == "mux")

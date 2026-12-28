@@ -451,7 +451,7 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
     let mut declared = BTreeSet::new();
     let mut services = BTreeSet::new();
     let mut local = BTreeSet::new();
-    for entry in inventory.services {
+    for entry in &inventory.services {
         let service = &entry.service;
         assert!(services.insert(service.clone()));
         assert!(
@@ -461,8 +461,8 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
                 && !entry.source.trim().is_empty()
         );
         let mut seen = BTreeSet::new();
-        for name in entry.actions {
-            let (tool, verb) = owo_cli::mcp::mcp_tool_name(service, &name)
+        for name in &entry.actions {
+            let (tool, verb) = owo_cli::mcp::mcp_tool_name(service, name)
                 .ok_or_else(|| format!("invalid route {name}"))?;
             assert!(seen.insert(name.clone()));
             if entry.source == "broker" {
@@ -489,7 +489,7 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
             );
         }
     }
-    for gap in inventory.gaps {
+    for gap in &inventory.gaps {
         assert!(matches!(
             gap.status.as_str(),
             "missing" | "blocked" | "non-action"
@@ -501,28 +501,59 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
         );
         println!("{}", serde_json::to_string(&gap)?);
     }
-    let mut components = BTreeSet::new();
-    for crate_dir in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))? {
-        let file = crate_dir?.path().join("owo-component.json");
-        if file.try_exists()? {
-            let meta: Value = serde_json::from_slice(&fs::read(file)?)?;
-            components.insert(
-                meta["service_id"]
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut crate_components = BTreeSet::new();
+    let mut companion_components = BTreeSet::new();
+    for root_name in ["crates", "apps", "swift"] {
+        let root = workspace.join(root_name);
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&root)? {
+            let file = entry?.path().join("owo-component.json");
+            if file.try_exists()? {
+                let meta: Value = serde_json::from_slice(&fs::read(file)?)?;
+                let service_id = meta["service_id"]
                     .as_str()
                     .ok_or("missing service id")?
-                    .to_owned(),
-            );
+                    .to_owned();
+                if root_name == "crates" {
+                    crate_components.insert(service_id);
+                } else {
+                    companion_components.insert(service_id);
+                }
+            }
         }
     }
     assert_eq!(
-        components, local,
+        crate_components, local,
         "Service registrations differ from the audit"
     );
+    let inventory_services: BTreeSet<String> = inventory
+        .services
+        .iter()
+        .map(|entry| entry.service.clone())
+        .collect();
+    for service in &companion_components {
+        assert!(
+            inventory_services.contains(service),
+            "companion service {service} missing from inventory"
+        );
+    }
     compare_actions(&declared, &compiled)?;
     let debt = include_str!("../../../spec/control-parity/debt-ed089b7.txt")
         .lines()
         .map(String::from)
         .collect::<BTreeSet<_>>();
+    let case_names = CASES
+        .iter()
+        .map(|(route, _)| (*route).to_owned())
+        .collect::<BTreeSet<_>>();
+    assert!(
+        debt.is_disjoint(&case_names),
+        "parity debt overlaps executable CASES: {:?}",
+        debt.intersection(&case_names).collect::<Vec<_>>()
+    );
     for name in compiled.difference(&debt) {
         require_case(name)?;
     }

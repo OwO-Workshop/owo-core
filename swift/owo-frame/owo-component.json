@@ -10,6 +10,7 @@
   "launch": {
     "bundle_name": "OwO Frame.app",
     "executable_rel": "Contents/MacOS/owo-frame",
+    "bin_rel": "Contents/MacOS/owo-frame",
     "label": "dev.owo.frame",
     "args": [
       "--socket",
