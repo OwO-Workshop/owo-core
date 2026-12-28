@@ -120,7 +120,8 @@ pub use hash::{
     sha256_hex,
 };
 pub use hw_display::{
-    compute_hw_asset_blake3, AssetUploadParams, AudioPolicy, DisplayGateState, DrawRequestParams,
+    compute_hw_asset_blake3, AssetUploadParams, AudioPolicy, DisplayClientGate, DisplayGateState,
+    DrawRequestParams,
     HwDisplayClient, HwDisplayIntent, LeaseAcquireParams, LeaseReleaseParams,
     DEFAULT_HW_LEASE_TTL_MS, FALLBACK_LEASE_RENEW_MARGIN_MS, FALLBACK_LEASE_TTL_MS, FALLBACK_TIER,
     HW_LEASE_ERR_BACKOFF_MS, HW_LEASE_INFLIGHT_TIMEOUT_MS, HW_LEASE_RENEW_AFTER_MS,

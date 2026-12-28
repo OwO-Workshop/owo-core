@@ -370,14 +370,18 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             owned_lease_id: None,
             lease_expires_mono_ms: 0,
             failed_external_lease_id: None,
-            hw_client: HwDisplayClient::new(
-                SERVICE_ID,
-                i32::try_from(std::process::id()).unwrap_or(1).max(1),
-                1,
-                FALLBACK_TIER,
-                FALLBACK_LEASE_TTL_MS,
-                AudioPolicy::Allow,
-            ),
+            hw_client: {
+                let mut client = HwDisplayClient::new(
+                    SERVICE_ID,
+                    i32::try_from(std::process::id()).unwrap_or(1).max(1),
+                    1,
+                    FALLBACK_TIER,
+                    FALLBACK_LEASE_TTL_MS,
+                    AudioPolicy::Allow,
+                );
+                client.set_gate_kind(owo_ctl::DisplayClientGate::Active);
+                client
+            },
             wake_handle: wake_pair.handle,
         };
         daemon.publish_state_notify()?;

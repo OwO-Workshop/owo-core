@@ -205,6 +205,16 @@ pub enum HwDisplayIntent {
     Draw(DrawRequestParams),
 }
 
+/// Which `hw.display_active` flag opens the client gate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DisplayClientGate {
+    /// Buddy habitat: prefer `terminal_connected` when the broker published it.
+    #[default]
+    Habitat,
+    /// Stats Tier 0: park on broker `active` / `display_active`.
+    Active,
+}
+
 /// Pure hardware display lease/gate/dedup state machine.
 #[derive(Debug, Clone)]
 pub struct HwDisplayClient {
@@ -214,6 +224,7 @@ pub struct HwDisplayClient {
     default_tier: u8,
     ttl_ms: u64,
     audio_policy: AudioPolicy,
+    gate_kind: DisplayClientGate,
     gate: DisplayGateState,
     lease_id: Option<String>,
     lease_tier: Option<u8>,
@@ -243,6 +254,7 @@ impl HwDisplayClient {
             default_tier,
             ttl_ms,
             audio_policy,
+            gate_kind: DisplayClientGate::Habitat,
             gate: DisplayGateState::default(),
             lease_id: None,
             lease_tier: None,
@@ -252,6 +264,18 @@ impl HwDisplayClient {
             uploaded: BTreeSet::new(),
             pending_upload: None,
             last_draw: None,
+        }
+    }
+
+    /// Selects whether this client parks on habitat USB or broker `active`.
+    pub fn set_gate_kind(&mut self, gate_kind: DisplayClientGate) {
+        self.gate_kind = gate_kind;
+    }
+
+    fn gate_open(&self) -> bool {
+        match self.gate_kind {
+            DisplayClientGate::Habitat => self.gate.habitat_active(),
+            DisplayClientGate::Active => self.gate.active,
         }
     }
 
@@ -292,7 +316,7 @@ impl HwDisplayClient {
         if self.gate.broker_restarted {
             self.clear_lease();
         }
-        if !self.gate.habitat_active() {
+        if !self.gate_open() {
             let release = self.plan_lease_release();
             self.clear_lease();
             self.last_draw = None;
@@ -303,7 +327,7 @@ impl HwDisplayClient {
 
     /// Plans a lease acquire/renew when the display is active.
     pub fn plan_lease_acquire(&mut self, now_ms: u64) -> Option<HwDisplayIntent> {
-        if !self.gate.habitat_active() {
+        if !self.gate_open() {
             return None;
         }
         if now_ms < self.retry_after_ms {
@@ -377,7 +401,7 @@ impl HwDisplayClient {
         height: u16,
         pixels_rgb565: &[u16],
     ) -> Option<(String, Option<HwDisplayIntent>)> {
-        if !self.gate.habitat_active() {
+        if !self.gate_open() {
             return None;
         }
         let digest = compute_hw_asset_blake3(width, height, pixels_rgb565);
@@ -409,7 +433,7 @@ impl HwDisplayClient {
 
     /// Plans a draw, suppressing identical frames on the same lease.
     pub fn plan_draw(&mut self, commands: Vec<DrawCmd>) -> Option<HwDisplayIntent> {
-        if !self.gate.habitat_active() {
+        if !self.gate_open() {
             return None;
         }
         let lease_id = self.lease_id.clone()?;
@@ -471,8 +495,8 @@ mod tests {
     }
 
     #[test]
-    fn display_gate_splits_stats_active_from_buddy_habitat_and_detects_restart(
-    ) -> Result<(), &'static str> {
+    fn display_gate_splits_stats_active_from_buddy_habitat_and_detects_restart()
+    -> Result<(), &'static str> {
         let disconnected = object(json!({
             "active": true,
             "terminal_connected": false,
@@ -525,9 +549,11 @@ mod tests {
         assert!(client.apply_display_payload(&inactive).is_none());
         assert!(client.plan_lease_acquire(0).is_none());
         assert!(client.plan_asset_upload(1, 1, &[0]).is_none());
-        assert!(client
-            .plan_draw(vec![DrawCmd::Clear { color_rgb565: 0 }])
-            .is_none());
+        assert!(
+            client
+                .plan_draw(vec![DrawCmd::Clear { color_rgb565: 0 }])
+                .is_none()
+        );
         Ok(())
     }
 
@@ -628,6 +654,38 @@ mod tests {
             return Err("expected acquire");
         };
         assert_eq!(switched.tier, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stats_active_gate_ignores_usb_disconnect() -> Result<(), &'static str> {
+        let mut stats = HwDisplayClient::new(
+            "stats",
+            9,
+            1,
+            FALLBACK_TIER,
+            FALLBACK_LEASE_TTL_MS,
+            AudioPolicy::Allow,
+        );
+        stats.set_gate_kind(DisplayClientGate::Active);
+        let disconnected = object(json!({
+            "active": true,
+            "terminal_connected": false,
+            "active_tier": 0
+        }))?;
+        stats.apply_display_payload(&disconnected);
+        assert!(stats.plan_lease_acquire(0).is_some());
+
+        let mut buddy = HwDisplayClient::new(
+            "buddy",
+            42,
+            7,
+            1,
+            DEFAULT_HW_LEASE_TTL_MS,
+            AudioPolicy::Allow,
+        );
+        buddy.apply_display_payload(&disconnected);
+        assert!(buddy.plan_lease_acquire(0).is_none());
         Ok(())
     }
 }
