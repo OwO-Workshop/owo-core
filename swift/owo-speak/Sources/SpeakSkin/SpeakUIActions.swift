@@ -33,8 +33,6 @@ public struct SpeakUIActions: Sendable {
         }
     }
 
-    public var isListening: Bool { dispatcher.controller.currentState.isListening }
-    public var hasMeeting: Bool { dispatcher.controller.currentMeeting != nil }
     var vaultDirectory: URL { dispatcher.controller.vault.rootDirectory }
 
     /// Choose once, before sending. A disconnect or timeout may follow an owner commit.

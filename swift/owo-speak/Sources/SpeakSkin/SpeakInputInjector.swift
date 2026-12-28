@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import OwoSpeakCore
 
@@ -22,9 +23,11 @@ public struct SpeakInjectReport: Sendable, Equatable, Codable {
 /// Strictly in-process input & WAV fixture injector for `speak.inject` (`OwO-Workshop/owo-core#2`).
 ///
 /// Routes keyboard chords, pointer clicks/drags/drops (via `SpeakSkinLayout.hitTest`), WAV audio fixtures,
-/// hardware keys, and deterministic clock steps (`advance_ms`) directly through `SpeakController`
-/// with zero OS-global `CGEvent` synthesis and zero Accessibility TCC escalation.
+/// hardware keys, and deterministic clock steps (`advance_ms`) directly through `SpeakInteractionCoordinator`
+/// so `speak.inject` executes the exact same `LiveHotkeyStateMachine` transitions and explicit UI intents
+/// as live hotkeys and AppKit controls, with zero OS-global `CGEvent` synthesis and zero Accessibility TCC escalation.
 public final class SpeakInputInjector: @unchecked Sendable {
+    public let coordinator: SpeakInteractionCoordinator
     private let controller: SpeakController
     private let skinRegistry: SpeakSkinRegistry
     private let fixtureAudio: FixtureAudioCaptureSource?
@@ -32,17 +35,39 @@ public final class SpeakInputInjector: @unchecked Sendable {
     private let layout: SpeakSkinLayout
 
     public init(
+        coordinator: SpeakInteractionCoordinator,
+        skinRegistry: SpeakSkinRegistry,
+        fixtureAudio: FixtureAudioCaptureSource? = nil,
+        manualClock: ManualSpeakClock? = nil,
+        layout: SpeakSkinLayout = SpeakSkinLayout()
+    ) {
+        self.coordinator = coordinator
+        self.controller = coordinator.controller
+        self.skinRegistry = skinRegistry
+        self.fixtureAudio = fixtureAudio
+        self.manualClock = manualClock
+        self.layout = layout
+    }
+
+    public convenience init(
         controller: SpeakController,
         skinRegistry: SpeakSkinRegistry,
         fixtureAudio: FixtureAudioCaptureSource? = nil,
         manualClock: ManualSpeakClock? = nil,
         layout: SpeakSkinLayout = SpeakSkinLayout()
     ) {
-        self.controller = controller
-        self.skinRegistry = skinRegistry
-        self.fixtureAudio = fixtureAudio
-        self.manualClock = manualClock
-        self.layout = layout
+        // Use a no-op scheduler under `ManualSpeakClock` so deterministic tests never spawn live GCD timers.
+        let scheduler: any SpeakTimerScheduler = (manualClock != nil || controller.clock is ManualSpeakClock)
+            ? NoopSpeakTimerScheduler()
+            : DispatchSpeakTimerScheduler()
+        let coordinator = SpeakInteractionCoordinator(controller: controller, timerScheduler: scheduler)
+        self.init(
+            coordinator: coordinator,
+            skinRegistry: skinRegistry,
+            fixtureAudio: fixtureAudio,
+            manualClock: manualClock,
+            layout: layout
+        )
     }
 
     public func inject(
@@ -54,59 +79,69 @@ public final class SpeakInputInjector: @unchecked Sendable {
         var dispatched: [String] = []
         var lastRecordID: String?
 
+        @discardableResult
+        func run(_ interactionEvent: SpeakInteractionEvent, label: String? = nil) throws -> SpeakInteractionSyncResult {
+            let res = try coordinator.handleInjectEvent(
+                interactionEvent,
+                context: context,
+                preflightAudio: preflightAudio
+            )
+            if let recID = res.lastRecordID { lastRecordID = recID }
+            if let label {
+                dispatched.append(Self.traceLabel(prefix: label, result: res, state: controller.currentState))
+            }
+            return res
+        }
+
         for event in batch.events {
             switch event {
-            case .keyDown(let key, _):
+            case .keyDown(let key, let modifiers):
                 let lower = key.lowercased()
-                if lower == "fn" || lower == "talk" {
-                    try preflightAudio?()
-                    _ = try controller.startDictation(activeTarget: "inject:key_down", context: context)
-                    dispatched.append("key_down:\(lower)->listening")
-                } else {
-                    dispatched.append("key_down:\(lower)")
-                }
+                try run(Self.keyDownInteractionEvent(lowerKey: lower, modifiers: modifiers), label: "key_down:\(lower)")
 
-            case .keyUp(let key, _):
+            case .keyUp(let key, let modifiers):
                 let lower = key.lowercased()
-                if (lower == "fn" || lower == "talk"), controller.currentState.isListening {
-                    let rec = try controller.stopDictation()
-                    lastRecordID = rec.id
-                    dispatched.append("key_up:\(lower)->done:\(rec.id)")
+                if Self.isFnKey(lower) {
+                    let mods = Self.modifierFlags(from: modifiers).subtracting(.function)
+                    try run(
+                        .hotkeyFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: mods),
+                        label: "key_up:\(lower)"
+                    )
                 } else {
                     dispatched.append("key_up:\(lower)")
                 }
 
             case .keyTap(let key, let modifiers, let count):
                 let lower = key.lowercased()
-                let lowerModifiers = modifiers.map { $0.lowercased() }
-                let hasCmd = lowerModifiers.contains { $0 == "cmd" || $0 == "meta" || $0 == "command" }
-                let hasShift = lowerModifiers.contains("shift")
                 for _ in 0..<count {
-                    if lower == "escape" || lower == "esc" {
-                        controller.cancelDictation()
-                        dispatched.append("key_tap:escape->idle")
-                    } else if (hasCmd && hasShift && lower == "d") || lower == "fn" {
-                        if controller.currentState.isListening {
-                            let rec = try controller.stopDictation()
-                            lastRecordID = rec.id
-                            dispatched.append("key_tap:\(lower)->done:\(rec.id)")
-                        } else {
-                            try preflightAudio?()
-                            _ = try controller.startDictation(activeTarget: "inject:key_tap", context: context)
-                            dispatched.append("key_tap:\(lower)->listening")
-                        }
+                    if Self.isFnKey(lower) {
+                        let baseMods = Self.modifierFlags(from: modifiers)
+                        let downRes = try run(.hotkeyFlagsChanged(
+                            keyCode: LiveHotkeyStateMachine.fnKeyCode,
+                            modifiers: baseMods.union(.function)
+                        ))
+                        let upRes = try run(.hotkeyFlagsChanged(
+                            keyCode: LiveHotkeyStateMachine.fnKeyCode,
+                            modifiers: baseMods.subtracting(.function)
+                        ))
+                        let effectiveRes = upRes.command != nil ? upRes : downRes
+                        dispatched.append(Self.traceLabel(prefix: "key_tap:\(lower)", result: effectiveRes, state: controller.currentState))
                     } else {
-                        dispatched.append("key_tap:\(lower)")
+                        try run(Self.keyDownInteractionEvent(lowerKey: lower, modifiers: modifiers), label: "key_tap:\(lower)")
                     }
                 }
 
-            case .keyHold(let key, _, let durationMs):
+            case .keyHold(let key, let modifiers, let durationMs):
+                // Validate manual clock BEFORE mutating session state so rejected calls leave zero side effects.
+                guard manualClock != nil else {
+                    throw OwoCtlError.invalidParams("key_hold requires an injectable ManualSpeakClock")
+                }
                 let lower = key.lowercased()
-                if lower == "fn" || lower == "talk" {
-                    try preflightAudio?()
-                    _ = try controller.startDictation(activeTarget: "inject:key_hold", context: context)
+                if Self.isFnKey(lower) {
+                    let mods = Self.modifierFlags(from: modifiers).union(.function)
+                    let res = try run(.hotkeyFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: mods))
                     try advanceManualClock(byMs: durationMs, context: context)
-                    dispatched.append("key_hold:\(lower):\(durationMs)ms->listening")
+                    dispatched.append(Self.traceLabel(prefix: "key_hold:\(lower):\(durationMs)ms", result: res, state: controller.currentState))
                 } else {
                     try advanceManualClock(byMs: durationMs, context: context)
                     dispatched.append("key_hold:\(lower):\(durationMs)ms")
@@ -115,6 +150,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
             case .text(let value):
                 if controller.currentState.isListening {
                     let rec = try controller.stopDictation(overrideText: value)
+                    coordinator.syncFromController()
                     lastRecordID = rec.id
                     dispatched.append("text->done:\(rec.id)")
                 } else {
@@ -125,25 +161,14 @@ public final class SpeakInputInjector: @unchecked Sendable {
                 let pt = try resolvePoint(x: x, y: y, targetId: targetId)
                 let isPrimary = (button == nil || button == "left")
                 for _ in 0..<count {
-                    if let hit = layout.hitTest(x: pt.0, y: pt.1), isPrimary {
-                        if hit.id == "cancel_button" {
-                            controller.cancelDictation()
-                            dispatched.append("pointer_click:cancel_button->idle")
-                        } else if hit.id == "status_badge" {
-                            if controller.currentState.isListening {
-                                let rec = try controller.stopDictation()
-                                lastRecordID = rec.id
-                                dispatched.append("pointer_click:status_badge->done:\(rec.id)")
-                            } else {
-                                try preflightAudio?()
-                                _ = try controller.startDictation(activeTarget: "inject:status_badge", context: context)
-                                dispatched.append("pointer_click:status_badge->listening")
-                            }
-                        } else {
-                            dispatched.append("pointer_click:\(hit.id)")
-                        }
-                    } else {
+                    guard let hit = layout.hitTest(x: pt.0, y: pt.1), isPrimary else {
                         dispatched.append("pointer_click:miss")
+                        continue
+                    }
+                    if let uiEvent = uiEventForHitTarget(hit.id) {
+                        try run(uiEvent, label: "pointer_click:\(hit.id)")
+                    } else {
+                        dispatched.append("pointer_click:\(hit.id)")
                     }
                 }
 
@@ -165,8 +190,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
                 let hitID = layout.hitTest(x: pt.0, y: pt.1)?.id ?? "miss"
                 try advanceManualClock(byMs: durationMs, context: context)
                 if hitID == "cancel_button" {
-                    controller.cancelDictation()
-                    dispatched.append("pointer_hold:cancel_button:\(durationMs)ms->idle")
+                    try run(.uiCancel, label: "pointer_hold:cancel_button:\(durationMs)ms")
                 } else {
                     dispatched.append("pointer_hold:\(hitID):\(durationMs)ms")
                 }
@@ -178,26 +202,23 @@ public final class SpeakInputInjector: @unchecked Sendable {
             case .dropFiles(let x, let y, let paths, let targetId):
                 let pt = try resolvePoint(x: x, y: y, targetId: targetId)
                 let hitID = layout.hitTest(x: pt.0, y: pt.1)?.id ?? "miss"
-                // Dropping a WAV file onto the pill feeds it into the fixture pipeline.
                 for path in paths where path.lowercased().hasSuffix(".wav") {
-                    try feedAudioFixture(path: path, context: context)
+                    try feedAudioFixture(path: path, context: context, preflightAudio: preflightAudio)
                 }
                 dispatched.append("drop_files:\(hitID):\(paths.count)")
 
             case .audioFixture(let path):
-                let sampleCount = try feedAudioFixture(path: path, context: context)
+                let sampleCount = try feedAudioFixture(path: path, context: context, preflightAudio: preflightAudio)
                 dispatched.append("audio_fixture:\(sampleCount)samples")
 
             case .hardwareKey(let keyId, let pressed):
                 if keyId == "k1" || keyId == "talk" {
                     if pressed {
-                        try preflightAudio?()
-                        _ = try controller.startDictation(activeTarget: "hw:\(keyId)", context: context)
-                        dispatched.append("hardware_key:\(keyId):down->listening")
-                    } else if controller.currentState.isListening {
-                        let rec = try controller.stopDictation()
-                        lastRecordID = rec.id
-                        dispatched.append("hardware_key:\(keyId):up->done:\(rec.id)")
+                        try run(.uiStartDictation(target: "hw:\(keyId)"), label: "hardware_key:\(keyId):down")
+                    } else if controller.currentState.isListening && controller.currentMeeting == nil {
+                        try run(.uiStopDictation, label: "hardware_key:\(keyId):up")
+                    } else {
+                        dispatched.append("hardware_key:\(keyId):up")
                     }
                 } else {
                     dispatched.append("hardware_key:\(keyId):\(pressed ? "down" : "up")")
@@ -219,6 +240,80 @@ public final class SpeakInputInjector: @unchecked Sendable {
         )
     }
 
+    private func uiEventForHitTarget(_ hitID: String) -> SpeakInteractionEvent? {
+        switch hitID {
+        case "cancel_button":
+            return .uiCancel
+        case "status_badge":
+            if controller.currentMeeting != nil {
+                return .uiStopMeeting
+            }
+            if controller.currentState.isListening {
+                return .uiStopDictation
+            }
+            if case .transcribing = controller.currentState {
+                return nil
+            }
+            return .uiStartDictation(target: "inject:status_badge")
+        default:
+            return nil
+        }
+    }
+
+    private static func isFnKey(_ lowerKey: String) -> Bool {
+        lowerKey == "fn" || lowerKey == "talk"
+    }
+
+    private static func keyDownInteractionEvent(lowerKey: String, modifiers: [String]) -> SpeakInteractionEvent {
+        let baseMods = modifierFlags(from: modifiers)
+        if isFnKey(lowerKey) {
+            return .hotkeyFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: baseMods.union(.function))
+        }
+        return .hotkeyKeyDown(keyCode: keyCode(for: lowerKey), modifiers: baseMods, isRepeat: false)
+    }
+
+    private static func modifierFlags(from names: [String]) -> NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        for raw in names {
+            switch raw.lowercased() {
+            case "cmd", "meta", "command":
+                flags.insert(.command)
+            case "shift":
+                flags.insert(.shift)
+            case "opt", "alt", "option":
+                flags.insert(.option)
+            case "ctrl", "control":
+                flags.insert(.control)
+            case "fn", "function":
+                flags.insert(.function)
+            default:
+                break
+            }
+        }
+        return flags
+    }
+
+    private static func keyCode(for lowerKey: String) -> UInt16 {
+        switch lowerKey {
+        case "escape", "esc":
+            return LiveHotkeyStateMachine.escKeyCode
+        case "d":
+            return LiveHotkeyStateMachine.dictationKeyCode
+        default:
+            return UInt16.max
+        }
+    }
+
+    private static func traceLabel(prefix: String, result: SpeakInteractionSyncResult, state: SpeakState) -> String {
+        if let recID = result.lastRecordID {
+            return "\(prefix)->done:\(recID)"
+        }
+        if result.command != nil {
+            return "\(prefix)->\(state.kindName)"
+        }
+        return prefix
+    }
+
     private func resolvePoint(x: Double, y: Double, targetId: String?) throws -> (Double, Double) {
         if let targetId {
             guard let rect = layout.rect(forTargetID: targetId) else {
@@ -234,17 +329,25 @@ public final class SpeakInputInjector: @unchecked Sendable {
             throw OwoCtlError.invalidParams("advance_ms requires an injectable ManualSpeakClock")
         }
         manualClock.advance(byMs: delta)
-        try controller.tick(context: context)
+        try coordinator.handleClockAdvanced(context: context)
     }
 
     @discardableResult
-    private func feedAudioFixture(path: String, context: CallContext?) throws -> Int {
+    private func feedAudioFixture(
+        path: String,
+        context: CallContext?,
+        preflightAudio: (@Sendable () throws -> Void)?
+    ) throws -> Int {
         guard let fixtureAudio else {
             throw OwoCtlError.invalidParams("audio_fixture requires an injectable FixtureAudioCaptureSource")
         }
         let frame = try WavFixtureLoader.load(fromPath: path)
         if !controller.currentState.isListening {
-            _ = try controller.startDictation(activeTarget: "inject:audio_fixture", context: context)
+            _ = try coordinator.handleInjectEvent(
+                .uiStartDictation(target: "inject:audio_fixture"),
+                context: context,
+                preflightAudio: preflightAudio
+            )
         }
         fixtureAudio.feed(frame: frame)
         return frame.samples.count

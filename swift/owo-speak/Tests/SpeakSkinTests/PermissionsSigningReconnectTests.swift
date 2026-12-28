@@ -131,11 +131,9 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             fallbackTeardown: { box.fallbackTornDown += 1 }
         )
 
-        let clock = ManualSpeakClock(initialMs: 1_000)
         var warnings: [String] = []
         let usedTapInitially = monitor.start(
-            clock: clock,
-            onAction: { _ in },
+            onEvent: { _ in false },
             onFallbackWarning: { warnings.append($0) }
         )
         XCTAssertFalse(usedTapInitially)
@@ -206,38 +204,36 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
     @MainActor
     func testErrorAutoResetsAfter5SecondsCancelsOnNextActionAndRendersHumanReadableLabels() throws {
-        var scheduled: [(delay: TimeInterval, fire: @MainActor () -> Void, cancelled: Bool)] = []
-        let scheduler = DoneAutoResetScheduler(delaySeconds: 1.8, errorDelaySeconds: 5.0) { delay, action in
-            let idx = scheduled.count
-            scheduled.append((delay: delay, fire: action, cancelled: false))
-            return {
-                scheduled[idx].cancelled = true
-            }
-        }
+        let timerClock = ManualSpeakClock(initialMs: 1_000)
+        let fakeScheduler = FakeSpeakTimerScheduler()
+        let resetCounter = LockedCounter()
+        let timers = SpeakLifecycleTimerController(
+            clock: timerClock,
+            scheduler: fakeScheduler,
+            doneResetDelayMs: 1_800,
+            errorResetDelayMs: 5_000,
+            onListeningTick: {},
+            onResetTerminalState: { resetCounter.increment() }
+        )
 
-        var resets = 0
-        scheduler.handleStateChange(.error(code: .audioCaptureFailed, plainMessage: "Mic unavailable")) {
-            resets += 1
-        }
-        XCTAssertTrue(scheduler.hasPendingReset)
-        XCTAssertEqual(scheduled.count, 1)
-        XCTAssertEqual(scheduled[0].delay, 5.0, accuracy: 0.001)
+        timers.syncState(.error(code: .audioCaptureFailed, plainMessage: "Mic unavailable"))
+        XCTAssertTrue(timers.hasPendingTerminalReset)
+        XCTAssertEqual(fakeScheduler.oneShotEntries.count, 1)
+        XCTAssertEqual(fakeScheduler.oneShotEntries[0].intervalMs, 5_000)
 
-        // Firing the 5s timer triggers reset.
-        scheduled[0].fire()
-        XCTAssertEqual(resets, 1)
-        XCTAssertFalse(scheduler.hasPendingReset)
+        // Firing the 5s timer triggers reset once clock reaches 5s.
+        timerClock.advance(byMs: 5_000)
+        fakeScheduler.oneShotEntries[0].fire()
+        XCTAssertEqual(resetCounter.value, 1)
+        XCTAssertFalse(timers.hasPendingTerminalReset)
 
         // Next action (.listening) cancels a pending .error auto-reset timer.
-        scheduler.handleStateChange(.error(code: .permissionDenied, plainMessage: "Permission needed")) {
-            resets += 1
-        }
-        XCTAssertEqual(scheduled.count, 2)
-        scheduler.handleStateChange(.listening(rmsBands: [0.2], elapsedMs: 0, activeTarget: "test")) {
-            resets += 1
-        }
-        XCTAssertTrue(scheduled[1].cancelled)
-        XCTAssertFalse(scheduler.hasPendingReset)
+        timers.syncState(.error(code: .permissionDenied, plainMessage: "Permission needed"))
+        XCTAssertEqual(fakeScheduler.oneShotEntries.count, 2)
+        timers.syncState(.listening(rmsBands: [0.2], elapsedMs: 0, activeTarget: "test"))
+        XCTAssertTrue(fakeScheduler.oneShotEntries[1].isCancelled)
+        XCTAssertFalse(timers.hasPendingTerminalReset)
+        timers.stop()
 
         // Pill skins render human-readable error strings (never raw snake_case error codes).
         let layout = SpeakSkinLayout()
@@ -1674,16 +1670,71 @@ final class PermissionsSigningReconnectTests: XCTestCase {
     }
 
     func testColdLaunchNeverOpensSettingsUnprompted() throws {
-        let mainPath = repoRootURL().appendingPathComponent("Sources/OwoSpeakApp/main.swift")
-        let mainSource = try String(contentsOf: mainPath, encoding: .utf8)
-        XCTAssertFalse(
-            mainSource.contains("studioHost.open(tab: .settings, activateApp: false)"),
-            "Cold launch must not pop open Studio Settings unprompted (progressive disclosure)"
+        let tmpDir = try makeTempDir("owo-cold-launch-progressive")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let vault = try SpeakVault(rootDirectory: tmpDir.appendingPathComponent("vault"), encrypt: false, keyStore: InMemoryKeyStore())
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: StandaloneHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock
         )
-        XCTAssertFalse(
-            mainSource.contains("permissionGuard?.ensureCameraAccessForOverlay(isExternalSubscriber: false)"),
-            "owod speak.camera_overlay_set must not trigger interactive camera prompt or Settings launch"
+        let backend = MockPermissionBackend(
+            microphone: .notDetermined,
+            speech: .notDetermined,
+            accessibility: .denied,
+            camera: .notDetermined
         )
+        let settingsOpened = LockedCounter()
+        let coordinator = SpeakInteractionCoordinator(
+            controller: controller,
+            timerScheduler: FakeSpeakTimerScheduler()
+        )
+        let guardEngine = SpeakActionPermissionGuard(
+            backend: backend,
+            clock: clock,
+            onOpenSettingsTab: { settingsOpened.increment() },
+            onExecuteAction: { coordinator.executePendingUserAction($0) }
+        )
+        coordinator.permissionGuard = guardEngine
+        coordinator.syncFromController()
+
+        let registry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: SpeakInputInjector(coordinator: coordinator, skinRegistry: registry)
+        )
+        dispatcher.permissionGuard = guardEngine
+
+        // 1. Cold coordinator + dispatcher initialization with undetermined/denied permissions never opens Settings or prompts.
+        XCTAssertEqual(settingsOpened.value, 0)
+        XCTAssertEqual(backend.micPromptCount, 0)
+        XCTAssertEqual(backend.speechPromptCount, 0)
+        XCTAssertEqual(backend.cameraPromptCount, 0)
+        XCTAssertTrue(backend.openedSettingsURLs.isEmpty)
+
+        // 2. Non-interactive owod speak.camera_overlay_set(enabled: true) fails closed without prompting or opening Settings.
+        let camReply = dispatcher.handleEnvelope(.req(
+            id: 1,
+            method: "service.call",
+            params: [
+                "service_id": .string("speak"),
+                "action": .string("camera_overlay_set"),
+                "arguments": .object(["enabled": .bool(true)]),
+            ]
+        ))
+        guard case .resErr(1, let err) = camReply else {
+            return XCTFail("expected forbidden error for camera_overlay_set, got \(String(describing: camReply))")
+        }
+        XCTAssertEqual(err.code, .forbidden)
+        XCTAssertEqual(settingsOpened.value, 0)
+        XCTAssertEqual(backend.cameraPromptCount, 0)
+        XCTAssertTrue(backend.openedSettingsURLs.isEmpty)
+        coordinator.stop()
     }
 
     func testAuthPermReportSchemaDeduplicationFailSoftAndTier5MockOwodParity() throws {

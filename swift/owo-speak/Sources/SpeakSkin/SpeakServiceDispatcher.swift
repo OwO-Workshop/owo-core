@@ -1258,6 +1258,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
     public let initialConfig: SpeakRuntimeConfig
     public let rmsShmSlot: RmsShmSlot
     public let controller: SpeakController
+    public let coordinator: SpeakInteractionCoordinator
     public let skinRegistry: SpeakSkinRegistry
     public let dispatcher: SpeakServiceDispatcher
 
@@ -1271,6 +1272,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
         initialConfig: SpeakRuntimeConfig,
         rmsShmSlot: RmsShmSlot,
         controller: SpeakController,
+        coordinator: SpeakInteractionCoordinator,
         skinRegistry: SpeakSkinRegistry,
         dispatcher: SpeakServiceDispatcher
     ) {
@@ -1283,6 +1285,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
         self.initialConfig = initialConfig
         self.rmsShmSlot = rmsShmSlot
         self.controller = controller
+        self.coordinator = coordinator
         self.skinRegistry = skinRegistry
         self.dispatcher = dispatcher
     }
@@ -1353,6 +1356,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
     }
 
     public func close() {
+        coordinator.stop()
         detachSessions()
     }
 }
@@ -1592,8 +1596,9 @@ public enum SpeakDaemonBootstrap {
             _ = skinRegistry.setConfigNativeMinimalOnly(runtimeConfig.nativeMinimalOnly)
             controller.setActiveSkinID(skinRegistry.currentSkin.id.rawValue)
 
+            let coordinator = SpeakInteractionCoordinator(controller: controller)
             let injector = SpeakInputInjector(
-                controller: controller,
+                coordinator: coordinator,
                 skinRegistry: skinRegistry,
                 fixtureAudio: fixtureAudio
             )
@@ -1645,6 +1650,9 @@ public enum SpeakDaemonBootstrap {
                 initialConfig: runtimeConfig
             )
             dispatcher.inboundPublishQueue = inboundPublishQueue
+            coordinator.setConfigProvider { [weak dispatcher] in
+                dispatcher?.latestConfig ?? .defaultConfig
+            }
 
             return SpeakDaemonStack(
                 sessionBridge: sessionBridge,
@@ -1656,6 +1664,7 @@ public enum SpeakDaemonBootstrap {
                 initialConfig: runtimeConfig,
                 rmsShmSlot: rmsSlot,
                 controller: controller,
+                coordinator: coordinator,
                 skinRegistry: skinRegistry,
                 dispatcher: dispatcher
             )

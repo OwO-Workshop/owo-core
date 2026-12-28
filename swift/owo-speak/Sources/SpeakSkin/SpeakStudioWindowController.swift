@@ -95,6 +95,7 @@ public final class SpeakStudioViewModel {
     private let cameraExtensionStatusProvider: @MainActor () -> CameraExtensionStatus
     private let copyToClipboard: @MainActor (String) -> Bool
     private let onVaultMutated: @MainActor () -> Void
+    private let onUIEvent: (@MainActor (SpeakInteractionEvent) -> Void)?
     private let onToggleDictationAction: @MainActor () -> Void
     private let onToggleMeetingAction: @MainActor () -> Void
     private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig
@@ -114,6 +115,7 @@ public final class SpeakStudioViewModel {
         cameraExtensionStatusProvider: @escaping @MainActor () -> CameraExtensionStatus = { CameraExtensionActivationGuard.evaluateCurrentBundle() },
         copyToClipboard: @escaping @MainActor (String) -> Bool = SpeakStudioViewModel.defaultCopyToClipboard,
         onVaultMutated: @escaping @MainActor () -> Void = {},
+        onUIEvent: (@MainActor (SpeakInteractionEvent) -> Void)? = nil,
         onToggleDictation: @escaping @MainActor () -> Void = {},
         onToggleMeeting: @escaping @MainActor () -> Void = {},
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig,
@@ -131,6 +133,7 @@ public final class SpeakStudioViewModel {
         self.cameraExtensionStatus = cameraExtensionStatusProvider()
         self.copyToClipboard = copyToClipboard
         self.onVaultMutated = onVaultMutated
+        self.onUIEvent = onUIEvent
         self.onToggleDictationAction = onToggleDictation
         self.onToggleMeetingAction = onToggleMeeting
         self.onUpdateSettingAction = onUpdateSetting
@@ -160,11 +163,13 @@ public final class SpeakStudioViewModel {
     }
 
     public var canToggleDictation: Bool {
-        !isRecordingMeeting
+        if case .transcribing = speakState { return false }
+        return !isRecordingMeeting
     }
 
     public var canToggleMeeting: Bool {
-        !isDictating
+        if case .transcribing = speakState { return false }
+        return !isDictating
     }
 
     /// Canonical `BiomePack` slugs selectable in Studio Settings (restricted to the 4 clean minimal packs when `NATIVE_MINIMAL_ONLY` is enforced).
@@ -415,11 +420,19 @@ public final class SpeakStudioViewModel {
 
     public func toggleDictation() {
         guard canToggleDictation else { return }
+        if let onUIEvent {
+            onUIEvent(isDictating ? .uiStopDictation : .uiStartDictation(target: "studio:dock_dictation"))
+            return
+        }
         onToggleDictationAction()
     }
 
     public func toggleMeeting() {
         guard canToggleMeeting else { return }
+        if let onUIEvent {
+            onUIEvent(isRecordingMeeting ? .uiStopMeeting : .uiStartMeeting(title: "Local Meeting"))
+            return
+        }
         onToggleMeetingAction()
     }
 

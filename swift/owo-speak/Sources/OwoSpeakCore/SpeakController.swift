@@ -33,7 +33,21 @@ public final class SpeakController: @unchecked Sendable {
     private var _onStateChange: (@Sendable (SpeakState) -> Void)?
     private var _onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)?
 
+    /// Atomic, monotonically ordered lifecycle snapshot for race-free external synchronization.
+    public struct LifecycleSnapshot: Sendable, Equatable {
+        public let state: SpeakState
+        public let isMeetingActive: Bool
+        public let sequence: UInt64
+
+        public init(state: SpeakState, isMeetingActive: Bool, sequence: UInt64) {
+            self.state = state
+            self.isMeetingActive = isMeetingActive
+            self.sequence = sequence
+        }
+    }
+
     private var state: SpeakState = .idle
+    private var stateSequence: UInt64 = 0
     private var listeningStartedAtMs: UInt64?
     private var listeningTarget: String?
     private var listeningLanguage: String = "en"
@@ -139,6 +153,12 @@ public final class SpeakController: @unchecked Sendable {
 
     public var currentMeeting: MeetingSession? {
         stateLock.withLock { activeMeeting }
+    }
+
+    public var currentLifecycleSnapshot: LifecycleSnapshot {
+        stateLock.withLock {
+            LifecycleSnapshot(state: state, isMeetingActive: activeMeeting != nil, sequence: stateSequence)
+        }
     }
 
     public var isCameraOverlayEnabled: Bool {
@@ -374,6 +394,7 @@ public final class SpeakController: @unchecked Sendable {
                     "properties": .object([
                         "title": .object(["type": .string("string")]),
                         "language": .object(["type": .string("string")]),
+                        "promote_from_dictation": .object(["type": .string("boolean")]),
                     ]),
                 ],
                 outputSchema: [:],
@@ -822,6 +843,7 @@ public final class SpeakController: @unchecked Sendable {
             let elapsed = now >= start ? (now - start) : 0
             let next = SpeakState.listening(rmsBands: bands, elapsedMs: elapsed, activeTarget: target)
             state = next
+            stateSequence &+= 1
             return (next, _onStateChange)
         }
         if let updated {
@@ -836,6 +858,7 @@ public final class SpeakController: @unchecked Sendable {
     public func startMeeting(
         title: String = "Local Meeting",
         language: String = "en",
+        promoteFromDictation: Bool = false,
         context: CallContext? = nil
     ) throws -> MeetingSession {
         lifecycleLock.lock()
@@ -851,6 +874,7 @@ public final class SpeakController: @unchecked Sendable {
             activeTarget: "meeting:\(title)",
             language: language,
             meeting: session,
+            promoteFromDictation: promoteFromDictation,
             context: context
         )
         return session
@@ -977,9 +1001,19 @@ public final class SpeakController: @unchecked Sendable {
             if deleted { republishCurrentState() }
             return ["deleted": .bool(deleted), "id": .string(id)]
         case "speak.meeting_start", "meeting.start":
+            let promoteFromDictation: Bool
+            if let rawPromote = arguments["promote_from_dictation"], rawPromote != .null {
+                guard let parsed = rawPromote.boolValue else {
+                    throw OwoCtlError.invalidParams("meeting.start 'promote_from_dictation' must be a boolean")
+                }
+                promoteFromDictation = parsed
+            } else {
+                promoteFromDictation = false
+            }
             let session = try startMeeting(
                 title: arguments["title"]?.stringValue ?? "Local Meeting",
                 language: arguments["language"]?.stringValue ?? "en",
+                promoteFromDictation: promoteFromDictation,
                 context: context
             )
             return try JSONValue.fromEncodable(session)
@@ -1094,8 +1128,36 @@ public final class SpeakController: @unchecked Sendable {
         activeTarget: String?,
         language: String,
         meeting: MeetingSession?,
+        promoteFromDictation: Bool = false,
         context: CallContext?
     ) throws -> ActiveOverlayLease {
+        // Commit-time active-session guard: never silently cancel an active streaming session or overwrite an active meeting.
+        let (existingState, existingMeeting) = stateLock.withLock { (state, activeMeeting) }
+        if existingState.isListening {
+            if let meeting, promoteFromDictation, existingMeeting == nil {
+                // Explicit triple-Fn speculative-dictation -> meeting promotion: keep audio capture and hard-mute continuous.
+                guard let activeLease = hardMute.snapshot.activeLease else {
+                    throw HardMuteError.leaseAcquisitionFailed("no active overlay lease during dictation promotion")
+                }
+                let promotedState: SpeakState = stateLock.withLock {
+                    activeMeeting = meeting
+                    listeningTarget = activeTarget
+                    listeningLanguage = language
+                    if case .listening(let bands, let elapsedMs, _) = state {
+                        return .listening(rmsBands: bands, elapsedMs: elapsedMs, activeTarget: activeTarget)
+                    }
+                    return .listening(rmsBands: [Float](repeating: 0.0, count: 8), elapsedMs: 0, activeTarget: activeTarget)
+                }
+                transition(to: promotedState)
+                maybeDrawActiveOverlay(state: promotedState, force: true)
+                return activeLease
+            }
+            if existingMeeting != nil {
+                throw OwoCtlError.invalidParams("a meeting session is already active; stop or cancel it before starting a new session")
+            }
+            throw OwoCtlError.invalidParams("a dictation session is already active; stop or cancel it before starting a new session")
+        }
+
         let startMs = clock.nowMs()
         let preStartRate = audioSource.lastCapturedSampleRateHz
         let streamingSession = StreamingASRSession(
@@ -1104,12 +1166,9 @@ public final class SpeakController: @unchecked Sendable {
             chunkerConfig: streamingChunkerConfig,
             initialSampleRateHz: preStartRate >= 8_000 ? preStartRate : 16_000
         )
-        let previousSession: StreamingASRSession? = stateLock.withLock {
-            let prev = activeStreamingSession
+        stateLock.withLock {
             activeStreamingSession = streamingSession
-            return prev
         }
-        previousSession?.cancel()
 
         // Overlap audio capture startup on `startupQueue` with Tier 3 OLED overlay lease + hard-mute
         // acquisition on the caller thread so `InboundPublishQueue.executeSync` stays on `serveThread`
@@ -1399,6 +1458,7 @@ public final class SpeakController: @unchecked Sendable {
                 activeTarget: target
             )
             state = next
+            stateSequence &+= 1
             var slots: [RmsShmSlot] = []
             if let primary = rmsShmSlot { slots.append(primary) }
             if !attachedRmsStreams.isEmpty { slots.append(contentsOf: attachedRmsStreams.values) }
@@ -1444,6 +1504,7 @@ public final class SpeakController: @unchecked Sendable {
     private func transition(to nextState: SpeakState) {
         let (skin, meetingID) = stateLock.withLock { () -> (String, String?) in
             state = nextState
+            stateSequence &+= 1
             return (activeSkinID, activeMeeting?.id)
         }
         publishStateUpdate(nextState, skin: skin, meetingID: meetingID, emitChange: true)

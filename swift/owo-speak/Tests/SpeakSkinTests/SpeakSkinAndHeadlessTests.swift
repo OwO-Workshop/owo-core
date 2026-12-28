@@ -1052,230 +1052,211 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
     }
 
     @MainActor
-    func testLiveHotkeyMonitorPendingFnDoubleTapTimerLifecycle() {
-        var scheduledDelays: [TimeInterval] = []
-        var scheduledCallbacks: [@MainActor () -> Void] = []
-        var cancelCount = 0
+    func testLiveHotkeyMonitorPendingFnDoubleTapTimerLifecycle() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-fn-pending-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
-        let monitor = LiveHotkeyMonitor(
-            trustChecker: { true },
-            eventTapInstaller: { true },
-            timerFactory: { delay, action in
-                scheduledDelays.append(delay)
-                scheduledCallbacks.append(action)
-                return {
-                    cancelCount += 1
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let scheduler = FakeSpeakTimerScheduler()
+        let vault = try SpeakVault(
+            rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
+            encrypt: false,
+            keyStore: InMemoryKeyStore()
+        )
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+
+        final class CommandRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var commands: [SpeakCoordinatorCommand] = []
+            var failNextStart = false
+            func record(_ cmd: SpeakCoordinatorCommand) { lock.withLock { commands.append(cmd) } }
+            func snapshot() -> [SpeakCoordinatorCommand] { lock.withLock { commands } }
+            func clear() { lock.withLock { commands.removeAll() } }
+        }
+        let recorder = CommandRecorder()
+        let coordinator = SpeakInteractionCoordinator(
+            controller: controller,
+            timerScheduler: scheduler,
+            actionExecutor: { cmd in
+                recorder.record(cmd)
+                switch cmd {
+                case .startDictation(let target, let lang):
+                    if recorder.failNextStart {
+                        recorder.failNextStart = false
+                        throw OwoCtlError.invalidParams("simulated start failure")
+                    }
+                    _ = try controller.startDictation(activeTarget: target, language: lang)
+                case .stopDictation:
+                    _ = try controller.stopDictation(overrideText: "ok")
+                    _ = controller.resetDoneToIdleIfNeeded()
+                case .cancelDictation:
+                    controller.cancelDictation()
+                default:
+                    break
                 }
             }
         )
-
-        let clock = ManualSpeakClock(initialMs: 1_000)
-        var actions: [LiveHotkeyAction] = []
-        XCTAssertTrue(monitor.start(clock: clock, onAction: { actions.append($0) }))
+        let monitor = LiveHotkeyMonitor(trustChecker: { true }, eventTapInstaller: { true })
+        XCTAssertTrue(monitor.start(onEvent: { coordinator.handle($0).shouldConsume }))
 
         // 1. Short Fn tap holds pill up and schedules a 350ms timer; unrelated modifier events do not reset it;
         //    early timer fire reschedules for remaining window; full timeout cancels cleanly.
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
+        coordinator.drainPendingActions()
+        XCTAssertEqual(recorder.snapshot(), [.startDictation(activeTarget: "hotkey:fn_hold", language: "en-US")])
+        XCTAssertFalse(coordinator.isPendingFnDoubleTap)
+        XCTAssertFalse(coordinator.hasPendingFnDoubleTapTimer)
 
         clock.advance(byMs: 80)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-        XCTAssertTrue(monitor.isPendingFnDoubleTap)
-        XCTAssertTrue(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(scheduledDelays.count, 1)
-        XCTAssertEqual(scheduledDelays[0], 0.35, accuracy: 0.0001)
+        XCTAssertTrue(coordinator.isPendingFnDoubleTap)
+        XCTAssertTrue(coordinator.hasPendingFnDoubleTapTimer)
+        let firstTimer = try XCTUnwrap(scheduler.oneShotEntries.last)
+        XCTAssertEqual(firstTimer.intervalMs, 350)
 
         // Unrelated Shift modifier change during pending window must neither cancel nor reschedule timer.
         clock.advance(byMs: 50)
         monitor.handleFlagsChanged(keyCode: 56, modifiers: [.shift])
-        XCTAssertTrue(monitor.isPendingFnDoubleTap)
-        XCTAssertEqual(scheduledDelays.count, 1)
-        XCTAssertEqual(cancelCount, 0)
+        XCTAssertTrue(coordinator.isPendingFnDoubleTap)
+        XCTAssertFalse(firstTimer.isCancelled)
 
         // Sub-ms/early timer fire before 350ms elapsed must not emit cancel and must reschedule remaining window.
         clock.advance(byMs: 50) // 100ms elapsed since release, 250ms remaining
-        scheduledCallbacks[0]()
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-        XCTAssertTrue(monitor.isPendingFnDoubleTap)
-        XCTAssertTrue(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(scheduledDelays.count, 2)
-        XCTAssertEqual(scheduledDelays[1], 0.25, accuracy: 0.0001)
+        firstTimer.fire()
+        XCTAssertTrue(coordinator.isPendingFnDoubleTap)
+        XCTAssertTrue(coordinator.hasPendingFnDoubleTapTimer)
+        let rescheduledTimer = try XCTUnwrap(scheduler.oneShotEntries.last)
+        XCTAssertEqual(rescheduledTimer.intervalMs, 250)
 
         // Once remaining window elapses, firing the rescheduled timer emits `.cancelDictation`.
         clock.advance(byMs: 250)
-        scheduledCallbacks[1]()
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold"), .cancelDictation])
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
+        rescheduledTimer.fire()
+        coordinator.drainPendingActions()
+        XCTAssertEqual(
+            recorder.snapshot(),
+            [.startDictation(activeTarget: "hotkey:fn_hold", language: "en-US"), .cancelDictation]
+        )
+        XCTAssertFalse(coordinator.isPendingFnDoubleTap)
+        XCTAssertFalse(coordinator.hasPendingFnDoubleTapTimer)
 
         // 2. Seamless double-tap Fn within window cancels pending timer with zero bounce/restart;
         //    stale timer callback firing later is a no-op.
-        actions.removeAll()
-        let cancelsBeforeDoubleTap = cancelCount
+        recorder.clear()
         clock.advance(byMs: 500)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        coordinator.drainPendingActions()
         clock.advance(byMs: 70)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        XCTAssertTrue(monitor.isPendingFnDoubleTap)
-        XCTAssertTrue(monitor.hasPendingFnDoubleTapTimer)
-        let doubleTapTimerIdx = scheduledCallbacks.count - 1
+        let doubleTapTimer = try XCTUnwrap(scheduler.oneShotEntries.last)
+        XCTAssertTrue(coordinator.isPendingFnDoubleTap)
 
         clock.advance(byMs: 120)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertTrue(monitor.isLockedHandsFree)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(cancelCount, cancelsBeforeDoubleTap + 1)
+        XCTAssertEqual(recorder.snapshot(), [.startDictation(activeTarget: "hotkey:fn_hold", language: "en-US")])
+        XCTAssertFalse(coordinator.isPendingFnDoubleTap)
+        XCTAssertTrue(coordinator.isLockedHandsFree)
+        XCTAssertFalse(coordinator.hasPendingFnDoubleTapTimer)
+        XCTAssertTrue(doubleTapTimer.isCancelled)
 
-        // Stale timer callback firing after double-tap lock must be ignored.
         clock.advance(byMs: 400)
-        scheduledCallbacks[doubleTapTimerIdx]()
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-        XCTAssertTrue(monitor.isLockedHandsFree)
+        doubleTapTimer.fire()
+        XCTAssertTrue(coordinator.isLockedHandsFree)
 
         // Stop hands-free with Fn press.
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
         clock.advance(byMs: 100)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold"), .stopDictation])
-        XCTAssertFalse(monitor.isLockedHandsFree)
+        coordinator.drainPendingActions()
+        XCTAssertEqual(
+            recorder.snapshot(),
+            [.startDictation(activeTarget: "hotkey:fn_hold", language: "en-US"), .stopDictation]
+        )
+        XCTAssertFalse(coordinator.isLockedHandsFree)
 
         // 3. Esc during pending window cancels immediately, consumes Esc, and cancels pending timer.
-        actions.removeAll()
+        recorder.clear()
         clock.advance(byMs: 500)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        coordinator.drainPendingActions()
         clock.advance(byMs: 60)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        let escTimerIdx = scheduledCallbacks.count - 1
-        let cancelsBeforeEsc = cancelCount
+        let escTimer = try XCTUnwrap(scheduler.oneShotEntries.last)
         clock.advance(byMs: 50)
-        let consumedEsc = monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false)
-        XCTAssertTrue(consumedEsc)
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold"), .cancelDictation])
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(cancelCount, cancelsBeforeEsc + 1)
-        clock.advance(byMs: 400)
-        scheduledCallbacks[escTimerIdx]()
-        XCTAssertEqual(actions.count, 2)
+        XCTAssertTrue(monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false))
+        coordinator.drainPendingActions()
+        XCTAssertEqual(
+            recorder.snapshot(),
+            [.startDictation(activeTarget: "hotkey:fn_hold", language: "en-US"), .cancelDictation]
+        )
+        XCTAssertTrue(escTimer.isCancelled)
 
         // 4. ⌘⇧D during pending window promotes to locked hands-free, consumes chord, and cancels pending timer.
-        actions.removeAll()
+        recorder.clear()
         clock.advance(byMs: 500)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        coordinator.drainPendingActions()
         clock.advance(byMs: 60)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        let chordTimerIdx = scheduledCallbacks.count - 1
-        let cancelsBeforeChord = cancelCount
+        let chordTimer = try XCTUnwrap(scheduler.oneShotEntries.last)
         clock.advance(byMs: 50)
-        let consumedChord = monitor.handleKeyDown(
+        XCTAssertTrue(monitor.handleKeyDown(
             keyCode: LiveHotkeyStateMachine.dictationKeyCode,
             modifiers: [.command, .shift],
             isRepeat: false
-        )
-        XCTAssertTrue(consumedChord)
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertTrue(monitor.isLockedHandsFree)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(cancelCount, cancelsBeforeChord + 1)
-        clock.advance(byMs: 400)
-        scheduledCallbacks[chordTimerIdx]()
-        XCTAssertTrue(monitor.isLockedHandsFree)
-        monitor.syncState(.idle)
-        XCTAssertFalse(monitor.isLockedHandsFree)
+        ))
+        XCTAssertTrue(coordinator.isLockedHandsFree)
+        XCTAssertTrue(chordTimer.isCancelled)
+        controller.cancelDictation()
+        coordinator.syncFromController()
+        XCTAssertFalse(coordinator.isLockedHandsFree)
 
-        // 5. `syncState(.listening)` preserves pending timer; `syncState(.idle)` cancels it.
-        actions.removeAll()
+        // 5. Long Fn hold (>= 180ms) immediately emits `.stopDictation` with no pending Fn timer.
+        recorder.clear()
+        let timersBeforeLongHold = scheduler.oneShotEntries.count
         clock.advance(byMs: 500)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        clock.advance(byMs: 60)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        let syncTimerIdx = scheduledCallbacks.count - 1
-        monitor.syncState(.listening(rmsBands: [], elapsedMs: 60, activeTarget: "hotkey:fn_hold"))
-        XCTAssertTrue(monitor.isPendingFnDoubleTap)
-        XCTAssertTrue(monitor.hasPendingFnDoubleTapTimer)
-
-        let cancelsBeforeSyncIdle = cancelCount
-        monitor.syncState(.idle)
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(cancelCount, cancelsBeforeSyncIdle + 1)
-        clock.advance(byMs: 400)
-        scheduledCallbacks[syncTimerIdx]()
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-
-        // 6. Long Fn hold (>= 180ms) immediately emits `.stopDictation` with no timer scheduled.
-        actions.removeAll()
-        let scheduledBeforeLongHold = scheduledDelays.count
-        clock.advance(byMs: 500)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        coordinator.drainPendingActions()
         clock.advance(byMs: 250)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold"), .stopDictation])
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(scheduledDelays.count, scheduledBeforeLongHold)
-
-        // 7. `finishStart(isListening: false)` cancels pending timer when start fails.
-        actions.removeAll()
-        clock.advance(byMs: 500)
-        monitor.beginStart()
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        clock.advance(byMs: 60)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        let failStartTimerIdx = scheduledCallbacks.count - 1
-        let cancelsBeforeFailStart = cancelCount
-        monitor.finishStart(isListening: false)
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(cancelCount, cancelsBeforeFailStart + 1)
-        clock.advance(byMs: 400)
-        scheduledCallbacks[failStartTimerIdx]()
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-
-        // 8. `stop()` cancels any pending timer and prevents stale callbacks from firing.
-        actions.removeAll()
-        clock.advance(byMs: 500)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        clock.advance(byMs: 60)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        let stopTimerIdx = scheduledCallbacks.count - 1
-        let cancelsBeforeStop = cancelCount
-        monitor.stop()
-        XCTAssertFalse(monitor.isPendingFnDoubleTap)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(cancelCount, cancelsBeforeStop + 1)
-        clock.advance(byMs: 400)
-        scheduledCallbacks[stopTimerIdx]()
-        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
-
-        // 9. Synchronous timerFactory firing does not leave a stale cancel handle behind.
-        var syncActions: [LiveHotkeyAction] = []
-        var syncCancelCount = 0
-        let syncClock = ManualSpeakClock(initialMs: 1_000)
-        let syncMonitor = LiveHotkeyMonitor(
-            trustChecker: { true },
-            eventTapInstaller: { true },
-            timerFactory: { _, action in
-                syncClock.advance(byMs: 350)
-                action()
-                return { syncCancelCount += 1 }
-            }
+        coordinator.drainPendingActions()
+        XCTAssertEqual(
+            recorder.snapshot(),
+            [.startDictation(activeTarget: "hotkey:fn_hold", language: "en-US"), .stopDictation]
         )
-        XCTAssertTrue(syncMonitor.start(clock: syncClock, onAction: { syncActions.append($0) }))
-        syncMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        syncClock.advance(byMs: 60)
-        syncMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        XCTAssertEqual(syncActions, [.startDictation(trigger: "hotkey:fn_hold"), .cancelDictation])
-        XCTAssertFalse(syncMonitor.isPendingFnDoubleTap)
-        XCTAssertFalse(syncMonitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(syncCancelCount, 1)
-        syncMonitor.stop()
+        XCTAssertEqual(scheduler.oneShotEntries.count, timersBeforeLongHold)
+
+        // 6. Failed startDictation automatically reconciles coordinator & cancels pending timer (zero manual refcounts!).
+        recorder.clear()
+        recorder.failNextStart = true
+        clock.advance(byMs: 500)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        coordinator.drainPendingActions()
+        XCTAssertFalse(coordinator.isPendingFnDoubleTap)
+        XCTAssertFalse(coordinator.hasPendingFnDoubleTapTimer)
+
+        // 7. `stop()` cancels any pending timer and prevents stale callbacks from firing.
+        recorder.clear()
+        clock.advance(byMs: 500)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        coordinator.drainPendingActions()
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        let stopTimer = try XCTUnwrap(scheduler.oneShotEntries.last)
+        coordinator.stop()
+        monitor.stop()
+        XCTAssertTrue(stopTimer.isCancelled)
+        XCTAssertFalse(coordinator.isPendingFnDoubleTap)
+        XCTAssertFalse(coordinator.hasPendingFnDoubleTapTimer)
     }
 
     func testLiveHotkeyStateMachineTripleFnMeetingToggleAndProtection() {
@@ -1546,93 +1527,14 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
     @MainActor
     func testLiveHotkeyMonitorTripleFnMeetingAndControlPromotion() throws {
-        var cancelCount = 0
-        let monitor = LiveHotkeyMonitor(
-            trustChecker: { true },
-            eventTapInstaller: { true },
-            timerFactory: { _, _ in
-                return { cancelCount += 1 }
-            }
-        )
-        let clock = ManualSpeakClock(initialMs: 1_000)
-        var actions: [LiveHotkeyAction] = []
-        XCTAssertTrue(monitor.start(clock: clock, onAction: { actions.append($0) }))
-
-        // Idle -> 3x short Fn starts meeting and cancels the pending double-tap timer.
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        clock.advance(byMs: 60)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        XCTAssertTrue(monitor.hasPendingFnDoubleTapTimer)
-        clock.advance(byMs: 100)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        XCTAssertEqual(cancelCount, 1)
-        clock.advance(byMs: 60)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        clock.advance(byMs: 100)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        XCTAssertEqual(
-            actions,
-            [.startDictation(trigger: "hotkey:fn_hold"), .toggleMeeting(trigger: "hotkey:fn_triple")]
-        )
-        XCTAssertTrue(monitor.isMeetingActive)
-
-        // In-flight meeting toggle ignores intermediate dictation syncState / failed startDictation until finishMeetingToggle reconciles.
-        monitor.beginStart()
-        monitor.beginMeetingToggle()
-        monitor.syncState(.listening(rmsBands: [], elapsedMs: 50, activeTarget: "hotkey:fn_hold"), isMeetingActive: false)
-        XCTAssertTrue(monitor.isMeetingActive)
-        monitor.finishStart(isListening: false)
-        XCTAssertTrue(monitor.isMeetingActive)
-        monitor.finishMeetingToggle(isListening: true, isMeetingActive: true)
-        XCTAssertTrue(monitor.isMeetingActive)
-
-        // Tap 3 release + external meeting state sync + Esc/Cmd+Shift+D ignored without consuming.
-        clock.advance(byMs: 60)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        monitor.syncState(.listening(rmsBands: [], elapsedMs: 100, activeTarget: "meeting:Local Meeting"), isMeetingActive: true)
-        XCTAssertFalse(monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false))
-        XCTAssertFalse(monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false))
-        XCTAssertEqual(actions.count, 2)
-
-        // Meeting -> 3x short Fn stops meeting cleanly even across periodic syncState ticks,
-        // and in-flight meeting stop resists stale meeting ticks until finishMeetingToggle reconciles.
-        actions.removeAll()
-        for _ in 0..<3 {
-            clock.advance(byMs: 100)
-            monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-            monitor.syncState(.listening(rmsBands: [], elapsedMs: 500, activeTarget: "meeting:Local Meeting"), isMeetingActive: true)
-            clock.advance(byMs: 60)
-            monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        }
-        XCTAssertEqual(actions, [.toggleMeeting(trigger: "hotkey:fn_triple")])
-        XCTAssertFalse(monitor.isMeetingActive)
-        monitor.beginMeetingToggle()
-        monitor.syncState(.listening(rmsBands: [], elapsedMs: 550, activeTarget: "meeting:Local Meeting"), isMeetingActive: true)
-        XCTAssertFalse(monitor.isMeetingActive)
-        monitor.finishMeetingToggle(isListening: false, isMeetingActive: false)
-        XCTAssertFalse(monitor.isMeetingActive)
-
-        // Syncing into meeting mode while pending Fn double-tap cancels pending timer.
-        clock.advance(byMs: 500)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
-        clock.advance(byMs: 60)
-        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
-        XCTAssertTrue(monitor.hasPendingFnDoubleTapTimer)
-        monitor.syncState(.listening(rmsBands: [], elapsedMs: 0, activeTarget: "meeting:Local Meeting"), isMeetingActive: true)
-        XCTAssertTrue(monitor.isMeetingActive)
-        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
-        monitor.stop()
-
-        // Verify Tier 5 Control action reuse: speculative dictation -> speak.meeting_start promotion -> speak.meeting_stop
-        // saves one meeting record, leaks zero dictation records, and keeps hard-mute continuous until stop.
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("owo-triple-fn-mtg-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
-        let ctrlClock = ManualSpeakClock(initialMs: 1_000)
-        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: ctrlClock, config: try OverlayLeaseConfig())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let scheduler = FakeSpeakTimerScheduler()
+        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
         let vault = try SpeakVault(
             rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
             encrypt: false,
@@ -1644,68 +1546,126 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             hardMute: hardMute,
             audioSource: audio,
             asrEngine: FixtureASREngine(),
-            clock: ctrlClock
+            clock: clock
         )
-        _ = try controller.handleServiceCall(
-            command: "speak.dictation_start",
-            arguments: ["active_target": .string("hotkey:fn_hold"), "language": .string("en")]
-        )
-        XCTAssertTrue(controller.currentState.isListening)
-        XCTAssertNil(controller.currentMeeting)
-        XCTAssertTrue(hardMute.snapshot.isMuted)
+        let coordinator = SpeakInteractionCoordinator(controller: controller, timerScheduler: scheduler)
+        controller.onStateChange = { [weak coordinator] _ in
+            coordinator?.syncFromController()
+        }
+        let monitor = LiveHotkeyMonitor(trustChecker: { true }, eventTapInstaller: { true })
+        XCTAssertTrue(monitor.start(onEvent: { coordinator.handle($0).shouldConsume }))
 
-        _ = try controller.handleServiceCall(
-            command: "speak.meeting_start",
-            arguments: ["title": .string("Local Meeting"), "language": .string("en")]
+        // Idle -> 3x short Fn promotes speculative dictation to active meeting and cancels pending double-tap timer.
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        XCTAssertTrue(coordinator.hasPendingFnDoubleTapTimer)
+        let pendingTimer = try XCTUnwrap(scheduler.oneShotEntries.last)
+        clock.advance(byMs: 100)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        XCTAssertFalse(coordinator.hasPendingFnDoubleTapTimer)
+        XCTAssertTrue(pendingTimer.isCancelled)
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        clock.advance(byMs: 100)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        XCTAssertTrue(coordinator.isMeetingActive)
+
+        // Intermediate stale dictation state callback while meeting promotion is queued never resets meeting state.
+        coordinator.handleExternalStateChange(
+            .listening(rmsBands: [], elapsedMs: 50, activeTarget: "hotkey:fn_hold"),
+            isMeetingActive: false
         )
-        XCTAssertTrue(controller.currentState.isListening)
+        XCTAssertTrue(coordinator.isMeetingActive)
+        coordinator.drainPendingActions()
+        XCTAssertTrue(coordinator.isMeetingActive)
         XCTAssertNotNil(controller.currentMeeting)
         XCTAssertTrue(hardMute.snapshot.isMuted)
         XCTAssertEqual(vault.countRecords(kind: .dictation), 0)
 
+        // Tap 3 release + Esc/Cmd+Shift+D ignored without consuming during meeting.
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        XCTAssertFalse(monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false))
+        XCTAssertFalse(monitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false))
+
+        // Meeting -> 3x short Fn stops meeting cleanly and saves one meeting record with zero dictation records leaked.
         audio.feed(frame: AudioFrame(samples: [0.2, -0.3, 0.4, -0.2], sampleRateHz: 16_000))
-        _ = try controller.handleServiceCall(command: "speak.meeting_stop", arguments: [:])
+        for _ in 0..<3 {
+            clock.advance(byMs: 100)
+            monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+            clock.advance(byMs: 60)
+            monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        }
+        coordinator.drainPendingActions()
+        XCTAssertFalse(coordinator.isMeetingActive)
         XCTAssertNil(controller.currentMeeting)
         XCTAssertFalse(hardMute.snapshot.isMuted)
         XCTAssertEqual(vault.countRecords(kind: .dictation), 0)
         XCTAssertEqual(vault.countRecords(kind: .meeting), 1)
+        _ = controller.resetDoneToIdleIfNeeded()
+
+        // Explicit service-call promotion with `promote_from_dictation: true` also works cleanly.
+        _ = try controller.handleServiceCall(
+            command: "speak.dictation_start",
+            arguments: ["active_target": .string("hotkey:fn_hold"), "language": .string("en")]
+        )
+        _ = try controller.handleServiceCall(
+            command: "speak.meeting_start",
+            arguments: [
+                "title": .string("Local Meeting"),
+                "language": .string("en"),
+                "promote_from_dictation": .bool(true),
+            ]
+        )
+        XCTAssertNotNil(controller.currentMeeting)
+        audio.feed(frame: AudioFrame(samples: [0.2, -0.3, 0.4, -0.2], sampleRateHz: 16_000))
+        _ = try controller.handleServiceCall(command: "speak.meeting_stop", arguments: [:])
+        XCTAssertNil(controller.currentMeeting)
+        XCTAssertEqual(vault.countRecords(kind: .dictation), 0)
+        XCTAssertEqual(vault.countRecords(kind: .meeting), 2)
+
+        coordinator.stop()
+        monitor.stop()
     }
 
     @MainActor
-    func testDoneAutoResetSchedulerAndCopiedLabelRendering() {
-        var scheduledDelays: [TimeInterval] = []
-        var scheduledActions: [@MainActor () -> Void] = []
-        var cancelCount = 0
+    func testLifecycleTimerDoneAutoResetAndCopiedLabelRendering() {
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let scheduler = FakeSpeakTimerScheduler()
+        let resetCount = LockedCounter()
+        let timers = SpeakLifecycleTimerController(
+            clock: clock,
+            scheduler: scheduler,
+            doneResetDelayMs: 1_800,
+            errorResetDelayMs: 5_000,
+            onListeningTick: {},
+            onResetTerminalState: { resetCount.increment() }
+        )
 
-        let scheduler = DoneAutoResetScheduler(delaySeconds: 1.8) { delay, action in
-            scheduledDelays.append(delay)
-            scheduledActions.append(action)
-            return {
-                cancelCount += 1
-            }
-        }
+        timers.syncState(.idle)
+        XCTAssertEqual(timers.activeTimerCount, 0)
+        timers.syncState(.listening(rmsBands: [], elapsedMs: 100, activeTarget: nil))
+        XCTAssertFalse(timers.hasPendingTerminalReset)
 
-        var resetCount = 0
-        scheduler.handleStateChange(.idle) { resetCount += 1 }
-        scheduler.handleStateChange(.listening(rmsBands: [], elapsedMs: 100, activeTarget: nil)) { resetCount += 1 }
-        XCTAssertFalse(scheduler.hasPendingReset)
-        XCTAssertTrue(scheduledDelays.isEmpty)
-
-        scheduler.handleStateChange(.done(charCount: 24, inserted: true)) { resetCount += 1 }
-        XCTAssertTrue(scheduler.hasPendingReset)
-        XCTAssertEqual(scheduledDelays, [1.8])
-        scheduledActions[0]()
-        XCTAssertEqual(resetCount, 1)
-        XCTAssertFalse(scheduler.hasPendingReset)
+        timers.syncState(.done(charCount: 24, inserted: true))
+        XCTAssertTrue(timers.hasPendingTerminalReset)
+        XCTAssertEqual(scheduler.oneShotEntries.map(\.intervalMs), [1_800])
+        clock.advance(byMs: 1_800)
+        scheduler.oneShotEntries[0].fire()
+        XCTAssertEqual(resetCount.value, 1)
+        XCTAssertFalse(timers.hasPendingTerminalReset)
 
         // Entering .done then starting .listening cancels the pending reset (even if stale timer fires).
-        scheduler.handleStateChange(.done(charCount: 10, inserted: false)) { resetCount += 1 }
-        XCTAssertTrue(scheduler.hasPendingReset)
-        scheduler.handleStateChange(.listening(rmsBands: [], elapsedMs: 0, activeTarget: nil)) { resetCount += 1 }
-        XCTAssertFalse(scheduler.hasPendingReset)
-        XCTAssertGreaterThanOrEqual(cancelCount, 1)
-        scheduledActions[1]()
-        XCTAssertEqual(resetCount, 1)
+        timers.syncState(.done(charCount: 10, inserted: false))
+        XCTAssertTrue(timers.hasPendingTerminalReset)
+        timers.syncState(.listening(rmsBands: [], elapsedMs: 0, activeTarget: nil))
+        XCTAssertFalse(timers.hasPendingTerminalReset)
+        XCTAssertTrue(scheduler.oneShotEntries[1].isCancelled)
+        clock.advance(byMs: 1_800)
+        scheduler.oneShotEntries[1].fire()
+        XCTAssertEqual(resetCount.value, 1)
+        timers.stop()
 
         // Copied fallback label appears when inserted == false and charCount > 0.
         let layout = SpeakSkinLayout()
@@ -3419,7 +3379,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
     @MainActor
     func testThreeStatePillHoverHysteresisClickCallbacksAndActiveMeetingTransitions() {
         var pendingTimers: [(delay: TimeInterval, cancelled: Bool, action: @MainActor () -> Void)] = []
-        let timerFactory: DoneAutoResetScheduler.TimerFactory = { delay, action in
+        let timerFactory: SpeakMainTimerFactory = { delay, action in
             let index = pendingTimers.count
             pendingTimers.append((delay: delay, cancelled: false, action: action))
             return {
@@ -3531,7 +3491,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(SpeakPanelHost.hoverExitGraceDuration, 2.0, accuracy: 0.001)
 
         var pendingTimers: [(delay: TimeInterval, cancelled: Bool, action: @MainActor () -> Void)] = []
-        let timerFactory: DoneAutoResetScheduler.TimerFactory = { delay, action in
+        let timerFactory: SpeakMainTimerFactory = { delay, action in
             let index = pendingTimers.count
             pendingTimers.append((delay: delay, cancelled: false, action: action))
             return {
