@@ -2696,7 +2696,7 @@ mod tests {
         )?);
 
         // Refresh reports only `live-1` (plus an invalid ID that must be ignored) while
-        // `print:bambu-a1` is passed in `print_ids`.
+        // `print:bambu-a1` is passed in the unified `live_ids` list.
         let pruned = ledger.retain_live(["live-1", "bad\u{202E}id", "print:bambu-a1"]);
         assert_eq!(pruned, 2, "must prune both dead-1 and orphan-dead");
 

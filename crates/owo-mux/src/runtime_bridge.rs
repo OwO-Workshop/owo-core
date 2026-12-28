@@ -3452,10 +3452,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Polls the attached `print_camera` `ShmRegion` seqlock and updates
-    /// `print_views[device_id].camera_frame`. Backoff resets only on a valid decoded `OWOR`
-    /// frame so persistent malformed streams escalate backoff; malformed payloads fail closed
-    /// by detaching, clearing `camera_frame` back to `CAMERA_OFFLINE_PLACEHOLDER`, and queuing
-    /// `stream.close`.
+    /// `SurfaceRegistry` print-view `camera_frame` for the attached device. Backoff resets only
+    /// on a valid decoded `OWOR` frame so persistent malformed streams escalate backoff;
+    /// malformed payloads fail closed by detaching, clearing `camera_frame` back to
+    /// `CAMERA_OFFLINE_PLACEHOLDER`, and queuing `stream.close`.
     pub fn poll_print_shm(&mut self) -> bool {
         if !self.print_shm_receiver.is_attached() {
             return false;
