@@ -8,10 +8,11 @@ use owo_ctl::{
     AbilityManifest, CommandSpec, MAX_STATE_PAYLOAD_BYTES, RiskTier, StateDeltaParams, StateEntry,
     StatePublishParams, SummaryState,
 };
+pub use owo_ctl::DisplayGateState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::card::{FALLBACK_TIER, StatsCardFrame};
+use crate::card::StatsCardFrame;
 use crate::error::StatsError;
 use crate::metrics::{
     MetricsSampler, ProcessMemoryFootprint, SessionsSummary, StatsSnapshot, UsageMetrics,
@@ -78,63 +79,6 @@ pub fn validate_cadence_ms(cadence_ms: u64) -> Result<(), StatsError> {
         )));
     }
     Ok(())
-}
-
-/// Current `hw.display_active` gate state parsed from `owod` `StateTable`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DisplayGateState {
-    pub active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_tier: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_tier_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_lease_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_owner_id: Option<String>,
-}
-
-impl DisplayGateState {
-    /// Returns `true` ONLY when `hw.display_active == true` AND Tier 0 (`fallback`) is visible
-    /// (not hidden/preempted by Tier 1 `ambient`, Tier 2 `interactive`, or Tier 3 `overlay`).
-    #[must_use]
-    pub const fn is_tier0_visible(&self) -> bool {
-        self.active && matches!(self.active_tier, None | Some(FALLBACK_TIER))
-    }
-
-    /// Parses a `hw.display_active` payload from `owod` `StateTable` (failing closed to inactive).
-    #[must_use]
-    pub fn from_payload(payload: &Map<String, Value>) -> Self {
-        let active = payload
-            .get("active")
-            .and_then(Value::as_bool)
-            .or_else(|| payload.get("display_active").and_then(Value::as_bool))
-            .unwrap_or(false);
-        let active_tier = payload
-            .get("active_tier")
-            .and_then(Value::as_u64)
-            .and_then(|v| u8::try_from(v).ok());
-        let active_tier_name = payload
-            .get("active_tier_name")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let active_lease_id = payload
-            .get("active_lease_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let active_owner_id = payload
-            .get("active_owner_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-
-        Self {
-            active,
-            active_tier,
-            active_tier_name,
-            active_lease_id,
-            active_owner_id,
-        }
-    }
 }
 
 /// Event-loop wait timeout computed by [`StatsEngine::next_wait_timeout`].

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/hw-lease-acquire.schema.json",
+  "title": "hw.lease_acquire params",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tier", "owner_id", "owner_pid", "pidversion", "ttl_ms", "audio_policy"],
+  "properties": {
+    "tier": { "type": "integer", "minimum": 0, "maximum": 3 },
+    "owner_id": { "type": "string", "minLength": 1 },
+    "owner_pid": { "type": "integer", "minimum": 1 },
+    "pidversion": { "type": "integer" },
+    "ttl_ms": { "type": "integer", "minimum": 1 },
+    "audio_policy": { "type": "string", "enum": ["allow", "mute"] }
+  }
+}

@@ -1607,6 +1607,22 @@ impl<K: KeychainBackend> AuthService<K> {
             keychain_ref,
             non_secret_env,
         };
+        let canonical = owo_ctl::ResolvedAuthRef {
+            host_id: result.host_id.clone(),
+            provider: result.provider.as_str().to_owned(),
+            profile: result.profile.clone(),
+            provider_kind: result.provider_kind.as_str().to_owned(),
+            env_var: result.env_var.clone(),
+            keychain_ref: result.keychain_ref.clone(),
+            non_secret_env: result.non_secret_env.clone(),
+        };
+        canonical
+            .validate_for(
+                &result.host_id,
+                result.provider.as_str(),
+                Some(result.profile.as_str()),
+            )
+            .map_err(|err| AuthError::InvalidParams(err.reason))?;
         // Defense in depth: guarantee zero raw secret material ever leaves over owod.sock.
         let serialized = serde_json::to_string(&result)
             .map_err(|err| AuthError::json("serialize resolve_ref result", err))?;

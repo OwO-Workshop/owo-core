@@ -146,18 +146,10 @@ impl HwBrokerConfig {
 }
 
 /// Parameters for `hw.lease_release` (`owner_id` required to prevent cross-owner hijacking).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeaseReleaseParams {
-    pub lease_id: String,
-    pub owner_id: String,
-}
+pub use owo_ctl::LeaseReleaseParams;
 
 /// Parameters for `hw.draw`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DrawRequestParams {
-    pub lease_id: String,
-    pub commands: Vec<DrawCmd>,
-}
+pub use owo_ctl::DrawRequestParams;
 
 /// Result of `hw.draw` (strictly one-way output; zero `hw.input.*` events ever emitted).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,12 +162,7 @@ pub struct DrawOutcome {
 }
 
 /// Parameters for `hw.asset_upload` (RGB565 pixel array uploaded to BLAKE3 PSRAM cache).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssetUploadParams {
-    pub width: u16,
-    pub height: u16,
-    pub pixels_rgb565: Vec<u16>,
-}
+pub use owo_ctl::AssetUploadParams;
 
 /// Parameters for generic `hw.tone` buzzer/tone RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

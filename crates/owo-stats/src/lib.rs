@@ -15,12 +15,12 @@ pub use card::{
 pub use daemon::{Reactor, ReactorReady, StatsDaemon, WakeHandle, WakePair, create_wake_pair};
 pub use error::StatsError;
 pub use gate::{
-    ActionOutcome, CardSink, DEFAULT_CADENCE_MS, DisplayGateState, HW_SERVICE_ID, MAX_CADENCE_MS,
-    MIN_CADENCE_MS, PTYD_SERVICE_ID, SERVICE_ID, STATE_KEY_HW_DISPLAY_ACTIVE,
-    STATE_KEY_PTYD_OVERVIEW, STATE_KEY_PTYD_USAGE, STATE_KEY_STATS_CARD, SetCadenceParams,
-    SetUsageParams, StatsConfig, StatsEngine, StatsStatusResult, WaitTimeout,
-    build_ability_manifest, validate_cadence_ms,
+    ActionOutcome, CardSink, DEFAULT_CADENCE_MS, HW_SERVICE_ID, MAX_CADENCE_MS, MIN_CADENCE_MS,
+    PTYD_SERVICE_ID, SERVICE_ID, STATE_KEY_HW_DISPLAY_ACTIVE, STATE_KEY_PTYD_OVERVIEW,
+    STATE_KEY_PTYD_USAGE, STATE_KEY_STATS_CARD, SetCadenceParams, SetUsageParams, StatsConfig,
+    StatsEngine, StatsStatusResult, WaitTimeout, build_ability_manifest, validate_cadence_ms,
 };
+pub use owo_ctl::DisplayGateState;
 pub use metrics::{
     HostMetrics, MacosMetricsSampler, MetricsSampler, ProcessMemoryFootprint, SessionsSummary,
     StatsSnapshot, UsageMetrics, clamp_pct, compute_activity_monitor_ram_bytes,

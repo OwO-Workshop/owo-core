@@ -18,11 +18,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    drain_wake_fd, BackoffConfig, Clock, CtlError, DaemonHost, Envelope, ErrorCode, ErrorObject,
-    EventReactor, HelloParams, HostEvent, PeerAuthPolicy, PollEvent, ProductDaemonRunner,
-    RegisterParams, RunnerExit, ServiceCallParams, SessionExit, StateDeltaParams, StateEntry,
-    StateGetParams, StateGetResult, StateWatchParams, StateWatchResult, SyncCursor, WakePipe,
-    WakePipeWaker, FEATURE_RPC_CANCEL,
+    drain_wake_fd, AudioPolicy, BackoffConfig, Clock, CtlError, DaemonHost, Envelope, ErrorCode,
+    ErrorObject, EventReactor, HelloParams, HostEvent, HwDisplayClient, HwDisplayIntent,
+    PeerAuthPolicy, PollEvent, ProductDaemonRunner, RegisterParams, RunnerExit,
+    ServiceCallParams, SessionExit, StateDeltaParams, StateEntry, StateGetParams, StateGetResult,
+    StateWatchParams, StateWatchResult, SyncCursor, WakePipe, WakePipeWaker, FEATURE_RPC_CANCEL,
+    FALLBACK_LEASE_TTL_MS,
 };
 use serde_json::{json, Map, Value};
 
@@ -35,8 +36,7 @@ use crate::gate::{
 use crate::metrics::MetricsSampler;
 
 /// Tier 0 `fallback` lease renewal TTL (`60 s`, renewed once `< 30 s` remain).
-const FALLBACK_LEASE_TTL_MS: u64 = 60_000;
-const FALLBACK_LEASE_RENEW_MARGIN_MS: u64 = 30_000;
+const FALLBACK_LEASE_RENEW_MARGIN_MS: u64 = owo_ctl::FALLBACK_LEASE_RENEW_MARGIN_MS;
 
 /// Non-blocking self-pipe wake handle allowing clean shutdown without polling timers.
 #[derive(Clone, Debug)]
@@ -220,6 +220,7 @@ struct OwodHwCardSink<'a> {
     owned_lease_id: &'a mut Option<String>,
     lease_expires_mono_ms: &'a mut u64,
     failed_external_lease_id: &'a mut Option<String>,
+    hw_client: &'a mut HwDisplayClient,
     now_mono_ms: u64,
 }
 
@@ -252,7 +253,13 @@ impl CardSink for OwodHwCardSink<'_> {
             }
         }
 
-        send_hw_lease_acquire_req(self.host, self.pending_rpcs, frame.clone())
+        send_hw_lease_acquire_req(
+            self.host,
+            self.pending_rpcs,
+            self.hw_client,
+            self.now_mono_ms,
+            frame.clone(),
+        )
     }
 }
 
@@ -269,6 +276,7 @@ pub struct StatsDaemon<M: MetricsSampler> {
     owned_lease_id: Option<String>,
     lease_expires_mono_ms: u64,
     failed_external_lease_id: Option<String>,
+    hw_client: HwDisplayClient,
     wake_handle: WakeHandle,
 }
 
@@ -362,6 +370,14 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             owned_lease_id: None,
             lease_expires_mono_ms: 0,
             failed_external_lease_id: None,
+            hw_client: HwDisplayClient::new(
+                SERVICE_ID,
+                i32::try_from(std::process::id()).unwrap_or(1).max(1),
+                1,
+                FALLBACK_TIER,
+                FALLBACK_LEASE_TTL_MS,
+                AudioPolicy::Allow,
+            ),
             wake_handle: wake_pair.handle,
         };
         daemon.publish_state_notify()?;
@@ -613,6 +629,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             owned_lease_id: &mut self.owned_lease_id,
             lease_expires_mono_ms: &mut self.lease_expires_mono_ms,
             failed_external_lease_id: &mut self.failed_external_lease_id,
+            hw_client: &mut self.hw_client,
             now_mono_ms,
         };
         self.engine
@@ -744,6 +761,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                         .unwrap_or(FALLBACK_LEASE_TTL_MS);
                     let now = self.clock.now_ms();
                     self.owned_lease_id = Some(lid.to_owned());
+                    self.hw_client.record_lease_acquired(lid.to_owned(), now);
                     self.lease_expires_mono_ms = now.saturating_add(ttl_ms);
                     self.failed_external_lease_id = None;
 
@@ -801,6 +819,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             PendingRpc::HwLeaseAcquire { .. } => {
                 self.owned_lease_id = None;
                 self.lease_expires_mono_ms = 0;
+                self.hw_client.record_lease_acquire_failed(self.clock.now_ms());
             }
             PendingRpc::HwDraw {
                 lease_id,
@@ -836,6 +855,8 @@ impl<M: MetricsSampler> StatsDaemon<M> {
 fn send_hw_lease_acquire_req(
     host: &mut DaemonHost<UnixStream>,
     pending_rpcs: &mut HashMap<u64, PendingRpc>,
+    hw_client: &mut HwDisplayClient,
+    now_mono_ms: u64,
     pending_frame: StatsCardFrame,
 ) -> Result<(), StatsError> {
     for existing in pending_rpcs.values_mut() {
@@ -848,14 +869,21 @@ fn send_hw_lease_acquire_req(
         }
     }
 
-    let pid = i32::try_from(std::process::id()).unwrap_or(1).max(1);
-    let mut args = Map::new();
-    args.insert("tier".into(), json!(FALLBACK_TIER));
-    args.insert("owner_id".into(), json!(SERVICE_ID));
-    args.insert("owner_pid".into(), json!(pid));
-    args.insert("pidversion".into(), json!(1));
-    args.insert("ttl_ms".into(), json!(FALLBACK_LEASE_TTL_MS));
-    args.insert("audio_policy".into(), json!("allow"));
+    let mut gate_payload = Map::new();
+    gate_payload.insert("active".into(), json!(true));
+    gate_payload.insert("active_tier".into(), json!(FALLBACK_TIER));
+    let _ = hw_client.apply_display_payload(&gate_payload);
+    let Some(HwDisplayIntent::LeaseAcquire(params)) = hw_client.plan_lease_acquire(now_mono_ms)
+    else {
+        return Ok(());
+    };
+    let args = serde_json::to_value(&params)
+        .map_err(|err| StatsError::CardSink(format!("serialize hw.lease_acquire: {err}")))?;
+    let Value::Object(args) = args else {
+        return Err(StatsError::CardSink(
+            "hw.lease_acquire params must serialize to an object".into(),
+        ));
+    };
 
     let call = ServiceCallParams {
         service_id: HW_SERVICE_ID.to_owned(),

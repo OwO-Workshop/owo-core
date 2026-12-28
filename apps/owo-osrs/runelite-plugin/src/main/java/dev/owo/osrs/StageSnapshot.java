@@ -66,9 +66,12 @@ final class StageSnapshot {
         if (explicitSelected != null) {
             selected = explicitSelected;
         } else {
-            String active = OwoCtlFrameCodec.optString(payload, "selected_service", "selectedService");
+            String active = OwoCtlFrameCodec.optString(payload, "active_service_id", "selected_service");
             if (active == null) {
-                active = OwoCtlFrameCodec.optString(payload, "active_tab", "activeTab");
+                active = OwoCtlFrameCodec.optString(payload, "selectedService", "active_tab");
+            }
+            if (active == null) {
+                active = OwoCtlFrameCodec.optString(payload, "activeTab", null);
             }
             selected = "osrs".equalsIgnoreCase(active);
         }
@@ -81,11 +84,17 @@ final class StageSnapshot {
         int width = intOr(geom, "width", "w", 0);
         int height = intOr(geom, "height", "h", 0);
 
-        String coord = OwoCtlFrameCodec.optString(payload, "coordinate_system", "coordinateSystem");
-        if (coord == null && rect != null) {
-            coord = OwoCtlFrameCodec.optString(rect, "coordinate_system", "coordinateSystem");
+        String coord = OwoCtlFrameCodec.optString(payload, "coord_space", "coordinate_system");
+        if (coord == null) {
+            coord = OwoCtlFrameCodec.optString(payload, "coordinateSystem", null);
         }
-        Integer primaryHeight = OwoCtlFrameCodec.optInt(payload, "primary_display_height", "primaryDisplayHeight");
+        if (coord == null && rect != null) {
+            coord = OwoCtlFrameCodec.optString(rect, "coord_space", "coordinate_system");
+        }
+        Integer primaryHeight = OwoCtlFrameCodec.optInt(payload, "primary_screen_height", "primary_display_height");
+        if (primaryHeight == null) {
+            primaryHeight = OwoCtlFrameCodec.optInt(payload, "primaryDisplayHeight", null);
+        }
 
         return new StageSnapshot(
             dockEnabled,

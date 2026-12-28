@@ -69,13 +69,7 @@ impl LeaseTier {
 }
 
 /// Audio policy attached to a surface lease (only Tier 3 `overlay` may request `Mute`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioPolicy {
-    #[default]
-    Allow,
-    Mute,
-}
+pub use owo_ctl::AudioPolicy;
 
 /// Kernel-verified `(owner_pid, pidversion)` identity defeating PID reuse on macOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -92,17 +86,7 @@ impl LeaseOwnerIdentity {
 }
 
 /// Request parameters for acquiring or renewing a priority surface lease.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeaseAcquireParams {
-    pub tier: u8,
-    pub owner_id: String,
-    pub owner_pid: i32,
-    #[serde(default)]
-    pub pidversion: i32,
-    pub ttl_ms: u64,
-    #[serde(default)]
-    pub audio_policy: AudioPolicy,
-}
+pub use owo_ctl::LeaseAcquireParams;
 
 /// Active surface lease record held in one slot of the 4-tier priority stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

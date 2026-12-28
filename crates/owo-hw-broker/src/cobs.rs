@@ -7,7 +7,7 @@ use owo_ctl::DrawCmd;
 use serde::{Deserialize, Serialize};
 
 use crate::error::HwError;
-use crate::hash::{blake3_hex, bytes_to_lower_hex, parse_blake3_hex};
+use crate::hash::{bytes_to_lower_hex, parse_blake3_hex};
 
 /// Strict upper bound on any COBS-framed `DrawCmd` USB packet (strictly `< 2 KB`).
 pub const MAX_COBS_PACKET_BYTES: usize = 2_048;
@@ -939,13 +939,7 @@ pub struct AssetUploadOutcome {
 /// Computes the canonical BLAKE3 digest for an RGB565 asset (`width LE || height LE || pixels LE`).
 #[must_use]
 pub fn compute_asset_blake3(width: u16, height: u16, pixels_rgb565: &[u16]) -> String {
-    let mut raw = Vec::with_capacity(4 + pixels_rgb565.len().saturating_mul(2));
-    raw.extend_from_slice(&width.to_le_bytes());
-    raw.extend_from_slice(&height.to_le_bytes());
-    for &px in pixels_rgb565 {
-        raw.extend_from_slice(&px.to_le_bytes());
-    }
-    blake3_hex(&raw)
+    owo_ctl::compute_hw_asset_blake3(width, height, pixels_rgb565)
 }
 
 /// Bounded LRU PSRAM asset cache keyed by canonical BLAKE3 hex digest.

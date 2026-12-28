@@ -22290,6 +22290,17 @@ fn format_print_context_status(pv: &crate::print_view::PrintViewState) -> String
             parts.push(format!("{rem}m"));
         }
     }
+    if let Some(err) = pv
+        .print_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("err {err}"));
+    }
+    if let Some(alert) = pv.hms_alerts.first() {
+        parts.push(format!("HMS {}", alert.code));
+    }
     parts.join(" · ")
 }
 
@@ -24568,6 +24579,32 @@ mod helper_intent_tests {
             None
         );
         assert_eq!(shell.telemetry().ctx_pct, None);
+        Ok(())
+    }
+
+    #[test]
+    fn print_context_status_surfaces_print_error_and_hms_alerts() -> Result<(), &'static str> {
+        let payload = serde_json::json!({
+            "device_id": "h2c-lab",
+            "device_name": "Bambu H2C",
+            "state": "paused",
+            "print_error": "05008051",
+            "hms_alerts": [{
+                "code": "0300-0100-0001-0007",
+                "severity": "serious",
+                "message": "HMS"
+            }]
+        });
+        let obj = payload.as_object().ok_or("payload must be a JSON object")?;
+        let view = crate::print_view::PrintViewState::from_state_payload(obj)
+            .ok_or("valid print state")?;
+        let status = format_print_context_status(&view);
+        assert!(status.contains("err 05008051"), "{status}");
+        assert!(status.contains("HMS 0300-0100-0001-0007"), "{status}");
+        let mut agent = ContextualAgentState::for_print("h2c-lab", "Bambu H2C");
+        agent.context_status_line = status;
+        assert!(agent.context_status_line.contains("err 05008051"));
+        assert!(agent.context_status_line.contains("HMS 0300-0100-0001-0007"));
         Ok(())
     }
 }

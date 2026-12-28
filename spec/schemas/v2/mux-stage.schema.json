@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/mux-stage.schema.json",
+  "title": "mux.stage projection",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "x", "y", "width", "height", "active_session_id", "active_service_id",
+    "dock_enabled", "mux_pid", "mux_visible", "mux_frontmost",
+    "native_fullscreen", "modal_overlay_open", "backing_scale",
+    "primary_screen_height", "coord_space"
+  ],
+  "properties": {
+    "x": { "type": "integer" },
+    "y": { "type": "integer" },
+    "width": { "type": "integer", "minimum": 0 },
+    "height": { "type": "integer", "minimum": 0 },
+    "active_session_id": { "type": "string" },
+    "active_service_id": {},
+    "dock_enabled": { "type": "boolean" },
+    "mux_pid": { "type": "integer", "minimum": 0 },
+    "mux_visible": { "type": "boolean" },
+    "mux_frontmost": { "type": "boolean" },
+    "native_fullscreen": { "type": "boolean" },
+    "modal_overlay_open": { "type": "boolean" },
+    "backing_scale": { "type": "number", "minimum": 0 },
+    "primary_screen_height": { "type": "integer", "minimum": 0 },
+    "coord_space": { "type": "string", "minLength": 1 }
+  }
+}

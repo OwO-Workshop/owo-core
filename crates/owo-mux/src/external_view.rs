@@ -2,7 +2,7 @@
 //! `osrs.session` / external-app `StateTable` projection, and `mux.stage` multi-monitor
 //! Cocoa-to-AWT logical coordinate conversion (`OwO-Workshop/owo-core#553`).
 
-use owo_ctl::{is_valid_service_id, LayoutRect, MAX_STATE_PAYLOAD_BYTES};
+use owo_ctl::{is_valid_service_id, LayoutRect, MuxStageProjection, MAX_STATE_PAYLOAD_BYTES};
 use serde_json::{Map, Value};
 
 use crate::palette::ResolvedTheme;
@@ -310,57 +310,27 @@ impl MuxStageSnapshot {
         }
     }
 
-    /// Serializes `mux.stage` to a `StateTable` JSON object compatible with both the canonical
-    /// `owo-core` contract (`coord_space`, `primary_screen_height`, `active_service_id`, ...)
-    /// and `owo-osrs`'s `StageSnapshot.java` (`selected_service`, `coordinate_system`,
-    /// `primary_display_height`, `dock_enabled`).
+    /// Serializes `mux.stage` through the canonical [`MuxStageProjection`] (one key per field).
     #[must_use]
     pub fn to_state_payload(&self) -> Map<String, Value> {
-        let mut map = Map::new();
-        map.insert("x".to_owned(), Value::from(self.x));
-        map.insert("y".to_owned(), Value::from(self.y));
-        map.insert("width".to_owned(), Value::from(self.width));
-        map.insert("height".to_owned(), Value::from(self.height));
-        map.insert(
-            "active_session_id".to_owned(),
-            Value::String(self.active_session_id.clone()),
-        );
-        let svc_val = match &self.active_service_id {
-            Some(svc) => Value::String(svc.clone()),
-            None => Value::Null,
-        };
-        map.insert("active_service_id".to_owned(), svc_val.clone());
-        map.insert("selected_service".to_owned(), svc_val);
-        map.insert("dock_enabled".to_owned(), Value::Bool(true));
-        map.insert("mux_pid".to_owned(), Value::from(self.mux_pid));
-        map.insert("mux_visible".to_owned(), Value::Bool(self.mux_visible));
-        map.insert("mux_frontmost".to_owned(), Value::Bool(self.mux_frontmost));
-        map.insert(
-            "native_fullscreen".to_owned(),
-            Value::Bool(self.native_fullscreen),
-        );
-        map.insert(
-            "modal_overlay_open".to_owned(),
-            Value::Bool(self.modal_overlay_open),
-        );
-        map.insert("backing_scale".to_owned(), Value::from(self.backing_scale));
-        map.insert(
-            "primary_screen_height".to_owned(),
-            Value::from(self.primary_screen_height),
-        );
-        map.insert(
-            "primary_display_height".to_owned(),
-            Value::from(self.primary_screen_height),
-        );
-        map.insert(
-            "coord_space".to_owned(),
-            Value::String(self.coord_space.to_owned()),
-        );
-        map.insert(
-            "coordinate_system".to_owned(),
-            Value::String(self.coord_space.to_owned()),
-        );
-        map
+        MuxStageProjection {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            active_session_id: self.active_session_id.clone(),
+            active_service_id: self.active_service_id.clone(),
+            dock_enabled: true,
+            mux_pid: self.mux_pid,
+            mux_visible: self.mux_visible,
+            mux_frontmost: self.mux_frontmost,
+            native_fullscreen: self.native_fullscreen,
+            modal_overlay_open: self.modal_overlay_open,
+            backing_scale: self.backing_scale,
+            primary_screen_height: self.primary_screen_height,
+            coord_space: self.coord_space.to_owned(),
+        }
+        .to_map()
     }
 }
 
@@ -897,7 +867,7 @@ mod tests {
         assert_eq!(map["height"], json!(620));
         assert_eq!(map["active_session_id"], json!("osrs:main"));
         assert_eq!(map["active_service_id"], json!("osrs"));
-        assert_eq!(map["selected_service"], json!("osrs"));
+        assert!(map.get("selected_service").is_none());
         assert_eq!(map["dock_enabled"], json!(true));
         assert_eq!(map["mux_pid"], json!(1234));
         assert_eq!(map["mux_visible"], json!(true));
@@ -906,9 +876,9 @@ mod tests {
         assert_eq!(map["modal_overlay_open"], json!(false));
         assert_eq!(map["backing_scale"], json!(2.0));
         assert_eq!(map["primary_screen_height"], json!(982));
-        assert_eq!(map["primary_display_height"], json!(982));
+        assert!(map.get("primary_display_height").is_none());
         assert_eq!(map["coord_space"], json!("top_left_logical"));
-        assert_eq!(map["coordinate_system"], json!("top_left_logical"));
+        assert!(map.get("coordinate_system").is_none());
     }
 
     #[test]

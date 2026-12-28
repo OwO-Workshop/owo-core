@@ -812,19 +812,16 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
     assert!(stage.get("height").and_then(Value::as_i64).unwrap_or(0) > 0);
     assert_eq!(stage.get("active_session_id"), Some(&json!("osrs:main")));
     assert_eq!(stage.get("active_service_id"), Some(&json!("osrs")));
-    assert_eq!(stage.get("selected_service"), Some(&json!("osrs")));
+    assert!(stage.get("selected_service").is_none());
     assert_eq!(stage.get("mux_visible"), Some(&json!(true)));
     assert_eq!(stage.get("mux_frontmost"), Some(&json!(true)));
     assert_eq!(stage.get("native_fullscreen"), Some(&json!(false)));
     assert_eq!(stage.get("modal_overlay_open"), Some(&json!(false)));
     assert_eq!(stage.get("backing_scale"), Some(&json!(2.0)));
     assert_eq!(stage.get("primary_screen_height"), Some(&json!(982)));
-    assert_eq!(stage.get("primary_display_height"), Some(&json!(982)));
+    assert!(stage.get("primary_display_height").is_none());
     assert_eq!(stage.get("coord_space"), Some(&json!("top_left_logical")));
-    assert_eq!(
-        stage.get("coordinate_system"),
-        Some(&json!("top_left_logical"))
-    );
+    assert!(stage.get("coordinate_system").is_none());
 
     // 2b. Toggle right panel via mux.inject (Cmd+B) -> stage width updates dynamically by 316pt (M3)!
     {

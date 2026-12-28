@@ -533,7 +533,7 @@ fn output_reaction_hash(topic: &str, summary: &str) -> u64 {
 }
 
 const DEFAULT_SHM_REQUEST_BYTES: u32 = 64 * 1024;
-const PRINT_CAMERA_SHM_REQUEST_BYTES: u32 = 16 * 1024 * 1024;
+const PRINT_CAMERA_SHM_REQUEST_BYTES: u32 = owo_ctl::PRINT_CAMERA_SHM_REQUEST_BYTES as u32;
 const HABITAT_X: f64 = SHELL_PAD_X + 10.0;
 const HABITAT_Y: f64 = SHELL_PAD_Y + TOP_BAR_HEIGHT + SHELL_GAP_Y + 10.0;
 const HABITAT_W: f64 = LEFT_RAIL_WIDTH - 20.0;

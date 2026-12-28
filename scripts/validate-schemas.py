@@ -38,6 +38,12 @@ EXPECTED_SCHEMA_STEMS = (
     "prop-pack",
     "audio-pack",
     "skin-pack",
+    "print-status",
+    "mux-stage",
+    "auth-resolve-ref",
+    "hw-display-active",
+    "hw-lease-acquire",
+    "hw-lease-release",
 )
 
 DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"

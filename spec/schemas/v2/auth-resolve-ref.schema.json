@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/auth-resolve-ref.schema.json",
+  "title": "auth.resolve_ref result",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["host_id", "provider", "profile", "provider_kind", "env_var", "non_secret_env"],
+  "properties": {
+    "host_id": { "type": "string", "minLength": 1 },
+    "provider": { "type": "string", "minLength": 1 },
+    "profile": { "type": "string", "minLength": 1 },
+    "provider_kind": { "type": "string", "minLength": 1 },
+    "env_var": { "type": "string" },
+    "keychain_ref": { "type": "string", "minLength": 1 },
+    "non_secret_env": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  }
+}

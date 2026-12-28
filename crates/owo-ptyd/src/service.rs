@@ -57,6 +57,7 @@ use crate::multibox::{
     AuthRefResolver, AuthRotationHook, AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker,
     CommandRunner, FilePushOutcome, LinkState, MultiBoxError, NoopAuthRotationHook,
     ResolvedAuthRef, SystemCommandRunner, TransportKind, UnconfiguredAuthRefResolver,
+    ValidateResolvedAuthRef,
 };
 use crate::presets::Catalog;
 use crate::pty::{
@@ -467,11 +468,10 @@ impl AuthRefResolver for OwodAuthRefResolver {
                 "auth ref resolver requires the live DaemonHost rpc slot".into(),
             ));
         };
-        let resolved: ResolvedAuthRef =
-            serde_json::from_value(Value::Object(res)).map_err(|err| {
-                MultiBoxError::AuthHandoffFailed(format!("parse auth.resolve_ref: {err}"))
-            })?;
-        let _ = resolved.validate_for(host_id, provider, profile)?;
+        let resolved = ResolvedAuthRef::parse_map(&res, host_id, provider, profile).map_err(|err| {
+            MultiBoxError::AuthHandoffFailed(format!("parse auth.resolve_ref: {}", err.reason))
+        })?;
+        let _ = ValidateResolvedAuthRef::validate_for(&resolved, host_id, provider, profile)?;
         Ok(resolved)
     }
 }
@@ -1809,8 +1809,12 @@ impl PtydService {
         non_secret_env: &mut Vec<(String, String)>,
         secrets: &mut EphemeralSecretEnv,
     ) -> Result<(), PtydError> {
-        let verified_ref =
-            resolved.validate_for(target.host_id, target.provider, target.profile)?;
+        let verified_ref = ValidateResolvedAuthRef::validate_for(
+            resolved,
+            target.host_id,
+            target.provider,
+            target.profile,
+        )?;
         for (env_name, env_val) in &resolved.non_secret_env {
             non_secret_env.retain(|(existing, _)| existing != env_name);
             non_secret_env.push((env_name.clone(), env_val.clone()));

@@ -1,0 +1,7 @@
+{
+  "device_id": "h2c-lab",
+  "device_name": "Bambu H2C",
+  "state": "paused",
+  "ams": [],
+  "print_error": "not-hex"
+}

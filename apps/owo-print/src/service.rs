@@ -444,30 +444,7 @@ pub fn build_print_view_state_payload(
         map.insert("hms_alerts".to_owned(), Value::Array(alerts));
     }
 
-    // Enforce the <= 4_096 B StateTable cap (serializing once on the fast path, shedding progressively).
-    if exceeds_state_budget(&map) {
-        map.insert("ams".to_owned(), Value::Array(Vec::new()));
-        if exceeds_state_budget(&map) {
-            if let Some(Value::Array(alerts)) = map.get_mut("hms_alerts") {
-                for entry in alerts.iter_mut() {
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.remove("message");
-                    }
-                }
-            }
-            if exceeds_state_budget(&map) {
-                map.remove("hms_alerts");
-                if exceeds_state_budget(&map) {
-                    map.remove("active_job");
-                }
-            }
-        }
-    }
-    map
-}
-
-fn exceeds_state_budget(map: &Map<String, Value>) -> bool {
-    serde_json::to_vec(map).map_or(true, |v| v.len() > PRINT_STATE_MAX_BYTES)
+    owo_ctl::PrintStatusProjection::from_map(&map).to_map()
 }
 
 fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
