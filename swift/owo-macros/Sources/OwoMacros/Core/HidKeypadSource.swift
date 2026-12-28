@@ -117,7 +117,7 @@ public extension MacroInputMonitoringProbe {
 }
 
 /// Production macOS `IOHIDManager` keypad listener with automatic Wooting UwU (`0x31E3`) recognition,
-/// hotplug tracking, optional exclusive seize (`kIOHIDOptionsTypeSeizeDevice`), and clean TCC fallback.
+/// hotplug tracking, optional exclusive seize (`kIOHIDOptionsTypeSeizeDevice`), and fail-closed Input Monitoring start.
 public final class IOHIDManagerKeypadSource: HidKeypadSource, @unchecked Sendable {
     public typealias TrustChecker = @Sendable () -> Bool
     public typealias AccessStatusChecker = @Sendable () -> MacroPermissionStatus

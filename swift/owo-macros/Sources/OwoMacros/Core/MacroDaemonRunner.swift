@@ -599,7 +599,7 @@ public enum MacroDaemonRunner {
     public static func doctorReport(
         hotkeySource: GlobalHotkeySource = CGEventTapHotkeySource(),
         hidSource: HidKeypadSource = IOHIDManagerKeypadSource(),
-        appleEventsStatusChecker: @escaping MacroPermissionCoordinator.AppleEventsStatusChecker = { AppleEventsPreflight.checkStatus() },
+        appleEventsStatusChecker: @escaping @Sendable () -> MacroPermissionStatus = { AppleEventsPreflight.checkStatus() },
         tccAdapter: (any SystemTCCAdapter)? = nil,
         socketPath: String? = try? resolveSocketPath(),
         verifySocket: (String) -> Bool = { (try? verifySocketFile($0)) != nil },
@@ -985,8 +985,8 @@ public enum MacroDaemonRunner {
     }
 
     /// Runs the live `owo-macrosd` session against `socketPath` with optional standalone LKG fallback,
-    /// `IOHIDManager` USB keypad ingestion, live auto-rearming `DaemonInputLoop`, background `ReconnectMachine`
-    /// with directory/wake acceleration, and live `config.changed` / `permissions` sync.
+    /// `IOHIDManager` USB keypad ingestion, dumb `DaemonInputLoop` hosting, `MacroPermissionRuntime` auto-rearm,
+    /// background `ReconnectMachine` with directory/wake acceleration, and live `config.changed` / `permissions` sync.
     public static func run(
         socketPath: String,
         once: Bool,
@@ -1000,9 +1000,9 @@ public enum MacroDaemonRunner {
         syncConfigOnConnect: Bool = false,
         seedWootingDefaultsIfMissing: Bool = false,
         guiCapable: Bool = false,
-        appleEventsStatusChecker: @escaping MacroPermissionCoordinator.AppleEventsStatusChecker = { AppleEventsPreflight.checkStatus() },
-        openSettingsURL: @escaping MacroPermissionCoordinator.OpenSettingsHandler = { _ in false },
-        activateAppBeforePrompt: @escaping MacroPermissionCoordinator.ActivateAppHandler = {},
+        appleEventsStatusChecker: @escaping @Sendable () -> MacroPermissionStatus = { AppleEventsPreflight.checkStatus() },
+        openSettingsURL: @escaping @Sendable (String) -> Bool = { _ in false },
+        activateAppBeforePrompt: @escaping @Sendable () -> Void = {},
         rearmIntervalSec: TimeInterval = 1.0,
         distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default(),
         appNotificationCenter: NotificationCenter? = NotificationCenter.default,

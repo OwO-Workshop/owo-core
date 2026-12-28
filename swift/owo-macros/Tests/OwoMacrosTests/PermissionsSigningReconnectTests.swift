@@ -455,7 +455,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertFalse(loop.isUnarmedTimerActive, "timer should stop spinning once restart is required")
     }
 
-    // MARK: - 2. MacroPermissionCoordinator & macros.request_permission Tier 5 Parity
+    // MARK: - 2. macros.request_permission modes, schemas, and fail-closed validation
 
     func testRequestPermissionCoversAllModesAndSchemasWithoutRealTCCPopups() throws {
         let clock = ManualClock(initialMs: 10_000)
