@@ -2322,7 +2322,7 @@ mod macos_window {
         let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
         let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
         let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
-        // Keep raw Option state on `shell.alt_held` so Option+Drag block selection and
+        // Keep raw Option state via `rt.set_alt_held` so Option+Drag block selection and
         // Option+Click PTY mouse modifiers continue working regardless of keyboard Option-as-Alt.
         let alt_down = (flags & NS_EVENT_MODIFIER_OPTION) != 0;
         let ctrl_down = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
@@ -2707,13 +2707,11 @@ mod macos_window {
         let has_opt = (flags & NS_EVENT_MODIFIER_OPTION) != 0;
         let has_cmd = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
 
-        // Cmd+Q quits cleanly.
         if has_cmd && chars_no_mod.eq_ignore_ascii_case("q") {
             request_window_shutdown();
             return;
         }
 
-        // Cmd+C copies active editor or terminal viewport selection to macOS general pasteboard.
         if has_cmd && !has_shift && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("c")
         {
             let copied = ACTIVE_MUX_UI.get().and_then(|slot| {
@@ -2730,7 +2728,6 @@ mod macos_window {
             }
         }
 
-        // Cmd+X cuts active modal/inline/Contextual Agent editor selection to macOS general pasteboard.
         if has_cmd && !has_shift && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("x")
         {
             let cut = ACTIVE_MUX_UI.get().and_then(|slot| {
@@ -2747,7 +2744,6 @@ mod macos_window {
             }
         }
 
-        // Cmd+V pastes clipboard text into active PTY (bracketed when ?2004h) or focused modal/editor.
         if has_cmd && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("v") {
             // SAFETY: ev is the current NSEvent on the AppKit thread.
             if get_sel(c"isARepeat")
@@ -4186,7 +4182,6 @@ mod macos_window {
             }
         }
 
-        // 3. Stage pasteboard `public.png` / `public.tiff` image bytes when no local paths exist.
         if let Some((bytes, ext)) = read_pasteboard_image_bytes(pb) {
             if let Some(ref home) = resolved_home {
                 match stage_image_bytes(home, &bytes, ext, DropRetentionConfig::default()) {
@@ -4205,14 +4200,12 @@ mod macos_window {
             }
         }
 
-        // 4. Fulfill `NSFilePromiseReceiver` asynchronously on a background `NSOperationQueue`.
         if let Some(ref home) = resolved_home {
             if start_file_promise_delivery(pb, home, drop_point, Vec::new()) {
                 return Some(DropResolution::PromisedAsync);
             }
         }
 
-        // 5. Remaining URLs (`https://`, etc.) and plain text (`public.utf8-plain-text`).
         let mut remote_urls = Vec::new();
         if let Some(url_text) = raw_url {
             if !url_text.trim().is_empty() {
@@ -4839,7 +4832,6 @@ mod macos_window {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    // Release our reference to a fired non-repeating one-shot timer.
                     if let Some(fired) = fired_timer {
                         if ui
                             .sched
@@ -6024,7 +6016,6 @@ mod macos_window {
         }
     }
 
-    // Official OwO Workshop monochrome Slate-Dark app icon (100% Boring brand identity).
     const APP_ICON_ICNS_BYTES: &[u8] = include_bytes!("../assets/AppIcon.icns");
 
     fn load_embedded_app_icon() -> Result<OwnedObjc, RenderError> {
@@ -6254,7 +6245,6 @@ mod macos_window {
         let sel_set_layer = get_sel(c"setLayer:")?;
         let sel_set_wants_layer = get_sel(c"setWantsLayer:")?;
 
-        // Direct Apple Silicon Metal presentation (`CAMetalLayer`, BGRA8Unorm, double-buffered).
         let metal_device_ptr = shared_renderer
             .lock()
             .map_err(|_| {
@@ -7102,7 +7092,6 @@ mod tests {
         let metal_err = || Err(RenderError::MetalUnavailable("simulated no GPU".into()));
         let raster_err = || Err(RenderError::MetalUnavailable("no raster".into()));
 
-        // `metal` mode must fail fast without falling back to CPU raster.
         let strict_metal =
             CaptureRenderTarget::resolve_with(RendererPreference::Metal, metal_err, raster_err);
         assert!(matches!(
@@ -7112,7 +7101,6 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
-            // `auto` mode falls back cleanly to CPU `SceneRasterTarget` when Metal is unavailable.
             let fallback = CaptureRenderTarget::resolve_with(
                 RendererPreference::Auto,
                 metal_err,
@@ -7123,7 +7111,6 @@ mod tests {
                 Ok(CaptureRenderTarget::Raster(ref r)) if r.backend_name() == "CoreText+RGBA8"
             ));
 
-            // `raster`/`cpu` mode bypasses Metal initialization entirely.
             let forced_cpu = CaptureRenderTarget::resolve_with(
                 RendererPreference::Raster,
                 metal_err,
@@ -7424,7 +7411,6 @@ mod tests {
         let right_only = opt_bit | macos_window::NX_DEVICE_RALT_KEY_MASK;
         let both = left_only | macos_window::NX_DEVICE_RALT_KEY_MASK;
 
-        // Default (false, false): neither Option acts as Alt so non-US symbols & dead keys work.
         assert!(!macos_window::option_flags_act_as_alt(
             left_only, false, false
         ));
@@ -7432,7 +7418,6 @@ mod tests {
             right_only, false, false
         ));
 
-        // Left-only Option-as-Alt: Left sends Alt, Right preserves macOS composed characters.
         assert!(macos_window::option_flags_act_as_alt(
             left_only, true, false
         ));
@@ -7440,7 +7425,6 @@ mod tests {
             right_only, true, false
         ));
 
-        // Right-only Option-as-Alt: Right sends Alt, Left preserves macOS composed characters.
         assert!(!macos_window::option_flags_act_as_alt(
             left_only, false, true
         ));
@@ -7448,7 +7432,6 @@ mod tests {
             right_only, false, true
         ));
 
-        // Both held or synthetic generic Option bit follows OR of preferences.
         assert!(macos_window::option_flags_act_as_alt(both, true, false));
         assert!(macos_window::option_flags_act_as_alt(opt_bit, false, true));
         assert!(!macos_window::option_flags_act_as_alt(0, true, true));
@@ -7457,19 +7440,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn scroll_delta_scaling_preserves_fractional_deltas_and_scales_horizontal_dx() {
-        // Small fractional trackpad deltas (< 0.01 after scaling) must NOT be dropped.
         let small = macos_window::scale_scroll_deltas(0.06, 0.06, true);
         assert!(matches!(
             small,
             Some((dx, dy)) if (dx - 0.005).abs() < 1e-9 && (dy - 0.005).abs() < 1e-9
         ));
-        // Horizontal-only trackpad scroll must flow through even when dy == 0.
         let horiz = macos_window::scale_scroll_deltas(12.0, 0.0, true);
         assert!(matches!(
             horiz,
             Some((dx, dy)) if (dx - 1.0).abs() < 1e-9 && dy == 0.0
         ));
-        // Discrete wheel scales both axes by 3x; zero/NaN returns None.
         let wheel = macos_window::scale_scroll_deltas(-1.0, 2.0, false);
         assert!(matches!(
             wheel,
@@ -7831,17 +7811,14 @@ mod tests {
         #[cfg(unix)]
         let _ = std::os::unix::fs::symlink(&bundled_bin, &symlink_target);
 
-        // 1. Target inside `.app/Contents/MacOS/owo-mux` resolves directly to `.app`.
         assert_eq!(
             resolve_app_bundle_for_relaunch(&bundled_bin, None, &[]),
             Some(app_dir.clone())
         );
-        // 2. Bare target with `current_exe` inside `.app` resolves to enclosing `.app`.
         assert_eq!(
             resolve_app_bundle_for_relaunch(&bare_bin, Some(&bundled_bin), &[]),
             Some(app_dir.clone())
         );
-        // 3. Symlinked target resolving to `.app/Contents/MacOS/owo-mux` finds `OwO Mux.app` in search dirs.
         assert_eq!(
             resolve_app_bundle_for_relaunch(
                 &symlink_target,
@@ -7850,7 +7827,6 @@ mod tests {
             ),
             Some(app_dir.clone())
         );
-        // 4. Unrelated bare dev binary does NOT hijack to `/Applications/OwO Mux.app`.
         assert_eq!(
             resolve_app_bundle_for_relaunch(
                 &bare_bin,
@@ -7859,7 +7835,6 @@ mod tests {
             ),
             None
         );
-        // 5. Bare target with no `.app` anywhere returns None (falls back to exec).
         assert_eq!(
             resolve_app_bundle_for_relaunch(&bare_bin, Some(&bare_bin), &[]),
             None

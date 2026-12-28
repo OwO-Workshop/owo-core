@@ -569,7 +569,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         )]),
     )?;
 
-    // 1. Start owo-hw-broker (--virtual-pad --virtual-terminal) sharing deterministic Clock.
     let hw_broker = HwBroker::new(
         HwBrokerConfig {
             virtual_pad: true,
@@ -592,7 +591,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         })
     };
 
-    // 2. Start owo-mux --headless runtime with wired MuxSlotBridge + MetalOffscreenTarget.
     common::stage_shipped_packs_in_owo_home(&captures_dir)?;
     let metal = MetalOffscreenTarget::new()?;
     let mux_rt = MuxRuntime::new(
@@ -611,7 +609,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         })
     };
 
-    // 3. Start real Swift owo-macrosd binary when built/discovered alongside wire-faithful chord bridge.
     let swift_bin = discover_swift_macros_binary();
     if env::var("OWO_E2E_REQUIRE_SWIFT_MACROS").ok().as_deref() == Some("1")
         && swift_bin.is_none()
@@ -671,7 +668,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         assert_eq!(macro_status.get("service_id"), Some(&Value::String("macros".into())));
     }
 
-    // Boring mode baseline capture (0 Fun quads, canonical layout_rects).
     let boring_mux_cap = call_service(
         &mut admin,
         "mux",
@@ -716,7 +712,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Commit the Pixel biome transition before starting Buddy.
     let _ = admin.call(
         "config.set",
         json!({
@@ -813,7 +808,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Inject three raw pad edges <= 60ms (`k1 + 20ms + k2 + 20ms + k3 = 40ms`); GestureEngine classifies the chord.
     let _ = call_service(
         &mut admin,
         "hw",
@@ -843,7 +837,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Wait for macro.fired + buddy.minigame jumping + Tier 2 lease confirmed & drawn on hw-broker.
     let jump_deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let mg_state = admin.call(
@@ -928,7 +921,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Verify dual-capture PNG validity, SHA-256 visual change on jump, and §3.4 layout invariance!
     let hw_before_path = before_hw_cap.get("png_path").and_then(Value::as_str).ok_or("missing hw png_path")?;
     let hw_after_path = after_hw_cap.get("png_path").and_then(Value::as_str).ok_or("missing hw jump png_path")?;
     let _mux_before_path = before_mux_cap.get("png_path").and_then(Value::as_str).ok_or("missing mux png_path")?;
@@ -1009,7 +1001,6 @@ fn standalone_virtual_pad_operates_with_zero_terminals_over_owod() -> TestResult
     let mut server = HubServer::bind(&sock_path, hub)?;
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    // Zero OwO Terminals attached (`virtual_terminal: false`).
     let hw_broker = HwBroker::new(
         HwBrokerConfig {
             virtual_pad: true,
@@ -1094,7 +1085,6 @@ fn standalone_virtual_pad_operates_with_zero_terminals_over_owod() -> TestResult
         "broker must emit raw edges; GestureEngine classifies the 3-key chord"
     );
 
-    // Verify `hw.input.key` notifications flow over `owod.sock` even with zero Terminals.
     let mut stream = listener.into_inner();
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut saw_k3_notify = false;
@@ -1190,7 +1180,6 @@ fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
     assert_eq!(win.presents[0].0, ChromeStyle::Minimal);
     assert_eq!(win.presents[1].0, ChromeStyle::Pixel);
 
-    // Binary `--headless-capture` smoke + negative path traversal check (sandboxed HOME/--owo-home).
     let mux_bin = env!("CARGO_BIN_EXE_owo-mux");
     let mux_owo_home = tmp.path().join("owo-home");
     let out = Command::new(mux_bin)
@@ -1249,14 +1238,12 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     .with_owo_home(tmp.path().to_path_buf());
     rt.attach_shm_fd(&shm_fd)?;
 
-    // Switch to Pixel biome with audio enabled.
     let _ = rt.apply_config_map(
         json!({ "display.biome": "ancient-temple", "display.audio": true })
             .as_object()
             .ok_or("obj")?,
     )?;
 
-    // 1. Seed a valid LKG shm frame first.
     let valid_frame = json!({
         "game_id": "crabby-jump",
         "tick": 1,
@@ -1270,8 +1257,6 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     let lkg_scene = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(!lkg_scene.0.quads.is_empty());
 
-    // 2. Fuzz attached ShmRegion with adversarial payloads: truncated OWOS header, random bytes,
-    //    bad JSON, huge quad count header, and NUL-filled payload. Must never panic and must keep LKG.
     let adversarial_payloads: [&[u8]; 5] = [
         b"OWOS\x01\x00",
         b"OWOS\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x3c\x00\xff\xff",
@@ -1292,7 +1277,6 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
         "all 5 corrupt shm frames must be counted without spin-looping"
     );
 
-    // 3. Hostile config display.biome must fail closed.
     let bad_biome = rt.apply_config_map(
         json!({ "display.biome": "../../etc/passwd" })
             .as_object()
@@ -1300,7 +1284,6 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     );
     assert!(bad_biome.is_err(), "invalid display.biome must fail closed");
 
-    // 4. Oversized > 4 KiB ambient JSON must fail closed.
     let huge_ambient = format!("{{\"pack_rev\":1,\"frame_seq\":2,\"pad\":\"{}\"}}", "A".repeat(5_000));
     let standalone_bridge = owo_mux::runtime_bridge::WiredHabitatSlotBridge::new();
     assert!(
@@ -1308,7 +1291,6 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
         "oversized > 4 KiB ambient JSON must be rejected fail-closed"
     );
 
-    // 5. OwO Speak Listening hard-mute must stay fail-closed under concurrent audio SFX triggers.
     rt.apply_state_delta(
         Some("speak"),
         "speak.state",
@@ -1324,7 +1306,6 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     let st_muted = rt.status();
     assert_eq!(st_muted.get("audio_muted"), Some(&Value::Bool(true)));
 
-    // 6. Capture path traversal & symlink escape must fail closed.
     let symlink_target = tmp.path().join("outside-target.png");
     let symlink_path = tmp.path().join("global").join("captures").join("escape-link.png");
     fs::create_dir_all(tmp.path().join("global").join("captures"))?;
