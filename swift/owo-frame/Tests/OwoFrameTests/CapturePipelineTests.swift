@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import ImageIO
 import OwoCtlSwift
-import OwoFrameCore
+@testable import OwoFrameCore
 import XCTest
 @testable import owo_frame
 
@@ -69,9 +69,29 @@ final class CapturePipelineTests: XCTestCase {
         try assertSecurePermissions(dir: tmpDir, filePath: result.path)
         try assertRealPNGMatchesMetadata(result)
         XCTAssertEqual(captureBackend.captureCount, 1)
+        // Region captures request full native display pixels (downscaled == false) before cropping.
+        XCTAssertEqual(
+            captureBackend.displayRequests.last,
+            MockCaptureBackend.DisplayCaptureRequest(displayID: 1, pixelWidth: 3024, pixelHeight: 1964, downscaled: false)
+        )
 
-        // 2. Exact display bounds region capture stays unclipped and uses advanced ManualFrameClock.
-        clock.advance(byMs: 500)
+        // 2. Downscaled screen capture passes exact scaled pixel dimensions + downscaled == true.
+        clock.advance(byMs: 250)
+        let scaledScreenReply = try controller.handleServiceCall(
+            action: "screenshot",
+            arguments: ["target": .string("screen"), "max_dim": .int(1568)]
+        )
+        let scaledScreen = try decodeFromJSONObject(ScreenshotResult.self, from: scaledScreenReply)
+        XCTAssertEqual(scaledScreen.imageWidth, 1568)
+        XCTAssertEqual(scaledScreen.imageHeight, 1018)
+        XCTAssertEqual(
+            captureBackend.displayRequests.last,
+            MockCaptureBackend.DisplayCaptureRequest(displayID: 1, pixelWidth: 1568, pixelHeight: 1018, downscaled: true)
+        )
+        try assertRealPNGMatchesMetadata(scaledScreen)
+
+        // 3. Exact display bounds region capture stays unclipped and uses advanced ManualFrameClock.
+        clock.advance(byMs: 250)
         let exactRect = ScreenRect(x: 0, y: 0, width: 1512, height: 982)
         let exactReply = try controller.handleServiceCall(
             action: "screenshot",
@@ -86,9 +106,9 @@ final class CapturePipelineTests: XCTestCase {
         XCTAssertEqual(exactResult.imageHeight, 1964)
         XCTAssertTrue(URL(fileURLWithPath: exactResult.path).lastPathComponent.contains("1760000000623"))
         try assertRealPNGMatchesMetadata(exactResult)
-        XCTAssertEqual(captureBackend.captureCount, 2)
+        XCTAssertEqual(captureBackend.captureCount, 3)
 
-        // 3. Disjoint region must fail closed with FrameError.invalidArguments, 0 files written, 0 raw grabs.
+        // 4. Disjoint region fails closed with FrameError.invalidArguments, 0 files written, 0 raw grabs.
         let filesBefore = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
         let disjointRect = ScreenRect(x: 5000, y: 5000, width: 100, height: 100)
         XCTAssertThrowsError(try controller.handleServiceCall(
@@ -103,13 +123,36 @@ final class CapturePipelineTests: XCTestCase {
                 return
             }
         }
-        let filesAfter = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
-        XCTAssertEqual(filesAfter.count, filesBefore.count, "Disjoint region capture must write 0 files")
-        XCTAssertEqual(captureBackend.captureCount, 2, "Disjoint region capture must fail before OS pixel grab")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tmpDir.path).count, filesBefore.count)
+        XCTAssertEqual(captureBackend.captureCount, 3, "Disjoint region capture must fail before OS pixel grab")
+
+        // 5. Subnormal positive width (1e-310) causing infinite effectiveScale fails BEFORE writing any file.
+        let tinyRect = ScreenRect(x: 100, y: 100, width: 1e-310, height: 100)
+        XCTAssertThrowsError(try controller.handleServiceCall(
+            action: "screenshot",
+            arguments: [
+                "target": .string("region"),
+                "rect": .object(try encodeToJSONObject(tinyRect)),
+            ]
+        )) { err in
+            guard case FrameError.invalidArguments = err else {
+                XCTFail("Expected FrameError.invalidArguments for non-finite effective scale, got \(err)")
+                return
+            }
+        }
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: tmpDir.path).count,
+            filesBefore.count,
+            "Non-finite scale error must write 0 files"
+        )
     }
 
-    func testPixelCropExtractsExpectedRegionCoordinates() throws {
-        // Create a 200x100 RGB image: left half red (255,0,0), right half green (0,255,0).
+    func testPixelCropYAxisOrientationNonZeroOriginAndHDRDownscaleFallback() throws {
+        // 4-quadrant 200x100 image (note CGContext draws with bottom-left origin; CGImage.cropping uses top-left origin):
+        //   Top-left (CG y=50..100):     Red   (255, 0, 0)
+        //   Top-right (CG y=50..100):    Green (0, 255, 0)
+        //   Bottom-left (CG y=0..50):    Blue  (0, 0, 255)
+        //   Bottom-right (CG y=0..50):   Yellow(255, 255, 0)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ctx = try XCTUnwrap(CGContext(
             data: nil,
@@ -121,36 +164,83 @@ final class CapturePipelineTests: XCTestCase {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ))
         ctx.setFillColor(red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
+        ctx.fill(CGRect(x: 0, y: 50, width: 100, height: 50))
         ctx.setFillColor(red: 0.0, green: 1.0, blue: 0.0, alpha: 1.0)
-        ctx.fill(CGRect(x: 100, y: 0, width: 100, height: 100))
+        ctx.fill(CGRect(x: 100, y: 50, width: 100, height: 50))
+        ctx.setFillColor(red: 0.0, green: 0.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 50))
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 100, y: 0, width: 100, height: 50))
         let fullImage = try XCTUnwrap(ctx.makeImage())
 
-        let displayBounds = ScreenRect(x: 0, y: 0, width: 100, height: 50)
-        let rightRegion = ScreenRect(x: 50, y: 0, width: 50, height: 50)
-        let cropped = try FrameCapturePipeline.cropImage(
+        // Non-zero secondary display origin (-100, 200), size 100x50 @ 2x.
+        let displayBounds = ScreenRect(x: -100, y: 200, width: 100, height: 50)
+
+        // Top-right quadrant in AX top-left coordinates: x in [-50, 0], y in [200, 225] -> Green.
+        let topRight = try FrameCapturePipeline.cropImage(
             fullImage,
-            clippedBounds: rightRegion,
+            clippedBounds: ScreenRect(x: -50, y: 200, width: 50, height: 25),
             displayBounds: displayBounds
         )
-        XCTAssertEqual(cropped.width, 100)
-        XCTAssertEqual(cropped.height, 100)
+        XCTAssertEqual(topRight.width, 100)
+        XCTAssertEqual(topRight.height, 50)
+        let trPixel = try sampleRGBA(topRight)
+        XCTAssertLessThan(trPixel[0], 10)
+        XCTAssertGreaterThan(trPixel[1], 240)
+        XCTAssertLessThan(trPixel[2], 10)
 
-        // Read back the first pixel of the cropped image and verify it is green, not red.
-        var pixel: [UInt8] = [0, 0, 0, 0]
-        let sampleCtx = try XCTUnwrap(CGContext(
-            data: &pixel,
-            width: 1,
-            height: 1,
-            bitsPerComponent: 8,
-            bytesPerRow: 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        // Bottom-left quadrant in AX top-left coordinates: x in [-100, -50], y in [225, 250] -> Blue.
+        let bottomLeft = try FrameCapturePipeline.cropImage(
+            fullImage,
+            clippedBounds: ScreenRect(x: -100, y: 225, width: 50, height: 25),
+            displayBounds: displayBounds
+        )
+        XCTAssertEqual(bottomLeft.width, 100)
+        XCTAssertEqual(bottomLeft.height, 50)
+        let blPixel = try sampleRGBA(bottomLeft)
+        XCTAssertLessThan(blPixel[0], 10)
+        XCTAssertLessThan(blPixel[1], 10)
+        XCTAssertGreaterThan(blPixel[2], 240)
+
+        // NaN rect must throw FrameError.invalidArguments instead of expanding to full display.
+        let display = DisplayInfo(
+            displayId: 2,
+            name: "Offset",
+            frame: displayBounds,
+            visibleFrame: displayBounds,
+            scale: 2.0,
+            primary: false
+        )
+        XCTAssertThrowsError(try FrameCapturePipeline.clipRegion(
+            ScreenRect(x: .nan, y: .nan, width: .nan, height: .nan),
+            to: display
+        )) { err in
+            guard case FrameError.invalidArguments = err else {
+                XCTFail("Expected invalidArguments for NaN rect, got \(err)")
+                return
+            }
+        }
+
+        // HDR / extended-range RGB CGImage (16-bit float extendedSRGB) must fall back to sRGB cleanly.
+        let extendedSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedSRGB))
+        let hdrBitmapInfo = CGBitmapInfo.floatComponents.rawValue
+            | CGBitmapInfo.byteOrder16Little.rawValue
+            | CGImageAlphaInfo.premultipliedLast.rawValue
+        let hdrCtx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 64,
+            height: 64,
+            bitsPerComponent: 16,
+            bytesPerRow: 0,
+            space: extendedSpace,
+            bitmapInfo: hdrBitmapInfo
         ))
-        sampleCtx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        XCTAssertLessThan(pixel[0], 10)
-        XCTAssertGreaterThan(pixel[1], 240)
-        XCTAssertLessThan(pixel[2], 10)
+        hdrCtx.setFillColor(red: 0.2, green: 0.8, blue: 0.4, alpha: 1.0)
+        hdrCtx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        let hdrImage = try XCTUnwrap(hdrCtx.makeImage())
+        let downscaledHDR = try FrameCapturePipeline.downscaleCGImage(hdrImage, width: 32, height: 32)
+        XCTAssertEqual(downscaledHDR.width, 32)
+        XCTAssertEqual(downscaledHDR.height, 32)
     }
 
     // MARK: - Acceptance Criterion 2: Canonical Offscreen Display Fallback & Default Window Rule
@@ -178,8 +268,6 @@ final class CapturePipelineTests: XCTestCase {
             ),
         ]
 
-        // Window 501 is completely offscreen beyond the right edge of Secondary (nearest center = Display 2).
-        // Window 502 straddles the boundary with more area on Secondary (Display 2).
         let offscreenNearSecondary = WindowInfo(
             windowId: 501,
             pid: 9001,
@@ -279,7 +367,7 @@ final class CapturePipelineTests: XCTestCase {
         let permBackend = MockPermissionBackend(accessibilityTrusted: true, screenRecordingTrusted: true)
         let windowBackend = MockWindowBackend()
         let captureBackend = MockCaptureBackend(windowBackend: windowBackend)
-        captureBackend.setHangUntilCancelled(true)
+        captureBackend.setDelayMs(60_000)
 
         // 1. Direct controller bounded timeout (150ms) returns FrameError.captureTimeout(.timeout),
         // cancels the stalled task, and writes 0 files.
@@ -337,14 +425,14 @@ final class CapturePipelineTests: XCTestCase {
         XCTAssertEqual(writtenFiles.count, 0, "Timed-out capture must write 0 files")
         XCTAssertEqual(controller.inFlightCaptureCount, 0)
 
-        // Wait briefly for the detached tasks to observe cancellation.
+        // Wait briefly for the stalled tasks to observe cancellation.
         let cancelDeadline = Date().addingTimeInterval(1.0)
         while captureBackend.cancelledCount < 2 && Date() < cancelDeadline {
             usleep(10_000)
         }
         XCTAssertEqual(captureBackend.cancelledCount, 2, "Stalled capture tasks should be cancelled on timeout")
 
-        // 2. Subsequent frame.status and frame.snap on the SAME daemon loop succeed promptly.
+        // 3. Subsequent frame.status and frame.snap on the SAME daemon loop succeed promptly.
         let statusReply = try callClientWithIdentity(
             instanceId: "owo-cli-after-timeout",
             call: ServiceCallParams(serviceId: "frame", action: "status"),
@@ -396,12 +484,12 @@ final class CapturePipelineTests: XCTestCase {
             XCTAssertEqual(files.count, 0)
         }
 
-        // Case B: In-flight capture running concurrently with update.drain.
+        // Case B: Deterministic barrier-gated in-flight capture concurrent with update.drain.
         do {
             let permBackend = MockPermissionBackend(accessibilityTrusted: true, screenRecordingTrusted: true)
             let windowBackend = MockWindowBackend()
             let captureBackend = MockCaptureBackend(windowBackend: windowBackend)
-            captureBackend.setDelayMs(150)
+            captureBackend.armCaptureGate()
 
             let entered = DispatchSemaphore(value: 0)
             captureBackend.setOnCaptureEntered {
@@ -430,29 +518,42 @@ final class CapturePipelineTests: XCTestCase {
             XCTAssertEqual(entered.wait(timeout: .now() + 2.0), .success)
             XCTAssertEqual(controller.inFlightCaptureCount, 1)
 
-            // Trigger update.drain while the first capture is active; it fences new captures
-            // and waits for the active capture to settle.
+            // Trigger update.drain while the first capture is deterministically paused on the gate.
             let drainDone = expectation(description: "update.drain completed")
+            let drainReplyBox = SendableBox<[String: JSONValue]?>(nil)
+            let drainErrorBox = SendableBox<Error?>(nil)
             let drainObservedCountAfter = SendableBox<Int>(-1)
             DispatchQueue.global(qos: .userInitiated).async {
-                _ = try? controller.handleCommand(name: "update.drain", arguments: [:])
+                do {
+                    let reply = try controller.handleCommand(name: "update.drain", arguments: [:])
+                    drainReplyBox.set(reply)
+                } catch {
+                    drainErrorBox.set(error)
+                }
                 drainObservedCountAfter.set(controller.inFlightCaptureCount)
                 drainDone.fulfill()
             }
 
-            // Wait until _isDraining flips true, then prove a concurrent new screenshot fails closed.
+            // Wait until _isDraining flips true, verify update.drain has NOT completed while gate is held,
+            // and prove a concurrent new screenshot fails closed with serviceDraining.
             let flipDeadline = Date().addingTimeInterval(1.0)
             while !controller.isDraining && Date() < flipDeadline {
                 usleep(5_000)
             }
             XCTAssertTrue(controller.isDraining)
+            XCTAssertNil(drainReplyBox.get(), "update.drain must wait for in-flight capture before returning")
 
             XCTAssertThrowsError(try controller.handleServiceCall(action: "screenshot", arguments: [:])) { err in
                 XCTAssertEqual(err as? FrameError, .serviceDraining)
             }
 
+            // Release the in-flight capture; both the capture and update.drain must now succeed cleanly.
+            captureBackend.releaseCaptureGate()
             wait(for: [inFlightFinished, drainDone], timeout: 3.0)
+
             XCTAssertNil(inFlightError.get())
+            XCTAssertNil(drainErrorBox.get())
+            XCTAssertEqual(drainReplyBox.get()?["drained"], .bool(true))
             XCTAssertEqual(drainObservedCountAfter.get(), 0)
             XCTAssertEqual(controller.inFlightCaptureCount, 0)
             XCTAssertEqual(captureBackend.captureCount, 1)
@@ -537,7 +638,6 @@ final class CapturePipelineTests: XCTestCase {
             try assertSecurePermissions(dir: tmpDir, filePath: shot.path)
             try assertRealPNGMatchesMetadata(shot)
 
-            // Verify pixel-to-global-point center round-trip matches clipped bounds center.
             let center = FrameGeometry.mapImagePixelToGlobalPoint(
                 pixelX: Double(shot.imageWidth) / 2.0,
                 pixelY: Double(shot.imageHeight) / 2.0,
@@ -610,8 +710,8 @@ final class CapturePipelineTests: XCTestCase {
 
         let sequoiaErr = NSError(domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain", code: -3801)
         XCTAssertEqual(LiveScreenCaptureBackend.mapCaptureError(sequoiaErr), .screenRecordingPermissionDenied)
-        let genericErr = NSError(domain: "test", code: 42, userInfo: [NSLocalizedDescriptionKey: "boom"])
-        XCTAssertEqual(LiveScreenCaptureBackend.mapCaptureError(genericErr), .captureFailed("boom"))
+        let nonSCKit3801 = NSError(domain: "other.domain", code: -3801, userInfo: [NSLocalizedDescriptionKey: "other"])
+        XCTAssertEqual(LiveScreenCaptureBackend.mapCaptureError(nonSCKit3801), .captureFailed("other"))
     }
 
     // MARK: - Helpers
@@ -619,6 +719,21 @@ final class CapturePipelineTests: XCTestCase {
     private func makeTempDir(prefix: String) -> URL {
         URL(fileURLWithPath: "/tmp", isDirectory: true)
             .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    }
+
+    private func sampleRGBA(_ image: CGImage) throws -> [UInt8] {
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        let ctx = try XCTUnwrap(CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return pixel
     }
 
     private func assertSecurePermissions(dir: URL, filePath: String) throws {

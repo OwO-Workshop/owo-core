@@ -103,8 +103,9 @@ public protocol FrameWindowBackend: Sendable {
 public final class FrameController: @unchecked Sendable {
     public static let canonicalServiceId = "frame"
     public static let canonicalVersion = "2.0.0"
+    private static let drainFinalizationGraceSeconds: TimeInterval = 2.0
 
-    private let serialLock = NSLock()
+    private let serialLock = NSCondition()
     public let windowBackend: any FrameWindowBackend
     public let captureBackend: (any FrameCaptureBackend)?
     public let inputBackend: (any FrameInputBackend)?
@@ -113,7 +114,6 @@ public final class FrameController: @unchecked Sendable {
     public let permissions: PermissionCoordinator
     public let clock: any FrameClock
 
-    private let captureDrainCondition = NSCondition()
     private var _hotkeysRegistered: Bool = false
     private var _hotkeyConflict: Bool = false
     private var _agentInputEnabled: Bool
@@ -726,6 +726,7 @@ public final class FrameController: @unchecked Sendable {
                 _isDraining = true
                 return _onQuitRequested
             }
+            _ = waitForInFlightCapturesToDrain()
             quitHandler?()
             notifyStateChanged()
             return ["quitting": .bool(true)]
@@ -748,8 +749,11 @@ public final class FrameController: @unchecked Sendable {
             serialLock.withLock {
                 _isDraining = true
             }
-            waitForInFlightCapturesToDrain()
+            let drained = waitForInFlightCapturesToDrain()
             notifyStateChanged()
+            guard drained else {
+                throw FrameError.captureTimeout(timeoutMs: captureTimeoutMs)
+            }
             return [
                 "drained": .bool(true),
                 "service_id": .string(Self.canonicalServiceId),
@@ -950,10 +954,8 @@ public final class FrameController: @unchecked Sendable {
             }
         }
 
-        try serialLock.withLock {
-            if _isDraining {
-                throw FrameError.serviceDraining
-            }
+        if isDraining {
+            throw FrameError.serviceDraining
         }
 
         // Strictly lazy Screen Recording TCC preflight.
@@ -968,7 +970,7 @@ public final class FrameController: @unchecked Sendable {
         }
 
         // Fence capture admission atomically against `_isDraining` under `serialLock`
-        // so `update.drain` blocks new captures and can wait cleanly for active ones.
+        // so `update.drain` blocks new captures and waits cleanly for active ones.
         try serialLock.withLock {
             if _isDraining {
                 throw FrameError.serviceDraining
@@ -978,17 +980,25 @@ public final class FrameController: @unchecked Sendable {
         defer {
             serialLock.withLock {
                 _inFlightCaptures = max(0, _inFlightCaptures - 1)
+                if _inFlightCaptures == 0 {
+                    serialLock.broadcast()
+                }
             }
-            captureDrainCondition.lock()
-            captureDrainCondition.broadcast()
-            captureDrainCondition.unlock()
         }
 
-        let preferredFocusedWindowID: UInt32?
+        let resolveFocusedWindowID: (@Sendable () -> UInt32?)?
         if target == .window, windowID == nil, permissions.isAccessibilityTrusted() {
-            preferredFocusedWindowID = (try? windowBackend.focusedWindow())?.windowId
+            let wb = self.windowBackend
+            resolveFocusedWindowID = {
+                // Deliberate fallback: if AX focus lookup fails or times out, fall back to frontmost SCWindow.
+                do {
+                    return try wb.focusedWindow()?.windowId
+                } catch {
+                    return nil
+                }
+            }
         } else {
-            preferredFocusedWindowID = nil
+            resolveFocusedWindowID = nil
         }
 
         do {
@@ -997,7 +1007,7 @@ public final class FrameController: @unchecked Sendable {
                 target: target,
                 screenID: screenID,
                 windowID: windowID,
-                preferredFocusedWindowID: preferredFocusedWindowID,
+                resolveFocusedWindowID: resolveFocusedWindowID,
                 rect: rect,
                 maxDimension: maxDim,
                 outputDirectory: captureDirectory,
@@ -1012,15 +1022,18 @@ public final class FrameController: @unchecked Sendable {
         }
     }
 
-    private func waitForInFlightCapturesToDrain() {
-        let deadline = Date().addingTimeInterval(Double(captureTimeoutMs) / 1_000.0 + 0.1)
-        captureDrainCondition.lock()
-        defer { captureDrainCondition.unlock() }
-        while serialLock.withLock({ _inFlightCaptures > 0 }) {
-            if !captureDrainCondition.wait(until: deadline) {
-                break
+    private func waitForInFlightCapturesToDrain() -> Bool {
+        let deadline = Date().addingTimeInterval(
+            Double(captureTimeoutMs) / 1_000.0 + Self.drainFinalizationGraceSeconds
+        )
+        serialLock.lock()
+        defer { serialLock.unlock() }
+        while _inFlightCaptures > 0 {
+            if !serialLock.wait(until: deadline) {
+                return false
             }
         }
+        return true
     }
 
     private func handleWindowFocus(arguments: [String: JSONValue]) throws -> [String: JSONValue] {

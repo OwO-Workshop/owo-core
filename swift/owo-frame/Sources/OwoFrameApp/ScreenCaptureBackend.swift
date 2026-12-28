@@ -3,21 +3,12 @@ import Foundation
 import OwoFrameCore
 import ScreenCaptureKit
 
-/// Thin macOS `ScreenCaptureKit` raw-pixel OS adapter (`SCShareableContent` + `SCScreenshotManager`).
-///
-/// Strictly lazy: only invoked by `FrameCapturePipeline` when `frame.screenshot` runs after
-/// Screen Recording preflight passes. All display/window resolution, region clipping, pixel
-/// cropping/downscaling, PNG encoding, clock-stamped persistence, and timeout enforcement
-/// live in `FrameCapturePipeline` (`OwoFrameCore`).
-public final class LiveScreenCaptureBackend: FrameCaptureBackend, @unchecked Sendable {
-    private let lock = NSLock()
-    private var cachedContent: SCShareableContent?
+private final class LiveCaptureSnapshot: FrameCaptureSnapshot, @unchecked Sendable {
+    let surfaces: CaptureSurfaceSnapshot
+    private let content: SCShareableContent
 
-    public init() {}
-
-    public func shareableSurfaces() async throws -> CaptureSurfaceSnapshot {
-        let content = try await fetchShareableContent()
-        lock.withLock { cachedContent = content }
+    init(content: SCShareableContent) {
+        self.content = content
 
         let mainDisplayID = CGMainDisplayID()
         let displays: [DisplayInfo] = content.displays.map { display in
@@ -54,49 +45,77 @@ public final class LiveScreenCaptureBackend: FrameCaptureBackend, @unchecked Sen
             )
         }
 
-        return CaptureSurfaceSnapshot(displays: displays, windows: windows)
+        self.surfaces = CaptureSurfaceSnapshot(displays: displays, windows: windows)
     }
 
-    public func captureDisplayImage(
+    func captureDisplayImage(
         displayID: UInt32,
         pixelWidth: Int,
         pixelHeight: Int,
         downscaled: Bool
     ) async throws -> RawCaptureImage {
-        let display = try await resolveDisplay(displayID: displayID)
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            throw FrameError.screenNotFound(displayID)
+        }
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let config = Self.makeStreamConfiguration(
+        let config = LiveScreenCaptureBackend.makeStreamConfiguration(
             width: pixelWidth,
             height: pixelHeight,
             downscaled: downscaled,
             ignoreShadows: false
         )
-        let image = try await captureImage(filter: filter, configuration: config)
+        let image = try await LiveScreenCaptureBackend.runSCKit {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        }
         return RawCaptureImage(
             image: image,
             backingScale: max(1.0, Double(filter.pointPixelScale))
         )
     }
 
-    public func captureWindowImage(
+    func captureWindowImage(
         windowID: UInt32,
-        pixelWidth: Int,
-        pixelHeight: Int,
-        downscaled: Bool
+        maxDimension: Int?
     ) async throws -> RawCaptureImage {
-        let window = try await resolveWindow(windowID: windowID)
+        guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+            throw FrameError.windowNotFound(windowID)
+        }
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        let config = Self.makeStreamConfiguration(
-            width: pixelWidth,
-            height: pixelHeight,
-            downscaled: downscaled,
+        let scale = max(1.0, Double(filter.pointPixelScale))
+        let nativeW = max(1, Int((Double(window.frame.width) * scale).rounded()))
+        let nativeH = max(1, Int((Double(window.frame.height) * scale).rounded()))
+        let targetSize = FrameCaptureMath.scaledPixelDimensions(
+            nativeWidth: nativeW,
+            nativeHeight: nativeH,
+            maxDimension: maxDimension
+        )
+        let config = LiveScreenCaptureBackend.makeStreamConfiguration(
+            width: targetSize.width,
+            height: targetSize.height,
+            downscaled: targetSize.width < nativeW || targetSize.height < nativeH,
             ignoreShadows: true
         )
-        let image = try await captureImage(filter: filter, configuration: config)
-        return RawCaptureImage(
-            image: image,
-            backingScale: max(1.0, Double(filter.pointPixelScale))
-        )
+        let image = try await LiveScreenCaptureBackend.runSCKit {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        }
+        return RawCaptureImage(image: image, backingScale: scale)
+    }
+}
+
+/// Stateless macOS `ScreenCaptureKit` raw-pixel OS adapter (`SCShareableContent` + `SCScreenshotManager`).
+///
+/// Strictly lazy: only invoked by `FrameCapturePipeline` when `frame.screenshot` runs after
+/// Screen Recording preflight passes. All display/window resolution, region clipping, pixel
+/// cropping/downscaling, PNG encoding, clock-stamped persistence, and timeout enforcement
+/// live in `FrameCapturePipeline` (`OwoFrameCore`).
+public final class LiveScreenCaptureBackend: FrameCaptureBackend, Sendable {
+    public init() {}
+
+    public func openSnapshot() async throws -> any FrameCaptureSnapshot {
+        let content = try await Self.runSCKit {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+        return LiveCaptureSnapshot(content: content)
     }
 
     /// Maps ScreenCaptureKit `-3801` (`SCStreamError.userDeclined`, e.g., Sequoia 30-day re-auth)
@@ -109,62 +128,20 @@ public final class LiveScreenCaptureBackend: FrameCaptureBackend, @unchecked Sen
         if nsErr.domain == SCStreamErrorDomain && nsErr.code == SCStreamError.userDeclined.rawValue {
             return .screenRecordingPermissionDenied
         }
-        if nsErr.code == -3801 {
-            return .screenRecordingPermissionDenied
-        }
         return .captureFailed(nsErr.localizedDescription)
     }
 
-    // MARK: - Private ScreenCaptureKit Helpers
-
-    private func fetchShareableContent() async throws -> SCShareableContent {
+    fileprivate static func runSCKit<T>(_ operation: () async throws -> T) async throws -> T {
         do {
-            return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            return try await operation()
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            throw Self.mapCaptureError(error)
+            throw mapCaptureError(error)
         }
     }
 
-    private func resolveDisplay(displayID: UInt32) async throws -> SCDisplay {
-        if let cached = lock.withLock({ cachedContent })?.displays.first(where: { $0.displayID == displayID }) {
-            return cached
-        }
-        let fresh = try await fetchShareableContent()
-        lock.withLock { cachedContent = fresh }
-        guard let found = fresh.displays.first(where: { $0.displayID == displayID }) else {
-            throw FrameError.screenNotFound(displayID)
-        }
-        return found
-    }
-
-    private func resolveWindow(windowID: UInt32) async throws -> SCWindow {
-        if let cached = lock.withLock({ cachedContent })?.windows.first(where: { $0.windowID == windowID }) {
-            return cached
-        }
-        let fresh = try await fetchShareableContent()
-        lock.withLock { cachedContent = fresh }
-        guard let found = fresh.windows.first(where: { $0.windowID == windowID }) else {
-            throw FrameError.windowNotFound(windowID)
-        }
-        return found
-    }
-
-    private func captureImage(
-        filter: SCContentFilter,
-        configuration: SCStreamConfiguration
-    ) async throws -> CGImage {
-        do {
-            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw Self.mapCaptureError(error)
-        }
-    }
-
-    private static func makeStreamConfiguration(
+    fileprivate static func makeStreamConfiguration(
         width: Int,
         height: Int,
         downscaled: Bool,
