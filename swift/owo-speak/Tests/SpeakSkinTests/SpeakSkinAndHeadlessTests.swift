@@ -1949,6 +1949,33 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
                 inboundReady.signal()
 
+                DispatchQueue.global().async {
+                    do {
+                        let ui = try server.acceptVerified(timeoutMs: 5_000)
+                        defer { ui.close() }
+                        guard case .req(let helloID, "hello", let hello) = try Self.readEnvelope(from: ui),
+                              hello["role"]?.stringValue == "client"
+                        else {
+                            throw OwoCtlError.invalidFrame("expected role=client hello for display.biome write")
+                        }
+                        try Self.writeEnvelope(.resOk(id: helloID, result: Self.helloResultPayload(sessionId: "ses_0000000000000092")), to: ui)
+                        guard case .req(let setID, "config.set", let cp) = try Self.readEnvelope(from: ui),
+                              case .array(let setEntries)? = cp["entries"]
+                        else {
+                            throw OwoCtlError.invalidFrame("expected role=client display.biome config.set")
+                        }
+                        for item in setEntries {
+                            if let key = item.objectValue?["key"]?.stringValue,
+                               let val = item.objectValue?["value"]?.stringValue {
+                                outboundGlobalWrites.append("\(key)=\(val)")
+                            }
+                        }
+                        try Self.writeEnvelope(.resOk(id: setID, result: ["ok": .bool(true)]), to: ui)
+                    } catch {
+                        serverErr.set("ui-client: \(error)")
+                    }
+                }
+
                 func awaitReply(reqID: UInt64) throws -> [String: JSONValue] {
                     for _ in 0..<24 {
                         let env = try Self.readEnvelope(from: inConn)
@@ -1961,16 +1988,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                             try Self.writeEnvelope(.resOk(id: emitID, result: ["emitted": .bool(true)]), to: inConn)
                         case .req(let rid, "config.get", _):
                             try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: inConn)
-                        case .req(let rid, "config.set", let cp):
-                            if case .array(let setEntries)? = cp["entries"] {
-                                for item in setEntries {
-                                    if let key = item.objectValue?["key"]?.stringValue,
-                                       let val = item.objectValue?["value"]?.stringValue {
-                                        outboundGlobalWrites.append("\(key)=\(val)")
-                                    }
-                                }
-                            }
-                            try Self.writeEnvelope(.resOk(id: rid, result: ["ok": .bool(true)]), to: inConn)
+                        case .req(_, "config.set", _):
+                            throw OwoCtlError.invalidFrame("product host must not write display.biome")
                         default:
                             throw OwoCtlError.invalidFrame("expected resOk(\(reqID)), got \(env)")
                         }
@@ -2073,7 +2092,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         // Bring up mock owod:
         // Round 1 (reconnect): accepts standalone seed (`speak.position=top`), rejects `speak.skin=auto` with remoteError -> recovers cleanly!
-        // Round 2 (reconnect after detach): accepts `speak.skin=auto` -> heals cleanly, then Studio `applyGlobalDisplayBiome("paper-light")` writes over the unified product session!
+        // Round 2 (reconnect after detach): accepts `speak.skin=auto` -> heals cleanly, then Studio `applyGlobalDisplayBiome("paper-light")` writes over the managed role=client session!
         // Round 3 (reconnect after detach): drops inbound socket (EOF) during `speak.skin=auto` heal -> connectSessions fails closed (does NOT swallow transport error)!
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
@@ -2160,17 +2179,25 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 configState.clearStaleSpeakSkin()
                 try Self.writeEnvelope(.resOk(id: h2, result: ["ok": .bool(true)]), to: in2)
 
-                guard case .req(let m2, "config.set", let mp2) = try Self.readEnvelope(from: in2),
+                let ui2 = try server.acceptVerified(timeoutMs: 5_000)
+                defer { ui2.close() }
+                guard case .req(let uiHello, "hello", let uiHelloParams) = try Self.readEnvelope(from: ui2),
+                      uiHelloParams["role"]?.stringValue == "client"
+                else {
+                    throw OwoCtlError.invalidFrame("expected role=client hello for display.biome config.set")
+                }
+                try Self.writeEnvelope(.resOk(id: uiHello, result: Self.helloResultPayload(sessionId: "ses_0000000000000104")), to: ui2)
+                guard case .req(let m2, "config.set", let mp2) = try Self.readEnvelope(from: ui2),
                       case .array(let modeArr)? = mp2["entries"]
                 else {
-                    throw OwoCtlError.invalidFrame("expected unified-session display.biome config.set")
+                    throw OwoCtlError.invalidFrame("expected role=client display.biome config.set")
                 }
                 for item in modeArr {
                     if let k = item.objectValue?["key"]?.stringValue, let v = item.objectValue?["value"]?.stringValue {
                         outboundWrites.append("\(k)=\(v)")
                     }
                 }
-                try Self.writeEnvelope(.resOk(id: m2, result: ["ok": .bool(true)]), to: in2)
+                try Self.writeEnvelope(.resOk(id: m2, result: ["ok": .bool(true)]), to: ui2)
 
                 // --- Round 3: transport EOF during stale speak.skin heal must fail closed ---
                 let in3 = try server.acceptVerified(timeoutMs: 5_000)
@@ -2219,7 +2246,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(stack.dispatcher.latestConfig.skinOverride, "pixel-biome")
         XCTAssertTrue(warnings.items.contains { $0.contains("clear stale speak.skin") })
 
-        // Round 2: detach + reconnect auto-heals speak.skin=auto cleanly, and Studio applyGlobalDisplayBiome writes over outbound!
+        // Round 2: detach + reconnect auto-heals speak.skin=auto cleanly, and Studio applyGlobalDisplayBiome writes over the UI client!
         stack.detachSessions()
         XCTAssertTrue(stack.isStandalone)
         _ = try stack.reconnectToOwod(machine: &machine)

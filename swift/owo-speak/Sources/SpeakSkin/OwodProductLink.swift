@@ -935,7 +935,12 @@ public final class OwodProductLink: @unchecked Sendable {
         } catch {
             publishQueue.onError?(error)
         }
-        let muted = controller.hardMute.snapshot.isMuted
+        // `HardMuteCoordinator.enterListening` holds its NSLock across `state.publish`.
+        // Reading `hardMute.snapshot` here would re-enter that lock on the serve thread.
+        let muted = params.payload["muted"]?.boolValue
+            ?? params.payload["hard_muted"]?.boolValue
+            ?? lock.withLock { lastMuted }
+            ?? false
         let previous = lock.withLock { () -> Bool? in
             let prev = lastMuted
             lastMuted = muted
@@ -1021,7 +1026,11 @@ extension OwodProductLink: SpeakControlPlanePort {
     }
 
     public func writeGlobalConfig(_ entries: [SpeakConfigEntry]) throws {
-        try writeSpeakConfig(entries)
+        guard inboundSession != nil else {
+            throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
+        }
+        let client = try ensureUIClient(timeoutMs: 5_000)
+        _ = try Self.setSpeakConfig(host: client, entries: entries)
     }
 
     public func reportAuthPermissions(_ arguments: [String: JSONValue]) throws {

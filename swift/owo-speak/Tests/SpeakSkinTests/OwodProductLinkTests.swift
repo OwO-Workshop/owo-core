@@ -495,8 +495,10 @@ final class OwodProductLinkTests: XCTestCase {
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
 
-        let sawMuted = expectation(description: "speak.audio.muted emitted")
+        let sawMuted = expectation(description: "speak.audio.muted muted=true emitted")
         sawMuted.assertForOverFulfill = false
+        let sawStartReply = expectation(description: "dictation_start replied")
+        sawStartReply.assertForOverFulfill = false
         DispatchQueue.global().async {
             do {
                 let conn = try server.acceptVerified(timeoutMs: 5_000)
@@ -515,15 +517,22 @@ final class OwodProductLinkTests: XCTestCase {
                     let env = try Self.readEnvelope(from: conn)
                     switch env {
                     case .req(let id, "events.emit", let params):
-                        if params["topic"]?.stringValue == "speak.audio.muted" {
+                        if params["topic"]?.stringValue == "speak.audio.muted",
+                           params["payload"]?.objectValue?["muted"]?.boolValue == true {
                             sawMuted.fulfill()
                         }
                         try Self.writeEnvelope(.resOk(id: id, result: ["emitted": .bool(true)]), to: conn)
                     case .req(let id, "service.call", let params) where params["service_id"]?.stringValue == "hw":
                         try Self.writeEnvelope(.resOk(id: id, result: [
                             "lease_id": .string("lease-mute-1"),
+                            "tier": .int(3),
+                            "tier_name": .string("overlay"),
+                            "audio_policy": .string("mute"),
+                            "audio_muted": .bool(true),
                             "ttl_ms": .int(30_000),
                         ]), to: conn)
+                    case .resOk(let id, _) where id == 10:
+                        sawStartReply.fulfill()
                     case .req(let id, _, _):
                         try Self.writeEnvelope(.resOk(id: id, result: [:]), to: conn)
                     case .ping(let ts):
@@ -550,7 +559,122 @@ final class OwodProductLinkTests: XCTestCase {
         DispatchQueue.global().async {
             link.run(modeLabel: "headless")
         }
-        wait(for: [sawMuted], timeout: 4.0)
+        wait(for: [sawMuted, sawStartReply], timeout: 4.0)
+        link.signalStop()
+    }
+
+    func testGlobalDisplayBiomeWritesUseUIClientRole() throws {
+        let tmp = try makeTempDir("owo-global-cfg")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let productWrites = LockedStringList()
+        let clientWrites = LockedStringList()
+        let serverErr = LockedStringBox()
+        let handshakeDone = expectation(description: "product handshake complete")
+        let clientWrote = expectation(description: "role=client wrote display.biome")
+
+        DispatchQueue.global().async {
+            do {
+                let product = try server.acceptVerified(timeoutMs: 5_000)
+                defer { product.close() }
+                try Self.completeSpeakHandshake(on: product)
+                handshakeDone.fulfill()
+
+                DispatchQueue.global().async {
+                    do {
+                        let client = try server.acceptVerified(timeoutMs: 5_000)
+                        defer { client.close() }
+                        guard case .req(let helloID, "hello", let hello) = try Self.readEnvelope(from: client),
+                              hello["role"]?.stringValue == "client"
+                        else {
+                            throw OwoCtlError.invalidFrame("expected role=client hello for global config")
+                        }
+                        try Self.writeEnvelope(.resOk(id: helloID, result: Self.helloResultPayload()), to: client)
+                        while true {
+                            let env = try Self.readEnvelope(from: client)
+                            switch env {
+                            case .req(let id, "config.set", let params):
+                                if case .array(let entries)? = params["entries"] {
+                                    for item in entries {
+                                        if let key = item.objectValue?["key"]?.stringValue,
+                                           let val = item.objectValue?["value"]?.stringValue {
+                                            clientWrites.append("\(key)=\(val)")
+                                        }
+                                    }
+                                }
+                                try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client)
+                                clientWrote.fulfill()
+                            case .req(let id, _, _):
+                                try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client)
+                            case .ping(let ts):
+                                try Self.writeEnvelope(.pong(tsMs: ts), to: client)
+                            default:
+                                break
+                            }
+                        }
+                    } catch {
+                        serverErr.set("client: \(error)")
+                    }
+                }
+
+                while true {
+                    let env = try Self.readEnvelope(from: product)
+                    switch env {
+                    case .req(let id, "config.set", let params):
+                        if case .array(let entries)? = params["entries"] {
+                            for item in entries {
+                                if let key = item.objectValue?["key"]?.stringValue {
+                                    productWrites.append(key)
+                                    if key == "display.biome" || key.hasPrefix("display.") {
+                                        try Self.writeEnvelope(.resErr(
+                                            id: id,
+                                            error: ErrorObject(
+                                                code: .forbidden,
+                                                message: "role='product' is forbidden from writing protected key '\(key)'",
+                                                retryable: false
+                                            )
+                                        ), to: product)
+                                        throw OwoCtlError.invalidFrame("product host wrote protected key \(key)")
+                                    }
+                                }
+                            }
+                        }
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: product)
+                    case .req(let id, _, _):
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: product)
+                    case .ping(let ts):
+                        try Self.writeEnvelope(.pong(tsMs: ts), to: product)
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                serverErr.set("product: \(error)")
+            }
+        }
+
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmp.appendingPathComponent("vault"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmp.path]
+        )
+        defer { link.close() }
+
+        wait(for: [handshakeDone], timeout: 5.0)
+        DispatchQueue.global().async {
+            try? link.serve()
+        }
+        _ = try link.dispatcher.applyGlobalDisplayBiome("nord-clean")
+        wait(for: [clientWrote], timeout: 4.0)
+        XCTAssertNil(serverErr.get())
+        XCTAssertFalse(productWrites.items.contains("display.biome"))
+        XCTAssertEqual(clientWrites.items.last, "display.biome=nord-clean")
         link.signalStop()
     }
 
@@ -637,4 +761,11 @@ private final class LockedStringList: @unchecked Sendable {
     private var _items: [String] = []
     var items: [String] { lock.withLock { _items } }
     func append(_ item: String) { lock.withLock { _items.append(item) } }
+}
+
+private final class LockedStringBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    func set(_ next: String) { lock.withLock { value = next } }
+    func get() -> String? { lock.withLock { value } }
 }
