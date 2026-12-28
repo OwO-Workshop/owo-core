@@ -494,7 +494,7 @@ public final class MacOSTranscriptDeliveryAdapter: TranscriptDeliveryAdapter, @u
 
     public init(
         writeClipboard: @escaping @Sendable (String) -> Bool = MacOSTranscriptDeliveryAdapter.defaultWriteClipboard,
-        isAccessibilityTrusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() },
+        isAccessibilityTrusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() && CGPreflightPostEventAccess() },
         postCmdV: @escaping @Sendable () -> Bool = MacOSTranscriptDeliveryAdapter.defaultPostCmdV,
         onWarning: (@Sendable (String) -> Void)? = nil
     ) {
@@ -937,7 +937,7 @@ public final class LiveHotkeyMonitor {
     public private(set) var isStarted = false
 
     public init(
-        trustChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() },
+        trustChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() && CGPreflightPostEventAccess() },
         eventTapInstaller: (@MainActor () -> Bool)? = nil,
         fallbackInstaller: (@MainActor () -> Void)? = nil,
         fallbackTeardown: (@MainActor () -> Void)? = nil

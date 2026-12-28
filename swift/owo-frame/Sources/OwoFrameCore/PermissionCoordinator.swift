@@ -1,5 +1,6 @@
 import Foundation
 import OwoCtlSwift
+import OwoKit
 
 /// Monotonic + wall-clock time source for deterministic testing.
 public protocol FrameClock: Sendable {
@@ -244,6 +245,7 @@ public struct FramePermissionsSnapshot: Codable, Sendable, Equatable {
         watchingScreenRecording: Bool = false,
         canPromptAccessibility: Bool = true,
         canPromptScreenRecording: Bool = true,
+        screenRecordingRequiresRestart: Bool = false,
         checkedAtUnixMs: UInt64
     ) -> FramePermissionsSnapshot {
         let axItem = FramePermissionItem(
@@ -265,7 +267,7 @@ public struct FramePermissionsSnapshot: Codable, Sendable, Equatable {
             status: screenRecordingTrusted ? .granted : .notDetermined,
             canPrompt: guiCapable && !screenRecordingTrusted && canPromptScreenRecording,
             settingsUrl: FramePermissionId.screenRecording.settingsURL,
-            requiresRestart: false,
+            requiresRestart: screenRecordingRequiresRestart && !screenRecordingTrusted,
             watching: watchingScreenRecording && !screenRecordingTrusted,
             affects: FramePermissionId.screenRecording.affects,
             checkedAtUnixMs: checkedAtUnixMs
@@ -338,6 +340,10 @@ public final class PermissionCoordinator: @unchecked Sendable {
     private var hasPromptedAccessibility = false
     private var hasPromptedScreenRecording = false
     private var lastNotifiedSnapshot: FramePermissionsSnapshot?
+    private var snapshotRevision: UInt64 = 0
+    private var lastNotifiedRevision: UInt64 = 0
+    private var screenRecordingRequiresRestart = false
+    private let authPermLatch = AuthPermReportLatch()
 
     public init(
         backend: any FramePermissionBackend,
@@ -405,6 +411,7 @@ public final class PermissionCoordinator: @unchecked Sendable {
             watchingScreenRecording: srWatching,
             canPromptAccessibility: canPromptAx,
             canPromptScreenRecording: canPromptSr,
+            screenRecordingRequiresRestart: lock.withLock { screenRecordingRequiresRestart },
             checkedAtUnixMs: checkedAt
         )
     }
@@ -412,16 +419,53 @@ public final class PermissionCoordinator: @unchecked Sendable {
     @discardableResult
     public func refreshAndNotifyIfChanged(force: Bool = false) -> FramePermissionsSnapshot {
         let snapshot = currentSnapshot()
+        let revision: UInt64 = lock.withLock {
+            snapshotRevision &+= 1
+            return snapshotRevision
+        }
         let callback: SnapshotHandler? = lock.withLock {
             let changed = force || lastNotifiedSnapshot.map { !$0.isEquivalentIgnoringTimestamps(to: snapshot) } ?? true
-            if changed {
+            if changed, revision >= lastNotifiedRevision {
                 lastNotifiedSnapshot = snapshot
+                lastNotifiedRevision = revision
                 return onSnapshotChanged
             }
             return nil
         }
         callback?(snapshot)
         return snapshot
+    }
+
+    /// Prepares a reconnect-safe `auth.perm_report` for `dev.owo.frame`.
+    public func prepareAuthPermReport() -> AuthPermReportLatch.PreparedReport? {
+        let snap = currentSnapshot()
+        let kit = PermissionsSnapshotV1(
+            serviceId: snap.serviceId,
+            guiCapable: snap.guiCapable,
+            items: snap.items.map { item in
+                PermissionItemV1(
+                    id: item.id,
+                    label: item.label,
+                    required: item.required,
+                    status: PermissionStatusV1(rawValue: item.status.rawValue) ?? .denied,
+                    canPrompt: item.canPrompt,
+                    settingsUrl: item.settingsUrl,
+                    requiresRestart: item.requiresRestart,
+                    watching: item.watching,
+                    affects: item.affects,
+                    checkedAtUnixMs: item.checkedAtUnixMs
+                )
+            }
+        )
+        return authPermLatch.prepareIfChanged(bundleId: "dev.owo.frame", snapshot: kit)
+    }
+
+    public func markAuthPermReported(_ token: AuthPermReportLatch.Token) {
+        _ = authPermLatch.markReported(token)
+    }
+
+    public func resetAuthPermReportLatch() {
+        authPermLatch.reset()
     }
 
     /// Action-time missing permission handler with strict 5 s debounce so rapid hotkey presses
@@ -524,14 +568,18 @@ public final class PermissionCoordinator: @unchecked Sendable {
         } else {
             switch permission {
             case .accessibility:
-                let alreadyPrompted = lock.withLock { hasPromptedAccessibility }
-                if mode == .auto && alreadyPrompted {
-                    // Already denied after prompt: deep-link System Settings Privacy -> Accessibility.
+                let alreadyPrompted: Bool = lock.withLock {
+                    if mode == .auto && hasPromptedAccessibility {
+                        return true
+                    }
+                    hasPromptedAccessibility = true
+                    return false
+                }
+                if alreadyPrompted {
                     actionTaken = backend.openAccessibilitySettings()
                         ? "opened_settings"
                         : "settings_url_returned"
                 } else {
-                    lock.withLock { hasPromptedAccessibility = true }
                     backend.activateAppForPrompt()
                     let grantedNow = backend.requestAccessibilityPrompt()
                     if grantedNow || backend.isAccessibilityTrusted() {
@@ -546,22 +594,29 @@ public final class PermissionCoordinator: @unchecked Sendable {
                 }
 
             case .screenRecording:
-                let alreadyPrompted = lock.withLock { hasPromptedScreenRecording }
-                if mode == .auto && alreadyPrompted {
+                let alreadyPrompted: Bool = lock.withLock {
+                    if mode == .auto && hasPromptedScreenRecording {
+                        return true
+                    }
+                    hasPromptedScreenRecording = true
+                    return false
+                }
+                if alreadyPrompted {
                     actionTaken = backend.openScreenRecordingSettings()
                         ? "opened_settings"
                         : "settings_url_returned"
                 } else {
-                    lock.withLock { hasPromptedScreenRecording = true }
                     backend.activateAppForPrompt()
                     let grantedNow = backend.requestScreenRecordingPrompt()
                     if grantedNow || backend.isScreenRecordingTrusted() {
                         lock.withLock {
                             _ = watchingUntilMs.removeValue(forKey: .screenRecording)
                             hasPromptedScreenRecording = false
+                            screenRecordingRequiresRestart = false
                         }
                         actionTaken = "rearmed"
                     } else {
+                        lock.withLock { screenRecordingRequiresRestart = true }
                         actionTaken = "prompted"
                     }
                 }

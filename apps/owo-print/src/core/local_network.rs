@@ -6,7 +6,10 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
@@ -19,8 +22,11 @@ use crate::daemon::{
     write_json_frame,
 };
 
-/// Canonical macOS bundle identifier for `OwO Print.app`.
+/// Canonical macOS bundle identifier for `OwO Print.app` packaging / LaunchAgent identity.
 pub const PRINT_BUNDLE_ID: &str = "dev.owo.printd";
+
+/// Canonical `auth.perm_report` bundle identifier (`dev.owo.printd` remains a packaging alias).
+pub const PRINT_AUTH_BUNDLE_ID: &str = "dev.owo.print";
 
 /// Canonical permission identifier in `owo-authd` (`auth.perm_report`).
 pub const LOCAL_NETWORK_PERMISSION_ID: &str = "local_network";
@@ -231,7 +237,7 @@ pub fn clamp_preflight_timeout(timeout: Duration) -> Duration {
 pub fn build_auth_perm_report_params(status: LocalNetworkStatus) -> Value {
     json!({
         "host_id": "local",
-        "bundle_id": PRINT_BUNDLE_ID,
+        "bundle_id": PRINT_AUTH_BUNDLE_ID,
         "permission": LOCAL_NETWORK_PERMISSION_ID,
         "status": status.as_str(),
     })
@@ -265,9 +271,26 @@ fn build_auth_perm_report_service_call_with_timeout(
     })
 }
 
-/// Best-effort outbound `AF_UNIX` report of `dev.owo.printd`'s `local_network` permission status
+fn daemon_ln_status_tx() -> &'static watch::Sender<Option<LocalNetworkStatus>> {
+    static TX: OnceLock<watch::Sender<Option<LocalNetworkStatus>>> = OnceLock::new();
+    TX.get_or_init(|| watch::channel(None).0)
+}
+
+/// Records the latest Local Network status for the primary `owo-printd` daemon session.
+pub fn publish_daemon_local_network_status(status: LocalNetworkStatus) {
+    let _ = daemon_ln_status_tx().send(Some(status));
+}
+
+/// Subscribes to Local Network status updates consumed by the primary daemon session.
+#[must_use]
+pub fn subscribe_daemon_local_network_status() -> watch::Receiver<Option<LocalNetworkStatus>> {
+    daemon_ln_status_tx().subscribe()
+}
+
+/// Best-effort outbound `AF_UNIX` report of `dev.owo.print`'s `local_network` permission status
 /// to `owo-authd` via `owod.sock` (`service.call` -> `service_id: "auth"`, `action: "perm_report"`).
 ///
+/// Used by one-shot CLI paths (`--doctor`, onboard) that have no live daemon session.
 /// Always bounded by `timeout` (clamped `<= 3s`) and never returns an error that blocks startup or
 /// `--doctor` if `owod` or `owo-authd` is offline or predates `owo-core#447`.
 pub async fn report_local_network_permission_best_effort(

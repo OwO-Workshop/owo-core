@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 @preconcurrency import AVFoundation
+import CoreGraphics
 import Foundation
 import OwoCtlSwift
 import OwoKit
@@ -136,7 +137,7 @@ public struct SpeakPermissionsSnapshot: Sendable, Hashable {
         @unknown default: speech = .restricted
         }
         return Self(microphone: media(.audio), speech: speech,
-                    accessibility: AXIsProcessTrusted() ? .granted : .denied, camera: media(.video))
+                    accessibility: (AXIsProcessTrusted() && CGPreflightPostEventAccess()) ? .granted : .denied, camera: media(.video))
     }
 }
 
@@ -207,7 +208,8 @@ public final class LiveMacOSPermissionBackend: SpeakPermissionBackend, @unchecke
     @discardableResult
     public func requestAccessibility(prompt: Bool) -> SpeakPermission {
         let options = ["AXTrustedCheckOptionPrompt": prompt] as CFDictionary
-        return AXIsProcessTrustedWithOptions(options) ? .granted : .denied
+        _ = AXIsProcessTrustedWithOptions(options)
+        return (AXIsProcessTrusted() && CGPreflightPostEventAccess()) ? .granted : .denied
     }
 
     public func openSettings(url rawURL: String) {

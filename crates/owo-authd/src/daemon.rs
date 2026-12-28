@@ -145,6 +145,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
     /// Publishes fresh read-only `StateTable` snapshots to `owod` using one-way `notify`
     /// frames so in-flight responses never interleave with request replies.
     pub fn publish_state_snapshots(&mut self) -> Result<(), AuthError> {
+        self.refresh_fleet_health_inputs();
         for params in self.service.build_state_publications()? {
             let map = to_json_map(&params)?;
             let env = Envelope::Notify {
@@ -513,6 +514,45 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         let id = self.next_odd_id;
         self.next_odd_id = self.next_odd_id.saturating_add(2);
         id
+    }
+
+    fn refresh_fleet_health_inputs(&mut self) {
+        let health = self.rpc_map("service.health", Map::new()).ok();
+        let entries = self
+            .rpc_map("state.get", Map::new())
+            .ok()
+            .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        self.service.set_fleet_health_inputs(health, entries);
+    }
+
+    fn rpc_map(&mut self, method: &str, params: Map<String, Value>) -> Result<Map<String, Value>, AuthError> {
+        let id = self.alloc_odd_id();
+        write_frame(
+            &mut self.stream,
+            &Envelope::Req {
+                id,
+                method: method.to_owned(),
+                params,
+            },
+            self.max_frame_bytes,
+        )?;
+        loop {
+            match read_frame(&mut self.stream, self.max_frame_bytes)? {
+                Envelope::ResOk { id: rid, result } if rid == id => return Ok(result),
+                Envelope::ResErr { id: rid, error } if rid == id => {
+                    return Err(AuthError::Ctl(CtlError::Remote(error)));
+                }
+                Envelope::Ping { ts_ms } => {
+                    write_frame(
+                        &mut self.stream,
+                        &Envelope::Pong { ts_ms },
+                        self.max_frame_bytes,
+                    )?;
+                }
+                other => self.pending_inbound.push_back(other),
+            }
+        }
     }
 
     fn request_config_refresh(&mut self, target: ConfigSyncKey) -> Result<(), AuthError> {

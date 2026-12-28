@@ -27,6 +27,9 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 use crate::core::domain::PrinterTelemetry;
+use crate::core::local_network::{
+    build_auth_perm_report_service_call, subscribe_daemon_local_network_status, LocalNetworkStatus,
+};
 use crate::service::{
     PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, print_ability_manifest,
 };
@@ -740,6 +743,20 @@ async fn run_daemon_session_inner(
     };
     *handshaken = true;
 
+    let mut ln_status_rx = subscribe_daemon_local_network_status();
+    let mut perm_report_req_id = 3u64;
+    let mut last_reported_ln: Option<LocalNetworkStatus> = None;
+    let initial_ln = *ln_status_rx.borrow();
+    if let Some(status) = initial_ln {
+        write_json_frame(
+            &mut stream,
+            &build_auth_perm_report_service_call(perm_report_req_id, status),
+        )
+        .await?;
+        last_reported_ln = Some(status);
+        perm_report_req_id = perm_report_req_id.saturating_add(2);
+    }
+
     // PrintService outlives a single owod session, so every loop exit must stop SHM cameras.
     /// Stops every `PrintService` camera stream when this session function returns.
     struct CloseCameraStreamsOnSessionEnd<'a> {
@@ -763,6 +780,21 @@ async fn run_daemon_session_inner(
                 service.close_all_camera_streams();
                 let _ = stream.shutdown().await;
                 return Ok(SessionOutcome::Shutdown);
+            }
+            ln_changed = ln_status_rx.changed() => {
+                let next_ln = *ln_status_rx.borrow();
+                if ln_changed.is_ok()
+                    && let Some(status) = next_ln
+                    && last_reported_ln != Some(status)
+                {
+                    write_json_frame(
+                        &mut stream,
+                        &build_auth_perm_report_service_call(perm_report_req_id, status),
+                    )
+                    .await?;
+                    last_reported_ln = Some(status);
+                    perm_report_req_id = perm_report_req_id.saturating_add(2);
+                }
             }
             telem_res = wait_telemetry_change(telem_rx.as_mut()) => {
                 match telem_res {

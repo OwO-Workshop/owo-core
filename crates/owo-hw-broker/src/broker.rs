@@ -2050,6 +2050,8 @@ pub fn run_owod_service_loop_with_wake(
 struct PublishedHwState {
     display_active: Option<DisplayActiveState>,
     permissions: Option<PermissionsState>,
+    reported_input_monitoring: Option<&'static str>,
+    next_perm_report_id: u64,
 }
 
 impl PublishedHwState {
@@ -2098,6 +2100,58 @@ impl PublishedHwState {
             )?;
             self.permissions = Some(permissions.clone());
         }
+        self.report_input_monitoring_if_changed(stream, permissions, max_frame_bytes)?;
+        Ok(())
+    }
+
+    fn report_input_monitoring_if_changed<W: io::Write>(
+        &mut self,
+        stream: &mut W,
+        permissions: &PermissionsState,
+        max_frame_bytes: usize,
+    ) -> Result<(), HwError> {
+        let Some(item) = permissions.items.first() else {
+            return Ok(());
+        };
+        let status = match item.status {
+            PermissionStatus::Granted => "granted",
+            PermissionStatus::Denied => "denied",
+            PermissionStatus::NotDetermined => "not_determined",
+        };
+        if self.reported_input_monitoring == Some(status) {
+            return Ok(());
+        }
+        if self.next_perm_report_id == 0 {
+            self.next_perm_report_id = 101;
+        }
+        let req_id = self.next_perm_report_id;
+        self.next_perm_report_id = self.next_perm_report_id.saturating_add(2);
+        let arguments = owo_ctl::tcc_gate::permissions::auth_perm_report_args(
+            "dev.owo.hw-broker",
+            "input_monitoring",
+            status,
+        );
+        let argument_map = arguments.as_object().cloned().ok_or_else(|| {
+            HwError::InvalidParams("auth.perm_report arguments must be a JSON object".into())
+        })?;
+        let call = ServiceCallParams {
+            service_id: "auth".to_owned(),
+            action: "perm_report".to_owned(),
+            arguments: argument_map,
+            timeout_ms: Some(2_000),
+            call_stack: Vec::new(),
+            deadline_unix_ms: None,
+            idempotency_key: None,
+            target_host: None,
+            approval_token: None,
+        };
+        let env = Envelope::Req {
+            id: req_id,
+            method: "service.call".to_owned(),
+            params: to_json_map(&call)?,
+        };
+        write_frame(stream, &env, max_frame_bytes)?;
+        self.reported_input_monitoring = Some(status);
         Ok(())
     }
 }

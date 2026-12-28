@@ -12,7 +12,7 @@ public final class LiveFramePermissionBackend: FramePermissionBackend, @unchecke
     public init() {}
 
     public func isAccessibilityTrusted() -> Bool {
-        AXIsProcessTrusted()
+        AXIsProcessTrusted() && CGPreflightPostEventAccess()
     }
 
     @discardableResult
@@ -70,7 +70,7 @@ public final class LiveFramePermissionBackend: FramePermissionBackend, @unchecke
 /// Watches macOS Accessibility trust live with 0% idle CPU once trusted:
 /// - `DistributedNotificationCenter` `"com.apple.accessibility.api"` (immediate + 250 ms recheck)
 /// - `NSApplication.didBecomeActiveNotification`
-/// - Bounded 1 s timer while untrusted, cancelled immediately once trusted.
+/// - Bounded 1 s timer while untrusted, cancelled immediately once trusted or watch TTL expires.
 public final class AccessibilityTrustWatcher: @unchecked Sendable {
     public static let accessibilityNotificationName = Notification.Name("com.apple.accessibility.api")
 
@@ -95,17 +95,21 @@ public final class AccessibilityTrustWatcher: @unchecked Sendable {
     private var lastTrusted: Bool?
     private var started = false
     private var stopped = false
+    private let watchTTLMs: UInt64
+    private var pollStartedAtMs: UInt64?
 
     public init(
         isTrustedProvider: @escaping @Sendable () -> Bool,
         onTrustChanged: @escaping @Sendable (Bool) -> Void,
         pollIntervalSec: TimeInterval = 1.0,
+        watchTTLMs: UInt64 = 120_000,
         distributedCenter: NotificationCenter? = DistributedNotificationCenter.default(),
         appCenter: NotificationCenter? = NotificationCenter.default
     ) {
         self.isTrustedProvider = isTrustedProvider
         self.onTrustChanged = onTrustChanged
         self.pollIntervalSec = max(0.05, pollIntervalSec)
+        self.watchTTLMs = watchTTLMs
         self.distributedCenter = distributedCenter
         self.appCenter = appCenter
     }
@@ -162,6 +166,10 @@ public final class AccessibilityTrustWatcher: @unchecked Sendable {
             if trusted {
                 pollTimer?.cancel()
                 pollTimer = nil
+                pollStartedAtMs = nil
+            } else if watchTTLExpiredLocked() {
+                pollTimer?.cancel()
+                pollTimer = nil
             } else {
                 startPollingLocked()
             }
@@ -215,8 +223,20 @@ public final class AccessibilityTrustWatcher: @unchecked Sendable {
         }
     }
 
+    private func nowMs() -> UInt64 {
+        UInt64(ProcessInfo.processInfo.systemUptime * 1_000.0)
+    }
+
+    private func watchTTLExpiredLocked() -> Bool {
+        guard let startedAt = pollStartedAtMs else { return false }
+        return nowMs() &- startedAt >= watchTTLMs
+    }
+
     private func startPollingLocked() {
-        guard !stopped, pollTimer == nil else { return }
+        guard !stopped, pollTimer == nil, !watchTTLExpiredLocked() else { return }
+        if pollStartedAtMs == nil {
+            pollStartedAtMs = nowMs()
+        }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let intervalMs = Int(max(50, pollIntervalSec * 1_000.0))
         timer.schedule(

@@ -3747,6 +3747,12 @@ fn perm_audit_security_framework_detects_adhoc_tampered_and_team_dr(
         })?;
     }
     let pubs = svc.build_state_publications()?;
+    let fleet_health = pubs
+        .iter()
+        .find(|p| p.key == "fleet.health")
+        .ok_or("missing fleet.health publication")?;
+    fleet_health.validate()?;
+    assert!(fleet_health.payload.get("permissions_needing_action").is_some());
     let perm_pub = pubs
         .iter()
         .find(|p| p.key == STATE_KEY_PERMISSIONS_LOCAL)
@@ -4713,6 +4719,7 @@ fn review_ratchet_state_bounds_logout_probe_aliases_and_resolve_ref_ownership_47
     let pubs = svc.build_state_publications()?;
     assert!(pubs.iter().any(|p| p.key == "host.local"));
     assert!(pubs.iter().any(|p| p.key == "fleet"));
+    assert!(pubs.iter().any(|p| p.key == "fleet.health"));
     for p in &pubs {
         p.validate()?;
     }
@@ -4974,5 +4981,59 @@ fn zero_wakeup_event_reactor_idles_without_timer_wakeups_and_wakes_on_pipe(
     );
     drop(wake_pipe);
     server.stop();
+    Ok(())
+}
+
+#[test]
+fn issue_586_print_alias_camera_copy_and_fleet_health_projection(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use owo_authd::{PermGuideRequest, PermListRequest, PermReportRequest, TccStatus};
+
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    svc.perm_report(PermReportRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.printd".into(),
+        permission: Some("local_network".into()),
+        status: Some(TccStatus::Denied),
+        permissions: None,
+    })?;
+    svc.perm_report(PermReportRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.speak".into(),
+        permission: Some("camera".into()),
+        status: Some(TccStatus::Denied),
+        permissions: None,
+    })?;
+
+    let listed = svc.perm_list(&PermListRequest {
+        host_id: Some("local".into()),
+        bundle_id: Some("dev.owo.printd".into()),
+    })?;
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].bundle_id, "dev.owo.print");
+
+    let guide = svc.perm_guide(&PermGuideRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.speak".into(),
+        permission: "camera".into(),
+    })?;
+    assert!(guide.why_copy.contains("OwO Speak"), "{}", guide.why_copy);
+    assert!(!guide.why_copy.contains("OwO Frame"), "{}", guide.why_copy);
+
+    let pubs = svc.build_state_publications()?;
+    let fleet = pubs
+        .iter()
+        .find(|p| p.key == "fleet.health")
+        .ok_or("missing fleet.health")?;
+    assert!(
+        fleet.payload["permissions_needing_action"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
     Ok(())
 }

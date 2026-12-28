@@ -483,6 +483,17 @@ pub fn summarize_fleet_health(
     health: Option<&Map<String, Value>>,
     state_entries: &[Value],
 ) -> FleetHealthSummary {
+    if let Some(projected) =
+        owo_ctl::tcc_gate::permissions::fleet_health_from_state_entries(state_entries)
+    {
+        return FleetHealthSummary {
+            owod_ok: projected.owod_ok,
+            online_daemons: projected.online_daemons,
+            total_daemons: projected.total_daemons,
+            version_mismatch_count: projected.version_mismatch_count,
+            permissions_needing_action: projected.permissions_needing_action,
+        };
+    }
     let Some(health_map) = health else {
         return FleetHealthSummary::default();
     };

@@ -101,6 +101,15 @@ struct OwoFrameMain {
             permissions: permissions
         )
         let session = FrameDaemonSession(socketPath: socketPath, controller: controller, standaloneFallback: true)
+        let trustWatcher = AccessibilityTrustWatcher(
+            isTrustedProvider: { permBackend.isAccessibilityTrusted() },
+            onTrustChanged: { _ in
+                _ = permissions.refreshAndNotifyIfChanged(force: true)
+                session.markStateDirty()
+            }
+        )
+        trustWatcher.start()
+        defer { trustWatcher.stop() }
 
         controller.setQuitHandler {
             session.requestStop()

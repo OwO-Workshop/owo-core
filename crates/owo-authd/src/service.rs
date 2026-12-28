@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use owo_ctl::agent_profile::{canonical_profile_id, ProviderQuotaReading};
@@ -617,6 +618,14 @@ pub struct AuthService<K: KeychainBackend> {
     audited_bare_daemons: BTreeSet<String>,
     audited_app_bundles: BTreeSet<String>,
     seq: AtomicU64,
+    fleet_health_cache: Mutex<FleetHealthCache>,
+}
+
+/// Cached `service.health` + `state.get` inputs used to publish `auth:fleet.health`.
+#[derive(Debug, Default)]
+struct FleetHealthCache {
+    health: Option<Map<String, Value>>,
+    state_entries: Vec<Value>,
 }
 
 impl<K: KeychainBackend> AuthService<K> {
@@ -644,6 +653,19 @@ impl<K: KeychainBackend> AuthService<K> {
             audited_bare_daemons: BTreeSet::new(),
             audited_app_bundles: BTreeSet::new(),
             seq: AtomicU64::new(1),
+            fleet_health_cache: Mutex::new(FleetHealthCache::default()),
+        }
+    }
+
+    /// Stores the latest hub health snapshot used by `auth:fleet.health`.
+    pub fn set_fleet_health_inputs(
+        &self,
+        health: Option<Map<String, Value>>,
+        state_entries: Vec<Value>,
+    ) {
+        if let Ok(mut cache) = self.fleet_health_cache.lock() {
+            cache.health = health;
+            cache.state_entries = state_entries;
         }
     }
 
@@ -2001,12 +2023,15 @@ impl<K: KeychainBackend> AuthService<K> {
     /// Lists recorded macOS TCC permissions and DR audit results (`auth.perm_list`, read-only).
     pub fn perm_list(&self, req: &PermListRequest) -> Result<PermListResult, AuthError> {
         let host_id = validate_query_host_id(req.host_id.as_deref())?;
-        if let Some(ref bid) = req.bundle_id {
+        let canonical_filter = if let Some(ref bid) = req.bundle_id {
             validate_bundle_id(bid)?;
-        }
+            Some(owo_ctl::tcc_gate::permissions::canonical_bundle_id(bid))
+        } else {
+            None
+        };
         let rows = self
             .store
-            .list_host_permissions(&host_id, req.bundle_id.as_deref())?;
+            .list_host_permissions(&host_id, canonical_filter.as_deref())?;
         let (missing_count, unstable_dr_count) = count_permission_issues(&rows);
         let items = rows
             .into_iter()
@@ -2025,6 +2050,7 @@ impl<K: KeychainBackend> AuthService<K> {
     pub fn perm_report(&mut self, req: PermReportRequest) -> Result<PermReportResult, AuthError> {
         let (raw_host, bundle_id, entries) = req.into_entries()?;
         let host_id = validate_concrete_host_id(raw_host.as_deref())?;
+        let bundle_id = owo_ctl::tcc_gate::permissions::canonical_bundle_id(&bundle_id);
         let updated = self
             .store
             .upsert_host_permissions_batch(&host_id, &bundle_id, &entries)?;
@@ -2148,10 +2174,11 @@ impl<K: KeychainBackend> AuthService<K> {
     pub fn perm_guide(&self, req: &PermGuideRequest) -> Result<PermGuideResult, AuthError> {
         let host_id = validate_concrete_host_id(req.host_id.as_deref())?;
         validate_bundle_id(&req.bundle_id)?;
+        let bundle_id = owo_ctl::tcc_gate::permissions::canonical_bundle_id(&req.bundle_id);
         let _ = validate_permission_id(&req.permission, true)?;
         let existing =
             self.store
-                .get_host_permission(&host_id, &req.bundle_id, &req.permission)?;
+                .get_host_permission(&host_id, &bundle_id, &req.permission)?;
         let current_status = existing
             .as_ref()
             .map_or(TccStatus::Unknown, |rec| rec.status);
@@ -2166,13 +2193,13 @@ impl<K: KeychainBackend> AuthService<K> {
                 .store
                 .get_host_permission(
                     &host_id,
-                    &req.bundle_id,
+                    &bundle_id,
                     crate::permissions::CODE_SIGNING_PERMISSION_ID,
                 )?
                 .map(|rec| rec.dr_stable),
             None => None,
         };
-        build_permission_guide(&req.bundle_id, &req.permission, current_status, dr_stable)
+        build_permission_guide(&bundle_id, &req.permission, current_status, dr_stable)
     }
 
     fn build_permissions_state_publication(&self) -> Result<StatePublishParams, AuthError> {
@@ -2278,6 +2305,95 @@ impl<K: KeychainBackend> AuthService<K> {
             compact_items.pop();
             truncated = true;
         }
+    }
+
+    fn build_fleet_health_publication(&self) -> Result<StatePublishParams, AuthError> {
+        let rows = self
+            .store
+            .list_host_permissions(RESERVED_HOST_LOCAL, None)?;
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|rec| {
+                json!({
+                    "bundle_id": owo_ctl::tcc_gate::permissions::canonical_bundle_id(&rec.bundle_id),
+                    "id": rec.permission,
+                    "permission": rec.permission,
+                    "status": rec.status.as_str(),
+                    "required": true,
+                    "dr_stable": rec.dr_stable,
+                    "dr_fingerprint": rec.dr_fingerprint,
+                })
+            })
+            .collect();
+        let latched_folders: Vec<Value> = self
+            .workspace
+            .latched_folder_slugs()
+            .into_iter()
+            .map(|slug| Value::String(slug.to_owned()))
+            .collect();
+        let mut local_entries = vec![json!({
+            "service_id": AUTH_SERVICE_ID,
+            "key": STATE_KEY_PERMISSIONS_LOCAL,
+            "payload": {
+                "items": items,
+                "latched_folders": latched_folders,
+            }
+        })];
+        let (health, extra_entries) = self
+            .fleet_health_cache
+            .lock()
+            .map(|cache| (cache.health.clone(), cache.state_entries.clone()))
+            .unwrap_or((None, Vec::new()));
+        local_entries.extend(extra_entries.into_iter().filter(|entry| {
+            let key = entry.get("key").and_then(Value::as_str);
+            let svc = entry.get("service_id").and_then(Value::as_str);
+            key != Some(owo_ctl::tcc_gate::permissions::STATE_KEY_FLEET_HEALTH)
+                && !(svc == Some(AUTH_SERVICE_ID) && key == Some(STATE_KEY_PERMISSIONS_LOCAL))
+        }));
+        let health_map = health.or_else(|| {
+            let mut map = Map::new();
+            map.insert("services".to_owned(), Value::Array(Vec::new()));
+            Some(map)
+        });
+        let summary = owo_ctl::tcc_gate::permissions::summarize_fleet_health(
+            health_map.as_ref(),
+            &local_entries,
+        );
+        let summary_state = if !summary.owod_ok
+            || summary.permissions_needing_action > 0
+            || summary.version_mismatch_count > 0
+        {
+            SummaryState::Alert
+        } else {
+            SummaryState::Happy
+        };
+        let mut payload = Map::new();
+        payload.insert("owod_ok".to_owned(), Value::Bool(summary.owod_ok));
+        payload.insert(
+            "online_daemons".to_owned(),
+            Value::from(summary.online_daemons as u64),
+        );
+        payload.insert(
+            "total_daemons".to_owned(),
+            Value::from(summary.total_daemons as u64),
+        );
+        payload.insert(
+            "version_mismatch_count".to_owned(),
+            Value::from(summary.version_mismatch_count as u64),
+        );
+        payload.insert(
+            "permissions_needing_action".to_owned(),
+            Value::from(summary.permissions_needing_action as u64),
+        );
+        let params = StatePublishParams {
+            service_id: AUTH_SERVICE_ID.to_owned(),
+            key: owo_ctl::tcc_gate::permissions::STATE_KEY_FLEET_HEALTH.to_owned(),
+            summary_state: Some(summary_state),
+            payload,
+            host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
+        };
+        params.validate()?;
+        Ok(params)
     }
 
     /// Builds bounded, immutable read-only `StateTable` projections (`<= 4 KiB` each) under
@@ -2433,6 +2549,7 @@ impl<K: KeychainBackend> AuthService<K> {
         publications.insert(0, fleet_params);
 
         publications.push(self.build_permissions_state_publication()?);
+        publications.push(self.build_fleet_health_publication()?);
 
         if !self.provider_quotas.is_empty() {
             let mut providers_obj = Map::new();

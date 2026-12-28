@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 
 @_silgen_name("flock")
 private func framePosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
@@ -499,6 +500,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
     private var _stateDirty = true
     private var _dirEventPending = false
     private var _pendingLogs: [LogEmitParams] = []
+    private var _authServiceOnline = false
 
     public init(
         socketPath: String,
@@ -696,6 +698,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
                     for entry in try controller.allStatePublishes() {
                         _ = try client.publishState(entry)
                     }
+                    reportAuthPermIfNeeded(client)
                 } catch OwoCtlError.remoteError(let errObj) {
                     logError("state_publish_error", OwoCtlError.remoteError(errObj))
                 } catch {
@@ -815,10 +818,46 @@ public final class FrameDaemonSession: @unchecked Sendable {
             for entry in try controller.allStatePublishes() {
                 _ = try client.publishState(entry)
             }
+            controller.permissions.resetAuthPermReportLatch()
+            try refreshAuthServiceOnline(client)
+            reportAuthPermIfNeeded(client)
             return client
         } catch {
             client.close()
             throw error
+        }
+    }
+
+    /// Discovers whether `auth` is online. Isolated hubs that reject discover stay report-silent.
+    private func refreshAuthServiceOnline(_ client: OwoCtlClient<UnixSocketStream>) throws {
+        do {
+            let discovered = try client.discoverServices()
+            let online = discovered.products.contains { $0.online && $0.serviceId == "auth" }
+            lock.withLock { _authServiceOnline = online }
+        } catch let err as OwoCtlError {
+            switch err {
+            case .remoteError, .invalidParams:
+                lock.withLock { _authServiceOnline = false }
+            default:
+                throw err
+            }
+        }
+    }
+
+    /// Best-effort `auth.perm_report` after `service.discover` shows `auth` online.
+    private func reportAuthPermIfNeeded(_ client: OwoCtlClient<UnixSocketStream>) {
+        guard lock.withLock({ _authServiceOnline }) else { return }
+        guard let prepared = controller.permissions.prepareAuthPermReport() else { return }
+        do {
+            _ = try client.callService(ServiceCallParams(
+                serviceId: AuthPermReport.serviceId,
+                action: AuthPermReport.action,
+                arguments: prepared.arguments,
+                timeoutMs: 2_000
+            ))
+            controller.permissions.markAuthPermReported(prepared.token)
+        } catch {
+            logError("auth_perm_report_failed", error)
         }
     }
 

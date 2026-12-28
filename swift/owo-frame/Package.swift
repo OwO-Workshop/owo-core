@@ -25,6 +25,7 @@ let package = Package(
             name: "OwoFrameCore",
             dependencies: [
                 .product(name: "OwoCtlSwift", package: "owo-macros"),
+                .product(name: "OwoKit", package: "owo-macros"),
             ],
             path: "Sources/OwoFrameCore"
         ),
@@ -33,6 +34,7 @@ let package = Package(
             dependencies: [
                 "OwoFrameCore",
                 .product(name: "OwoCtlSwift", package: "owo-macros"),
+                .product(name: "OwoKit", package: "owo-macros"),
             ],
             path: "Sources/OwoFrameApp"
         ),
@@ -42,6 +44,7 @@ let package = Package(
                 "OwoFrameCore",
                 "owo-frame",
                 .product(name: "OwoCtlSwift", package: "owo-macros"),
+                .product(name: "OwoKit", package: "owo-macros"),
             ],
             path: "Tests/OwoFrameTests"
         ),
