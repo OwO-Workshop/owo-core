@@ -1,7 +1,7 @@
 //! Hardware OLED display push planner (`hw.lease_acquire`, `hw.lease_release`,
-//! `hw.asset_upload`, `hw.draw`) strictly gated on `hw.display_active == true`.
+//! `hw.asset_upload`, `hw.draw`) gated on habitat active and `hw.display_active == true`.
 //!
-//! When `hw.display_active == false`, this module performs `0` asset hashes/uploads and emits
+//! When either gate is false, this module performs `0` asset hashes/uploads and emits
 //! `0` hardware RPC calls (`0%` HW CPU).
 
 use std::collections::BTreeSet;
@@ -581,7 +581,7 @@ pub fn compute_hw_asset_blake3(width: u16, height: u16, pixels_rgb565: &[u16]) -
     blake3_hex(&preimage)
 }
 
-/// Strict `hw.display_active`-gated hardware push state machine.
+/// Habitat- and `hw.display_active`-gated hardware push state machine.
 #[derive(Debug, Default)]
 pub struct HwDisplayPusher {
     hw_display_active: bool,
