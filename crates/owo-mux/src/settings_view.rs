@@ -55,6 +55,8 @@ pub const DEDICATED_SYNC_CONFIG_KEYS: &[&str] = &[
     "buddy.enabled",
     "buddy.brain",
     "helper.agent",
+    "context_agent.agent",
+    "context_agent.effort",
 ];
 
 /// Returns `true` when `key` is persisted by a dedicated Mux sync path.
@@ -388,6 +390,20 @@ impl SettingsViewState {
                     "default_value": "No permissions reported yet",
                     "description": "Live per-app macOS TCC permissions, DR signing health, latched folder scopes, and System Settings walkthroughs.",
                     "readOnly": true
+                },
+                {
+                    "key": "context_agent.agent",
+                    "title": "Context Agent",
+                    "value_type": "string",
+                    "default_value": "auto",
+                    "description": "Coding agent spawned for contextual side-panel sessions (auto, off, buddy, or any AgentRegistry slug)."
+                },
+                {
+                    "key": "context_agent.effort",
+                    "title": "Context Agent Effort",
+                    "value_type": { "enum": ["low", "fast", "medium", "high"] },
+                    "default_value": "low",
+                    "description": "Reasoning or speed tier for contextual coding-agent PTY sessions. fast aliases low."
                 },
                 {
                     "key": "mux.font_family",
@@ -4618,6 +4634,9 @@ fn sanitize_default_value(val: Option<Value>, is_secret: bool) -> Option<Value> 
 }
 
 fn category_from_key(key: &str) -> String {
+    if key.starts_with("context_agent.") || key == "helper.agent" {
+        return "buddy".to_owned();
+    }
     key.split('.')
         .next()
         .unwrap_or("general")
@@ -4702,6 +4721,8 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         assert!(is_dedicated_sync_config_key("helper.agent"));
         assert!(DEDICATED_SYNC_CONFIG_KEYS.contains(&"helper.agent"));
+        assert!(is_dedicated_sync_config_key("context_agent.agent"));
+        assert!(is_dedicated_sync_config_key("context_agent.effort"));
         assert_eq!(
             DEDICATED_SYNC_CONFIG_KEYS
                 .iter()

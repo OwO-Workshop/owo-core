@@ -655,7 +655,8 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
             profile: Some("work".into()),
         }],
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
 
     // Verify `spawn_configs` holds ZERO credential bytes and ZERO injected secret env keys.
     let cached = svc
@@ -722,7 +723,8 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
             profile: Some(cred_val.clone()),
         }],
         spawn_pty: false,
-    });
+            ..Default::default()
+        });
     assert!(raw_in_binding.is_err());
 
     let dup_binding = svc.create_session(CreateSessionParams {
@@ -752,7 +754,8 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
             },
         ],
         spawn_pty: false,
-    });
+            ..Default::default()
+        });
     assert!(dup_binding.is_err());
 
     // Spoofed dangerous env var (`DYLD_INSERT_LIBRARIES`) must fail closed without creating DB row.
@@ -787,7 +790,8 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
             profile: Some("work".into()),
         }],
         spawn_pty: true,
-    });
+            ..Default::default()
+        });
     assert!(evil_res.is_err());
     assert!(
         svc.store().get_session("bad-dyld")?.is_none(),
@@ -829,6 +833,7 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
                 profile: Some("work".into()),
             }],
             spawn_pty: true,
+            ..Default::default()
         })
         .is_err());
 
@@ -865,6 +870,7 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
                 profile: Some("org:prod".into()),
             }],
             spawn_pty: true,
+            ..Default::default()
         })
         .is_err());
 
@@ -914,6 +920,7 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
                 profile: Some("org:prod".into()),
             }],
             spawn_pty: true,
+            ..Default::default()
         })
         .is_err());
     assert!(svc.store().get_session("missing-kc")?.is_none());
@@ -941,7 +948,8 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
             profile: Some("org:prod".into()),
         }],
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
     assert_eq!(colon_view.agent_profile, "claude");
     // Legacy `auth_handoff("claude", ...)` MUST NOT touch a session decoupled to `bedrock`.
     let no_hit = svc.execute_auth_handoff("claude", "personal", None)?;

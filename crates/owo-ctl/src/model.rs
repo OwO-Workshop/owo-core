@@ -1101,6 +1101,7 @@ pub struct CommandSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub output_schema: Map<String, Value>,
     pub risk_tier: RiskTier,
     /// Advisory UI metadata indicating a mutating or high-impact command.

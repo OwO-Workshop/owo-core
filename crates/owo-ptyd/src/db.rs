@@ -33,7 +33,17 @@ pub const PTYD_DB_FILENAME: &str = "ptyd.db";
 pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 /// Current `PRAGMA user_version` schema version for `ptyd.db`.
-pub const PTYD_DB_SCHEMA_VERSION: u32 = 3;
+pub const PTYD_DB_SCHEMA_VERSION: u32 = 4;
+
+/// Canonical primary left-rail session role.
+pub const SESSION_ROLE_PRIMARY: &str = "primary";
+
+/// Canonical contextual side-panel session role.
+pub const SESSION_ROLE_CONTEXTUAL: &str = "contextual";
+
+fn default_session_role() -> String {
+    SESSION_ROLE_PRIMARY.to_owned()
+}
 
 /// Maximum number of decoupled auth provider bindings persisted per session.
 pub const MAX_AUTH_BINDINGS: usize = 16;
@@ -374,6 +384,18 @@ pub struct SessionRecord {
     pub status: String,
     pub created_ts_ms: u64,
     pub updated_ts_ms: u64,
+    /// `primary` for left-rail sessions, `contextual` for side-panel agent sessions.
+    #[serde(default = "default_session_role")]
+    pub session_role: String,
+    /// Stable contextual surface key such as `print:<device_id>` or `buddy:workspace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_key: Option<String>,
+    /// Coding-agent slug launched for a contextual session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_agent: Option<String>,
+    /// Effort tier launched for a contextual session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_effort: Option<String>,
 }
 
 /// Input parameters for creating a persisted session record.
@@ -395,6 +417,21 @@ pub struct NewSessionRecord {
     pub ssh_target: Option<String>,
     pub program: Option<String>,
     pub args: Option<Vec<String>>,
+    pub session_role: String,
+    pub context_key: Option<String>,
+    pub context_agent: Option<String>,
+    pub context_effort: Option<String>,
+}
+
+impl NewSessionRecord {
+    /// Fills primary-session defaults for callers that omit contextual metadata.
+    #[must_use]
+    pub fn with_primary_defaults(mut self) -> Self {
+        if self.session_role.trim().is_empty() {
+            self.session_role = SESSION_ROLE_PRIMARY.to_owned();
+        }
+        self
+    }
 }
 
 /// Persisted `(host_id, sha256)` cache entry for pulled remote [`owo_ctl::ArtifactRef`] files.
@@ -411,7 +448,7 @@ pub struct CachedArtifactRecord {
 }
 
 /// Forward-only schema migrations for `~/.owo/products/ptyd/ptyd.db`.
-const PTYD_DB_MIGRATIONS: [Migration; 3] = [
+const PTYD_DB_MIGRATIONS: [Migration; 4] = [
     Migration {
         version: 1,
         name: "genesis_ptyd_sessions_folders_cache",
@@ -468,11 +505,24 @@ ALTER TABLE sessions ADD COLUMN args_json TEXT;
 "#,
     },
     Migration {
-        version: PTYD_DB_SCHEMA_VERSION,
+        version: 3,
         name: "persist_session_agent_kind_and_auth_bindings",
         sql: r#"
 ALTER TABLE sessions ADD COLUMN agent_kind TEXT;
 ALTER TABLE sessions ADD COLUMN auth_bindings_json TEXT;
+"#,
+    },
+    Migration {
+        version: PTYD_DB_SCHEMA_VERSION,
+        name: "persist_contextual_session_role",
+        sql: r#"
+ALTER TABLE sessions ADD COLUMN session_role TEXT NOT NULL DEFAULT 'primary';
+ALTER TABLE sessions ADD COLUMN context_key TEXT;
+ALTER TABLE sessions ADD COLUMN context_agent TEXT;
+ALTER TABLE sessions ADD COLUMN context_effort TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_live_context_key
+    ON sessions(context_key)
+    WHERE context_key IS NOT NULL AND session_role = 'contextual' AND status = 'running';
 "#,
     },
 ];
@@ -1687,13 +1737,27 @@ impl PtydStore {
             })
             .transpose()?;
 
+        let session_role = normalize_session_role(&input.session_role)?;
+        let context_key = normalize_optional_context_key(input.context_key.as_deref())?;
+        if session_role == SESSION_ROLE_CONTEXTUAL && context_key.is_none() {
+            return Err(DbError::InvalidInput(
+                "contextual sessions require a non-empty context_key".into(),
+            ));
+        }
+        if session_role == SESSION_ROLE_PRIMARY && context_key.is_some() {
+            return Err(DbError::InvalidInput(
+                "primary sessions must not carry a context_key".into(),
+            ));
+        }
+
         let inserted = self.conn.execute(
             "INSERT INTO sessions (
                 session_id, title, folder_id, host_id, transport, command, cwd,
                 cols, rows, provider, auth_profile, status, scrollback,
                 created_ts_ms, updated_ts_ms, ssh_target, program, args_json,
-                agent_kind, auth_bindings_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', x'', ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                agent_kind, auth_bindings_json, session_role, context_key,
+                context_agent, context_effort
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', x'', ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 session_id,
                 title,
@@ -1712,7 +1776,11 @@ impl PtydStore {
                 input.program,
                 args_json,
                 validated_agent_kind,
-                auth_bindings_json
+                auth_bindings_json,
+                session_role,
+                context_key,
+                input.context_agent,
+                input.context_effort
             ],
         );
 
@@ -1737,6 +1805,10 @@ impl PtydStore {
                 status: "running".to_owned(),
                 created_ts_ms: now,
                 updated_ts_ms: now,
+                session_role,
+                context_key,
+                context_agent: input.context_agent.clone(),
+                context_effort: input.context_effort.clone(),
             }),
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
@@ -1760,13 +1832,60 @@ impl PtydStore {
             .query_row(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
                         cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
-                        ssh_target, program, args_json, agent_kind, auth_bindings_json
+                        ssh_target, program, args_json, agent_kind, auth_bindings_json,
+                        session_role, context_key, context_agent, context_effort
                  FROM sessions WHERE session_id = ?1",
                 params![session_id],
                 row_to_session,
             )
             .optional()
             .map_err(|err| DbError::sqlite("get session", err))
+    }
+
+    /// Returns the live contextual session for `context_key`, if one is running.
+    pub fn find_live_contextual_session(
+        &self,
+        context_key: &str,
+    ) -> Result<Option<SessionRecord>, DbError> {
+        let Some(key) = normalize_optional_context_key(Some(context_key))? else {
+            return Ok(None);
+        };
+        self.conn
+            .query_row(
+                "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
+                        cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
+                        ssh_target, program, args_json, agent_kind, auth_bindings_json,
+                        session_role, context_key, context_agent, context_effort
+                 FROM sessions
+                 WHERE context_key = ?1 AND session_role = 'contextual' AND status = 'running'
+                 LIMIT 1",
+                params![key],
+                row_to_session,
+            )
+            .optional()
+            .map_err(|err| DbError::sqlite("find live contextual session", err))
+    }
+
+    /// Promotes a contextual session to `primary` without changing its PTY identity.
+    pub fn promote_session(&self, session_id: &str) -> Result<SessionRecord, DbError> {
+        let current = self
+            .get_session(session_id)?
+            .ok_or_else(|| DbError::NotFound(format!("session '{session_id}' not found")))?;
+        if current.session_role == SESSION_ROLE_PRIMARY {
+            return Ok(current);
+        }
+        let now = now_unix_ms();
+        let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+        self.conn
+            .execute(
+                "UPDATE sessions
+                 SET session_role = 'primary', context_key = NULL, updated_ts_ms = ?2
+                 WHERE session_id = ?1",
+                params![session_id, now_i64],
+            )
+            .map_err(|err| DbError::sqlite("promote session", err))?;
+        self.get_session(session_id)?
+            .ok_or_else(|| DbError::NotFound(format!("session '{session_id}' not found")))
     }
 
     /// Lists all persisted sessions ordered by `(created_ts_ms ASC, session_id ASC)`.
@@ -1776,7 +1895,8 @@ impl PtydStore {
             .prepare(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
                         cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
-                        ssh_target, program, args_json, agent_kind, auth_bindings_json
+                        ssh_target, program, args_json, agent_kind, auth_bindings_json,
+                        session_role, context_key, context_agent, context_effort
                  FROM sessions
                  ORDER BY created_ts_ms ASC, session_id ASC",
             )
@@ -1799,7 +1919,8 @@ impl PtydStore {
             .prepare(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
                         cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
-                        ssh_target, program, args_json, agent_kind, auth_bindings_json, length(scrollback)
+                        ssh_target, program, args_json, agent_kind, auth_bindings_json,
+                        session_role, context_key, context_agent, context_effort, length(scrollback)
                  FROM sessions
                  ORDER BY created_ts_ms ASC, session_id ASC",
             )
@@ -1807,7 +1928,7 @@ impl PtydStore {
         let rows = stmt
             .query_map([], |row| {
                 let rec = row_to_session(row)?;
-                let len_raw: i64 = row.get(19)?;
+                let len_raw: i64 = row.get(23)?;
                 Ok((rec, usize::try_from(len_raw).unwrap_or(0)))
             })
             .map_err(|err| DbError::sqlite("query list_sessions_with_scrollback_len", err))?;
@@ -2218,7 +2339,39 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         status: row.get(11)?,
         created_ts_ms: u64::try_from(created).unwrap_or(0),
         updated_ts_ms: u64::try_from(updated).unwrap_or(0),
+        session_role: row
+            .get::<_, Option<String>>(19)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(default_session_role),
+        context_key: row.get(20)?,
+        context_agent: row.get(21)?,
+        context_effort: row.get(22)?,
     })
+}
+
+fn normalize_session_role(raw: &str) -> Result<String, DbError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | SESSION_ROLE_PRIMARY => Ok(SESSION_ROLE_PRIMARY.to_owned()),
+        SESSION_ROLE_CONTEXTUAL => Ok(SESSION_ROLE_CONTEXTUAL.to_owned()),
+        other => Err(DbError::InvalidInput(format!(
+            "session_role must be 'primary' or 'contextual', got '{other}'"
+        ))),
+    }
+}
+
+fn normalize_optional_context_key(raw: Option<&str>) -> Result<Option<String>, DbError> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if value.len() > 128
+        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || value.contains("..")
+    {
+        return Err(DbError::InvalidInput(
+            "context_key must be 1..=128 non-control characters without '..'".into(),
+        ));
+    }
+    Ok(Some(value.to_owned()))
 }
 
 /// Validates that `cwd` is a non-empty, bounded, control-free absolute path without `..`.
@@ -2305,6 +2458,10 @@ mod tests {
                 ssh_target: None,
                 program: Some("/bin/sh".to_owned()),
                 args: Some(Vec::new()),
+                session_role: SESSION_ROLE_PRIMARY.to_owned(),
+                context_key: None,
+                context_agent: None,
+                context_effort: None,
             })?;
         }
 
@@ -2349,6 +2506,10 @@ mod tests {
             ssh_target: None,
             program: Some("/bin/sh".to_owned()),
             args: Some(Vec::new()),
+            session_role: SESSION_ROLE_PRIMARY.to_owned(),
+            context_key: None,
+            context_agent: None,
+            context_effort: None,
         })?;
 
         let updated = store.update_session_cwd("s1", "/tmp")?;

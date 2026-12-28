@@ -138,7 +138,8 @@ fn session_telemetry_validation_partial_patch_clear_and_generic_shell_precedence
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: false,
-    })?;
+            ..Default::default()
+        })?;
 
     // Unknown session -> NotFound.
     let err = svc
@@ -316,7 +317,8 @@ fn session_telemetry_rate_limits_streaming_tokens_and_bypasses_on_status_change(
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: false,
-    })?;
+            ..Default::default()
+        })?;
 
     let t0 = Instant::now();
     // 1. First streaming token update publishes on the leading edge.
@@ -403,6 +405,7 @@ fn state_projections_and_register_manifest_stay_within_hard_byte_budgets_under_5
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: false,
+            ..Default::default()
         })?;
         let status = if idx == 49 {
             OscProgramStatusState::Blocked
@@ -535,7 +538,8 @@ fn live_pty_osc_7501_7577_21337_v2_extracts_and_auto_clears_on_child_exit_and_cl
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
 
     wait_until(Duration::from_secs(5), || {
         let view = svc.session_view("osc-live")?;
@@ -606,7 +610,8 @@ fn live_pty_osc_7501_7577_21337_v2_extracts_and_auto_clears_on_child_exit_and_cl
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
     let _ = svc.update_session_telemetry(SessionTelemetryPatch {
         session_id: "close-clear".into(),
         ctx_pct: PatchField::Set(88),
@@ -654,7 +659,8 @@ fn osc_21337_v2_preserves_explicit_ctx_clears_progress_and_prunes_empty_clear() 
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty: true,
-    })?;
+            ..Default::default()
+        })?;
 
     wait_until(Duration::from_secs(5), || {
         let t = svc.get_session_telemetry("v2-edge");

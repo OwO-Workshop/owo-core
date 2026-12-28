@@ -117,6 +117,24 @@
       "type": "boolean",
       "default": true,
       "description": "Whether this agent appears in session pickers and launch menus."
+    },
+    "effort_args": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "maxItems": 16,
+        "items": {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^[^\\u0000\\r\\n]*$"
+        }
+      },
+      "description": "Optional per-effort argv fragments keyed by low, medium, or high."
+    },
+    "initial_prompt_mode": {
+      "type": "string",
+      "enum": ["argv", "pty"],
+      "description": "Optional initial briefing injection mode. Missing values use PTY injection."
     }
   }
 }

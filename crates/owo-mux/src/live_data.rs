@@ -4181,6 +4181,13 @@ pub fn map_ptyd_sessions(
             continue;
         }
         let rec = obj.get("session").and_then(Value::as_object).unwrap_or(obj);
+        if rec
+            .get("session_role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| role.eq_ignore_ascii_case("contextual"))
+        {
+            continue;
+        }
         let Some(session_id) = rec
             .get("session_id")
             .and_then(Value::as_str)

@@ -27,6 +27,10 @@ use owo_ctl::{
     METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use owo_ctl::agent_registry::AgentRegistry;
+use owo_ctl::helper::{
+    build_contextual_agent_argv, find_executable_in_path, ContextBriefing, EffortLevel,
+    DEFAULT_CONTEXT_AGENT_EFFORT,
+};
 use owo_ctl::keychain::{KeychainBackend, MacOsKeychainBackend};
 use owo_ctl::session_presets::validate_agent_kind;
 use serde::{Deserialize, Serialize};
@@ -43,7 +47,8 @@ use crate::agent_profile::{
 use crate::db::{
     default_ptyd_data_dir, default_ssh_control_dir, default_ssh_control_dir_path,
     ensure_hardened_dir, validate_auth_bindings, AuthBinding, DbError, FolderDeleteReport,
-    FolderRecord, NewSessionRecord, PtydStore, SessionRecord,
+    FolderRecord, NewSessionRecord, PtydStore, SessionRecord, SESSION_ROLE_CONTEXTUAL,
+    SESSION_ROLE_PRIMARY,
 };
 use crate::multibox::{
     build_handoff_resume_prompt, build_handoff_write_prompt, build_ssh_control_check_args,
@@ -825,6 +830,58 @@ pub struct CreateSessionParams {
     /// When `false`, registers session metadata in `ptyd.db` without spawning a local PTY child.
     #[serde(default = "default_true")]
     pub spawn_pty: bool,
+    /// `primary` (default) or `contextual`.
+    #[serde(default)]
+    pub session_role: Option<String>,
+    /// Stable contextual surface key. Required when `session_role = contextual`.
+    #[serde(default)]
+    pub context_key: Option<String>,
+    /// Coding-agent slug for a contextual session.
+    #[serde(default)]
+    pub context_agent: Option<String>,
+    /// Effort tier for a contextual session (`low` / `fast` / `medium` / `high`).
+    #[serde(default)]
+    pub context_effort: Option<String>,
+    /// Secret-free briefing injected once after a contextual PTY spawn.
+    #[serde(default)]
+    pub briefing: Option<String>,
+}
+
+impl Default for CreateSessionParams {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            title: String::new(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: default_shell_program(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: default_cols(),
+            rows: default_rows(),
+            provider: None,
+            auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
+            spawn_pty: true,
+            session_role: None,
+            context_key: None,
+            context_agent: None,
+            context_effort: None,
+            briefing: None,
+        }
+    }
+}
+
+/// Request payload for `session_list`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionListParams {
+    /// `primary` (default), `contextual`, or `all`.
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 fn default_shell_program() -> String {
@@ -981,7 +1038,7 @@ struct ForwardedServiceCallParams {
 // shortcut: keep service.register frame < 8 KiB Darwin AF_UNIX sendspace (owod uses O_NONBLOCK reactor); omits output_schema and lists core session_telemetry keys.
 #[must_use]
 pub fn build_ability_manifest() -> AbilityManifest {
-    let schema = |req: &[&str], props: &[(&str, &str)]| -> Map<String, Value> {
+        let schema = |req: &[&str], props: &[(&str, &str)]| -> Map<String, Value> {
         let mut root = Map::new();
         root.insert("type".into(), Value::String("object".into()));
         if !props.is_empty() {
@@ -1062,6 +1119,11 @@ pub fn build_ability_manifest() -> AbilityManifest {
                         ("agent_kind", "string"),
                         ("auth_bindings", "array"),
                         ("spawn_pty", "boolean"),
+                        ("session_role", "string"),
+                        ("context_key", "string"),
+                        ("context_agent", "string"),
+                        ("context_effort", "string"),
+                        ("briefing", "string"),
                     ],
                 ),
             ),
@@ -1071,7 +1133,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
-                schema(&[], &[]),
+                schema(&[], &[("role", "string")]),
             ),
             cmd(
                 "session_rename",
@@ -1834,8 +1896,47 @@ impl PtydService {
     /// (building hardened `ssh` or `aws ssm start-session` argv automatically for remote transports).
     pub fn create_session(
         &mut self,
-        params: CreateSessionParams,
+        mut params: CreateSessionParams,
     ) -> Result<SessionView, PtydError> {
+        let requested_role = params
+            .session_role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(SESSION_ROLE_PRIMARY)
+            .to_owned();
+        if let Some(session_id) = params
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(existing) = self.store.get_session(session_id)? {
+                if existing.session_role == SESSION_ROLE_CONTEXTUAL
+                    && requested_role.eq_ignore_ascii_case(SESSION_ROLE_PRIMARY)
+                {
+                    self.store.promote_session(session_id)?;
+                    return self.session_view(session_id);
+                }
+            }
+        }
+        if requested_role.eq_ignore_ascii_case(SESSION_ROLE_CONTEXTUAL) {
+            let context_key = params
+                .context_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    PtydError::InvalidParams(
+                        "contextual session_create requires context_key".into(),
+                    )
+                })?
+                .to_owned();
+            if let Some(existing) = self.store.find_live_contextual_session(&context_key)? {
+                return self.session_view(&existing.session_id);
+            }
+            self.prepare_contextual_launch(&mut params)?;
+        }
         let raw_session_id = match params.session_id {
             Some(id) if !id.trim().is_empty() => id,
             _ => {
@@ -1921,7 +2022,7 @@ impl PtydService {
             None
         };
 
-        let record = self.store.create_session(&NewSessionRecord {
+        let record = match self.store.create_session(&NewSessionRecord {
             session_id: raw_session_id,
             title: params.title,
             folder_id: params.folder_id,
@@ -1938,7 +2039,26 @@ impl PtydService {
             ssh_target: persisted_ssh_target,
             program: Some(program.clone()),
             args: Some(args.clone()),
-        })?;
+            session_role: params
+                .session_role
+                .clone()
+                .unwrap_or_else(|| SESSION_ROLE_PRIMARY.to_owned()),
+            context_key: params.context_key.clone(),
+            context_agent: params.context_agent.clone(),
+            context_effort: params.context_effort.clone(),
+        }) {
+            Ok(record) => record,
+            Err(err) => {
+                if requested_role.eq_ignore_ascii_case(SESSION_ROLE_CONTEXTUAL) {
+                    if let Some(key) = params.context_key.as_deref() {
+                        if let Some(existing) = self.store.find_live_contextual_session(key)? {
+                            return self.session_view(&existing.session_id);
+                        }
+                    }
+                }
+                return Err(err.into());
+            }
+        };
         // Always key live maps and views by the canonical trimmed `record.session_id`.
         let canonical_id = record.session_id.clone();
 
@@ -1979,7 +2099,68 @@ impl PtydService {
             let _ = self.store.update_session_status(&canonical_id, "detached");
         }
 
+        if requested_role.eq_ignore_ascii_case(SESSION_ROLE_CONTEXTUAL) {
+            if let Some(raw_briefing) = params.briefing.as_deref() {
+                let key = params.context_key.as_deref().unwrap_or("contextual");
+                let briefing = ContextBriefing::new(key, raw_briefing);
+                if !briefing.text.trim().is_empty() {
+                    let mut bytes = briefing.text.into_bytes();
+                    if !bytes.ends_with(b"\n") {
+                        bytes.push(b'\n');
+                    }
+                    if let Err(err) = self.send_input(&canonical_id, &bytes) {
+                        eprintln!("ptyd: contextual briefing inject failed: {err}");
+                    }
+                }
+            }
+        }
+
         self.session_view(&canonical_id)
+    }
+
+    fn prepare_contextual_launch(
+        &self,
+        params: &mut CreateSessionParams,
+    ) -> Result<(), PtydError> {
+        let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
+        let requested = params
+            .context_agent
+            .as_deref()
+            .or(params.agent_kind.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "auto" && *s != "off" && *s != "buddy")
+            .unwrap_or("claude")
+            .to_owned();
+        let effort = params
+            .context_effort
+            .as_deref()
+            .and_then(EffortLevel::parse)
+            .unwrap_or(DEFAULT_CONTEXT_AGENT_EFFORT);
+        let path_var = std::env::var_os("PATH");
+        if let Some(manifest) = registry.get(&requested).cloned() {
+            let (program, args) = build_contextual_agent_argv(&manifest, effort);
+            if find_executable_in_path(&program, path_var.as_deref()).is_some() {
+                params.program = program;
+                params.args = args;
+                params.agent_kind = Some(manifest.id.clone());
+                params.context_agent = Some(manifest.id);
+                params.context_effort = Some(effort.as_str().to_owned());
+            } else {
+                params.program = "/bin/sh".to_owned();
+                params.args = Vec::new();
+                params.agent_kind = Some("shell".to_owned());
+                params.context_agent = Some(manifest.id);
+                params.context_effort = Some(effort.as_str().to_owned());
+            }
+        } else {
+            params.program = "/bin/sh".to_owned();
+            params.args = Vec::new();
+            params.agent_kind = Some("shell".to_owned());
+            params.context_agent = Some(requested.to_owned());
+            params.context_effort = Some(effort.as_str().to_owned());
+        }
+        params.session_role = Some(SESSION_ROLE_CONTEXTUAL.to_owned());
+        Ok(())
     }
 
     fn effective_program_args(&self, record: &SessionRecord) -> (String, Vec<String>) {
@@ -2279,6 +2460,32 @@ impl PtydService {
             out.push(self.build_session_view(rec, saved_len, &registry, Some(&batch))?);
         }
         Ok(out)
+    }
+
+    /// Lists sessions filtered by role. `None` or `"primary"` hides contextual sessions.
+    pub fn list_sessions_filtered(
+        &mut self,
+        role: Option<&str>,
+    ) -> Result<Vec<SessionView>, PtydError> {
+        let sessions = self.list_sessions()?;
+        let wanted = role
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(SESSION_ROLE_PRIMARY);
+        if wanted.eq_ignore_ascii_case("all") {
+            return Ok(sessions);
+        }
+        if !wanted.eq_ignore_ascii_case(SESSION_ROLE_PRIMARY)
+            && !wanted.eq_ignore_ascii_case(SESSION_ROLE_CONTEXTUAL)
+        {
+            return Err(PtydError::InvalidParams(
+                "session_list role must be 'primary', 'contextual', or 'all'".into(),
+            ));
+        }
+        Ok(sessions
+            .into_iter()
+            .filter(|view| view.session.session_role.eq_ignore_ascii_case(wanted))
+            .collect())
     }
 
     /// Returns the current explicit [`SessionTelemetry`] for `session_id`, if any.
@@ -3846,7 +4053,8 @@ impl PtydService {
                 }
             }
             "session_list" => {
-                let sessions = self.list_sessions()?;
+                let params: SessionListParams = parse_args(val, action)?;
+                let sessions = self.list_sessions_filtered(params.role.as_deref())?;
                 to_map(&json!({ "sessions": sessions }))
             }
             "session_rename" => {
@@ -5932,6 +6140,7 @@ mod set_cwd_tests {
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: false,
+            ..Default::default()
         })?;
         let _ = svc.create_session(CreateSessionParams {
             session_id: Some("remote-1".into()),
@@ -5951,6 +6160,7 @@ mod set_cwd_tests {
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: false,
+            ..Default::default()
         })?;
 
         let dir_b_str = dir_b.to_string_lossy().into_owned();
@@ -6077,6 +6287,7 @@ mod set_cwd_tests {
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty,
+            ..Default::default()
         };
         let _ = svc.create_session(mk("c-shared-1", &fake_claude_str, &shared, true))?;
         let _ = svc.create_session(mk("c-shared-2", &fake_claude_str, &shared_link, true))?;
@@ -6177,6 +6388,7 @@ mod set_cwd_tests {
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: true,
+            ..Default::default()
         })?;
 
         let cd_a = format!("cd '{}'; echo CD_A_OK\n", dir_repo_a.display());
@@ -6260,6 +6472,7 @@ mod set_cwd_tests {
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: true,
+            ..Default::default()
         })?;
 
         let dir_osc7_str = dir_osc7.to_string_lossy().into_owned();
@@ -6334,6 +6547,7 @@ mod set_cwd_tests {
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: true,
+            ..Default::default()
         })?;
         let remote_cmd = format!(
             "cd '{}'; printf '\\033]7;file://localhost{}\\007'; echo REMOTE_DONE\n",
@@ -6383,6 +6597,7 @@ mod set_cwd_tests {
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: true,
+            ..Default::default()
         })?;
         let ws_cmd = format!(
             "cd '{}'; printf '\\033]7;file://localhost{}\\007'; echo WS_DONE\n",
@@ -6440,6 +6655,7 @@ mod set_cwd_tests {
             agent_kind: None,
             auth_bindings: Vec::new(),
             spawn_pty: true,
+            ..Default::default()
         })?;
         assert_eq!(view.session.title, "shell");
         assert_eq!(view.dynamic_title, None);
@@ -6663,6 +6879,120 @@ mod set_cwd_tests {
             wire_len < 8_192,
             "service.register frame ({wire_len} B) must stay strictly < 8,192 B"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn contextual_ensure_is_idempotent_hidden_from_default_list_and_promotable(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-ptyd-594-ctx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let mut svc = PtydService::open(PtydConfig::in_dir(&root.join("ptyd")))?;
+
+        let first = svc.create_session(CreateSessionParams {
+            title: "Print H2C Agent".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:h2c".into()),
+            context_agent: Some("claude".into()),
+            context_effort: Some("fast".into()),
+            briefing: Some(
+                "printer=H2C access_code=12345678 token=sk-abcdefghijklmnopqrstuvwxyz".into(),
+            ),
+            spawn_pty: true,
+            ..Default::default()
+        })?;
+        assert_eq!(first.session.session_role, "contextual");
+        assert_eq!(first.session.context_key.as_deref(), Some("print:h2c"));
+        let first_pid = first.child_pid;
+        assert!(first_pid.is_some(), "contextual ensure must spawn a live PTY");
+
+        let second = svc.create_session(CreateSessionParams {
+            title: "Print H2C Agent".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:h2c".into()),
+            spawn_pty: true,
+            ..Default::default()
+        })?;
+        assert_eq!(second.session.session_id, first.session.session_id);
+        assert_eq!(second.child_pid, first_pid);
+
+        let primary = svc.list_sessions_filtered(None)?;
+        assert!(
+            primary
+                .iter()
+                .all(|view| view.session.session_id != first.session.session_id),
+            "default session_list must omit contextual sessions"
+        );
+        let contextual = svc.list_sessions_filtered(Some("contextual"))?;
+        assert_eq!(contextual.len(), 1);
+        assert_eq!(contextual[0].session.session_id, first.session.session_id);
+
+        let scrollback = String::from_utf8_lossy(&svc.read_scrollback(&first.session.session_id, None)?)
+            .into_owned();
+        assert!(
+            !scrollback.contains("12345678"),
+            "briefing must not leak access codes: {scrollback}"
+        );
+        assert!(
+            !scrollback.contains("sk-abcdefghijklmnopqrstuvwxyz"),
+            "briefing must not leak tokens: {scrollback}"
+        );
+
+        let promoted = svc.create_session(CreateSessionParams {
+            session_id: Some(first.session.session_id.clone()),
+            title: first.session.title.clone(),
+            session_role: Some("primary".into()),
+            spawn_pty: false,
+            ..Default::default()
+        })?;
+        assert_eq!(promoted.session.session_role, "primary");
+        assert_eq!(promoted.child_pid, first_pid);
+        let after_promote = svc.list_sessions_filtered(None)?;
+        assert!(after_promote
+            .iter()
+            .any(|view| view.session.session_id == first.session.session_id));
+
+        let _ = svc.close_session(&first.session.session_id);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn contextual_missing_agent_binary_falls_back_to_shell_without_failing_closed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-ptyd-594-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let mut svc = PtydService::open(PtydConfig::in_dir(&root.join("ptyd")))?;
+        let created = svc.create_session(CreateSessionParams {
+            title: "Missing Agent".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:missing".into()),
+            context_agent: Some("definitely-not-an-installed-agent-594".into()),
+            context_effort: Some("high".into()),
+            spawn_pty: true,
+            ..Default::default()
+        })?;
+        assert_eq!(created.session.session_role, "contextual");
+        assert!(created.child_pid.is_some());
+        assert_eq!(created.session.program.as_deref(), Some("/bin/sh"));
+        let _ = svc.close_session(&created.session.session_id);
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

@@ -146,6 +146,7 @@ fn mk_session_params(
         agent_kind: None,
         auth_bindings: Vec::new(),
         spawn_pty,
+        ..Default::default()
     }
 }
 

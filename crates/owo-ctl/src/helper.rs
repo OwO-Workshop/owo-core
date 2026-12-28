@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent_registry::AgentManifest;
+use crate::logging::redact_text;
+
 /// Safe workspace intent action returned by `owo-buddyd` `buddy.ask` and executed by `owo-mux`
 /// (single canonical wire type shared across crates so schemas cannot drift).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +226,237 @@ pub fn build_helper_agent_argv(
     }
 }
 
+/// Reasoning or speed tier for a contextual coding-agent PTY session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortLevel {
+    /// Default low-latency tier. The alias `fast` parses to this value.
+    Low,
+    /// Balanced reasoning tier.
+    Medium,
+    /// Highest reasoning tier.
+    High,
+}
+
+impl EffortLevel {
+    /// Canonical config token (`low`, `medium`, or `high`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Parses `low` / `fast` / `medium` / `high`. Unknown values return `None`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "fast" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+/// Default contextual-agent effort when config is missing or invalid.
+pub const DEFAULT_CONTEXT_AGENT_EFFORT: EffortLevel = EffortLevel::Low;
+
+/// Maximum briefing bytes injected into a contextual PTY session.
+pub const MAX_CONTEXT_BRIEFING_BYTES: usize = 8_192;
+
+/// Canonical `config_kv` key for the contextual coding-agent slug.
+pub const CONTEXT_AGENT_KEY: &str = "context_agent.agent";
+
+/// Canonical `config_kv` key for the contextual coding-agent effort tier.
+pub const CONTEXT_AGENT_EFFORT_KEY: &str = "context_agent.effort";
+
+/// Legacy helper backend key used as a read fallback for [`CONTEXT_AGENT_KEY`].
+pub const HELPER_AGENT_KEY: &str = "helper.agent";
+
+/// Surface-scoped, secret-free briefing delivered once when a contextual session starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextBriefing {
+    /// Stable surface key such as `print:<device_id>` or `buddy:workspace`.
+    pub context_key: String,
+    /// Bounded, redacted briefing text.
+    pub text: String,
+}
+
+impl ContextBriefing {
+    /// Builds a bounded briefing after secret redaction and ANSI stripping.
+    #[must_use]
+    pub fn new(context_key: impl Into<String>, raw: impl AsRef<str>) -> Self {
+        let mut text = scrub_sensitive_briefing_keys(&redact_text(raw.as_ref()));
+        text.retain(|ch| !is_bidi_control(ch));
+        if text.len() > MAX_CONTEXT_BRIEFING_BYTES {
+            text.truncate(MAX_CONTEXT_BRIEFING_BYTES);
+            while !text.is_char_boundary(text.len()) {
+                text.pop();
+            }
+        }
+        Self {
+            context_key: context_key.into(),
+            text,
+        }
+    }
+
+    /// Returns `true` when the briefing still contains a raw secret pattern.
+    #[must_use]
+    pub fn contains_raw_secret(&self) -> bool {
+        crate::logging::contains_raw_secret(&self.text)
+    }
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}' | '\u{202B}' | '\u{202C}' | '\u{202D}' | '\u{202E}' | '\u{2066}'
+            | '\u{2067}' | '\u{2068}' | '\u{2069}'
+    )
+}
+
+fn briefing_key_is_sensitive(key: &str) -> bool {
+    let lower = key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "authorization",
+        "api_key",
+        "apikey",
+        "access_code",
+        "private_key",
+        "cookie",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+fn scrub_sensitive_briefing_keys(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let token = &input[start..i];
+        out.push_str(&scrub_sensitive_token(token));
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn scrub_sensitive_token(token: &str) -> String {
+    if let Some((lhs, rhs)) = token.split_once('=')
+        && briefing_key_is_sensitive(lhs)
+        && !rhs.is_empty()
+    {
+        return format!("{lhs}=[REDACTED]");
+    }
+    if let Some((lhs, rhs)) = token.split_once(':') {
+        let key = lhs.trim_matches('"');
+        if briefing_key_is_sensitive(key) && !rhs.is_empty() {
+            return format!("{lhs}:[REDACTED]");
+        }
+    }
+    token.to_owned()
+}
+
+/// Validates `context_agent.agent`. Accepts `auto`, `off`, `buddy`, or a launchable slug.
+#[must_use]
+pub fn is_valid_context_agent_value(raw: &str) -> bool {
+    let value = raw.trim().to_ascii_lowercase();
+    matches!(value.as_str(), "auto" | "off" | "buddy")
+        || crate::session_presets::is_valid_agent_kind(&value)
+}
+
+/// Validates `context_agent.effort`.
+#[must_use]
+pub fn is_valid_context_effort_value(raw: &str) -> bool {
+    EffortLevel::parse(raw).is_some()
+}
+
+/// Resolves the contextual agent slug from `context_agent.agent`, falling back to `helper.agent`.
+#[must_use]
+pub fn resolve_context_agent_preference(
+    context_agent: Option<&str>,
+    helper_agent: Option<&str>,
+) -> String {
+    let primary = context_agent.map(str::trim).filter(|s| !s.is_empty());
+    let fallback = helper_agent.map(str::trim).filter(|s| !s.is_empty());
+    primary
+        .or(fallback)
+        .unwrap_or("auto")
+        .to_ascii_lowercase()
+}
+
+/// Builds interactive PTY `(program, argv)` for a contextual coding-agent session.
+///
+/// Missing effort flags never fail closed: custom manifests without `effort_args` launch
+/// with their declared `args` only. The briefing is not placed on argv; ptyd injects it
+/// once on the PTY after spawn so agents that only accept interactive input still receive it.
+#[must_use]
+pub fn build_contextual_agent_argv(
+    manifest: &AgentManifest,
+    effort: EffortLevel,
+) -> (String, Vec<String>) {
+    let program = manifest
+        .command
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| manifest.id.clone());
+    let mut args = manifest.args.clone();
+    if let Some(extra) = manifest.effort_args.get(effort.as_str()) {
+        args.extend(extra.iter().cloned());
+    } else {
+        args.extend(builtin_effort_args(&manifest.id, effort));
+    }
+    (program, args)
+}
+
+fn builtin_effort_args(agent_id: &str, effort: EffortLevel) -> Vec<String> {
+    match agent_id {
+        "agy" | "claude" => vec!["--effort".to_owned(), effort.as_str().to_owned()],
+        "codex" => vec![
+            "-c".to_owned(),
+            format!("model_reasoning_effort={}", effort.as_str()),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Builds a print-surface briefing from already-redacted live fields.
+#[must_use]
+pub fn build_print_context_briefing(
+    device_id: &str,
+    device_name: &str,
+    status_json: &str,
+) -> ContextBriefing {
+    let raw = format!(
+        "[OwO Print Context]\nprinter={device_name} ({device_id})\nstatus={status_json}\nYou may run `owo print ...`, `owo status`, and MCP tools `owo_print_*`.\nDo not request or echo printer access codes, tokens, or API keys.\n"
+    );
+    ContextBriefing::new(format!("print:{device_id}"), raw)
+}
+
+/// Builds a Buddy/workspace briefing from already-summarized workspace state.
+#[must_use]
+pub fn build_buddy_context_briefing(workspace_summary: &str) -> ContextBriefing {
+    let raw = format!(
+        "[OwO Buddy Context]\n{workspace_summary}\nYou may run `owo` CLI commands and equivalent `owo mcp` tools to inspect or update OwO state.\nDo not request or echo tokens, access codes, or API keys.\n"
+    );
+    ContextBriefing::new("buddy:workspace", raw)
+}
+
 /// Searches `path_var` for an executable file named `program` without spawning a subprocess.
 #[must_use]
 pub fn find_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
@@ -259,6 +493,7 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn pi_registry_transport_and_argv_contract() {
@@ -326,5 +561,100 @@ mod tests {
         assert!(prompt.contains("owo_service_start"));
         assert!(prompt.contains("owo_ptyd_preset"));
         assert!(prompt.contains("components=speak(stopped)"));
+    }
+
+    #[test]
+    fn effort_level_parses_fast_as_low_and_rejects_unknown() {
+        assert_eq!(EffortLevel::parse("fast"), Some(EffortLevel::Low));
+        assert_eq!(EffortLevel::parse(" LOW "), Some(EffortLevel::Low));
+        assert_eq!(EffortLevel::parse("medium"), Some(EffortLevel::Medium));
+        assert_eq!(EffortLevel::parse("high"), Some(EffortLevel::High));
+        assert_eq!(EffortLevel::parse("turbo"), None);
+        assert!(is_valid_context_effort_value("fast"));
+        assert!(!is_valid_context_effort_value("turbo"));
+    }
+
+    #[test]
+    fn contextual_argv_maps_builtin_effort_and_falls_back_for_custom_agents() {
+        let claude = AgentManifest {
+            schema_version: 1,
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            short_label: None,
+            monogram: None,
+            command: Some("claude".into()),
+            args: Vec::new(),
+            process_aliases: Vec::new(),
+            icon: None,
+            auth_provider: None,
+            show_in_picker: true,
+            effort_args: BTreeMap::new(),
+            initial_prompt_mode: None,
+        };
+        let (prog, argv) = build_contextual_agent_argv(&claude, EffortLevel::Low);
+        assert_eq!(prog, "claude");
+        assert_eq!(argv, vec!["--effort", "low"]);
+
+        let mut custom = claude.clone();
+        custom.id = "custom-agent".into();
+        custom.command = Some("custom-agent".into());
+        custom.effort_args.insert(
+            "high".into(),
+            vec!["--think".into(), "hard".into()],
+        );
+        let (_, high) = build_contextual_agent_argv(&custom, EffortLevel::High);
+        assert_eq!(high, vec!["--think", "hard"]);
+        let (_, low) = build_contextual_agent_argv(&custom, EffortLevel::Low);
+        assert!(low.is_empty(), "custom agents without a matching effort flag still launch");
+    }
+
+    #[test]
+    fn context_briefing_strips_tokens_access_codes_and_bearer_secrets() {
+        let briefing = build_print_context_briefing(
+            "h2c",
+            "H2C",
+            r#"{"access_code":"12345678","token":"sk-abcdefghijklmnopqrstuvwxyz","auth":"Bearer abc.def.ghi"}"#,
+        );
+        assert!(!briefing.contains_raw_secret());
+        assert!(!briefing.text.contains("12345678"));
+        assert!(!briefing.text.contains("sk-abcdefghijklmnopqrstuvwxyz"));
+        assert!(!briefing.text.contains("abc.def.ghi"));
+        let assigned = ContextBriefing::new(
+            "print:h2c",
+            "printer=H2C access_code=12345678 token=plain-secret",
+        );
+        assert!(!assigned.text.contains("12345678"));
+        assert!(!assigned.text.contains("plain-secret"));
+        assert!(briefing.text.contains("print") || briefing.context_key == "print:h2c");
+        assert_eq!(briefing.context_key, "print:h2c");
+    }
+
+    #[test]
+    fn context_briefing_strips_ansi_bidi_and_bounds_oversized_payloads() {
+        let ansi = ContextBriefing::new(
+            "print:h2c",
+            "status=\u{1b}[31mHOT\u{1b}[0m \u{202e}access_code=99998888",
+        );
+        assert!(!ansi.text.contains("99998888"));
+        assert!(!ansi.text.contains('\u{1b}'));
+        let huge = "x".repeat(MAX_CONTEXT_BRIEFING_BYTES + 64);
+        let bounded = ContextBriefing::new("buddy:workspace", huge);
+        assert!(bounded.text.len() <= MAX_CONTEXT_BRIEFING_BYTES);
+    }
+
+    #[test]
+    fn context_agent_preference_falls_back_to_helper_agent() {
+        assert_eq!(
+            resolve_context_agent_preference(Some("claude"), Some("pi")),
+            "claude"
+        );
+        assert_eq!(
+            resolve_context_agent_preference(None, Some("pi")),
+            "pi"
+        );
+        assert_eq!(resolve_context_agent_preference(None, None), "auto");
+        assert!(is_valid_context_agent_value("gemini"));
+        assert!(is_valid_context_agent_value("off"));
+        assert!(!is_valid_context_agent_value(""));
     }
 }

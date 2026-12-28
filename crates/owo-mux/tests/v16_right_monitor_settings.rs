@@ -633,7 +633,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
             "Control Plane / owod",
         ]
     );
-    assert_eq!(settings.visible_entries().len(), 30);
+    assert_eq!(settings.visible_entries().len(), 32);
     assert!(!settings.reduce_motion());
 
     // Segmented/toggle button clicks: biome cycle x2, audio, reduce_motion -> 4 revisions.
@@ -3845,6 +3845,8 @@ fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_colli
         icon: Some("helper".into()),
         auth_provider: Some("pi_cloud".into()),
         show_in_picker: true,
+        effort_args: Default::default(),
+        initial_prompt_mode: None,
     }]);
     shell.set_agent_registry(reg);
 
@@ -4042,8 +4044,6 @@ fn monitor_renders_pe_cluster_cpu_header_core_labels_and_activity_monitor_ram_le
 fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> TestResult {
     use owo_ctl::{Clock, InjectEvent};
     use owo_mux::print_view::PrintViewState;
-    use owo_mux::right_panel::AgentLogKind;
-    use owo_mux::shell::HelperAgentResponse;
 
     let clock = ManualClock::new(50_000);
     let mut shell = BoringShell::with_v16_live_workspace(None, None);
@@ -4059,7 +4059,7 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
     assert!(find_rect(&term_hits, "right_tab_tickets").is_some());
     assert!(find_rect(&term_hits, "right_tab_speak").is_some());
     assert!(find_rect(&term_hits, "right_tab_files").is_some());
-    assert!(find_rect(&term_hits, "ctx_agent_input").is_none());
+    assert!(find_rect(&term_hits, "ctx_agent_terminal").is_none());
     assert!(term_scene.texts.iter().any(|t| t.text == "ACTIVE TICKETS"));
     assert!(!shell.right_panel().is_contextual_agent_active());
 
@@ -4129,9 +4129,20 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
         !print_scene.texts.iter().any(|t| t.text == "ACTIVE TICKETS"),
         "print:* must NOT render ACTIVE TICKETS header"
     );
-    let input_rect = find_rect(&print_hits, "ctx_agent_input")
-        .ok_or("print:* must render ctx_agent_input composer")?
+    let input_rect = find_rect(&print_hits, "ctx_agent_terminal")
+        .ok_or("print:* must render ctx_agent_terminal viewport")?
         .clone();
+    assert!(find_rect(&print_hits, "ctx_agent_pop_out").is_some());
+    assert!(find_rect(&print_hits, "ctx_agent_reset").is_some());
+    let ensure = shell.take_pty_actions();
+    assert!(
+        ensure.iter().any(|action| matches!(
+            action,
+            PtyShellAction::EnsureContextual { context_key, .. } if context_key == "print:h2c"
+        )),
+        "opening print:h2c must queue an idempotent contextual ensure: {ensure:?}"
+    );
+    shell.bind_contextual_pty_session("print:h2c", "ctx-print-h2c", Some("CLAUDE · LOW"));
     assert!(print_scene
         .texts
         .iter()
@@ -4173,7 +4184,7 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
     )?;
     assert_eq!(ro_res.dispatched[0].action, "text:print_readonly");
 
-    // 4. Click ctx_agent_input, type a prompt, submit, and receive agent reply.
+    // 4. Click the embedded terminal, type, and submit into the contextual PTY.
     let click_x = input_rect.x + 24.0;
     let click_y = input_rect.y + 18.0;
     let submit_res = shell.inject_batch(
@@ -4201,54 +4212,29 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
         },
         &clock,
     )?;
-    assert_eq!(submit_res.dispatched[0].action, "click:ctx_agent_input");
-    assert_eq!(submit_res.dispatched[1].action, "text:ctx_agent_input");
+    assert_eq!(submit_res.dispatched[0].action, "click:ctx_agent_terminal");
+    assert_eq!(submit_res.dispatched[1].action, "text:ctx_agent_terminal");
     assert_eq!(
         submit_res.dispatched[2].action,
-        "key_tap:enter->ctx_agent_submit"
+        "key_tap:enter->ctx_agent_terminal"
     );
-
-    let reqs = shell.take_helper_agent_requests();
-    assert_eq!(
-        reqs.len(),
-        1,
-        "ctx_agent submit must queue a real HelperAgentRequest"
-    );
-    assert_eq!(reqs[0].prompt, "Why is layer 96 slow?");
     assert!(
-        reqs[0].workspace_summary.contains("print_device=Bambu H2C"),
-        "workspace_summary must include active printer context: {}",
-        reqs[0].workspace_summary
+        shell.take_helper_agent_requests().is_empty(),
+        "contextual terminal input must not queue a one-shot helper turn"
+    );
+    assert_eq!(
+        shell.contextual_session_id_for_key("print:h2c"),
+        Some("ctx-print-h2c")
     );
 
-    assert!(shell.apply_helper_agent_response(HelperAgentResponse {
-        request_id: reqs[0].request_id,
-        agent_label: Some("claude".into()),
-        reply: Ok("Minimum layer time cooling is active on benchy.3mf.".into()),
-    }));
-    let agent = shell
-        .right_panel()
-        .ctx_agent
-        .as_ref()
-        .ok_or("active ctx_agent")?;
-    assert_eq!(agent.logs.len(), 2);
-    assert_eq!(agent.logs[0].kind, AgentLogKind::User);
-    assert_eq!(agent.logs[1].kind, AgentLogKind::Agent);
-    assert!(agent.logs[1].text.contains("Minimum layer time cooling"));
-
-    // File drop onto ctx_agent_input populates the composer draft.
+    // File drop onto the contextual terminal writes into the PTY path.
     let drop_res = shell.handle_dropped_files(
         &["/tmp/benchy.3mf".to_owned()],
         (click_x, click_y),
         DEFAULT_CAPTURE_WIDTH,
         DEFAULT_CAPTURE_HEIGHT,
     );
-    assert_eq!(drop_res, "drop_files:ctx_agent_input:1");
-    assert!(shell
-        .right_panel()
-        .ctx_agent
-        .as_ref()
-        .is_some_and(|a| a.draft.text().contains("benchy.3mf")));
+    assert_eq!(drop_res, "drop_files:ctx_agent_terminal:1");
 
     // 5. Switching back to the terminal session restores Tickets | Speak | Artifacts tabs,
     //    and switching back to print:h2c preserves conversation logs and draft.
@@ -4277,7 +4263,7 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
     assert!(find_rect(&restored_term_hits, "right_tab_tickets").is_some());
     assert!(find_rect(&restored_term_hits, "right_tab_speak").is_some());
     assert!(find_rect(&restored_term_hits, "right_tab_files").is_some());
-    assert!(find_rect(&restored_term_hits, "ctx_agent_input").is_none());
+    assert!(find_rect(&restored_term_hits, "ctx_agent_terminal").is_none());
     assert!(restored_term_scene
         .texts
         .iter()
@@ -4304,17 +4290,14 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
         1.0,
         clock.now_ms(),
     )?;
-    assert!(find_rect(&returned_print_hits, "ctx_agent_input").is_some());
+    assert!(find_rect(&returned_print_hits, "ctx_agent_terminal").is_some());
     assert!(find_rect(&returned_print_hits, "right_tab_tickets").is_none());
-    assert!(returned_print_scene
-        .texts
-        .iter()
-        .any(|t| t.text.contains("Minimum layer time cooling")));
-    assert!(shell
-        .right_panel()
-        .ctx_agent
-        .as_ref()
-        .is_some_and(|a| a.draft.text().contains("benchy.3mf")));
+    assert_eq!(
+        shell.contextual_session_id_for_key("print:h2c"),
+        Some("ctx-print-h2c"),
+        "tab switch must reattach the same contextual PTY"
+    );
+    let _ = returned_print_scene;
 
     Ok(())
 }
@@ -4323,8 +4306,7 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
 fn ticket_577_step4_ratchet_regressions_isolation_focus_tab_drop_and_buddy() -> TestResult {
     use owo_ctl::{Clock, InjectEvent};
     use owo_mux::print_view::PrintViewState;
-    use owo_mux::right_panel::{AgentLogKind, RightPanelTab};
-    use owo_mux::shell::{BuddyAskPayload, BuddyShellAction, HelperAgentResponse};
+    use owo_mux::right_panel::RightPanelTab;
 
     let clock = ManualClock::new(60_000);
     let mut shell = BoringShell::with_v16_live_workspace(None, None);
@@ -4371,14 +4353,16 @@ fn ticket_577_step4_ratchet_regressions_isolation_focus_tab_drop_and_buddy() -> 
         1.0,
         clock.now_ms(),
     )?;
-    let input_rect = find_rect(&hits, "ctx_agent_input")
-        .ok_or("ctx_agent_input")?
+    let input_rect = find_rect(&hits, "ctx_agent_terminal")
+        .ok_or("ctx_agent_terminal")?
         .clone();
     let click_x = input_rect.x + 20.0;
     let click_y = input_rect.y + 16.0;
+    let _ = shell.take_pty_actions();
+    shell.bind_contextual_pty_session("print:h2c", "ctx-print-h2c", Some("CLAUDE · LOW"));
 
-    // 1. Focus ctx_agent_input: Tab stays on print:h2c, Cmd+Enter inserts newline,
-    //    and file drop outside composer rect still routes into focused ctx_agent.draft.
+    // 1. Focus the contextual terminal: Tab stays on print:h2c, Cmd+Enter writes a newline,
+    //    and a file drop outside the viewport still routes into the focused contextual PTY.
     let res = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
@@ -4412,12 +4396,14 @@ fn ticket_577_step4_ratchet_regressions_isolation_focus_tab_drop_and_buddy() -> 
         },
         &clock,
     )?;
-    assert_eq!(res.dispatched[2].action, "chord:cmd+enter->ctx_agent_newline");
-    assert_eq!(res.dispatched[4].action, "key_tap:tab->ctx_agent_noop");
-    assert!(shell.is_active_session_print(), "Tab must not cycle away from print:*");
     assert_eq!(
-        shell.right_panel().ctx_agent.as_ref().map(|a| a.draft.text()),
-        Some("line1\nline2")
+        res.dispatched[2].action,
+        "chord:cmd+enter->ctx_agent_terminal"
+    );
+    assert_eq!(res.dispatched[4].action, "key_tap:tab->ctx_agent_terminal");
+    assert!(
+        shell.is_active_session_print(),
+        "Tab must not cycle away from print:*"
     );
     let outside_drop = shell.handle_dropped_files(
         &["/tmp/part.stl".to_owned()],
@@ -4425,104 +4411,15 @@ fn ticket_577_step4_ratchet_regressions_isolation_focus_tab_drop_and_buddy() -> 
         DEFAULT_CAPTURE_WIDTH,
         DEFAULT_CAPTURE_HEIGHT,
     );
-    assert_eq!(outside_drop, "drop_files:ctx_agent_input:1");
-
-    // 2. Overlapping submits strip prior thinking line & drop superseded responses cleanly,
-    //    and /clear never bleeds late replies into Cmd+K helper_lines.
-    let helper_lines_before = shell.helper_lines().len();
-    let _ = shell.inject_batch(
-        &InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::KeyTap {
-                    key: "enter".into(),
-                    modifiers: vec![],
-                    count: 1,
-                },
-                InjectEvent::Text {
-                    text: "second prompt".into(),
-                },
-                InjectEvent::KeyTap {
-                    key: "enter".into(),
-                    modifiers: vec![],
-                    count: 1,
-                },
-            ],
-            extra: Default::default(),
-        },
-        &clock,
-    )?;
-    let reqs = shell.take_helper_agent_requests();
-    assert_eq!(reqs.len(), 2);
-    // Stale first response must be ignored (neither in ctx_agent nor in Cmd+K helper_lines).
-    assert!(!shell.apply_helper_agent_response(HelperAgentResponse {
-        request_id: reqs[0].request_id,
-        agent_label: Some("claude".into()),
-        reply: Ok("stale first reply".into()),
-    }));
-    assert_eq!(shell.helper_lines().len(), helper_lines_before);
-    // Second response succeeds with zero stranded thinking lines.
-    assert!(shell.apply_helper_agent_response(HelperAgentResponse {
-        request_id: reqs[1].request_id,
-        agent_label: Some("claude".into()),
-        reply: Ok("fresh second reply".into()),
-    }));
-    let logs = &shell
-        .right_panel()
-        .ctx_agent
-        .as_ref()
-        .ok_or("ctx_agent")?
-        .logs;
-    assert_eq!(
-        logs.iter().filter(|l| l.kind == AgentLogKind::Sys).count(),
-        0,
-        "no thinking line may remain stranded"
+    assert_eq!(outside_drop, "drop_files:ctx_agent_terminal:1");
+    assert!(
+        shell.take_helper_agent_requests().is_empty(),
+        "focused contextual terminal must not queue helper turns"
     );
-    assert!(logs.iter().any(|l| l.text == "fresh second reply"));
-
-    // Submit third prompt, run /clear, then deliver late response -> must NOT bleed to Cmd+K!
-    let _ = shell.inject_batch(
-        &InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::Text {
-                    text: "third prompt".into(),
-                },
-                InjectEvent::KeyTap {
-                    key: "enter".into(),
-                    modifiers: vec![],
-                    count: 1,
-                },
-                InjectEvent::Text {
-                    text: "/clear".into(),
-                },
-                InjectEvent::KeyTap {
-                    key: "enter".into(),
-                    modifiers: vec![],
-                    count: 1,
-                },
-            ],
-            extra: Default::default(),
-        },
-        &clock,
-    )?;
-    let late_reqs = shell.take_helper_agent_requests();
-    assert_eq!(late_reqs.len(), 1);
-    assert!(!shell.apply_helper_agent_response(HelperAgentResponse {
-        request_id: late_reqs[0].request_id,
-        agent_label: Some("claude".into()),
-        reply: Ok("late cancelled reply".into()),
-    }));
-    assert_eq!(
-        shell.helper_lines().len(),
-        helper_lines_before,
-        "cancelled ctx_agent reply must never bleed into Cmd+K helper_lines"
+    assert!(
+        shell.take_buddy_actions().is_empty(),
+        "focused contextual terminal must not queue buddy.ask"
     );
-    assert!(shell
-        .right_panel()
-        .ctx_agent
-        .as_ref()
-        .is_some_and(|a| a.logs.is_empty()));
 
     // 3. Cmd+B close -> reopen clears ctx_agent_focused cleanly.
     let _ = shell.inject_batch(
@@ -4580,66 +4477,286 @@ fn ticket_577_step4_ratchet_regressions_isolation_focus_tab_drop_and_buddy() -> 
     assert_eq!(shell.right_panel().active_tab, tab_before);
     assert_eq!(shell.right_panel().focused_item_idx, None);
 
-    // 5. Buddy brain path emits BuddyShellAction::Ask with temps/layers in workspace_context
-    //    and routes apply_buddy_ask_response back to ctx_agent.
-    shell.set_helper_brain_selection(owo_mux::shell::HelperBrainSelection::Buddy);
-    let _ = shell.inject_batch(
+    // 5. POP and RST queue promote/reset against the bound contextual PTY.
+    let pop = find_rect(&hits, "ctx_agent_pop_out")
+        .ok_or("ctx_agent_pop_out")?
+        .clone();
+    let rst = find_rect(&hits, "ctx_agent_reset")
+        .ok_or("ctx_agent_reset")?
+        .clone();
+    let _ = shell.take_pty_actions();
+    let pop_res = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::PointerClick {
-                    x: click_x,
-                    y: click_y,
-                    button: Some("left".into()),
-                    count: 1,
-                    meta: false,
-                    target_id: None,
-                },
-                InjectEvent::Text {
-                    text: "Check nozzle temp".into(),
-                },
-                InjectEvent::KeyTap {
-                    key: "enter".into(),
-                    modifiers: vec![],
-                    count: 1,
-                },
-            ],
+            events: vec![InjectEvent::PointerClick {
+                x: pop.x + 8.0,
+                y: pop.y + 8.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("ctx_agent_pop_out".into()),
+            }],
             extra: Default::default(),
         },
         &clock,
     )?;
-    let actions = shell.take_buddy_actions();
-    let (req_id, ws_ctx) = actions
-        .into_iter()
-        .find_map(|a| match a {
-            BuddyShellAction::Ask {
-                request_id,
-                workspace_context,
-                ..
-            } => Some((request_id, workspace_context)),
-            _ => None,
-        })
-        .ok_or("expected BuddyShellAction::Ask from ctx_agent")?;
-    assert_eq!(ws_ctx["print"]["nozzle_c"], json!(220.0));
-    assert_eq!(ws_ctx["print"]["bed_c"], json!(60.0));
-    assert_eq!(ws_ctx["print"]["layer_current"], json!(50));
-    assert!(shell.apply_buddy_ask_response(
-        req_id,
-        Ok(BuddyAskPayload {
-            reply: "Nozzle is steady at 220C.".into(),
-            pose: "happy".into(),
-            quip: "Warm and steady!".into(),
-            brain_used: "local_llm".into(),
-            latency_ms: 42,
-            action: None,
-        }),
-        clock.now_ms(),
-    ));
-    assert!(shell.right_panel().ctx_agent.as_ref().is_some_and(|a| {
-        a.logs
-            .iter()
-            .any(|l| l.kind == AgentLogKind::Agent && l.text.contains("Nozzle is steady at 220C."))
-    }));
+    assert_eq!(pop_res.dispatched[0].action, "click:ctx_agent_pop_out");
+    assert!(shell.take_pty_actions().iter().any(|action| matches!(
+        action,
+        PtyShellAction::PromoteContextual { session_id, .. } if session_id == "ctx-print-h2c"
+    )));
+    let rst_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: rst.x + 8.0,
+                y: rst.y + 8.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("ctx_agent_reset".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(rst_res.dispatched[0].action, "click:ctx_agent_reset");
+    assert!(shell.take_pty_actions().iter().any(|action| matches!(
+        action,
+        PtyShellAction::ResetContextual { context_key, session_id }
+            if context_key == "print:h2c" && session_id == "ctx-print-h2c"
+    )));
 
+    Ok(())
+}
+
+#[test]
+fn ticket_594_contextual_ensure_is_idempotent_and_settings_expose_agent_effort() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::print_view::PrintViewState;
+
+    let clock = ManualClock::new(70_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let payload = json!({
+        "device_id": "h2c",
+        "device_name": "Bambu H2C",
+        "state": "printing",
+        "stage": "Printing",
+        "progress_pct": 64,
+        "nozzle_c": 220.0,
+        "bed_c": 60.0,
+        "active_job": "benchy.3mf"
+    });
+    let obj = payload.as_object().ok_or("payload obj")?;
+    let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
+    shell.print_views.insert("h2c".to_owned(), pv);
+    shell
+        .left_rail_mut()
+        .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    let first = shell.take_pty_actions();
+    let ensure_count = first
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                PtyShellAction::EnsureContextual { context_key, briefing, .. }
+                    if context_key == "print:h2c" && !briefing.contains("access_code=")
+            )
+        })
+        .count();
+    assert_eq!(ensure_count, 1, "first open queues one ensure: {first:?}");
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms() + 16,
+    )?;
+    let second = shell.take_pty_actions();
+    assert!(
+        second.iter().all(|action| !matches!(
+            action,
+            PtyShellAction::EnsureContextual { context_key, .. } if context_key == "print:h2c"
+        )),
+        "rebuild must not spawn a second ensure while the first is in flight: {second:?}"
+    );
+    shell.bind_contextual_pty_session("print:h2c", "ctx-print-h2c", None);
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms() + 32,
+    )?;
+    let third = shell.take_pty_actions();
+    assert!(
+        third.iter().all(|action| !matches!(
+            action,
+            PtyShellAction::EnsureContextual { context_key, .. } if context_key == "print:h2c"
+        )),
+        "bound contextual session must not re-ensure: {third:?}"
+    );
+
+    assert!(shell
+        .settings()
+        .entries()
+        .iter()
+        .any(|entry| entry.key == "context_agent.agent"));
+    assert!(shell
+        .settings()
+        .entries()
+        .iter()
+        .any(|entry| entry.key == "context_agent.effort"));
+    Ok(())
+}
+
+#[test]
+fn ticket_594_hidden_contextual_slot_stays_inactive_while_visible_slot_wakes() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::print_view::PrintViewState;
+    use std::os::unix::net::UnixStream;
+
+    let clock = ManualClock::new(80_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    for device in ["h2c", "x1c"] {
+        let payload = json!({
+            "device_id": device,
+            "device_name": device,
+            "state": "printing",
+            "stage": "Printing",
+            "progress_pct": 10
+        });
+        let obj = payload.as_object().ok_or("payload obj")?;
+        let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
+        shell.print_views.insert(device.to_owned(), pv);
+        shell.left_rail_mut().upsert_print_session(
+            &format!("print:{device}"),
+            device,
+            "printing",
+        );
+    }
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    shell.bind_contextual_pty_session("print:h2c", "ctx-h2c", None);
+    shell.bind_contextual_pty_session("print:x1c", "ctx-x1c", None);
+    let (visible_client, _visible_peer) = UnixStream::pair()?;
+    let (hidden_client, _hidden_peer) = UnixStream::pair()?;
+    shell.attach_pty_stream_for_session("ctx-h2c", visible_client)?;
+    shell.attach_pty_stream_for_session("ctx-x1c", hidden_client)?;
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms() + 16,
+    )?;
+    let visible_active = shell
+        .terminal_for_session("ctx-h2c")
+        .map(|term| term.screen().slot().is_active())
+        .unwrap_or(false);
+    let hidden_active = shell
+        .terminal_for_session("ctx-x1c")
+        .map(|term| term.screen().slot().is_active())
+        .unwrap_or(true);
+    assert!(visible_active, "visible contextual slot must be pool-active");
+    assert!(
+        !hidden_active,
+        "hidden contextual slot must stay inactive with zero wakeups"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_594_contextual_terminal_capture_standard_and_narrow() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::print_view::PrintViewState;
+
+    let clock = ManualClock::new(90_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let payload = json!({
+        "device_id": "h2c",
+        "device_name": "Bambu H2C",
+        "state": "printing",
+        "stage": "Printing",
+        "progress_pct": 64,
+        "nozzle_c": 220.0,
+        "bed_c": 60.0
+    });
+    let obj = payload.as_object().ok_or("payload obj")?;
+    let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
+    shell.print_views.insert("h2c".to_owned(), pv);
+    shell
+        .left_rail_mut()
+        .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    shell.bind_contextual_pty_session("print:h2c", "ctx-print-h2c", Some("CLAUDE · LOW"));
+    for (width, height) in [
+        (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
+        (900, DEFAULT_CAPTURE_HEIGHT),
+    ] {
+        let (scene, hits) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+        let term = find_rect(&hits, "ctx_agent_terminal").ok_or("ctx_agent_terminal")?;
+        let pop = find_rect(&hits, "ctx_agent_pop_out").ok_or("ctx_agent_pop_out")?;
+        let rst = find_rect(&hits, "ctx_agent_reset").ok_or("ctx_agent_reset")?;
+        assert!(term.width > 40.0 && term.height > 40.0);
+        assert!(pop.y + pop.height <= term.y + 1.0 || pop.y < term.y);
+        assert!(rst.y + rst.height <= term.y + 1.0 || rst.y < term.y);
+        assert!(scene
+            .texts
+            .iter()
+            .any(|t| t.id == "right_ctx_agent_title" && t.text.contains("Agent")));
+        assert!(find_rect(&hits, "right_tab_tickets").is_none());
+    }
     Ok(())
 }

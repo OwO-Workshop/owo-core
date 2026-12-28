@@ -74,7 +74,8 @@ use crate::mux_control_protocol::{
     request_pty_reconnect, request_pty_session_close, request_pty_session_create,
     request_pty_session_move, request_pty_session_rename, request_pty_session_resize,
     request_pty_session_send, request_pty_session_set_cwd, request_pty_stream_open,
-    request_pty_stream_open_with_framing, request_service_call_empty, request_shm_stream,
+    request_pty_stream_open_with_framing, request_service_call, request_service_call_empty,
+    request_shm_stream,
     send_auth_perm_call, send_config_get, send_config_get_with_reset, send_mux_perm_report,
     send_pty_session_create_args, send_req, send_service_start, send_stream_close,
     sweep_expired_pending_reqs, BridgePendingFlags, InFlightMuxReq, PendingMuxReq, PtyCreateSpec,
@@ -2417,6 +2418,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .sessions()
                 .iter()
                 .any(|s| s.id == key)
+            && !self.shell.is_contextual_pty_session(&key)
         {
             drop(stream);
             return Ok(false);
@@ -6410,6 +6412,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.shell
                 .set_helper_brain_selection(self.helper_agent_pref.to_brain_selection());
         }
+        let context_agent = owo_ctl::helper::resolve_context_agent_preference(
+            cfg.get("context_agent.agent").and_then(Value::as_str),
+            cfg.get("helper.agent").and_then(Value::as_str),
+        );
+        let context_effort = cfg
+            .get("context_agent.effort")
+            .and_then(Value::as_str)
+            .unwrap_or("low");
+        self.shell
+            .set_context_agent_config(context_agent, context_effort);
 
         let _ = self
             .shell
@@ -11985,6 +11997,86 @@ impl ConnectedSessionState {
                         eprintln!("owo-mux plugin launch '{service_id}' failed: {err}");
                     }
                 }
+                PtyShellAction::EnsureContextual {
+                    context_key,
+                    title,
+                    briefing,
+                    agent,
+                    effort,
+                    cols,
+                    rows,
+                    cwd,
+                } => {
+                    let mut args = Map::new();
+                    args.insert("title".into(), Value::String(title));
+                    args.insert("session_role".into(), Value::String("contextual".into()));
+                    args.insert("context_key".into(), Value::String(context_key.clone()));
+                    if let Some(agent) = agent {
+                        args.insert("context_agent".into(), Value::String(agent));
+                    }
+                    if let Some(effort) = effort {
+                        args.insert("context_effort".into(), Value::String(effort));
+                    }
+                    args.insert("briefing".into(), Value::String(briefing));
+                    args.insert("cols".into(), Value::from(cols.max(20)));
+                    args.insert("rows".into(), Value::from(rows.max(6)));
+                    args.insert("spawn_pty".into(), Value::Bool(true));
+                    if let Some(cwd) = cwd.filter(|s| !s.is_empty()) {
+                        args.insert("cwd".into(), Value::String(cwd));
+                    }
+                    if let Err(err) = request_service_call(
+                        stream,
+                        &mut self.next_req_id,
+                        &mut self.pending,
+                        self.max_frame_bytes,
+                        "ptyd",
+                        "session_create",
+                        args,
+                        PendingMuxReq::PtyContextualCreate { context_key },
+                        self.clock_now_ms,
+                    ) {
+                        eprintln!("owo-mux contextual session_create failed: {err}");
+                    }
+                }
+                PtyShellAction::ResetContextual {
+                    context_key,
+                    session_id,
+                } => {
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.shell_mut().clear_contextual_pty_session(&context_key);
+                    }
+                    if let Err(err) = request_pty_session_close(
+                        stream,
+                        &mut self.next_req_id,
+                        &mut self.pending,
+                        self.max_frame_bytes,
+                        &session_id,
+                        self.clock_now_ms,
+                    ) {
+                        eprintln!("owo-mux contextual session_close failed: {err}");
+                    }
+                    self.pty_refresh_queued = true;
+                }
+                PtyShellAction::PromoteContextual { session_id, title } => {
+                    let mut args = Map::new();
+                    args.insert("session_id".into(), Value::String(session_id.clone()));
+                    args.insert("title".into(), Value::String(title));
+                    args.insert("session_role".into(), Value::String("primary".into()));
+                    args.insert("spawn_pty".into(), Value::Bool(false));
+                    if let Err(err) = request_service_call(
+                        stream,
+                        &mut self.next_req_id,
+                        &mut self.pending,
+                        self.max_frame_bytes,
+                        "ptyd",
+                        "session_create",
+                        args,
+                        PendingMuxReq::PtyContextualPromote { session_id },
+                        self.clock_now_ms,
+                    ) {
+                        eprintln!("owo-mux contextual promote failed: {err}");
+                    }
+                }
             }
         }
     }
@@ -13053,6 +13145,21 @@ impl ConnectedSessionState {
                 if had_live {
                     self.bootstrapped_initial_pty = true;
                 }
+                let mut list_args = Map::new();
+                list_args.insert("role".into(), Value::String("contextual".into()));
+                if let Err(err) = request_service_call(
+                    stream,
+                    &mut self.next_req_id,
+                    &mut self.pending,
+                    self.max_frame_bytes,
+                    "ptyd",
+                    "session_list",
+                    list_args,
+                    PendingMuxReq::PtyContextualList,
+                    self.clock_now_ms,
+                ) {
+                    eprintln!("owo-mux contextual session_list failed: {err}");
+                }
                 if let Some(sid) = attach_active {
                     match request_pty_stream_open(
                         stream,
@@ -13207,6 +13314,90 @@ impl ConnectedSessionState {
                         }
                     }
                 }
+            }
+            PendingMuxReq::PtyContextualCreate { context_key } => {
+                let created_id = result
+                    .get("session")
+                    .and_then(|s| s.get("session_id"))
+                    .or_else(|| result.get("session_id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if let Some(sid) = created_id {
+                    let agent_pill = result
+                        .get("session")
+                        .and_then(|s| s.get("context_agent"))
+                        .and_then(Value::as_str)
+                        .map(|agent| {
+                            let effort = result
+                                .get("session")
+                                .and_then(|s| s.get("context_effort"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("low");
+                            format!("{} · {}", agent.to_ascii_uppercase(), effort.to_ascii_uppercase())
+                        });
+                    if let Ok(mut guard) = runtime.lock() {
+                        guard.shell_mut().bind_contextual_pty_session(
+                            &context_key,
+                            &sid,
+                            agent_pill.as_deref(),
+                        );
+                    }
+                    if let Err(err) = request_pty_stream_open(
+                        stream,
+                        &mut self.next_req_id,
+                        &mut self.pending,
+                        self.max_frame_bytes,
+                        &sid,
+                        &sid,
+                        self.clock_now_ms,
+                    ) {
+                        eprintln!("owo-mux contextual stream.open failed: {err}");
+                    }
+                }
+            }
+            PendingMuxReq::PtyContextualList => {
+                if let Some(sessions) = result.get("sessions").and_then(Value::as_array) {
+                    for item in sessions {
+                        let rec = item.get("session").unwrap_or(item);
+                        let Some(sid) = rec.get("session_id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(key) = rec.get("context_key").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard
+                                .shell_mut()
+                                .bind_contextual_pty_session(key, sid, None);
+                        }
+                        if let Err(err) = request_pty_stream_open(
+                            stream,
+                            &mut self.next_req_id,
+                            &mut self.pending,
+                            self.max_frame_bytes,
+                            sid,
+                            sid,
+                            self.clock_now_ms,
+                        ) {
+                            eprintln!("owo-mux contextual reattach stream.open failed: {err}");
+                        }
+                    }
+                }
+            }
+            PendingMuxReq::PtyContextualPromote { session_id } => {
+                if let Ok(mut guard) = runtime.lock() {
+                    if let Some(key) = guard
+                        .shell()
+                        .right_panel()
+                        .ctx_agent
+                        .as_ref()
+                        .map(|agent| agent.context_key.clone())
+                    {
+                        guard.shell_mut().clear_contextual_pty_session(&key);
+                    }
+                    let _ = session_id;
+                }
+                self.pty_refresh_queued = true;
             }
             PendingMuxReq::PtySessionCreate {
                 ui_session_id,
@@ -13779,6 +13970,22 @@ impl ConnectedSessionState {
                         eprintln!("owo-mux legacy pty stream.open retry failed: {err}");
                     }
                 }
+            }
+            PendingMuxReq::PtyContextualCreate { context_key } => {
+                if let Ok(mut guard) = runtime.lock() {
+                    guard.shell_mut().clear_contextual_pty_session(&context_key);
+                    guard.set_last_ptyd_error(Some(format!("{}: {}", error.code, error.message)));
+                }
+                eprintln!(
+                    "owo-mux contextual session_create failed ({}): {}",
+                    error.code, error.message
+                );
+            }
+            PendingMuxReq::PtyContextualList | PendingMuxReq::PtyContextualPromote { .. } => {
+                eprintln!(
+                    "owo-mux contextual pty request failed ({}): {}",
+                    error.code, error.message
+                );
             }
             PendingMuxReq::PtySessionCreate {
                 ui_session_id,

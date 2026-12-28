@@ -54,7 +54,7 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     let (store_cur, out_cur) = PtydStore::open(&db_path)?;
     assert_eq!(out_cur.previous_version, 0);
     assert_eq!(out_cur.current_version, PTYD_DB_SCHEMA_VERSION);
-    assert_eq!(out_cur.applied_versions, vec![1, 2, 3]);
+    assert_eq!(out_cur.applied_versions, vec![1, 2, 3, 4]);
     assert!(out_cur.pre_migration_backup.is_none());
     assert!(out_cur.lkg_path.as_ref().is_some_and(|p| p.exists()));
 
@@ -169,9 +169,9 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     drop(v1_store);
     let (upgraded, up_out) = PtydStore::open(&v1_path)?;
     assert_eq!(up_out.previous_version, 1);
-    assert_eq!(up_out.current_version, 3);
-    assert_eq!(up_out.applied_versions, vec![2, 3]);
-    assert!(pre_migration_backup_path(&v1_path, 3).exists());
+    assert_eq!(up_out.current_version, 4);
+    assert_eq!(up_out.applied_versions, vec![2, 3, 4]);
+    assert!(pre_migration_backup_path(&v1_path, 4).exists());
     let legacy = upgraded
         .get_session("legacy-1")?
         .ok_or("legacy session missing after v1->v3 migration")?;
@@ -199,23 +199,23 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     drop(v2_store);
     let (v3_store, v3_out) = PtydStore::open(&v2_path)?;
     assert_eq!(v3_out.previous_version, 2);
-    assert_eq!(v3_out.current_version, 3);
-    assert_eq!(v3_out.applied_versions, vec![3]);
-    let bak_v3 = pre_migration_backup_path(&v2_path, 3);
+    assert_eq!(v3_out.current_version, 4);
+    assert_eq!(v3_out.applied_versions, vec![3, 4]);
+    let bak_v3 = pre_migration_backup_path(&v2_path, 4);
     assert_eq!(v3_out.pre_migration_backup.as_deref(), Some(bak_v3.as_path()));
     assert!(bak_v3.exists());
     assert_eq!(fs::symlink_metadata(&bak_v3)?.permissions().mode() & 0o777, 0o600);
     assert_eq!(read_sqlite_header_user_version(&bak_v3)?, 2);
-    assert_eq!(read_sqlite_header_user_version(&v2_path)?, 3);
+    assert_eq!(read_sqlite_header_user_version(&v2_path)?, 4);
     let ledger_v3: BTreeMap<String, DbVersionRecord> =
         serde_json::from_str(&fs::read_to_string(&versions_path)?)?;
     let rec_v3 = ledger_v3
         .get("legacy-v2.db")
         .ok_or("missing legacy-v2.db entry in db-versions.json after v2->v3")?;
-    assert_eq!(rec_v3.user_version, 3);
+    assert_eq!(rec_v3.user_version, 4);
     assert_eq!(
         rec_v3.pre_migration_backup.as_deref(),
-        Some("legacy-v2.db.pre-v3.bak")
+        Some("legacy-v2.db.pre-v4.bak")
     );
     let v2_row = v3_store
         .get_session("legacy-v2")?
@@ -251,6 +251,10 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
         ssh_target: None,
         program: Some("pi".into()),
         args: Some(Vec::new()),
+        session_role: "primary".into(),
+        context_key: None,
+        context_agent: None,
+        context_effort: None,
     })?;
     assert_eq!(pi_row.agent_kind.as_deref(), Some("pi"));
     assert_eq!(pi_row.auth_bindings.len(), 2);
@@ -261,8 +265,8 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     assert_eq!(fetched_pi.auth_bindings, pi_row.auth_bindings);
     drop(v3_store);
 
-    // Roll back v3 -> v2 using .pre-v3.bak and verify v2 schema, db-versions.json, & legacy row intact.
-    let rb = restore_pre_migration_backup(&v2_path, 3)?;
+    // Roll back v4 -> v2 using .pre-v4.bak and verify v2 schema, db-versions.json, & legacy row intact.
+    let rb = restore_pre_migration_backup(&v2_path, 4)?;
     assert_eq!(rb.restored_version, 2);
     assert_eq!(read_sqlite_header_user_version(&v2_path)?, 2);
     let ledger_rb: BTreeMap<String, DbVersionRecord> =
@@ -324,6 +328,10 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         ssh_target: None,
         program: Some("/bin/sh".into()),
         args: Some(Vec::new()),
+        session_role: "primary".into(),
+        context_key: None,
+        context_agent: None,
+        context_effort: None,
     })?;
     let s2 = store.create_session(&NewSessionRecord {
         session_id: "s-2".into(),
@@ -342,6 +350,10 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         ssh_target: Some("dev@mini".into()),
         program: Some("ssh".into()),
         args: Some(vec!["dev@mini".into()]),
+        session_role: "primary".into(),
+        context_key: None,
+        context_agent: None,
+        context_effort: None,
     })?;
     let _s3 = store.create_session(&NewSessionRecord {
         session_id: "s-3".into(),
@@ -360,6 +372,10 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         ssh_target: None,
         program: Some("/bin/sh".into()),
         args: Some(Vec::new()),
+        session_role: "primary".into(),
+        context_key: None,
+        context_agent: None,
+        context_effort: None,
     })?;
     assert_eq!(s1.folder_id.as_deref(), Some("grp-1"));
     assert_eq!(s2.folder_id.as_deref(), Some("grp-1"));

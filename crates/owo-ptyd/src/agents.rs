@@ -33,7 +33,7 @@ enum Operation {
     },
     Upsert {
         #[serde(alias = "manifest")]
-        agent: AgentManifest,
+        agent: Box<AgentManifest>,
     },
     Remove {
         id: String,
@@ -228,7 +228,7 @@ impl AgentCatalog {
             Operation::Upsert { agent } => {
                 self.write_manifest(&agent)?;
                 let registry = self.load_registry();
-                let active = registry.get(&agent.id).unwrap_or(&agent);
+                let active = registry.get(&agent.id).unwrap_or(agent.as_ref());
                 out.insert("agent".into(), json!(active));
                 out.insert("agents".into(), json!(registry.list()));
                 out.insert("notices".into(), json!(registry.notices()));
