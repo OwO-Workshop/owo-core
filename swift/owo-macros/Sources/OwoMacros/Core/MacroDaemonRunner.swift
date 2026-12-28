@@ -105,6 +105,32 @@ public enum MacrosCLIOptions: Sendable, Equatable {
 
 /// Use a separate client role so the daemon stays free to handle the forwarded request.
 public func callMacrosControl(_ call: ServiceCallParams, socketPath: String? = nil) async throws -> [String: JSONValue] {
+    try await withMacrosControlClient(socketPath: socketPath) { client in
+        try client.callService(call)
+    }
+}
+
+/// Sends a single `config.set` mutation over a separate client-role `owod.sock` connection so
+/// the daemon receives `config.changed` and applies the authoritative revision asynchronously.
+public func callMacrosConfigSet(
+    key: String,
+    value: JSONValue,
+    expectedRev: UInt64? = nil,
+    socketPath: String? = nil
+) async throws -> [String: JSONValue] {
+    try await withMacrosControlClient(socketPath: socketPath) { client in
+        try client.setConfig(ConfigSetParams(
+            entries: [ConfigSetEntry(key: key, value: value)],
+            clientId: client.clientId,
+            expectedRev: expectedRev
+        ))
+    }
+}
+
+private func withMacrosControlClient<T: Sendable>(
+    socketPath: String?,
+    _ body: @escaping @Sendable (OwoCtlClient<UnixSocketStream>) throws -> T
+) async throws -> T {
     try await Task.detached(priority: .userInitiated) {
         let client = try OwoCtlClient.connect(path: socketPath)
         defer { client.close() }
@@ -115,7 +141,7 @@ public func callMacrosControl(_ call: ServiceCallParams, socketPath: String? = n
                 instanceId: "macros-studio-\(UUID().uuidString.lowercased())"
             )
         ))
-        return try client.callService(call)
+        return try body(client)
     }.value
 }
 

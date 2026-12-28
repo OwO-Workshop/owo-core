@@ -149,14 +149,12 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertNil(encodedObj["display_mode"])
         XCTAssertNil(encodedObj["display_palette"])
 
-        let dispatcher = MacroDispatcher(clock: ManualClock(initialMs: 0), baseBindings: [], sink: ThemeTestSink())
-        let vm = MacrosStudioViewModel(dispatcher: dispatcher, initialConfig: legacyEmpty)
-        let controller = MacrosStudioWindowController(viewModel: vm)
-        XCTAssertEqual(vm.config.configRev, 302)
+        let backend = FakeMacrosStudioBackend(initialSnapshot: MacrosStudioDaemonSnapshot(
+            appliedConfig: legacyEmpty
+        ))
+        let store = MacrosStudioStore(backend: backend)
+        XCTAssertEqual(store.currentSnapshot.appliedConfig.configRev, 302)
 
-        func descendants(_ view: NSView) -> [NSView] {
-            [view] + view.subviews.flatMap { descendants($0) }
-        }
         let palettes = MacrosBiomeID.allCases.map(MacrosBiomePalette.pack)
         for theme in palettes {
             XCTAssertGreaterThanOrEqual(theme.accentInk.contrast(with: theme.accent), 4.5)
@@ -165,51 +163,29 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(theme.labelInk(token, on: theme.panel2).contrast(with: theme.panel2), 4.5)
             }
             // display.biome is authoritative even when legacy display.mode / display.palette disagree.
-            vm.applyConfig(.parse(fromConfigResult: ["config": .object([
-                "display.mode": .string("boring"),
-                "display.palette": .string("graphite"),
-                "display.biome": .string(theme.id),
-            ])]))
-            XCTAssertEqual(controller.currentTheme, theme)
-            XCTAssertEqual(controller.effectiveAppearanceName, theme.isLight ? .aqua : .darkAqua)
-            vm.selectTab(.macros)
-            let views = descendants(controller.contentView)
-            let menus = views.compactMap { $0 as? NSPopUpButton }
-            XCTAssertEqual(menus.count, 2)
-            for menu in menus {
-                XCTAssertEqual(menu.layer?.backgroundColor, theme.panel2.cgColor)
-                XCTAssertEqual(menu.layer?.cornerRadius, theme.controlCornerRadius)
+            backend.push { snap in
+                snap.appliedConfig = .parse(fromConfigResult: ["config": .object([
+                    "display.mode": .string("boring"),
+                    "display.palette": .string("graphite"),
+                    "display.biome": .string(theme.id),
+                ])])
             }
-            let fields = views.compactMap { $0 as? NSTextField }.filter { $0.isEditable }
-            XCTAssertFalse(fields.isEmpty)
-            for field in fields {
-                XCTAssertEqual(field.layer?.borderColor, theme.border.cgColor)
-                XCTAssertEqual(field.textColor, theme.text.nsColor)
-            }
-            vm.selectTab(.settings)
-            let settingsViews = descendants(controller.contentView)
-            let sliders = settingsViews.compactMap { $0 as? NSSlider }
-            XCTAssertEqual(sliders.count, 3)
-            for slider in sliders { XCTAssertEqual(slider.trackFillColor, theme.accent.nsColor) }
-
-            let labels = settingsViews.compactMap { ($0 as? NSTextField)?.stringValue }
-            XCTAssertTrue(
-                labels.contains("Theme: \(theme.label) (\(theme.id))"),
-                "Expected Settings theme label for \(theme.id), got \(labels)"
-            )
-            for text in labels {
-                XCTAssertFalse(text.contains("Enterprise Boring"), "Unexpected legacy mode wording: \(text)")
-                XCTAssertFalse(text.contains("Fun Biome"), "Unexpected legacy mode wording: \(text)")
-            }
+            XCTAssertEqual(store.renderState.chrome.theme, theme)
+            XCTAssertEqual(store.renderState.chrome.isLightAppearance, theme.isLight)
+            XCTAssertEqual(store.renderState.settingsTab.themeLabelText, "Theme: \(theme.label) (\(theme.id))")
+            XCTAssertFalse(store.renderState.settingsTab.themeLabelText.contains("Enterprise Boring"))
+            XCTAssertFalse(store.renderState.settingsTab.themeLabelText.contains("Fun Biome"))
         }
     }
 
     @MainActor
     func testLiveThemeTransitionsUpdateStudioControllerPaletteAndNSAppearance() throws {
-        let clock = ManualClock(initialMs: 1_000)
-        let dispatcher = MacroDispatcher(clock: clock, baseBindings: MacroDispatcher.defaultWootingUwUBindings(), sink: ThemeTestSink())
-        let vm = MacrosStudioViewModel(dispatcher: dispatcher, initialConfig: .default)
-        let controller = MacrosStudioWindowController(viewModel: vm)
+        let backend = FakeMacrosStudioBackend(initialSnapshot: MacrosStudioDaemonSnapshot(
+            bindings: MacroDispatcher.defaultWootingUwUBindings(),
+            appliedConfig: .default
+        ))
+        let store = MacrosStudioStore(backend: backend)
+        let controller = MacrosStudioWindowController(store: store)
 
         // Initial default -> slate-dark + darkAqua + rounded minimal chrome.
         XCTAssertEqual(controller.currentTheme.id, "slate-dark")
@@ -218,7 +194,7 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
 
         // Switch live to paper-light -> light aqua NSAppearance.
-        vm.applyConfig(MacroLKGConfig(displayBiome: "paper-light"))
+        backend.push { $0.appliedConfig = MacroLKGConfig(displayBiome: "paper-light") }
         XCTAssertEqual(controller.currentTheme.id, "paper-light")
         XCTAssertTrue(controller.currentTheme.isLight)
         XCTAssertFalse(controller.currentTheme.usesPixelChrome)
@@ -241,14 +217,13 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         // Nil, whitespace, and unknown biome fall back to slate-dark cleanly.
         controller.applyTheme(biome: nil)
         XCTAssertEqual(controller.currentTheme.id, "slate-dark")
-        XCTAssertEqual(vm.config.displayBiome, "slate-dark")
         XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
 
         controller.applyTheme(biome: "unknown-pack")
         XCTAssertEqual(controller.currentTheme.id, "slate-dark")
         controller.applyTheme(biome: "   ")
         XCTAssertEqual(controller.currentTheme.id, "slate-dark")
-        XCTAssertEqual(vm.config.displayBiome, "slate-dark")
+        XCTAssertEqual(controller.effectiveAppearanceName, .darkAqua)
     }
 
     func testGlobalConfigFileAndOwodThemeEventHydration() throws {
@@ -469,70 +444,59 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
     }
 
     @MainActor
-    func testStudioUIEditFlowPreservesIdAndTogglesMultiLineShellEditor() throws {
-        let root = try makeTempDir(prefix: "owo-edit-ui")
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
-        let seeded = try vault.loadOrSeedDefaultBindings()
-        let clock = ManualClock(initialMs: 2_000)
-        let dispatcher = MacroDispatcher(clock: clock, baseBindings: seeded, sink: ThemeTestSink(), vault: vault)
-        let vm = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
-        let controller = MacrosStudioWindowController(viewModel: vm)
+    func testStudioUIEditFlowPreservesIdAndTogglesMultiLineShellEditor() async throws {
+        let seeded = MacroDispatcher.defaultWootingUwUBindings()
+        let backend = FakeMacrosStudioBackend(initialSnapshot: MacrosStudioDaemonSnapshot(
+            bindings: seeded,
+            isSyncedToOwod: false
+        ))
+        let store = MacrosStudioStore(backend: backend)
 
         // Initially not editing and default action kind is .owoAction (single-line field).
-        XCTAssertFalse(vm.isEditing)
-        XCTAssertEqual(controller.primarySubmitButtonTitle, "Add")
-        XCTAssertFalse(controller.hasCancelEditButton)
-        XCTAssertFalse(controller.hasShellScriptEditor)
+        XCTAssertFalse(store.renderState.macrosTab.editor.isEditing)
+        XCTAssertEqual(store.renderState.macrosTab.editor.submitButtonTitle, "Add")
+        XCTAssertFalse(store.renderState.macrosTab.editor.showsCancelButton)
+        XCTAssertFalse(store.renderState.macrosTab.editor.showsShellScriptEditor)
 
-        // Switching to .shell shows the multi-line NSTextView shell editor.
-        vm.setDraftActionKind(.shell)
-        XCTAssertTrue(controller.hasShellScriptEditor)
-        vm.setDraftActionKind(.owoAction)
-        XCTAssertFalse(controller.hasShellScriptEditor)
+        // Switching to .shell shows the multi-line shell editor state.
+        store.selectDraftActionKind(.shell)
+        XCTAssertTrue(store.renderState.macrosTab.editor.showsShellScriptEditor)
+        store.selectDraftActionKind(.owoAction)
+        XCTAssertFalse(store.renderState.macrosTab.editor.showsShellScriptEditor)
 
         // Begin editing existing `uwu_bottom_left_ticket` binding in-place.
-        XCTAssertTrue(vm.beginEditing(id: "uwu_bottom_left_ticket"))
-        XCTAssertTrue(vm.isEditing)
-        XCTAssertEqual(vm.editingBindingId, "uwu_bottom_left_ticket")
-        XCTAssertEqual(controller.primarySubmitButtonTitle, "Save Changes")
-        XCTAssertTrue(controller.hasCancelEditButton)
-        XCTAssertTrue(controller.hasShellScriptEditor)
+        XCTAssertTrue(store.beginEditing(id: "uwu_bottom_left_ticket"))
+        XCTAssertEqual(store.renderState.macrosTab.editor.mode, .edit(id: "uwu_bottom_left_ticket"))
+        XCTAssertEqual(store.renderState.macrosTab.editor.submitButtonTitle, "Save Changes")
+        XCTAssertTrue(store.renderState.macrosTab.editor.showsCancelButton)
+        XCTAssertTrue(store.renderState.macrosTab.editor.showsShellScriptEditor)
 
         let script = "echo \"ticket sync\" | tr a-z A-Z\nprintf 'done'"
-        let saved = vm.saveEditedBinding(
-            name: "Ticket Script",
-            trigger: vm.draftTrigger,
-            gesture: .doubleTap,
-            actionKind: .shell,
-            actionTarget: script,
-            shellCwd: "/tmp"
-        )
+        store.updateDraftName("Ticket Script")
+        store.selectDraftGesture(.doubleTap)
+        store.selectDraftActionKind(.shell)
+        store.updateDraftTarget(script)
+        store.updateDraftShellCwd("/tmp")
+        let saved = store.saveEditedBinding()
+        await store.waitForPendingCommand()
+
         XCTAssertNotNil(saved)
         XCTAssertEqual(saved?.id, "uwu_bottom_left_ticket", "In-place edit must preserve existing binding id")
-        XCTAssertEqual(vm.bindings.count, 5, "Editing must not create a duplicate binding")
-        XCTAssertFalse(vm.isEditing)
-        XCTAssertEqual(controller.primarySubmitButtonTitle, "Add")
-        XCTAssertFalse(controller.hasCancelEditButton)
+        XCTAssertEqual(store.renderState.macrosTab.rows.count, 5, "Editing must not create a duplicate binding")
+        XCTAssertFalse(store.renderState.macrosTab.editor.isEditing)
+        XCTAssertEqual(store.renderState.macrosTab.editor.submitButtonTitle, "Add")
+        XCTAssertFalse(store.renderState.macrosTab.editor.showsCancelButton)
 
-        // Verify persisted to vault and reloading into editor displays full multi-line script + cwd.
-        let persisted = try XCTUnwrap(try vault.loadBindings())
-        let updatedTicket = try XCTUnwrap(persisted.first(where: { $0.id == "uwu_bottom_left_ticket" }))
-        XCTAssertEqual(updatedTicket.name, "Ticket Script")
-        XCTAssertEqual(updatedTicket.gesture, .doubleTap)
-        XCTAssertEqual(updatedTicket.action.editableShellText, script)
-        XCTAssertEqual(updatedTicket.action.shellWorkingDirectory, "/tmp")
-
-        XCTAssertTrue(vm.beginEditing(id: "uwu_bottom_left_ticket"))
-        XCTAssertTrue(controller.hasShellScriptEditor)
-        XCTAssertEqual(controller.shellScriptEditorText, script)
-        XCTAssertEqual(controller.shellCwdFieldText, "/tmp")
+        // Reloading into editor projects full multi-line script + cwd purely in renderState.
+        XCTAssertTrue(store.beginEditing(id: "uwu_bottom_left_ticket"))
+        XCTAssertTrue(store.renderState.macrosTab.editor.showsShellScriptEditor)
+        XCTAssertEqual(store.renderState.macrosTab.editor.draftActionTarget, script)
+        XCTAssertEqual(store.renderState.macrosTab.editor.draftShellCwd, "/tmp")
 
         // Cancel exits edit mode cleanly without mutating bindings.
-        vm.cancelEditing()
-        XCTAssertFalse(vm.isEditing)
-        XCTAssertEqual(controller.primarySubmitButtonTitle, "Add")
+        store.cancelEditing()
+        XCTAssertFalse(store.renderState.macrosTab.editor.isEditing)
+        XCTAssertEqual(store.renderState.macrosTab.editor.submitButtonTitle, "Add")
     }
 
     @MainActor
@@ -543,13 +507,20 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
         let clock = ManualClock(initialMs: 3_000)
         let dispatcher = MacroDispatcher(clock: clock, baseBindings: [], sink: ThemeTestSink(), vault: vault)
-        let vm = MacrosStudioViewModel(dispatcher: dispatcher, vault: vault)
-        let controller = MacrosStudioWindowController(viewModel: vm)
-        XCTAssertEqual(vm.bindings.count, 0)
+        let backend = FakeMacrosStudioBackend(initialSnapshot: MacrosStudioDaemonSnapshot(bindings: []))
+        let token = dispatcher.addBindingsObserver { updated in
+            Task { @MainActor in
+                backend.push { $0.bindings = updated }
+            }
+        }
+        defer { dispatcher.removeBindingsObserver(token) }
+
+        let store = MacrosStudioStore(backend: backend)
+        XCTAssertEqual(store.renderState.macrosTab.rows.count, 0)
 
         var reloadCount = 0
         var lastReloadIds: [String] = []
-        vm.onBindingsReloaded = { updated in
+        store.onBindingsReloaded = { updated in
             reloadCount += 1
             lastReloadIds = updated.map(\.id)
         }
@@ -576,12 +547,11 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertTrue(createdId.hasPrefix("macro_copy_date_"))
         XCTAssertEqual(createRes["total"]?.intValue, 1)
 
-        // Allow MainActor observer task to deliver live reload to Studio ViewModel + WindowController.
         await Task.yield()
         try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(vm.bindings.count, 1)
-        XCTAssertEqual(vm.bindings[0].id, createdId)
-        XCTAssertEqual(vm.bindings[0].action.editableShellText, "date -u +%Y-%m-%d | tr -d '\\n'")
+        XCTAssertEqual(store.currentSnapshot.bindings.count, 1)
+        XCTAssertEqual(store.currentSnapshot.bindings[0].id, createdId)
+        XCTAssertEqual(store.currentSnapshot.bindings[0].action.editableShellText, "date -u +%Y-%m-%d | tr -d '\\n'")
         XCTAssertGreaterThanOrEqual(reloadCount, 1)
         XCTAssertEqual(lastReloadIds, [createdId])
 
@@ -602,12 +572,12 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertEqual(editRes["total"]?.intValue, 1)
         await Task.yield()
         try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(vm.bindings.count, 1)
-        XCTAssertEqual(vm.bindings[0].id, createdId)
-        XCTAssertEqual(vm.bindings[0].name, "Copy ISO Timestamp")
-        XCTAssertEqual(vm.bindings[0].key, "f16", "Partial edit must preserve existing trigger key")
-        XCTAssertEqual(vm.bindings[0].modifiers, ["cmd", "shift"], "Partial edit must preserve existing modifiers")
-        XCTAssertEqual(vm.bindings[0].action.editableShellText, "date -u +%FT%TZ | pbcopy")
+        XCTAssertEqual(store.currentSnapshot.bindings.count, 1)
+        XCTAssertEqual(store.currentSnapshot.bindings[0].id, createdId)
+        XCTAssertEqual(store.currentSnapshot.bindings[0].name, "Copy ISO Timestamp")
+        XCTAssertEqual(store.currentSnapshot.bindings[0].key, "f16", "Partial edit must preserve existing trigger key")
+        XCTAssertEqual(store.currentSnapshot.bindings[0].modifiers, ["cmd", "shift"], "Partial edit must preserve existing modifiers")
+        XCTAssertEqual(store.currentSnapshot.bindings[0].action.editableShellText, "date -u +%FT%TZ | pbcopy")
 
         // Verify vault persisted the edited script atomically.
         let vaultBindings = try XCTUnwrap(try vault.loadBindings())
@@ -615,15 +585,15 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertEqual(vaultBindings[0].name, "Copy ISO Timestamp")
 
         // 3. External `macros.delete` live-updates Studio UI immediately and cancels edit mode if active.
-        XCTAssertTrue(vm.beginEditing(id: createdId))
-        XCTAssertTrue(vm.isEditing)
+        XCTAssertTrue(store.beginEditing(id: createdId))
+        XCTAssertTrue(store.renderState.macrosTab.editor.isEditing)
         let delRes = try dispatcher.handleServiceCall(action: "delete", arguments: ["id": .string(createdId)])
         XCTAssertEqual(delRes["deleted"]?.boolValue, true)
         await Task.yield()
         try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertTrue(vm.bindings.isEmpty)
-        XCTAssertFalse(vm.isEditing, "External delete of currently edited binding must clear edit state")
-        XCTAssertEqual(controller.primarySubmitButtonTitle, "Add")
+        XCTAssertTrue(store.renderState.macrosTab.rows.isEmpty)
+        XCTAssertFalse(store.renderState.macrosTab.editor.isEditing, "External delete of currently edited binding must clear edit state")
+        XCTAssertEqual(store.renderState.macrosTab.editor.submitButtonTitle, "Add")
 
         // 4. AbilityManifest exposes clear schema for `macros.upsert` including `script` and `cwd`.
         let manifest = MacroDispatcher.defaultAbilityManifest()

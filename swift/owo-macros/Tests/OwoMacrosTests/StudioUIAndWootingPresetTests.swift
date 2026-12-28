@@ -428,50 +428,68 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
 
         var copiedStrings: [String] = []
         var updatedSettings: [(String, JSONValue)] = []
-        let vm = MacrosStudioViewModel(
-            dispatcher: dispatcher,
-            vault: vault,
-            initialConfig: .default,
+        let backend = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(
+                bindings: dispatcher.currentBindings(),
+                isPaused: dispatcher.isPaused,
+                isSyncedToOwod: false,
+                appliedConfig: .default,
+                vaultDisplayPath: MacrosStudioDaemonSnapshot.formatDisplayPath(vault.directoryURL.path)
+            ),
+            standaloneCall: { action, args in
+                try dispatcher.handleServiceCall(action: action, arguments: args)
+            },
+            standaloneUpdateSetting: { key, value in
+                updatedSettings.append((key, value))
+                return try MacroLKGConfig.default.updating(key: key, value: value, markStandaloneDirty: true)
+            },
+            refreshProvider: { current in
+                var next = current
+                next.bindings = dispatcher.currentBindings()
+                next.isPaused = dispatcher.isPaused
+                let cap = dispatcher.captureController.status()
+                next.capture = MacrosStudioCaptureSnapshot(isActive: cap.active, captured: cap.captured)
+                return next
+            },
             copyToClipboard: { text in
                 copiedStrings.append(text)
                 return true
             },
-            onUpdateSetting: { key, value in
-                updatedSettings.append((key, value))
-                return try MacroLKGConfig.default.updating(key: key, value: value, markStandaloneDirty: true)
-            },
-            onOpenSystemSettings: { _ in },
-            onRevealVault: { _ in }
+            openSystemSettings: { _ in },
+            revealVault: {}
         )
+        let store = MacrosStudioStore(backend: backend)
 
         // Exact 3-tab navigation order.
-        XCTAssertEqual(MacrosStudioViewModel.navigationOrder.map(\.rawValue), ["macros", "keypad", "settings"])
+        XCTAssertEqual(MacrosStudioStore.navigationOrder.map(\.rawValue), ["macros", "keypad", "settings"])
 
-        // Pin toggle flips .normal <-> .floating on both VM and WindowController.
-        let windowController = MacrosStudioWindowController(viewModel: vm)
+        // Pin toggle flips .normal <-> .floating on both Store and WindowController (AppKit adapter smoke).
+        let windowController = MacrosStudioWindowController(store: store)
         XCTAssertEqual(windowController.windowFrame.size, NSSize(width: 660, height: 462))
         XCTAssertEqual(windowController.layout.leftRail.width, 172)
-        XCTAssertEqual(vm.windowLevel, .normal)
+        XCTAssertEqual(store.renderState.chrome.windowLevel, .normal)
         XCTAssertEqual(windowController.togglePin(), .floating)
         XCTAssertEqual(windowController.windowLevel, .floating)
         XCTAssertEqual(windowController.togglePin(), .normal)
         XCTAssertEqual(windowController.windowLevel, .normal)
 
         // Add Macro.
-        let added = vm.addMacro(
+        let added = store.addMacro(
             name: "Quick Tab",
             trigger: KeybindTrigger(scope: .global, key: "f15", modifiers: ["cmd"], gesture: .singleTap),
             gesture: .singleTap,
             actionKind: .keystroke,
             actionTarget: "tab"
         )
+        await store.waitForPendingCommand()
         XCTAssertNotNil(added)
-        XCTAssertEqual(vm.bindings.count, 6)
+        XCTAssertEqual(store.renderState.macrosTab.rows.count, 6)
         XCTAssertEqual(try vault.loadBindings()?.count, 6)
 
         // Record Keybind onto an existing macro.
-        vm.beginRecording(forBindingId: "uwu_bottom_left_ticket")
-        XCTAssertTrue(vm.isRecording)
+        store.beginRecording(forBindingId: "uwu_bottom_left_ticket")
+        await store.waitForPendingCommand()
+        XCTAssertTrue(store.renderState.chrome.isDockRecordActive)
         XCTAssertTrue(dispatcher.captureController.isCapturing)
         _ = try dispatcher.handleHidKeypadEvent(UnifiedInputEvent(
             source: .hidKeypad,
@@ -482,28 +500,32 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
             devicePid: 0x1510,
             deviceName: "Wooting UwU"
         ))
-        vm.syncCaptureCompletionIfNeeded()
-        XCTAssertFalse(vm.isRecording)
-        XCTAssertEqual(vm.bindings.first(where: { $0.id == "uwu_bottom_left_ticket" })?.key, "f16")
+        backend.refreshSnapshot()
+        await store.waitForPendingCommand()
+        XCTAssertFalse(store.renderState.chrome.isDockRecordActive)
+        XCTAssertEqual(store.currentSnapshot.bindings.first(where: { $0.id == "uwu_bottom_left_ticket" })?.key, "f16")
 
         // Run Macro.
-        XCTAssertTrue(vm.runMacro(id: "uwu_right_enter"))
+        XCTAssertTrue(store.runMacro(id: "uwu_right_enter"))
+        await store.waitForPendingCommand()
         XCTAssertEqual(executor.snapshotKeystrokes().last?.key, "return")
 
         // Copy Macro.
-        XCTAssertTrue(vm.copyMacro(id: "uwu_right_enter"))
+        XCTAssertTrue(store.copyMacro(id: "uwu_right_enter"))
         XCTAssertEqual(copiedStrings.count, 1)
         XCTAssertTrue(copiedStrings[0].contains("Enter"))
 
         // Delete Macro.
         if let addedId = added?.id {
-            XCTAssertTrue(vm.deleteMacro(id: addedId))
-            XCTAssertEqual(vm.bindings.count, 5)
+            XCTAssertTrue(store.deleteMacro(id: addedId))
+            await store.waitForPendingCommand()
+            XCTAssertEqual(store.renderState.macrosTab.rows.count, 5)
         }
 
         // Pause / Resume suppresses normal input dispatch while leaving capture usable.
-        vm.togglePaused()
-        XCTAssertTrue(vm.isPaused)
+        store.togglePaused()
+        await store.waitForPendingCommand()
+        XCTAssertTrue(store.renderState.chrome.isDockPauseActive)
         XCTAssertTrue(dispatcher.isPaused)
         let pausedOutcomes = try dispatcher.handleHidKeypadEvent(UnifiedInputEvent(
             source: .hidKeypad,
@@ -515,19 +537,22 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
             deviceName: "UwU"
         ))
         XCTAssertTrue(pausedOutcomes.isEmpty)
-        vm.togglePaused()
-        XCTAssertFalse(vm.isPaused)
+        store.togglePaused()
+        await store.waitForPendingCommand()
+        XCTAssertFalse(store.renderState.chrome.isDockPauseActive)
         XCTAssertFalse(dispatcher.isPaused)
 
         // Reset Wooting UwU Defaults restores the 5 UwU defaults (including f13 on ticket).
-        XCTAssertTrue(vm.resetWootingUwUDefaults())
-        XCTAssertEqual(vm.bindings.count, 5)
-        XCTAssertEqual(vm.bindings.first(where: { $0.id == "uwu_bottom_left_ticket" })?.key, "f13")
+        XCTAssertTrue(store.resetWootingUwUDefaults())
+        await store.waitForPendingCommand()
+        XCTAssertEqual(store.renderState.macrosTab.rows.count, 5)
+        XCTAssertEqual(store.currentSnapshot.bindings.first(where: { $0.id == "uwu_bottom_left_ticket" })?.key, "f13")
 
-        // Settings update syncs through callback.
-        XCTAssertTrue(vm.updateSetting(key: MacroLKGConfig.seizeWootingUwUKey, value: .bool(true)))
+        // Settings update routes uniformly through backend.
+        let settingOk = await store.updateSetting(key: MacroLKGConfig.seizeWootingUwUKey, value: .bool(true))
+        XCTAssertTrue(settingOk)
         XCTAssertEqual(updatedSettings.last?.0, MacroLKGConfig.seizeWootingUwUKey)
-        XCTAssertTrue(vm.config.seizeWootingUwU)
+        XCTAssertTrue(store.renderState.keypadTab.wootingCard.seizeEnabled)
 
         // Wire macros.panel_open / macros.panel_close RPCs via Task { @MainActor in ... } (never assumeIsolated).
         final class PanelRpcSpy: @unchecked Sendable {
@@ -558,13 +583,13 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         let openKeypad = try dispatcher.handleServiceCall(action: "panel_open", arguments: ["tab": .string("keypad")])
         await Task.yield()
         XCTAssertEqual(openKeypad["opened"], .bool(true))
-        XCTAssertEqual(vm.selectedTab, .keypad)
+        XCTAssertEqual(store.renderState.chrome.selectedTab, .keypad)
         XCTAssertTrue(windowController.isVisible)
 
         let openSettings = try dispatcher.handleServiceCall(action: "panel_open", arguments: ["tab": .string("settings")])
         await Task.yield()
         XCTAssertEqual(openSettings["opened"], .bool(true))
-        XCTAssertEqual(vm.selectedTab, .settings)
+        XCTAssertEqual(store.renderState.chrome.selectedTab, .settings)
         XCTAssertEqual(spy.snapshot().0, [.keypad, .settings])
 
         let closeRes = try dispatcher.handleServiceCall(action: "panel_close", arguments: [:])
@@ -576,20 +601,8 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
 
     @MainActor
     func testStudioPanelSingleClickToggleAndHidesOnDeactivate() throws {
-        final class RefreshCounter: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value = 0
-            func increment() { lock.lock(); value += 1; lock.unlock() }
-            var count: Int { lock.lock(); defer { lock.unlock() }; return value }
-        }
-        let clock = ManualClock(initialMs: 6_000)
-        let refreshes = RefreshCounter()
-        let dispatcher = MacroDispatcher(clock: clock, sink: PresetSpySink())
-        dispatcher.devicesProvider = {
-            refreshes.increment()
-            return []
-        }
-        let vm = MacrosStudioViewModel(dispatcher: dispatcher, initialConfig: .default)
+        let backend = FakeMacrosStudioBackend()
+        let store = MacrosStudioStore(backend: backend)
 
         @MainActor
         final class SimulatedWindowState {
@@ -598,7 +611,7 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         }
         let windowState = SimulatedWindowState()
         let controller = MacrosStudioWindowController(
-            viewModel: vm,
+            store: store,
             isPanelVisible: { windowState.panelVisible },
             isAppActive: { windowState.appActive }
         )
@@ -607,36 +620,36 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         XCTAssertFalse(controller.hidesOnDeactivate)
 
         // 2. Click 1 when closed opens on first click.
-        let beforeInitialOpen = refreshes.count
+        let beforeInitialOpen = backend.refreshCount
         controller.toggle(activateApp: false)
         XCTAssertTrue(controller.isVisible)
-        XCTAssertGreaterThan(refreshes.count, beforeInitialOpen)
+        XCTAssertGreaterThan(backend.refreshCount, beforeInitialOpen)
 
-        // 3. Stale viewModel.isVisible == true while OS panel is hidden (panel.isVisible == false)
+        // 3. Stale store.isVisible == true while OS panel is hidden (panel.isVisible == false)
         // must still open on click 1 instead of silently calling close().
         windowState.panelVisible = false
         windowState.appActive = true
-        let beforeStaleRecovery = refreshes.count
+        let beforeStaleRecovery = backend.refreshCount
         controller.toggle(activateApp: false)
         XCTAssertTrue(controller.isVisible)
-        XCTAssertGreaterThan(refreshes.count, beforeStaleRecovery)
+        XCTAssertGreaterThan(backend.refreshCount, beforeStaleRecovery)
 
         // 4. Visible but unfocused & unpinned panel raises on click 1 instead of closing.
         windowState.panelVisible = true
         windowState.appActive = false
-        XCTAssertFalse(vm.isPinned)
-        let beforeUnfocusedRaise = refreshes.count
+        XCTAssertFalse(store.renderState.chrome.isPinned)
+        let beforeUnfocusedRaise = backend.refreshCount
         controller.toggle(activateApp: false)
         XCTAssertTrue(controller.isVisible)
-        XCTAssertGreaterThan(refreshes.count, beforeUnfocusedRaise)
+        XCTAssertGreaterThan(backend.refreshCount, beforeUnfocusedRaise)
 
         // 5. Visible and active panel closes on click 1.
         windowState.panelVisible = true
         windowState.appActive = true
-        let beforeActiveClose = refreshes.count
+        let beforeActiveClose = backend.refreshCount
         controller.toggle(activateApp: false)
         XCTAssertFalse(controller.isVisible)
-        XCTAssertEqual(refreshes.count, beforeActiveClose)
+        XCTAssertEqual(backend.refreshCount, beforeActiveClose)
 
         // 6. Visible and pinned panel closes on click 1 even when app is inactive.
         controller.open(tab: nil, activateApp: false)
@@ -646,15 +659,14 @@ final class StudioUIAndWootingPresetTests: XCTestCase {
         controller.toggle(activateApp: false)
         XCTAssertFalse(controller.isVisible)
 
-        // 7. External AppKit close (windowWillClose) resets viewModel.isVisible via wired delegate.
+        // 7. External AppKit close (windowWillClose) resets store visibility cleanly.
         controller.open(tab: nil, activateApp: false)
         XCTAssertTrue(controller.isVisible)
-        XCTAssertTrue(controller.windowDelegate === controller)
-        controller.windowDelegate?.windowWillClose?(Notification(name: NSWindow.willCloseNotification))
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
         XCTAssertFalse(controller.isVisible)
 
         // 8. Default live predicates remain safe when called headless (NSApp may be nil).
-        let liveController = MacrosStudioWindowController(viewModel: vm)
+        let liveController = MacrosStudioWindowController(store: store)
         XCTAssertFalse(liveController.hidesOnDeactivate)
         liveController.toggle(activateApp: false)
         XCTAssertTrue(liveController.isVisible)

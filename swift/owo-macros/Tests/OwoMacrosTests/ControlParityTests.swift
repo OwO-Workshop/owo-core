@@ -1,7 +1,109 @@
+import Darwin
+import Foundation
 import XCTest
 @testable import OwoCtlSwift
 @testable import OwoMacros
 @testable import OwoMacrosUI
+
+private final class ParityInertHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+    func isAccessibilityTrusted() -> Bool { true }
+    func isInputMonitoringTrusted() -> Bool { true }
+    func requestAccessibilityAccess() -> Bool { true }
+    func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws {}
+    func stop() {}
+}
+
+private final class ParitySpyHidSource: HidKeypadSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _seized: Bool = false
+
+    var seized: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _seized
+    }
+
+    func isInputMonitoringTrusted() -> Bool { true }
+    func inputMonitoringAccessStatus() -> MacroPermissionStatus { .granted }
+    func requestInputMonitoringAccess() -> Bool { true }
+    func connectedDevices() -> [HidDeviceInfo] { [] }
+    func setSeizeWootingUwU(_ seize: Bool) {
+        lock.lock()
+        _seized = seize
+        lock.unlock()
+    }
+    func start(
+        onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
+        onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void
+    ) throws {}
+    func stop() {}
+}
+
+private final class ParityCountingExecutor: MacroActionExecutor, @unchecked Sendable {
+    private let lock = NSLock()
+    private var keystrokes: [(key: String, modifiers: [String])] = []
+
+    func executeShellCommand(
+        command: String,
+        args: [String],
+        cwd: String?,
+        completion: @escaping @Sendable (Result<Int32, Error>) -> Void
+    ) {
+        completion(.success(0))
+    }
+
+    func executeClipboardText(
+        text: String,
+        autoPaste: Bool,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        completion(.success(()))
+    }
+
+    func executeKeystroke(
+        key: String,
+        modifiers: [String],
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        lock.lock()
+        keystrokes.append((key, modifiers))
+        lock.unlock()
+        completion(.success(()))
+    }
+
+    func repostKeystroke(
+        key: String,
+        modifiers: [String],
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        completion(.success(()))
+    }
+
+    func snapshotKeystrokes() -> [(key: String, modifiers: [String])] {
+        lock.lock()
+        defer { lock.unlock() }
+        return keystrokes
+    }
+}
+
+private final class ParityAtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initial: Bool) { self.value = initial }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
 
 final class ControlParityTests: XCTestCase {
     func testPauseIsDeclaredIdempotentAndClearsPendingInput() throws {
@@ -17,39 +119,75 @@ final class ControlParityTests: XCTestCase {
         }
         XCTAssertTrue(owner.gestureEngine.tick(nowMs: 1_000).isEmpty)
     }
-}
 
-extension ControlParityTests {
     @MainActor
     func testConnectedStudioUsesOwnerActionsWithoutLocalRetry() async throws {
         let binding = MacroBinding(id: "a", name: "A", key: "a", gesture: .singleTap, action: .observeOnly(label: "test"))
         let owner = MacroDispatcher(clock: ManualClock(), baseBindings: [binding], sink: StandaloneControlPlaneSink())
         var calls: [String] = []
-        let vm = MacrosStudioViewModel(dispatcher: owner, isSyncedToOwod: true, controlCall: { call in
-            XCTAssertEqual(call.serviceId, "macros")
-            calls.append(call.action)
-            if call.action == "delete" { throw OwoCtlError.invalidParams("rejected") }
-            return try owner.handleServiceCall(action: call.action, arguments: call.arguments)
-        })
-        XCTAssertTrue(vm.runMacro(id: "a"))
-        await vm.pendingCommand?.value
-        XCTAssertEqual(vm.lastFeedbackMessage, "Ran A")
-        XCTAssertTrue(vm.toggleEnabled(id: "a"))
-        await vm.pendingCommand?.value
-        XCTAssertEqual(vm.bindings.first?.enabled, false)
-        vm.togglePaused()
-        await vm.pendingCommand?.value
-        XCTAssertTrue(vm.isPaused)
-        XCTAssertTrue(vm.deleteMacro(id: "a"))
-        vm.applyConnection(isSynced: false)
-        await vm.pendingCommand?.value
-        XCTAssertNotNil(vm.lastErrorMessage)
+        var backendRef: MacrosStudioControlBackend?
+        let backend = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(
+                bindings: owner.currentBindings(),
+                isPaused: owner.isPaused,
+                isSyncedToOwod: true
+            ),
+            controlCall: { call in
+                XCTAssertEqual(call.serviceId, "macros")
+                calls.append(call.action)
+                if call.action == "delete" {
+                    await Task.yield()
+                    throw OwoCtlError.invalidParams("rejected")
+                }
+                let res = try owner.handleServiceCall(action: call.action, arguments: call.arguments)
+                backendRef?.pushBindings(owner.currentBindings())
+                backendRef?.pushPause(owner.isPaused)
+                return res
+            },
+            standaloneCall: { action, args in
+                let res = try owner.handleServiceCall(action: action, arguments: args)
+                backendRef?.pushBindings(owner.currentBindings())
+                backendRef?.pushPause(owner.isPaused)
+                return res
+            }
+        )
+        backendRef = backend
+        let store = MacrosStudioStore(backend: backend)
+
+        XCTAssertTrue(store.runMacro(id: "a"))
+        await store.waitForPendingCommand()
+        XCTAssertEqual(store.renderState.chrome.feedbackText, "Ran A")
+
+        XCTAssertTrue(store.toggleEnabled(id: "a"))
+        await store.waitForPendingCommand()
+        XCTAssertEqual(store.renderState.macrosTab.rows.first?.enabled, false)
+
+        store.togglePaused()
+        await store.waitForPendingCommand()
+        XCTAssertTrue(store.renderState.chrome.isDockPauseActive)
+
+        XCTAssertTrue(store.deleteMacro(id: "a"))
+        await Task.yield()
+        backend.pushConnection(isSynced: false)
+        await store.waitForPendingCommand()
+        XCTAssertEqual(store.renderState.chrome.feedbackTone, .error)
         XCTAssertEqual(owner.currentBindings().count, 1)
-        vm.togglePaused()
+
+        // Pre-start disconnect on a connected command must also fail closed without downgrading to standalone.
+        backend.pushConnection(isSynced: true)
+        XCTAssertTrue(store.deleteMacro(id: "a"))
+        backend.pushConnection(isSynced: false)
+        await store.waitForPendingCommand()
+        XCTAssertEqual(store.renderState.chrome.feedbackTone, .error)
+        XCTAssertEqual(owner.currentBindings().count, 1)
+
+        store.togglePaused()
+        await store.waitForPendingCommand()
         XCTAssertFalse(owner.isPaused)
-        vm.applyConnection(isSynced: true)
-        vm.togglePaused()
-        await vm.pendingCommand?.value
+
+        backend.pushConnection(isSynced: true)
+        store.togglePaused()
+        await store.waitForPendingCommand()
         XCTAssertTrue(owner.isPaused)
         XCTAssertEqual(calls, ["trigger", "upsert", "set_paused", "delete", "set_paused"])
     }
@@ -58,25 +196,50 @@ extension ControlParityTests {
     func testExternalPauseAndCaptureReachStudio() async throws {
         let captured = expectation(description: "owner delivers capture completion")
         let binding = MacroBinding(id: "a", name: "A", key: "a", gesture: .singleTap, action: .observeOnly(label: "test"))
-        let owner = MacroDispatcher(clock: ManualClock(), baseBindings: [binding],
-                                    sink: StandaloneControlPlaneSink(), onCaptured: { _ in captured.fulfill() })
+        var backendRef: MacrosStudioControlBackend?
+        let owner = MacroDispatcher(
+            clock: ManualClock(),
+            baseBindings: [binding],
+            sink: StandaloneControlPlaneSink(),
+            onCaptured: { trigger in
+                captured.fulfill()
+                Task { @MainActor in
+                    backendRef?.pushCapture(MacrosStudioCaptureSnapshot(isActive: false, captured: trigger))
+                }
+            }
+        )
         var calls: [String] = []
-        let vm = MacrosStudioViewModel(dispatcher: owner, isSyncedToOwod: true, controlCall: { call in
-            calls.append(call.action)
-            return try owner.handleServiceCall(action: call.action, arguments: call.arguments)
-        })
+        let backend = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(
+                bindings: owner.currentBindings(),
+                isPaused: owner.isPaused,
+                isSyncedToOwod: true
+            ),
+            controlCall: { call in
+                calls.append(call.action)
+                let res = try owner.handleServiceCall(action: call.action, arguments: call.arguments)
+                backendRef?.pushBindings(owner.currentBindings())
+                backendRef?.pushPause(owner.isPaused)
+                return res
+            }
+        )
+        backendRef = backend
+        let store = MacrosStudioStore(backend: backend)
+
         _ = try owner.handleServiceCall(action: "set_paused", arguments: ["paused": .bool(true)])
-        vm.applyPause(owner.isPaused)
-        XCTAssertTrue(vm.isPaused)
-        vm.togglePaused()
-        await vm.pendingCommand?.value
+        backend.pushPause(owner.isPaused)
+        XCTAssertTrue(store.renderState.chrome.isDockPauseActive)
+
+        store.togglePaused()
+        await store.waitForPendingCommand()
         XCTAssertFalse(owner.isPaused)
-        vm.beginRecording(forBindingId: "a")
-        await vm.pendingCommand?.value
+
+        store.beginRecording(forBindingId: "a")
+        await store.waitForPendingCommand()
         _ = try owner.processInput(UnifiedInputEvent(source: .hardwareKey, key: "b", phase: .down, timestampMs: 5))
         XCTAssertEqual(XCTWaiter.wait(for: [captured], timeout: 0), .completed)
-        vm.syncCaptureCompletionIfNeeded()
-        await vm.pendingCommand?.value
+        await Task.yield()
+        await store.waitForPendingCommand()
         XCTAssertEqual(owner.currentBindings().first?.key, "b")
         XCTAssertEqual(calls, ["set_paused", "capture_start", "upsert"])
     }
@@ -84,26 +247,28 @@ extension ControlParityTests {
     @MainActor
     func testRejectedSaveRetainsDraftAndSelection() async throws {
         let binding = MacroBinding(id: "a", name: "A", key: "a", gesture: .singleTap, action: .clipboardText(text: "old", autoPaste: true))
-        let owner = MacroDispatcher(clock: ManualClock(), baseBindings: [binding], sink: StandaloneControlPlaneSink())
-        let vm = MacrosStudioViewModel(dispatcher: owner, isSyncedToOwod: true, controlCall: { call in
-            XCTAssertEqual(call.action, "upsert")
-            throw OwoCtlError.invalidParams("remote error")
-        })
-        XCTAssertTrue(vm.beginEditing(id: "a"))
-        vm.draftActionTarget = "keep me"
-        let revision = vm.editorRevision
-        _ = vm.saveEditedBinding()
-        XCTAssertEqual(vm.editingBindingId, "a")
-        await vm.pendingCommand?.value
-        XCTAssertEqual(vm.editingBindingId, "a")
-        XCTAssertEqual(vm.editorRevision, revision)
-        XCTAssertEqual(vm.draftActionTarget, "keep me")
-        XCTAssertEqual(owner.currentBindings(), [binding])
-        XCTAssertNotNil(vm.lastErrorMessage)
+        let backend = FakeMacrosStudioBackend(initialSnapshot: MacrosStudioDaemonSnapshot(
+            bindings: [binding],
+            isSyncedToOwod: true
+        ))
+        backend.upsertError = OwoCtlError.invalidParams("remote error")
+        let store = MacrosStudioStore(backend: backend)
+
+        XCTAssertTrue(store.beginEditing(id: "a"))
+        store.updateDraftTarget("keep me")
+        let beforeSave = store.renderState.macrosTab.editor
+
+        _ = store.saveEditedBinding()
+        XCTAssertEqual(store.renderState.macrosTab.editor.editingBindingId, "a")
+        await store.waitForPendingCommand()
+
+        XCTAssertEqual(store.renderState.macrosTab.editor, beforeSave)
+        XCTAssertEqual(backend.currentSnapshot.bindings, [binding])
+        XCTAssertEqual(store.renderState.chrome.feedbackTone, .error)
     }
 
     @MainActor
-    func testStudioClientUsesSeparateRoleAndServiceCall() async throws {
+    func testStudioClientUsesSeparateRoleForServiceCallAndConfigSet() async throws {
         let path = "/tmp/owo-macros-\(UUID().uuidString.prefix(8))/owod.sock"
         let listener = try UnixSocketListener.bind(path: path)
         defer {
@@ -111,30 +276,623 @@ extension ControlParityTests {
             do { try FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
             catch { XCTFail("socket cleanup failed: \(error)") }
         }
-        let server = Task.detached {
-            let conn = try listener.acceptVerified(timeoutMs: 3_000)
-            defer { conn.close() }
-            func recv() throws -> WireEnvelope {
+
+        let server = Task.detached { () throws -> (ServiceCallParams, ConfigSetParams) in
+            func acceptAndHandshake() throws -> UnixSocketStream {
+                let conn = try listener.acceptVerified(timeoutMs: 3_000)
                 let hdr = try conn.readExact(count: FRAME_HEADER_LEN)
                 let len = try WireCodec.validateJsonFrameHeader(WireCodec.readHeaderWord(hdr))
-                return try WireCodec.decodePayload(try conn.readExact(count: len))
+                guard case .req(let id, "hello", let hello) = try WireCodec.decodePayload(try conn.readExact(count: len)),
+                      hello["role"] == .string("client")
+                else {
+                    conn.close()
+                    throw OwoCtlError.invalidFrame("Studio must use client role")
+                }
+                let result = HelloResult(
+                    daemonVersion: "2.0.0",
+                    sessionId: "ses_1122334455667788",
+                    pingIntervalMs: 0,
+                    idleTimeoutMs: 45_000,
+                    clientId: "cli_studio",
+                    hubEpoch: 1
+                )
+                try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: id, result: try encodeToJSONObject(result))))
+                return conn
             }
-            guard case .req(let id, "hello", let hello) = try recv(), hello["role"] == .string("client") else {
-                throw OwoCtlError.invalidFrame("Studio must be a client")
-            }
-            let result = HelloResult(daemonVersion: "2.0.0", sessionId: "ses_1122334455667788",
-                                     pingIntervalMs: 0, idleTimeoutMs: 45_000, clientId: "cli_studio", hubEpoch: 1)
-            try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: id, result: try encodeToJSONObject(result))))
-            guard case .req(let rpc, "service.call", let params) = try recv() else {
+
+            let conn1 = try acceptAndHandshake()
+            defer { conn1.close() }
+            let hdr1 = try conn1.readExact(count: FRAME_HEADER_LEN)
+            let len1 = try WireCodec.validateJsonFrameHeader(WireCodec.readHeaderWord(hdr1))
+            guard case .req(let rpc1, "service.call", let params1) = try WireCodec.decodePayload(try conn1.readExact(count: len1)) else {
                 throw OwoCtlError.invalidFrame("expected service.call")
             }
-            try conn.writeAll(try WireCodec.encodeEnvelope(.resOk(id: rpc, result: ["paused": .bool(true)])))
-            return try decodeFromJSONObject(ServiceCallParams.self, from: params)
+            try conn1.writeAll(try WireCodec.encodeEnvelope(.resOk(id: rpc1, result: ["paused": .bool(true)])))
+            let serviceCall = try decodeFromJSONObject(ServiceCallParams.self, from: params1)
+
+            let conn2 = try acceptAndHandshake()
+            defer { conn2.close() }
+            let hdr2 = try conn2.readExact(count: FRAME_HEADER_LEN)
+            let len2 = try WireCodec.validateJsonFrameHeader(WireCodec.readHeaderWord(hdr2))
+            guard case .req(let rpc2, "config.set", let params2) = try WireCodec.decodePayload(try conn2.readExact(count: len2)) else {
+                throw OwoCtlError.invalidFrame("expected config.set")
+            }
+            try conn2.writeAll(try WireCodec.encodeEnvelope(.resOk(id: rpc2, result: [
+                "config_rev": .int(5),
+                "changed_keys": .array([.string(MacroLKGConfig.chordWindowKey)]),
+            ])))
+            let configSet = try decodeFromJSONObject(ConfigSetParams.self, from: params2)
+
+            return (serviceCall, configSet)
         }
+
         let command = ServiceCallParams(serviceId: "macros", action: "set_paused", arguments: ["paused": .bool(true)])
         let result = try await callMacrosControl(command, socketPath: path)
-        let sent = try await server.value
-        XCTAssertEqual(sent, command)
+        let configRes = try await callMacrosConfigSet(
+            key: MacroLKGConfig.chordWindowKey,
+            value: .int(120),
+            expectedRev: 4,
+            socketPath: path
+        )
+
+        let (sentCall, sentConfig) = try await server.value
+        XCTAssertEqual(sentCall, command)
         XCTAssertEqual(result["paused"], .bool(true))
+        XCTAssertEqual(sentConfig.expectedRev, 4)
+        XCTAssertEqual(sentConfig.entries, [ConfigSetEntry(key: MacroLKGConfig.chordWindowKey, value: .int(120))])
+        XCTAssertEqual(configRes["config_rev"], .int(5))
+    }
+
+    // MARK: - Tier 2 & Tier 5 OwO Control Parity Against Real Isolated `owod` + `owo-macrosd`
+
+    private struct ParityOutcome: Equatable {
+        let bindingsAfterUpsert: [MacroBinding]
+        let triggerKeystrokes: [String]
+        let pausedWhenSetTrue: Bool
+        let pausedWhenSetFalse: Bool
+        let chordWindowAfterAccept: UInt64
+        let seizeAfterAccept: Bool
+        let hidSeizedAfterAccept: Bool
+        let rejectedConfigPreservedValues: Bool
+        let bindingsAfterDelete: [MacroBinding]
+        let secondDeleteReturnedFalse: Bool
+    }
+
+    private func repoRootURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // OwoMacrosTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // owo-macros
+            .deletingLastPathComponent() // swift
+            .deletingLastPathComponent() // repo root
+    }
+
+    private func locateBinary(envKey: String, name: String) -> URL? {
+        if let raw = ProcessInfo.processInfo.environment[envKey], !raw.isEmpty {
+            let url = URL(fileURLWithPath: raw)
+            if FileManager.default.isExecutableFile(atPath: url.path) { return url }
+        }
+        let debugURL = repoRootURL().appendingPathComponent("target/debug/\(name)")
+        if FileManager.default.isExecutableFile(atPath: debugURL.path) { return debugURL }
+        let releaseURL = repoRootURL().appendingPathComponent("target/release/\(name)")
+        if FileManager.default.isExecutableFile(atPath: releaseURL.path) { return releaseURL }
+        return nil
+    }
+
+    private func verifyIsolatedSocketOwnedByCurrentUser(socketPath: String, rootDir: URL) throws {
+        let canonicalRoot = rootDir.standardizedFileURL.path
+        let canonicalSock = URL(fileURLWithPath: socketPath).standardizedFileURL.path
+        guard canonicalSock.hasPrefix(canonicalRoot + "/") else {
+            throw OwoCtlError.peerAuth("refusing to touch non-isolated socket \(socketPath)")
+        }
+        var st = stat()
+        guard Darwin.lstat(socketPath, &st) == 0 else {
+            throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "isolated socket not ready at \(socketPath)"))
+        }
+        guard (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == Darwin.getuid() else {
+            throw OwoCtlError.peerAuth("isolated socket ownership check failed")
+        }
+    }
+
+    private func runProcess(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String],
+        stdinData: Data? = nil
+    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = executable
+        proc.arguments = arguments
+        var env = ProcessInfo.processInfo.environment
+        for (k, v) in environment { env[k] = v }
+        proc.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let inPipe = Pipe()
+        if stdinData != nil {
+            proc.standardInput = inPipe
+        } else {
+            proc.standardInput = FileHandle.nullDevice
+        }
+
+        try proc.run()
+        if let stdinData {
+            inPipe.fileHandleForWriting.write(stdinData)
+            try? inPipe.fileHandleForWriting.close()
+        }
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return (
+            proc.terminationStatus,
+            String(data: outData, encoding: .utf8) ?? "",
+            String(data: errData, encoding: .utf8) ?? ""
+        )
+    }
+
+    private func callMcpTool(
+        owoBin: URL,
+        env: [String: String],
+        name: String,
+        arguments: [String: Any]
+    ) throws -> (isError: Bool, payload: [String: Any]) {
+        let initReq: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": [
+                "protocolVersion": "2024-11-05",
+                "capabilities": [:],
+                "clientInfo": ["name": "macros-parity-test", "version": "1.0"],
+            ],
+        ]
+        let notif: [String: Any] = [
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": [:],
+        ]
+        let callReq: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": [
+                "name": name,
+                "arguments": arguments,
+            ],
+        ]
+        let lines = try [initReq, notif, callReq].map { obj -> String in
+            let data = try JSONSerialization.data(withJSONObject: obj)
+            return String(decoding: data, as: UTF8.self)
+        }.joined(separator: "\n") + "\n"
+
+        let res = try runProcess(
+            executable: owoBin,
+            arguments: ["mcp"],
+            environment: env,
+            stdinData: Data(lines.utf8)
+        )
+        XCTAssertEqual(res.exitCode, 0, "owo mcp exited \(res.exitCode): stderr=\(res.stderr)")
+
+        let responses = res.stdout
+            .split(separator: "\n")
+            .compactMap { line -> [String: Any]? in
+                try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+            }
+        guard let callResp = responses.first(where: { ($0["id"] as? Int) == 2 }) else {
+            throw OwoCtlError.invalidFrame("missing MCP response id=2; stdout=\(res.stdout) stderr=\(res.stderr)")
+        }
+        if let errObj = callResp["error"] as? [String: Any] {
+            return (true, errObj)
+        }
+        let result = callResp["result"] as? [String: Any] ?? [:]
+        let isErr = (result["isError"] as? Bool) ?? false
+        if let content = result["content"] as? [[String: Any]],
+           let text = content.first?["text"] as? String,
+           let parsed = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        {
+            return (isErr, parsed)
+        }
+        return (isErr, result)
+    }
+
+    @MainActor
+    private func waitUntil(timeoutSec: TimeInterval = 5.0, condition: @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while Date() < deadline {
+            if condition() {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        return condition()
+    }
+
+    @MainActor
+    private func runParityScenario(
+        surface: String,
+        owodBin: URL,
+        owoBin: URL
+    ) async throws -> ParityOutcome {
+        // Keep socket path well under macOS 104-byte sockaddr_un sun_path limit.
+        let rootDir = URL(fileURLWithPath: "/tmp/owo-t5-\(surface)-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let dataDir = rootDir.appendingPathComponent("data", isDirectory: true)
+        let homeDir = rootDir.appendingPathComponent("home", isDirectory: true)
+        let vaultDir = homeDir.appendingPathComponent("products/macros", isDirectory: true)
+        let sockPath = rootDir.appendingPathComponent("owod.sock").path
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        // 1. Launch isolated owod hub.
+        let owodProc = Process()
+        owodProc.executableURL = owodBin
+        owodProc.arguments = ["serve", "--socket", sockPath, "--data-dir", dataDir.path]
+        owodProc.environment = [
+            "HOME": homeDir.path,
+            "OWO_HOME": homeDir.path,
+            "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
+        ]
+        owodProc.standardInput = FileHandle.nullDevice
+        owodProc.standardOutput = FileHandle.nullDevice
+        owodProc.standardError = FileHandle.nullDevice
+        try owodProc.run()
+        defer {
+            if owodProc.isRunning {
+                owodProc.terminate()
+                owodProc.waitUntilExit()
+            }
+        }
+
+        // Wait for isolated socket to appear and verify ownership.
+        let sockReady = await waitUntil(timeoutSec: 5.0) {
+            FileManager.default.fileExists(atPath: sockPath)
+        }
+        XCTAssertTrue(sockReady, "isolated owod socket did not appear at \(sockPath)")
+        try verifyIsolatedSocketOwnedByCurrentUser(socketPath: sockPath, rootDir: rootDir)
+
+        // 2. Launch live MacroDaemonRunner (`owo-macrosd`) connected to isolated owod.
+        let vault = MacroVault(directoryURL: vaultDir)
+        try vault.saveBindings([])
+        let hidSource = ParitySpyHidSource()
+        let executor = ParityCountingExecutor()
+        let bridge = MacroDaemonRuntimeBridge()
+        let keepRunning = ParityAtomicFlag(true)
+
+        let backend = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(
+                bindings: [],
+                isSyncedToOwod: false,
+                appliedConfig: .default,
+                vaultDisplayPath: MacrosStudioDaemonSnapshot.formatDisplayPath(vaultDir.path)
+            ),
+            socketPath: sockPath
+        )
+        let store = MacrosStudioStore(backend: backend)
+
+        bridge.onBindingsChanged = { bindings in
+            Task { @MainActor in backend.pushBindings(bindings) }
+        }
+        bridge.onPauseChanged = { paused in
+            Task { @MainActor in backend.pushPause(paused) }
+        }
+        bridge.onConfigUpdated = { cfg in
+            Task { @MainActor in backend.pushConfig(cfg) }
+        }
+        bridge.onConnectionChanged = { synced in
+            Task { @MainActor in backend.pushConnection(isSynced: synced) }
+        }
+
+        let daemonDone = ParityAtomicFlag(false)
+        let worker = Thread {
+            defer { daemonDone.set(true) }
+            _ = MacroDaemonRunner.run(
+                socketPath: sockPath,
+                once: false,
+                hotkeySource: ParityInertHotkeySource(),
+                hidSource: hidSource,
+                vault: vault,
+                actionExecutor: executor,
+                standaloneFallback: true,
+                reconnectOnDisconnect: true,
+                syncConfigOnConnect: true,
+                seedWootingDefaultsIfMissing: false,
+                guiCapable: true,
+                distributedNotificationCenter: NotificationCenter(),
+                appNotificationCenter: NotificationCenter(),
+                runtimeBridge: bridge,
+                shouldContinue: { keepRunning.get() }
+            )
+        }
+        worker.start()
+
+        func shutdownDaemonAndHub() async {
+            keepRunning.set(false)
+            bridge.requestWake()
+            let deadline = Date().addingTimeInterval(5.0)
+            while !daemonDone.get() && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
+            if owodProc.isRunning {
+                owodProc.terminate()
+                owodProc.waitUntilExit()
+            }
+        }
+
+        do {
+            let outcome = try await executeParitySteps(
+                surface: surface,
+                sockPath: sockPath,
+                homeDir: homeDir,
+                owoBin: owoBin,
+                vault: vault,
+                hidSource: hidSource,
+                executor: executor,
+                backend: backend,
+                store: store
+            )
+            await shutdownDaemonAndHub()
+            return outcome
+        } catch {
+            await shutdownDaemonAndHub()
+            throw error
+        }
+    }
+
+    @MainActor
+    private func executeParitySteps(
+        surface: String,
+        sockPath: String,
+        homeDir: URL,
+        owoBin: URL,
+        vault: MacroVault,
+        hidSource: ParitySpyHidSource,
+        executor: ParityCountingExecutor,
+        backend: MacrosStudioControlBackend,
+        store: MacrosStudioStore
+    ) async throws -> ParityOutcome {
+
+        let synced = await waitUntil(timeoutSec: 5.0) {
+            store.currentSnapshot.isSyncedToOwod
+        }
+        XCTAssertTrue(synced, "[\(surface)] MacroDaemonRunner did not connect to isolated owod")
+
+        let cliEnv = [
+            "OWO_CTL_SOCK": sockPath,
+            "OWO_HOME": homeDir.path,
+            "HOME": homeDir.path,
+        ]
+        let parityBinding = MacroBinding(
+            id: "parity_b1",
+            name: "Parity Enter",
+            enabled: true,
+            trigger: KeybindTrigger(scope: .global, key: "f18", modifiers: ["cmd"], gesture: .singleTap),
+            action: .sendKeystroke(key: "return", modifiers: [])
+        )
+        let bindingJSONData = try JSONEncoder().encode(parityBinding)
+        let bindingJSONString = String(decoding: bindingJSONData, as: UTF8.self)
+        let bindingJSONDict = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: bindingJSONData) as? [String: Any]
+        )
+
+        // Step A: macros.upsert
+        switch surface {
+        case "studio":
+            let saved = try await backend.upsertBinding(parityBinding)
+            XCTAssertEqual(saved.id, "parity_b1")
+        case "cli":
+            let r = try runProcess(executable: owoBin, arguments: ["macros", "upsert", "--json", bindingJSONString], environment: cliEnv)
+            XCTAssertEqual(r.exitCode, 0, "cli upsert failed: \(r.stderr)")
+        case "mcp":
+            let (isErr, _) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_upsert", arguments: bindingJSONDict)
+            XCTAssertFalse(isErr, "mcp upsert failed")
+        default:
+            XCTFail("unknown surface \(surface)")
+        }
+        let sawBinding = await waitUntil(timeoutSec: 5.0) {
+            store.renderState.macrosTab.rows.map(\.id) == ["parity_b1"]
+        }
+        XCTAssertTrue(sawBinding, "[\(surface)] Studio render state did not project upserted binding")
+        let bindingsAfterUpsert = try XCTUnwrap(try vault.loadBindings())
+
+        // Step B: macros.trigger (verify exactly 1 effect)
+        switch surface {
+        case "studio":
+            XCTAssertTrue(store.runMacro(id: "parity_b1"))
+            await store.waitForPendingCommand()
+        case "cli":
+            let r = try runProcess(executable: owoBin, arguments: ["macros", "trigger", "--id", "parity_b1"], environment: cliEnv)
+            XCTAssertEqual(r.exitCode, 0, "cli trigger failed: \(r.stderr)")
+        case "mcp":
+            let (isErr, _) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_trigger", arguments: ["id": "parity_b1"])
+            XCTAssertFalse(isErr, "mcp trigger failed")
+        default:
+            break
+        }
+        let firedOnce = await waitUntil(timeoutSec: 3.0) {
+            executor.snapshotKeystrokes().count == 1
+        }
+        XCTAssertTrue(firedOnce, "[\(surface)] trigger did not execute once")
+        let triggerKeystrokes = executor.snapshotKeystrokes().map(\.key)
+
+        // Step C: macros.set_paused true -> false
+        func setPaused(_ paused: Bool) async throws {
+            switch surface {
+            case "studio":
+                _ = try await backend.setPaused(paused)
+            case "cli":
+                let r = try runProcess(executable: owoBin, arguments: ["macros", "set_paused", "--paused", paused ? "true" : "false"], environment: cliEnv)
+                XCTAssertEqual(r.exitCode, 0, "cli set_paused failed: \(r.stderr)")
+            case "mcp":
+                let (isErr, _) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_set_paused", arguments: ["paused": paused])
+                XCTAssertFalse(isErr, "mcp set_paused failed")
+            default:
+                break
+            }
+        }
+        try await setPaused(true)
+        let sawPausedTrue = await waitUntil(timeoutSec: 3.0) { store.renderState.chrome.isDockPauseActive }
+        XCTAssertTrue(sawPausedTrue, "[\(surface)] Studio did not project paused=true")
+        let pausedWhenSetTrue = store.renderState.chrome.isDockPauseActive
+
+        try await setPaused(false)
+        let sawPausedFalse = await waitUntil(timeoutSec: 3.0) { !store.renderState.chrome.isDockPauseActive }
+        XCTAssertTrue(sawPausedFalse, "[\(surface)] Studio did not project paused=false")
+        let pausedWhenSetFalse = store.renderState.chrome.isDockPauseActive
+
+        // Step C2 (Studio Tier 2): capture_start / capture_stop round-trip over isolated owod Unix socket.
+        if surface == "studio" {
+            XCTAssertTrue(store.beginRecording(forBindingId: nil))
+            await store.waitForPendingCommand()
+            XCTAssertTrue(store.renderState.chrome.isDockRecordActive)
+            XCTAssertTrue(store.stopRecording())
+            await store.waitForPendingCommand()
+            XCTAssertFalse(store.renderState.chrome.isDockRecordActive)
+        }
+
+        // Step D: config.set (accept path for macros.chord_window_ms=120 & macros.seize_wooting_uwu=true)
+        switch surface {
+        case "studio":
+            let ok1 = await store.updateSetting(key: MacroLKGConfig.chordWindowKey, value: .int(120))
+            XCTAssertTrue(ok1)
+            let synced1 = await waitUntil(timeoutSec: 5.0) { store.renderState.settingsTab.chordWindowMs == 120 }
+            XCTAssertTrue(synced1, "studio chord_window_ms did not sync from owod")
+            let ok2 = await store.updateSetting(key: MacroLKGConfig.seizeWootingUwUKey, value: .bool(true))
+            XCTAssertTrue(ok2)
+        case "cli":
+            let r1 = try runProcess(executable: owoBin, arguments: ["config", "set", "macros.chord_window_ms=120"], environment: cliEnv)
+            XCTAssertEqual(r1.exitCode, 0, "cli config set chord failed: \(r1.stderr)")
+            let r2 = try runProcess(executable: owoBin, arguments: ["config", "set", "macros.seize_wooting_uwu=true"], environment: cliEnv)
+            XCTAssertEqual(r2.exitCode, 0, "cli config set seize failed: \(r2.stderr)")
+        case "mcp":
+            let (e1, _) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_config_set", arguments: [
+                "entries": [["key": MacroLKGConfig.chordWindowKey, "value": 120]]
+            ])
+            XCTAssertFalse(e1, "mcp config set chord failed")
+            let (e2, _) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_config_set", arguments: [
+                "entries": [["key": MacroLKGConfig.seizeWootingUwUKey, "value": true]]
+            ])
+            XCTAssertFalse(e2, "mcp config set seize failed")
+        default:
+            break
+        }
+        let syncedConfig = await waitUntil(timeoutSec: 5.0) {
+            store.renderState.settingsTab.chordWindowMs == 120 && store.renderState.keypadTab.wootingCard.seizeEnabled
+        }
+        XCTAssertTrue(syncedConfig, "[\(surface)] Studio did not receive authoritative config.changed projection")
+        let persistedLKG = try XCTUnwrap(try vault.loadLKGConfig())
+        XCTAssertEqual(persistedLKG.chordWindowMs, 120)
+        XCTAssertTrue(persistedLKG.seizeWootingUwU)
+
+        // Step D2: config.set REJECT path (zero mutation on rejected call)
+        let revBeforeReject = store.currentSnapshot.appliedConfig.configRev
+        let rejectedPreserved: Bool
+        switch surface {
+        case "studio":
+            // Pass stale expected_rev (999) -> owod rejects with CONFLICT; Studio keeps 120 ms and surfaces error.
+            let ok = await store.updateSetting(key: MacroLKGConfig.chordWindowKey, value: .int(42), expectedRev: 999)
+            XCTAssertFalse(ok)
+            XCTAssertEqual(store.renderState.chrome.feedbackTone, .error)
+            let afterLKG = try XCTUnwrap(try vault.loadLKGConfig())
+            rejectedPreserved = (store.renderState.settingsTab.chordWindowMs == 120
+                && afterLKG.chordWindowMs == 120
+                && afterLKG.configRev == revBeforeReject)
+        case "cli":
+            // Invalid config key rejected by owod with non-zero exit and zero config mutation.
+            let r = try runProcess(executable: owoBin, arguments: ["config", "set", "bad..key=42"], environment: cliEnv)
+            XCTAssertNotEqual(r.exitCode, 0)
+            let afterLKG = try XCTUnwrap(try vault.loadLKGConfig())
+            rejectedPreserved = (afterLKG.chordWindowMs == 120 && afterLKG.configRev == revBeforeReject)
+        case "mcp":
+            let (isErr, _) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_config_set", arguments: [
+                "entries": [["key": MacroLKGConfig.chordWindowKey, "value": 42]],
+                "expected_rev": 999,
+            ])
+            XCTAssertTrue(isErr)
+            let afterLKG = try XCTUnwrap(try vault.loadLKGConfig())
+            rejectedPreserved = (afterLKG.chordWindowMs == 120 && afterLKG.configRev == revBeforeReject)
+        default:
+            rejectedPreserved = false
+        }
+
+        // Step E: macros.delete (and second delete is a no-op with deleted=false)
+        let secondDeleteFalse: Bool
+        switch surface {
+        case "studio":
+            let first = try await backend.deleteBinding(id: "parity_b1")
+            XCTAssertTrue(first)
+            let second = try await backend.deleteBinding(id: "parity_b1")
+            secondDeleteFalse = (second == false)
+        case "cli":
+            let r1 = try runProcess(executable: owoBin, arguments: ["macros", "delete", "--id", "parity_b1"], environment: cliEnv)
+            XCTAssertEqual(r1.exitCode, 0, "cli delete failed: \(r1.stderr)")
+            let r2 = try runProcess(executable: owoBin, arguments: ["macros", "delete", "--id", "parity_b1"], environment: cliEnv)
+            XCTAssertEqual(r2.exitCode, 0, "cli second delete failed: \(r2.stderr)")
+            secondDeleteFalse = r2.stdout.contains("\"deleted\": false") || r2.stdout.contains("\"deleted\":false")
+        case "mcp":
+            let (e1, p1) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_delete", arguments: ["id": "parity_b1"])
+            XCTAssertFalse(e1)
+            XCTAssertEqual(p1["deleted"] as? Bool, true)
+            let (e2, p2) = try callMcpTool(owoBin: owoBin, env: cliEnv, name: "owo_macros_delete", arguments: ["id": "parity_b1"])
+            XCTAssertFalse(e2)
+            secondDeleteFalse = (p2["deleted"] as? Bool) == false
+        default:
+            secondDeleteFalse = false
+        }
+        let sawDeleted = await waitUntil(timeoutSec: 5.0) {
+            store.renderState.macrosTab.rows.isEmpty
+        }
+        XCTAssertTrue(sawDeleted, "[\(surface)] Studio did not project deleted binding")
+        let bindingsAfterDelete = try XCTUnwrap(try vault.loadBindings())
+
+        return ParityOutcome(
+            bindingsAfterUpsert: bindingsAfterUpsert,
+            triggerKeystrokes: triggerKeystrokes,
+            pausedWhenSetTrue: pausedWhenSetTrue,
+            pausedWhenSetFalse: pausedWhenSetFalse,
+            chordWindowAfterAccept: store.renderState.settingsTab.chordWindowMs,
+            seizeAfterAccept: store.renderState.keypadTab.wootingCard.seizeEnabled,
+            hidSeizedAfterAccept: hidSource.seized,
+            rejectedConfigPreservedValues: rejectedPreserved,
+            bindingsAfterDelete: bindingsAfterDelete,
+            secondDeleteReturnedFalse: secondDeleteFalse
+        )
+    }
+
+    @MainActor
+    func testTier5StudioCliAndMcpControlParityAgainstIsolatedOwod() async throws {
+        let owodBin = locateBinary(envKey: "OWOD_BIN", name: "owod")
+        let owoBin = locateBinary(envKey: "OWO_BIN", name: "owo")
+        let requireLive = ProcessInfo.processInfo.environment["OWO_REQUIRE_LIVE_OWOD_PARITY"] == "1"
+
+        guard let owodBin, let owoBin else {
+            if requireLive {
+                XCTFail("OWO_REQUIRE_LIVE_OWOD_PARITY=1 set, but owod/owo binaries not found; run `cargo build --locked --bin owod --bin owo`")
+            } else {
+                throw XCTSkip("Build owod and owo (`cargo build --locked --bin owod --bin owo`) to run live Tier 5 parity")
+            }
+            return
+        }
+
+        let studio = try await runParityScenario(surface: "studio", owodBin: owodBin, owoBin: owoBin)
+        let cli = try await runParityScenario(surface: "cli", owodBin: owodBin, owoBin: owoBin)
+        let mcp = try await runParityScenario(surface: "mcp", owodBin: owodBin, owoBin: owoBin)
+
+        XCTAssertEqual(studio.triggerKeystrokes, ["return"])
+        XCTAssertTrue(studio.pausedWhenSetTrue)
+        XCTAssertFalse(studio.pausedWhenSetFalse)
+        XCTAssertEqual(studio.chordWindowAfterAccept, 120)
+        XCTAssertTrue(studio.seizeAfterAccept)
+        XCTAssertTrue(studio.hidSeizedAfterAccept)
+        XCTAssertTrue(studio.rejectedConfigPreservedValues)
+        XCTAssertTrue(studio.bindingsAfterDelete.isEmpty)
+        XCTAssertTrue(studio.secondDeleteReturnedFalse)
+
+        XCTAssertEqual(studio, cli, "Studio and owo CLI diverged on isolated owod")
+        XCTAssertEqual(studio, mcp, "Studio and owo mcp diverged on isolated owod")
     }
 }
