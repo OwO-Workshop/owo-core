@@ -26,6 +26,18 @@
     "run_at_load": false,
     "on_demand": true
   },
+  "storage": {
+    "data_dir_rel": "products/osrs"
+  },
+  "surfaces": [
+    {
+      "surface": "osrs.main",
+      "surface_kind": "external_app",
+      "state_key_prefix": "osrs.",
+      "launch_action": "launch",
+      "icon_key": "gear"
+    }
+  ],
   "doctor": {
     "bin_rel": "Contents/MacOS/owo-osrsd",
     "args": [

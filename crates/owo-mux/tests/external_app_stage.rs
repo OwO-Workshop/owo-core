@@ -288,6 +288,9 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
         description: "OSRS".to_owned(),
         launch_action: Some("launch".to_owned()),
         running: false,
+        icon_key: None,
+        surface_kind: Some("external_app".to_owned()),
+        start_without_launch_action: false,
     }]);
 
     // Stopped -> Cmd+N×2 dispatches service.call("osrs", "launch").
@@ -350,6 +353,9 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
         description: "OSRS".to_owned(),
         launch_action: Some("launch".to_owned()),
         running: true,
+        icon_key: None,
+        surface_kind: Some("external_app".to_owned()),
+        start_without_launch_action: false,
     }]);
 
     let _ = shell.inject_batch(

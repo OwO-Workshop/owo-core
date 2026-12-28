@@ -4942,6 +4942,32 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .get("state")
                     .and_then(Value::as_str)
                     .is_some_and(|s| s.eq_ignore_ascii_case("running"));
+                let surface_meta = manifest_from_disk.as_ref().and_then(|manifest| {
+                    manifest
+                        .get("surfaces")
+                        .and_then(Value::as_array)
+                        .and_then(|surfaces| surfaces.first())
+                        .and_then(Value::as_object)
+                });
+                let icon_key = surface_meta
+                    .and_then(|surface| surface.get("icon_key"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let surface_kind = surface_meta
+                    .and_then(|surface| surface.get("surface_kind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let start_without_launch_action = surface_meta
+                    .and_then(|surface| surface.get("start_without_launch_action"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let launch_action = launch_action.or_else(|| {
+                    surface_meta
+                        .and_then(|surface| surface.get("launch_action"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                });
                 self.discovered_component_plugins.insert(
                     service_id.to_owned(),
                     LivePluginSlot {
@@ -4950,6 +4976,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         description,
                         launch_action,
                         running,
+                        icon_key,
+                        surface_kind,
+                        start_without_launch_action,
                     },
                 );
             }
@@ -5011,6 +5040,24 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     })
             });
             let running = obj.get("online").and_then(Value::as_bool).unwrap_or(true);
+            let icon_key = first_surface
+                .and_then(|surface| surface.get("icon_key"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let surface_kind = first_surface
+                .and_then(|surface| surface.get("surface_kind"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let start_without_launch_action = first_surface
+                .and_then(|surface| surface.get("start_without_launch_action"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let launch_action = launch_action.or_else(|| {
+                first_surface
+                    .and_then(|surface| surface.get("launch_action"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
             self.discovered_service_plugins.insert(
                 service_id.to_owned(),
                 LivePluginSlot {
@@ -5019,6 +5066,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     description,
                     launch_action,
                     running,
+                    icon_key,
+                    surface_kind,
+                    start_without_launch_action,
                 },
             );
         }
@@ -8842,17 +8892,65 @@ impl ConnectedSessionState {
         };
         let _ = session.call_buffering("events.subscribe", ev_map)?;
 
-        let watch_map = match serde_json::to_value(&StateWatchParams {
-            service_id: None,
-            key: None,
-            host_id: None,
-            hub_epoch: hello_epoch,
-            since_seq,
-        }) {
-            Ok(Value::Object(m)) => m,
-            _ => Map::new(),
+        let mut watch_targets: Vec<String> = [
+            "hw", "speak", "buddy", "print", "osrs", "ptyd", "auth", "stats", "updater", "mux",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        if let Some(discover) = startup_discover.as_ref() {
+            if let Some(products) = discover.get("products").and_then(Value::as_array) {
+                for product in products {
+                    if let Some(service_id) = product.get("service_id").and_then(Value::as_str) {
+                        if !watch_targets.iter().any(|id| id == service_id) {
+                            watch_targets.push(service_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(components) = startup_components.as_ref() {
+            if let Some(list) = components.get("components").and_then(Value::as_array) {
+                for component in list {
+                    if let Some(service_id) = component.get("service_id").and_then(Value::as_str) {
+                        if !watch_targets.iter().any(|id| id == service_id) {
+                            watch_targets.push(service_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let mut watch_res = Map::new();
+        // Hub keeps at most 32 additive filters per connection. Past that, one wildcard
+        // watch keeps Mux live instead of failing startup with ResourceExhausted.
+        let watch_filters: Vec<Option<String>> = if watch_targets.len() > 32 {
+            vec![None]
+        } else {
+            watch_targets.iter().cloned().map(Some).collect()
         };
-        let watch_res = session.call_buffering("state.watch", watch_map)?;
+        for (idx, service_id) in watch_filters.iter().enumerate() {
+            let watch_map = match serde_json::to_value(&StateWatchParams {
+                service_id: service_id.clone(),
+                key: None,
+                host_id: None,
+                hub_epoch: if idx == 0 { hello_epoch } else { None },
+                since_seq: if idx == 0 { since_seq } else { None },
+            }) {
+                Ok(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            let next = session.call_buffering("state.watch", watch_map)?;
+            if idx == 0 {
+                watch_res = next;
+            } else if let Some(entries) = next.get("snapshot").and_then(Value::as_array) {
+                let snapshot = watch_res
+                    .entry("snapshot".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(existing) = snapshot.as_array_mut() {
+                    existing.extend(entries.iter().cloned());
+                }
+            }
+        }
         // Full snapshot watch satisfied any pending resync cursor flag.
         session.cursor.clear_resync();
         let mut buddy_seen = false;

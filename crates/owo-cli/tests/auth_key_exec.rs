@@ -276,6 +276,7 @@ fn serve_mock_conn(
                         macro_layers: Vec::new(),
                         extra: Map::new(),
                     },
+                    kernel_trust: owo_ctl::KernelTrust::FirstParty,
                 };
                 let mut res = Map::new();
                 res.insert(

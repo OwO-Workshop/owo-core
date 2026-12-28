@@ -15,6 +15,7 @@
     "associated_bundle_identifiers": ["dev.owo.mux"]
   },
   "storage": {
+    "data_dir_rel": "products/authd",
     "sqlite_dbs": [
       {
         "name": "authd.db",
@@ -26,6 +27,7 @@
     ]
   },
   "doctor": {
+    "core_alignment": true,
     "checks": [
       {
         "id": "authd-db-header",

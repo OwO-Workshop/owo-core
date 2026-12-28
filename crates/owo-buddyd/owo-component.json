@@ -14,9 +14,11 @@
     ],
     "keep_alive": { "SuccessfulExit": false },
     "on_demand": true,
-    "associated_bundle_identifiers": ["dev.owo.mux", "dev.owo.buddy"]
+    "associated_bundle_identifiers": ["dev.owo.mux", "dev.owo.buddy"],
+    "autostart_on_config_key": "buddy.enabled"
   },
   "storage": {
+    "data_dir_rel": "buddy",
     "sqlite_dbs": [
       {
         "name": "buddy.db",
@@ -28,6 +30,7 @@
     ]
   },
   "doctor": {
+    "core_alignment": true,
     "supports_fix": true,
     "checks": [
       {

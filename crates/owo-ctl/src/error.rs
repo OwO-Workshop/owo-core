@@ -85,6 +85,113 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// Maximum accepted `ErrorObject.data.reason` length in bytes.
+pub const MAX_ERROR_REASON_BYTES: usize = 64;
+
+/// Forward-tolerant structured error reason serialized into `ErrorObject.data.reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorReason {
+    /// Hub is inside the boot-reconcile window.
+    BootReconciling,
+    /// Hub is draining for graceful handoff.
+    Draining,
+    /// Target service is registered but offline.
+    Offline,
+    /// Target service is not registered.
+    ServiceOffline,
+    /// Component manifest is unknown.
+    UnknownComponent,
+    /// Component exists but cannot be launched.
+    NotLaunchable,
+    /// Target disconnected before dispatch completed.
+    TargetDisconnected,
+    /// Cold-start launch failed.
+    ColdStartFailed,
+    /// Cold-start is not supported for this component.
+    ColdStartUnsupported,
+    /// Transport closed with unexpected EOF.
+    TransportEof,
+    /// Unknown or future reason preserved for forward tolerance.
+    Unknown(String),
+}
+
+impl ErrorReason {
+    /// Returns the canonical wire string for this reason.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::BootReconciling => "boot_reconciling",
+            Self::Draining => "draining",
+            Self::Offline => "offline",
+            Self::ServiceOffline => "service_offline",
+            Self::UnknownComponent => "unknown_component",
+            Self::NotLaunchable => "not_launchable",
+            Self::TargetDisconnected => "target_disconnected",
+            Self::ColdStartFailed => "cold_start_failed",
+            Self::ColdStartUnsupported => "cold_start_unsupported",
+            Self::TransportEof => "transport_eof",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
+    /// Parses a wire reason, mapping unrecognized tokens to [`ErrorReason::Unknown`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "boot_reconciling" => Self::BootReconciling,
+            "draining" => Self::Draining,
+            "offline" => Self::Offline,
+            "service_offline" => Self::ServiceOffline,
+            "unknown_component" => Self::UnknownComponent,
+            "not_launchable" => Self::NotLaunchable,
+            "target_disconnected" => Self::TargetDisconnected,
+            "cold_start_failed" => Self::ColdStartFailed,
+            "cold_start_unsupported" => Self::ColdStartUnsupported,
+            "transport_eof" => Self::TransportEof,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+
+    /// Validates unknown reasons: non-empty, `<= 64` bytes, no control characters.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if let Self::Unknown(raw) = self {
+            if raw.is_empty() || raw.len() > MAX_ERROR_REASON_BYTES {
+                return Err(CtlError::InvalidParams(format!(
+                    "unknown ErrorReason length must be 1..={MAX_ERROR_REASON_BYTES} bytes"
+                )));
+            }
+            if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(CtlError::InvalidParams(
+                    "unknown ErrorReason must not contain control bytes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for ErrorReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ErrorReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ErrorReason {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let parsed = Self::parse(&raw);
+        parsed.validate().map_err(serde::de::Error::custom)?;
+        Ok(parsed)
+    }
+}
+
 /// Wire error payload returned in failed (`"ok": false`) `owo-ctl` responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorObject {
@@ -133,6 +240,25 @@ impl ErrorObject {
     pub fn with_data(mut self, data: Map<String, Value>) -> Self {
         self.data = Some(data);
         self
+    }
+
+    /// Inserts `data.reason` without dropping other structured fields.
+    #[must_use]
+    pub fn with_reason(mut self, reason: ErrorReason) -> Self {
+        let mut data = self.data.take().unwrap_or_default();
+        data.insert("reason".into(), Value::String(reason.as_str().to_owned()));
+        self.data = Some(data);
+        self
+    }
+
+    /// Returns the structured `data.reason` when present and valid.
+    #[must_use]
+    pub fn reason(&self) -> Option<ErrorReason> {
+        self.data
+            .as_ref()
+            .and_then(|data| data.get("reason"))
+            .and_then(Value::as_str)
+            .map(ErrorReason::parse)
     }
 
     /// Validates wire constraints from `error.schema.json`.
@@ -278,6 +404,25 @@ impl CtlError {
             code,
             message: message.into(),
         }
+    }
+
+    /// Builds a retryable `Unavailable` error carrying structured `data.reason`.
+    #[must_use]
+    pub fn unavailable_reason(reason: ErrorReason, message: impl Into<String>) -> Self {
+        Self::Remote(
+            ErrorObject::new(ErrorCode::Unavailable, message)
+                .with_retryable(true)
+                .with_reason(reason),
+        )
+    }
+
+    /// Canonical draining rejection used by every 5-verb dispatch path.
+    #[must_use]
+    pub fn hub_draining() -> Self {
+        Self::unavailable_reason(
+            ErrorReason::Draining,
+            "hub is draining for graceful handoff; reconnect after backoff",
+        )
     }
 
     /// Wraps an `std::io::Error` with context.

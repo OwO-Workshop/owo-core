@@ -14,7 +14,11 @@
     "keep_alive": false,
     "on_demand": true
   },
+  "storage": {
+    "data_dir_rel": "products/mux"
+  },
   "doctor": {
+    "core_alignment": true,
     "supports_fix": false,
     "checks": [
       {

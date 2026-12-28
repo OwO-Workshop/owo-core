@@ -24,6 +24,18 @@
     },
     "run_at_load": true
   },
+  "storage": {
+    "data_dir_rel": "products/print"
+  },
+  "surfaces": [
+    {
+      "surface": "print.main",
+      "surface_kind": "print",
+      "state_key_prefix": "print.",
+      "icon_key": "print",
+      "start_without_launch_action": true
+    }
+  ],
   "doctor": {
     "bin_rel": "Contents/MacOS/owo-printd",
     "args": [

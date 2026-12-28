@@ -1130,6 +1130,149 @@ const fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Maximum number of argument names a command may declare in `redact_args`.
+pub const MAX_REDACT_ARGS: usize = 32;
+
+/// Kernel journal policy declared on a [`CommandSpec`] via `extra.journal_policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum JournalPolicy {
+    /// Journal the call with the default redaction rules.
+    #[default]
+    Default,
+    /// Skip RPC journaling for high-rate commands.
+    Skip,
+    /// Unknown future policy preserved for forward tolerance.
+    Unknown(String),
+}
+
+open_str_enum!(JournalPolicy {
+    Default => "default",
+    Skip => "skip",
+});
+
+impl CommandSpec {
+    /// Returns the declared journal policy, defaulting to [`JournalPolicy::Default`].
+    #[must_use]
+    pub fn journal_policy(&self) -> JournalPolicy {
+        self.extra
+            .get("journal_policy")
+            .and_then(Value::as_str)
+            .map(|raw| match raw {
+                "default" => JournalPolicy::Default,
+                "skip" => JournalPolicy::Skip,
+                other => JournalPolicy::Unknown(other.to_owned()),
+            })
+            .unwrap_or(JournalPolicy::Default)
+    }
+
+    /// Returns argument names that must be journaled as byte counts.
+    pub fn redact_args(&self) -> Result<Vec<String>, CtlError> {
+        let Some(raw) = self.extra.get("redact_args") else {
+            return Ok(Vec::new());
+        };
+        let Some(items) = raw.as_array() else {
+            return Err(CtlError::InvalidParams(format!(
+                "command '{}' redact_args must be an array of strings",
+                self.name
+            )));
+        };
+        if items.len() > MAX_REDACT_ARGS {
+            return Err(CtlError::InvalidParams(format!(
+                "command '{}' redact_args exceeds maxItems {MAX_REDACT_ARGS}",
+                self.name
+            )));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(name) = item.as_str() else {
+                return Err(CtlError::InvalidParams(format!(
+                    "command '{}' redact_args entries must be strings",
+                    self.name
+                )));
+            };
+            if name.is_empty() || name.len() > 64 || name.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(CtlError::InvalidParams(format!(
+                    "command '{}' has invalid redact_args entry",
+                    self.name
+                )));
+            }
+            out.push(name.to_owned());
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` when the kernel must forward the verified caller PID to this command.
+    #[must_use]
+    pub fn forward_caller_pid(&self) -> bool {
+        self.extra
+            .get("forward_caller_pid")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Validates optional kernel-policy fields stored in `extra`.
+    pub fn validate_kernel_policy(&self) -> Result<(), CtlError> {
+        self.journal_policy().validate()?;
+        let _ = self.redact_args()?;
+        if let Some(raw) = self.extra.get("forward_caller_pid")
+            && !raw.is_boolean()
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "command '{}' forward_caller_pid must be a boolean",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl SurfaceSpec {
+    /// Optional Mux adapter kind (`print`, `external_app`, `studio`, …).
+    #[must_use]
+    pub fn surface_kind(&self) -> Option<&str> {
+        extra_nonempty_str(&self.extra, "surface_kind")
+    }
+
+    /// Optional `StateTable` key prefix this surface consumes.
+    #[must_use]
+    pub fn state_key_prefix(&self) -> Option<&str> {
+        extra_nonempty_str(&self.extra, "state_key_prefix")
+    }
+
+    /// Optional launch action used by Mux session-picker fallback.
+    #[must_use]
+    pub fn launch_action(&self) -> Option<&str> {
+        extra_nonempty_str(&self.extra, "launch_action")
+    }
+
+    /// Optional icon key for Mux session-picker cards.
+    #[must_use]
+    pub fn icon_key(&self) -> Option<&str> {
+        extra_nonempty_str(&self.extra, "icon_key")
+    }
+}
+
+fn extra_nonempty_str<'a>(extra: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    extra
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Kernel-stamped MCP trust published on [`ProductAbilitiesRecord`]. Never self-asserted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum KernelTrust {
+    /// Peer presented verified signed provenance under a verified component root.
+    FirstParty,
+    /// Unsigned, ad-hoc, mismatched, or otherwise unverified peer.
+    #[default]
+    ThirdParty,
+}
+
 /// Specification of an event topic in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSpec {
@@ -1280,6 +1423,7 @@ impl AbilityManifest {
             if let Some(ref rev) = cmd.reversibility {
                 rev.validate()?;
             }
+            cmd.validate_kernel_policy()?;
         }
         for ev in &self.events {
             if !is_valid_event_topic(&ev.topic) {
@@ -1496,6 +1640,9 @@ pub struct ProductAbilitiesRecord {
     pub protocol_compat: Option<ProtocolCompat>,
     pub capabilities: Vec<String>,
     pub abilities: AbilityManifest,
+    /// Kernel-verified MCP trust. Clients MUST ignore AbilityManifest self-asserted flags.
+    #[serde(default)]
+    pub kernel_trust: KernelTrust,
 }
 
 impl ProductAbilitiesRecord {
@@ -2635,6 +2782,9 @@ pub struct ComponentInfo {
     pub cold_start_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_path: Option<String>,
+    /// Kernel-stamped MCP catalog trust. Clients MUST ignore self-asserted flags.
+    #[serde(default)]
+    pub kernel_trust: KernelTrust,
 }
 
 impl ComponentInfo {

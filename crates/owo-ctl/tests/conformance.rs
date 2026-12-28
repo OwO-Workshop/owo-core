@@ -850,6 +850,7 @@ fn one_cli_abilities_and_command_invoke_validation_boundaries() -> TestResult {
             commands: vec![valid_cmd.clone()],
             ..AbilityManifest::default()
         },
+        kernel_trust: owo_ctl::KernelTrust::ThirdParty,
     };
     AbilitiesGetResult {
         products: vec![valid_record.clone()],
@@ -1772,6 +1773,7 @@ fn sim_multi_service_fleet_protocol_compat_matrix() -> TestResult {
             protocol_compat: Some(computed),
             capabilities: vec!["commands".into()],
             abilities: AbilityManifest::default(),
+            kernel_trust: owo_ctl::KernelTrust::ThirdParty,
         });
     }
 

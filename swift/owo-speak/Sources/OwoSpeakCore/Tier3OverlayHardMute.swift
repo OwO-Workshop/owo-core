@@ -269,20 +269,16 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
         guard case OwoCtlError.remoteError(let obj) = error, obj.code == .unavailable else {
             return false
         }
+        if let reason = obj.data?["reason"]?.stringValue?.lowercased() {
+            return reason == "offline"
+                || reason == "service_offline"
+                || reason == "unknown_component"
+                || reason == "not_launchable"
+        }
         let lower = obj.message.lowercased()
-        if lower.contains("service 'hw' is unavailable")
+        return lower.contains("service 'hw' is unavailable")
             || lower.contains("service 'hw' became unavailable")
             || lower.contains("service 'hw' is not registered")
-            || lower.contains("not registered")
-        {
-            return true
-        }
-        if let reason = obj.data?["reason"]?.stringValue?.lowercased(),
-           reason == "offline" || reason == "unknown_component" || reason == "not_launchable"
-        {
-            return true
-        }
-        return false
     }
 
     public func acquireOverlayLease(

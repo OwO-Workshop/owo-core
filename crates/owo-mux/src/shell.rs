@@ -285,6 +285,12 @@ pub struct LivePluginSlot {
     /// Optional launch action on the service (e.g. `"open"`); `None` starts via `service.start`.
     pub launch_action: Option<String>,
     pub running: bool,
+    /// Optional session-picker icon key from component/surface metadata (`print`, `gear`, …).
+    pub icon_key: Option<String>,
+    /// Optional Mux adapter kind (`print`, `external_app`, …).
+    pub surface_kind: Option<String>,
+    /// When `true`, a stopped component starts with `service.start` and no launch action.
+    pub start_without_launch_action: bool,
 }
 
 /// Outbound PTY intent queued by [`BoringShell`] for [`crate::runtime_bridge::MuxRuntime`] to send to `owo-ptyd`.
@@ -12675,7 +12681,9 @@ impl BoringShell {
                     let cy = cur_y + ((pi / cols) as f64) * (card_h + gap);
                     if cy + card_h <= max_modal_y {
                         let state_lbl = if plugin.running { "running" } else { "stopped" };
-                        let icon = if plugin.service_id == "print" {
+                        let icon = if plugin.icon_key.as_deref() == Some("print")
+                            || plugin.surface_kind.as_deref() == Some("print")
+                        {
                             PxIcon::Print
                         } else {
                             PxIcon::Gear
@@ -16203,7 +16211,10 @@ impl BoringShell {
                     .find(|p| p.service_id == service_id)
                     .cloned()
                 {
-                    if plugin.service_id == "print" && plugin.running {
+                    if (plugin.surface_kind.as_deref() == Some("print")
+                        || plugin.icon_key.as_deref() == Some("print"))
+                        && plugin.running
+                    {
                         let target_dev = self
                             .active_print_view()
                             .map(|v| v.device_id.clone())
@@ -16263,14 +16274,17 @@ impl BoringShell {
                         }
                         return format!("session_picker:focus_blocked:{ext_sid}");
                     }
-                    // Offline `print` has no cold-start UI action; route through `service.start` (`action: None`).
-                    // Other plugins keep `launch_action` so `owod` cold-start delivers both start + open/launch.
-                    let action = if plugin.service_id == "print" && !plugin.running {
+                    // Surfaces that declare `start_without_launch_action` cold-start via `service.start`.
+                    // External-app surfaces keep `launch_action` so `owod` cold-start delivers start + launch.
+                    let action = if plugin.start_without_launch_action && !plugin.running {
                         None
-                    } else if plugin.service_id == "osrs" {
-                        plugin.launch_action.or_else(|| Some("launch".to_owned()))
+                    } else if plugin.surface_kind.as_deref() == Some("external_app") {
+                        plugin
+                            .launch_action
+                            .clone()
+                            .or_else(|| Some("launch".to_owned()))
                     } else {
-                        plugin.launch_action
+                        plugin.launch_action.clone()
                     };
                     self.pending_pty_actions.push(PtyShellAction::LaunchPlugin {
                         service_id: plugin.service_id.clone(),
@@ -21610,6 +21624,9 @@ mod helper_intent_tests {
             description: "Dictation".into(),
             launch_action: None,
             running: false,
+            icon_key: None,
+            surface_kind: None,
+            start_without_launch_action: false,
         }]);
         let tile = CustomSessionPreset {
             id: "deploy".into(),
@@ -23023,6 +23040,9 @@ mod helper_intent_tests {
                 description: "3D printer monitor".into(),
                 launch_action: None,
                 running: true,
+                icon_key: Some("print".into()),
+                surface_kind: Some("print".into()),
+                start_without_launch_action: true,
             },
             LivePluginSlot {
                 service_id: "synth".into(),
@@ -23030,6 +23050,9 @@ mod helper_intent_tests {
                 description: "Audio studio".into(),
                 launch_action: Some("open".into()),
                 running: false,
+                icon_key: None,
+                surface_kind: None,
+                start_without_launch_action: false,
             },
         ]);
         let res = shell.open_core_v2_session("live-plugin-print", 5_300);
@@ -23065,6 +23088,9 @@ mod helper_intent_tests {
             description: "3D printer monitor".into(),
             launch_action: Some("ignored-while-stopped".into()),
             running: false,
+            icon_key: Some("print".into()),
+            surface_kind: Some("print".into()),
+            start_without_launch_action: true,
         }]);
         let start_res = shell.open_core_v2_session("live-plugin-print", 5_400);
         assert_eq!(start_res, "session_picker:plugin:print");

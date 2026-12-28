@@ -161,8 +161,16 @@ impl<T> DropOldestRing<T> {
 }
 
 struct StateWatcher {
-    filter: StateWatchParams,
+    filters: Vec<StateWatchParams>,
     ring: DropOldestRing<StateDeltaParams>,
+}
+
+fn watch_filters_match(filters: &[StateWatchParams], delta: &StateDeltaParams) -> bool {
+    filters.iter().any(|filter| state_delta_matches(filter, delta))
+}
+
+fn watch_filters_equal(a: &StateWatchParams, b: &StateWatchParams) -> bool {
+    a.service_id == b.service_id && a.key == b.key && a.host_id == b.host_id
 }
 
 /// Functional State Ownership table (`state.publish` / `state.get` / `state.watch`) plus
@@ -391,13 +399,32 @@ impl StateTable {
         };
         result.validate()?;
 
-        self.watchers.insert(
-            subscriber_id,
-            StateWatcher {
-                filter: params,
-                ring: DropOldestRing::new(ring_capacity),
-            },
-        );
+        if let Some(existing) = self.watchers.get_mut(&subscriber_id) {
+            if !existing
+                .filters
+                .iter()
+                .any(|filter| watch_filters_equal(filter, &params))
+            {
+                if existing.filters.len() >= crate::kernel_policy::MAX_WATCH_FILTERS_PER_SUBSCRIBER {
+                    return Err(CtlError::stream(
+                        owo_ctl::ErrorCode::ResourceExhausted,
+                        format!(
+                            "state.watch filter cap {} exceeded",
+                            crate::kernel_policy::MAX_WATCH_FILTERS_PER_SUBSCRIBER
+                        ),
+                    ));
+                }
+                existing.filters.push(params);
+            }
+        } else {
+            self.watchers.insert(
+                subscriber_id,
+                StateWatcher {
+                    filters: vec![params],
+                    ring: DropOldestRing::new(ring_capacity),
+                },
+            );
+        }
 
         Ok(StateWatchOutcome {
             result,
@@ -693,7 +720,7 @@ impl StateTable {
         }
         self.replay_ring.push_back(delta.clone());
         for watcher in self.watchers.values_mut() {
-            if state_delta_matches(&watcher.filter, &delta) {
+            if watch_filters_match(&watcher.filters, &delta) {
                 watcher.ring.push(delta.clone(), |d| d.seq);
             }
         }

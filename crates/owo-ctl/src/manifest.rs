@@ -26,7 +26,10 @@ use serde_json::{Map, Value};
 use crate::MAX_JSON_DEPTH;
 use crate::codec::check_json_depth;
 use crate::error::CtlError;
-use crate::model::{ComponentInfo, ComponentState, is_valid_service_id};
+use crate::model::{
+    is_valid_config_key, is_valid_service_id, ComponentInfo, ComponentState, JournalPolicy,
+    MAX_REDACT_ARGS,
+};
 use crate::transport::current_euid;
 
 /// Canonical filename for component manifests inside `.app/Contents/Resources/`.
@@ -243,6 +246,44 @@ pub struct ComponentManifest {
     pub storage: Option<Map<String, Value>>,
     /// Raw `doctor` JSON object passthrough for CLI-only doctor probe parsing.
     pub doctor: Option<Map<String, Value>>,
+    /// Config key that autostarts this component when flipped to boolean `true`.
+    pub autostart_on_config_key: Option<String>,
+    /// Prefix-relative private data directory under `$OWO_HOME`.
+    pub data_dir_rel: Option<String>,
+    /// When `true`, `owo doctor` includes this service in core version/commit alignment.
+    pub doctor_core_alignment: bool,
+    /// Declarative per-action kernel policy keyed by action name (`draw`, `session_send`, …).
+    pub kernel_commands: BTreeMap<String, KernelCommandPolicy>,
+    /// Optional Mux surface adapter metadata declared beside the component manifest.
+    pub surfaces: Vec<ComponentSurfacePolicy>,
+}
+
+/// Declarative kernel policy for one component action.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KernelCommandPolicy {
+    /// Journal policy (`default` or `skip`).
+    pub journal_policy: JournalPolicy,
+    /// Argument names replaced with `<name>_bytes` in the RPC journal.
+    pub redact_args: Vec<String>,
+    /// Forward the verified caller PID to this action.
+    pub forward_caller_pid: bool,
+}
+
+/// Declarative Mux surface adapter metadata from `owo-component.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComponentSurfacePolicy {
+    /// Surface identifier.
+    pub surface: String,
+    /// Adapter kind (`print`, `external_app`, …).
+    pub surface_kind: Option<String>,
+    /// `StateTable` key prefix routed to this surface.
+    pub state_key_prefix: Option<String>,
+    /// Session-picker launch action.
+    pub launch_action: Option<String>,
+    /// Session-picker icon key.
+    pub icon_key: Option<String>,
+    /// When `true`, a stopped component starts with `service.start` and no launch action.
+    pub start_without_launch_action: bool,
 }
 
 impl ComponentManifest {
@@ -265,6 +306,7 @@ impl ComponentManifest {
             pid: None,
             cold_start_supported,
             manifest_path: manifest_rel,
+            kernel_trust: crate::model::KernelTrust::ThirdParty,
         };
         info.validate()?;
         Ok(info)
@@ -1335,6 +1377,27 @@ pub fn parse_component_manifest_bytes(
 
     let storage = parse_optional_object_map(obj.get("storage"), "storage", manifest_path)?;
     let doctor = parse_optional_object_map(obj.get("doctor"), "doctor", manifest_path)?;
+    let data_dir_rel = storage
+        .as_ref()
+        .and_then(|m| m.get("data_dir_rel"))
+        .map(|v| {
+            let Some(rel) = v.as_str() else {
+                return Err(CtlError::InvalidParams(format!(
+                    "component manifest '{}' storage.data_dir_rel must be a string",
+                    manifest_path.display()
+                )));
+            };
+            validate_relative_manifest_path(rel)?;
+            Ok(rel.to_owned())
+        })
+        .transpose()?;
+    let doctor_core_alignment = doctor
+        .as_ref()
+        .and_then(|m| m.get("core_alignment"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kernel_commands = parse_kernel_commands(obj.get("kernel"), manifest_path)?;
+    let surfaces = parse_component_surfaces(obj.get("surfaces"), manifest_path)?;
 
     let launch = match obj.get("launch") {
         Some(Value::Object(launch_obj)) => Some(parse_launch_spec(
@@ -1352,6 +1415,13 @@ pub fn parse_component_manifest_bytes(
                 manifest_path.display()
             )));
         }
+    };
+    let autostart_on_config_key = match obj.get("launch") {
+        Some(Value::Object(launch_obj)) => parse_autostart_on_config_key(
+            launch_obj.get("autostart_on_config_key"),
+            manifest_path,
+        )?,
+        _ => None,
     };
 
     // Unified bundle_name precedence: specific `launch.bundle_name` overrides top-level
@@ -1381,7 +1451,180 @@ pub fn parse_component_manifest_bytes(
         launch,
         storage,
         doctor,
+        autostart_on_config_key,
+        data_dir_rel,
+        doctor_core_alignment,
+        kernel_commands,
+        surfaces,
     })
+}
+
+fn parse_autostart_on_config_key(
+    raw: Option<&Value>,
+    manifest_path: &Path,
+) -> Result<Option<String>, CtlError> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(key)) if is_valid_config_key(key) => Ok(Some(key.clone())),
+        Some(_) => Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' launch.autostart_on_config_key must be a valid config key",
+            manifest_path.display()
+        ))),
+    }
+}
+
+fn parse_kernel_commands(
+    raw: Option<&Value>,
+    manifest_path: &Path,
+) -> Result<BTreeMap<String, KernelCommandPolicy>, CtlError> {
+    let Some(raw) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    if raw.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' kernel must be an object",
+            manifest_path.display()
+        )));
+    };
+    let Some(commands) = obj.get("commands") else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(cmd_obj) = commands.as_object() else {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' kernel.commands must be an object",
+            manifest_path.display()
+        )));
+    };
+    if cmd_obj.len() > 256 {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' kernel.commands exceeds maxItems 256",
+            manifest_path.display()
+        )));
+    }
+    let mut out = BTreeMap::new();
+    for (action, spec) in cmd_obj {
+        if action.is_empty() || action.len() > 64 {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' has invalid kernel.commands action",
+                manifest_path.display()
+            )));
+        }
+        let Some(spec_obj) = spec.as_object() else {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' kernel.commands.{action} must be an object",
+                manifest_path.display()
+            )));
+        };
+        let journal_policy = match spec_obj.get("journal_policy").and_then(Value::as_str) {
+            None | Some("default") => JournalPolicy::Default,
+            Some("skip") => JournalPolicy::Skip,
+            Some(other) => JournalPolicy::Unknown(other.to_owned()),
+        };
+        journal_policy.validate()?;
+        let mut redact_args = Vec::new();
+        if let Some(raw_args) = spec_obj.get("redact_args") {
+            let Some(items) = raw_args.as_array() else {
+                return Err(CtlError::InvalidParams(format!(
+                    "component manifest '{}' kernel.commands.{action}.redact_args must be an array",
+                    manifest_path.display()
+                )));
+            };
+            if items.len() > MAX_REDACT_ARGS {
+                return Err(CtlError::InvalidParams(format!(
+                    "component manifest '{}' kernel.commands.{action}.redact_args exceeds maxItems {MAX_REDACT_ARGS}",
+                    manifest_path.display()
+                )));
+            }
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(CtlError::InvalidParams(format!(
+                        "component manifest '{}' kernel.commands.{action}.redact_args entries must be strings",
+                        manifest_path.display()
+                    )));
+                };
+                redact_args.push(name.to_owned());
+            }
+        }
+        let forward_caller_pid = spec_obj
+            .get("forward_caller_pid")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        out.insert(
+            action.clone(),
+            KernelCommandPolicy {
+                journal_policy,
+                redact_args,
+                forward_caller_pid,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn parse_component_surfaces(
+    raw: Option<&Value>,
+    manifest_path: &Path,
+) -> Result<Vec<ComponentSurfacePolicy>, CtlError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = raw.as_array() else {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' surfaces must be an array",
+            manifest_path.display()
+        )));
+    };
+    if items.len() > 64 {
+        return Err(CtlError::InvalidParams(format!(
+            "component manifest '{}' surfaces exceeds maxItems 64",
+            manifest_path.display()
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' surfaces entries must be objects",
+                manifest_path.display()
+            )));
+        };
+        let Some(surface) = obj.get("surface").and_then(Value::as_str) else {
+            return Err(CtlError::InvalidParams(format!(
+                "component manifest '{}' surfaces[].surface must be a string",
+                manifest_path.display()
+            )));
+        };
+        out.push(ComponentSurfacePolicy {
+            surface: surface.to_owned(),
+            surface_kind: obj
+                .get("surface_kind")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            state_key_prefix: obj
+                .get("state_key_prefix")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            launch_action: obj
+                .get("launch_action")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            icon_key: obj
+                .get("icon_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            start_without_launch_action: obj
+                .get("start_without_launch_action")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    Ok(out)
 }
 
 fn parse_launch_spec(

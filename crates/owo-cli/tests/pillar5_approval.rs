@@ -134,6 +134,7 @@ impl ApprovalMockState {
                 macro_layers: Vec::new(),
                 extra: Map::new(),
             },
+            kernel_trust: owo_ctl::KernelTrust::FirstParty,
         }];
 
         Self {

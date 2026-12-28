@@ -16,7 +16,17 @@
     "on_demand": true,
     "associated_bundle_identifiers": ["dev.owo.mux"]
   },
+  "storage": {
+    "data_dir_rel": "products/hw"
+  },
+  "kernel": {
+    "commands": {
+      "draw": { "journal_policy": "skip" },
+      "asset_upload": { "journal_policy": "skip" }
+    }
+  },
   "doctor": {
+    "core_alignment": true,
     "supports_fix": false,
     "checks": [
       {

@@ -1700,6 +1700,9 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
         description: "Audio studio plugin".into(),
         launch_action: Some("open".into()),
         running: true,
+        icon_key: None,
+        surface_kind: None,
+        start_without_launch_action: false,
     }]);
 
     // Open Session Picker via Cmd+P.

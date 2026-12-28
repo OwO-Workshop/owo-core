@@ -190,6 +190,31 @@ final class HardMuteAndVaultTests: XCTestCase {
             XCTAssertFalse(transport.calledActions.contains("lease_release"))
         }
 
+        // Structured `data.reason` classifies offline even when the message has no English keywords.
+        let reasonTransport = ConfigurableHwRPCTransport(
+            leaseError: OwoCtlError.remoteError(ErrorObject(
+                code: .unavailable,
+                message: "硬體服務離線",
+                retryable: true,
+                data: ["reason": .string("offline")]
+            ))
+        )
+        let reasonWarnings = LockedTextList()
+        let reasonBroker = OwoCtlHardwareOverlayBroker(
+            transport: reasonTransport,
+            stateTransport: reasonTransport,
+            onFallbackWarning: { reasonWarnings.append($0) }
+        )
+        let reasonCoordinator = HardMuteCoordinator(
+            broker: reasonBroker,
+            clock: clock,
+            config: try OverlayLeaseConfig(ttlMs: 20_000)
+        )
+        let reasonLease = try reasonCoordinator.enterListening(activeTarget: "Editor")
+        XCTAssertTrue(reasonLease.leaseId.hasPrefix("standalone-"))
+        XCTAssertEqual(reasonWarnings.items.count, 1)
+        reasonCoordinator.exitListening(reason: "dictation.stop")
+
         // 2. When hw IS online and explicitly denies/rejects the lease, fail closed (NO fallback!).
         let denyErrors: [ErrorObject] = [
             ErrorObject(code: .conflict, message: "BUSY: Tier 3 overlay lease already held", retryable: false),
@@ -197,6 +222,12 @@ final class HardMuteAndVaultTests: XCTestCase {
             ErrorObject(code: .forbidden, message: "PERMISSION_DENIED: caller not allowed", retryable: false),
             ErrorObject(code: .lockedByHuman, message: "OLED locked by human", retryable: false),
             ErrorObject(code: .unavailable, message: "BUSY: display hardware locked", retryable: true),
+            ErrorObject(
+                code: .unavailable,
+                message: "device_busy: hw is not registered for this lease",
+                retryable: true,
+                data: ["reason": .string("device_busy")]
+            ),
         ]
         for errObj in denyErrors {
             let transport = ConfigurableHwRPCTransport(leaseError: OwoCtlError.remoteError(errObj))
