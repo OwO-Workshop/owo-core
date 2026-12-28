@@ -352,6 +352,7 @@ pub const HW_OWNER_ID: &str = "buddy";
 pub enum HwIntent {
     LeaseAcquire {
         tier: u8,
+        generation: u64,
         owner_id: String,
         owner_pid: i32,
         pidversion: i32,
@@ -411,6 +412,15 @@ impl HwIntent {
         }
     }
 
+    /// Local acquire generation when this intent is `hw.lease_acquire`.
+    #[must_use]
+    pub fn lease_acquire_generation(&self) -> Option<u64> {
+        match self {
+            Self::LeaseAcquire { generation, .. } => Some(*generation),
+            _ => None,
+        }
+    }
+
     /// Serializes this intent into `service.call` arguments.
     pub fn to_arguments(&self) -> Result<Map<String, Value>, BuddyError> {
         let mut args = Map::new();
@@ -422,6 +432,7 @@ impl HwIntent {
                 pidversion,
                 ttl_ms,
                 audio_policy,
+                ..
             } => {
                 args.insert("tier".into(), Value::from(*tier));
                 args.insert("owner_id".into(), Value::String(owner_id.clone()));
@@ -458,16 +469,18 @@ impl HwIntent {
     }
 }
 
-/// Typed inbound hardware reply correlated by lease id or requested tier.
+/// Typed inbound hardware reply correlated by lease id, requested tier, and acquire generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HwReply {
     LeaseAcquired {
         requested_tier: u8,
         resolved_tier: u8,
         lease_id: String,
+        generation: u64,
     },
     LeaseAcquireFailed {
         requested_tier: u8,
+        generation: u64,
     },
     AssetUploadFailed {
         digest: String,
@@ -575,7 +588,8 @@ pub struct HwDisplayPusher {
     active_tier: Option<u8>,
     active_lease_id: Option<String>,
     lease_acquired_mono_ms: Option<u64>,
-    lease_acquire_inflight: Option<(u8, u64)>,
+    lease_acquire_inflight: Option<(u8, u64, u64)>,
+    lease_acquire_generation: u64,
     lease_retry_after_ms: u64,
     lease_retry_tier: Option<u8>,
     uploaded_asset_hashes: BTreeSet<String>,
@@ -615,7 +629,7 @@ impl HwDisplayPusher {
             self.active_tier = None;
             self.active_lease_id = None;
             self.lease_acquired_mono_ms = None;
-            self.lease_acquire_inflight = None;
+            self.abandon_inflight_acquire();
             self.lease_retry_after_ms = 0;
             self.lease_retry_tier = None;
             self.last_drawn_frame = None;
@@ -648,11 +662,26 @@ impl HwDisplayPusher {
         self.last_drawn_frame = None;
     }
 
-    fn record_lease_acquire_failed(&mut self, requested_tier: u8, now_mono_ms: u64) {
-        let inflight_matches = self
-            .lease_acquire_inflight
-            .is_some_and(|(tier, _)| tier == requested_tier);
-        if !inflight_matches {
+    fn inflight_matches(&self, requested_tier: u8, generation: u64) -> bool {
+        self.lease_acquire_inflight
+            .is_some_and(|(tier, inflight_generation, _)| {
+                tier == requested_tier && inflight_generation == generation
+            })
+    }
+
+    fn abandon_inflight_acquire(&mut self) {
+        if self.lease_acquire_inflight.take().is_some() {
+            self.lease_acquire_generation = self.lease_acquire_generation.saturating_add(1);
+        }
+    }
+
+    fn record_lease_acquire_failed(
+        &mut self,
+        requested_tier: u8,
+        generation: u64,
+        now_mono_ms: u64,
+    ) {
+        if !self.inflight_matches(requested_tier, generation) {
             return;
         }
         self.lease_acquire_inflight = None;
@@ -682,6 +711,13 @@ impl HwDisplayPusher {
         };
         self.active_lease_id.is_some()
             && now_mono_ms.saturating_sub(acquired_ms) >= HW_LEASE_RENEW_AFTER_MS
+    }
+
+    /// Generation of the in-flight `hw.lease_acquire`, if one is outstanding.
+    #[must_use]
+    pub fn inflight_lease_acquire_generation(&self) -> Option<u64> {
+        self.lease_acquire_inflight
+            .map(|(_, generation, _)| generation)
     }
 
     #[must_use]
@@ -723,16 +759,19 @@ impl HwDisplayPusher {
         {
             return None;
         }
-        if let Some((inflight_tier, sent_ms)) = self.lease_acquire_inflight {
+        if let Some((inflight_tier, _, sent_ms)) = self.lease_acquire_inflight {
             if inflight_tier == tier
                 && now_mono_ms.saturating_sub(sent_ms) < HW_LEASE_INFLIGHT_TIMEOUT_MS
             {
                 return None;
             }
         }
-        self.lease_acquire_inflight = Some((tier, now_mono_ms));
+        self.lease_acquire_generation = self.lease_acquire_generation.saturating_add(1);
+        let generation = self.lease_acquire_generation;
+        self.lease_acquire_inflight = Some((tier, generation, now_mono_ms));
         Some(HwIntent::LeaseAcquire {
             tier,
+            generation,
             owner_id: HW_OWNER_ID.to_owned(),
             owner_pid: owner_pid.max(1),
             pidversion,
@@ -1154,6 +1193,7 @@ impl HwDisplayPusher {
             if self.hw_display_active {
                 self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
             }
+            self.abandon_inflight_acquire();
             if let Some(release) = self.plan_lease_release() {
                 intents.push(release);
             }
@@ -1230,10 +1270,9 @@ impl HwDisplayPusher {
                 requested_tier,
                 resolved_tier,
                 lease_id,
+                generation,
             } => {
-                let inflight_matches = self
-                    .lease_acquire_inflight
-                    .is_some_and(|(tier, _)| tier == requested_tier);
+                let inflight_matches = self.inflight_matches(requested_tier, generation);
                 let held_same_lease = self.active_lease_id.as_deref() == Some(lease_id.as_str());
                 if !inflight_matches && !held_same_lease {
                     return Ok(vec![HwIntent::LeaseRelease {
@@ -1265,8 +1304,11 @@ impl HwDisplayPusher {
                 self.push_current_frame(view, &mut intents)?;
                 Ok(intents)
             }
-            HwReply::LeaseAcquireFailed { requested_tier } => {
-                self.record_lease_acquire_failed(requested_tier, view.now_ms);
+            HwReply::LeaseAcquireFailed {
+                requested_tier,
+                generation,
+            } => {
+                self.record_lease_acquire_failed(requested_tier, generation, view.now_ms);
                 Ok(Vec::new())
             }
             HwReply::AssetUploadFailed { digest } => {
@@ -1314,7 +1356,7 @@ impl HwDisplayPusher {
             let elapsed = view.now_ms.saturating_sub(self.last_ambient_draw_ms);
             consider(AMBIENT_ANIM_STEP_MS.saturating_sub(elapsed));
         }
-        if let Some((_, sent_ms)) = self.lease_acquire_inflight {
+        if let Some((_, _, sent_ms)) = self.lease_acquire_inflight {
             let elapsed = view.now_ms.saturating_sub(sent_ms);
             consider(HW_LEASE_INFLIGHT_TIMEOUT_MS.saturating_sub(elapsed));
         }
@@ -2017,8 +2059,19 @@ mod tests {
         pusher.set_display_active(true);
         let view = test_view(&snapshot, true, 8_000, None);
         pusher.record_lease_acquired(1, "lease_t1_active".to_owned(), 8_000);
-        let _ = pusher.plan_lease_acquire(2, 42, 1, 8_000);
-        let _ = pusher.on_reply(HwReply::LeaseAcquireFailed { requested_tier: 2 }, &view)?;
+        let tier2 = pusher
+            .plan_lease_acquire(2, 42, 1, 8_000)
+            .ok_or("expected tier 2 acquire")?;
+        let tier2_generation = tier2
+            .lease_acquire_generation()
+            .ok_or("expected tier 2 generation")?;
+        let _ = pusher.on_reply(
+            HwReply::LeaseAcquireFailed {
+                requested_tier: 2,
+                generation: tier2_generation,
+            },
+            &view,
+        )?;
         assert_eq!(
             pusher.status().active_lease_id.as_deref(),
             Some("lease_t1_active")
@@ -2026,7 +2079,10 @@ mod tests {
 
         pusher.record_lease_acquired(2, "lease_t2_active".to_owned(), 8_100);
         let _ = pusher.on_reply(
-            HwReply::LeaseAcquireFailed { requested_tier: 1 },
+            HwReply::LeaseAcquireFailed {
+                requested_tier: 1,
+                generation: 1,
+            },
             &test_view(&snapshot, true, 8_100, None),
         )?;
         assert_eq!(
@@ -2050,6 +2106,7 @@ mod tests {
                 requested_tier: 2,
                 resolved_tier: 2,
                 lease_id: "lease_t2_old".to_owned(),
+                generation: 1,
             },
             &view,
         )?;
@@ -2064,6 +2121,192 @@ mod tests {
         Ok(())
     }
 
+    fn lease_acquire_generation(intents: &[HwIntent]) -> Result<u64, Box<dyn std::error::Error>> {
+        intents
+            .iter()
+            .find_map(HwIntent::lease_acquire_generation)
+            .ok_or_else(|| "expected hw.lease_acquire generation".into())
+    }
+
+    #[test]
+    fn stale_same_tier_lease_acquired_after_inflight_retry_keeps_newer_grant(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let first = pusher.sync(&test_view(&snapshot, true, 1_000, None), false)?;
+        let stale_generation = lease_acquire_generation(&first)?;
+        let retry = pusher.tick(&test_view(&snapshot, true, 3_100, None))?;
+        let newer_generation = lease_acquire_generation(&retry)?;
+        assert_ne!(stale_generation, newer_generation);
+
+        let stale = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: "lease_stale_A".to_owned(),
+                generation: stale_generation,
+            },
+            &test_view(&snapshot, true, 3_150, None),
+        )?;
+        assert!(matches!(
+            stale.as_slice(),
+            [HwIntent::LeaseRelease { lease_id, .. }] if lease_id == "lease_stale_A"
+        ));
+        assert!(pusher.status().active_lease_id.is_none());
+
+        let newer = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: "lease_newer_B".to_owned(),
+                generation: newer_generation,
+            },
+            &test_view(&snapshot, true, 3_200, None),
+        )?;
+        assert!(
+            newer
+                .iter()
+                .all(|intent| !matches!(intent, HwIntent::LeaseRelease { .. })),
+            "newer same-tier grant must not be released; got {newer:?}"
+        );
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_newer_B")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_same_tier_lease_acquired_after_display_recycle_keeps_newer_grant(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let first = pusher.sync(&test_view(&snapshot, true, 4_000, None), false)?;
+        let stale_generation = lease_acquire_generation(&first)?;
+
+        pusher.set_display_active(false);
+        pusher.set_display_active(true);
+        let recycled = pusher.sync(&test_view(&snapshot, true, 4_050, None), false)?;
+        let newer_generation = lease_acquire_generation(&recycled)?;
+        assert_ne!(stale_generation, newer_generation);
+
+        let stale = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: "lease_old_display".to_owned(),
+                generation: stale_generation,
+            },
+            &test_view(&snapshot, true, 4_100, None),
+        )?;
+        assert!(matches!(
+            stale.as_slice(),
+            [HwIntent::LeaseRelease { lease_id, .. }] if lease_id == "lease_old_display"
+        ));
+        assert!(pusher.status().active_lease_id.is_none());
+
+        let newer = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: "lease_new_display".to_owned(),
+                generation: newer_generation,
+            },
+            &test_view(&snapshot, true, 4_150, None),
+        )?;
+        assert!(
+            newer
+                .iter()
+                .all(|intent| !matches!(intent, HwIntent::LeaseRelease { .. })),
+            "display-recycle grant must stay held; got {newer:?}"
+        );
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_new_display")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_same_tier_lease_acquire_failed_keeps_held_lease_during_retry(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        pusher.record_lease_acquired(1, "lease_held".to_owned(), 10_000);
+        let renew = pusher.tick(&test_view(&snapshot, true, 30_000, None))?;
+        let stale_generation = lease_acquire_generation(&renew)?;
+        let retry = pusher.tick(&test_view(&snapshot, true, 32_100, None))?;
+        let newer_generation = lease_acquire_generation(&retry)?;
+        assert_ne!(stale_generation, newer_generation);
+
+        let ignored = pusher.on_reply(
+            HwReply::LeaseAcquireFailed {
+                requested_tier: 1,
+                generation: stale_generation,
+            },
+            &test_view(&snapshot, true, 32_150, None),
+        )?;
+        assert!(ignored.is_empty());
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_held")
+        );
+
+        let newer = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: "lease_renew_newer".to_owned(),
+                generation: newer_generation,
+            },
+            &test_view(&snapshot, true, 32_200, None),
+        )?;
+        assert!(
+            newer
+                .iter()
+                .all(|intent| !matches!(intent, HwIntent::LeaseRelease { .. })),
+            "newer renewal grant must not be released; got {newer:?}"
+        );
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_renew_newer")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn habitat_off_abandons_inflight_acquire_generation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let first = pusher.sync(&test_view(&snapshot, true, 7_000, None), false)?;
+        let abandoned = lease_acquire_generation(&first)?;
+        let _ = pusher.sync(&test_view(&snapshot, false, 7_050, None), false)?;
+        let resumed = pusher.sync(&test_view(&snapshot, true, 7_100, None), false)?;
+        let current = lease_acquire_generation(&resumed)?;
+        assert_ne!(abandoned, current);
+
+        let stale = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: "lease_habitat_abandoned".to_owned(),
+                generation: abandoned,
+            },
+            &test_view(&snapshot, true, 7_150, None),
+        )?;
+        assert!(matches!(
+            stale.as_slice(),
+            [HwIntent::LeaseRelease { lease_id, .. }] if lease_id == "lease_habitat_abandoned"
+        ));
+        assert!(pusher.status().active_lease_id.is_none());
+        Ok(())
+    }
+
     #[test]
     fn inflight_lease_acquired_after_habitat_off_releases_immediately(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -2071,13 +2314,16 @@ mod tests {
         let mut pusher = HwDisplayPusher::default();
         pusher.set_display_active(true);
         let active = test_view(&snapshot, true, 9_000, None);
-        let _ = pusher.sync(&active, false)?;
+        let acquire = pusher.sync(&active, false)?;
+        let generation = lease_acquire_generation(&acquire)?;
         let inactive = test_view(&snapshot, false, 9_050, None);
+        let _ = pusher.sync(&inactive, false)?;
         let released = pusher.on_reply(
             HwReply::LeaseAcquired {
                 requested_tier: 1,
                 resolved_tier: 1,
                 lease_id: "lease_inflight_stale".to_owned(),
+                generation,
             },
             &inactive,
         )?;
@@ -2136,6 +2382,7 @@ mod tests {
     fn hw_intent_round_trips_to_service_call_arguments() -> Result<(), Box<dyn std::error::Error>> {
         let acquire = HwIntent::LeaseAcquire {
             tier: 2,
+            generation: 4,
             owner_id: HW_OWNER_ID.to_owned(),
             owner_pid: 7,
             pidversion: 1,
@@ -2187,8 +2434,13 @@ mod tests {
                         )?;
                     }
                     1 => {
-                        let _ = pusher
-                            .on_reply(HwReply::LeaseAcquireFailed { requested_tier: 2 }, &view)?;
+                        let _ = pusher.on_reply(
+                            HwReply::LeaseAcquireFailed {
+                                requested_tier: 2,
+                                generation: 1,
+                            },
+                            &view,
+                        )?;
                     }
                     2 => {
                         let _ = pusher.tick(&view)?;

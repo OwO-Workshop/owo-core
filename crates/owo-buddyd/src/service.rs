@@ -587,6 +587,12 @@ impl BuddyService {
         self.hw.status()
     }
 
+    /// Generation of the in-flight hardware lease acquire, if one is outstanding.
+    #[must_use]
+    pub fn hw_lease_acquire_generation(&self) -> Option<u64> {
+        self.hw.inflight_lease_acquire_generation()
+    }
+
     #[must_use]
     pub fn shm_stream_count(&self) -> usize {
         self.shm_streams.len()
@@ -2632,7 +2638,7 @@ fn parse_reaction_depth_fail_closed(
 #[derive(Debug, Clone)]
 enum PendingOutboundReq {
     ConfigGet,
-    HwLeaseAcquire { tier: u8 },
+    HwLeaseAcquire { tier: u8, generation: u64 },
     HwAssetUpload { digest: String },
     HwDraw { lease_id: String },
     HwLeaseRelease,
@@ -3242,7 +3248,7 @@ fn serve_buddy_session_inner(
                         )?;
                     }
                 }
-                Some(PendingOutboundReq::HwLeaseAcquire { tier }) => {
+                Some(PendingOutboundReq::HwLeaseAcquire { tier, generation }) => {
                     if let Some(lease_id) = result.get("lease_id").and_then(Value::as_str) {
                         let resolved_tier = result
                             .get("tier")
@@ -3255,6 +3261,7 @@ fn serve_buddy_session_inner(
                                 requested_tier: tier,
                                 resolved_tier,
                                 lease_id: lease_id.to_owned(),
+                                generation,
                             })?
                         };
                         flush_effects(
@@ -3279,10 +3286,11 @@ fn serve_buddy_session_inner(
                     let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                     let _ = guard.handle_hw_reply(HwReply::AssetUploadFailed { digest })?;
                 }
-                Some(PendingOutboundReq::HwLeaseAcquire { tier }) => {
+                Some(PendingOutboundReq::HwLeaseAcquire { tier, generation }) => {
                     let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                     let _ = guard.handle_hw_reply(HwReply::LeaseAcquireFailed {
                         requested_tier: tier,
+                        generation,
                     })?;
                 }
                 Some(PendingOutboundReq::HwDraw { lease_id }) => {
@@ -3433,9 +3441,12 @@ fn flush_effects<W: io::Write>(
         let req_id = *next_req_id;
         *next_req_id = next_req_id.saturating_add(2);
         let kind = match hw_call {
-            HwIntent::LeaseAcquire { tier, .. } => {
-                PendingOutboundReq::HwLeaseAcquire { tier: *tier }
-            }
+            HwIntent::LeaseAcquire {
+                tier, generation, ..
+            } => PendingOutboundReq::HwLeaseAcquire {
+                tier: *tier,
+                generation: *generation,
+            },
             HwIntent::AssetUpload { digest, .. } => PendingOutboundReq::HwAssetUpload {
                 digest: digest.clone(),
             },
@@ -3821,10 +3832,14 @@ mod tests {
             Duration::from_millis(100),
             "hardware poll must follow next_deadline_ms, not the old 100 ms floor"
         );
+        let generation = svc
+            .hw_lease_acquire_generation()
+            .ok_or("in-flight lease acquire must expose a generation")?;
         let _ = svc.handle_hw_reply(HwReply::LeaseAcquired {
             requested_tier: 1,
             resolved_tier: 1,
             lease_id: "lease_t1_idle_poll".to_owned(),
+            generation,
         })?;
         let after_lease = svc
             .idle_poll_timeout()

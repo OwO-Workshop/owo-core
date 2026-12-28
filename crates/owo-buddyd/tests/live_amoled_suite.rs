@@ -152,10 +152,12 @@ fn confirm_hw_lease(
     tier: u8,
     lease_id: &str,
 ) -> Result<BuddyEffects, owo_buddyd::BuddyError> {
+    let generation = svc.hw_lease_acquire_generation().unwrap_or(0);
     svc.handle_hw_reply(HwReply::LeaseAcquired {
         requested_tier: tier,
         resolved_tier: tier,
         lease_id: lease_id.to_owned(),
+        generation,
     })
 }
 
@@ -418,8 +420,10 @@ fn tier1_immediate_draw_on_lease_acquire_resok_and_terminal_connected_wake() -> 
     );
 
     // Fail the in-flight acquire, wait out backoff, then tick() re-acquires Tier 1 cleanly!
+    let generation = svc2.hw_lease_acquire_generation().unwrap_or(0);
     let _ = svc2.handle_hw_reply(HwReply::LeaseAcquireFailed {
         requested_tier: HW_TIER_AMBIENT,
+        generation,
     })?;
     clock2.advance(500);
     let reacquire_tick = svc2.tick()?;

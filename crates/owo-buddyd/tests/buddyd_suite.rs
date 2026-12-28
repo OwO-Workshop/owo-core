@@ -99,10 +99,12 @@ fn confirm_hw_lease(
     tier: u8,
     lease_id: &str,
 ) -> Result<owo_buddyd::BuddyEffects, BuddyError> {
+    let generation = svc.hw_lease_acquire_generation().unwrap_or(0);
     svc.handle_hw_reply(HwReply::LeaseAcquired {
         requested_tier: tier,
         resolved_tier: tier,
         lease_id: lease_id.to_owned(),
+        generation,
     })
 }
 
