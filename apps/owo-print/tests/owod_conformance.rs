@@ -4,7 +4,7 @@
 //! malformed-input regression suite:
 //! - Boots a hermetically isolated real `owod` (`--data-dir`, `OWO_LAUNCHCTL=forbid`,
 //!   `OWO_APP_BUNDLE_DIRS=""`) in a temporary `OWO_HOME` (`0700` layout).
-//! - Connects real `owo-printd` (both the compiled binary and in-process `connect_and_run_*`).
+//! - Connects real `owo-printd` (both the compiled binary and in-process `connect_and_run`).
 //! - Verifies Control Parity across all 13 `print.*` tools:
 //!   1. `owo` CLI commands (`--discover`, `--state`, `owo print <action>`) and `owo-printd --doctor`,
 //!   2. MCP tool registration (`owo mcp --list-tools` + stdio JSON-RPC) & `read_only`/`write`/`physical` risk tiers,
@@ -38,8 +38,7 @@ use owo_printd::core::domain::{
 };
 use owo_printd::core::error::PrintError;
 use owo_printd::daemon::{
-    CameraStreamProvider, ReconnectConfig, connect_and_run_with_shutdown_and_camera,
-    read_json_frame, write_json_frame,
+    DaemonConnectOptions, ReconnectConfig, connect_and_run, read_json_frame, write_json_frame,
 };
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::{
@@ -166,14 +165,12 @@ fn resolve_owod_and_owo_bins() -> TestResult<Option<OwoBinaries>> {
 
     match (env_owod, env_owo) {
         (Some(owod), Some(owo)) => Ok(Some(OwoBinaries { owod, owo })),
-        (Some(owod), None) => Ok(find_companion_binary(&owod, "owo").map(|owo| OwoBinaries {
-            owod,
-            owo,
-        })),
-        (None, Some(owo)) => Ok(find_companion_binary(&owo, "owod").map(|owod| OwoBinaries {
-            owod,
-            owo,
-        })),
+        (Some(owod), None) => {
+            Ok(find_companion_binary(&owod, "owo").map(|owo| OwoBinaries { owod, owo }))
+        }
+        (None, Some(owo)) => {
+            Ok(find_companion_binary(&owo, "owod").map(|owod| OwoBinaries { owod, owo }))
+        }
         (None, None) => {
             // Prefer matched pairs from the same build/release directory so peer auth modes align.
             for dir in candidate_bin_dirs() {
@@ -430,7 +427,10 @@ async fn run_command_with_timeout(
                 let _ = child.wait();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("command '{label_owned}' timed out after {}s", limit.as_secs()),
+                    format!(
+                        "command '{label_owned}' timed out after {}s",
+                        limit.as_secs()
+                    ),
                 ));
             }
             thread::sleep(Duration::from_millis(10));
@@ -562,9 +562,10 @@ async fn wait_for_print_service_online(
     while Instant::now() < deadline {
         match run_owo_cli_json(bins, owo_home, &["--discover", PRINT_SERVICE_ID]).await {
             Ok(val) => {
-                let has_print = val["services"]
-                    .as_array()
-                    .is_some_and(|arr| arr.iter().any(|s| s["service_id"] == json!(PRINT_SERVICE_ID)));
+                let has_print = val["services"].as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|s| s["service_id"] == json!(PRINT_SERVICE_ID))
+                });
                 if has_print {
                     return Ok(val);
                 }
@@ -590,9 +591,12 @@ where
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut last_seen = Value::Null;
     while Instant::now() < deadline {
-        if let Ok(state_resp) =
-            run_owo_cli_json(bins, owo_home, &["--state", PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY])
-                .await
+        if let Ok(state_resp) = run_owo_cli_json(
+            bins,
+            owo_home,
+            &["--state", PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY],
+        )
+        .await
         {
             if let Some(entry) = state_resp["entries"].as_array().and_then(|arr| arr.first())
                 && predicate(entry)
@@ -820,8 +824,9 @@ async fn recv_one_fd_async(stream: &UnixStream, buf: &mut [u8]) -> TestResult<(u
     loop {
         stream.readable().await?;
         let mut ctl_err: Option<owo_ctl::error::CtlError> = None;
-        let res = stream.try_io(Interest::READABLE, || {
-            match owo_ctl::stream::recv_stream_fd(
+        let res = stream.try_io(
+            Interest::READABLE,
+            || match owo_ctl::stream::recv_stream_fd(
                 stream.as_raw_fd(),
                 buf,
                 owo_ctl::stream::StreamFdKind::Shm,
@@ -834,8 +839,8 @@ async fn recv_one_fd_async(stream: &UnixStream, buf: &mut [u8]) -> TestResult<(u
                     ctl_err = Some(err);
                     Err(io::Error::other("owo-ctl recv_stream_fd failed"))
                 }
-            }
-        });
+            },
+        );
         match res {
             Ok(pair) => return Ok(pair),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
@@ -1021,6 +1026,17 @@ impl OwodRawClient {
     }
 }
 
+/// Live camera `seq`/`timestamp_ms` advance between sequential CLI and MCP reads.
+fn stable_camera_frame_view(payload: &Value) -> Value {
+    json!({
+        "available": payload.get("available").cloned().unwrap_or(Value::Null),
+        "printer_id": payload.get("printer_id").cloned().unwrap_or(Value::Null),
+        "width": payload.get("width").cloned().unwrap_or(Value::Null),
+        "height": payload.get("height").cloned().unwrap_or(Value::Null),
+        "format": payload.get("format").cloned().unwrap_or(Value::Null),
+    })
+}
+
 /// Pure Tier 5 parity comparator (`PROG-104`) verified with both positive and negative assertions.
 fn assert_control_parity(
     label: &str,
@@ -1046,20 +1062,24 @@ fn assert_control_parity(
 fn spawn_in_process_daemon(
     sock: &Path,
     svc: Arc<PrintService>,
-    camera: Option<Arc<dyn CameraStreamProvider>>,
-) -> (watch::Sender<bool>, JoinHandle<Result<(), owo_printd::daemon::DaemonError>>) {
+) -> (
+    watch::Sender<bool>,
+    JoinHandle<Result<(), owo_printd::daemon::DaemonError>>,
+) {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sock_path = sock.to_path_buf();
     let handle = tokio::spawn(async move {
-        connect_and_run_with_shutdown_and_camera(
+        connect_and_run(
             &sock_path,
             svc,
-            camera,
-            ReconnectConfig {
-                initial_backoff: Duration::from_millis(25),
-                max_backoff: Duration::from_millis(100),
+            DaemonConnectOptions {
+                reconnect: ReconnectConfig {
+                    initial_backoff: Duration::from_millis(25),
+                    max_backoff: Duration::from_millis(100),
+                },
+                shutdown: Some(shutdown_rx),
+                ..DaemonConnectOptions::default()
             },
-            shutdown_rx,
         )
         .await
     });
@@ -1259,28 +1279,59 @@ fn sample_telemetry() -> PrinterTelemetry {
     }
 }
 
-struct SyntheticRgbaCameraProvider {
+struct SyntheticRgbaCameraBackend {
     width: u32,
     height: u32,
     stream_dropped: Arc<AtomicBool>,
+    telem_tx: watch::Sender<Option<PrinterTelemetry>>,
 }
 
-impl SyntheticRgbaCameraProvider {
+impl SyntheticRgbaCameraBackend {
     fn new(width: u32, height: u32) -> Self {
+        let (telem_tx, _) = watch::channel(None);
         Self {
             width,
             height,
             stream_dropped: Arc::new(AtomicBool::new(false)),
+            telem_tx,
         }
     }
 }
 
 #[async_trait]
-impl CameraStreamProvider for SyntheticRgbaCameraProvider {
-    async fn start_camera_stream(
+impl PrinterBackend for SyntheticRgbaCameraBackend {
+    async fn connect(&self) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
+        self.telem_tx.subscribe()
+    }
+
+    async fn send_command(&self, _cmd: PrinterCommand) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    async fn upload_3mf(
         &self,
-        _printer_id: Option<&str>,
-    ) -> Result<CameraFrameStream, PrintError> {
+        _file: File,
+        target: UploadTarget,
+        _plate_index: u32,
+        _on_progress: ProgressCallback,
+    ) -> Result<UploadedProjectFile, PrintError> {
+        Ok(UploadedProjectFile {
+            remote_path: format!("/{}", target.remote_filename),
+            project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+            bytes_written: 0,
+            sha256_hex: "0".repeat(64),
+        })
+    }
+
+    async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
         let (tx, rx) = mpsc::channel(4);
         let width = self.width;
         let height = self.height;
@@ -1348,7 +1399,10 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     let discovered = wait_for_print_service_online(&bins, &owo_home).await?;
     let svc = discovered["services"]
         .as_array()
-        .and_then(|arr| arr.iter().find(|s| s["service_id"] == json!(PRINT_SERVICE_ID)))
+        .and_then(|arr| {
+            arr.iter()
+                .find(|s| s["service_id"] == json!(PRINT_SERVICE_ID))
+        })
         .ok_or("discover response missing print service")?;
     let actions = svc["actions"]
         .as_array()
@@ -1359,7 +1413,10 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     //    requires_approval, and SurfaceSpec { surface: "print", path: "view" }.
     let mut raw_client = OwodRawClient::connect(owo_home.sock(), "conformance-inspect").await?;
     let wire_disc = raw_client
-        .request("service.discover", json!({ "service_id": PRINT_SERVICE_ID }))
+        .request(
+            "service.discover",
+            json!({ "service_id": PRINT_SERVICE_ID }),
+        )
         .await?;
     assert_eq!(wire_disc["ok"], json!(true));
     let products = wire_disc["result"]["products"]
@@ -1375,11 +1432,16 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
         .as_array()
         .ok_or("missing abilities.commands")?;
     assert_eq!(wire_cmds.len(), PRINT_TOOL_NAMES.len());
-    let wire_names: Vec<&str> = wire_cmds.iter().filter_map(|c| c["name"].as_str()).collect();
+    let wire_names: Vec<&str> = wire_cmds
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
     assert_eq!(wire_names, PRINT_TOOL_NAMES);
     for cmd in wire_cmds {
         let name = cmd["name"].as_str().ok_or("command missing name")?;
-        let risk = cmd["risk_tier"].as_str().ok_or("command missing risk_tier")?;
+        let risk = cmd["risk_tier"]
+            .as_str()
+            .ok_or("command missing risk_tier")?;
         let approval = cmd["requires_approval"]
             .as_bool()
             .ok_or_else(|| format!("command '{name}' missing boolean requires_approval"))?;
@@ -1400,7 +1462,10 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
             // `src/service.rs` enforces hardware `TempCaps` in-process and marks `set_temperatures`
             // `physical` with `requires_approval: false`.
             assert_eq!(risk, "physical", "{name} must be physical");
-            assert!(!approval, "{name} must match service manifest requires_approval=false");
+            assert!(
+                !approval,
+                "{name} must match service manifest requires_approval=false"
+            );
         } else {
             assert_eq!(risk, "write", "{name} must be write");
             assert!(!approval, "{name} must not require approval");
@@ -1414,8 +1479,12 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     assert_eq!(surfaces[0]["path"], json!("view"));
 
     // 3. Real `owo` CLI commands against real `owod` + real `owo-printd`.
-    let cli_models =
-        run_owo_cli_json(&bins, &owo_home, &["print", "list_models", "--query", "benchy"]).await?;
+    let cli_models = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "list_models", "--query", "benchy"],
+    )
+    .await?;
     assert_eq!(cli_models["models"][0]["name"], json!("3DBenchy.stl"));
 
     let cli_printers = run_owo_cli_json(&bins, &owo_home, &["print", "list_printers"]).await?;
@@ -1638,7 +1707,7 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     svc.set_slicer(Arc::new(MockSlicer));
     let svc = Arc::new(svc);
 
-    let (shutdown_tx, daemon_task) = spawn_in_process_daemon(owo_home.sock(), Arc::clone(&svc), None);
+    let (shutdown_tx, daemon_task) = spawn_in_process_daemon(owo_home.sock(), Arc::clone(&svc));
 
     let _ = wait_for_print_service_online(&bins, &owo_home).await?;
     let mut mcp = McpStdioSession::spawn(&bins, &owo_home)?;
@@ -1670,8 +1739,10 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     assert_eq!(cli_status["state"], json!("idle"));
 
     let cli_cam = run_owo_cli_json(&bins, &owo_home, &["print", "get_camera_frame"]).await?;
-    let mcp_cam =
-        extract_mcp_tool_payload(&mcp.call_tool("owo_print_get_camera_frame", json!({})).await?)?;
+    let mcp_cam = extract_mcp_tool_payload(
+        &mcp.call_tool("owo_print_get_camera_frame", json!({}))
+            .await?,
+    )?;
     assert_control_parity(
         "print.get_camera_frame",
         &cli_cam,
@@ -1938,8 +2009,12 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     // 6. Control mutation parity (`set_temperatures`, `set_speed`, `control_aux`):
     //    assert exact +1 backend command per individual adapter call and identical PrinterCommand.
     let before = printer.recorded_commands().len();
-    let cli_temp =
-        run_owo_cli_json(&bins, &owo_home, &["print", "set_temperatures", "--bed_c", "60"]).await?;
+    let cli_temp = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "set_temperatures", "--bed_c", "60"],
+    )
+    .await?;
     assert_eq!(printer.recorded_commands().len(), before + 1);
     let mcp_temp = extract_mcp_tool_payload(
         &mcp.call_tool("owo_print_set_temperatures", json!({ "bed_c": 60 }))
@@ -1956,8 +2031,12 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     assert_eq!(cmds[before], cmds[before + 1]);
 
     let before = cmds.len();
-    let cli_speed =
-        run_owo_cli_json(&bins, &owo_home, &["print", "set_speed", "--speed", "sport"]).await?;
+    let cli_speed = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "set_speed", "--speed", "sport"],
+    )
+    .await?;
     assert_eq!(printer.recorded_commands().len(), before + 1);
     let mcp_speed = extract_mcp_tool_payload(
         &mcp.call_tool("owo_print_set_speed", json!({ "speed": "sport" }))
@@ -2040,8 +2119,12 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     );
     assert_eq!(cli_overtemp_err.trim(), mcp_overtemp_err.trim());
 
-    let cli_bad_speed =
-        run_owo_cli(&bins, &owo_home, &["print", "set_speed", "--speed", "warp9"]).await?;
+    let cli_bad_speed = run_owo_cli(
+        &bins,
+        &owo_home,
+        &["print", "set_speed", "--speed", "warp9"],
+    )
+    .await?;
     assert!(!cli_bad_speed.status.success());
     let cli_bad_speed_err = String::from_utf8_lossy(&cli_bad_speed.stderr);
     assert!(
@@ -2081,16 +2164,54 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
     let owod = spawn_real_owod(&bins, &owo_home).await?;
 
     let models = ModelLibrary::open(owo_home.root().join("products/print/models"))?;
-    let svc = Arc::new(PrintService::new(models));
-    let provider = Arc::new(SyntheticRgbaCameraProvider::new(64, 32));
+    let mut svc = PrintService::new(models);
+    let provider = Arc::new(SyntheticRgbaCameraBackend::new(64, 32));
+    let idle = Arc::new(MockPrinterBackend::new(sample_telemetry()));
+    svc.register_printer(PrinterEntry {
+        id: "h2c-a".to_owned(),
+        name: "H2C A".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&provider) as Arc<dyn PrinterBackend>,
+    });
+    svc.register_printer(PrinterEntry {
+        id: "h2c-b".to_owned(),
+        name: "H2C B".to_owned(),
+        model: "h2c".to_owned(),
+        backend: idle as Arc<dyn PrinterBackend>,
+    });
+    let svc = Arc::new(svc);
 
-    let (shutdown_tx, daemon_task) = spawn_in_process_daemon(
-        owo_home.sock(),
-        Arc::clone(&svc),
-        Some(provider.clone() as Arc<dyn CameraStreamProvider>),
-    );
+    let (shutdown_tx, daemon_task) = spawn_in_process_daemon(owo_home.sock(), Arc::clone(&svc));
 
     let _ = wait_for_print_service_online(&bins, &owo_home).await?;
+    let mut mcp = McpStdioSession::spawn(&bins, &owo_home)?;
+    let _ = mcp.initialize().await?;
+
+    let cli_before_a = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "get_camera_frame", "--printer-id", "h2c-a"],
+    )
+    .await?;
+    let mcp_before_a = extract_mcp_tool_payload(
+        &mcp.call_tool("owo_print_get_camera_frame", json!({"printer_id": "h2c-a"}))
+            .await?,
+    )?;
+    let cli_before_b = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "get_camera_frame", "--printer-id", "h2c-b"],
+    )
+    .await?;
+    assert_control_parity(
+        "print.get_camera_frame.before",
+        &cli_before_a,
+        &mcp_before_a,
+        0,
+        0,
+    )?;
+    assert_eq!(cli_before_a["available"], json!(false));
+    assert_eq!(cli_before_b["available"], json!(false));
 
     // 1. Open real `stream.open` (`transports: ["shm"]`, `fd_kind: "shm"`) through real `owod`.
     let mut raw_client = OwodRawClient::connect(owo_home.sock(), "conformance-viewer").await?;
@@ -2127,8 +2248,8 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
         }
         sleep(Duration::from_millis(5)).await;
     }
-    let frame = decoded_frame
-        .ok_or("viewer failed to decode OWOR RGBA8 frame from owod-brokered SHM")?;
+    let frame =
+        decoded_frame.ok_or("viewer failed to decode OWOR RGBA8 frame from owod-brokered SHM")?;
     assert_eq!(frame.width, 64);
     assert_eq!(frame.height, 32);
     assert_eq!(frame.rgba.len(), 64 * 32 * 4);
@@ -2136,6 +2257,51 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
     assert_eq!(frame.rgba[1], 0xAD);
     assert_eq!(frame.rgba[3], 0xFF);
     assert!(frame.timestamp_ms >= 20_001);
+
+    let cli_live_a = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "get_camera_frame", "--printer-id", "h2c-a"],
+    )
+    .await?;
+    let mcp_live_a = extract_mcp_tool_payload(
+        &mcp.call_tool("owo_print_get_camera_frame", json!({"printer_id": "h2c-a"}))
+            .await?,
+    )?;
+    let cli_live_b = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "get_camera_frame", "--printer-id", "h2c-b"],
+    )
+    .await?;
+    assert_control_parity(
+        "print.get_camera_frame.live",
+        &stable_camera_frame_view(&cli_live_a),
+        &stable_camera_frame_view(&mcp_live_a),
+        0,
+        0,
+    )?;
+    assert_eq!(cli_live_a["available"], json!(true));
+    assert_eq!(mcp_live_a["available"], json!(true));
+    assert_eq!(cli_live_a["width"], json!(64));
+    assert_eq!(cli_live_a["height"], json!(32));
+    assert_eq!(cli_live_a["format"], json!("owor_rgba8"));
+    assert_eq!(mcp_live_a["width"], json!(64));
+    assert_eq!(mcp_live_a["height"], json!(32));
+    assert_eq!(mcp_live_a["format"], json!("owor_rgba8"));
+    assert!(cli_live_a["timestamp_ms"].as_u64().is_some());
+    assert!(mcp_live_a["timestamp_ms"].as_u64().is_some());
+    let live_seq = cli_live_a["seq"].as_u64().ok_or("missing live CLI seq")?;
+    let mcp_seq = mcp_live_a["seq"].as_u64().ok_or("missing live MCP seq")?;
+    assert!(
+        live_seq >= 4 && live_seq % 2 == 0,
+        "expected even CLI seq >= 4, got {live_seq}"
+    );
+    assert!(
+        mcp_seq >= 4 && mcp_seq % 2 == 0,
+        "expected even MCP seq >= 4, got {mcp_seq}"
+    );
+    assert_eq!(cli_live_b["available"], json!(false));
 
     // 4. Send `stream.close` through real `owod` and verify the upstream camera stream drops cleanly.
     assert!(
@@ -2154,6 +2320,24 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
         provider.stream_dropped.load(Ordering::Acquire),
         "camera stream must stop cleanly after real owod stream.close"
     );
+    let cli_after_a = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "get_camera_frame", "--printer-id", "h2c-a"],
+    )
+    .await?;
+    let mcp_after_a = extract_mcp_tool_payload(
+        &mcp.call_tool("owo_print_get_camera_frame", json!({"printer_id": "h2c-a"}))
+            .await?,
+    )?;
+    assert_control_parity(
+        "print.get_camera_frame.after",
+        &cli_after_a,
+        &mcp_after_a,
+        0,
+        0,
+    )?;
+    assert_eq!(cli_after_a["available"], json!(false));
 
     // 5. Malformed `stream.open` targeting an offline/unknown service returns SCREAMING_SNAKE_CASE error.
     let bad_stream = raw_client
@@ -2174,6 +2358,7 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
     assert_screaming_snake_case(bad_code);
     assert_eq!(bad_code, "UNAVAILABLE");
 
+    mcp.close().await?;
     drop(viewer_shm);
     drop(raw_client);
     let _ = shutdown_tx.send(true);

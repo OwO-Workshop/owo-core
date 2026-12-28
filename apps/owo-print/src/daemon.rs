@@ -7,7 +7,6 @@
 //! `tokio::select!` loop with `owo_ctl::codec` framing, `StreamOpenNotify`, and `SCM_RIGHTS` SHM
 //! camera handoffs.
 
-use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -15,7 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use owo_ctl::error::{CtlError, ErrorObject};
 use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
 use owo_ctl::stream::{StreamFdKind, StreamTransport};
@@ -28,13 +26,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
-use crate::core::backend::CameraFrameStream;
 use crate::core::domain::PrinterTelemetry;
-use crate::core::error::PrintError;
 use crate::service::{
     PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, print_ability_manifest,
 };
-use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm};
+use crate::shm_camera::ShmCameraWriter;
 
 /// `owo-ctl` v2 protocol identifier.
 pub const OWO_CTL_PROTOCOL: &str = owo_ctl::PROTOCOL_NAME;
@@ -57,30 +53,21 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_FD_RECV_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum concurrent `stream.open` SHM camera feeds served per `owod` session.
-pub const MAX_CAMERA_SHM_STREAMS: usize = 16;
-
 /// Canonical `stream.open` purpose identifier for live printer camera SHM streams.
 pub const PRINT_CAMERA_STREAM_PURPOSE: &str = "print_camera";
 
-/// Async provider resolving an on-demand `CameraFrameStream` for inbound `owod` `stream.open`
-/// (`purpose: "print_camera"`) handoffs.
-#[async_trait]
-pub trait CameraStreamProvider: Send + Sync {
-    async fn start_camera_stream(
-        &self,
-        printer_id: Option<&str>,
-    ) -> Result<CameraFrameStream, PrintError>;
+/// Re-export of [`crate::service::MAX_CAMERA_SHM_STREAMS`] for existing daemon test imports.
+pub use crate::service::MAX_CAMERA_SHM_STREAMS;
 
-    /// Starts a camera stream with a direct SHM writer sink so RGBA8 hardware decoders can write
-    /// directly into shared memory without per-frame channel allocations.
-    async fn start_camera_stream_to_shm(
-        &self,
-        printer_id: Option<&str>,
-        _writer: Arc<ShmCameraWriter>,
-    ) -> Result<CameraFrameStream, PrintError> {
-        self.start_camera_stream(printer_id).await
-    }
+/// Optional reconnect, peer-auth, and shutdown controls for [`connect_and_run`].
+#[derive(Default)]
+pub struct DaemonConnectOptions {
+    /// Exponential-backoff reconnect configuration.
+    pub reconnect: ReconnectConfig,
+    /// Explicit peer-auth policy; `None` uses the build default.
+    pub peer_auth: Option<PeerAuthPolicy>,
+    /// Optional shutdown watch; `None` installs the process `SIGTERM`/`SIGINT` watcher.
+    pub shutdown: Option<watch::Receiver<bool>>,
 }
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -415,64 +402,10 @@ fn parse_print_camera_target(notify: &StreamOpenNotify) -> Option<Option<String>
     Some(explicit)
 }
 
-struct ActiveCameraStream {
-    cancel_tx: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl ActiveCameraStream {
-    fn stop(self) {
-        let _ = self.cancel_tx.send(true);
-        self.task.abort();
-    }
-}
-
-#[derive(Default)]
-struct ActiveCameraStreams {
-    streams: HashMap<u32, ActiveCameraStream>,
-}
-
-impl ActiveCameraStreams {
-    fn prune_finished(&mut self) {
-        self.streams.retain(|_, active| !active.task.is_finished());
-    }
-
-    fn attach(&mut self, stream_id: u32, stream: ActiveCameraStream) {
-        self.prune_finished();
-        if let Some(prev) = self.streams.insert(stream_id, stream) {
-            prev.stop();
-        }
-    }
-
-    fn cancel(&mut self, stream_id: u32) {
-        if let Some(active) = self.streams.remove(&stream_id) {
-            active.stop();
-        }
-    }
-
-    fn cancel_all(&mut self) {
-        for (_, active) in self.streams.drain() {
-            active.stop();
-        }
-    }
-
-    fn can_accept(&mut self, stream_id: u32) -> bool {
-        self.prune_finished();
-        self.streams.contains_key(&stream_id) || self.streams.len() < MAX_CAMERA_SHM_STREAMS
-    }
-}
-
-impl Drop for ActiveCameraStreams {
-    fn drop(&mut self) {
-        self.cancel_all();
-    }
-}
-
 async fn handle_inbound_stream_open(
     stream: &UnixStream,
     params: Map<String, Value>,
-    camera_provider: Option<&Arc<dyn CameraStreamProvider>>,
-    active_streams: &mut ActiveCameraStreams,
+    service: &Arc<PrintService>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), DaemonError> {
     let notify = decode_stream_open_notify(params)?;
@@ -484,13 +417,10 @@ async fn handle_inbound_stream_open(
     // Determine whether this stream can be served; if not, drain its trailing `SCM_RIGHTS` FD
     // via `owo_ctl::stream::drain_stream_fd` so subsequent JSON frame boundaries stay intact.
     let target = if expected_kind == StreamFdKind::Shm {
-        match (
-            parse_print_camera_target(&notify),
-            camera_provider.map(Arc::clone),
-        ) {
-            (Some(printer_id), Some(provider)) => {
-                if active_streams.can_accept(stream_id) {
-                    Some((printer_id, provider))
+        match parse_print_camera_target(&notify) {
+            Some(printer_id) if service.has_printers() => {
+                if service.can_accept_camera_stream(stream_id) {
+                    Some(printer_id)
                 } else {
                     eprintln!(
                         "owo-printd: rejecting stream.open stream_id={stream_id} (max {MAX_CAMERA_SHM_STREAMS} concurrent SHM camera streams reached)"
@@ -504,7 +434,7 @@ async fn handle_inbound_stream_open(
         None
     };
 
-    let Some((printer_id, provider)) = target else {
+    let Some(printer_id) = target else {
         let drain_res = tokio::select! {
             biased;
             () = wait_shutdown(shutdown) => return Ok(()),
@@ -564,31 +494,23 @@ async fn handle_inbound_stream_open(
         }
     };
 
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    let task = tokio::spawn(async move {
-        let start_res = tokio::select! {
-            biased;
-            res = cancel_rx.wait_for(|&v| v) => {
-                let _ = res;
-                return;
-            }
-            res = provider.start_camera_stream_to_shm(printer_id.as_deref(), Arc::clone(&writer)) => res,
-        };
-        let frames = match start_res {
-            Ok(frames) => frames,
-            Err(err) => {
-                eprintln!(
-                    "owo-printd: failed starting camera stream for stream_id={stream_id}: {err}"
-                );
-                return;
-            }
-        };
-        if let Err(err) = pump_camera_stream_to_shm(frames, writer, cancel_rx).await {
-            eprintln!("owo-printd: camera SHM pump ended for stream_id={stream_id}: {err}");
+    let resolved = match service.resolve_camera_printer_id(printer_id.as_deref()) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("owo-printd: failed starting camera stream for stream_id={stream_id}: {err}");
+            return Ok(());
+        }
+    };
+    if let Err(err) = service.reserve_camera_shm_stream(stream_id, resolved, writer) {
+        eprintln!("owo-printd: failed reserving camera stream for stream_id={stream_id}: {err}");
+        return Ok(());
+    }
+    let service = Arc::clone(service);
+    tokio::spawn(async move {
+        if let Err(err) = service.start_reserved_camera_shm_stream(stream_id).await {
+            eprintln!("owo-printd: failed starting camera stream for stream_id={stream_id}: {err}");
         }
     });
-
-    active_streams.attach(stream_id, ActiveCameraStream { cancel_tx, task });
     Ok(())
 }
 
@@ -743,7 +665,13 @@ async fn perform_handshake(
     stream: &mut UnixStream,
     service: &Arc<PrintService>,
     peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
-) -> Result<(Option<watch::Receiver<Option<PrinterTelemetry>>>, Map<String, Value>), DaemonError> {
+) -> Result<
+    (
+        Option<watch::Receiver<Option<PrinterTelemetry>>>,
+        Map<String, Value>,
+    ),
+    DaemonError,
+> {
     let pid = std::process::id();
     let version = env!("CARGO_PKG_VERSION");
     let instance_id = generate_instance_id(pid);
@@ -787,7 +715,6 @@ async fn perform_handshake(
 async fn run_daemon_session_inner(
     mut stream: UnixStream,
     service: &Arc<PrintService>,
-    camera_provider: Option<&Arc<dyn CameraStreamProvider>>,
     peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
     shutdown: &mut watch::Receiver<bool>,
     handshaken: &mut bool,
@@ -797,7 +724,6 @@ async fn run_daemon_session_inner(
     }
 
     let mut frame_reader = FrameReader::new();
-    let mut active_streams = ActiveCameraStreams::default();
 
     let (mut telem_rx, mut last_published) = tokio::select! {
         biased;
@@ -814,12 +740,27 @@ async fn run_daemon_session_inner(
     };
     *handshaken = true;
 
+    // PrintService outlives a single owod session, so every loop exit must stop SHM cameras.
+    /// Stops every `PrintService` camera stream when this session function returns.
+    struct CloseCameraStreamsOnSessionEnd<'a> {
+        /// Service whose SHM camera registry must be cleared on session end.
+        service: &'a PrintService,
+    }
+    impl Drop for CloseCameraStreamsOnSessionEnd<'_> {
+        fn drop(&mut self) {
+            self.service.close_all_camera_streams();
+        }
+    }
+    let _close_cameras = CloseCameraStreamsOnSessionEnd {
+        service: service.as_ref(),
+    };
+
     // Reactive state.publish + service.call + stream.open/close dispatch loop
     loop {
         tokio::select! {
             biased;
             () = wait_shutdown(shutdown) => {
-                active_streams.cancel_all();
+                service.close_all_camera_streams();
                 let _ = stream.shutdown().await;
                 return Ok(SessionOutcome::Shutdown);
             }
@@ -843,7 +784,7 @@ async fn run_daemon_session_inner(
             }
             frame_res = frame_reader.next_frame(&mut stream) => {
                 let Some(frame) = frame_res? else {
-                    active_streams.cancel_all();
+                    service.close_all_camera_streams();
                     return Ok(SessionOutcome::Disconnected);
                 };
                 let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
@@ -865,14 +806,8 @@ async fn run_daemon_session_inner(
                             .unwrap_or_default();
                         match method {
                             "stream.open" => {
-                                handle_inbound_stream_open(
-                                    &stream,
-                                    params,
-                                    camera_provider,
-                                    &mut active_streams,
-                                    shutdown,
-                                )
-                                .await?;
+                                handle_inbound_stream_open(&stream, params, service, shutdown)
+                                    .await?;
                             }
                             "stream.close" => {
                                 if let Some(stream_id) = params
@@ -880,15 +815,15 @@ async fn run_daemon_session_inner(
                                     .and_then(Value::as_u64)
                                     .and_then(|v| u32::try_from(v).ok())
                                 {
-                                    active_streams.cancel(stream_id);
+                                    service.close_camera_stream(stream_id);
                                 }
                             }
                             "hub.draining" => {
-                                active_streams.cancel_all();
+                                service.close_all_camera_streams();
                                 return Ok(SessionOutcome::Disconnected);
                             }
                             "lifecycle.quit" => {
-                                active_streams.cancel_all();
+                                service.close_all_camera_streams();
                                 let _ = stream.shutdown().await;
                                 return Ok(SessionOutcome::Shutdown);
                             }
@@ -976,27 +911,10 @@ pub async fn run_daemon_session(
     stream: UnixStream,
     service: Arc<PrintService>,
 ) -> Result<(), DaemonError> {
-    run_daemon_session_with_camera(stream, service, None).await
-}
-
-/// Runs a single `owod` v2 session with an optional on-demand `CameraStreamProvider` for
-/// inbound `stream.open` (`purpose: "print_camera"`, `fd_kind: "shm"`) handoffs.
-pub async fn run_daemon_session_with_camera(
-    stream: UnixStream,
-    service: Arc<PrintService>,
-    camera_provider: Option<Arc<dyn CameraStreamProvider>>,
-) -> Result<(), DaemonError> {
     let (_tx, mut shutdown_rx) = watch::channel(false);
     let mut handshaken = false;
-    let _ = run_daemon_session_inner(
-        stream,
-        &service,
-        camera_provider.as_ref(),
-        None,
-        &mut shutdown_rx,
-        &mut handshaken,
-    )
-    .await?;
+    let _ =
+        run_daemon_session_inner(stream, &service, None, &mut shutdown_rx, &mut handshaken).await?;
     Ok(())
 }
 
@@ -1038,45 +956,12 @@ pub(crate) async fn connect_verified_async(
     Ok((stream, peer))
 }
 
-/// Connects outbound-only to `socket_path` with verified `owo-ctl` transport + peer auth and
-/// exponential-backoff reconnection until `shutdown` fires or a security violation halts it.
-pub async fn connect_and_run_with_shutdown(
-    socket_path: &Path,
-    service: Arc<PrintService>,
-    config: ReconnectConfig,
-    shutdown: watch::Receiver<bool>,
-) -> Result<(), DaemonError> {
-    connect_and_run_with_shutdown_and_camera(socket_path, service, None, config, shutdown).await
-}
-
-/// Connects outbound-only to `socket_path` with verified `owo-ctl` transport + build peer auth,
-/// exponential-backoff reconnection, and an optional `CameraStreamProvider` for `stream.open` SHM.
-pub async fn connect_and_run_with_shutdown_and_camera(
-    socket_path: &Path,
-    service: Arc<PrintService>,
-    camera_provider: Option<Arc<dyn CameraStreamProvider>>,
-    config: ReconnectConfig,
-    shutdown: watch::Receiver<bool>,
-) -> Result<(), DaemonError> {
-    let policy = default_peer_auth_policy_async().await?;
-    connect_and_run_with_shutdown_camera_and_policy(
-        socket_path,
-        service,
-        camera_provider,
-        config,
-        policy,
-        shutdown,
-    )
-    .await
-}
-
 /// Connects outbound-only to `socket_path` using an explicit [`PeerAuthPolicy`], halting
 /// immediately (`DaemonError::SecurityHalted`, zero retry) on any host-security violation
 /// and exiting cleanly on duplicate registration `CONFLICT`.
-pub async fn connect_and_run_with_shutdown_camera_and_policy(
+async fn connect_and_run_inner(
     socket_path: &Path,
     service: Arc<PrintService>,
-    camera_provider: Option<Arc<dyn CameraStreamProvider>>,
     config: ReconnectConfig,
     policy: PeerAuthPolicy,
     mut shutdown: watch::Receiver<bool>,
@@ -1120,7 +1005,6 @@ pub async fn connect_and_run_with_shutdown_camera_and_policy(
         match run_daemon_session_inner(
             stream,
             &service,
-            camera_provider.as_ref(),
             Some((&peer, &policy)),
             &mut shutdown,
             &mut handshaken,
@@ -1258,30 +1142,24 @@ fn install_shutdown_signal_watcher() -> io::Result<(ShutdownSignalGuard, watch::
 }
 
 /// Connects outbound-only to `socket_path` over `AF_UNIX`, reconnects with exponential backoff,
-/// and exits cleanly on `SIGTERM` or `SIGINT`.
+/// and exits cleanly on `SIGTERM`/`SIGINT` unless `options.shutdown` is supplied.
 pub async fn connect_and_run(
     socket_path: &Path,
     service: Arc<PrintService>,
+    options: DaemonConnectOptions,
 ) -> Result<(), DaemonError> {
-    connect_and_run_with_camera(socket_path, service, None).await
-}
-
-/// Connects outbound-only to `socket_path` over `AF_UNIX` with an optional on-demand
-/// `CameraStreamProvider` for `owod` `stream.open` SHM camera streaming.
-pub async fn connect_and_run_with_camera(
-    socket_path: &Path,
-    service: Arc<PrintService>,
-    camera_provider: Option<Arc<dyn CameraStreamProvider>>,
-) -> Result<(), DaemonError> {
-    let (_guard, shutdown_rx) = install_shutdown_signal_watcher()?;
-    connect_and_run_with_shutdown_and_camera(
-        socket_path,
-        service,
-        camera_provider,
-        ReconnectConfig::default(),
-        shutdown_rx,
-    )
-    .await
+    let (_guard, shutdown_rx) = match options.shutdown {
+        Some(rx) => (None, rx),
+        None => {
+            let (guard, rx) = install_shutdown_signal_watcher()?;
+            (Some(guard), rx)
+        }
+    };
+    let policy = match options.peer_auth {
+        Some(policy) => policy,
+        None => default_peer_auth_policy_async().await?,
+    };
+    connect_and_run_inner(socket_path, service, options.reconnect, policy, shutdown_rx).await
 }
 
 #[cfg(test)]
@@ -1321,7 +1199,10 @@ mod tests {
             params["capabilities"],
             json!(["commands", "events.emit", "state.publish"])
         );
-        assert_eq!(params["abilities"]["surfaces"][0]["surface"], json!("print"));
+        assert_eq!(
+            params["abilities"]["surfaces"][0]["surface"],
+            json!("print")
+        );
         assert_eq!(params["abilities"]["surfaces"][0]["path"], json!("view"));
     }
 
@@ -1350,7 +1231,8 @@ mod tests {
         assert!(resolve_socket_path(Some(Path::new("/var/run/../tmp/owod.sock"))).is_err());
         assert!(resolve_socket_path(Some(Path::new(""))).is_err());
         // With no env/home/darwin_tmp, owo-ctl transport resolver fails closed (no /tmp fallback).
-        let missing = owo_ctl::transport::resolve_socket_path_with_home(None, None, None, None, None);
+        let missing =
+            owo_ctl::transport::resolve_socket_path_with_home(None, None, None, None, None);
         assert!(missing.is_err());
     }
 
@@ -1433,8 +1315,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_and_run_with_shutdown_exits_cleanly_during_backoff()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn connect_and_run_exits_cleanly_during_backoff() -> Result<(), Box<dyn std::error::Error>>
+    {
         let dir = std::env::temp_dir().join(format!("owo-printd-backoff-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
@@ -1450,7 +1332,18 @@ mod tests {
         };
         let handle = tokio::spawn({
             let sock = missing_sock.clone();
-            async move { connect_and_run_with_shutdown(&sock, svc, cfg, rx).await }
+            async move {
+                connect_and_run(
+                    &sock,
+                    svc,
+                    DaemonConnectOptions {
+                        reconnect: cfg,
+                        shutdown: Some(rx),
+                        ..DaemonConnectOptions::default()
+                    },
+                )
+                .await
+            }
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;

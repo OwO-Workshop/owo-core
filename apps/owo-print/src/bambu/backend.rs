@@ -16,11 +16,11 @@ use crate::bambu::camera::{
 use crate::bambu::ftps::{BambuFtpsConfig, BambuFtpsUploader};
 use crate::bambu::mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};
 use crate::core::{
-    AccessCode, CameraFrameStream, CameraProtocol, CredentialStore, LanGuard, PrintError,
-    PrinterBackend, PrinterBackendKind, PrinterCommand, PrinterProfile, PrinterTelemetry,
-    ProgressCallback, UploadTarget, UploadedProjectFile,
+    AccessCode, CameraFrameStream, CameraProtocol, CameraShmSession, CredentialStore, LanGuard,
+    PrintError, PrinterBackend, PrinterBackendKind, PrinterCommand, PrinterProfile,
+    PrinterTelemetry, ProgressCallback, UploadTarget, UploadedProjectFile,
 };
-use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm_from_seq};
+use crate::shm_camera::ShmCameraWriter;
 
 #[derive(Debug)]
 pub struct BambuLanBackend {
@@ -114,34 +114,22 @@ impl BambuLanBackend {
         )
     }
 
-    /// Starts a live camera stream configured to sink decoded RGBA8 frames directly into `writer`
-    /// without per-frame channel buffer allocations.
-    pub async fn start_camera_stream_to_shm(
-        &self,
-        writer: Arc<ShmCameraWriter>,
-    ) -> Result<CameraFrameStream, PrintError> {
-        self.camera.start_stream_to_shm(writer).await
-    }
-
-    /// Starts an on-demand live camera stream and spawns a background pump writing `OWOR` RGBA8
-    /// frames into `writer` until `cancel` fires or the camera stream ends.
-    pub async fn spawn_shm_camera_pump(
-        &self,
-        writer: Arc<ShmCameraWriter>,
-        cancel: watch::Receiver<bool>,
-    ) -> Result<tokio::task::JoinHandle<Result<u64, PrintError>>, PrintError> {
-        let start_seq = writer.seq();
-        let stream = self.start_camera_stream_to_shm(Arc::clone(&writer)).await?;
-        Ok(tokio::spawn(pump_camera_stream_to_shm_from_seq(
-            stream, writer, cancel, start_seq,
-        )))
-    }
-
     /// Returns a watch receiver for asynchronous MQTT session errors, including failed
     /// `CommandAck` replies, ACS Developer Mode rejections, and TLS pin mismatches.
     #[must_use]
     pub fn error_receiver(&self) -> watch::Receiver<Option<MqttSessionError>> {
         self.mqtt.error_receiver()
+    }
+
+    /// RTSPS VideoToolbox RGBA decode writes frames into SHM itself. Legacy `:6000`
+    /// JPEG and non-RGBA RTSPS modes still deliver frames on the channel.
+    #[must_use]
+    fn camera_writes_direct_shm(&self) -> bool {
+        self.camera.resolved_protocol() == ResolvedCameraProtocol::Rtsps322
+            && matches!(
+                self.camera.config().decoder_mode,
+                RtspsDecoderMode::AutoVideoToolboxRgba { .. }
+            )
     }
 }
 
@@ -177,6 +165,19 @@ impl PrinterBackend for BambuLanBackend {
 
     async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
         self.camera.start_stream().await
+    }
+
+    async fn start_camera_shm_stream(
+        &self,
+        writer: Arc<ShmCameraWriter>,
+    ) -> Result<CameraShmSession, PrintError> {
+        if self.camera_writes_direct_shm() {
+            let frames = self.camera.start_stream_to_shm(writer).await?;
+            Ok(CameraShmSession::hold_direct_shm_stream(frames))
+        } else {
+            let frames = self.start_camera_stream().await?;
+            Ok(CameraShmSession::pump_channel_frames(frames, writer))
+        }
     }
 
     async fn list_files(&self) -> Result<Vec<String>, PrintError> {
@@ -258,6 +259,9 @@ mod tests {
             legacy_low_cap.camera.config().decoder_mode,
             RtspsDecoderMode::AutoVideoToolbox
         );
+        assert!(default_ports.camera_writes_direct_shm());
+        assert!(!backend.camera_writes_direct_shm());
+        assert!(!legacy_low_cap.camera_writes_direct_shm());
         Ok(())
     }
 }

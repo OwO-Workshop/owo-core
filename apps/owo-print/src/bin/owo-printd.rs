@@ -8,7 +8,6 @@
 //!   and auto-discovered `OrcaSlicer`/`BambuStudio` CLI into `PrintService`.
 //! - Connects outbound-only to `owod.sock` over `AF_UNIX`.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -17,11 +16,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use owo_printd::bambu::{
     BambuLanBackend, MqttSessionError, PinnedLanCertVerifier, build_lan_tls_config,
     parse_sha256_hex,
 };
+#[cfg(not(target_os = "macos"))]
+use owo_printd::core::InMemoryCredentialStore;
 #[cfg(target_os = "macos")]
 use owo_printd::core::MacOsKeychainStore;
 use owo_printd::core::config::{
@@ -33,21 +33,17 @@ use owo_printd::core::credentials::{
     AccessCode, CredentialStore, DEFAULT_KEYCHAIN_SERVICE, validate_keychain_account,
     validate_printer_serial,
 };
-#[cfg(not(target_os = "macos"))]
-use owo_printd::core::InMemoryCredentialStore;
 use owo_printd::core::{
-    CameraFrameStream, DEFAULT_PREFLIGHT_TIMEOUT, LanGuard, LanSocketAddr, LocalNetworkStatus,
-    PrintError, PrinterBackend, PrinterId, PrinterModel, preflight_local_network,
+    DEFAULT_PREFLIGHT_TIMEOUT, LanGuard, LanSocketAddr, LocalNetworkStatus, PrintError,
+    PrinterBackend, PrinterId, PrinterModel, preflight_local_network,
     preflight_local_network_blocking, report_local_network_permission_best_effort,
     translate_print_error,
 };
 use owo_printd::daemon::{
-    CameraStreamProvider, connect_and_run_with_camera, default_peer_auth_policy,
-    resolve_socket_path,
+    DaemonConnectOptions, connect_and_run, default_peer_auth_policy, resolve_socket_path,
 };
 use owo_printd::models::{ModelLibrary, STARTER_BENCHY_FILENAME, default_models_dir};
 use owo_printd::service::{PrintService, PrinterEntry};
-use owo_printd::shm_camera::ShmCameraWriter;
 use owo_printd::slicer::{
     CliSlicerBackend, SlicerError, SlicerKind, default_h2c_profiles_dir, discover_slicer,
     load_preset, scan_preset_json_files, seed_default_h2c_presets,
@@ -128,9 +124,8 @@ fn resolve_effective_config(cli_config: Option<&Path>) -> Result<PathBuf, String
     if let Some(p) = cli_config {
         return Ok(expand_owo_home(p));
     }
-    default_config_path().ok_or_else(|| {
-        "cannot resolve config path: neither OWO_HOME nor HOME is set".to_owned()
-    })
+    default_config_path()
+        .ok_or_else(|| "cannot resolve config path: neither OWO_HOME nor HOME is set".to_owned())
 }
 
 fn slicer_kind_from_config(kind: SlicerBackendKind) -> SlicerKind {
@@ -172,7 +167,10 @@ fn check_owod_socket(socket_path: &Path) -> DoctorCheck {
             return DoctorCheck {
                 id: "owod_socket",
                 status: DoctorStatus::Fail,
-                detail: format!("peer-auth policy error for {}: {err}", socket_path.display()),
+                detail: format!(
+                    "peer-auth policy error for {}: {err}",
+                    socket_path.display()
+                ),
             };
         }
     };
@@ -286,7 +284,10 @@ fn check_h2c_presets(
                 return DoctorCheck {
                     id: "h2c_presets",
                     status: DoctorStatus::Fail,
-                    detail: format!("failed to scan custom profiles dir {}: {err}", root.display()),
+                    detail: format!(
+                        "failed to scan custom profiles dir {}: {err}",
+                        root.display()
+                    ),
                 };
             }
         };
@@ -294,7 +295,10 @@ fn check_h2c_presets(
             return DoctorCheck {
                 id: "h2c_presets",
                 status: DoctorStatus::Fail,
-                detail: format!("no .json presets found in custom profiles dir {}", root.display()),
+                detail: format!(
+                    "no .json presets found in custom profiles dir {}",
+                    root.display()
+                ),
             };
         }
         for preset in &presets {
@@ -659,10 +663,11 @@ fn parse_onboard_args<I: IntoIterator<Item = String>>(args: I) -> Result<Onboard
     let mut config_path: Option<PathBuf> = None;
 
     let mut iter = args.into_iter();
-    let next_val = |iter: &mut <I as IntoIterator>::IntoIter, flag: &str| -> Result<String, String> {
-        iter.next()
-            .ok_or_else(|| format!("owo-printd onboard: {flag} requires a value"))
-    };
+    let next_val =
+        |iter: &mut <I as IntoIterator>::IntoIter, flag: &str| -> Result<String, String> {
+            iter.next()
+                .ok_or_else(|| format!("owo-printd onboard: {flag} requires a value"))
+        };
 
     while let Some(arg) = iter.next() {
         if arg == "--access-code" || arg.starts_with("--access-code=") {
@@ -728,8 +733,8 @@ fn parse_onboard_args<I: IntoIterator<Item = String>>(args: I) -> Result<Onboard
 
     let id = id.ok_or_else(|| "owo-printd onboard: missing required --id <id>".to_owned())?;
     let ip = ip.ok_or_else(|| "owo-printd onboard: missing required --ip <lan-ipv4>".to_owned())?;
-    let serial =
-        serial.ok_or_else(|| "owo-printd onboard: missing required --serial <serial>".to_owned())?;
+    let serial = serial
+        .ok_or_else(|| "owo-printd onboard: missing required --serial <serial>".to_owned())?;
 
     Ok(OnboardOptions {
         id,
@@ -1045,75 +1050,6 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
         saved.printers.len(),
     );
     ExitCode::SUCCESS
-}
-
-struct BambuCameraStreamProvider {
-    printers: BTreeMap<String, Arc<BambuLanBackend>>,
-    default_printer_id: Option<String>,
-}
-
-impl BambuCameraStreamProvider {
-    fn new(
-        configured_backends: &[(String, String, Arc<BambuLanBackend>)],
-        default_printer: Option<&str>,
-    ) -> Self {
-        let mut printers = BTreeMap::new();
-        let mut first_id: Option<String> = None;
-        for (id, _, backend) in configured_backends {
-            if first_id.is_none() {
-                first_id = Some(id.clone());
-            }
-            printers.insert(id.clone(), Arc::clone(backend));
-        }
-        let default_printer_id = default_printer
-            .filter(|id| printers.contains_key(*id))
-            .map(str::to_owned)
-            .or(first_id);
-        Self {
-            printers,
-            default_printer_id,
-        }
-    }
-
-    fn resolve_backend(
-        &self,
-        printer_id: Option<&str>,
-    ) -> Result<Arc<BambuLanBackend>, PrintError> {
-        if let Some(id) = printer_id.map(str::trim).filter(|s| !s.is_empty()) {
-            return self
-                .printers
-                .get(id)
-                .map(Arc::clone)
-                .ok_or_else(|| PrintError::ConfigError(format!("unknown printer_id '{id}'")));
-        }
-        self.default_printer_id
-            .as_deref()
-            .and_then(|id| self.printers.get(id))
-            .map(Arc::clone)
-            .ok_or_else(|| {
-                PrintError::ConfigError("no printers configured for camera streaming".to_owned())
-            })
-    }
-}
-
-#[async_trait]
-impl CameraStreamProvider for BambuCameraStreamProvider {
-    async fn start_camera_stream(
-        &self,
-        printer_id: Option<&str>,
-    ) -> Result<CameraFrameStream, PrintError> {
-        self.resolve_backend(printer_id)?.start_camera_stream().await
-    }
-
-    async fn start_camera_stream_to_shm(
-        &self,
-        printer_id: Option<&str>,
-        writer: Arc<ShmCameraWriter>,
-    ) -> Result<CameraFrameStream, PrintError> {
-        self.resolve_backend(printer_id)?
-            .start_camera_stream_to_shm(writer)
-            .await
-    }
 }
 
 fn ordered_printers(config: &FleetConfig) -> Vec<&PrinterProfile> {
@@ -1436,13 +1372,6 @@ fn main() -> ExitCode {
     }
 
     let service = Arc::new(service);
-    let camera_provider: Option<Arc<dyn CameraStreamProvider>> =
-        (!configured_backends.is_empty()).then(|| {
-            Arc::new(BambuCameraStreamProvider::new(
-                &configured_backends,
-                config.default_printer.as_ref().map(PrinterId::as_str),
-            )) as Arc<dyn CameraStreamProvider>
-        });
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1495,7 +1424,7 @@ fn main() -> ExitCode {
         });
 
         let daemon_res =
-            connect_and_run_with_camera(&socket_path, service, camera_provider).await;
+            connect_and_run(&socket_path, service, DaemonConnectOptions::default()).await;
 
         if let Some(handle) = startup_task {
             handle.abort();
@@ -1523,6 +1452,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use owo_printd::core::InMemoryCredentialStore;
+    use owo_printd::shm_camera::ShmCameraWriter;
     use owo_printd::slicer::seed_h2c_presets;
     use std::os::unix::net::UnixListener as StdUnixListener;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1598,7 +1528,8 @@ mod tests {
         let store = InMemoryCredentialStore::new();
         let secret = AccessCode::parse("98765432")?;
         let profile = build_profile_from_onboard(&opts, opts.tls_cert_sha256.clone())?;
-        let cfg = onboard_printer_profile(&config_path, profile, &secret, opts.set_default, &store)?;
+        let cfg =
+            onboard_printer_profile(&config_path, profile, &secret, opts.set_default, &store)?;
         assert_eq!(cfg.printers.len(), 1);
         assert_eq!(cfg.printers[0].tls_cert_sha256, Some("ab".repeat(32)));
 
@@ -1704,7 +1635,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn camera_stream_provider_resolves_explicit_default_fallback_and_delegates()
+    async fn print_service_resolves_explicit_default_fallback_and_delegates_camera()
     -> Result<(), Box<dyn std::error::Error>> {
         let store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
         let fleet = FleetConfig::from_toml(
@@ -1722,64 +1653,57 @@ mod tests {
              backend = \"bambu-lan\"\n",
         )?;
 
-        let mut backends = Vec::new();
-        for profile in &fleet.printers {
-            let backend = Arc::new(BambuLanBackend::from_profile(
-                profile,
-                Arc::clone(&store),
-            )?);
-            backends.push((
-                profile.id.to_string(),
-                format!("{}:{}", profile.lan_ip, profile.mqtt_port),
-                backend,
-            ));
+        let models = ModelLibrary::open(temp_dir("cam-resolve-models")?)?;
+        let mut service = PrintService::new(models.clone());
+        for profile in ordered_printers(&fleet) {
+            let backend = Arc::new(BambuLanBackend::from_profile(profile, Arc::clone(&store))?);
+            service.register_printer(PrinterEntry {
+                id: profile.id.to_string(),
+                name: profile.name.clone(),
+                model: profile.model.as_str().to_owned(),
+                backend: backend as Arc<dyn PrinterBackend>,
+            });
         }
 
-        let provider = BambuCameraStreamProvider::new(
-            &backends,
-            fleet.default_printer.as_ref().map(PrinterId::as_str),
-        );
+        assert_eq!(service.resolve_camera_printer_id(None)?, "h2c-b");
+        assert_eq!(service.resolve_camera_printer_id(Some("   "))?, "h2c-b");
+        assert_eq!(service.resolve_camera_printer_id(Some("h2c-a"))?, "h2c-a");
 
-        let resolved_default = provider.resolve_backend(None)?;
-        assert!(
-            format!("{resolved_default:?}").contains("192.168.1.51"),
-            "default resolution must pick configured default_printer h2c-b"
-        );
-        let resolved_blank = provider.resolve_backend(Some("   "))?;
-        assert!(format!("{resolved_blank:?}").contains("192.168.1.51"));
+        let mut fallback = PrintService::new(models.clone());
+        for profile in &fleet.printers {
+            let backend = Arc::new(BambuLanBackend::from_profile(profile, Arc::clone(&store))?);
+            fallback.register_printer(PrinterEntry {
+                id: profile.id.to_string(),
+                name: profile.name.clone(),
+                model: profile.model.as_str().to_owned(),
+                backend: backend as Arc<dyn PrinterBackend>,
+            });
+        }
+        assert_eq!(fallback.resolve_camera_printer_id(None)?, "h2c-a");
 
-        let resolved_explicit = provider.resolve_backend(Some("h2c-a"))?;
-        assert!(format!("{resolved_explicit:?}").contains("192.168.1.50"));
-
-        // Without an explicit default, resolution falls back to the first configured printer (h2c-a).
-        let fallback_provider = BambuCameraStreamProvider::new(&backends, None);
-        let resolved_first = fallback_provider.resolve_backend(None)?;
-        assert!(format!("{resolved_first:?}").contains("192.168.1.50"));
-
-        // Empty fleet fails closed with ConfigError.
-        let empty_provider = BambuCameraStreamProvider::new(&[], None);
+        let empty = PrintService::new(models);
         assert!(matches!(
-            empty_provider.start_camera_stream(None).await,
+            empty.resolve_camera_printer_id(None),
             Err(PrintError::ConfigError(_))
         ));
 
-        // Delegation through CameraStreamProvider reaches BambuLanBackend (which checks credentials
-        // before attempting any LAN socket connect) and rejects unknown printer IDs fail-closed.
         let shm_dir = temp_dir("cam-provider-shm")?;
         let writer = Arc::new(ShmCameraWriter::create_in(&shm_dir, 4096)?);
         assert!(matches!(
-            provider
-                .start_camera_stream_to_shm(Some("missing"), Arc::clone(&writer))
+            service
+                .open_camera_shm_stream(1, Some("missing"), Arc::clone(&writer))
                 .await,
             Err(PrintError::ConfigError(_))
         ));
         assert!(matches!(
-            provider.start_camera_stream(None).await,
+            service
+                .open_camera_shm_stream(2, None, Arc::clone(&writer))
+                .await,
             Err(PrintError::KeychainError(_))
         ));
         assert!(matches!(
-            provider
-                .start_camera_stream_to_shm(Some("h2c-a"), writer)
+            service
+                .open_camera_shm_stream(3, Some("h2c-a"), writer)
                 .await,
             Err(PrintError::KeychainError(_))
         ));
@@ -1798,7 +1722,10 @@ mod tests {
         let nested = real_profiles.join("h2c/machine");
         fs::create_dir_all(&nested)?;
         let custom_json = nested.join("custom.json");
-        fs::write(&custom_json, owo_printd::slicer::EMBEDDED_H2C_MACHINE_PRESET)?;
+        fs::write(
+            &custom_json,
+            owo_printd::slicer::EMBEDDED_H2C_MACHINE_PRESET,
+        )?;
         // Symlinked child .json (even if pointing to invalid content) must be skipped.
         let bad_target = root.join("not_a_preset.json");
         fs::write(&bad_target, b"not-valid-json")?;

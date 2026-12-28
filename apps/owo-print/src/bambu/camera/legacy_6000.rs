@@ -241,13 +241,22 @@ pub(crate) async fn start_legacy_6000_stream(
 
     let (tx, rx) = mpsc::channel(config.channel_capacity);
     let max_frame_bytes = config.max_frame_bytes;
+    let stream_read_timeout = config.stream_read_timeout;
 
     tokio::spawn(async move {
         loop {
             let next_frame = tokio::select! {
                 biased;
                 () = tx.closed() => break,
-                res = read_legacy_frame(&mut tls, max_frame_bytes) => res,
+                res = timeout(stream_read_timeout, read_legacy_frame(&mut tls, max_frame_bytes)) => {
+                    match res {
+                        Ok(frame) => frame,
+                        Err(_) => Err(PrintError::ProtocolError(format!(
+                            "legacy camera stream stalled (no frame received for {}ms)",
+                            stream_read_timeout.as_millis()
+                        ))),
+                    }
+                }
             };
 
             match next_frame {

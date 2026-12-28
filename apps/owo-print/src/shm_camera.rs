@@ -110,7 +110,7 @@ impl ShmCameraWriter {
     #[must_use]
     pub fn read_latest_frame(&self) -> Option<OworRgba8Frame> {
         let mut buf = Vec::new();
-        let (seq, _flags) = self.region.read_slot(&mut buf, 16).ok()?;
+        let (seq, _flags) = self.region.read_slot(&mut buf, 128).ok()?;
         if seq == 0 {
             return None;
         }
