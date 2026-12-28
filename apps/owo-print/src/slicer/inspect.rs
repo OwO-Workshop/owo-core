@@ -2073,7 +2073,10 @@ mod tests {
                 ("Metadata/slice_info.config", b"<config/>"),
             ],
         )?;
-        assert!(inspect_3mf(&bomb).is_err());
+        let bomb_err = inspect_3mf(&bomb)
+            .err()
+            .ok_or("zip bomb must fail closed")?;
+        assert!(matches!(bomb_err, InspectError::ZipBombExceeded { .. }));
 
         let symlink_zip = tmp.path.join("symlink-entry.gcode.3mf");
         {
@@ -2085,7 +2088,10 @@ mod tests {
             writer.add_symlink("Metadata/link.gcode", "Metadata/plate_1.gcode", opts)?;
             writer.finish()?;
         }
-        assert!(inspect_3mf(&symlink_zip).is_err());
+        let symlink_err = inspect_3mf(&symlink_zip)
+            .err()
+            .ok_or("ZIP symlink entry must fail closed")?;
+        assert!(matches!(symlink_err, InspectError::ZipSymlink { .. }));
 
         let dup = tmp.path.join("dup.gcode.3mf");
         write_zip(
@@ -2095,7 +2101,10 @@ mod tests {
                 ("metadata/plate_1.gcode", b"G1 X2\n"),
             ],
         )?;
-        assert!(inspect_3mf(&dup).is_err());
+        let dup_err = inspect_3mf(&dup)
+            .err()
+            .ok_or("duplicate case-folded ZIP names must fail closed")?;
+        assert!(matches!(dup_err, InspectError::MalformedMetadata { .. }));
 
         let deep = tmp.path.join("deep.gcode.3mf");
         let mut xml = String::from("<config>");
@@ -2113,7 +2122,10 @@ mod tests {
                 ("Metadata/plate_1.gcode", b"G1 X1\n"),
             ],
         )?;
-        assert!(inspect_3mf(&deep).is_err());
+        let deep_err = inspect_3mf(&deep)
+            .err()
+            .ok_or("XML depth overflow must fail closed")?;
+        assert!(matches!(deep_err, InspectError::MalformedMetadata { .. }));
 
         let md5 = tmp.path.join("md5.gcode.3mf");
         write_zip(
@@ -2130,17 +2142,23 @@ mod tests {
                 ),
             ],
         )?;
-        assert!(
-            verify_job_archive(&md5, 1, &caps, &VerifyJobOptions::default()).is_err(),
-            "MD5 mismatch must fail closed"
-        );
+        let md5_err = verify_job_archive(&md5, 1, &caps, &VerifyJobOptions::default())
+            .err()
+            .ok_or("MD5 mismatch must fail closed")?;
+        assert!(matches!(md5_err, InspectError::Md5Mismatch { .. }));
 
         let overtemp = tmp.path.join("hot.gcode.3mf");
         write_zip(
             &overtemp,
             &[("Metadata/plate_1.gcode", b"M104 T0 S310\nG1 X1\n")],
         )?;
-        assert!(verify_job_archive(&overtemp, 1, &caps, &VerifyJobOptions::default()).is_err());
+        let overtemp_err = verify_job_archive(&overtemp, 1, &caps, &VerifyJobOptions::default())
+            .err()
+            .ok_or("over-temp plate G-code must fail closed")?;
+        assert!(matches!(
+            overtemp_err,
+            InspectError::MalformedMetadata { .. }
+        ));
         Ok(())
     }
 

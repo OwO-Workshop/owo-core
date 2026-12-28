@@ -176,6 +176,24 @@ impl BambuFtpsUploader {
     ) -> Result<UploadedProjectFile, PrintError> {
         let uploader = self.clone_for_worker();
         run_on_utility_runtime("owo-ftps-upload", move || async move {
+            let (file, _) = validate_open_3mf_file(file, plate_index)?;
+            uploader
+                .upload_open_3mf_inline(file, target, plate_index, on_progress)
+                .await
+        })
+        .await
+    }
+
+    /// Streams an FD that `print.start_job` already verified in one `ZipArchive` pass.
+    pub(crate) async fn upload_verified_open_3mf(
+        &self,
+        file: std::fs::File,
+        target: UploadTarget,
+        plate_index: u32,
+        on_progress: ProgressCallback,
+    ) -> Result<UploadedProjectFile, PrintError> {
+        let uploader = self.clone_for_worker();
+        run_on_utility_runtime("owo-ftps-upload", move || async move {
             uploader
                 .upload_open_3mf_inline(file, target, plate_index, on_progress)
                 .await
@@ -191,8 +209,8 @@ impl BambuFtpsUploader {
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         let resolved = resolve_upload_paths(&target)?;
-        // `print.start_job` already verified this FD in one ZipArchive pass. Path-based
-        // `upload_3mf` still runs `validate_open_3mf_file` before calling this helper.
+        // Callers that already verified the archive rewind the pinned FD here.
+        // Public `upload_open_3mf` still runs `validate_open_3mf_file` first.
         let _ = plate_index;
         let (std_file, file_size) = rewind_open_3mf_file(file)?;
         let async_file = File::from_std(std_file);

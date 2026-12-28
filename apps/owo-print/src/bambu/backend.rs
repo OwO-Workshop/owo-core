@@ -158,8 +158,10 @@ impl PrinterBackend for BambuLanBackend {
         plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
+        // `PrintService::call_start_job` verifies the local archive once, then
+        // hands the pinned FD here so FTPS does not re-parse the ZIP.
         self.ftps
-            .upload_open_3mf(file, target, plate_index, on_progress)
+            .upload_verified_open_3mf(file, target, plate_index, on_progress)
             .await
     }
 
