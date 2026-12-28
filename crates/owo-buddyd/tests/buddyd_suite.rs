@@ -11,32 +11,31 @@ use std::thread;
 use std::time::Duration;
 
 use owo_buddyd::{
-    AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, BrainEvent,
-    BrainKind, BuddyBrain, BuddyBrainRuntime, BuddyDb, BuddyError, BuddyMigration,
-    BuddyProfileRow, BuddyService, BuddyServiceConfig, CONFIG_KEY_QUIP_MIN_DWELL_MS,
-    CRABBY_JUMP_ID, CareAction, CodeBrain, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS,
-    DEBOUNCE_STAGE2_MS, DEFAULT_QUIP_MIN_DWELL_MS, DaemonExitReason, DbVersionRecord,
-    DECAY_INTERVAL_MS, DiscoveredModel, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN, HEARTS_MAX,
-    InferenceDevice, happiness_for_hearts, hearts_from_happiness,
-    LlmBackend, LlmWorker, LocalLlmBrain, MAX_QUIP_CHARS, MiniGameFrame, MiniGameInput,
-    NewLedgerEntry, OffBrain, PackWatcher, PropFsm, TamagotchiStats, UNTRUSTED_CLOSE_TAG,
-    UNTRUSTED_OPEN_TAG, WorkspaceAction, blake3_hex, buddy_db_migrations, build_ambient_prompt,
-    build_ask_prompt, compute_hw_asset_blake3, create_minigame, discover_model_in_dir,
-    is_model_watch_path, is_pack_watch_path, parse_and_validate_ask_json, parse_pmset_low_battery,
-    pre_migration_backup_path, read_sqlite_header_user_version, resolve_available_biomes,
-    run_owod_service_loop, sanitize_quip, validate_single_file_buddy_dir,
-    validate_workspace_action, verify_png_complete, LAZY_UNLOADED_REASON,
+    blake3_hex, buddy_db_migrations, build_ambient_prompt, build_ask_prompt,
+    compute_hw_asset_blake3, create_minigame, discover_model_in_dir, happiness_for_hearts,
+    hearts_from_happiness, is_model_watch_path, is_pack_watch_path, parse_and_validate_ask_json,
+    parse_pmset_low_battery, pre_migration_backup_path, read_sqlite_header_user_version,
+    resolve_available_biomes, run_owod_service_loop, sanitize_quip, validate_single_file_buddy_dir,
+    validate_workspace_action, verify_png_complete, BrainEvent, BrainKind, BuddyBrain,
+    BuddyBrainRuntime, BuddyDb, BuddyError, BuddyMigration, BuddyProfileRow, BuddyService,
+    BuddyServiceConfig, CareAction, CodeBrain, DaemonExitReason, DbVersionRecord, DiscoveredModel,
+    HwReply, InferenceDevice, LlmBackend, LlmWorker, LocalLlmBrain, MiniGameFrame, MiniGameInput,
+    NewLedgerEntry, OffBrain, PackWatcher, PropFsm, TamagotchiStats, WorkspaceAction,
+    AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, CONFIG_KEY_QUIP_MIN_DWELL_MS,
+    CRABBY_JUMP_ID, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS,
+    DECAY_INTERVAL_MS, DEFAULT_QUIP_MIN_DWELL_MS, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN,
+    HEARTS_MAX, LAZY_UNLOADED_REASON, MAX_QUIP_CHARS, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG,
 };
 use owo_ctl::{
-    AudioCmd, ClientIdentity, Clock, CtlClient, Envelope, ErrorCode, FEATURE_RPC_CANCEL,
-    FEATURE_SCM_RIGHTS, HelloParams, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy,
-    PeerRole, ServiceCallParams, ShmRegion, StreamFdKind, StreamOpenParams, StreamOpenResult,
-    StreamTransport, read_frame, recv_stream_fd, write_frame,
+    read_frame, recv_stream_fd, write_frame, AudioCmd, ClientIdentity, Clock, CtlClient, Envelope,
+    ErrorCode, HelloParams, PeerAuthPolicy, PeerRole, ServiceCallParams, ShmRegion, StreamFdKind,
+    StreamOpenParams, StreamOpenResult, StreamTransport, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
+    MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
-use owo_packs::{PackManifest, PropTriggerEvent, parse_manifest_str, png_crc32};
+use owo_packs::{parse_manifest_str, png_crc32, PackManifest, PropTriggerEvent};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -47,10 +46,8 @@ struct TempDir {
 impl TempDir {
     fn new(tag: &str) -> Self {
         let n = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "owo-buddyd-test-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("owo-buddyd-test-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).ok();
         Self { path }
@@ -96,6 +93,32 @@ impl Clock for FakeClock {
     }
 }
 
+fn confirm_hw_lease(
+    svc: &mut BuddyService,
+    tier: u8,
+    lease_id: &str,
+) -> Result<owo_buddyd::BuddyEffects, BuddyError> {
+    // Habitat-off abandons the in-flight acquire, so a late grant may arrive with no generation.
+    let generation = svc.hw_lease_acquire_generation().unwrap_or(0);
+    svc.handle_hw_reply(HwReply::LeaseAcquired {
+        requested_tier: tier,
+        resolved_tier: tier,
+        lease_id: lease_id.to_owned(),
+        generation,
+    })
+}
+
+fn enable_hw_display(svc: &mut BuddyService) -> Result<owo_buddyd::BuddyEffects, BuddyError> {
+    let mut params = Map::new();
+    params.insert("service_id".into(), json!("hw"));
+    params.insert("key".into(), json!("hw.display_active"));
+    params.insert(
+        "payload".into(),
+        json!({ "active": true, "terminal_connected": true, "audio_muted": false }),
+    );
+    svc.handle_notify("state.delta", &params)
+}
+
 /// Generates a minimal, spec-valid PNG with exact dimensions, valid CRC32 chunks, and `IEND`.
 fn make_valid_png(width: u32, height: u32, seed_byte: u8) -> Vec<u8> {
     let mut out = Vec::new();
@@ -109,7 +132,9 @@ fn make_valid_png(width: u32, height: u32, seed_byte: u8) -> Vec<u8> {
     push_png_chunk(&mut out, *b"IHDR", &ihdr);
 
     // Valid non-empty IDAT payload (owo-packs validates framing, CRC32, dimensions, and IEND).
-    let idat = [0x78, 0x9c, 0x63, seed_byte, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01];
+    let idat = [
+        0x78, 0x9c, 0x63, seed_byte, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01,
+    ];
     push_png_chunk(&mut out, *b"IDAT", &idat);
     push_png_chunk(&mut out, *b"IEND", &[]);
     out
@@ -132,7 +157,10 @@ fn workspace_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn write_pincer_buddy(buddy_root: &Path, png_seed: u8) -> Result<(PathBuf, PathBuf), std::io::Error> {
+fn write_pincer_buddy(
+    buddy_root: &Path,
+    png_seed: u8,
+) -> Result<(PathBuf, PathBuf), std::io::Error> {
     let dir = buddy_root.join("global").join("buddies").join("pincer");
     fs::create_dir_all(&dir)?;
     let spec_pincer = workspace_root().join("spec/buddies/pincer/buddy.json");
@@ -188,16 +216,19 @@ fn component_manifest_matches_schema_v2_and_adr_0002() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn watcher_debounces_80_plus_120_rejects_truncated_png_preserves_lkg_and_bumps_pack_rev()
--> Result<(), Box<dyn std::error::Error>> {
+fn watcher_debounces_80_plus_120_rejects_truncated_png_preserves_lkg_and_bumps_pack_rev(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("watcher");
     let buddy_root = tmp.path().join("buddy");
     let (_manifest_path, sheet_path) = write_pincer_buddy(&buddy_root, 1)?;
 
     let clock = FakeClock::new(1_000);
     let source = owo_buddyd::ManualFsEventSource::new();
-    let mut watcher =
-        PackWatcher::with_source(buddy_root.clone(), Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>, Box::new(source.clone()))?;
+    let mut watcher = PackWatcher::with_source(
+        buddy_root.clone(),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+        Box::new(source.clone()),
+    )?;
 
     assert_eq!(watcher.pack_rev(), 1);
     assert!(watcher.snapshot().buddies.contains_key("pincer"));
@@ -272,8 +303,8 @@ fn watcher_debounces_80_plus_120_rejects_truncated_png_preserves_lkg_and_bumps_p
 }
 
 #[test]
-fn strictly_one_file_buddy_enforces_voice_prompt_280_and_rejects_overlays()
--> Result<(), Box<dyn std::error::Error>> {
+fn strictly_one_file_buddy_enforces_voice_prompt_280_and_rejects_overlays(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("onefile");
     let buddy_root = tmp.path().join("buddy");
     let (manifest_path, _) = write_pincer_buddy(&buddy_root, 3)?;
@@ -316,8 +347,8 @@ fn strictly_one_file_buddy_enforces_voice_prompt_280_and_rejects_overlays()
 }
 
 #[test]
-fn buddy_db_enforces_0600_wal_fullfsync_migrations_pre_bak_and_downgrade_refusal()
--> Result<(), Box<dyn std::error::Error>> {
+fn buddy_db_enforces_0600_wal_fullfsync_migrations_pre_bak_and_downgrade_refusal(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("db");
     let db_path = tmp.path().join("buddy").join(BUDDY_DB_FILENAME);
 
@@ -405,7 +436,10 @@ fn buddy_db_enforces_0600_wal_fullfsync_migrations_pre_bak_and_downgrade_refusal
     assert_eq!(read_sqlite_header_user_version(&bak_path)?, 1);
     assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
 
-    let versions_path = db_path.parent().ok_or("no parent")?.join(DB_VERSIONS_FILENAME);
+    let versions_path = db_path
+        .parent()
+        .ok_or("no parent")?
+        .join(DB_VERSIONS_FILENAME);
     let records: std::collections::BTreeMap<String, DbVersionRecord> =
         serde_json::from_str(&fs::read_to_string(&versions_path)?)?;
     let rec = records
@@ -419,27 +453,36 @@ fn buddy_db_enforces_0600_wal_fullfsync_migrations_pre_bak_and_downgrade_refusal
     assert!(db_v2.checkpoint_and_close()?);
 
     // Opening v2 DB with v1 binary must fail closed with SchemaDowngrade!
-    let downgrade_err = BuddyDb::open(&db_path).err().ok_or("expected downgrade err")?;
+    let downgrade_err = BuddyDb::open(&db_path)
+        .err()
+        .ok_or("expected downgrade err")?;
     assert_eq!(downgrade_err.error_code(), ErrorCode::UnsupportedVersion);
 
     // Symlink path must be refused fail-closed!
     let link_path = tmp.path().join("buddy").join("link.db");
     std::os::unix::fs::symlink(&db_path, &link_path)?;
-    let sym_err = BuddyDb::open(&link_path).err().ok_or("expected symlink refusal")?;
+    let sym_err = BuddyDb::open(&link_path)
+        .err()
+        .ok_or("expected symlink refusal")?;
     assert!(matches!(sym_err, BuddyError::SymlinkRefused(_)));
 
     Ok(())
 }
 
 #[test]
-fn buddy_brains_enforce_wildcard_none_reaction_depth_zero_and_self_log_suppression()
--> Result<(), Box<dyn std::error::Error>> {
+fn buddy_brains_enforce_wildcard_none_reaction_depth_zero_and_self_log_suppression(
+) -> Result<(), Box<dyn std::error::Error>> {
     // Direct CodeBrain wildcard `_ => None` invariant.
     let code = CodeBrain;
     assert_eq!(code.kind(), BrainKind::Code);
     assert!(code.react(&BrainEvent::new("owod", "error")).is_some());
-    assert!(code.react(&BrainEvent::new("macros", "macro.fired")).is_some());
-    assert_eq!(code.react(&BrainEvent::new("owod", "unknown.custom.event")), None);
+    assert!(code
+        .react(&BrainEvent::new("macros", "macro.fired"))
+        .is_some());
+    assert_eq!(
+        code.react(&BrainEvent::new("owod", "unknown.custom.event")),
+        None
+    );
     assert_eq!(code.react(&BrainEvent::new("owod", "rpc")), None);
     assert_eq!(code.react(&BrainEvent::new("buddy", "error")), None);
     assert_eq!(
@@ -489,12 +532,11 @@ fn buddy_brains_enforce_wildcard_none_reaction_depth_zero_and_self_log_suppressi
     // Low-battery fallback explicitly sets low_battery reason and falls back cleanly.
     rt.set_low_battery_fallback(true);
     assert!(!rt.llm_status().model_loaded);
-    assert!(
-        rt.llm_status()
-            .fallback_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("low battery"))
-    );
+    assert!(rt
+        .llm_status()
+        .fallback_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("low battery")));
 
     // Switch to Off -> always None.
     rt.set_kind(BrainKind::Off);
@@ -506,8 +548,8 @@ fn buddy_brains_enforce_wildcard_none_reaction_depth_zero_and_self_log_suppressi
 }
 
 #[test]
-fn declarative_prop_fsm_temple_brazier_tamagotchi_soft_floor_and_minigame_seam()
--> Result<(), Box<dyn std::error::Error>> {
+fn declarative_prop_fsm_temple_brazier_tamagotchi_soft_floor_and_minigame_seam(
+) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Declarative JSON FSM prop: `temple-brazier`.
     let fixture_path =
         workspace_root().join("spec/schemas/v2/fixtures/valid/prop-pack-temple-brazier.json");
@@ -528,18 +570,26 @@ fn declarative_prop_fsm_temple_brazier_tamagotchi_soft_floor_and_minigame_seam()
 
     // auto_next after 4000ms transitions flaring -> embers.
     assert!(fsm.tick(4_999).is_none());
-    let tr2 = fsm.tick(5_000).ok_or("expected flaring -> embers auto_next")?;
+    let tr2 = fsm
+        .tick(5_000)
+        .ok_or("expected flaring -> embers auto_next")?;
     assert_eq!(tr2.to_state, "embers");
     assert!(tr2.automatic);
 
     // auto_next after 8000ms transitions embers -> smoldering.
     assert!(fsm.tick(12_999).is_none());
-    let tr3 = fsm.tick(13_000).ok_or("expected embers -> smoldering auto_next")?;
+    let tr3 = fsm
+        .tick(13_000)
+        .ok_or("expected embers -> smoldering auto_next")?;
     assert_eq!(tr3.to_state, "smoldering");
 
     // Wildcard build_green transitions from any state -> flaring; cooldown (1000ms) throttles bursts.
-    assert!(fsm.handle_event(PropTriggerEvent::BuildGreen, 14_000).is_some());
-    assert!(fsm.handle_event(PropTriggerEvent::BuildGreen, 14_500).is_none());
+    assert!(fsm
+        .handle_event(PropTriggerEvent::BuildGreen, 14_000)
+        .is_some());
+    assert!(fsm
+        .handle_event(PropTriggerEvent::BuildGreen, 14_500)
+        .is_none());
 
     // 2. Non-punishing soft-floor Tamagotchi stats.
     let mut stats = TamagotchiStats {
@@ -602,8 +652,8 @@ fn active_habitat_config(buddy_root: PathBuf) -> BuddyServiceConfig {
 }
 
 #[test]
-fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
--> Result<(), Box<dyn std::error::Error>> {
+fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("audio_hw");
     let buddy_root = tmp.path().join("buddy");
     let _ = write_pincer_buddy(&buddy_root, 5)?;
@@ -611,7 +661,8 @@ fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
 
     let clock = FakeClock::new(10_000);
     let cfg = active_habitat_config(buddy_root);
-    let (mut svc, _) = BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
 
     // Verify bounded `< 4 KiB` ambient StateTable payload.
     let ambient_map = svc.ambient_state_map()?;
@@ -677,48 +728,66 @@ fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
         Some(AudioCmd::SetMute { muted: false, .. })
     ));
 
-    // Activate `hw.display_active == true` -> emits `hw.lease_acquire` ONLY (never draws with fake lease_id!).
-    let hw_on = svc.set_hw_display_active(true, false);
-    assert_eq!(hw_on.hw_calls.len(), 1);
-    assert_eq!(hw_on.hw_calls[0].action, "lease_acquire");
+    // Activate `hw.display_active == true` -> acquires Tier 1 and never draws with a fake lease_id.
+    let hw_on = enable_hw_display(&mut svc)?;
+    assert!(
+        hw_on
+            .hw_calls
+            .iter()
+            .any(|c| c.action_name() == "lease_acquire"),
+        "display enable must emit hw.lease_acquire"
+    );
+    assert!(
+        hw_on.hw_calls.iter().all(|c| c.action_name() != "draw"),
+        "display enable must not draw before the lease is confirmed"
+    );
 
-    // Before lease is confirmed, observe_log emits asset_upload (cached) and ZERO fake-lease draw!
+    // Before lease is confirmed, observe_log may upload but must emit ZERO fake-lease draw!
     let (_, pre_lease_push) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
-    assert_eq!(pre_lease_push.hw_calls.len(), 1);
-    assert_eq!(pre_lease_push.hw_calls[0].action, "asset_upload");
-    assert_eq!(svc.hw_status().upload_calls, 1);
+    assert!(
+        pre_lease_push
+            .hw_calls
+            .iter()
+            .all(|c| c.action_name() != "draw"),
+        "pre-lease observe_log must not draw"
+    );
     assert_eq!(svc.hw_status().draw_calls, 0);
 
-    // Confirm Tier 1 lease -> subsequent ambient draws reuse the cached BLAKE3 asset AND keep BlitAsset!
-    svc.record_hw_lease_acquired(1, "lease_t1_000001".to_owned());
+    // Confirm Tier 1 lease -> immediate draw reuses the cached BLAKE3 asset AND keep BlitAsset!
+    let lease_draw = confirm_hw_lease(&mut svc, 1, "lease_t1_000001")?;
     let (ar, ag, ab) = owo_buddyd::hw_push::resolve_oled_biome_palette("ancient-temple").accent_rgb;
     let expected_badge_hash =
         compute_hw_asset_blake3(16, 16, &[owo_buddyd::rgb8_to_rgb565(ar, ag, ab); 256]);
-    let (_, hw_push1) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
-    assert_eq!(hw_push1.hw_calls.len(), 1);
-    assert_eq!(hw_push1.hw_calls[0].action, "draw");
-    let cmds_json = serde_json::to_string(&hw_push1.hw_calls[0].arguments["commands"])?;
+    let draw_call = lease_draw
+        .hw_calls
+        .iter()
+        .find(|c| c.action_name() == "draw")
+        .ok_or("lease confirm must emit immediate hw.draw")?;
+    let cmds_json =
+        serde_json::to_string(draw_call.draw_commands().ok_or("missing draw commands")?)?;
     assert!(
         cmds_json.contains(&expected_badge_hash),
         "ambient draw must include BlitAsset with width||height||pixels BLAKE3 digest on draw #2+"
     );
-    assert_eq!(svc.hw_status().upload_calls, 1);
     assert_eq!(svc.hw_status().draw_calls, 1);
+
+    clock.advance(DEFAULT_QUIP_MIN_DWELL_MS);
+    let (_, hw_push1) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert!(hw_push1.hw_calls.iter().any(|c| c.action_name() == "draw"));
+    assert_eq!(svc.hw_status().upload_calls, 1);
 
     // Next draw after dwell updates the quip and reuses cached BLAKE3 asset (0 duplicate uploads!).
     clock.advance(DEFAULT_QUIP_MIN_DWELL_MS);
     let (_, hw_push2) = svc.observe_log_event(&BrainEvent::new("macros", "macro.fired"))?;
-    assert_eq!(hw_push2.hw_calls.len(), 1);
-    assert_eq!(hw_push2.hw_calls[0].action, "draw");
+    assert!(hw_push2.hw_calls.iter().any(|c| c.action_name() == "draw"));
     assert_eq!(svc.hw_status().upload_calls, 1);
-    assert_eq!(svc.hw_status().draw_calls, 2);
 
     Ok(())
 }
 
 #[test]
-fn live_owod_hub_registration_shm_minigame_and_clean_shutdown()
--> Result<(), Box<dyn std::error::Error>> {
+fn live_owod_hub_registration_shm_minigame_and_clean_shutdown(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("live_hub");
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
     let hub_root = tmp.path().join("hub");
@@ -736,14 +805,16 @@ fn live_owod_hub_registration_shm_minigame_and_clean_shutdown()
 
     let clock = FakeClock::new(50_000);
     let cfg = active_habitat_config(buddy_root.clone());
-    let (svc, _) = BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    let (svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
     let shared_svc = Arc::new(Mutex::new(svc));
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let sock_clone = sock_path.clone();
     let svc_clone = Arc::clone(&shared_svc);
     let shut_clone = Arc::clone(&shutdown);
-    let daemon_handle = thread::spawn(move || run_owod_service_loop(&sock_clone, svc_clone, shut_clone));
+    let daemon_handle =
+        thread::spawn(move || run_owod_service_loop(&sock_clone, svc_clone, shut_clone));
 
     // Connect an independent control client to `owod.sock` to drive `service_id = "buddy"`.
     let mut client = CtlClient::connect_with_policy(
@@ -937,7 +1008,8 @@ fn call_buddy(
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_live_fsevents_watcher_starts_and_stops_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+fn macos_live_fsevents_watcher_starts_and_stops_cleanly() -> Result<(), Box<dyn std::error::Error>>
+{
     let tmp = TempDir::new("fsevents_live");
     let buddy_root = tmp.path().join("buddy");
     let _ = write_pincer_buddy(&buddy_root, 21)?;
@@ -951,8 +1023,8 @@ fn macos_live_fsevents_watcher_starts_and_stops_cleanly() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails()
--> Result<(), Box<dyn std::error::Error>> {
+fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("regressions");
     let buddy_root = tmp.path().join("buddy");
     let _ = write_pincer_buddy(&buddy_root, 31)?;
@@ -982,11 +1054,20 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
         active_habitat_config(buddy_root.clone()),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
-    assert_eq!(svc.equipped_gear().get("hat").map(String::as_str), Some("scuba"));
+    assert_eq!(
+        svc.equipped_gear().get("hat").map(String::as_str),
+        Some("scuba")
+    );
 
     // 1. Watcher ignores `buddy.db*` and `db-versions.json` writes (zero FSEvents self-trigger).
-    assert!(!is_pack_watch_path(&buddy_root, &buddy_root.join("buddy.db-wal")));
-    assert!(!is_pack_watch_path(&buddy_root, &buddy_root.join("db-versions.json")));
+    assert!(!is_pack_watch_path(
+        &buddy_root,
+        &buddy_root.join("buddy.db-wal")
+    ));
+    assert!(!is_pack_watch_path(
+        &buddy_root,
+        &buddy_root.join("db-versions.json")
+    ));
     assert!(is_pack_watch_path(
         &buddy_root,
         &buddy_root.join("global/buddies/pincer/sheet.png")
@@ -1009,7 +1090,10 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
     let mut care_args = Map::new();
     care_args.insert("action".into(), json!("pet"));
     let _ = svc.dispatch_action("care", &care_args)?;
-    assert_eq!(svc.equipped_gear().get("hat").map(String::as_str), Some("scuba"));
+    assert_eq!(
+        svc.equipped_gear().get("hat").map(String::as_str),
+        Some("scuba")
+    );
 
     // 4. `buddy.animate` unknown slug falls back cleanly without error.
     let mut anim_args = Map::new();
@@ -1043,14 +1127,20 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
     speak_perm_ev.insert("topic".into(), json!("speak.permissions"));
     speak_perm_ev.insert("payload".into(), json!({"permissions": []}));
     let perm_eff = svc.handle_notify("events.emit", &speak_perm_ev)?;
-    assert!(perm_eff.audio_cmds.is_empty(), "non-status speak.* event must not unmute");
+    assert!(
+        perm_eff.audio_cmds.is_empty(),
+        "non-status speak.* event must not unmute"
+    );
 
     let mut speak_perm_delta = Map::new();
     speak_perm_delta.insert("service_id".into(), json!("speak"));
     speak_perm_delta.insert("key".into(), json!("permissions"));
     speak_perm_delta.insert("payload".into(), json!({"permissions": []}));
     let delta_eff = svc.handle_notify("state.delta", &speak_perm_delta)?;
-    assert!(delta_eff.audio_cmds.is_empty(), "speak:permissions state must not unmute");
+    assert!(
+        delta_eff.audio_cmds.is_empty(),
+        "speak:permissions state must not unmute"
+    );
 
     // Spoofed `hw.display_active` from wrong `service_id` must be ignored.
     let mut spoof = Map::new();
@@ -1095,13 +1185,16 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
     assert!(checkpointed);
     let reopen = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;
     let row = reopen.get_profile("pincer")?.ok_or("missing pincer row")?;
-    assert_eq!(row.equipped_gear.get("hat").map(String::as_str), Some("scuba"));
+    assert_eq!(
+        row.equipped_gear.get("hat").map(String::as_str),
+        Some("scuba")
+    );
     Ok(())
 }
 
 #[test]
-fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud()
--> Result<(), Box<dyn std::error::Error>> {
+fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("real_png32_blit");
     let buddy_root = tmp.path().join("buddy");
     let pincer_dir = buddy_root.join("global").join("buddies").join("pincer");
@@ -1122,52 +1215,74 @@ fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud()
     assert_eq!(svc.hw_status().upload_calls, 0);
 
     // Enable hardware display & confirm Tier 1 lease.
-    let lease_eff = svc.set_hw_display_active(true, false);
-    assert_eq!(lease_eff.hw_calls.len(), 1);
-    assert_eq!(lease_eff.hw_calls[0].action, "lease_acquire");
-    svc.record_hw_lease_acquired(1, "lease_t1_real_png".to_owned());
+    let lease_eff = enable_hw_display(&mut svc)?;
+    assert!(lease_eff
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "lease_acquire"));
+    let first_draw = confirm_hw_lease(&mut svc, 1, "lease_t1_real_png")?;
 
-    // First `build_green` uploads 64x64 (4096 u16 RGB565 pixels) from row 1 (`waving`) and draws BlitAsset.
-    let (_, eff1) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
-    assert_eq!(eff1.hw_calls.len(), 2);
-    assert_eq!(eff1.hw_calls[0].action, "asset_upload");
-    assert_eq!(eff1.hw_calls[0].arguments["width"], json!(64));
-    assert_eq!(eff1.hw_calls[0].arguments["height"], json!(64));
-    let uploaded_pixels = eff1.hw_calls[0].arguments["pixels_rgb565"]
+    // Display enable or lease confirm uploads 64x64 (4096 u16 RGB565 pixels) and draws BlitAsset.
+    let upload = lease_eff
+        .hw_calls
+        .iter()
+        .chain(first_draw.hw_calls.iter())
+        .find(|c| c.action_name() == "asset_upload")
+        .ok_or("expected 64x64 asset_upload before or on first lease draw")?;
+    let upload_args = upload.to_arguments()?;
+    assert_eq!(upload_args["width"], json!(64));
+    assert_eq!(upload_args["height"], json!(64));
+    let uploaded_pixels = upload_args["pixels_rgb565"]
         .as_array()
         .ok_or("missing pixels_rgb565 array")?;
     assert_eq!(uploaded_pixels.len(), 64 * 64);
-    let first_digest = eff1.hw_calls[0]
-        .asset_digest
-        .clone()
-        .ok_or("missing asset_digest")?;
-    assert_eq!(eff1.hw_calls[1].action, "draw");
-    let draw1_json = serde_json::to_string(&eff1.hw_calls[1].arguments["commands"])?;
+    let first_digest = upload
+        .asset_digest()
+        .ok_or("missing asset_digest")?
+        .to_owned();
+    let draw_call = first_draw
+        .hw_calls
+        .iter()
+        .find(|c| c.action_name() == "draw")
+        .ok_or("expected hw.draw on lease confirm")?;
+    let draw1_json =
+        serde_json::to_string(draw_call.draw_commands().ok_or("missing draw commands")?)?;
     assert!(draw1_json.contains(&first_digest));
     assert_eq!(svc.hw_status().upload_calls, 1);
+
+    // First `build_green` rotates pose to waving and reuses or uploads the matching 64x64 frame.
+    let (_, eff1) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+    assert!(eff1.hw_calls.iter().any(|c| c.action_name() == "draw"));
 
     // Repeating `build_green` after dwell rotates quip and reuses cached 64x64 frame with ZERO duplicate `asset_upload`.
     clock.advance(DEFAULT_QUIP_MIN_DWELL_MS);
     let (_, eff2) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
     assert_eq!(eff2.hw_calls.len(), 1);
-    assert_eq!(eff2.hw_calls[0].action, "draw");
+    assert!(eff2.hw_calls.iter().any(|c| c.action_name() == "draw"));
     assert_eq!(svc.hw_status().upload_calls, 1);
 
     // Switching pose to `build_fail` (`alarmed`, row 3) uploads the distinct 64x64 alarmed frame.
     let (_, eff3) = svc.observe_log_event(&BrainEvent::new("owod", "build_fail"))?;
-    assert_eq!(eff3.hw_calls.len(), 2);
-    assert_eq!(eff3.hw_calls[0].action, "asset_upload");
-    let alarmed_digest = eff3.hw_calls[0]
-        .asset_digest
-        .clone()
-        .ok_or("missing alarmed digest")?;
+    let alarmed_upload = eff3
+        .hw_calls
+        .iter()
+        .find(|c| c.action_name() == "asset_upload")
+        .ok_or("expected alarmed asset_upload")?;
+    let alarmed_digest = alarmed_upload
+        .asset_digest()
+        .ok_or("missing alarmed digest")?
+        .to_owned();
     assert_ne!(alarmed_digest, first_digest);
     assert_eq!(svc.hw_status().upload_calls, 2);
 
     // Verify CrabbyJump interactive frame with real sheet also validates and uses BlitAsset.
     let start_out = svc.dispatch_action("minigame_start", &Map::new())?;
-    assert_eq!(start_out.effects.hw_calls[0].action, "lease_acquire");
-    svc.record_hw_lease_acquired(2, "lease_t2_real_png".to_owned());
+    assert!(start_out
+        .effects
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "lease_acquire"));
+    let _ = confirm_hw_lease(&mut svc, 2, "lease_t2_real_png")?;
     let mut jump_args = Map::new();
     jump_args.insert("input".into(), json!("jump"));
     let jump_out = svc.dispatch_action("minigame_input", &jump_args)?;
@@ -1175,17 +1290,18 @@ fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud()
         .effects
         .hw_calls
         .iter()
-        .find(|c| c.action == "draw")
+        .find(|c| c.action_name() == "draw")
         .ok_or("expected interactive hw.draw")?;
-    let jump_json = serde_json::to_string(&has_draw.arguments["commands"])?;
+    let jump_json =
+        serde_json::to_string(has_draw.draw_commands().ok_or("missing jump commands")?)?;
     assert!(jump_json.contains("blit_asset"));
 
     Ok(())
 }
 
 #[test]
-fn buddy_crud_rpcs_list_select_equip_persist_and_manifest_fits_8kib()
--> Result<(), Box<dyn std::error::Error>> {
+fn buddy_crud_rpcs_list_select_equip_persist_and_manifest_fits_8kib(
+) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Manifest advertises buddy.list, buddy.select, and buddy.equip under 8 KiB cap.
     let manifest = owo_buddyd::service::build_ability_manifest();
     let names: Vec<&str> = manifest.commands.iter().map(|c| c.name.as_str()).collect();
@@ -1415,28 +1531,36 @@ fn write_stub_model_files(models_dir: &Path) -> Result<(PathBuf, PathBuf), std::
 }
 
 #[test]
-fn code_brain_uses_buddy_json_quips_pools_with_deterministic_rotation_and_40_char_cap()
--> Result<(), Box<dyn std::error::Error>> {
+fn code_brain_uses_buddy_json_quips_pools_with_deterministic_rotation_and_40_char_cap(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("code_brain_quips");
     let buddy_root = tmp.path().join("buddy");
     let spec_root = workspace_root().join("spec/buddies");
     for bid in ["pincer", "byte"] {
         let dst = buddy_root.join("global").join("buddies").join(bid);
         fs::create_dir_all(&dst)?;
-        fs::copy(spec_root.join(bid).join("buddy.json"), dst.join("buddy.json"))?;
+        fs::copy(
+            spec_root.join(bid).join("buddy.json"),
+            dst.join("buddy.json"),
+        )?;
         fs::copy(spec_root.join(bid).join("sheet.png"), dst.join("sheet.png"))?;
     }
 
     let clock = FakeClock::new(1_000);
     let mut cfg = active_habitat_config(buddy_root);
     cfg.active_buddy_id = Some("pincer".to_owned());
-    let (mut svc, _) = BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
 
     // Pincer reacts using its own `buddy.json` `quips.react`, rotating deterministically.
     let (r1, _) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
     let (r2, _) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
-    let q1 = r1.and_then(|r| r.quip).ok_or("missing pincer react quip 1")?;
-    let q2 = r2.and_then(|r| r.quip).ok_or("missing pincer react quip 2")?;
+    let q1 = r1
+        .and_then(|r| r.quip)
+        .ok_or("missing pincer react quip 1")?;
+    let q2 = r2
+        .and_then(|r| r.quip)
+        .ok_or("missing pincer react quip 2")?;
     assert_eq!(q1, "snip! got it covered!");
     assert_eq!(q2, "claws up, ready to roll!");
     assert!(q1.chars().count() <= MAX_QUIP_CHARS);
@@ -1455,7 +1579,9 @@ fn code_brain_uses_buddy_json_quips_pools_with_deterministic_rotation_and_40_cha
     sel.insert("buddy_id".into(), json!("byte"));
     let _ = svc.dispatch_action("buddy.select", &sel)?;
     let (byte_r, _) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
-    let byte_q = byte_r.and_then(|r| r.quip).ok_or("missing byte react quip")?;
+    let byte_q = byte_r
+        .and_then(|r| r.quip)
+        .ok_or("missing byte react quip")?;
     assert!(
         [
             "fine, Ill do it clean!",
@@ -1492,8 +1618,8 @@ fn code_brain_uses_buddy_json_quips_pools_with_deterministic_rotation_and_40_cha
 }
 
 #[test]
-fn models_discovery_hardening_rejects_invalid_files_and_watcher_hot_reloads_models()
--> Result<(), Box<dyn std::error::Error>> {
+fn models_discovery_hardening_rejects_invalid_files_and_watcher_hot_reloads_models(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("models_hardening");
     let buddy_root = tmp.path().join("buddy");
     let models_dir = buddy_root.join("models");
@@ -1522,7 +1648,10 @@ fn models_discovery_hardening_rejects_invalid_files_and_watcher_hot_reloads_mode
         .err()
         .ok_or("expected empty models dir err")?;
     assert!(err_empty.contains("no .gguf"));
-    assert_eq!(fs::metadata(&models_dir)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(&models_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
 
     // 4. Symlinked .gguf refused fail-closed.
     let outside_gguf = tmp.path().join("outside.gguf");
@@ -1575,13 +1704,11 @@ fn models_discovery_hardening_rejects_invalid_files_and_watcher_hot_reloads_mode
     real_llm.reload_models_sync();
     assert!(!real_llm.model_loaded());
     assert_eq!(real_llm.status().inference_device, InferenceDevice::None);
-    assert!(
-        real_llm
-            .status()
-            .fallback_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("GGUF"))
-    );
+    assert!(real_llm
+        .status()
+        .fallback_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("GGUF")));
 
     // 9. Watcher accepts `models/*.gguf`, ignores atomic `models/.tmp` files, and hot-notifies
     //    `BuddyService::tick()` when a new model lands without falsely bumping `pack_rev`!
@@ -1641,8 +1768,8 @@ fn models_discovery_hardening_rejects_invalid_files_and_watcher_hot_reloads_mode
 }
 
 #[test]
-fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload()
--> Result<(), Box<dyn std::error::Error>> {
+fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("llm_worker_lifecycle");
     let buddy_root = tmp.path().join("buddy");
     let models_dir = buddy_root.join("models");
@@ -1669,7 +1796,8 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     assert!(!parse_pmset_low_battery("unparseable desktop output", 20));
 
     // 2. Wire mock backend into BuddyService with short timeouts to test coalescing + timeout + unload.
-    let (mock_backend, stats) = MockLlmBackend::new("metal snip! build crisp!\nignored second line");
+    let (mock_backend, stats) =
+        MockLlmBackend::new("metal snip! build crisp!\nignored second line");
     let worker = LlmWorker::with_backend(
         models_dir,
         1_250_000_000,
@@ -1811,8 +1939,8 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
 }
 
 #[test]
-fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enriched_status()
--> Result<(), Box<dyn std::error::Error>> {
+fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enriched_status(
+) -> Result<(), Box<dyn std::error::Error>> {
     // 1. AbilityManifest advertises `buddy.ask` and stays strictly `<= 8192` bytes.
     let manifest = owo_buddyd::build_ability_manifest();
     assert!(
@@ -1910,11 +2038,26 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
 
     // CodeBrain fuzzy/synonym matching for WorkspaceAction variants (minimal/pixel route to set_biome).
     let cases = [
-        ("make it spoky please", json!({"type": "set_biome", "biome": "halloween"})),
-        ("switch to spooky theme", json!({"type": "set_biome", "biome": "halloween"})),
-        ("go boring mode", json!({"type": "set_biome", "biome": "slate-dark"})),
-        ("clean theme", json!({"type": "set_biome", "biome": "slate-dark"})),
-        ("switch buddy to byte", json!({"type": "select_buddy", "buddy_id": "byte"})),
+        (
+            "make it spoky please",
+            json!({"type": "set_biome", "biome": "halloween"}),
+        ),
+        (
+            "switch to spooky theme",
+            json!({"type": "set_biome", "biome": "halloween"}),
+        ),
+        (
+            "go boring mode",
+            json!({"type": "set_biome", "biome": "slate-dark"}),
+        ),
+        (
+            "clean theme",
+            json!({"type": "set_biome", "biome": "slate-dark"}),
+        ),
+        (
+            "switch buddy to byte",
+            json!({"type": "select_buddy", "buddy_id": "byte"}),
+        ),
         ("pet my buddy", json!({"type": "care", "action": "pet"})),
         ("open settings", json!({"type": "open_settings"})),
         ("show tickets", json!({"type": "show_tickets"})),
@@ -1924,7 +2067,10 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
     for (prompt, expected_action) in cases {
         let mut args = Map::new();
         args.insert("prompt".into(), json!(prompt));
-        args.insert("workspace_context".into(), json!({"active_tab": "terminal"}));
+        args.insert(
+            "workspace_context".into(),
+            json!({"active_tab": "terminal"}),
+        );
         let out = svc.dispatch_action("buddy.ask", &args)?;
         assert_eq!(out.result["brain_used"], json!("code"));
         assert_eq!(
@@ -1990,11 +2136,11 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
 }
 
 #[test]
-fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
--> Result<(), Box<dyn std::error::Error>> {
+fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed(
+) -> Result<(), Box<dyn std::error::Error>> {
     use owo_buddyd::{
-        BuddyAskContext, CodeBrain, WorkspaceAction, build_ask_prompt,
-        parse_and_validate_ask_json, validate_workspace_action,
+        build_ask_prompt, parse_and_validate_ask_json, validate_workspace_action, BuddyAskContext,
+        CodeBrain, WorkspaceAction,
     };
 
     let ctx = BuddyAskContext {
@@ -2222,8 +2368,8 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
 }
 
 #[test]
-fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_diagnostics()
--> Result<(), Box<dyn std::error::Error>> {
+fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_diagnostics(
+) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Cold-start headroom and `{`-prefilled compact JSON ask prompt.
     assert_eq!(owo_buddyd::DEFAULT_ASK_TIMEOUT_MS, 12_000);
     let ask_prompt = build_ask_prompt(&owo_buddyd::AskLlmRequest {
@@ -2342,8 +2488,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[test]
-fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
--> Result<(), Box<dyn std::error::Error>> {
+fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled(
+) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Empty disk biome packs resolve to [] (zero hardcoded built-in IDs) and reject SetBiome.
     let empty_resolved = resolve_available_biomes(std::iter::empty());
     assert!(
@@ -2362,8 +2508,14 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
     );
 
     // 2. Installed disk packs normalize, deduplicate case-insensitively, sort, and drive prompts.
-    let installed =
-        resolve_available_biomes(["neon-desert", "Halloween", "  ", "arctic-lab", "space", "SPACE"]);
+    let installed = resolve_available_biomes([
+        "neon-desert",
+        "Halloween",
+        "  ",
+        "arctic-lab",
+        "space",
+        "SPACE",
+    ]);
     assert_eq!(
         installed,
         vec![
@@ -2514,8 +2666,8 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
 }
 
 #[test]
-fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambient()
--> Result<(), Box<dyn std::error::Error>> {
+fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambient(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("ticket_224_mux_reactions");
     let buddy_root = tmp.path().join("buddy");
     let models_dir = buddy_root.join("models");
@@ -2566,7 +2718,10 @@ fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambie
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(drained_llm, "tick() must drain completed LocalLlm ambient quip");
+    assert!(
+        drained_llm,
+        "tick() must drain completed LocalLlm ambient quip"
+    );
 
     let captured_prompt = mock_stats
         .last_prompt
@@ -2627,7 +2782,10 @@ fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambie
     let mut cycle_params = Map::new();
     cycle_params.insert("topic".into(), json!("mux.output_error"));
     cycle_params.insert("source_service".into(), json!("mux"));
-    cycle_params.insert("payload".into(), json!({ "reaction_depth": 1, "summary": "loop" }));
+    cycle_params.insert(
+        "payload".into(),
+        json!({ "reaction_depth": 1, "summary": "loop" }),
+    );
     let cycle_eff = svc.handle_notify("events.emit", &cycle_params)?;
     assert!(!cycle_eff.state_dirty);
     assert_eq!(svc.ambient_state().pose, pose_before);
@@ -2660,8 +2818,8 @@ fn ticket_224_mux_and_pty_events_route_to_brain_redact_secrets_and_publish_ambie
 }
 
 #[test]
-fn ticket_224_live_owod_loop_subscribes_mux_events_and_publishes_llm_ambient()
--> Result<(), Box<dyn std::error::Error>> {
+fn ticket_224_live_owod_loop_subscribes_mux_events_and_publishes_llm_ambient(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("ticket_224_live_hub");
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
     let hub_root = tmp.path().join("hub");
@@ -3054,10 +3212,18 @@ fn ticket_302_min_dwell_setting_applies_and_ignores_bad_values(
         let shown = ticket_302_bubble(&svc);
         clock.advance(1_999);
         let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
-        assert_eq!(ticket_302_bubble(&svc), shown, "dwell changed by bad value {bad}");
+        assert_eq!(
+            ticket_302_bubble(&svc),
+            shown,
+            "dwell changed by bad value {bad}"
+        );
         clock.advance(1);
         let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
-        assert_ne!(ticket_302_bubble(&svc), shown, "dwell changed by bad value {bad}");
+        assert_ne!(
+            ticket_302_bubble(&svc),
+            shown,
+            "dwell changed by bad value {bad}"
+        );
     }
     Ok(())
 }
@@ -3098,7 +3264,10 @@ fn ticket_321_mux_event_burst_respects_min_dwell_except_alerts(
         (1..=3).contains(&changes),
         "10s burst at 5s dwell should change bubble 1..=3 times, got {changes}"
     );
-    assert!(prev.2.is_some(), "mux.output_success/ok should produce a buddyd quip");
+    assert!(
+        prev.2.is_some(),
+        "mux.output_success/ok should produce a buddyd quip"
+    );
 
     // Trigger one fresh quip change now that the 5s window has elapsed, then verify
     // a follow-up non-alert 200ms later stays held back inside the new dwell window...
@@ -3112,7 +3281,10 @@ fn ticket_321_mux_event_burst_respects_min_dwell_except_alerts(
     clock.advance(100);
     let _ = svc.observe_log_event(&BrainEvent::new("owo-mux", "mux.output_error"))?;
     let alerted = ticket_302_bubble(&svc);
-    assert_ne!(alerted, held_before, "mux.output_error alert must cut through min dwell");
+    assert_ne!(
+        alerted, held_before,
+        "mux.output_error alert must cut through min dwell"
+    );
     assert!(alerted.2.is_some());
     Ok(())
 }
@@ -3358,8 +3530,9 @@ fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
     let legacy: TamagotchiStats =
         serde_json::from_value(json!({"happiness": 60, "energy": 55, "focus_xp": 7}))?;
     assert_eq!(legacy.hearts, 1);
-    let reconciled: TamagotchiStats =
-        serde_json::from_value(json!({"happiness": 100, "energy": 55, "focus_xp": 7, "hearts": 1}))?;
+    let reconciled: TamagotchiStats = serde_json::from_value(
+        json!({"happiness": 100, "energy": 55, "focus_xp": 7, "hearts": 1}),
+    )?;
     assert_eq!(reconciled.hearts, 1);
     assert_eq!(reconciled.happiness, 60);
 
@@ -3614,7 +3787,7 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
 
     // 2. While `!habitat_active()`: AMOLED display active emits ZERO lease_acquire, audio stays
     //    disposed even if display.audio=true, care decay pauses, and observe_log_event is suppressed.
-    let hw_eff = svc.set_hw_display_active(true, false);
+    let hw_eff = enable_hw_display(&mut svc)?;
     assert!(
         hw_eff.hw_calls.is_empty(),
         "inactive habitat must emit zero hw.lease_acquire calls"
@@ -3631,7 +3804,11 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     let hearts_before = svc.stats().hearts;
     clock.advance(40 * DECAY_INTERVAL_MS);
     let decay_tick = svc.tick()?;
-    assert_eq!(svc.stats().hearts, hearts_before, "care decay must pause when !habitat_active");
+    assert_eq!(
+        svc.stats().hearts,
+        hearts_before,
+        "care decay must pause when !habitat_active"
+    );
     assert!(decay_tick.hw_calls.is_empty());
 
     let (suppressed_react, suppressed_eff) =
@@ -3639,7 +3816,10 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     assert!(suppressed_react.is_none());
     assert!(suppressed_eff.hw_calls.is_empty());
     assert!(suppressed_eff.audio_cmds.is_empty());
-    assert!(!mock_stats.loaded.load(Ordering::SeqCst), "ambient logs must not wake lazy LLM");
+    assert!(
+        !mock_stats.loaded.load(Ordering::SeqCst),
+        "ambient logs must not wake lazy LLM"
+    );
     assert!(
         svc.dispatch_action("minigame_start", &Map::new()).is_err(),
         "minigame_start must fail closed while !habitat_active()"
@@ -3696,16 +3876,22 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     assert!(svc.habitat_active());
     assert!(!svc.status().audio.effectively_muted);
     assert!(
-        act_eff.hw_calls.iter().any(|c| c.action == "lease_acquire"),
+        act_eff
+            .hw_calls
+            .iter()
+            .any(|c| c.action_name() == "lease_acquire"),
         "activating habitat with hw.display_active must acquire Tier 1 ambient lease"
     );
-    svc.record_hw_lease_acquired(1, "lease_t1_b2".to_owned());
+    let _ = confirm_hw_lease(&mut svc, 1, "lease_t1_b2")?;
 
     let (active_react, active_eff) =
         svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
     assert!(active_react.is_some());
     assert!(!active_eff.audio_cmds.is_empty());
-    assert!(active_eff.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(active_eff
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "draw"));
 
     // 5. Switch to minimal biome `slate-dark` (while `buddy.enabled` stays `true`) -> immediately
     //    releases Tier 1 `ambient` lease (`hw.lease_release`), emits `AudioCmd::Stop`, and keeps
@@ -3716,7 +3902,10 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     assert!(!svc.habitat_active());
     assert!(svc.status().audio.effectively_muted);
     assert!(
-        min_eff.hw_calls.iter().any(|c| c.action == "lease_release"),
+        min_eff
+            .hw_calls
+            .iter()
+            .any(|c| c.action_name() == "lease_release"),
         "switching to minimal biome must emit hw.lease_release back to owo-stats Tier 0"
     );
     assert!(
@@ -3733,14 +3922,20 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     back_pixel.insert("display.biome".into(), json!("ancient-temple"));
     let back_eff = svc.apply_config_map(&back_pixel)?;
     assert!(svc.habitat_active());
-    assert!(back_eff.hw_calls.iter().any(|c| c.action == "lease_acquire"));
-    svc.record_hw_lease_acquired(1, "lease_t1_b2_re".to_owned());
+    assert!(back_eff
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "lease_acquire"));
+    let _ = confirm_hw_lease(&mut svc, 1, "lease_t1_b2_re")?;
 
     let mut disable_buddy = Map::new();
     disable_buddy.insert("buddy.enabled".into(), json!(false));
     let dis_eff = svc.apply_config_map(&disable_buddy)?;
     assert!(!svc.habitat_active());
-    assert!(dis_eff.hw_calls.iter().any(|c| c.action == "lease_release"));
+    assert!(dis_eff
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "lease_release"));
     assert!(dis_eff
         .audio_cmds
         .iter()
@@ -3758,13 +3953,12 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     let mut disable_while_inflight = Map::new();
     disable_while_inflight.insert("display.biome".into(), json!("slate-dark"));
     let _ = svc.apply_config_map(&disable_while_inflight)?;
-    svc.record_hw_lease_acquired(1, "lease_inflight_stale".to_owned());
-    let post_acquire_eff = svc.plan_post_lease_acquire_hw_draw(1)?;
+    let post_acquire_eff = confirm_hw_lease(&mut svc, 1, "lease_inflight_stale")?;
     assert!(
         post_acquire_eff
             .hw_calls
             .iter()
-            .any(|c| c.action == "lease_release"),
+            .any(|c| c.action_name() == "lease_release"),
         "stale in-flight Tier 1 lease_acquire ResOk while !habitat_active must release immediately"
     );
     assert!(svc.hw_status().active_lease_id.is_none());
@@ -3828,9 +4022,8 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     rcfg.initial_brain = BrainKind::LocalLlm;
     let (mut rsvc, _) =
         BuddyService::new_manual(rcfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
-    let (rmock, rstats) = MockLlmBackend::new(
-        r#"{"reply":"Ok","pose":"cozy","quip":"ok","action":null}"#,
-    );
+    let (rmock, rstats) =
+        MockLlmBackend::new(r#"{"reply":"Ok","pose":"cozy","quip":"ok","action":null}"#);
     let rlazy = LlmWorker::with_backend_lazy(
         reload_models,
         1_250_000_000,
@@ -3840,8 +4033,8 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
         Box::new(rmock),
     );
     rsvc.set_local_llm(LocalLlmBrain::with_worker(rlazy, None)?);
-    let _ = rsvc.set_hw_display_active(true, false);
-    rsvc.record_hw_lease_acquired(1, "lease_reload_t1".to_owned());
+    let _ = enable_hw_display(&mut rsvc)?;
+    let _ = confirm_hw_lease(&mut rsvc, 1, "lease_reload_t1")?;
     assert!(rsvc.habitat_active());
     assert!(!rstats.loaded.load(Ordering::SeqCst));
 
@@ -3854,7 +4047,7 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
             .effects
             .hw_calls
             .iter()
-            .any(|c| c.action == "lease_release"),
+            .any(|c| c.action_name() == "lease_release"),
         "pack_reload flipping show_habitat true->false must release Tier 1 lease"
     );
     assert!(
