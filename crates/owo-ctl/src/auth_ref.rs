@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::CtlError;
-use crate::model::{validate_host_id, RESERVED_HOST_ALL};
+use crate::model::{RESERVED_HOST_ALL, validate_host_id};
 
 /// Dangerous environment variables that `auth.resolve_ref` MUST NEVER inject.
 pub const FORBIDDEN_INJECTED_ENV_VARS: &[&str] = &[
@@ -351,8 +351,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_for_rejects_mismatched_target_and_forbidden_non_secret_env(
-    ) -> Result<(), AuthRefError> {
+    fn validate_for_rejects_mismatched_target_and_forbidden_non_secret_env()
+    -> Result<(), AuthRefError> {
         let mut resolved = sample();
         resolved.validate_for("local", "anthropic", Some("work"))?;
         match resolved.validate_for("local", "openai", Some("work")) {

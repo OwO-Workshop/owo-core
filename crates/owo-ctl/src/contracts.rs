@@ -4,11 +4,11 @@
 //! Product-internal domain types stay in their owning crates (`CHARTER.md` §3/§10).
 //! This module owns only genuine `>= 2`-product wire shapes.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
+use crate::MAX_STATE_PAYLOAD_BYTES;
 use crate::owor::{MAX_OWOR_FRAMEBUFFER_BYTES, OWOR_HEADER_BYTES};
 use crate::stream::{MAX_SHM_BYTES, SHM_HEADER_BYTES};
-use crate::MAX_STATE_PAYLOAD_BYTES;
 
 /// Canonical `print.status` / `mux.stage` StateTable payload budget (`4 KiB`).
 pub const PRINT_STATUS_MAX_BYTES: usize = MAX_STATE_PAYLOAD_BYTES;
@@ -117,7 +117,8 @@ impl PrintStatusProjection {
     #[must_use]
     pub fn from_map(payload: &Map<String, Value>) -> Self {
         let mut view = Self::default();
-        if let Some(id) = non_empty_str(payload, "device_id").or_else(|| non_empty_str(payload, "id"))
+        if let Some(id) =
+            non_empty_str(payload, "device_id").or_else(|| non_empty_str(payload, "id"))
         {
             view.device_id = id.to_owned();
         }
@@ -173,7 +174,10 @@ impl PrintStatusProjection {
             .get("nozzle_target_c")
             .and_then(Value::as_f64)
             .map(|v| v as f32);
-        view.bed_c = payload.get("bed_c").and_then(Value::as_f64).map(|v| v as f32);
+        view.bed_c = payload
+            .get("bed_c")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
         view.bed_target_c = payload
             .get("bed_target_c")
             .and_then(Value::as_f64)
@@ -269,7 +273,10 @@ impl PrintStatusProjection {
     #[must_use]
     pub fn to_map(&self) -> Map<String, Value> {
         let mut map = Map::new();
-        map.insert("device_id".to_owned(), Value::String(self.device_id.clone()));
+        map.insert(
+            "device_id".to_owned(),
+            Value::String(self.device_id.clone()),
+        );
         map.insert(
             "device_name".to_owned(),
             Value::String(self.device_name.clone()),

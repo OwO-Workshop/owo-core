@@ -4,19 +4,19 @@
 
 use std::time::Duration;
 
-use owo_ctl::{
-    AbilityManifest, CommandSpec, MAX_STATE_PAYLOAD_BYTES, RiskTier, StateDeltaParams, StateEntry,
-    StatePublishParams, SummaryState,
-};
 pub use owo_ctl::DisplayGateState;
+use owo_ctl::{
+    AbilityManifest, CommandSpec, RiskTier, StateDeltaParams, StateEntry, StatePublishParams,
+    SummaryState, MAX_STATE_PAYLOAD_BYTES,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::card::StatsCardFrame;
 use crate::error::StatsError;
 use crate::metrics::{
-    MetricsSampler, ProcessMemoryFootprint, SessionsSummary, StatsSnapshot, UsageMetrics,
-    clamp_pct, current_memory_footprint, truncate_ascii,
+    clamp_pct, current_memory_footprint, truncate_ascii, MetricsSampler, ProcessMemoryFootprint,
+    SessionsSummary, StatsSnapshot, UsageMetrics,
 };
 
 /// Registered service identifier on `owod` (`CHARTER.md` §10.1: no `_`).
@@ -297,9 +297,9 @@ impl StatsEngine {
         }
         match self.next_tick_mono_ms {
             None => WaitTimeout::After(Duration::ZERO),
-            Some(deadline) => WaitTimeout::After(Duration::from_millis(
-                deadline.saturating_sub(now_mono_ms),
-            )),
+            Some(deadline) => {
+                WaitTimeout::After(Duration::from_millis(deadline.saturating_sub(now_mono_ms)))
+            }
         }
     }
 
@@ -475,14 +475,10 @@ impl StatsEngine {
         }
         if matches!(key, "usage" | "quota" | "metrics" | "context") {
             let parsed_ctx = extract_opt_pct_field(payload, &["ctx_pct", "context_pct", "ctx"]);
-            let parsed_5h = extract_opt_pct_field(
-                payload,
-                &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"],
-            );
-            let parsed_7d = extract_opt_pct_field(
-                payload,
-                &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"],
-            );
+            let parsed_5h =
+                extract_opt_pct_field(payload, &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"]);
+            let parsed_7d =
+                extract_opt_pct_field(payload, &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"]);
             if let Some(next_usage) = self.usage.merge_from_map(payload) {
                 if parsed_ctx.is_some() {
                     self.ctx_from_ptyd = false;

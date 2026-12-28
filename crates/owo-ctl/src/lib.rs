@@ -11,9 +11,9 @@ pub mod codec;
 pub mod contracts;
 pub mod error;
 pub mod hash;
-pub mod hw_display;
 pub mod helper;
 pub mod host;
+pub mod hw_display;
 pub mod io_poll;
 #[cfg(feature = "keychain")]
 pub mod keychain;
@@ -94,15 +94,10 @@ pub const MAX_CONNECTIONS: usize = 64;
 pub const RESERVED_HEALTH_SLOTS: usize = 4;
 
 pub use auth_ref::{
-    validate_injected_env_var_name, validate_resolved_profile_slug, AuthRefError, ResolvedAuthRef,
-    FORBIDDEN_INJECTED_ENV_VARS,
+    AuthRefError, FORBIDDEN_INJECTED_ENV_VARS, ResolvedAuthRef, validate_injected_env_var_name,
+    validate_resolved_profile_slug,
 };
 pub use client::{CtlClient, DaemonSession, PeerReverifyFn, SyncCursor, SyncStep};
-pub use contracts::{
-    shed_print_status_budget, MuxStageProjection, PrintStatusAmsSlot, PrintStatusHmsAlert,
-    PrintStatusProjection, DEFAULT_CAMERA_FRAME_MAX_BYTES, MAX_CAMERA_FRAME_BYTES,
-    PRINT_CAMERA_SHM_REQUEST_BYTES, PRINT_STATUS_MAX_BYTES,
-};
 pub use clock::{Clock, UptimeClock};
 pub use codec::{
     BorrowedRawEnvelope, FRAME_HEADER_LEN, FrameDecoder, RawEnvelope, RawWireFrame, WireFrame,
@@ -112,6 +107,11 @@ pub use codec::{
     read_raw_wire_frame, read_wire_frame, validate_frame_len, write_frame, write_raw_frame,
     write_wire_frame,
 };
+pub use contracts::{
+    DEFAULT_CAMERA_FRAME_MAX_BYTES, MAX_CAMERA_FRAME_BYTES, MuxStageProjection,
+    PRINT_CAMERA_SHM_REQUEST_BYTES, PRINT_STATUS_MAX_BYTES, PrintStatusAmsSlot,
+    PrintStatusHmsAlert, PrintStatusProjection, shed_print_status_budget,
+};
 pub use error::{
     CtlError, ErrorCode, ErrorObject, ErrorReason, MAX_ERROR_REASON_BYTES, is_valid_approval_id,
 };
@@ -119,15 +119,15 @@ pub use hash::{
     Sha256, blake3_hash, blake3_hex, bytes_to_lower_hex, crc32, rgb8_to_rgb565, sha256_hash,
     sha256_hex,
 };
-pub use hw_display::{
-    compute_hw_asset_blake3, AssetUploadParams, AudioPolicy, DisplayClientGate, DisplayGateState,
-    DrawRequestParams,
-    HwDisplayClient, HwDisplayIntent, LeaseAcquireParams, LeaseReleaseParams,
-    DEFAULT_HW_LEASE_TTL_MS, FALLBACK_LEASE_RENEW_MARGIN_MS, FALLBACK_LEASE_TTL_MS, FALLBACK_TIER,
-    HW_LEASE_ERR_BACKOFF_MS, HW_LEASE_INFLIGHT_TIMEOUT_MS, HW_LEASE_RENEW_AFTER_MS,
-};
 pub use host::{
     DaemonHost, HostEvent, HostRpcSlot, HostStep, PendingStreamOpen, ReactorOutcome, StepAction,
+};
+pub use hw_display::{
+    AssetUploadParams, AudioPolicy, DEFAULT_HW_LEASE_TTL_MS, DisplayClientGate, DisplayGateState,
+    DrawRequestParams, FALLBACK_LEASE_RENEW_MARGIN_MS, FALLBACK_LEASE_TTL_MS, FALLBACK_TIER,
+    HW_LEASE_ERR_BACKOFF_MS, HW_LEASE_INFLIGHT_TIMEOUT_MS, HW_LEASE_RENEW_AFTER_MS,
+    HwDisplayClient, HwDisplayIntent, LeaseAcquireParams, LeaseReleaseParams,
+    compute_hw_asset_blake3,
 };
 pub use io_poll::{
     DirWatcher, EventReactor, FdPoller, FdPollerWaker, PollEvent, PollInterest, PollReady,

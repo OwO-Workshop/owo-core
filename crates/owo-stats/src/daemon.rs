@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     drain_wake_fd, AudioPolicy, BackoffConfig, Clock, CtlError, DaemonHost, Envelope, ErrorCode,
     ErrorObject, EventReactor, HelloParams, HostEvent, HwDisplayClient, HwDisplayIntent,
-    PeerAuthPolicy, PollEvent, ProductDaemonRunner, RegisterParams, RunnerExit,
-    ServiceCallParams, SessionExit, StateDeltaParams, StateEntry, StateGetParams, StateGetResult,
-    StateWatchParams, StateWatchResult, SyncCursor, WakePipe, WakePipeWaker, FEATURE_RPC_CANCEL,
-    FALLBACK_LEASE_TTL_MS,
+    PeerAuthPolicy, PollEvent, ProductDaemonRunner, RegisterParams, RunnerExit, ServiceCallParams,
+    SessionExit, StateDeltaParams, StateEntry, StateGetParams, StateGetResult, StateWatchParams,
+    StateWatchResult, SyncCursor, WakePipe, WakePipeWaker, FALLBACK_LEASE_TTL_MS,
+    FEATURE_RPC_CANCEL,
 };
 use serde_json::{json, Map, Value};
 
@@ -823,7 +823,8 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             PendingRpc::HwLeaseAcquire { .. } => {
                 self.owned_lease_id = None;
                 self.lease_expires_mono_ms = 0;
-                self.hw_client.record_lease_acquire_failed(self.clock.now_ms());
+                self.hw_client
+                    .record_lease_acquire_failed(self.clock.now_ms());
             }
             PendingRpc::HwDraw {
                 lease_id,
