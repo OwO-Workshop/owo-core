@@ -19,13 +19,12 @@ use owo_buddyd::{
     validate_workspace_action, verify_png_complete, BrainEvent, BrainKind, BuddyBrain,
     BuddyBrainRuntime, BuddyDb, BuddyError, BuddyMigration, BuddyProfileRow, BuddyService,
     BuddyServiceConfig, CareAction, CodeBrain, DaemonExitReason, DbVersionRecord, DiscoveredModel,
-    HwDisplayStateDelta, HwReply, InferenceDevice, LlmBackend, LlmWorker, LocalLlmBrain,
-    MiniGameFrame, MiniGameInput, NewLedgerEntry, OffBrain, PackWatcher, PropFsm, TamagotchiStats,
-    WorkspaceAction, AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID,
-    CONFIG_KEY_QUIP_MIN_DWELL_MS, CRABBY_JUMP_ID, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS,
-    DEBOUNCE_STAGE2_MS, DECAY_INTERVAL_MS, DEFAULT_QUIP_MIN_DWELL_MS, ENERGY_MAX, ENERGY_MIN,
-    HAPPINESS_MIN, HEARTS_MAX, LAZY_UNLOADED_REASON, MAX_QUIP_CHARS, UNTRUSTED_CLOSE_TAG,
-    UNTRUSTED_OPEN_TAG,
+    HwReply, InferenceDevice, LlmBackend, LlmWorker, LocalLlmBrain, MiniGameFrame, MiniGameInput,
+    NewLedgerEntry, OffBrain, PackWatcher, PropFsm, TamagotchiStats, WorkspaceAction,
+    AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, CONFIG_KEY_QUIP_MIN_DWELL_MS,
+    CRABBY_JUMP_ID, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS,
+    DECAY_INTERVAL_MS, DEFAULT_QUIP_MIN_DWELL_MS, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN,
+    HEARTS_MAX, LAZY_UNLOADED_REASON, MAX_QUIP_CHARS, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG,
 };
 use owo_ctl::{
     read_frame, recv_stream_fd, write_frame, AudioCmd, ClientIdentity, Clock, CtlClient, Envelope,
@@ -99,6 +98,7 @@ fn confirm_hw_lease(
     tier: u8,
     lease_id: &str,
 ) -> Result<owo_buddyd::BuddyEffects, BuddyError> {
+    // Habitat-off abandons the in-flight acquire, so a late grant may arrive with no generation.
     let generation = svc.hw_lease_acquire_generation().unwrap_or(0);
     svc.handle_hw_reply(HwReply::LeaseAcquired {
         requested_tier: tier,
@@ -108,12 +108,15 @@ fn confirm_hw_lease(
     })
 }
 
-fn enable_hw_display(svc: &mut BuddyService) -> owo_buddyd::BuddyEffects {
-    svc.apply_hw_display_state_delta(HwDisplayStateDelta {
-        active: true,
-        audio_muted: false,
-        broker_restarted: false,
-    })
+fn enable_hw_display(svc: &mut BuddyService) -> Result<owo_buddyd::BuddyEffects, BuddyError> {
+    let mut params = Map::new();
+    params.insert("service_id".into(), json!("hw"));
+    params.insert("key".into(), json!("hw.display_active"));
+    params.insert(
+        "payload".into(),
+        json!({ "active": true, "terminal_connected": true, "audio_muted": false }),
+    );
+    svc.handle_notify("state.delta", &params)
 }
 
 /// Generates a minimal, spec-valid PNG with exact dimensions, valid CRC32 chunks, and `IEND`.
@@ -726,7 +729,7 @@ fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate(
     ));
 
     // Activate `hw.display_active == true` -> acquires Tier 1 and never draws with a fake lease_id.
-    let hw_on = enable_hw_display(&mut svc);
+    let hw_on = enable_hw_display(&mut svc)?;
     assert!(
         hw_on
             .hw_calls
@@ -1212,7 +1215,7 @@ fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud(
     assert_eq!(svc.hw_status().upload_calls, 0);
 
     // Enable hardware display & confirm Tier 1 lease.
-    let lease_eff = enable_hw_display(&mut svc);
+    let lease_eff = enable_hw_display(&mut svc)?;
     assert!(lease_eff
         .hw_calls
         .iter()
@@ -3784,7 +3787,7 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
 
     // 2. While `!habitat_active()`: AMOLED display active emits ZERO lease_acquire, audio stays
     //    disposed even if display.audio=true, care decay pauses, and observe_log_event is suppressed.
-    let hw_eff = enable_hw_display(&mut svc);
+    let hw_eff = enable_hw_display(&mut svc)?;
     assert!(
         hw_eff.hw_calls.is_empty(),
         "inactive habitat must emit zero hw.lease_acquire calls"
@@ -4030,7 +4033,7 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
         Box::new(rmock),
     );
     rsvc.set_local_llm(LocalLlmBrain::with_worker(rlazy, None)?);
-    let _ = enable_hw_display(&mut rsvc);
+    let _ = enable_hw_display(&mut rsvc)?;
     let _ = confirm_hw_lease(&mut rsvc, 1, "lease_reload_t1")?;
     assert!(rsvc.habitat_active());
     assert!(!rstats.loaded.load(Ordering::SeqCst));

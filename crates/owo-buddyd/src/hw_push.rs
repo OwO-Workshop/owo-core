@@ -590,6 +590,7 @@ pub struct HwDisplayPusher {
     lease_acquired_mono_ms: Option<u64>,
     lease_acquire_inflight: Option<(u8, u64, u64)>,
     lease_acquire_generation: u64,
+    deferred_unmatched_lease_ids: BTreeSet<String>,
     lease_retry_after_ms: u64,
     lease_retry_tier: Option<u8>,
     uploaded_asset_hashes: BTreeSet<String>,
@@ -675,6 +676,30 @@ impl HwDisplayPusher {
         }
     }
 
+    fn stash_or_release_unmatched_grant(&mut self, lease_id: String) -> Vec<HwIntent> {
+        if self.lease_acquire_inflight.is_some() {
+            self.deferred_unmatched_lease_ids.insert(lease_id);
+            Vec::new()
+        } else {
+            vec![HwIntent::LeaseRelease {
+                lease_id,
+                owner_id: HW_OWNER_ID.to_owned(),
+            }]
+        }
+    }
+
+    fn take_deferred_releases(&mut self, keep_lease_id: Option<&str>) -> Vec<HwIntent> {
+        let deferred = std::mem::take(&mut self.deferred_unmatched_lease_ids);
+        deferred
+            .into_iter()
+            .filter(|lease_id| keep_lease_id != Some(lease_id.as_str()))
+            .map(|lease_id| HwIntent::LeaseRelease {
+                lease_id,
+                owner_id: HW_OWNER_ID.to_owned(),
+            })
+            .collect()
+    }
+
     fn record_lease_acquire_failed(
         &mut self,
         requested_tier: u8,
@@ -715,7 +740,7 @@ impl HwDisplayPusher {
 
     /// Generation of the in-flight `hw.lease_acquire`, if one is outstanding.
     #[must_use]
-    pub fn inflight_lease_acquire_generation(&self) -> Option<u64> {
+    pub(crate) fn inflight_lease_acquire_generation(&self) -> Option<u64> {
         self.lease_acquire_inflight
             .map(|(_, generation, _)| generation)
     }
@@ -1194,6 +1219,7 @@ impl HwDisplayPusher {
                 self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
             }
             self.abandon_inflight_acquire();
+            intents.extend(self.take_deferred_releases(None));
             if let Some(release) = self.plan_lease_release() {
                 intents.push(release);
             }
@@ -1275,12 +1301,11 @@ impl HwDisplayPusher {
                 let inflight_matches = self.inflight_matches(requested_tier, generation);
                 let held_same_lease = self.active_lease_id.as_deref() == Some(lease_id.as_str());
                 if !inflight_matches && !held_same_lease {
-                    return Ok(vec![HwIntent::LeaseRelease {
-                        lease_id,
-                        owner_id: HW_OWNER_ID.to_owned(),
-                    }]);
+                    return Ok(self.stash_or_release_unmatched_grant(lease_id));
                 }
+                let accepted_lease_id = lease_id.clone();
                 self.record_lease_acquired(resolved_tier, lease_id, view.now_ms);
+                let mut intents = self.take_deferred_releases(Some(accepted_lease_id.as_str()));
                 let desired = Self::desired_tier(view);
                 let should_release = !self.projection_active(view)
                     || (resolved_tier == HW_TIER_INTERACTIVE && view.minigame_frame.is_none())
@@ -1288,16 +1313,15 @@ impl HwDisplayPusher {
                         && view.minigame_frame.is_none()
                         && resolved_tier == HW_TIER_INTERACTIVE);
                 if should_release || !self.projection_active(view) {
-                    let mut intents = Vec::new();
                     if let Some(release) = self.plan_lease_release() {
                         intents.push(release);
                     }
                     return Ok(intents);
                 }
                 if resolved_tier != desired {
-                    return self.sync(view, false);
+                    intents.extend(self.sync(view, false)?);
+                    return Ok(intents);
                 }
-                let mut intents = Vec::new();
                 if resolved_tier == HW_TIER_AMBIENT {
                     self.last_ambient_draw_ms = view.now_ms;
                 }
@@ -1308,8 +1332,14 @@ impl HwDisplayPusher {
                 requested_tier,
                 generation,
             } => {
+                let matched = self.inflight_matches(requested_tier, generation);
                 self.record_lease_acquire_failed(requested_tier, generation, view.now_ms);
-                Ok(Vec::new())
+                if matched {
+                    let keep = self.active_lease_id.clone();
+                    Ok(self.take_deferred_releases(keep.as_deref()))
+                } else {
+                    Ok(Vec::new())
+                }
             }
             HwReply::AssetUploadFailed { digest } => {
                 self.rollback_asset_upload(&digest);
@@ -1326,7 +1356,9 @@ impl HwDisplayPusher {
 
     /// Releases any held lease on daemon shutdown.
     pub fn shutdown(&mut self) -> Vec<HwIntent> {
-        self.plan_lease_release().into_iter().collect()
+        let mut intents = self.take_deferred_releases(None);
+        intents.extend(self.plan_lease_release());
+        intents
     }
 
     /// Next hardware deadline in milliseconds from `view.now_ms`, or `None` when idle.
@@ -2149,10 +2181,10 @@ mod tests {
             },
             &test_view(&snapshot, true, 3_150, None),
         )?;
-        assert!(matches!(
-            stale.as_slice(),
-            [HwIntent::LeaseRelease { lease_id, .. }] if lease_id == "lease_stale_A"
-        ));
+        assert!(
+            released_lease_ids(&stale).is_empty(),
+            "stale distinct-id grant must wait for the current acquire reply; got {stale:?}"
+        );
         assert!(pusher.status().active_lease_id.is_none());
 
         let newer = pusher.on_reply(
@@ -2165,9 +2197,11 @@ mod tests {
             &test_view(&snapshot, true, 3_200, None),
         )?;
         assert!(
-            newer
-                .iter()
-                .all(|intent| !matches!(intent, HwIntent::LeaseRelease { .. })),
+            released_lease_ids(&newer).contains(&"lease_stale_A"),
+            "newer grant must release the stashed stale id; got {newer:?}"
+        );
+        assert!(
+            !released_lease_ids(&newer).contains(&"lease_newer_B"),
             "newer same-tier grant must not be released; got {newer:?}"
         );
         assert_eq!(
@@ -2201,10 +2235,10 @@ mod tests {
             },
             &test_view(&snapshot, true, 4_100, None),
         )?;
-        assert!(matches!(
-            stale.as_slice(),
-            [HwIntent::LeaseRelease { lease_id, .. }] if lease_id == "lease_old_display"
-        ));
+        assert!(
+            released_lease_ids(&stale).is_empty(),
+            "display-recycle stale grant must wait for the current acquire reply; got {stale:?}"
+        );
         assert!(pusher.status().active_lease_id.is_none());
 
         let newer = pusher.on_reply(
@@ -2217,9 +2251,11 @@ mod tests {
             &test_view(&snapshot, true, 4_150, None),
         )?;
         assert!(
-            newer
-                .iter()
-                .all(|intent| !matches!(intent, HwIntent::LeaseRelease { .. })),
+            released_lease_ids(&newer).contains(&"lease_old_display"),
+            "display-recycle grant must release the stashed stale id; got {newer:?}"
+        );
+        assert!(
+            !released_lease_ids(&newer).contains(&"lease_new_display"),
             "display-recycle grant must stay held; got {newer:?}"
         );
         assert_eq!(
@@ -2299,11 +2335,174 @@ mod tests {
             },
             &test_view(&snapshot, true, 7_150, None),
         )?;
-        assert!(matches!(
-            stale.as_slice(),
-            [HwIntent::LeaseRelease { lease_id, .. }] if lease_id == "lease_habitat_abandoned"
-        ));
+        assert!(
+            released_lease_ids(&stale).is_empty(),
+            "abandoned grant must wait while the resumed acquire is in flight; got {stale:?}"
+        );
         assert!(pusher.status().active_lease_id.is_none());
+
+        let newer = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: "lease_habitat_current".to_owned(),
+                generation: current,
+            },
+            &test_view(&snapshot, true, 7_200, None),
+        )?;
+        assert!(
+            released_lease_ids(&newer).contains(&"lease_habitat_abandoned"),
+            "resumed grant must release the abandoned id; got {newer:?}"
+        );
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_habitat_current")
+        );
+        Ok(())
+    }
+
+    fn released_lease_ids(intents: &[HwIntent]) -> Vec<&str> {
+        intents
+            .iter()
+            .filter_map(|intent| match intent {
+                HwIntent::LeaseRelease { lease_id, .. } => Some(lease_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stale_same_tier_shared_lease_id_after_inflight_retry_does_not_release_live_grant(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let first = pusher.sync(&test_view(&snapshot, true, 1_000, None), false)?;
+        let stale_generation = lease_acquire_generation(&first)?;
+        let retry = pusher.tick(&test_view(&snapshot, true, 3_100, None))?;
+        let newer_generation = lease_acquire_generation(&retry)?;
+        assert_ne!(stale_generation, newer_generation);
+        let shared = "lease_t1_000001";
+
+        let stale = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: shared.to_owned(),
+                generation: stale_generation,
+            },
+            &test_view(&snapshot, true, 3_150, None),
+        )?;
+        assert!(
+            released_lease_ids(&stale).is_empty(),
+            "stale shared-id grant must not release the live broker lease; got {stale:?}"
+        );
+
+        let newer = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: shared.to_owned(),
+                generation: newer_generation,
+            },
+            &test_view(&snapshot, true, 3_200, None),
+        )?;
+        assert!(
+            !released_lease_ids(&newer).contains(&shared),
+            "newer shared-id grant must keep the live broker lease; got {newer:?}"
+        );
+        assert_eq!(pusher.status().active_lease_id.as_deref(), Some(shared));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_same_tier_shared_lease_id_after_display_recycle_does_not_release_live_grant(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let first = pusher.sync(&test_view(&snapshot, true, 4_000, None), false)?;
+        let stale_generation = lease_acquire_generation(&first)?;
+        pusher.set_display_active(false);
+        pusher.set_display_active(true);
+        let recycled = pusher.sync(&test_view(&snapshot, true, 4_050, None), false)?;
+        let newer_generation = lease_acquire_generation(&recycled)?;
+        assert_ne!(stale_generation, newer_generation);
+        let shared = "lease_t1_000001";
+
+        let stale = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: shared.to_owned(),
+                generation: stale_generation,
+            },
+            &test_view(&snapshot, true, 4_100, None),
+        )?;
+        assert!(
+            released_lease_ids(&stale).is_empty(),
+            "display-recycle stale shared-id grant must not release; got {stale:?}"
+        );
+
+        let newer = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: shared.to_owned(),
+                generation: newer_generation,
+            },
+            &test_view(&snapshot, true, 4_150, None),
+        )?;
+        assert!(
+            !released_lease_ids(&newer).contains(&shared),
+            "display-recycle shared-id grant must stay held; got {newer:?}"
+        );
+        assert_eq!(pusher.status().active_lease_id.as_deref(), Some(shared));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_same_tier_shared_lease_id_after_habitat_recycle_does_not_release_live_grant(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let first = pusher.sync(&test_view(&snapshot, true, 7_000, None), false)?;
+        let abandoned = lease_acquire_generation(&first)?;
+        let _ = pusher.sync(&test_view(&snapshot, false, 7_050, None), false)?;
+        let resumed = pusher.sync(&test_view(&snapshot, true, 7_100, None), false)?;
+        let current = lease_acquire_generation(&resumed)?;
+        assert_ne!(abandoned, current);
+        let shared = "lease_t1_000001";
+
+        let stale = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: shared.to_owned(),
+                generation: abandoned,
+            },
+            &test_view(&snapshot, true, 7_150, None),
+        )?;
+        assert!(
+            released_lease_ids(&stale).is_empty(),
+            "habitat-recycle stale shared-id grant must not release; got {stale:?}"
+        );
+
+        let newer = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: shared.to_owned(),
+                generation: current,
+            },
+            &test_view(&snapshot, true, 7_200, None),
+        )?;
+        assert!(
+            !released_lease_ids(&newer).contains(&shared),
+            "habitat-recycle shared-id grant must stay held; got {newer:?}"
+        );
+        assert_eq!(pusher.status().active_lease_id.as_deref(), Some(shared));
         Ok(())
     }
 
@@ -2391,6 +2590,10 @@ mod tests {
         };
         let args = acquire.to_arguments()?;
         assert_eq!(args.get("tier").and_then(Value::as_u64), Some(2));
+        assert!(
+            args.get("generation").is_none(),
+            "acquire generation must stay local and off the broker wire"
+        );
         let draw = HwIntent::Draw {
             lease_id: "lease_draw".to_owned(),
             commands: vec![DrawCmd::Present],

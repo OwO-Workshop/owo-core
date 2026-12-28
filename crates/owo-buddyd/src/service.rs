@@ -653,56 +653,45 @@ impl BuddyService {
         }
     }
 
+    fn with_hw_pusher<R>(
+        &mut self,
+        op: impl FnOnce(&mut HwDisplayPusher, &BuddyHwView<'_>) -> R,
+    ) -> R {
+        let frame = self.current_minigame_frame();
+        let habitat_active = self.habitat_active();
+        let now_ms = self.clock.now_ms();
+        let view = BuddyHwView {
+            habitat_active,
+            minigame_frame: frame.as_ref(),
+            buddy_id: &self.active_buddy_id,
+            buddy_label: &self.active_buddy_label,
+            pose: &self.pose,
+            animation: &self.animation,
+            biome_id: &self.display_biome,
+            quip: self.quip.as_deref(),
+            stats: self.stats,
+            buddy_root: &self.buddy_root,
+            snapshot: self.watcher.snapshot(),
+            owner_pid: self.owner_pid,
+            owner_pidversion: self.owner_pidversion,
+            now_ms,
+        };
+        op(&mut self.hw, &view)
+    }
+
     fn apply_hw_intents(
         &mut self,
         effects: &mut BuddyEffects,
         reset_anim: bool,
     ) -> Result<(), BuddyError> {
-        let frame = self.current_minigame_frame();
-        let habitat_active = self.habitat_active();
-        let now_ms = self.clock.now_ms();
-        let view = BuddyHwView {
-            habitat_active,
-            minigame_frame: frame.as_ref(),
-            buddy_id: &self.active_buddy_id,
-            buddy_label: &self.active_buddy_label,
-            pose: &self.pose,
-            animation: &self.animation,
-            biome_id: &self.display_biome,
-            quip: self.quip.as_deref(),
-            stats: self.stats,
-            buddy_root: &self.buddy_root,
-            snapshot: self.watcher.snapshot(),
-            owner_pid: self.owner_pid,
-            owner_pidversion: self.owner_pidversion,
-            now_ms,
-        };
-        effects.hw_calls.extend(self.hw.sync(&view, reset_anim)?);
+        let hw_calls = self.with_hw_pusher(|hw, view| hw.sync(view, reset_anim))?;
+        effects.hw_calls.extend(hw_calls);
         Ok(())
     }
 
     /// Applies a typed hardware reply through the single `HwDisplayPusher` seam.
     pub fn handle_hw_reply(&mut self, reply: HwReply) -> Result<BuddyEffects, BuddyError> {
-        let frame = self.current_minigame_frame();
-        let habitat_active = self.habitat_active();
-        let now_ms = self.clock.now_ms();
-        let view = BuddyHwView {
-            habitat_active,
-            minigame_frame: frame.as_ref(),
-            buddy_id: &self.active_buddy_id,
-            buddy_label: &self.active_buddy_label,
-            pose: &self.pose,
-            animation: &self.animation,
-            biome_id: &self.display_biome,
-            quip: self.quip.as_deref(),
-            stats: self.stats,
-            buddy_root: &self.buddy_root,
-            snapshot: self.watcher.snapshot(),
-            owner_pid: self.owner_pid,
-            owner_pidversion: self.owner_pidversion,
-            now_ms,
-        };
-        let hw_calls = self.hw.on_reply(reply, &view)?;
+        let hw_calls = self.with_hw_pusher(|hw, view| hw.on_reply(reply, view))?;
         Ok(BuddyEffects {
             hw_calls,
             ..BuddyEffects::default()
@@ -710,33 +699,16 @@ impl BuddyService {
     }
 
     /// Applies a parsed `hw.display_active` observation through `HwDisplayPusher`.
-    pub fn apply_hw_display_state_delta(&mut self, delta: HwDisplayStateDelta) -> BuddyEffects {
+    fn apply_hw_display_state_delta(
+        &mut self,
+        delta: HwDisplayStateDelta,
+    ) -> Result<BuddyEffects, BuddyError> {
         let mut effects = BuddyEffects::default();
         self.audio.set_hw_overlay_muted(delta.audio_muted);
         effects.state_dirty = true;
-        let frame = self.current_minigame_frame();
-        let habitat_active = self.habitat_active();
-        let now_ms = self.clock.now_ms();
-        let view = BuddyHwView {
-            habitat_active,
-            minigame_frame: frame.as_ref(),
-            buddy_id: &self.active_buddy_id,
-            buddy_label: &self.active_buddy_label,
-            pose: &self.pose,
-            animation: &self.animation,
-            biome_id: &self.display_biome,
-            quip: self.quip.as_deref(),
-            stats: self.stats,
-            buddy_root: &self.buddy_root,
-            snapshot: self.watcher.snapshot(),
-            owner_pid: self.owner_pid,
-            owner_pidversion: self.owner_pidversion,
-            now_ms,
-        };
-        if let Ok(hw_calls) = self.hw.on_display_state_delta(delta, &view) {
-            effects.hw_calls = hw_calls;
-        }
-        effects
+        effects.hw_calls =
+            self.with_hw_pusher(|hw, view| hw.on_display_state_delta(delta, view))?;
+        Ok(effects)
     }
 
     /// Updates observed `OwO Speak` `Listening` state (fail-closed hard-mute across surfaces).
@@ -770,7 +742,11 @@ impl BuddyService {
         Ok((checkpointed, effects))
     }
 
-    fn apply_habitat_transition(&mut self, was_active: bool, effects: &mut BuddyEffects) {
+    fn apply_habitat_transition(
+        &mut self,
+        was_active: bool,
+        effects: &mut BuddyEffects,
+    ) -> Result<(), BuddyError> {
         let is_active = self.habitat_active();
         if was_active && !is_active {
             effects
@@ -781,15 +757,16 @@ impl BuddyService {
             self.minigame_game_over_until_ms = None;
             self.minigame_score_recorded = false;
             effects.state_dirty = true;
-            let _ = self.apply_hw_intents(effects, true);
+            self.apply_hw_intents(effects, true)?;
         } else if !was_active && is_active {
             effects
                 .audio_cmds
                 .extend(self.audio.set_habitat_active(true));
             self.last_care_tick_ms = self.clock.now_ms();
             effects.state_dirty = true;
-            let _ = self.apply_hw_intents(effects, true);
+            self.apply_hw_intents(effects, true)?;
         }
+        Ok(())
     }
 
     /// Advances periodic daemon timers (sole FSEvents `80 ms + 120 ms` debounce, prop `auto_next`,
@@ -804,7 +781,7 @@ impl BuddyService {
         let was_habitat_active = self.habitat_active();
         if self.watcher.poll()?.is_some() {
             self.sync_from_pack_snapshot(now_ms)?;
-            self.apply_habitat_transition(was_habitat_active, &mut effects);
+            self.apply_habitat_transition(was_habitat_active, &mut effects)?;
             effects.pack_updated = true;
             effects.state_dirty = true;
             ambient_visual_dirty = true;
@@ -897,27 +874,9 @@ impl BuddyService {
         }
 
         // 4+6. Hardware lease renewal, tier reconciliation, and ambient cadence live in HwDisplayPusher.
-        {
-            let frame = self.current_minigame_frame();
-            let habitat_active = self.habitat_active();
-            let view = BuddyHwView {
-                habitat_active,
-                minigame_frame: frame.as_ref(),
-                buddy_id: &self.active_buddy_id,
-                buddy_label: &self.active_buddy_label,
-                pose: &self.pose,
-                animation: &self.animation,
-                biome_id: &self.display_biome,
-                quip: self.quip.as_deref(),
-                stats: self.stats,
-                buddy_root: &self.buddy_root,
-                snapshot: self.watcher.snapshot(),
-                owner_pid: self.owner_pid,
-                owner_pidversion: self.owner_pidversion,
-                now_ms,
-            };
-            effects.hw_calls.extend(self.hw.tick(&view)?);
-        }
+        effects
+            .hw_calls
+            .extend(self.with_hw_pusher(|hw, view| hw.tick(view))?);
 
         // 5. Active mini-game fixed 30 Hz step + GAME OVER hold expiration -> Tier 1 resume.
         if let Some(until_ms) = self.minigame_game_over_until_ms {
@@ -1099,7 +1058,7 @@ impl BuddyService {
             }
         }
 
-        // Push ambient OLED frame ONLY when `hw.display_active == true` and no mini-game owns Tier 2.
+        // Ambient HW projection is owned by HwDisplayPusher; skip it while a mini-game owns Tier 2.
         if self.active_minigame.is_none() {
             self.apply_hw_intents(&mut effects, false)?;
         }
@@ -2076,7 +2035,7 @@ impl BuddyService {
         };
         if bumped.is_some() {
             self.sync_from_pack_snapshot(now_ms)?;
-            self.apply_habitat_transition(was_habitat_active, &mut effects);
+            self.apply_habitat_transition(was_habitat_active, &mut effects)?;
         }
         if models_changed && self.brain.kind() == BrainKind::LocalLlm {
             self.brain.on_models_dir_changed();
@@ -2240,7 +2199,7 @@ impl BuddyService {
             }
         }
 
-        self.apply_habitat_transition(was_habitat_active, &mut effects);
+        self.apply_habitat_transition(was_habitat_active, &mut effects)?;
 
         if biome_changed || enabled_changed || buddy_changed {
             self.apply_hw_intents(&mut effects, buddy_changed)?;
@@ -2467,7 +2426,7 @@ impl BuddyService {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let payload = params.get("payload").and_then(Value::as_object);
-                Ok(self.apply_watched_state_entry(svc_id, key, payload))
+                self.apply_watched_state_entry(svc_id, key, payload)
             }
             "events.event" | "event.emit" | "events.emit" => {
                 let topic = params
@@ -2559,7 +2518,7 @@ impl BuddyService {
         service_id: Option<&str>,
         key: &str,
         payload: Option<&Map<String, Value>>,
-    ) -> BuddyEffects {
+    ) -> Result<BuddyEffects, BuddyError> {
         if key == "hw.display_active" && matches!(service_id, None | Some("hw")) {
             // When `hw` explicitly reports `terminal_connected`, gate ambient push on an actual
             // connected physical/virtual/sim display so disconnected hosts emit zero `hw.draw` RPCs.
@@ -2568,9 +2527,9 @@ impl BuddyService {
         }
         if is_speak_status_state_key(service_id, key) {
             let listening = extract_speak_listening(payload);
-            return self.set_speak_listening(listening);
+            return Ok(self.set_speak_listening(listening));
         }
-        BuddyEffects::default()
+        Ok(BuddyEffects::default())
     }
 }
 
@@ -2835,7 +2794,7 @@ fn connect_buddy_session(
                     let svc_id = obj.get("service_id").and_then(Value::as_str);
                     let key = obj.get("key").and_then(Value::as_str).unwrap_or_default();
                     let payload = obj.get("payload").and_then(Value::as_object);
-                    let eff = guard.apply_watched_state_entry(svc_id, key, payload);
+                    let eff = guard.apply_watched_state_entry(svc_id, key, payload)?;
                     startup_hw_effects.hw_calls.extend(eff.hw_calls);
                     startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
                 }
@@ -3799,11 +3758,14 @@ mod tests {
         );
 
         // Even when AMOLED display is active, `!habitat_active()` must keep 0 timer wakeups (`None`).
-        let _ = svc.apply_hw_display_state_delta(HwDisplayStateDelta {
-            active: true,
-            audio_muted: false,
-            broker_restarted: false,
-        });
+        let mut display_on = Map::new();
+        display_on.insert("service_id".into(), Value::String("hw".to_owned()));
+        display_on.insert("key".into(), Value::String("hw.display_active".to_owned()));
+        display_on.insert(
+            "payload".into(),
+            serde_json::json!({ "active": true, "terminal_connected": true, "audio_muted": false }),
+        );
+        let _ = svc.handle_notify("state.delta", &display_on)?;
         assert!(!svc.habitat_active());
         assert_eq!(
             svc.idle_poll_timeout(),

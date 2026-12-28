@@ -21,9 +21,8 @@ use owo_buddyd::hw_push::{
 };
 use owo_buddyd::{
     compute_hw_asset_blake3, rgb8_to_rgb565, run_owod_service_loop, BuddyDb, BuddyEffects,
-    BuddyService, BuddyServiceConfig, BuddyStudioViewModel, CareAction, HwDisplayStateDelta,
-    HwIntent, HwReply, OwodStudioClient, BUDDY_DB_FILENAME, CRABBY_JUMP_ID, HW_TIER_AMBIENT,
-    HW_TIER_INTERACTIVE,
+    BuddyService, BuddyServiceConfig, BuddyStudioViewModel, CareAction, HwIntent, HwReply,
+    OwodStudioClient, BUDDY_DB_FILENAME, CRABBY_JUMP_ID, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE,
 };
 use owo_ctl::{
     read_frame, wait_ready, write_frame, AbilityManifest, ClientIdentity, Clock, CtlClient,
@@ -152,6 +151,7 @@ fn confirm_hw_lease(
     tier: u8,
     lease_id: &str,
 ) -> Result<BuddyEffects, owo_buddyd::BuddyError> {
+    // Habitat-off abandons the in-flight acquire, so a late grant may arrive with no generation.
     let generation = svc.hw_lease_acquire_generation().unwrap_or(0);
     svc.handle_hw_reply(HwReply::LeaseAcquired {
         requested_tier: tier,
@@ -161,12 +161,15 @@ fn confirm_hw_lease(
     })
 }
 
-fn enable_hw_display(svc: &mut BuddyService) -> BuddyEffects {
-    svc.apply_hw_display_state_delta(HwDisplayStateDelta {
-        active: true,
-        audio_muted: false,
-        broker_restarted: false,
-    })
+fn enable_hw_display(svc: &mut BuddyService) -> Result<BuddyEffects, owo_buddyd::BuddyError> {
+    let mut params = Map::new();
+    params.insert("service_id".into(), json!("hw"));
+    params.insert("key".into(), json!("hw.display_active"));
+    params.insert(
+        "payload".into(),
+        json!({ "active": true, "terminal_connected": true, "audio_muted": false }),
+    );
+    svc.handle_notify("state.delta", &params)
 }
 
 fn drop_hw_lease(svc: &mut BuddyService) -> Result<(), owo_buddyd::BuddyError> {
@@ -420,7 +423,9 @@ fn tier1_immediate_draw_on_lease_acquire_resok_and_terminal_connected_wake() -> 
     );
 
     // Fail the in-flight acquire, wait out backoff, then tick() re-acquires Tier 1 cleanly!
-    let generation = svc2.hw_lease_acquire_generation().unwrap_or(0);
+    let generation = svc2.hw_lease_acquire_generation().ok_or_else(|| {
+        owo_buddyd::BuddyError::Conflict("no in-flight hw.lease_acquire generation".to_owned())
+    })?;
     let _ = svc2.handle_hw_reply(HwReply::LeaseAcquireFailed {
         requested_tier: HW_TIER_AMBIENT,
         generation,
@@ -497,7 +502,7 @@ fn multi_frame_column_extraction_and_ambient_3hz_loop_with_bob() -> TestResult {
     assert_eq!(fallback_out.result["resolved"], json!("typing"));
 
     // Enable display + confirm Tier 1 lease + switch to "waving" (which has non-zero bob dy in pincer/buddy.json).
-    let _ = enable_hw_display(&mut svc);
+    let _ = enable_hw_display(&mut svc)?;
     let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_anim")?;
     let mut wave_args = Map::new();
     wave_args.insert("animation".into(), json!("waving"));
@@ -564,7 +569,7 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
     assert_eq!(svc.ambient_state().active_buddy_id, "pincer");
-    let _ = enable_hw_display(&mut svc);
+    let _ = enable_hw_display(&mut svc)?;
     let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_biome")?;
 
     // Verify the 4 minimal clean biomes also resolve distinct native palettes.
@@ -689,7 +694,7 @@ fn distinct_care_and_animate_quips_poses_and_auto_revert() -> TestResult {
         active_habitat_config(buddy_root),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
-    let _ = enable_hw_display(&mut svc);
+    let _ = enable_hw_display(&mut svc)?;
     let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_care")?;
 
     // Pet
@@ -799,7 +804,7 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
         active_habitat_config(buddy_root.clone()),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
-    let _ = enable_hw_display(&mut svc);
+    let _ = enable_hw_display(&mut svc)?;
     let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_init")?;
 
     // Start CrabbyJump -> Tier 2 lease acquire -> confirm -> immediate draw!
