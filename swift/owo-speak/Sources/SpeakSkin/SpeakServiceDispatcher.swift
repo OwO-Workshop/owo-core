@@ -1356,6 +1356,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
     }
 
     public func close() {
+        coordinator.stop()
         detachSessions()
     }
 }

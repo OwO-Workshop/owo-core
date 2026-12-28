@@ -346,6 +346,7 @@ public final class SpeakPanelHost {
         self.restingOriginY = initialFrame.origin.y
         canvas.onCancelTap = { [weak self] in self?.dispatchCancelTap() }
         canvas.onStatusTap = { [weak self] in self?.dispatchStatusTap() }
+        canvas.onContainerTap = { [weak self] in self?.dispatchContainerTap() }
         canvas.onStartDictation = { [weak self] in self?.dispatchStartDictation() }
         canvas.onStartMeeting = { [weak self] in self?.dispatchStartMeeting() }
         canvas.onHoverChange = { [weak self] hovered in self?.handlePointerHoverChanged(hovered) }
@@ -508,7 +509,7 @@ public final class SpeakPanelHost {
             dispatchStatusTap()
         case "pill_container":
             if morphAnimator.targetMode != .hoverActions {
-                dispatchStatusTap()
+                dispatchContainerTap()
             }
         default:
             break
@@ -531,6 +532,8 @@ public final class SpeakPanelHost {
                 onUIEvent(.uiStopMeeting)
             } else if currentState.isListening {
                 onUIEvent(.uiStopDictation)
+            } else if case .transcribing = currentState {
+                return
             } else {
                 onUIEvent(.uiStartDictation(target: "pill:status_badge"))
             }
@@ -539,8 +542,16 @@ public final class SpeakPanelHost {
         onStatusTap()
     }
 
+    /// Tapping the outer pill container (or releasing a <4pt drag) never ends an active meeting
+    /// so repositioning the pill during a meeting stays safe.
+    private func dispatchContainerTap() {
+        guard !currentMeetingActive else { return }
+        dispatchStatusTap()
+    }
+
     private func dispatchStartDictation() {
         if let onUIEvent {
+            if case .transcribing = currentState { return }
             onUIEvent(.uiStartDictation(target: "pill:hover_dictate"))
             return
         }
@@ -549,7 +560,8 @@ public final class SpeakPanelHost {
 
     private func dispatchStartMeeting() {
         if let onUIEvent {
-            onUIEvent(.uiStartMeeting(title: "Local Meeting", target: "pill:hover_meeting"))
+            if case .transcribing = currentState { return }
+            onUIEvent(.uiStartMeeting(title: "Local Meeting"))
             return
         }
         onStartMeeting()
@@ -833,6 +845,7 @@ private final class SpeakSkinCanvasView: NSView {
     private let canvasInsetY: CGFloat
     var onCancelTap: @MainActor () -> Void = {}
     var onStatusTap: @MainActor () -> Void = {}
+    var onContainerTap: @MainActor () -> Void = {}
     var onStartDictation: @MainActor () -> Void = {}
     var onStartMeeting: @MainActor () -> Void = {}
     var onHoverChange: @MainActor (Bool) -> Void = { _ in }
@@ -1015,7 +1028,7 @@ private final class SpeakSkinCanvasView: NSView {
             } else {
                 dragSession = nil
                 if activeMode != .hoverActions {
-                    onStatusTap()
+                    onContainerTap()
                 }
             }
         default:
@@ -1050,7 +1063,7 @@ private final class SpeakSkinCanvasView: NSView {
         onPointerInteraction()
         dragSession = nil
         if !session.didExceedThreshold && session.allowTapOnRelease {
-            onStatusTap()
+            onContainerTap()
         }
     }
 }

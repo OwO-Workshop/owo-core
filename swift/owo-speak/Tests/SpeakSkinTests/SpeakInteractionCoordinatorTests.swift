@@ -33,13 +33,7 @@ final class FakeSpeakTimerScheduler: SpeakTimerScheduler, @unchecked Sendable {
 
     private let lock = NSLock()
     private var _entries: [Entry] = []
-    private let autoFireOnce: (@Sendable (UInt64, @escaping @Sendable () -> Void) -> Void)?
 
-    init(autoFireOnce: (@Sendable (UInt64, @escaping @Sendable () -> Void) -> Void)? = nil) {
-        self.autoFireOnce = autoFireOnce
-    }
-
-    var allEntries: [Entry] { lock.withLock { _entries } }
     var oneShotEntries: [Entry] { lock.withLock { _entries.filter { !$0.isRepeating } } }
     var repeatingEntries: [Entry] { lock.withLock { _entries.filter(\.isRepeating) } }
     var activeCount: Int { lock.withLock { _entries.filter { !$0.isCancelled }.count } }
@@ -49,9 +43,6 @@ final class FakeSpeakTimerScheduler: SpeakTimerScheduler, @unchecked Sendable {
     func scheduleOnce(afterMs delayMs: UInt64, handler: @escaping @Sendable () -> Void) -> any SpeakTimerHandle {
         let entry = Entry(isRepeating: false, intervalMs: delayMs, handler: handler)
         lock.withLock { _entries.append(entry) }
-        if let autoFireOnce {
-            autoFireOnce(delayMs, handler)
-        }
         return entry
     }
 
@@ -65,19 +56,13 @@ final class FakeSpeakTimerScheduler: SpeakTimerScheduler, @unchecked Sendable {
 private final class FakeDeliveryAdapter: TranscriptDeliveryAdapter, @unchecked Sendable {
     private let lock = NSLock()
     var nextOutcome: TranscriptDeliveryOutcome
-    private var _calls: [(text: String, autoPaste: Bool)] = []
 
     init(nextOutcome: TranscriptDeliveryOutcome) {
         self.nextOutcome = nextOutcome
     }
 
-    var calls: [(text: String, autoPaste: Bool)] { lock.withLock { _calls } }
-
     func deliver(text: String, autoPaste: Bool) -> TranscriptDeliveryOutcome {
-        lock.withLock {
-            _calls.append((text, autoPaste))
-            return nextOutcome
-        }
+        lock.withLock { nextOutcome }
     }
 }
 
@@ -87,7 +72,6 @@ private final class LockedList<Element: Sendable>: @unchecked Sendable {
 
     func append(_ value: Element) { lock.withLock { items.append(value) } }
     func snapshot() -> [Element] { lock.withLock { items } }
-    func removeAll() { lock.withLock { items.removeAll() } }
 }
 
 final class SpeakInteractionCoordinatorTests: XCTestCase {
@@ -326,13 +310,11 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
 
         let startGate = DispatchSemaphore(value: 0)
         let startEntered = DispatchSemaphore(value: 0)
-        let executed = LockedList<SpeakCoordinatorCommand>()
 
         let coordinator = SpeakInteractionCoordinator(
             controller: controller,
             timerScheduler: FakeSpeakTimerScheduler(),
             actionExecutor: { command in
-                executed.append(command)
                 switch command {
                 case .startDictation(let target, let lang):
                     startEntered.signal()
@@ -719,5 +701,157 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         env.coordinator.drainPendingActions()
         XCTAssertEqual(env.controller.currentState, .idle)
         XCTAssertEqual(scheduler.activeCount, 0)
+    }
+
+    // MARK: - Tier 2 / Step 4 Review Catch Regressions
+
+    func testConfigureUIActionsRoutesIntentsThroughSpeakUIActionsAndReportsErrors() throws {
+        let env = try makeFixtureStack()
+        defer { try? FileManager.default.removeItem(at: env.tmpDir) }
+
+        let dispatcher = SpeakServiceDispatcher(
+            controller: env.controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            injector: env.injector
+        )
+        let dispatchedCalls = LockedList<ServiceCallParams>()
+        let reportedErrors = LockedList<SpeakCoordinatorCommand>()
+
+        // Use a non-standalone dispatcher so `SpeakUIActions` routes through `send`, forwarding to `dispatcher`.
+        let connectedDispatcher = SpeakServiceDispatcher(
+            controller: env.controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            injector: env.injector,
+            isStandaloneProvider: { false }
+        )
+        let uiActions = SpeakUIActions(dispatcher: connectedDispatcher) { req in
+            dispatchedCalls.append(req)
+            return try dispatcher.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(req))
+        }
+        env.coordinator.configureUIActions(uiActions) { cmd, _ in
+            reportedErrors.append(cmd)
+        }
+
+        // Triple-Fn sends dictation_start followed by meeting_start(promote_from_dictation: true), then meeting_stop.
+        _ = env.coordinator.handle(.hotkeyFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function]))
+        env.clock.advance(byMs: 60)
+        _ = env.coordinator.handle(.hotkeyFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: []))
+        env.clock.advance(byMs: 100)
+        _ = env.coordinator.handle(.hotkeyFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function]))
+        env.clock.advance(byMs: 60)
+        _ = env.coordinator.handle(.hotkeyFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: []))
+        env.clock.advance(byMs: 100)
+        _ = env.coordinator.handle(.hotkeyFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function]))
+        env.coordinator.drainPendingActions()
+
+        XCTAssertNotNil(env.controller.currentMeeting)
+        env.coordinator.handle(.uiStopMeeting)
+        env.coordinator.drainPendingActions()
+        XCTAssertNil(env.controller.currentMeeting)
+
+        // Stale stop after idle reports error cleanly without starting any recording.
+        _ = env.controller.resetDoneToIdleIfNeeded()
+        env.coordinator.handle(.uiStopDictation)
+        env.coordinator.drainPendingActions()
+        XCTAssertEqual(env.controller.currentState, .idle)
+        XCTAssertEqual(reportedErrors.snapshot(), [.stopDictation])
+
+        let calls = dispatchedCalls.snapshot()
+        XCTAssertEqual(calls.map(\.action), ["dictation_start", "meeting_start", "meeting_stop", "dictation_stop"])
+        XCTAssertEqual(calls[1].arguments["promote_from_dictation"]?.boolValue, true)
+    }
+
+    @MainActor
+    func testReviewCatchEdgeCasesEmptyDeliveryKeyHoldNoClockMeetingContainerAndErrorRefresh() throws {
+        // 1. Empty transcript never touches clipboard or posts Cmd+V.
+        let clipCalls = LockedList<String>()
+        let pasteCalls = LockedList<Bool>()
+        let adapter = MacOSTranscriptDeliveryAdapter(
+            writeClipboard: { text in
+                clipCalls.append(text)
+                return true
+            },
+            isAccessibilityTrusted: { true },
+            postCmdV: {
+                pasteCalls.append(true)
+                return true
+            }
+        )
+        let emptyOutcome = adapter.deliver(text: "", autoPaste: true)
+        XCTAssertFalse(emptyOutcome.copiedToClipboard)
+        XCTAssertFalse(emptyOutcome.inserted)
+        XCTAssertTrue(clipCalls.snapshot().isEmpty)
+        XCTAssertTrue(pasteCalls.snapshot().isEmpty)
+
+        // 2. SpeakInputInjector keyHold without ManualSpeakClock fails closed with ZERO state mutation.
+        let env = try makeFixtureStack()
+        defer { try? FileManager.default.removeItem(at: env.tmpDir) }
+        let noClockInjector = SpeakInputInjector(
+            coordinator: env.coordinator,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            fixtureAudio: env.audio,
+            manualClock: nil
+        )
+        XCTAssertThrowsError(try noClockInjector.inject(batch: SpeakInjectBatchParams(events: [
+            .keyHold(key: "fn", modifiers: [], durationMs: 250),
+        ])))
+        XCTAssertEqual(env.controller.currentState, .idle)
+        XCTAssertFalse(env.controller.hardMute.snapshot.isMuted)
+
+        // 3. Clicking pill_container during an active meeting does NOT end the meeting; clicking status_badge DOES.
+        let panelHost = SpeakPanelHost(
+            skin: NativeMinimalSkin(),
+            onUIEvent: { env.coordinator.handle($0) }
+        )
+        _ = try env.controller.startMeeting(title: "Protected Meeting")
+        panelHost.apply(state: env.controller.currentState, isMeetingActive: true)
+        let layout = SpeakSkinLayout()
+        // Point inside pill_container (x=80, y=32) outside cancel_button and status_badge.
+        let containerHit = panelHost.handleClick(atCanvasPoint: CGPoint(x: 80, y: 32))
+        XCTAssertEqual(containerHit, "pill_container")
+        env.coordinator.drainPendingActions()
+        XCTAssertNotNil(env.controller.currentMeeting, "pill_container tap must not accidentally end active meeting")
+
+        let badge = try XCTUnwrap(layout.rect(forTargetID: "status_badge"))
+        XCTAssertEqual(panelHost.handleClick(atCanvasPoint: CGPoint(x: badge.centerX, y: badge.centerY)), "status_badge")
+        env.coordinator.drainPendingActions()
+        XCTAssertNil(env.controller.currentMeeting)
+        _ = env.controller.resetDoneToIdleIfNeeded()
+
+        // 4. Distinct back-to-back .error refreshes the full 5.0 s deadline and out-of-order sequence is dropped.
+        let timerClock = ManualSpeakClock(initialMs: 1_000)
+        let fakeSched = FakeSpeakTimerScheduler()
+        let resetHits = LockedList<Bool>()
+        let timers = SpeakLifecycleTimerController(
+            clock: timerClock,
+            scheduler: fakeSched,
+            onListeningTick: {},
+            onResetTerminalState: { resetHits.append(true) }
+        )
+        timers.syncState(.error(code: .permissionDenied, plainMessage: "First"), sequence: 2)
+        timerClock.advance(byMs: 4_800)
+        timers.syncState(.error(code: .audioCaptureFailed, plainMessage: "Second"), sequence: 3)
+        XCTAssertTrue(fakeSched.oneShotEntries[0].isCancelled)
+        XCTAssertEqual(fakeSched.oneShotEntries.count, 2)
+        // Stale sequence 1 (.listening) is dropped and never cancels the error reset timer.
+        timers.syncState(.listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), sequence: 1)
+        XCTAssertFalse(timers.isListeningTickActive)
+        XCTAssertTrue(timers.hasPendingTerminalReset)
+        // Advancing 200 ms (5.0 s since first error, only 200 ms since second) does NOT reset early.
+        timerClock.advance(byMs: 200)
+        fakeSched.oneShotEntries[1].fire()
+        XCTAssertTrue(resetHits.snapshot().isEmpty)
+        timerClock.advance(byMs: 4_800)
+        fakeSched.oneShotEntries.last?.fire()
+        XCTAssertEqual(resetHits.snapshot().count, 1)
+        timers.stop()
+
+        // 5. coordinator.stop() drops subsequent handle() and executePendingUserAction().
+        env.coordinator.stop()
+        let afterStop = env.coordinator.handle(.uiStartDictation(target: "pill:after_stop"))
+        XCTAssertNil(afterStop.enqueuedEpoch)
+        XCTAssertNil(env.coordinator.executePendingUserAction(.startDictation(activeTarget: "test", language: "en")))
+        env.coordinator.drainPendingActions()
+        XCTAssertEqual(env.controller.currentState, .idle)
     }
 }

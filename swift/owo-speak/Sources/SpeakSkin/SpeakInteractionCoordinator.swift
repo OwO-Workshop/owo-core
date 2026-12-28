@@ -127,6 +127,23 @@ public protocol SpeakTimerScheduler: Sendable {
     func scheduleRepeating(everyMs intervalMs: UInt64, handler: @escaping @Sendable () -> Void) -> any SpeakTimerHandle
 }
 
+/// No-op timer scheduler for `ManualSpeakClock` / `speak.inject` contexts driven deterministically via `advance_ms`.
+public final class NoopSpeakTimerScheduler: SpeakTimerScheduler, @unchecked Sendable {
+    private final class Handle: SpeakTimerHandle, @unchecked Sendable {
+        func cancel() {}
+    }
+
+    public init() {}
+
+    public func scheduleOnce(afterMs delayMs: UInt64, handler: @escaping @Sendable () -> Void) -> any SpeakTimerHandle {
+        Handle()
+    }
+
+    public func scheduleRepeating(everyMs intervalMs: UInt64, handler: @escaping @Sendable () -> Void) -> any SpeakTimerHandle {
+        Handle()
+    }
+}
+
 /// Production `DispatchSourceTimer`-backed `SpeakTimerScheduler` (runs at 0 Hz when no timers are armed).
 public final class DispatchSpeakTimerScheduler: SpeakTimerScheduler, @unchecked Sendable {
     private final class Handle: SpeakTimerHandle, @unchecked Sendable {
@@ -176,16 +193,11 @@ public final class DispatchSpeakTimerScheduler: SpeakTimerScheduler, @unchecked 
 /// Unified `SpeakClock`-driven lifecycle timer engine:
 /// - Runs 50 ms listening ticks ONLY while `.listening` (strictly 0 active timers while `.idle` or `.transcribing`).
 /// - Schedules `.done` (1.8 s) and `.error` (5.0 s) auto-reset uniformly across headless, window, and test modes.
-/// - Cancels pending terminal resets immediately when a newer session starts.
+/// - Cancels pending terminal resets immediately when a newer session starts and orders observations by sequence.
 public final class SpeakLifecycleTimerController: @unchecked Sendable {
     public static let defaultListeningTickIntervalMs: UInt64 = 50
     public static let defaultDoneResetDelayMs: UInt64 = 1_800
     public static let defaultErrorResetDelayMs: UInt64 = 5_000
-
-    private enum TerminalResetKind: Equatable {
-        case done
-        case error
-    }
 
     private let lock = NSLock()
     private let clock: any SpeakClock
@@ -197,10 +209,12 @@ public final class SpeakLifecycleTimerController: @unchecked Sendable {
     private let onResetTerminalState: @Sendable () -> Void
 
     private var listeningTickHandle: (any SpeakTimerHandle)?
+    private var listeningTickGeneration: UInt64 = 0
     private var terminalResetHandle: (any SpeakTimerHandle)?
-    private var terminalResetKind: TerminalResetKind?
+    private var terminalResetState: SpeakState?
     private var terminalResetDeadlineMs: UInt64?
     private var terminalResetGeneration: UInt64 = 0
+    private var lastAppliedSequence: UInt64?
     private var stopped = false
 
     public init(
@@ -237,63 +251,66 @@ public final class SpeakLifecycleTimerController: @unchecked Sendable {
         lock.withLock { (listeningTickHandle != nil ? 1 : 0) + (terminalResetHandle != nil ? 1 : 0) }
     }
 
-    /// Synchronizes active timers to the authoritative `SpeakState`.
-    public func syncState(_ state: SpeakState) {
-        let toCancel: [any SpeakTimerHandle] = lock.withLock {
-            guard !stopped else { return [] }
+    /// Synchronizes active timers to the authoritative `SpeakState`, dropping older out-of-order snapshots when `sequence` is supplied.
+    public func syncState(_ state: SpeakState, sequence: UInt64? = nil) {
+        enum ScheduleAction {
+            case none
+            case startListeningTick(generation: UInt64)
+            case startTerminalReset(delayMs: UInt64, generation: UInt64)
+        }
+
+        let (toCancel, scheduleAction): ([any SpeakTimerHandle], ScheduleAction) = lock.withLock {
+            guard !stopped else { return ([], .none) }
+            if let sequence {
+                if let last = lastAppliedSequence, sequence < last {
+                    return ([], .none)
+                }
+                lastAppliedSequence = sequence
+            }
             var cancelled: [any SpeakTimerHandle] = []
 
             if state.isListening {
                 if let handle = terminalResetHandle {
                     terminalResetHandle = nil
-                    terminalResetKind = nil
+                    terminalResetState = nil
                     terminalResetDeadlineMs = nil
                     terminalResetGeneration &+= 1
                     cancelled.append(handle)
                 }
                 if listeningTickHandle == nil {
-                    listeningTickHandle = scheduler.scheduleRepeating(everyMs: listeningTickIntervalMs) { [weak self] in
-                        guard let self else { return }
-                        let active = self.lock.withLock { !self.stopped && self.listeningTickHandle != nil }
-                        guard active else { return }
-                        self.onListeningTick()
-                    }
+                    listeningTickGeneration &+= 1
+                    return (cancelled, .startListeningTick(generation: listeningTickGeneration))
                 }
-                return cancelled
+                return (cancelled, .none)
             }
 
             if let tick = listeningTickHandle {
                 listeningTickHandle = nil
+                listeningTickGeneration &+= 1
                 cancelled.append(tick)
             }
 
-            let targetKind: TerminalResetKind?
             let delayMs: UInt64
             switch state {
             case .done:
-                targetKind = .done
                 delayMs = doneResetDelayMs
             case .error:
-                targetKind = .error
                 delayMs = errorResetDelayMs
             case .idle, .transcribing, .listening:
-                targetKind = nil
-                delayMs = 0
-            }
-
-            guard let targetKind else {
                 if let handle = terminalResetHandle {
                     terminalResetHandle = nil
-                    terminalResetKind = nil
+                    terminalResetState = nil
                     terminalResetDeadlineMs = nil
                     terminalResetGeneration &+= 1
                     cancelled.append(handle)
                 }
-                return cancelled
+                return (cancelled, .none)
             }
 
-            if terminalResetKind == targetKind, terminalResetHandle != nil {
-                return cancelled
+            // Preserve existing countdown only for an identical terminal state observation; a distinct `.error` or `.done`
+            // refreshes its full auto-reset deadline.
+            if terminalResetState == state, terminalResetHandle != nil {
+                return (cancelled, .none)
             }
 
             if let handle = terminalResetHandle {
@@ -305,21 +322,47 @@ public final class SpeakLifecycleTimerController: @unchecked Sendable {
             let expectedGen = terminalResetGeneration
             let nowMs = clock.nowMs()
             let (deadline, overflow) = nowMs.addingReportingOverflow(delayMs)
-            terminalResetKind = targetKind
+            terminalResetState = state
             terminalResetDeadlineMs = overflow ? UInt64.max : deadline
-            terminalResetHandle = scheduleTerminalOneShotLocked(delayMs: delayMs, expectedGen: expectedGen)
-            return cancelled
+            return (cancelled, .startTerminalReset(delayMs: delayMs, generation: expectedGen))
         }
 
         for handle in toCancel {
             handle.cancel()
         }
+
+        switch scheduleAction {
+        case .none:
+            break
+        case .startListeningTick(let expectedGen):
+            let handle = scheduler.scheduleRepeating(everyMs: listeningTickIntervalMs) { [weak self] in
+                guard let self else { return }
+                let active = self.lock.withLock {
+                    !self.stopped && self.listeningTickGeneration == expectedGen && self.listeningTickHandle != nil
+                }
+                guard active else { return }
+                self.onListeningTick()
+            }
+            let discard: Bool = lock.withLock {
+                if stopped || listeningTickGeneration != expectedGen {
+                    return true
+                }
+                listeningTickHandle = handle
+                return false
+            }
+            if discard {
+                handle.cancel()
+            }
+        case .startTerminalReset(let delayMs, let expectedGen):
+            commitTerminalOneShot(delayMs: delayMs, expectedGen: expectedGen)
+        }
     }
 
     /// Evaluates any pending terminal reset deadline against `clock.nowMs()` (used by `ManualSpeakClock` / `advance_ms`).
+    /// Returns `true` when a pending deadline expired and was cleared so the caller can reset synchronously.
     @discardableResult
-    public func evaluateDeadlines(onReset overrideReset: (() -> Void)? = nil) -> Bool {
-        let (shouldReset, cancelled): (Bool, (any SpeakTimerHandle)?) = lock.withLock {
+    public func evaluateDeadlines() -> Bool {
+        let (expired, cancelled): (Bool, (any SpeakTimerHandle)?) = lock.withLock {
             guard !stopped,
                   let deadline = terminalResetDeadlineMs,
                   clock.nowMs() >= deadline
@@ -328,27 +371,21 @@ public final class SpeakLifecycleTimerController: @unchecked Sendable {
             }
             let handle = terminalResetHandle
             terminalResetHandle = nil
-            terminalResetKind = nil
+            terminalResetState = nil
             terminalResetDeadlineMs = nil
             terminalResetGeneration &+= 1
             return (true, handle)
         }
         cancelled?.cancel()
-        if shouldReset {
-            if let overrideReset {
-                overrideReset()
-            } else {
-                onResetTerminalState()
-            }
-        }
-        return shouldReset
+        return expired
     }
 
     public func stop() {
         let toCancel: [any SpeakTimerHandle] = lock.withLock {
             stopped = true
+            listeningTickGeneration &+= 1
             terminalResetGeneration &+= 1
-            terminalResetKind = nil
+            terminalResetState = nil
             terminalResetDeadlineMs = nil
             var cancelled: [any SpeakTimerHandle] = []
             if let tick = listeningTickHandle {
@@ -366,9 +403,19 @@ public final class SpeakLifecycleTimerController: @unchecked Sendable {
         }
     }
 
-    private func scheduleTerminalOneShotLocked(delayMs: UInt64, expectedGen: UInt64) -> any SpeakTimerHandle {
-        scheduler.scheduleOnce(afterMs: delayMs) { [weak self] in
+    private func commitTerminalOneShot(delayMs: UInt64, expectedGen: UInt64) {
+        let handle = scheduler.scheduleOnce(afterMs: delayMs) { [weak self] in
             self?.handleTerminalTimerFired(expectedGen: expectedGen)
+        }
+        let discard: Bool = lock.withLock {
+            if stopped || terminalResetGeneration != expectedGen {
+                return true
+            }
+            terminalResetHandle = handle
+            return false
+        }
+        if discard {
+            handle.cancel()
         }
     }
 
@@ -376,7 +423,7 @@ public final class SpeakLifecycleTimerController: @unchecked Sendable {
         enum Decision {
             case ignore
             case reset((any SpeakTimerHandle)?)
-            case rescheduled((any SpeakTimerHandle)?)
+            case reschedule(remainingMs: UInt64, nextGen: UInt64, old: (any SpeakTimerHandle)?)
         }
 
         let decision: Decision = lock.withLock {
@@ -384,16 +431,15 @@ public final class SpeakLifecycleTimerController: @unchecked Sendable {
                 return .ignore
             }
             let firedHandle = terminalResetHandle
+            terminalResetHandle = nil
             let nowMs = clock.nowMs()
             if let deadline = terminalResetDeadlineMs, nowMs < deadline {
-                // Reschedule if the OS timer fired slightly ahead of `clock.nowMs()`.
-                let remaining = deadline - nowMs
-                terminalResetHandle = scheduleTerminalOneShotLocked(delayMs: remaining, expectedGen: expectedGen)
-                return .rescheduled(firedHandle)
+                // Reschedule outside lock if the OS timer fired slightly ahead of `clock.nowMs()`.
+                terminalResetGeneration &+= 1
+                return .reschedule(remainingMs: deadline - nowMs, nextGen: terminalResetGeneration, old: firedHandle)
             }
             terminalResetGeneration &+= 1
-            terminalResetHandle = nil
-            terminalResetKind = nil
+            terminalResetState = nil
             terminalResetDeadlineMs = nil
             return .reset(firedHandle)
         }
@@ -401,8 +447,9 @@ public final class SpeakLifecycleTimerController: @unchecked Sendable {
         switch decision {
         case .ignore:
             break
-        case .rescheduled(let old):
+        case .reschedule(let remainingMs, let nextGen, let old):
             old?.cancel()
+            commitTerminalOneShot(delayMs: remainingMs, expectedGen: nextGen)
         case .reset(let old):
             old?.cancel()
             onResetTerminalState()
@@ -432,7 +479,7 @@ public struct TranscriptDeliveryOutcome: Sendable, Equatable {
     }
 }
 
-/// Protocol-backed delivery seam replacing the blind 40 ms `asyncAfter` + premature `inserted: true` lie.
+/// Protocol-backed delivery seam replacing blind `asyncAfter` + premature `inserted: true` reporting.
 public protocol TranscriptDeliveryAdapter: Sendable {
     func deliver(text: String, autoPaste: Bool) -> TranscriptDeliveryOutcome
 }
@@ -459,6 +506,14 @@ public final class MacOSTranscriptDeliveryAdapter: TranscriptDeliveryAdapter, @u
 
     public func deliver(text: String, autoPaste: Bool) -> TranscriptDeliveryOutcome {
         let trusted = isAccessibilityTrusted()
+        guard !text.isEmpty else {
+            return TranscriptDeliveryOutcome(
+                copiedToClipboard: false,
+                inserted: false,
+                accessibilityTrusted: trusted,
+                pasteAttempted: false
+            )
+        }
         guard writeClipboard(text) else {
             onWarning?("Warning: owo-speak failed to copy transcript to clipboard.")
             return TranscriptDeliveryOutcome(
@@ -1097,11 +1152,9 @@ public enum SpeakInteractionEvent: Sendable, Equatable {
     case hotkeyKeyDown(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, isRepeat: Bool)
     case uiStartDictation(target: String)
     case uiStopDictation
-    case uiStartMeeting(title: String, target: String)
+    case uiStartMeeting(title: String = "Local Meeting")
     case uiStopMeeting
     case uiCancel
-    case toggleDictationCommand(target: String)
-    case resetTerminalStateToIdle
 }
 
 /// Canonical serialized command emitted by `SpeakInteractionCoordinator` onto its action queue.
@@ -1113,15 +1166,6 @@ public enum SpeakCoordinatorCommand: Sendable, Equatable {
     case startMeeting(title: String, language: String, promoteFromDictation: Bool)
     case stopMeeting
     case resetTerminalStateToIdle
-
-    public var requiresAudioPermission: Bool {
-        switch self {
-        case .startDictation, .startMeeting:
-            return true
-        case .stopDictation, .cancelDictation, .toggleDictation, .stopMeeting, .resetTerminalStateToIdle:
-            return false
-        }
-    }
 }
 
 /// Immediate synchronous return value for `SpeakInteractionCoordinator.handle(_:)`.
@@ -1152,7 +1196,7 @@ public struct SpeakInteractionSyncResult: Sendable, Equatable {
 
 /// Single deep interaction coordinator for OwO Speak owning:
 /// - `LiveHotkeyStateMachine` + `SpeakClock`-driven pending Fn double-tap timeout
-/// - Serialized outbound action queue + monotonic transition epoch (retiring `#574` manual refcounts)
+/// - Serialized outbound action queue + monotonic transition epoch (zero manual start/meeting refcounts)
 /// - Unified `SpeakLifecycleTimerController` (0 Hz idle, 50 ms listening ticks, 1.8 s `.done` / 5.0 s `.error` auto-reset)
 /// - Testable `TranscriptDeliveryAdapter` (verified clipboard write + AX trust + `CGEvent` readiness)
 public final class SpeakInteractionCoordinator: @unchecked Sendable {
@@ -1163,46 +1207,34 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
     private let timerScheduler: any SpeakTimerScheduler
     public private(set) var lifecycleTimers: SpeakLifecycleTimerController!
 
-    private var hotkeyMachine: LiveHotkeyStateMachine
+    private var hotkeyMachine = LiveHotkeyStateMachine()
     private var nextEpoch: UInt64 = 0
     private var completedEpoch: UInt64 = 0
+    private var inFlightEpochs: Set<UInt64> = []
+    private var inFlightSpeculativeDictationEpochs: Set<UInt64> = []
+    private var lastAppliedControllerSequence: UInt64?
     private var pendingFnTimerGeneration: UInt64 = 0
     private var pendingFnTimerHandle: (any SpeakTimerHandle)?
+    private var lastPermittedEnqueuedEpoch: UInt64?
     private var stopped = false
 
-    private var _configProvider: @Sendable () -> SpeakRuntimeConfig
+    private var _configProvider: @Sendable () -> SpeakRuntimeConfig = { .defaultConfig }
     private var _actionExecutor: @Sendable (SpeakCoordinatorCommand) throws -> Void
-    private var _deliveryAdapter: any TranscriptDeliveryAdapter
+    private var _deliveryAdapter: any TranscriptDeliveryAdapter = MacOSTranscriptDeliveryAdapter()
     private var _permissionGuard: SpeakActionPermissionGuard?
-    private var _onActionError: @Sendable (SpeakCoordinatorCommand, any Error) -> Void
-    private var _onAutoPasteAccessibilityMissing: @Sendable (_ isInteractive: Bool) -> Void
-    private var _onTickError: @Sendable (any Error) -> Void
+    private var _onActionError: @Sendable (SpeakCoordinatorCommand, any Error) -> Void = { _, _ in }
+    private var _onAutoPasteAccessibilityMissing: @Sendable (_ isInteractive: Bool) -> Void = { _ in }
+    private var _onTickError: @Sendable (any Error) -> Void = { _ in }
 
     public init(
         controller: SpeakController,
-        configProvider: @escaping @Sendable () -> SpeakRuntimeConfig = { .defaultConfig },
         timerScheduler: any SpeakTimerScheduler = DispatchSpeakTimerScheduler(),
-        deliveryAdapter: any TranscriptDeliveryAdapter = MacOSTranscriptDeliveryAdapter(),
-        actionQueue: DispatchQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.interaction-actions"),
-        hotkeyMachine: LiveHotkeyStateMachine = LiveHotkeyStateMachine(),
-        listeningTickIntervalMs: UInt64 = SpeakLifecycleTimerController.defaultListeningTickIntervalMs,
-        doneResetDelayMs: UInt64 = SpeakLifecycleTimerController.defaultDoneResetDelayMs,
-        errorResetDelayMs: UInt64 = SpeakLifecycleTimerController.defaultErrorResetDelayMs,
-        actionExecutor: (@Sendable (SpeakCoordinatorCommand) throws -> Void)? = nil,
-        onActionError: @escaping @Sendable (SpeakCoordinatorCommand, any Error) -> Void = { _, _ in },
-        onAutoPasteAccessibilityMissing: @escaping @Sendable (_ isInteractive: Bool) -> Void = { _ in },
-        onTickError: @escaping @Sendable (any Error) -> Void = { _ in }
+        actionExecutor: (@Sendable (SpeakCoordinatorCommand) throws -> Void)? = nil
     ) {
         self.controller = controller
         self.clock = controller.clock
-        self.actionQueue = actionQueue
+        self.actionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.interaction-actions")
         self.timerScheduler = timerScheduler
-        self.hotkeyMachine = hotkeyMachine
-        self._configProvider = configProvider
-        self._deliveryAdapter = deliveryAdapter
-        self._onActionError = onActionError
-        self._onAutoPasteAccessibilityMissing = onAutoPasteAccessibilityMissing
-        self._onTickError = onTickError
         self._actionExecutor = actionExecutor ?? { [weak controller] command in
             guard let controller else { return }
             _ = try Self.executeDirectly(command, on: controller, context: nil)
@@ -1211,14 +1243,11 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         self.lifecycleTimers = SpeakLifecycleTimerController(
             clock: controller.clock,
             scheduler: timerScheduler,
-            listeningTickIntervalMs: listeningTickIntervalMs,
-            doneResetDelayMs: doneResetDelayMs,
-            errorResetDelayMs: errorResetDelayMs,
             onListeningTick: { [weak self] in
                 self?.performScheduledListeningTick()
             },
             onResetTerminalState: { [weak self] in
-                _ = self?.handle(.resetTerminalStateToIdle)
+                _ = self?.enqueueCommand(.resetTerminalStateToIdle)
             }
         )
     }
@@ -1306,41 +1335,72 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
     public var isLockedHandsFree: Bool { stateLock.withLock { hotkeyMachine.isLockedHandsFree } }
     public var isMeetingActive: Bool { stateLock.withLock { hotkeyMachine.isMeetingActive } }
     public var hasPendingFnDoubleTapTimer: Bool { stateLock.withLock { pendingFnTimerHandle != nil } }
-    public var currentEpoch: UInt64 { stateLock.withLock { nextEpoch } }
     public var lastCompletedEpoch: UInt64 { stateLock.withLock { completedEpoch } }
-    public var hasInFlightIntents: Bool { stateLock.withLock { completedEpoch < nextEpoch } }
+    public var hasInFlightIntents: Bool { stateLock.withLock { !inFlightEpochs.isEmpty } }
 
     /// Evaluates an asynchronous interaction event (OS hotkey, Pill, Studio, or Menu Bar),
     /// returning `shouldConsume` immediately for `CGEventTap` while serializing any command onto `actionQueue`.
     @discardableResult
     public func handle(_ event: SpeakInteractionEvent) -> SpeakInteractionResult {
-        let language = stateLock.withLock { _configProvider }.self().language
-        let translation = translateEventLocked(event, language: language)
-        applyPendingFnTimerOp(translation.timerOp)
-
-        guard let command = translation.command else {
-            return SpeakInteractionResult(command: nil, shouldConsume: translation.shouldConsume, enqueuedEpoch: nil)
+        let (configProvider, guardRef, isStopped) = stateLock.withLock {
+            (_configProvider, _permissionGuard, stopped)
+        }
+        guard !isStopped else {
+            return SpeakInteractionResult(command: nil, shouldConsume: false, enqueuedEpoch: nil)
         }
 
-        let guardRef = stateLock.withLock { _permissionGuard }
-        if let guardRef, let pendingAction = pendingPermissionAction(for: command) {
+        let language = configProvider().language
+        // Perform FSM translation AND (when no permission prompt is needed) epoch allocation + queue submission
+        // atomically under `stateLock` so concurrent callers cannot overtake or drop in-flight state.
+        let stepResult: (
+            command: SpeakCoordinatorCommand?,
+            shouldConsume: Bool,
+            timerOp: PendingFnTimerOp,
+            enqueuedEpoch: UInt64?,
+            pendingPermission: PendingUserAction?
+        ) = stateLock.withLock {
+            guard !stopped else {
+                return (nil, false, .none, nil, nil)
+            }
+            let translation = translateEventBodyLocked(event, language: language)
+            guard let command = translation.command else {
+                return (nil, translation.shouldConsume, translation.timerOp, nil, nil)
+            }
+            if guardRef != nil, let pending = pendingPermissionActionLocked(for: command) {
+                lastPermittedEnqueuedEpoch = nil
+                return (command, translation.shouldConsume, translation.timerOp, nil, pending)
+            }
+            let epoch = enqueueCommandLocked(command)
+            return (command, translation.shouldConsume, translation.timerOp, epoch, nil)
+        }
+
+        applyPendingFnTimerOp(stepResult.timerOp)
+
+        if let guardRef, let pendingAction = stepResult.pendingPermission {
             let allowed = guardRef.runOrRequestAudioPermissions(for: pendingAction)
             if !allowed {
-                reconcileHotkeyMachineToAuthoritativeStateIfIdle()
-                return SpeakInteractionResult(command: nil, shouldConsume: translation.shouldConsume, enqueuedEpoch: nil)
+                let snap = controller.currentLifecycleSnapshot
+                let cancelled: (any SpeakTimerHandle)? = stateLock.withLock {
+                    guard !stopped else { return nil }
+                    return reconcileHotkeyLocked(isListening: snap.state.isListening, isMeetingActive: snap.isMeetingActive)
+                }
+                cancelled?.cancel()
+                return SpeakInteractionResult(command: nil, shouldConsume: stepResult.shouldConsume, enqueuedEpoch: nil)
             }
-            // `runOrRequestAudioPermissions` already invoked `onExecuteAction` synchronously when granted.
-            let epoch = stateLock.withLock { nextEpoch }
-            return SpeakInteractionResult(command: command, shouldConsume: translation.shouldConsume, enqueuedEpoch: epoch)
+            let exactEpoch = stateLock.withLock { lastPermittedEnqueuedEpoch }
+            return SpeakInteractionResult(command: stepResult.command, shouldConsume: stepResult.shouldConsume, enqueuedEpoch: exactEpoch)
         }
 
-        let epoch = enqueueCommand(command)
-        return SpeakInteractionResult(command: command, shouldConsume: translation.shouldConsume, enqueuedEpoch: epoch)
+        return SpeakInteractionResult(
+            command: stepResult.command,
+            shouldConsume: stepResult.shouldConsume,
+            enqueuedEpoch: stepResult.enqueuedEpoch
+        )
     }
 
     /// Executes a `PendingUserAction` resumed by `SpeakActionPermissionGuard` through the single serialized action queue.
     @discardableResult
-    public func executePendingUserAction(_ action: PendingUserAction) -> UInt64 {
+    public func executePendingUserAction(_ action: PendingUserAction) -> UInt64? {
         let command: SpeakCoordinatorCommand
         switch action {
         case .startDictation(let target, let language):
@@ -1350,7 +1410,12 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         case .startMeeting(let title, let language):
             command = .startMeeting(title: title, language: language, promoteFromDictation: false)
         }
-        return enqueueCommand(command)
+        return stateLock.withLock {
+            guard !stopped else { return nil }
+            let epoch = enqueueCommandLocked(command)
+            lastPermittedEnqueuedEpoch = epoch
+            return epoch
+        }
     }
 
     /// Synchronously executes an interaction event for `speak.inject` through the EXACT same
@@ -1360,11 +1425,25 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         context: CallContext? = nil,
         preflightAudio: (@Sendable () throws -> Void)? = nil
     ) throws -> SpeakInteractionSyncResult {
-        let language = stateLock.withLock { _configProvider }.self().language
-        let translation = translateEventLocked(event, language: language)
+        let configProvider = stateLock.withLock { _configProvider }
+        let language = configProvider().language
+
+        let (translation, reservedEpoch): (EventTranslation, UInt64?) = stateLock.withLock {
+            let t = translateEventBodyLocked(event, language: language)
+            guard let cmd = t.command else {
+                return (t, nil)
+            }
+            nextEpoch &+= 1
+            let epoch = nextEpoch
+            inFlightEpochs.insert(epoch)
+            if case .startDictation = cmd {
+                inFlightSpeculativeDictationEpochs.insert(epoch)
+            }
+            return (t, epoch)
+        }
         applyPendingFnTimerOp(translation.timerOp)
 
-        guard let command = translation.command else {
+        guard let command = translation.command, let epoch = reservedEpoch else {
             return SpeakInteractionSyncResult(command: nil, shouldConsume: translation.shouldConsume, lastRecordID: nil)
         }
 
@@ -1372,14 +1451,9 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
             do {
                 try preflightAudio()
             } catch {
-                reconcileHotkeyMachineToAuthoritativeStateIfIdle()
+                finishEpochAndReconcile(epoch: epoch)
                 throw error
             }
-        }
-
-        let epoch: UInt64 = stateLock.withLock {
-            nextEpoch &+= 1
-            return nextEpoch
         }
 
         do {
@@ -1398,79 +1472,85 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
 
     /// Advances clock-driven coordinator timers deterministically after `ManualSpeakClock.advance(byMs:)` (`speak.inject` `advance_ms`).
     public func handleClockAdvanced(context: CallContext? = nil) throws {
-        let timedOutAction: LiveHotkeyAction = stateLock.withLock {
+        let (timedOutAction, cancelledHandle, reservedEpoch): (LiveHotkeyAction, (any SpeakTimerHandle)?, UInt64?) = stateLock.withLock {
             let action = hotkeyMachine.handlePendingFnDoubleTapTimeout(nowMs: clock.nowMs())
-            if action != .none {
-                pendingFnTimerGeneration &+= 1
-                let handle = pendingFnTimerHandle
-                pendingFnTimerHandle = nil
-                handle?.cancel()
+            guard action == .cancelDictation else {
+                return (action, nil, nil)
             }
-            return action
+            pendingFnTimerGeneration &+= 1
+            let handle = pendingFnTimerHandle
+            pendingFnTimerHandle = nil
+            nextEpoch &+= 1
+            let epoch = nextEpoch
+            inFlightEpochs.insert(epoch)
+            return (action, handle, epoch)
         }
-        if timedOutAction == .cancelDictation {
-            let epoch: UInt64 = stateLock.withLock {
-                nextEpoch &+= 1
-                return nextEpoch
-            }
-            _ = try Self.executeDirectly(.cancelDictation, on: controller, context: context)
+        cancelledHandle?.cancel()
+        if timedOutAction == .cancelDictation, let epoch = reservedEpoch {
+            controller.cancelDictation()
             finishEpochAndReconcile(epoch: epoch)
         }
         if controller.currentState.isListening {
             try controller.tick(context: context)
         }
-        _ = lifecycleTimers.evaluateDeadlines { [weak self] in
-            guard let self else { return }
-            let epoch: UInt64 = self.stateLock.withLock {
-                self.nextEpoch &+= 1
-                return self.nextEpoch
+        if lifecycleTimers.evaluateDeadlines() {
+            let epoch: UInt64 = stateLock.withLock {
+                nextEpoch &+= 1
+                inFlightEpochs.insert(nextEpoch)
+                return nextEpoch
             }
-            _ = try? Self.executeDirectly(.resetTerminalStateToIdle, on: self.controller, context: context)
-            self.finishEpochAndReconcile(epoch: epoch)
+            if !controller.resetDoneToIdleIfNeeded() {
+                _ = controller.resetErrorToIdleIfNeeded()
+            }
+            finishEpochAndReconcile(epoch: epoch)
         }
     }
 
     /// Synchronizes coordinator timers and `LiveHotkeyStateMachine` with an external controller state observation.
-    /// While serialized intents are in flight (`completedEpoch < nextEpoch`) or `sourceEpoch < completedEpoch`,
-    /// stale callbacks never overwrite `LiveHotkeyStateMachine`.
+    /// While serialized intents are in flight (`!inFlightEpochs.isEmpty`), `sourceEpoch < completedEpoch`,
+    /// or `controllerSequence < lastAppliedControllerSequence`, stale callbacks never overwrite `LiveHotkeyStateMachine`.
     public func handleExternalStateChange(
         _ state: SpeakState,
         isMeetingActive: Bool,
-        sourceEpoch: UInt64? = nil
+        sourceEpoch: UInt64? = nil,
+        controllerSequence: UInt64? = nil
     ) {
         let (shouldSyncTimers, cancelledPendingFn): (Bool, (any SpeakTimerHandle)?) = stateLock.withLock {
             guard !stopped else { return (false, nil) }
             if let sourceEpoch, sourceEpoch < completedEpoch {
                 return (false, nil)
             }
-            var cancelledHandle: (any SpeakTimerHandle)?
-            if completedEpoch == nextEpoch {
-                hotkeyMachine.syncExternalState(isListening: state.isListening, isMeetingActive: isMeetingActive)
-                if !state.isListening || isMeetingActive {
-                    pendingFnTimerGeneration &+= 1
-                    cancelledHandle = pendingFnTimerHandle
-                    pendingFnTimerHandle = nil
+            if let controllerSequence {
+                if let lastSeq = lastAppliedControllerSequence, controllerSequence < lastSeq {
+                    return (false, nil)
                 }
+                lastAppliedControllerSequence = controllerSequence
             }
+            let cancelledHandle: (any SpeakTimerHandle)? = inFlightEpochs.isEmpty
+                ? reconcileHotkeyLocked(isListening: state.isListening, isMeetingActive: isMeetingActive)
+                : nil
             return (true, cancelledHandle)
         }
         cancelledPendingFn?.cancel()
         if shouldSyncTimers {
-            lifecycleTimers.syncState(state)
+            lifecycleTimers.syncState(state, sequence: controllerSequence)
         }
     }
 
-    /// Reads authoritative `(controller.currentState, controller.currentMeeting != nil)` and applies `handleExternalStateChange`.
+    /// Reads an atomic `(state, isMeetingActive, sequence)` snapshot from `SpeakController` and applies `handleExternalStateChange`.
     public func syncFromController() {
-        let state = controller.currentState
-        let hasMeeting = controller.currentMeeting != nil
-        handleExternalStateChange(state, isMeetingActive: hasMeeting)
+        let snap = controller.currentLifecycleSnapshot
+        handleExternalStateChange(
+            snap.state,
+            isMeetingActive: snap.isMeetingActive,
+            controllerSequence: snap.sequence
+        )
     }
 
     /// Delivers a finalized dictation transcript via `TranscriptDeliveryAdapter` and triggers non-blocking
     /// AX permission hooks off `controller.lifecycleLock` when `autoPaste` lacks Accessibility trust.
     public func deliverDictation(_ record: SpeakRecord) -> Bool {
-        if ShadowCapture.shouldSkipDelivery(for: record) {
+        if record.text.isEmpty || ShadowCapture.shouldSkipDelivery(for: record) {
             return false
         }
         let (configProvider, adapter, axMissingHook) = stateLock.withLock {
@@ -1529,67 +1609,57 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         let timerOp: PendingFnTimerOp
     }
 
-    private func translateEventLocked(_ event: SpeakInteractionEvent, language: String) -> EventTranslation {
-        stateLock.withLock {
-            switch event {
-            case .hotkeyFlagsChanged(let keyCode, let modifiers):
-                let wasPending = hotkeyMachine.isPendingFnDoubleTap
-                let action = hotkeyMachine.handleFlagsChanged(
-                    keyCode: keyCode,
-                    modifiers: modifiers,
-                    nowMs: clock.nowMs()
-                )
-                let isPending = hotkeyMachine.isPendingFnDoubleTap
-                let timerOp: PendingFnTimerOp
-                if !wasPending && isPending {
-                    timerOp = .schedule(delayMs: hotkeyMachine.doubleTapWindowMs)
-                } else if wasPending && !isPending {
-                    timerOp = .cancel
-                } else {
-                    timerOp = .none
-                }
-                let command = translateHotkeyActionLocked(action, language: language)
-                return EventTranslation(command: command, shouldConsume: false, timerOp: timerOp)
-
-            case .hotkeyKeyDown(let keyCode, let modifiers, let isRepeat):
-                let wasPending = hotkeyMachine.isPendingFnDoubleTap
-                let decision = hotkeyMachine.evaluateKeyDown(
-                    keyCode: keyCode,
-                    modifiers: modifiers,
-                    isRepeat: isRepeat,
-                    nowMs: clock.nowMs()
-                )
-                let timerOp: PendingFnTimerOp = (wasPending && !hotkeyMachine.isPendingFnDoubleTap) ? .cancel : .none
-                let command = translateHotkeyActionLocked(decision.action, language: language)
-                return EventTranslation(command: command, shouldConsume: decision.shouldConsume, timerOp: timerOp)
-
-            case .uiStartDictation(let target):
-                return EventTranslation(
-                    command: .startDictation(activeTarget: target, language: language),
-                    shouldConsume: false,
-                    timerOp: .none
-                )
-            case .uiStopDictation:
-                return EventTranslation(command: .stopDictation, shouldConsume: false, timerOp: .cancel)
-            case .uiStartMeeting(let title, _):
-                return EventTranslation(
-                    command: .startMeeting(title: title, language: language, promoteFromDictation: false),
-                    shouldConsume: false,
-                    timerOp: .cancel
-                )
-            case .uiStopMeeting:
-                return EventTranslation(command: .stopMeeting, shouldConsume: false, timerOp: .cancel)
-            case .uiCancel:
-                return EventTranslation(command: .cancelDictation, shouldConsume: false, timerOp: .cancel)
-            case .toggleDictationCommand(let target):
-                return EventTranslation(
-                    command: .toggleDictation(activeTarget: target, language: language),
-                    shouldConsume: false,
-                    timerOp: .none
-                )
-            case .resetTerminalStateToIdle:
-                return EventTranslation(command: .resetTerminalStateToIdle, shouldConsume: false, timerOp: .none)
+    private func translateEventBodyLocked(_ event: SpeakInteractionEvent, language: String) -> EventTranslation {
+        switch event {
+        case .hotkeyFlagsChanged(let keyCode, let modifiers):
+            let wasPending = hotkeyMachine.isPendingFnDoubleTap
+            let action = hotkeyMachine.handleFlagsChanged(
+                keyCode: keyCode,
+                modifiers: modifiers,
+                nowMs: clock.nowMs()
+            )
+            let isPending = hotkeyMachine.isPendingFnDoubleTap
+            let timerOp: PendingFnTimerOp
+            if !wasPending && isPending {
+                timerOp = .schedule(delayMs: hotkeyMachine.doubleTapWindowMs)
+            } else if wasPending && !isPending {
+                timerOp = .cancel
+            } else {
+                timerOp = .none
             }
+            let command = translateHotkeyActionLocked(action, language: language)
+            return EventTranslation(command: command, shouldConsume: false, timerOp: timerOp)
+
+        case .hotkeyKeyDown(let keyCode, let modifiers, let isRepeat):
+            let wasPending = hotkeyMachine.isPendingFnDoubleTap
+            let decision = hotkeyMachine.evaluateKeyDown(
+                keyCode: keyCode,
+                modifiers: modifiers,
+                isRepeat: isRepeat,
+                nowMs: clock.nowMs()
+            )
+            let timerOp: PendingFnTimerOp = (wasPending && !hotkeyMachine.isPendingFnDoubleTap) ? .cancel : .none
+            let command = translateHotkeyActionLocked(decision.action, language: language)
+            return EventTranslation(command: command, shouldConsume: decision.shouldConsume, timerOp: timerOp)
+
+        case .uiStartDictation(let target):
+            return EventTranslation(
+                command: .startDictation(activeTarget: target, language: language),
+                shouldConsume: false,
+                timerOp: .none
+            )
+        case .uiStopDictation:
+            return EventTranslation(command: .stopDictation, shouldConsume: false, timerOp: .cancel)
+        case .uiStartMeeting(let title):
+            return EventTranslation(
+                command: .startMeeting(title: title, language: language, promoteFromDictation: false),
+                shouldConsume: false,
+                timerOp: .cancel
+            )
+        case .uiStopMeeting:
+            return EventTranslation(command: .stopMeeting, shouldConsume: false, timerOp: .cancel)
+        case .uiCancel:
+            return EventTranslation(command: .cancelDictation, shouldConsume: false, timerOp: .cancel)
         }
     }
 
@@ -1616,48 +1686,57 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         case .startDictation:
             return true
         case .startMeeting(_, _, let promoteFromDictation):
-            if promoteFromDictation && controller.currentState.isListening && controller.currentMeeting == nil {
-                return false
-            }
-            return true
-        case .toggleDictation:
-            return !controller.currentState.isListening
-        case .stopDictation, .cancelDictation, .stopMeeting, .resetTerminalStateToIdle:
+            let snap = controller.currentLifecycleSnapshot
+            return !(promoteFromDictation && snap.state.isListening && !snap.isMeetingActive)
+        case .toggleDictation, .stopDictation, .cancelDictation, .stopMeeting, .resetTerminalStateToIdle:
             return false
         }
     }
 
-    private func pendingPermissionAction(for command: SpeakCoordinatorCommand) -> PendingUserAction? {
+    private func pendingPermissionActionLocked(for command: SpeakCoordinatorCommand) -> PendingUserAction? {
         switch command {
         case .startDictation(let target, let language):
             return .startDictation(activeTarget: target, language: language)
-        case .toggleDictation(let target, let language):
-            return controller.currentState.isListening ? nil : .toggleDictation(activeTarget: target, language: language)
         case .startMeeting(let title, let language, let promoteFromDictation):
-            // Triple-Fn promotion follows a speculative dictation that already passed audio permission preflight.
+            // Triple-Fn promotion follows a permitted speculative dictation (in-flight or already listening).
+            let snap = controller.currentLifecycleSnapshot
             let alreadySpeculating = promoteFromDictation
-                && (hasInFlightIntents || (controller.currentState.isListening && controller.currentMeeting == nil))
+                && (!inFlightSpeculativeDictationEpochs.isEmpty || (snap.state.isListening && !snap.isMeetingActive))
             return alreadySpeculating ? nil : .startMeeting(title: title, language: language)
-        case .stopDictation, .cancelDictation, .stopMeeting, .resetTerminalStateToIdle:
+        case .toggleDictation, .stopDictation, .cancelDictation, .stopMeeting, .resetTerminalStateToIdle:
             return nil
         }
     }
 
     @discardableResult
-    private func enqueueCommand(_ command: SpeakCoordinatorCommand) -> UInt64 {
-        let epoch: UInt64 = stateLock.withLock {
-            nextEpoch &+= 1
-            return nextEpoch
+    private func enqueueCommand(_ command: SpeakCoordinatorCommand) -> UInt64? {
+        stateLock.withLock {
+            guard !stopped else { return nil }
+            return enqueueCommandLocked(command)
+        }
+    }
+
+    /// Must be called while holding `stateLock`. Allocates the monotonic epoch and submits to `actionQueue`
+    /// atomically so FIFO submission order always matches epoch order.
+    @discardableResult
+    private func enqueueCommandLocked(_ command: SpeakCoordinatorCommand) -> UInt64 {
+        nextEpoch &+= 1
+        let epoch = nextEpoch
+        inFlightEpochs.insert(epoch)
+        if case .startDictation = command {
+            inFlightSpeculativeDictationEpochs.insert(epoch)
         }
         SpeakDetachedDispatch.async(on: actionQueue) { [weak self] in
             guard let self else { return }
-            let (executor, onError) = self.stateLock.withLock {
-                (self._actionExecutor, self._onActionError)
+            let (isStopped, executor, onError) = self.stateLock.withLock {
+                (self.stopped, self._actionExecutor, self._onActionError)
             }
-            do {
-                try executor(command)
-            } catch {
-                onError(command, error)
+            if !isStopped {
+                do {
+                    try executor(command)
+                } catch {
+                    onError(command, error)
+                }
             }
             self.finishEpochAndReconcile(epoch: epoch)
         }
@@ -1665,43 +1744,42 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
     }
 
     private func finishEpochAndReconcile(epoch: UInt64) {
-        let latestState = controller.currentState
-        let latestMeeting = controller.currentMeeting != nil
-        let cancelledPendingFn: (any SpeakTimerHandle)? = stateLock.withLock {
+        let snap = controller.currentLifecycleSnapshot
+        let (shouldSyncTimers, cancelledPendingFn): (Bool, (any SpeakTimerHandle)?) = stateLock.withLock {
+            inFlightEpochs.remove(epoch)
+            inFlightSpeculativeDictationEpochs.remove(epoch)
             if epoch > completedEpoch {
                 completedEpoch = epoch
             }
-            guard !stopped, completedEpoch == nextEpoch else {
-                return nil
+            guard !stopped else {
+                return (false, nil)
             }
-            hotkeyMachine.syncExternalState(isListening: latestState.isListening, isMeetingActive: latestMeeting)
-            if !latestState.isListening || latestMeeting {
-                pendingFnTimerGeneration &+= 1
-                let handle = pendingFnTimerHandle
-                pendingFnTimerHandle = nil
-                return handle
+            let isSequenceCurrent: Bool
+            if let lastSeq = lastAppliedControllerSequence, snap.sequence < lastSeq {
+                isSequenceCurrent = false
+            } else {
+                lastAppliedControllerSequence = snap.sequence
+                isSequenceCurrent = true
             }
-            return nil
+            let cancelled: (any SpeakTimerHandle)? = (inFlightEpochs.isEmpty && isSequenceCurrent)
+                ? reconcileHotkeyLocked(isListening: snap.state.isListening, isMeetingActive: snap.isMeetingActive)
+                : nil
+            return (isSequenceCurrent, cancelled)
         }
         cancelledPendingFn?.cancel()
-        lifecycleTimers.syncState(latestState)
+        if shouldSyncTimers {
+            lifecycleTimers.syncState(snap.state, sequence: snap.sequence)
+        }
     }
 
-    private func reconcileHotkeyMachineToAuthoritativeStateIfIdle() {
-        let latestState = controller.currentState
-        let latestMeeting = controller.currentMeeting != nil
-        let cancelledHandle: (any SpeakTimerHandle)? = stateLock.withLock {
-            guard !stopped, completedEpoch == nextEpoch else { return nil }
-            hotkeyMachine.syncExternalState(isListening: latestState.isListening, isMeetingActive: latestMeeting)
-            if !latestState.isListening || latestMeeting {
-                pendingFnTimerGeneration &+= 1
-                let handle = pendingFnTimerHandle
-                pendingFnTimerHandle = nil
-                return handle
-            }
-            return nil
-        }
-        cancelledHandle?.cancel()
+    /// Must be called while holding `stateLock`. Reconciles `hotkeyMachine` and returns any pending Fn timer handle to cancel outside the lock.
+    private func reconcileHotkeyLocked(isListening: Bool, isMeetingActive: Bool) -> (any SpeakTimerHandle)? {
+        hotkeyMachine.syncExternalState(isListening: isListening, isMeetingActive: isMeetingActive)
+        guard !isListening || isMeetingActive else { return nil }
+        pendingFnTimerGeneration &+= 1
+        let handle = pendingFnTimerHandle
+        pendingFnTimerHandle = nil
+        return handle
     }
 
     private func applyPendingFnTimerOp(_ op: PendingFnTimerOp) {
@@ -1717,13 +1795,16 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
             }
             old?.cancel()
         case .schedule(let delayMs):
-            schedulePendingFnTimer(delayMs: delayMs)
+            schedulePendingFnTimer(delayMs: delayMs, requiredGeneration: nil)
         }
     }
 
-    private func schedulePendingFnTimer(delayMs: UInt64) {
+    private func schedulePendingFnTimer(delayMs: UInt64, requiredGeneration: UInt64?) {
         let (old, expectedGen): ((any SpeakTimerHandle)?, UInt64) = stateLock.withLock {
-            guard !stopped else { return (nil, 0) }
+            guard !stopped, hotkeyMachine.isPendingFnDoubleTap else { return (nil, 0) }
+            if let requiredGeneration, pendingFnTimerGeneration != requiredGeneration {
+                return (nil, 0)
+            }
             pendingFnTimerGeneration &+= 1
             let previous = pendingFnTimerHandle
             pendingFnTimerHandle = nil
@@ -1736,7 +1817,7 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
             self?.handlePendingFnTimerFired(expectedGen: expectedGen)
         }
         let shouldCancelImmediately: Bool = stateLock.withLock {
-            if stopped || pendingFnTimerGeneration != expectedGen {
+            if stopped || !hotkeyMachine.isPendingFnDoubleTap || pendingFnTimerGeneration != expectedGen {
                 return true
             }
             pendingFnTimerHandle = handle
@@ -1750,8 +1831,8 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
     private func handlePendingFnTimerFired(expectedGen: UInt64) {
         enum TimerDecision {
             case ignore
-            case cancelDictation((any SpeakTimerHandle)?)
-            case reschedule(UInt64, (any SpeakTimerHandle)?)
+            case cancelledDictation((any SpeakTimerHandle)?)
+            case reschedule(remainingMs: UInt64, requiredGen: UInt64, old: (any SpeakTimerHandle)?)
         }
 
         let decision: TimerDecision = stateLock.withLock {
@@ -1759,15 +1840,19 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
                 return .ignore
             }
             pendingFnTimerGeneration &+= 1
+            let nextGen = pendingFnTimerGeneration
             let firedHandle = pendingFnTimerHandle
             pendingFnTimerHandle = nil
             let nowMs = clock.nowMs()
             let action = hotkeyMachine.handlePendingFnDoubleTapTimeout(nowMs: nowMs)
             if action == .cancelDictation {
-                return .cancelDictation(firedHandle)
+                // Allocate epoch and enqueue `.cancelDictation` atomically under `stateLock` before releasing,
+                // preventing a fresh Fn press from jumping ahead of the stale timeout cancel.
+                _ = enqueueCommandLocked(.cancelDictation)
+                return .cancelledDictation(firedHandle)
             }
             if let remaining = hotkeyMachine.pendingFnDoubleTapRemainingMs(nowMs: nowMs), remaining > 0 {
-                return .reschedule(remaining, firedHandle)
+                return .reschedule(remainingMs: remaining, requiredGen: nextGen, old: firedHandle)
             }
             return .ignore
         }
@@ -1775,20 +1860,20 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         switch decision {
         case .ignore:
             break
-        case .cancelDictation(let old):
+        case .cancelledDictation(let old):
             old?.cancel()
-            _ = enqueueCommand(.cancelDictation)
-        case .reschedule(let remainingMs, let old):
+        case .reschedule(let remainingMs, let requiredGen, let old):
             old?.cancel()
-            schedulePendingFnTimer(delayMs: remainingMs)
+            schedulePendingFnTimer(delayMs: remainingMs, requiredGeneration: requiredGen)
         }
     }
 
     private func performScheduledListeningTick() {
         let isStopped = stateLock.withLock { stopped }
         guard !isStopped else { return }
-        guard controller.currentState.isListening else {
-            lifecycleTimers.syncState(controller.currentState)
+        let snap = controller.currentLifecycleSnapshot
+        guard snap.state.isListening else {
+            lifecycleTimers.syncState(snap.state, sequence: snap.sequence)
             return
         }
         do {

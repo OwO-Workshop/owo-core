@@ -33,7 +33,21 @@ public final class SpeakController: @unchecked Sendable {
     private var _onStateChange: (@Sendable (SpeakState) -> Void)?
     private var _onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)?
 
+    /// Atomic, monotonically ordered lifecycle snapshot for race-free external synchronization.
+    public struct LifecycleSnapshot: Sendable, Equatable {
+        public let state: SpeakState
+        public let isMeetingActive: Bool
+        public let sequence: UInt64
+
+        public init(state: SpeakState, isMeetingActive: Bool, sequence: UInt64) {
+            self.state = state
+            self.isMeetingActive = isMeetingActive
+            self.sequence = sequence
+        }
+    }
+
     private var state: SpeakState = .idle
+    private var stateSequence: UInt64 = 0
     private var listeningStartedAtMs: UInt64?
     private var listeningTarget: String?
     private var listeningLanguage: String = "en"
@@ -139,6 +153,12 @@ public final class SpeakController: @unchecked Sendable {
 
     public var currentMeeting: MeetingSession? {
         stateLock.withLock { activeMeeting }
+    }
+
+    public var currentLifecycleSnapshot: LifecycleSnapshot {
+        stateLock.withLock {
+            LifecycleSnapshot(state: state, isMeetingActive: activeMeeting != nil, sequence: stateSequence)
+        }
     }
 
     public var isCameraOverlayEnabled: Bool {
@@ -823,6 +843,7 @@ public final class SpeakController: @unchecked Sendable {
             let elapsed = now >= start ? (now - start) : 0
             let next = SpeakState.listening(rmsBands: bands, elapsedMs: elapsed, activeTarget: target)
             state = next
+            stateSequence &+= 1
             return (next, _onStateChange)
         }
         if let updated {
@@ -1437,6 +1458,7 @@ public final class SpeakController: @unchecked Sendable {
                 activeTarget: target
             )
             state = next
+            stateSequence &+= 1
             var slots: [RmsShmSlot] = []
             if let primary = rmsShmSlot { slots.append(primary) }
             if !attachedRmsStreams.isEmpty { slots.append(contentsOf: attachedRmsStreams.values) }
@@ -1482,6 +1504,7 @@ public final class SpeakController: @unchecked Sendable {
     private func transition(to nextState: SpeakState) {
         let (skin, meetingID) = stateLock.withLock { () -> (String, String?) in
             state = nextState
+            stateSequence &+= 1
             return (activeSkinID, activeMeeting?.id)
         }
         publishStateUpdate(nextState, skin: skin, meetingID: meetingID, emitChange: true)

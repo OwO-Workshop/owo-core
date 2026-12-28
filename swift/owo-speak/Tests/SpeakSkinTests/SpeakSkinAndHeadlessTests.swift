@@ -1633,20 +1633,14 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
     func testLifecycleTimerDoneAutoResetAndCopiedLabelRendering() {
         let clock = ManualSpeakClock(initialMs: 1_000)
         let scheduler = FakeSpeakTimerScheduler()
-        final class Counter: @unchecked Sendable {
-            private let lock = NSLock()
-            private var n = 0
-            func inc() { lock.withLock { n += 1 } }
-            var value: Int { lock.withLock { n } }
-        }
-        let resetCount = Counter()
+        let resetCount = LockedCounter()
         let timers = SpeakLifecycleTimerController(
             clock: clock,
             scheduler: scheduler,
             doneResetDelayMs: 1_800,
             errorResetDelayMs: 5_000,
             onListeningTick: {},
-            onResetTerminalState: { resetCount.inc() }
+            onResetTerminalState: { resetCount.increment() }
         )
 
         timers.syncState(.idle)

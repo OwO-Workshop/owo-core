@@ -83,8 +83,6 @@ public final class SpeakStatusItemController: NSObject {
     public var onUIEvent: (@MainActor (SpeakInteractionEvent) -> Void)?
     public var onToggleStudioWindow: @MainActor () -> Void
     public var onOpenStudioWindow: @MainActor () -> Void
-    public var onToggleDictation: @MainActor () -> Void
-    public var onToggleMeeting: @MainActor () -> Void
     public var onQuit: @MainActor () -> Void
 
     public private(set) var currentPresentation: SpeakStatusBarPresentation
@@ -96,16 +94,12 @@ public final class SpeakStatusItemController: NSObject {
         onUIEvent: (@MainActor (SpeakInteractionEvent) -> Void)? = nil,
         onToggleStudioWindow: @escaping @MainActor () -> Void = {},
         onOpenStudioWindow: @escaping @MainActor () -> Void = {},
-        onToggleDictation: @escaping @MainActor () -> Void = {},
-        onToggleMeeting: @escaping @MainActor () -> Void = {},
         onQuit: @escaping @MainActor () -> Void = {}
     ) {
         self.currentSkin = skin
         self.onUIEvent = onUIEvent
         self.onToggleStudioWindow = onToggleStudioWindow
         self.onOpenStudioWindow = onOpenStudioWindow
-        self.onToggleDictation = onToggleDictation
-        self.onToggleMeeting = onToggleMeeting
         self.onQuit = onQuit
         let initialPresentation = SpeakStatusBarPresentation.resolve(state: .idle, activeMeeting: nil, skin: skin)
         self.currentPresentation = initialPresentation
@@ -159,6 +153,13 @@ public final class SpeakStatusItemController: NSObject {
         let menu = NSMenu(title: "OwO Speak")
         menu.autoenablesItems = false
 
+        let isTranscribing: Bool
+        if case .transcribing = currentState {
+            isTranscribing = true
+        } else {
+            isTranscribing = false
+        }
+
         let dictationSelector = (currentPresentation.indicator == .listening)
             ? #selector(handleMenuStopDictation(_:))
             : #selector(handleMenuStartDictation(_:))
@@ -168,7 +169,7 @@ public final class SpeakStatusItemController: NSObject {
             keyEquivalent: ""
         )
         dictationItem.target = self
-        dictationItem.isEnabled = (currentPresentation.indicator != .meeting)
+        dictationItem.isEnabled = (currentPresentation.indicator != .meeting) && !isTranscribing
         menu.addItem(dictationItem)
 
         let meetingSelector = (currentPresentation.indicator == .meeting)
@@ -180,7 +181,7 @@ public final class SpeakStatusItemController: NSObject {
             keyEquivalent: ""
         )
         meetingItem.target = self
-        meetingItem.isEnabled = (currentPresentation.indicator != .listening)
+        meetingItem.isEnabled = (currentPresentation.indicator != .listening) && !isTranscribing
         menu.addItem(meetingItem)
 
         let openItem = NSMenuItem(
@@ -310,35 +311,19 @@ public final class SpeakStatusItemController: NSObject {
     }
 
     @objc private func handleMenuStartDictation(_ sender: Any?) {
-        if let onUIEvent {
-            onUIEvent(.uiStartDictation(target: "menubar:dictation"))
-            return
-        }
-        onToggleDictation()
+        onUIEvent?(.uiStartDictation(target: "menubar:dictation"))
     }
 
     @objc private func handleMenuStopDictation(_ sender: Any?) {
-        if let onUIEvent {
-            onUIEvent(.uiStopDictation)
-            return
-        }
-        onToggleDictation()
+        onUIEvent?(.uiStopDictation)
     }
 
     @objc private func handleMenuStartMeeting(_ sender: Any?) {
-        if let onUIEvent {
-            onUIEvent(.uiStartMeeting(title: "Local Meeting", target: "menubar:meeting"))
-            return
-        }
-        onToggleMeeting()
+        onUIEvent?(.uiStartMeeting(title: "Local Meeting"))
     }
 
     @objc private func handleMenuStopMeeting(_ sender: Any?) {
-        if let onUIEvent {
-            onUIEvent(.uiStopMeeting)
-            return
-        }
-        onToggleMeeting()
+        onUIEvent?(.uiStopMeeting)
     }
 
     @objc private func handleMenuOpen(_ sender: Any?) {

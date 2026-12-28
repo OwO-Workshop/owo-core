@@ -163,11 +163,13 @@ public final class SpeakStudioViewModel {
     }
 
     public var canToggleDictation: Bool {
-        !isRecordingMeeting
+        if case .transcribing = speakState { return false }
+        return !isRecordingMeeting
     }
 
     public var canToggleMeeting: Bool {
-        !isDictating
+        if case .transcribing = speakState { return false }
+        return !isDictating
     }
 
     /// Canonical `BiomePack` slugs selectable in Studio Settings (restricted to the 4 clean minimal packs when `NATIVE_MINIMAL_ONLY` is enforced).
@@ -428,7 +430,7 @@ public final class SpeakStudioViewModel {
     public func toggleMeeting() {
         guard canToggleMeeting else { return }
         if let onUIEvent {
-            onUIEvent(isRecordingMeeting ? .uiStopMeeting : .uiStartMeeting(title: "Local Meeting", target: "studio:dock_meeting"))
+            onUIEvent(isRecordingMeeting ? .uiStopMeeting : .uiStartMeeting(title: "Local Meeting"))
             return
         }
         onToggleMeetingAction()

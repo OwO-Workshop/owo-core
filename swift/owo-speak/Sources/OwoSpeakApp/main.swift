@@ -515,8 +515,12 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 onExecuteAction: { [weak coordinator] pendingAction in
                     coordinator?.executePendingUserAction(pendingAction)
                 },
-                onPermissionError: { [weak controller] msg in
-                    controller?.surfaceError(code: .permissionDenied, plainMessage: msg)
+                onPermissionError: { [weak controller, weak coordinator] msg in
+                    // Dispatch off MainActor / CGEventTap so acquiring `controller.lifecycleLock` never stalls event delivery.
+                    guard let queue = coordinator?.actionQueue, let controllerRef = controller else { return }
+                    SpeakDetachedDispatch.async(on: queue) {
+                        controllerRef.surfaceError(code: .permissionDenied, plainMessage: msg)
+                    }
                 },
                 onPermissionsChanged: publishPermissions
             )
