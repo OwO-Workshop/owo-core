@@ -227,7 +227,7 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
     func testInputFaultsDisabledSafetyGateAndInvalidArgsCauseZeroEffects() {
         let permBackend = MockPermissionBackend(accessibilityTrusted: true)
         let windowBackend = MockWindowBackend()
-        let inputBackend = MockInputBackend(windowBackend: windowBackend)
+        let inputBackend = MockInputBackend()
         let controller = FrameController(
             windowBackend: windowBackend,
             inputBackend: inputBackend,
@@ -252,6 +252,7 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
             XCTAssertEqual(err as? FrameError, .agentInputDisabled)
         }
         XCTAssertEqual(permBackend.promptCalls, 0)
+        XCTAssertEqual(windowBackend.focusCount, 0)
         XCTAssertEqual(inputBackend.totalEffectCount, 0)
 
         // 2. Arm safety gate and fuzz invalid coordinates, click counts, buttons, modifiers, and focus args.
@@ -298,6 +299,7 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
         XCTAssertThrowsError(try controller.handleServiceCall(action: "click", arguments: ["x": .double(10), "y": .double(10)]))
         XCTAssertThrowsError(try controller.handleServiceCall(action: "scroll", arguments: ["x": .double(10), "y": .double(10), "dy": .int(5)]))
 
+        XCTAssertEqual(windowBackend.focusCount, 0)
         XCTAssertEqual(inputBackend.totalEffectCount, 0)
     }
 
@@ -465,7 +467,7 @@ final class FaultFuzzAndControlParityTests: XCTestCase {
 
         let permBackend = MockPermissionBackend(accessibilityTrusted: true, screenRecordingTrusted: true)
         let windowBackend = MockWindowBackend()
-        let inputBackend = MockInputBackend(windowBackend: windowBackend)
+        let inputBackend = MockInputBackend()
         let permissions = PermissionCoordinator(backend: permBackend, guiCapable: true)
         let controller = FrameController(
             windowBackend: windowBackend,

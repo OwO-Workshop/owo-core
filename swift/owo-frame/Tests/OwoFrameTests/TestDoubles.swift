@@ -99,6 +99,9 @@ final class MockWindowBackend: FrameWindowBackend, @unchecked Sendable {
     private var _windows: [UInt32: WindowInfo]
     private var _focusedWindowId: UInt32?
     private var _mutationCount = 0
+    private var _focusCount = 0
+    private var _windowsCallCount = 0
+    private var _windowLookupCount = 0
     private var _appliedBounds: [(windowId: UInt32, rect: ScreenRect)] = []
     private var _injectedError: FrameError?
     /// Optional character-grid cell size (simulates Ghostty/Terminal rounding down).
@@ -138,6 +141,9 @@ final class MockWindowBackend: FrameWindowBackend, @unchecked Sendable {
     )
 
     var mutationCount: Int { lock.withLock { _mutationCount } }
+    var focusCount: Int { lock.withLock { _focusCount } }
+    var windowsCallCount: Int { lock.withLock { _windowsCallCount } }
+    var windowLookupCount: Int { lock.withLock { _windowLookupCount } }
     var appliedBounds: [(windowId: UInt32, rect: ScreenRect)] { lock.withLock { _appliedBounds } }
 
     func setInjectedError(_ error: FrameError?) {
@@ -164,6 +170,9 @@ final class MockWindowBackend: FrameWindowBackend, @unchecked Sendable {
     func resetCounters() {
         lock.withLock {
             _mutationCount = 0
+            _focusCount = 0
+            _windowsCallCount = 0
+            _windowLookupCount = 0
             _appliedBounds.removeAll()
         }
     }
@@ -174,6 +183,7 @@ final class MockWindowBackend: FrameWindowBackend, @unchecked Sendable {
 
     func windows(screenID: UInt32?, app: String?, onScreenOnly: Bool) throws -> [WindowInfo] {
         lock.withLock {
+            _windowsCallCount += 1
             let needle = app?.lowercased()
             return _windows.values
                 .sorted { $0.windowId < $1.windowId }
@@ -182,6 +192,28 @@ final class MockWindowBackend: FrameWindowBackend, @unchecked Sendable {
                     if let needle, !win.app.lowercased().contains(needle) { return false }
                     return true
                 }
+                // Mirror AXWindowBackend.windows(...): CGWindowListCopyWindowInfo omits AXMinSize & AXSize settability.
+                .map { win in
+                    WindowInfo(
+                        windowId: win.windowId,
+                        pid: win.pid,
+                        app: win.app,
+                        title: win.title,
+                        bounds: win.bounds,
+                        screenId: win.screenId,
+                        focused: win.windowId == _focusedWindowId,
+                        minSize: nil,
+                        resizable: true
+                    )
+                }
+        }
+    }
+
+    func window(windowID: UInt32) throws -> WindowInfo? {
+        try lock.withLock {
+            if let err = _injectedError { throw err }
+            _windowLookupCount += 1
+            return _windows[windowID]
         }
     }
 
@@ -193,11 +225,48 @@ final class MockWindowBackend: FrameWindowBackend, @unchecked Sendable {
         }
     }
 
+    func focusWindow(windowID: UInt32?, app: String?) throws -> WindowInfo {
+        try lock.withLock {
+            if let err = _injectedError { throw err }
+            let target: WindowInfo
+            if let wid = windowID {
+                guard let found = _windows[wid] else {
+                    throw FrameError.windowNotFound(wid)
+                }
+                target = found
+            } else if let appQuery = app {
+                let needle = appQuery.lowercased()
+                let sorted = _windows.values.sorted { $0.windowId < $1.windowId }
+                guard let found = sorted.first(where: { $0.app.lowercased().contains(needle) }) else {
+                    throw FrameError.appNotFound(appQuery)
+                }
+                target = found
+            } else {
+                throw FrameError.invalidArguments("window_id or app required")
+            }
+
+            let focused = WindowInfo(
+                windowId: target.windowId,
+                pid: target.pid,
+                app: target.app,
+                title: target.title,
+                bounds: target.bounds,
+                screenId: target.screenId,
+                focused: true,
+                minSize: target.minSize,
+                resizable: target.resizable
+            )
+            _windows[target.windowId] = focused
+            _focusedWindowId = target.windowId
+            _focusCount += 1
+            return focused
+        }
+    }
+
     func applyBounds(
         windowID: UInt32,
         targetAXRect: ScreenRect,
-        zone: SnapZone?,
-        visibleAXRect: ScreenRect?
+        settleOrigin: (@Sendable (ScreenRect) -> ScreenPoint?)?
     ) throws -> ScreenRect {
         try lock.withLock {
             if let err = _injectedError { throw err }
@@ -213,16 +282,9 @@ final class MockWindowBackend: FrameWindowBackend, @unchecked Sendable {
                 let snappedW = max(cell.width, floor(targetAXRect.width / cell.width) * cell.width)
                 let snappedH = max(cell.height, floor(targetAXRect.height / cell.height) * cell.height)
                 settled = ScreenRect(x: targetAXRect.x, y: targetAXRect.y, width: snappedW, height: snappedH)
-                if let zone, let visibleAXRect,
-                   let aligned = FrameGeometry.alignSettledOrigin(
-                       zone: zone,
-                       requested: targetAXRect,
-                       settled: settled,
-                       visibleFrame: visibleAXRect
-                   )
-                {
-                    settled = ScreenRect(x: aligned.x, y: aligned.y, width: settled.width, height: settled.height)
-                }
+            }
+            if let aligned = settleOrigin?(settled) {
+                settled = ScreenRect(x: aligned.x, y: aligned.y, width: settled.width, height: settled.height)
             }
 
             let newScreen = FrameGeometry.displayContaining(rect: settled, displays: _screens)?.displayId ?? existing.screenId
@@ -511,60 +573,18 @@ final class MockInputBackend: FrameInputBackend, @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private let windowBackend: MockWindowBackend
-    private var _focusCount = 0
     private var _clicks: [ClickRecord] = []
     private var _scrolls: [ScrollRecord] = []
     private var _injectedError: FrameError?
 
-    init(windowBackend: MockWindowBackend) {
-        self.windowBackend = windowBackend
-    }
+    init() {}
 
-    var focusCount: Int { lock.withLock { _focusCount } }
     var clicks: [ClickRecord] { lock.withLock { _clicks } }
     var scrolls: [ScrollRecord] { lock.withLock { _scrolls } }
-    var totalEffectCount: Int { lock.withLock { _focusCount + _clicks.count + _scrolls.count } }
+    var totalEffectCount: Int { lock.withLock { _clicks.count + _scrolls.count } }
 
     func setInjectedError(_ error: FrameError?) {
         lock.withLock { _injectedError = error }
-    }
-
-    func focusWindow(windowID: UInt32?, app: String?) throws -> WindowInfo {
-        if let err = lock.withLock({ _injectedError }) {
-            throw err
-        }
-        let all = try windowBackend.windows(screenID: nil, app: nil, onScreenOnly: false)
-        let target: WindowInfo
-        if let wid = windowID {
-            guard let found = all.first(where: { $0.windowId == wid }) else {
-                throw FrameError.windowNotFound(wid)
-            }
-            target = found
-        } else if let appQuery = app {
-            let needle = appQuery.lowercased()
-            guard let found = all.first(where: { $0.app.lowercased().contains(needle) }) else {
-                throw FrameError.appNotFound(appQuery)
-            }
-            target = found
-        } else {
-            throw FrameError.invalidArguments("window_id or app required")
-        }
-
-        let focused = WindowInfo(
-            windowId: target.windowId,
-            pid: target.pid,
-            app: target.app,
-            title: target.title,
-            bounds: target.bounds,
-            screenId: target.screenId,
-            focused: true,
-            minSize: target.minSize,
-            resizable: target.resizable
-        )
-        windowBackend.setWindow(focused, focused: true)
-        lock.withLock { _focusCount += 1 }
-        return focused
     }
 
     func click(

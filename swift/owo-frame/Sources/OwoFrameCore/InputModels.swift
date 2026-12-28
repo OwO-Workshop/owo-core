@@ -66,9 +66,8 @@ public struct InputActionResult: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Injectable desktop input synthesis seam (mocked in tests; backed by AXUIElement + CGEvent in app).
+/// Injectable desktop input synthesis seam (mocked in tests; backed by CGEvent in app).
 public protocol FrameInputBackend: Sendable {
-    func focusWindow(windowID: UInt32?, app: String?) throws -> WindowInfo
     func click(
         x: Double,
         y: Double,

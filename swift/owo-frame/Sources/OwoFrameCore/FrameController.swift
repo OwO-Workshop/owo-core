@@ -84,13 +84,17 @@ public enum FrameError: Error, Sendable, Equatable, CustomStringConvertible {
 public protocol FrameWindowBackend: Sendable {
     func screens() throws -> [DisplayInfo]
     func windows(screenID: UInt32?, app: String?, onScreenOnly: Bool) throws -> [WindowInfo]
+    /// Targeted AX inspection for a single window ID (reads live `minSize` and `resizable` without a full OS scan).
+    func window(windowID: UInt32) throws -> WindowInfo?
     func focusedWindow() throws -> WindowInfo?
-    /// Applies `targetAXRect` to `windowID` and returns the settled AX bounds read back from the OS.
+    /// Activates and raises a window by `windowID` or `app` name/bundle identifier via Accessibility.
+    func focusWindow(windowID: UInt32?, app: String?) throws -> WindowInfo
+    /// Applies `targetAXRect` to `windowID`, optionally applying a core-computed settled origin adjustment
+    /// within the same AX transaction, and returns the settled AX bounds read back from the OS.
     func applyBounds(
         windowID: UInt32,
         targetAXRect: ScreenRect,
-        zone: SnapZone?,
-        visibleAXRect: ScreenRect?
+        settleOrigin: (@Sendable (ScreenRect) -> ScreenPoint?)?
     ) throws -> ScreenRect
 }
 
@@ -792,8 +796,7 @@ public final class FrameController: @unchecked Sendable {
 
             let targetWindow: WindowInfo
             if let wid = requestedWindowId {
-                let all = try windowBackend.windows(screenID: nil, app: nil, onScreenOnly: false)
-                guard let found = all.first(where: { $0.windowId == wid }) else {
+                guard let found = try windowBackend.window(windowID: wid) else {
                     throw FrameError.windowNotFound(wid)
                 }
                 targetWindow = found
@@ -824,16 +827,23 @@ public final class FrameController: @unchecked Sendable {
                 targetScreen = screens[0]
             }
 
+            let visibleFrame = targetScreen.visibleFrame
             let targetRect = FrameGeometry.targetFrame(
                 zone: zone,
-                visibleFrame: targetScreen.visibleFrame,
+                visibleFrame: visibleFrame,
                 minSize: targetWindow.minSize
             )
             let settled = try windowBackend.applyBounds(
                 windowID: targetWindow.windowId,
                 targetAXRect: targetRect,
-                zone: zone,
-                visibleAXRect: targetScreen.visibleFrame
+                settleOrigin: { settledRect in
+                    FrameGeometry.alignSettledOrigin(
+                        zone: zone,
+                        requested: targetRect,
+                        settled: settledRect,
+                        visibleFrame: visibleFrame
+                    )
+                }
             )
             _lastSnapZone = zone
             _snapCount &+= 1
@@ -877,8 +887,7 @@ public final class FrameController: @unchecked Sendable {
 
             let targetWindow: WindowInfo
             if let wid = requestedWindowId {
-                let all = try windowBackend.windows(screenID: nil, app: nil, onScreenOnly: false)
-                guard let found = all.first(where: { $0.windowId == wid }) else {
+                guard let found = try windowBackend.window(windowID: wid) else {
                     throw FrameError.windowNotFound(wid)
                 }
                 targetWindow = found
@@ -896,8 +905,7 @@ public final class FrameController: @unchecked Sendable {
             let settled = try windowBackend.applyBounds(
                 windowID: targetWindow.windowId,
                 targetAXRect: targetRect,
-                zone: nil,
-                visibleAXRect: nil
+                settleOrigin: nil
             )
             return [
                 "window_id": .uint(UInt64(targetWindow.windowId)),
@@ -1051,10 +1059,7 @@ public final class FrameController: @unchecked Sendable {
             guard permissions.isAccessibilityTrusted() else {
                 throw FrameError.accessibilityPermissionDenied
             }
-            guard let inputBackend else {
-                throw FrameError.inputBackendUnavailable
-            }
-            return try inputBackend.focusWindow(windowID: windowID, app: app)
+            return try windowBackend.focusWindow(windowID: windowID, app: app)
         }
         return [
             "window_id": .uint(UInt64(focused.windowId)),

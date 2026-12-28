@@ -459,7 +459,7 @@ final class GeometryAndPermissionsUnitTests: XCTestCase {
             resizable: true
         )
         windowBackend.setWindow(secondWin)
-        let inputBackend = MockInputBackend(windowBackend: windowBackend)
+        let inputBackend = MockInputBackend()
         let controller = FrameController(
             windowBackend: windowBackend,
             inputBackend: inputBackend,
@@ -474,11 +474,11 @@ final class GeometryAndPermissionsUnitTests: XCTestCase {
         let focusByApp = try controller.handleServiceCall(action: "window_focus", arguments: ["app": .string("Safari")])
         XCTAssertEqual(focusByApp["window_id"], .uint(202))
         XCTAssertEqual(focusByApp["app"], .string("Safari"))
-        XCTAssertEqual(inputBackend.focusCount, 1)
+        XCTAssertEqual(windowBackend.focusCount, 1)
 
         let focusById = try controller.handleServiceCall(action: "window_focus", arguments: ["window_id": .uint(101)])
         XCTAssertEqual(focusById["window_id"], .uint(101))
-        XCTAssertEqual(inputBackend.focusCount, 2)
+        XCTAssertEqual(windowBackend.focusCount, 2)
 
         // click & scroll fail closed when agentInputEnabled == false.
         XCTAssertThrowsError(try controller.handleServiceCall(

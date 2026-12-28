@@ -1,106 +1,12 @@
-import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
 import OwoFrameCore
 
-@_silgen_name("_AXUIElementGetWindow")
-private func owoInputAXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
-
-/// Live macOS desktop input backend powered by `AXUIElement` focus/raise and `CGEvent` click/scroll.
+/// Live macOS desktop input backend powered strictly by `CGEvent` click/scroll synthesis.
 /// Shares Accessibility TCC (zero extra permission) and fails closed if untrusted.
 public final class LiveInputSynthesisBackend: FrameInputBackend, @unchecked Sendable {
-    public static let axTimeoutSeconds: Float = 0.5
-    private let windowBackend: any FrameWindowBackend
-
-    public init(windowBackend: any FrameWindowBackend = AXWindowBackend()) {
-        self.windowBackend = windowBackend
-    }
-
-    public func focusWindow(windowID: UInt32?, app: String?) throws -> WindowInfo {
-        guard AXIsProcessTrusted() else {
-            throw FrameError.accessibilityPermissionDenied
-        }
-
-        let candidates = try windowBackend.windows(screenID: nil, app: nil, onScreenOnly: false)
-        let target: WindowInfo
-        if let wid = windowID {
-            guard let found = candidates.first(where: { $0.windowId == wid }) else {
-                throw FrameError.windowNotFound(wid)
-            }
-            target = found
-        } else if let appQuery = app {
-            let needle = appQuery.lowercased()
-            guard let found = candidates.first(where: { win in
-                if win.app.lowercased().contains(needle) { return true }
-                if let bundle = NSRunningApplication(processIdentifier: win.pid)?.bundleIdentifier,
-                   bundle.lowercased().contains(needle)
-                {
-                    return true
-                }
-                return false
-            }) else {
-                throw FrameError.appNotFound(appQuery)
-            }
-            target = found
-        } else {
-            throw FrameError.invalidArguments("frame.window_focus requires either 'window_id' or 'app'")
-        }
-
-        let appElement = AXUIElementCreateApplication(target.pid)
-        AXUIElementSetMessagingTimeout(appElement, Self.axTimeoutSeconds)
-
-        var listRef: CFTypeRef?
-        let listErr = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &listRef)
-        if listErr == .cannotComplete {
-            throw FrameError.axTimeout("enumerate app windows for focus")
-        }
-        if listErr == .apiDisabled {
-            throw FrameError.accessibilityPermissionDenied
-        }
-
-        let axWindows = (listRef as? [AXUIElement]) ?? []
-        let targetAXWindow = axWindows.first { candidate in
-            AXUIElementSetMessagingTimeout(candidate, Self.axTimeoutSeconds)
-            var wid: CGWindowID = 0
-            return owoInputAXUIElementGetWindow(candidate, &wid) == .success && wid == target.windowId
-        }
-
-        let activateApp: @MainActor () -> Void = {
-            NSRunningApplication(processIdentifier: target.pid)?.activate()
-        }
-        if Thread.isMainThread {
-            MainActor.assumeIsolated(activateApp)
-        } else {
-            DispatchQueue.main.sync {
-                MainActor.assumeIsolated(activateApp)
-            }
-        }
-
-        if let axWin = targetAXWindow {
-            AXUIElementSetMessagingTimeout(axWin, Self.axTimeoutSeconds)
-            _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
-            let raiseErr = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
-            if raiseErr == .cannotComplete {
-                throw FrameError.axTimeout("AXRaise on window \(target.windowId)")
-            }
-            if raiseErr == .apiDisabled {
-                throw FrameError.accessibilityPermissionDenied
-            }
-        }
-
-        return WindowInfo(
-            windowId: target.windowId,
-            pid: target.pid,
-            app: target.app,
-            title: target.title,
-            bounds: target.bounds,
-            screenId: target.screenId,
-            focused: true,
-            minSize: target.minSize,
-            resizable: target.resizable
-        )
-    }
+    public init() {}
 
     public func click(
         x: Double,
