@@ -173,7 +173,7 @@ fn format_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
 pub(crate) use crate::terminal_surface::contrast_on;
 pub use crate::terminal_surface::{TerminalRenderOptions, TerminalSelection};
 
-/// Interactive VT100 terminal pane backed by an `owod` `stream.open` `AF_UNIX` `socketpair`.
+/// Interactive VT100 terminal session backed by an `owod` `stream.open` `AF_UNIX` `socketpair`.
 #[derive(Debug)]
 pub struct TerminalSession {
     session_id: String,
@@ -252,7 +252,7 @@ impl TerminalSession {
         self.surface.with_vt_mut(f)
     }
 
-    /// Creates an infallible default `80x24` terminal pane for initial shell boot.
+    /// Creates an infallible default `80x24` terminal session for initial shell boot.
     #[must_use]
     fn default_80x24(session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
@@ -278,14 +278,14 @@ impl TerminalSession {
         Ok(session)
     }
 
-    /// Creates a completely blank `80x24` terminal pane for live mode (`OwO-Workshop/owo-core-v2#95`)
+    /// Creates a completely blank `80x24` terminal session for live mode (`OwO-Workshop/owo-core-v2#95`)
     /// with zero seeded demo lines, streaming 100% real `owo-ptyd` bytes once attached.
     #[must_use]
     fn default_empty_80x24(session_id: impl Into<String>) -> Self {
         Self::blank_vt(session_id, 80, 24)
     }
 
-    /// Creates a completely blank `cols x rows` terminal pane for live mode with zero seeded lines.
+    /// Creates a completely blank `cols x rows` terminal session for live mode with zero seeded lines.
     pub fn new_empty(
         session_id: impl Into<String>,
         cols: u16,
@@ -1502,6 +1502,7 @@ fn format_cpu_cluster_value(overall_pct: u8, cluster_pcts: Option<(u8, u8)>) -> 
     }
 }
 
+// Why: telemetry strip paint needs gauges, cluster percents, rect, pixel flag, theme, scene, and hit rects together.
 #[allow(clippy::too_many_arguments)]
 fn append_telemetry_strip(
     telemetry: &TelemetryStripData,

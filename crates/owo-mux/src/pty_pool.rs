@@ -706,6 +706,7 @@ impl PtyWorkerPool {
     /// Attaches `stream` + `decoder`, feeding `initial_bytes` either through `decoder` (when
     /// `initial_is_raw_replay == false`) or directly in `FeedMode::Replay` (for legacy unframed
     /// replay payloads) atomically before the shard begins reading `stream`.
+    // Why: attach needs session id, slot, stream, decoder, initial bytes, replay flag, and active flag together.
     #[allow(clippy::too_many_arguments)]
     pub fn attach_session_with_initial(
         self: &Arc<Self>,
@@ -736,6 +737,7 @@ impl PtyWorkerPool {
         )
     }
 
+    // Why: replay-mode attach shares the same session, stream, decoder, and initial-byte inputs as the public attach path.
     #[allow(clippy::too_many_arguments)]
     fn attach_session_with_replay_mode(
         &self,
@@ -990,6 +992,7 @@ fn record_slot_output(
     }
 }
 
+// Why: disconnect cleanup needs the shard session, poller token, counters, pause flags, wake callback, and error together.
 #[allow(clippy::too_many_arguments)]
 fn finish_disconnected_session(
     sess: &mut ShardSession,

@@ -26,6 +26,7 @@ use owo_mux::terminal_workspace::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+// Why: the test helper mirrors the production scene append args (session, rect, theme, scene, hit rects).
 #[allow(clippy::too_many_arguments)]
 fn append_terminal_scene(
     term: &TerminalSession,
