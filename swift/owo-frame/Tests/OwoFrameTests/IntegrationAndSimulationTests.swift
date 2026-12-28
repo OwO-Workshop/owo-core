@@ -252,7 +252,6 @@ final class IntegrationAndSimulationTests: XCTestCase {
             installStatusItem: false,
             accessibilityTrusted: true,
             hotkeyConflict: false,
-            connectedToOwod: true
         )
         XCTAssertTrue(controller.currentGlyphImage.isTemplate)
         XCTAssertEqual(controller.currentPresentation.statusTitle, "OwO Frame • Ready")
@@ -270,25 +269,25 @@ final class IntegrationAndSimulationTests: XCTestCase {
         let disabledAgentItem = controller.buildMenu().items.first { $0.title == "Allow Agent Input" }
         XCTAssertEqual(disabledAgentItem?.state, .off)
 
-        var toggledValues: [Bool] = []
-        controller.onToggleAgentInput = { toggledValues.append($0) }
+        var toggleCount = 0
+        controller.onToggleAgentInput = { toggleCount += 1 }
         controller.triggerToggleAgentInput()
-        XCTAssertEqual(toggledValues, [true])
+        XCTAssertEqual(toggleCount, 1)
 
-        controller.apply(accessibilityTrusted: true, hotkeyConflict: false, connectedToOwod: true, agentInputEnabled: true)
+        controller.apply(accessibilityTrusted: true, hotkeyConflict: false, agentInputEnabled: true)
         let enabledAgentItem = controller.buildMenu().items.first { $0.title == "Allow Agent Input" }
         XCTAssertEqual(enabledAgentItem?.state, .on)
         controller.triggerToggleAgentInput()
-        XCTAssertEqual(toggledValues, [true, false])
+        XCTAssertEqual(toggleCount, 2)
 
         // Missing Accessibility shows amber dot (non-template) + 1-click fix item.
-        controller.apply(accessibilityTrusted: false, hotkeyConflict: false, connectedToOwod: true)
+        controller.apply(accessibilityTrusted: false, hotkeyConflict: false)
         XCTAssertFalse(controller.currentGlyphImage.isTemplate)
         XCTAssertEqual(controller.currentPresentation.statusTitle, "Accessibility Required")
         XCTAssertTrue(controller.buildMenu().items.map(\.title).contains("Grant Accessibility…"))
 
         // Hotkey conflict shows amber dot + Retry Hotkeys item.
-        controller.apply(accessibilityTrusted: true, hotkeyConflict: true, connectedToOwod: true)
+        controller.apply(accessibilityTrusted: true, hotkeyConflict: true)
         XCTAssertFalse(controller.currentGlyphImage.isTemplate)
         XCTAssertEqual(controller.currentPresentation.statusTitle, "Hotkey Conflict (Quit Rectangle Pro?)")
         XCTAssertTrue(controller.buildMenu().items.map(\.title).contains("Retry Hotkeys"))

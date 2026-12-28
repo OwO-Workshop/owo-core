@@ -133,154 +133,47 @@ struct OwoFrameMain {
 
         let permBackend = LiveFramePermissionBackend()
         let permissions = PermissionCoordinator(backend: permBackend, guiCapable: true)
-        let windowBackend = AXWindowBackend()
-        let captureBackend = LiveScreenCaptureBackend()
-        let inputBackend = LiveInputSynthesisBackend()
         let controller = FrameController(
-            windowBackend: windowBackend,
-            captureBackend: captureBackend,
-            inputBackend: inputBackend,
+            windowBackend: AXWindowBackend(),
+            captureBackend: LiveScreenCaptureBackend(),
+            inputBackend: LiveInputSynthesisBackend(),
             permissions: permissions
         )
         let router = FrameActionRouter(controller: controller, isConnectedToOwod: false, socketPath: socketPath)
         let hotkeyBridge = CarbonHotkeyBridge()
-
         let statusController = FrameStatusItemController(
             installStatusItem: true,
             accessibilityTrusted: permissions.isAccessibilityTrusted(),
             hotkeyConflict: false,
-            connectedToOwod: false,
             agentInputEnabled: controller.agentInputEnabled
         )
 
-        let refreshStatusUI: @Sendable () -> Void = {
-            let trusted = permissions.isAccessibilityTrusted()
-            let conflict = hotkeyBridge.hasConflict
-            let connected = router.isConnectedToOwod
-            let agentInput = controller.agentInputEnabled
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    statusController.apply(
-                        accessibilityTrusted: trusted,
-                        hotkeyConflict: conflict,
-                        connectedToOwod: connected,
-                        agentInputEnabled: agentInput
-                    )
-                }
-            }
-        }
-
-        let dispatchQueue = DispatchQueue(label: "dev.owo.frame.action-dispatch", qos: .userInteractive)
-        let dispatchSnap: @Sendable (SnapZone) -> Void = { zone in
-            dispatchQueue.async {
-                _ = try? router.dispatch(
-                    action: "snap",
-                    arguments: ["zone": .string(zone.rawValue)],
-                    triggerPermissionPromptIfDenied: true
-                )
-                refreshStatusUI()
-            }
-        }
-
-        let registerHotkeys: @MainActor () -> Void = {
-            _ = hotkeyBridge.register { zone in
-                dispatchSnap(zone)
-            }
-            controller.updateHotkeyStatus(
-                registered: hotkeyBridge.isRegistered,
-                conflict: hotkeyBridge.hasConflict
-            )
-            refreshStatusUI()
-        }
-
-        let session = FrameDaemonSession(
-            socketPath: socketPath,
+        let runtime = FrameAppRuntime(
             controller: controller,
+            router: router,
+            hotkeySource: hotkeyBridge,
+            statusController: statusController,
+            socketPath: socketPath,
             standaloneFallback: true,
-            onConnectionChanged: { connected in
-                router.setConnectedToOwod(connected)
-                refreshStatusUI()
-            },
-            onStateChanged: {
-                refreshStatusUI()
-            }
+            onTerminate: { NSApp.terminate(nil) }
         )
-
-        let stopEverything: @Sendable () -> Void = {
-            session.requestStop()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    hotkeyBridge.unregister()
-                    statusController.remove()
-                    NSApp.terminate(nil)
-                }
-            }
-        }
-
-        controller.setQuitHandler {
-            stopEverything()
-        }
-
-        statusController.onSnap = { zone in
-            dispatchSnap(zone)
-        }
-        statusController.onToggleAgentInput = { enabled in
-            dispatchQueue.async {
-                _ = try? router.dispatch(
-                    action: "set_agent_input",
-                    arguments: ["enabled": .bool(enabled)],
-                    triggerPermissionPromptIfDenied: false
-                )
-                refreshStatusUI()
-            }
-        }
-        statusController.onGrantAccessibility = {
-            dispatchQueue.async {
-                _ = try? router.dispatch(
-                    action: "request_permission",
-                    arguments: [
-                        "permission": .string(FramePermissionId.accessibility.rawValue),
-                        "mode": .string(FramePermissionRequestMode.auto.rawValue),
-                    ],
-                    triggerPermissionPromptIfDenied: false
-                )
-                refreshStatusUI()
-            }
-        }
-        statusController.onRetryHotkeys = {
-            registerHotkeys()
-        }
-        statusController.onQuit = {
-            stopEverything()
-        }
 
         let trustWatcher = AccessibilityTrustWatcher(
             isTrustedProvider: { permBackend.isAccessibilityTrusted() },
-            onTrustChanged: { _ in
-                _ = permissions.refreshAndNotifyIfChanged(force: true)
-                session.markStateDirty()
-                refreshStatusUI()
+            onTrustChanged: { [weak runtime] _ in
+                runtime?.handleAccessibilityTrustChanged()
             }
         )
-        trustWatcher.start()
-        defer { trustWatcher.stop() }
+        runtime.attachTrustWatcher(trustWatcher)
 
         let signalSources = installTerminationSignals {
-            stopEverything()
+            runtime.shutdownFromSignal()
         }
         defer { signalSources.forEach { $0.cancel() } }
 
-        registerHotkeys()
-
-        let daemonThread = Thread {
-            _ = session.run()
-        }
-        daemonThread.name = "dev.owo.frame.daemon"
-        daemonThread.start()
-
+        runtime.start(startDaemon: true)
         app.run()
-        session.requestStop()
-        hotkeyBridge.unregister()
+        runtime.stop()
         return 0
     }
 

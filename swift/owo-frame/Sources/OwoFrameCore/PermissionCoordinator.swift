@@ -98,7 +98,7 @@ public enum FramePermissionStatus: String, Codable, Sendable, Equatable, Hashabl
 }
 
 /// Supported request modes for `frame.request_permission`.
-public enum FramePermissionRequestMode: String, Codable, Sendable, Equatable, Hashable {
+public enum FramePermissionRequestMode: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
     case auto
     case prompt
     case openSettings = "open_settings"

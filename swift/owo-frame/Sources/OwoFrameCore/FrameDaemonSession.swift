@@ -427,6 +427,8 @@ public final class FrameActionRouter: @unchecked Sendable {
     /// Dispatches a `frame` action:
     /// - If connected to `owod`: sends `service.call(service_id: "frame", action: ...)` through `owod`.
     /// - If standalone: executes directly on `controller`.
+    /// Accepts `"lifecycle.quit"` (normalizing to wire action `"quit"` for `service.call`) and
+    /// never falls back locally if a connected `owod` call fails, is rejected, or times out.
     /// If Accessibility is missing on `snap`, also triggers the 5 s debounced permission guidance.
     @discardableResult
     public func dispatch(
@@ -434,17 +436,27 @@ public final class FrameActionRouter: @unchecked Sendable {
         arguments: [String: JSONValue] = [:],
         triggerPermissionPromptIfDenied: Bool = true
     ) throws -> [String: JSONValue] {
+        let wireAction: String
+        switch action {
+        case "lifecycle.quit":
+            wireAction = "quit"
+        case "lifecycle.close_windows":
+            wireAction = "close_windows"
+        default:
+            wireAction = action
+        }
+
         let connected = isConnectedToOwod
         do {
             if connected {
                 let call = ServiceCallParams(
                     serviceId: FrameController.canonicalServiceId,
-                    action: action,
+                    action: wireAction,
                     arguments: arguments
                 )
                 return try controlCaller(call)
             } else {
-                return try controller.handleServiceCall(action: action, arguments: arguments)
+                return try controller.handleServiceCall(action: wireAction, arguments: arguments)
             }
         } catch let err as FrameError where err == .accessibilityPermissionDenied {
             if triggerPermissionPromptIfDenied {
@@ -472,16 +484,21 @@ public final class FrameDaemonSession: @unchecked Sendable {
     public typealias ErrorLogger = @Sendable (String, Error) -> Void
     public typealias ConnectionHandler = @Sendable (Bool) -> Void
 
+    private static let maxPendingLogs = 128
+
     private let lock = NSLock()
     public let socketPath: String
     public let controller: FrameController
     private let standaloneFallback: Bool
     private let onConnectionChanged: ConnectionHandler?
     private let onStateChanged: (@Sendable () -> Void)?
+    private let onStopped: (@Sendable () -> Void)?
     private let logError: ErrorLogger
     private var _stopRequested = false
+    private var _isRunning = false
     private var _stateDirty = true
     private var _dirEventPending = false
+    private var _pendingLogs: [LogEmitParams] = []
 
     public init(
         socketPath: String,
@@ -489,6 +506,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
         standaloneFallback: Bool = true,
         onConnectionChanged: ConnectionHandler? = nil,
         onStateChanged: (@Sendable () -> Void)? = nil,
+        onStopped: (@Sendable () -> Void)? = nil,
         onError: ErrorLogger? = nil
     ) {
         self.socketPath = socketPath
@@ -496,6 +514,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
         self.standaloneFallback = standaloneFallback
         self.onConnectionChanged = onConnectionChanged
         self.onStateChanged = onStateChanged
+        self.onStopped = onStopped
         self.logError = onError ?? { event, error in
             Self.printJSON([
                 "ok": .bool(false),
@@ -505,12 +524,36 @@ public final class FrameDaemonSession: @unchecked Sendable {
         }
     }
 
+    public var isRunning: Bool {
+        lock.withLock { _isRunning }
+    }
+
     public func requestStop() {
         lock.withLock { _stopRequested = true }
     }
 
     public func markStateDirty() {
         lock.withLock { _stateDirty = true }
+    }
+
+    /// Enqueues a structured `log.emit` frame for non-blocking emission on the daemon serve thread.
+    /// Drops the oldest queued record if the ring exceeds `maxPendingLogs` so faults never grow memory unboundedly.
+    public func enqueueLog(_ entry: LogEmitParams) {
+        lock.withLock {
+            if _pendingLogs.count >= Self.maxPendingLogs {
+                _pendingLogs.removeFirst()
+            }
+            _pendingLogs.append(entry)
+        }
+    }
+
+    private func drainPendingLogs() -> [LogEmitParams] {
+        lock.withLock {
+            guard !_pendingLogs.isEmpty else { return [] }
+            let drained = _pendingLogs
+            _pendingLogs.removeAll(keepingCapacity: true)
+            return drained
+        }
     }
 
     private func isStopRequested() -> Bool {
@@ -544,6 +587,12 @@ public final class FrameDaemonSession: @unchecked Sendable {
         maxConnectedRequests: Int? = nil,
         onConnected: (@Sendable () -> Void)? = nil
     ) -> Int32 {
+        lock.withLock { _isRunning = true }
+        defer {
+            lock.withLock { _isRunning = false }
+            onStopped?()
+        }
+
         controller.setStateChangedHandler { [weak self] in
             self?.markStateDirty()
             self?.onStateChanged?()
@@ -657,6 +706,20 @@ public final class FrameDaemonSession: @unchecked Sendable {
                 }
             }
 
+            // Flush any queued structured log.emit frames non-blockingly on the serve thread.
+            let queuedLogs = drainPendingLogs()
+            if !queuedLogs.isEmpty {
+                do {
+                    for entry in queuedLogs {
+                        try client.emitLog(entry)
+                    }
+                } catch {
+                    logError("log_emit_transport_error", error)
+                    disconnect(closing: client, error: error as? OwoCtlError)
+                    continue
+                }
+            }
+
             let maybeFrame: WireFrame?
             do {
                 maybeFrame = try client.waitForNextFrame(timeoutMs: pollIntervalMs)
@@ -690,6 +753,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
 
             case .control(.req(let id, let method, let params)):
                 let outcome = handleIncomingRequest(method: method, params: params)
+                let isQuitRequest = Self.isQuitRequest(method: method, params: params)
                 do {
                     switch outcome {
                     case .success(let payload):
@@ -700,13 +764,18 @@ public final class FrameDaemonSession: @unchecked Sendable {
                             }
                         }
                         try client.sendEnvelope(.resOk(id: id, result: payload))
+                        if isQuitRequest {
+                            requestStop()
+                        }
                     case .failure(let err):
+                        if consumeStateDirty() {
+                            for entry in try controller.allStatePublishes() {
+                                _ = try client.publishState(entry)
+                            }
+                        }
                         try client.sendEnvelope(.resErr(id: id, error: Self.errorObject(for: err)))
                     }
                     handledRequests += 1
-                    if method == "lifecycle.quit" {
-                        requestStop()
-                    }
                 } catch {
                     logError("reply_error", error)
                     disconnect(closing: client, error: error as? OwoCtlError)
@@ -751,6 +820,16 @@ public final class FrameDaemonSession: @unchecked Sendable {
             client.close()
             throw error
         }
+    }
+
+    private static func isQuitRequest(method: String, params: [String: JSONValue]) -> Bool {
+        if method == "lifecycle.quit" {
+            return true
+        }
+        if method == "service.call", params["action"]?.stringValue == "quit" {
+            return true
+        }
+        return false
     }
 
     private func handleIncomingRequest(
