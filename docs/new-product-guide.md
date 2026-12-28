@@ -314,7 +314,7 @@ test -s docs/new-product-guide.md && bash scripts/ci.sh
 2. `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings` (`unwrap_used`, `expect_used`, `panic` denied)
 3. Schema & workspace `owo-component.json` manifest validation (`python3 scripts/validate-schemas.py`)
 4. Micro-benchmark smoke gate (`cargo bench -p owo-mux --locked --bench buddy_sprites_bench -- --test`)
-5. `OwO Mux.app` bundle layout check (`bash scripts/package-mux-app.sh --check`)
+5. `.app` bundle layout checks (`python3 -B scripts/package-owo.py package --product <id> --check --no-sign`)
 6. Zero `rusqlite` in `crates/owo-cli`
 7. Zero HTTP/network crates (`reqwest`, `hyper`, `ureq`, `surf`, `isahc`, `awc`) and zero `std::net::` in all 9 Zone B1 crates (`owod`, `owo-ctl`, `owo-packs`, `owo-buddyd`, `owo-hw-broker`, `owo-stats`, `owo-mux`, `owo-authd`, `owo-ptyd`)
 8. `ADR-0002` regex scan across all tracked non-binary files (`git ls-files`)

@@ -22,7 +22,7 @@ cargo test --workspace
 bash scripts/ci.sh
 ```
 
-`scripts/ci.sh` enforces all **8 gates**: workspace tests (`--locked --all-features`), `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`, schema & component manifest validation (`scripts/validate-schemas.py`), micro-benchmark smoke gate (`buddy_sprites_bench --test`), `OwO Mux.app` bundle layout check (`scripts/package-mux-app.sh --check`), the `owo-cli` zero-`rusqlite` boundary check, the 10-crate Zone B1 zero-network/zero-`std::net::` check, and the `ADR-0002` path leak check.
+`scripts/ci.sh` enforces all **8 gates**: workspace tests (`--locked --all-features`), `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`, schema & component manifest validation (`scripts/validate-schemas.py`), micro-benchmark smoke gate (`buddy_sprites_bench --test`), `.app` bundle layout checks (`python3 -B scripts/package-owo.py package --product <id> --check --no-sign`), the `owo-cli` zero-`rusqlite` boundary check, the 10-crate Zone B1 zero-network/zero-`std::net::` check, and the `ADR-0002` path leak check.
 
 ## Tier 5 — OwO Control parity
 
