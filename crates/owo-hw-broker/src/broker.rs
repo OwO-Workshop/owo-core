@@ -2238,10 +2238,22 @@ fn connect_hw_session(
     )?;
     host.set_drain_unexpected_stream_fds(true);
 
-    let mut published = PublishedHwState {
-        auth_online: discover_auth_online(&mut host),
-        ..PublishedHwState::default()
-    };
+    let mut published = PublishedHwState::default();
+    // Publish initial `hw.display_active` and `hw:permissions` immediately after
+    // register so clients that observe `hw` online can read StateTable without
+    // racing later auth discovery RPCs.
+    {
+        let (initial_display, initial_perms) = {
+            let guard = broker
+                .lock()
+                .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+            (guard.display_active_state(), guard.permissions_state())
+        };
+        let cap = host.max_frame_bytes();
+        published.publish_if_changed(host.stream_mut(), &initial_display, &initial_perms, cap)?;
+    }
+
+    published.auth_online = discover_auth_online(&mut host);
     if published.auth_online {
         let permissions = {
             let guard = broker
@@ -2269,19 +2281,6 @@ fn connect_hw_session(
                 published.reported_input_monitoring = Some(status);
             }
         }
-    }
-
-    // Publish initial `hw.display_active` and `hw:permissions` via one-way Notify to avoid any
-    // interleaved-frame race.
-    {
-        let (initial_display, initial_perms) = {
-            let guard = broker
-                .lock()
-                .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-            (guard.display_active_state(), guard.permissions_state())
-        };
-        let cap = host.max_frame_bytes();
-        published.publish_if_changed(host.stream_mut(), &initial_display, &initial_perms, cap)?;
     }
 
     Ok((host, published))
