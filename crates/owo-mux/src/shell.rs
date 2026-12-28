@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use owo_ctl::agent_profile::{
@@ -54,6 +54,7 @@ use crate::monitor_wire::{
 };
 use crate::pack_loader::{load_buddy_sheet_from_dir, load_runtime_packs, RuntimePackLoadReport};
 use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BIOME};
+use crate::pty_pool::{PollTerminalResult, PtyWorkerPool};
 use crate::px_icon::{
     buddy_accessory_preview_sprite, buddy_hat_preview_sprite, BuddyAccessory, BuddyHat, PxIcon,
 };
@@ -61,7 +62,6 @@ use crate::raster::{
     clamp_terminal_font_size, measure_terminal_font_metrics, normalize_terminal_font_family,
     TerminalCellMetrics, DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_SIZE,
 };
-use crate::pty_pool::{PollTerminalResult, PtyWorkerPool};
 use crate::render_target::{
     BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, Rect, RenderError, RenderScene,
     SceneQuad, SceneText, TextAlign, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
@@ -75,13 +75,11 @@ use crate::session_ledger::{
     is_valid_session_id, CwdUpdate, ExplicitUsageOutcome, LayerBOutcome, LayerBProbe,
     SessionLedger, TelemetryRejectReason,
 };
-pub use crate::session_presets::{
-    CustomSessionPreset, SessionPresetError, SessionWorkspaceMode,
-};
 use crate::session_presets::{
     is_builtin_preset_id, is_valid_agent_kind, is_valid_preset_icon, sanitize_folder_prefix,
     slugify_preset_id, split_command_args, validate_preset_list, PRESET_ICON_SLUGS,
 };
+pub use crate::session_presets::{CustomSessionPreset, SessionPresetError, SessionWorkspaceMode};
 use crate::settings_view::SettingsViewState;
 use crate::terminal_input::{
     encode_focus_event, encode_key_event, is_appkit_function_pua, TerminalKey,
@@ -532,9 +530,8 @@ fn mux_env_key_sensitive(key: &str) -> bool {
 }
 
 fn mux_token_looks_secret(tok: &str) -> bool {
-    let trimmed = tok.trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']')
-    });
+    let trimmed =
+        tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
     if trimmed.is_empty() {
         return false;
     }
@@ -887,7 +884,7 @@ pub enum PanelFocus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ArrowSingleTapUndo {
+pub(crate) enum ArrowSingleTapUndo {
     RightTab(RightPanelTab),
     LeftFolder(String),
     LeftSession(String),
@@ -1419,7 +1416,7 @@ pub(crate) enum SessionControl {
     Fixture,
     AutoRepeat,
     Offline,
-    Connected(std::sync::mpsc::SyncSender<(std::time::Instant, SessionIntent)>),
+    Connected(std::sync::mpsc::SyncSender<(u64, SessionIntent)>),
 }
 
 pub(crate) enum SessionIntent {
@@ -1487,9 +1484,7 @@ pub fn format_session_telemetry_tooltip_lines(
     let ctx_pct = explicit
         .and_then(SessionTelemetry::effective_ctx_pct)
         .or_else(|| explicit.is_none().then_some(session.ctx_pct).flatten());
-    let cost = explicit
-        .and_then(|t| t.cost_usd)
-        .and_then(format_cost_usd);
+    let cost = explicit.and_then(|t| t.cost_usd).and_then(format_cost_usd);
     let tokens = explicit
         .and_then(|t| t.tokens.as_ref())
         .and_then(format_token_breakdown);
@@ -1603,6 +1598,27 @@ pub enum ConfigUndoAction {
     UndoLast { key: String },
 }
 
+/// Coordinator-owned effect buffers. [`BoringShell`] writes intents here; [`crate::mux_controller::MuxController`] drains them into typed [`crate::mux_controller::MuxEffects`].
+#[derive(Debug, Default)]
+pub(crate) struct MuxOutbox {
+    pub(crate) helper_agent_requests: Vec<HelperAgentRequest>,
+    pub(crate) helper_approval_actions: Vec<HelperApprovalAction>,
+    pub(crate) hyperlink_open: Option<crate::terminal_link::Activation>,
+    pub(crate) clipboard_copy: Option<String>,
+    pub(crate) arrow_undo: Option<(String, ArrowSingleTapUndo, u64)>,
+    pub(crate) cmd_n_deadline: Option<u64>,
+    pub(crate) pty_actions: Vec<PtyShellAction>,
+    pub(crate) auth_actions: Vec<AuthShellAction>,
+    pub(crate) buddy_actions: Vec<BuddyShellAction>,
+    pub(crate) monitor_actions: Vec<crate::monitor_wire::MonitorAction>,
+    pub(crate) speak_actions: Vec<SpeakShellAction>,
+    pub(crate) config_undo_actions: Vec<ConfigUndoAction>,
+    pub(crate) mux_buddy_events: Vec<MuxBuddyEvent>,
+    pub(crate) refresh: Option<RefreshRequest>,
+    pub(crate) workspace_restore: Option<PersistedMuxWorkspace>,
+    pub(crate) external_activate_pid: Option<u32>,
+}
+
 /// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
@@ -1644,16 +1660,14 @@ pub struct BoringShell {
     helper_thinking_request_id: Option<u64>,
     next_helper_request_id: u64,
     helper_cleared_through_request_id: u64,
-    pending_helper_agent_requests: Vec<HelperAgentRequest>,
+    effect_outbox: Arc<Mutex<MuxOutbox>>,
     helper_pending_approval: Option<HelperPendingApproval>,
     helper_approval_selected_idx: usize,
     helper_approval_input: TextEditor,
     helper_approval_submitting_id: Option<String>,
-    pending_helper_approval_actions: Vec<HelperApprovalAction>,
     terminal_mouse_button_down: Option<TerminalMouseButton>,
     last_terminal_mouse_cell: Option<(u16, u16)>,
     synced_pty_dims: HashMap<String, (u16, u16)>,
-    pending_hyperlink_open: Option<crate::terminal_link::Activation>,
     link_press: Option<crate::terminal_link::Activation>,
     output_select_press: bool,
     last_hit_rects: Vec<LayoutRect>,
@@ -1691,7 +1705,6 @@ pub struct BoringShell {
     click_bounces: Vec<ClickBounce>,
     drag_origin: Option<(String, f64, f64)>,
     drag_cursor: Option<(f64, f64)>,
-    pending_clipboard_copy: Option<String>,
     anim_boot_seed: u64,
     anim_dirty: bool,
     wire_scrub_dragging: bool,
@@ -1706,25 +1719,14 @@ pub struct BoringShell {
     authoritative_quota_providers: HashSet<String>,
     last_tap: Option<(String, Vec<String>, u64)>,
     last_arrow_tap: Option<(String, bool, u64)>,
-    pending_arrow_undo: Option<(String, ArrowSingleTapUndo, u64)>,
     keycap_flash_until_ms: Option<u64>,
     keycap_tap_until_ms: Option<u64>,
     last_click_tap: Option<(String, u64)>,
-    pending_cmd_n_deadline: Option<u64>,
     live_pty_enabled: bool,
-    pending_pty_actions: Vec<PtyShellAction>,
     broadcast_input: String,
-    pending_auth_actions: Vec<AuthShellAction>,
-    pending_buddy_actions: Vec<BuddyShellAction>,
-    pending_monitor_actions: Vec<MonitorAction>,
-    pending_speak_actions: Vec<SpeakShellAction>,
-    pending_config_undo_actions: Vec<ConfigUndoAction>,
-    pending_mux_buddy_events: Vec<MuxBuddyEvent>,
     last_mux_buddy_event: Option<(String, String, u64)>,
     last_shell_now_ms: u64,
     last_prop_click: Option<(HabitatPropSide, u64)>,
-    pending_refresh: Option<RefreshRequest>,
-    pending_workspace_restore: Option<PersistedMuxWorkspace>,
     session_selection_initialized: bool,
     pub(crate) session_control: SessionControl,
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
@@ -1736,7 +1738,6 @@ pub struct BoringShell {
     next_ctx_agent_request_id: u64,
     ctx_agent_request_ids: HashMap<u64, String>,
     pub external_views: BTreeMap<String, crate::external_view::ExternalAppViewState>,
-    pending_external_activate_pid: Option<u32>,
 }
 
 impl Default for BoringShell {
@@ -1746,6 +1747,55 @@ impl Default for BoringShell {
 }
 
 impl BoringShell {
+    fn lock_outbox(&self) -> MutexGuard<'_, MuxOutbox> {
+        self.effect_outbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Rebinds this shell onto the coordinator-owned outbox, preserving queued intents.
+    pub(crate) fn bind_effect_outbox(&mut self, outbox: Arc<Mutex<MuxOutbox>>) {
+        if Arc::ptr_eq(&self.effect_outbox, &outbox) {
+            return;
+        }
+        {
+            let mut src = self.lock_outbox();
+            let mut dst = outbox.lock().unwrap_or_else(PoisonError::into_inner);
+            dst.helper_agent_requests.append(&mut src.helper_agent_requests);
+            dst.helper_approval_actions
+                .append(&mut src.helper_approval_actions);
+            if dst.hyperlink_open.is_none() {
+                dst.hyperlink_open = src.hyperlink_open.take();
+            }
+            if dst.clipboard_copy.is_none() {
+                dst.clipboard_copy = src.clipboard_copy.take();
+            }
+            if dst.arrow_undo.is_none() {
+                dst.arrow_undo = src.arrow_undo.take();
+            }
+            if dst.cmd_n_deadline.is_none() {
+                dst.cmd_n_deadline = src.cmd_n_deadline.take();
+            }
+            dst.pty_actions.append(&mut src.pty_actions);
+            dst.auth_actions.append(&mut src.auth_actions);
+            dst.buddy_actions.append(&mut src.buddy_actions);
+            dst.monitor_actions.append(&mut src.monitor_actions);
+            dst.speak_actions.append(&mut src.speak_actions);
+            dst.config_undo_actions.append(&mut src.config_undo_actions);
+            dst.mux_buddy_events.append(&mut src.mux_buddy_events);
+            if dst.refresh.is_none() {
+                dst.refresh = src.refresh.take();
+            }
+            if dst.workspace_restore.is_none() {
+                dst.workspace_restore = src.workspace_restore.take();
+            }
+            if dst.external_activate_pid.is_none() {
+                dst.external_activate_pid = src.external_activate_pid.take();
+            }
+        }
+        self.effect_outbox = outbox;
+    }
+
     /// Boots into 100% Boring Variant `#16` (`clean-studio` / `slate-dark`, `0` Fun assets),
     /// seeded with baseline integration test folders (`OwO` + `Lab`).
     #[must_use]
@@ -1766,11 +1816,8 @@ impl BoringShell {
     /// tickets, dictations, files, auth providers, or synthetic wire frames.
     #[must_use]
     pub fn with_v16_live_workspace(cwd: Option<PathBuf>, hostname: Option<String>) -> Self {
-        let root_cwd = resolve_live_workspace_cwd(
-            cwd,
-            std::env::current_dir().ok(),
-            user_home_dir(),
-        );
+        let root_cwd =
+            resolve_live_workspace_cwd(cwd, std::env::current_dir().ok(), user_home_dir());
         let host = hostname
             .map(|h| h.trim().to_owned())
             .filter(|h| !h.is_empty())
@@ -1778,8 +1825,12 @@ impl BoringShell {
         let home_dir = user_home_dir();
         let env_user = current_env_username();
         let ws_name = session_workspace_label_for_cwd(&root_cwd, home_dir.as_deref());
-        let initial_title =
-            fallback_session_label_for_cwd(Some(&root_cwd), "shell", home_dir.as_deref(), env_user.as_deref());
+        let initial_title = fallback_session_label_for_cwd(
+            Some(&root_cwd),
+            "shell",
+            home_dir.as_deref(),
+            env_user.as_deref(),
+        );
         let left_rail = LeftRailState::live_local(&initial_title, &host, &ws_name);
         let active_id = left_rail.active_session_id().to_owned();
         let mut terminal = PtyStreamTerminal::default_empty_80x24(active_id.clone());
@@ -1844,16 +1895,14 @@ impl BoringShell {
             helper_thinking_request_id: None,
             next_helper_request_id: 1,
             helper_cleared_through_request_id: 0,
-            pending_helper_agent_requests: Vec::new(),
+            effect_outbox: Arc::new(Mutex::new(MuxOutbox::default())),
             helper_pending_approval: None,
             helper_approval_selected_idx: 0,
             helper_approval_input: TextEditor::new(),
             helper_approval_submitting_id: None,
-            pending_helper_approval_actions: Vec::new(),
             terminal_mouse_button_down: None,
             last_terminal_mouse_cell: None,
             synced_pty_dims: HashMap::new(),
-            pending_hyperlink_open: None,
             link_press: None,
             output_select_press: false,
             last_hit_rects: Vec::new(),
@@ -1891,7 +1940,6 @@ impl BoringShell {
             click_bounces: Vec::new(),
             drag_origin: None,
             drag_cursor: None,
-            pending_clipboard_copy: None,
             anim_boot_seed: 0,
             anim_dirty: false,
             wire_scrub_dragging: false,
@@ -1906,25 +1954,14 @@ impl BoringShell {
             authoritative_quota_providers: HashSet::new(),
             last_tap: None,
             last_arrow_tap: None,
-            pending_arrow_undo: None,
             keycap_flash_until_ms: None,
             keycap_tap_until_ms: None,
             last_click_tap: None,
-            pending_cmd_n_deadline: None,
             live_pty_enabled: true,
-            pending_pty_actions: Vec::new(),
             broadcast_input: String::new(),
-            pending_auth_actions: Vec::new(),
-            pending_buddy_actions: Vec::new(),
-            pending_monitor_actions: Vec::new(),
-            pending_speak_actions: Vec::new(),
-            pending_config_undo_actions: Vec::new(),
-            pending_mux_buddy_events: Vec::new(),
             last_mux_buddy_event: None,
             last_shell_now_ms: 0,
             last_prop_click: None,
-            pending_refresh: None,
-            pending_workspace_restore: None,
             session_selection_initialized: false,
             session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
@@ -1936,7 +1973,6 @@ impl BoringShell {
             next_ctx_agent_request_id: CTX_AGENT_REQUEST_ID_BASE,
             ctx_agent_request_ids: HashMap::new(),
             external_views: BTreeMap::new(),
-            pending_external_activate_pid: None,
         }
     }
 
@@ -2011,16 +2047,14 @@ impl BoringShell {
             helper_thinking_request_id: None,
             next_helper_request_id: 1,
             helper_cleared_through_request_id: 0,
-            pending_helper_agent_requests: Vec::new(),
+            effect_outbox: Arc::new(Mutex::new(MuxOutbox::default())),
             helper_pending_approval: None,
             helper_approval_selected_idx: 0,
             helper_approval_input: TextEditor::new(),
             helper_approval_submitting_id: None,
-            pending_helper_approval_actions: Vec::new(),
             terminal_mouse_button_down: None,
             last_terminal_mouse_cell: None,
             synced_pty_dims: HashMap::new(),
-            pending_hyperlink_open: None,
             link_press: None,
             output_select_press: false,
             last_hit_rects: Vec::new(),
@@ -2058,7 +2092,6 @@ impl BoringShell {
             click_bounces: Vec::new(),
             drag_origin: None,
             drag_cursor: None,
-            pending_clipboard_copy: None,
             anim_boot_seed: 0,
             anim_dirty: false,
             wire_scrub_dragging: false,
@@ -2073,25 +2106,14 @@ impl BoringShell {
             authoritative_quota_providers: HashSet::new(),
             last_tap: None,
             last_arrow_tap: None,
-            pending_arrow_undo: None,
             keycap_flash_until_ms: None,
             keycap_tap_until_ms: None,
             last_click_tap: None,
-            pending_cmd_n_deadline: None,
             live_pty_enabled: false,
-            pending_pty_actions: Vec::new(),
             broadcast_input: String::new(),
-            pending_auth_actions: Vec::new(),
-            pending_buddy_actions: Vec::new(),
-            pending_monitor_actions: Vec::new(),
-            pending_speak_actions: Vec::new(),
-            pending_config_undo_actions: Vec::new(),
-            pending_mux_buddy_events: Vec::new(),
             last_mux_buddy_event: None,
             last_shell_now_ms: 0,
             last_prop_click: None,
-            pending_refresh: None,
-            pending_workspace_restore: None,
             session_selection_initialized: false,
             session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
@@ -2103,7 +2125,6 @@ impl BoringShell {
             next_ctx_agent_request_id: CTX_AGENT_REQUEST_ID_BASE,
             ctx_agent_request_ids: HashMap::new(),
             external_views: BTreeMap::new(),
-            pending_external_activate_pid: None,
         }
     }
 
@@ -2187,23 +2208,27 @@ impl BoringShell {
         if self.terminal.session_id() == old_id {
             self.terminal.set_session_id(new_id);
         }
-        for action in &mut self.pending_pty_actions {
-            match action {
-                PtyShellAction::CreateSession { session_id, .. }
-                | PtyShellAction::RenameSession { session_id, .. }
-                | PtyShellAction::MoveSession { session_id, .. }
-                | PtyShellAction::SetSessionCwd { session_id, .. }
-                | PtyShellAction::ResizeSession { session_id, .. }
-                | PtyShellAction::ReconnectActive { session_id }
-                | PtyShellAction::CloseSession { session_id }
-                | PtyShellAction::SendInput { session_id, .. }
-                | PtyShellAction::FilePush { session_id, .. }
-                    if session_id == old_id =>
-                {
-                    *session_id = new_id.to_owned();
+        {
+            let mut actions = std::mem::take(&mut self.lock_outbox().pty_actions);
+            for action in &mut actions {
+                match action {
+                    PtyShellAction::CreateSession { session_id, .. }
+                    | PtyShellAction::RenameSession { session_id, .. }
+                    | PtyShellAction::MoveSession { session_id, .. }
+                    | PtyShellAction::SetSessionCwd { session_id, .. }
+                    | PtyShellAction::ResizeSession { session_id, .. }
+                    | PtyShellAction::ReconnectActive { session_id }
+                    | PtyShellAction::CloseSession { session_id }
+                    | PtyShellAction::SendInput { session_id, .. }
+                    | PtyShellAction::FilePush { session_id, .. }
+                        if session_id == old_id =>
+                    {
+                        *session_id = new_id.to_owned();
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            self.lock_outbox().pty_actions = actions;
         }
         if self.session_ledger.has_explicit_telemetry(new_id) {
             let _ = self.project_explicit_telemetry(new_id);
@@ -2454,7 +2479,9 @@ impl BoringShell {
 
     /// Cycles cyclically through all unified biomes (minimal + pixel) by `delta`.
     pub fn step_palette(&mut self, delta: isize) -> String {
-        let next = self.palette_registry.step_biome(&self.active_biome_id, delta);
+        let next = self
+            .palette_registry
+            .step_biome(&self.active_biome_id, delta);
         let _ = self.select_biome(&next);
         self.active_biome_id.clone()
     }
@@ -3090,7 +3117,10 @@ impl BoringShell {
                 .map(str::to_owned);
         }
         if self.is_helper_modal_open() {
-            return self.active_helper_editor().selected_text().map(str::to_owned);
+            return self
+                .active_helper_editor()
+                .selected_text()
+                .map(str::to_owned);
         }
         if self.ctx_agent_input_active() {
             return self
@@ -3108,7 +3138,7 @@ impl BoringShell {
     }
 
     pub(crate) fn take_link_activation(&mut self) -> Option<crate::terminal_link::Activation> {
-        self.pending_hyperlink_open.take()
+        self.lock_outbox().hyperlink_open.take()
     }
 
     /// Capture the native destination before asking AppKit for text. AppKit may
@@ -3563,7 +3593,7 @@ impl BoringShell {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    self.pending_pty_actions.push(PtyShellAction::FilePush {
+                    self.lock_outbox().pty_actions.push(PtyShellAction::FilePush {
                         session_id: active_sid.clone(),
                         host_id: host_id.clone(),
                         ssh_target: ssh_target.clone(),
@@ -3676,11 +3706,10 @@ impl BoringShell {
                     .find(|h| h.host_id == hid)
                     .and_then(|h| h.target.clone())
             });
-            self.pending_pty_actions
-                .push(PtyShellAction::ArtifactPull {
-                    artifact,
-                    ssh_target,
-                });
+            self.lock_outbox().pty_actions.push(PtyShellAction::ArtifactPull {
+                artifact,
+                ssh_target,
+            });
         }
     }
 
@@ -3734,7 +3763,7 @@ impl BoringShell {
 
     /// Drains any pending clipboard write requested by a UI button (e.g. Ticket Modal `Copy Issue URL`).
     pub fn take_pending_clipboard_copy(&mut self) -> Option<String> {
-        self.pending_clipboard_copy.take()
+        self.lock_outbox().clipboard_copy.take()
     }
 
     /// Consumes the animation-completion dirty flag so the host renders the final settled frame.
@@ -3778,7 +3807,7 @@ impl BoringShell {
             }
         }
         self.last_tap = None;
-        changed |= self.pending_cmd_n_deadline.take().is_some();
+        changed |= self.lock_outbox().cmd_n_deadline.take().is_some();
         if self.left_rail.cmd_held {
             self.left_rail.cmd_held = false;
             changed = true;
@@ -3791,7 +3820,7 @@ impl BoringShell {
         }
         self.keycap_flash_until_ms = None;
         self.keycap_tap_until_ms = None;
-        self.pending_arrow_undo = None;
+        self.lock_outbox().arrow_undo = None;
         if self.take_left_rail_context_menu().is_some() {
             changed = true;
         }
@@ -3818,7 +3847,7 @@ impl BoringShell {
         self.terminal_mouse_button_down = None;
         self.last_terminal_mouse_cell = None;
         self.link_press = None;
-        self.pending_hyperlink_open = None;
+        self.lock_outbox().hyperlink_open = None;
         self.output_select_press = false;
         self.terminal.surface_mut().reset_transient_gestures();
         if self.file_drag_hover {
@@ -3860,7 +3889,7 @@ impl BoringShell {
         }
         self.keycap_flash_until_ms = None;
         self.keycap_tap_until_ms = None;
-        self.pending_arrow_undo = None;
+        self.lock_outbox().arrow_undo = None;
     }
 
     fn expire_keycap_flash(&mut self, now_ms: u64) -> bool {
@@ -3926,16 +3955,16 @@ impl BoringShell {
     /// Takes a queued external-app PID activation request triggered by clicking an external tab or
     /// stage backdrop (fulfilled by AppKit `NSRunningApplication.activateWithOptions` with 0 TCC).
     pub fn take_pending_external_activate_pid(&mut self) -> Option<u32> {
-        self.pending_external_activate_pid.take()
+        self.lock_outbox().external_activate_pid.take()
     }
 
     fn queue_close_session_action(&mut self, sid: &str, external_svc: Option<String>) {
         if let Some(service_id) = external_svc {
             self.external_views.remove(sid);
-            self.pending_pty_actions
+            self.lock_outbox().pty_actions
                 .push(PtyShellAction::CloseExternalApp { service_id });
         } else {
-            self.pending_pty_actions.push(PtyShellAction::CloseSession {
+            self.lock_outbox().pty_actions.push(PtyShellAction::CloseSession {
                 session_id: sid.to_owned(),
             });
         }
@@ -4253,7 +4282,7 @@ impl BoringShell {
 
     /// Drains queued inline Micro-Approval Card decisions for `ptyd.helper { op: "approve" }`.
     pub fn take_helper_approval_actions(&mut self) -> Vec<HelperApprovalAction> {
-        std::mem::take(&mut self.pending_helper_approval_actions)
+        std::mem::take(&mut self.lock_outbox().helper_approval_actions)
     }
 
     /// Unlocks in-flight approval submission state on hub reconnect/resync so open cards remain
@@ -4263,11 +4292,7 @@ impl BoringShell {
     }
 
     /// Applies the `ptyd.helper { op: "approve" }` RPC outcome to the inline Micro-Approval Card.
-    pub fn apply_helper_approval_result(
-        &mut self,
-        approval_id: &str,
-        result: Result<&str, &str>,
-    ) {
+    pub fn apply_helper_approval_result(&mut self, approval_id: &str, result: Result<&str, &str>) {
         if self.helper_approval_submitting_id.as_deref() == Some(approval_id) {
             self.helper_approval_submitting_id = None;
         }
@@ -4281,10 +4306,7 @@ impl BoringShell {
                     self.helper_pending_approval = None;
                     self.helper_approval_input.clear();
                 }
-                self.push_helper_line(
-                    HelperLogKind::Ok,
-                    format!("[OK] approval {decision}"),
-                );
+                self.push_helper_line(HelperLogKind::Ok, format!("[OK] approval {decision}"));
             }
             Err(err) => {
                 let clean = sanitize_helper_approval_text(err, 256, false);
@@ -4348,12 +4370,13 @@ impl BoringShell {
             return;
         }
         self.helper_approval_submitting_id = Some(pending.approval_id.clone());
-        self.pending_helper_approval_actions.push(HelperApprovalAction {
-            turn_id: pending.turn_id,
-            approval_id: pending.approval_id.clone(),
-            decision,
-            value,
-        });
+        self.lock_outbox().helper_approval_actions
+            .push(HelperApprovalAction {
+                turn_id: pending.turn_id,
+                approval_id: pending.approval_id.clone(),
+                decision,
+                value,
+            });
         self.anim_dirty = true;
     }
 
@@ -4512,7 +4535,7 @@ impl BoringShell {
                     .map(|s| s.id)
                     .unwrap_or(norm);
                 self.left_rail.habitat_mut().set_helper_buddy_id(&resolved);
-                self.pending_buddy_actions
+                self.lock_outbox().buddy_actions
                     .push(BuddyShellAction::Select { buddy_id: resolved });
             }
             HelperWorkspaceAction::Care { action } => {
@@ -4597,7 +4620,7 @@ impl BoringShell {
             }
             return false;
         };
-        self.pending_pty_actions.push(PtyShellAction::LaunchPlugin {
+        self.lock_outbox().pty_actions.push(PtyShellAction::LaunchPlugin {
             service_id: slot.service_id.clone(),
             action: slot.launch_action,
         });
@@ -4792,7 +4815,7 @@ impl BoringShell {
 
     /// Drains queued non-blocking Helper agent requests for background dispatch.
     pub fn take_helper_agent_requests(&mut self) -> Vec<HelperAgentRequest> {
-        std::mem::take(&mut self.pending_helper_agent_requests)
+        std::mem::take(&mut self.lock_outbox().helper_agent_requests)
     }
 
     /// Applies an async Helper agent response onto the transcript and restores idle state.
@@ -4896,8 +4919,8 @@ impl BoringShell {
     }
 
     #[must_use]
-    pub const fn has_pending_chords(&self) -> bool {
-        self.pending_cmd_n_deadline.is_some()
+    pub fn has_pending_chords(&self) -> bool {
+        self.lock_outbox().cmd_n_deadline.is_some()
     }
 
     /// Returns `true` when any blinking warning/`in_progress` status pip is currently visible.
@@ -4915,7 +4938,10 @@ impl BoringShell {
     /// Records live PTY output streaming at `now_ms` so `#404` Buddy cursor inspection stays
     /// strictly clear of the bottom 3 lines around an actively scrolling terminal cursor.
     pub fn record_pty_output_activity(&mut self, now_ms: u64) {
-        self.last_pty_output_ms = Some(self.last_pty_output_ms.map_or(now_ms, |prev| prev.max(now_ms)));
+        self.last_pty_output_ms = Some(
+            self.last_pty_output_ms
+                .map_or(now_ms, |prev| prev.max(now_ms)),
+        );
     }
 
     /// Returns `true` when the active live terminal cursor has blinking enabled (`DEC ?12h`),
@@ -4946,7 +4972,7 @@ impl BoringShell {
 
     fn set_focused_panel(&mut self, focus: Option<PanelFocus>) {
         self.focused_panel = focus;
-        self.pending_arrow_undo = None;
+        self.lock_outbox().arrow_undo = None;
         self.right_panel.is_focused = focus == Some(PanelFocus::RightPanel);
         if focus == Some(PanelFocus::RightPanel) {
             if self.right_panel.ctx_agent.is_some() {
@@ -5021,7 +5047,9 @@ impl BoringShell {
         let mut fast_motion = kitty_anim_active
             || constellation_active
             || self.helper_named_anim.is_some()
-            || (!reduce && self.is_helper_modal_open() && self.helper_thinking_request_id.is_some())
+            || (!reduce
+                && self.is_helper_modal_open()
+                && self.helper_thinking_request_id.is_some())
             || hold_active
             || self.keycap_flash_until_ms.is_some()
             || self.keycap_tap_until_ms.is_some()
@@ -5056,13 +5084,15 @@ impl BoringShell {
     /// Flushes any deferred single-tap chord (`Cmd+N` 300 ms window) once its deadline expires.
     /// Returns `true` if a pending chord fired and dirtied the UI.
     pub fn poll_pending_chords(&mut self, now_ms: u64) -> bool {
-        if let Some(deadline) = self.pending_cmd_n_deadline {
-            if now_ms >= deadline {
-                self.pending_cmd_n_deadline = None;
-                self.monitor_wire.set_constellation_clock_ms(now_ms);
-                let _ = self.spawn_quick_session(now_ms);
-                return true;
-            }
+        let due = self
+            .lock_outbox()
+            .cmd_n_deadline
+            .is_some_and(|deadline| now_ms >= deadline);
+        if due {
+            self.lock_outbox().cmd_n_deadline = None;
+            self.monitor_wire.set_constellation_clock_ms(now_ms);
+            let _ = self.spawn_quick_session(now_ms);
+            return true;
         }
         false
     }
@@ -5097,35 +5127,35 @@ impl BoringShell {
 
     /// Drains queued PTY actions (`session_create`, `session_resize`, `reconnect`) for `owod` dispatch.
     pub fn take_pty_actions(&mut self) -> Vec<PtyShellAction> {
-        std::mem::take(&mut self.pending_pty_actions)
+        std::mem::take(&mut self.lock_outbox().pty_actions)
     }
 
     /// Drains queued Fleet Auth RPC actions (`switch`, `switch_confirm`, `login`, `logout`, `probe`)
     /// for `owod` `service.call` dispatch to `owo-authd`.
     pub fn take_auth_actions(&mut self) -> Vec<AuthShellAction> {
-        std::mem::take(&mut self.pending_auth_actions)
+        std::mem::take(&mut self.lock_outbox().auth_actions)
     }
 
     /// Drains queued `owo-buddyd` RPC actions (`prop_event`) for `owod` `service.call` dispatch.
     pub fn take_buddy_actions(&mut self) -> Vec<BuddyShellAction> {
-        std::mem::take(&mut self.pending_buddy_actions)
+        std::mem::take(&mut self.lock_outbox().buddy_actions)
     }
 
     /// Drains queued `Cmd+M` System Health & Permissions actions (`updater.check`, `service.start`/
     /// `service.stop`, `<svc>.request_permission`) for `owod` dispatch.
     pub fn take_monitor_actions(&mut self) -> Vec<MonitorAction> {
-        std::mem::take(&mut self.pending_monitor_actions)
+        std::mem::take(&mut self.lock_outbox().monitor_actions)
     }
 
     /// Drains queued `owo-speak` RPC actions (`dictation_toggle`, `meeting_start`, `meeting_stop`)
     /// for `owod` `service.call` dispatch.
     pub fn take_speak_actions(&mut self) -> Vec<SpeakShellAction> {
-        std::mem::take(&mut self.pending_speak_actions)
+        std::mem::take(&mut self.lock_outbox().speak_actions)
     }
 
     /// Drains queued Settings `Undo` / `Rollback` actions for `owod` `config.undo` / `config.rollback`.
     pub fn take_config_undo_actions(&mut self) -> Vec<ConfigUndoAction> {
-        std::mem::take(&mut self.pending_config_undo_actions)
+        std::mem::take(&mut self.lock_outbox().config_undo_actions)
     }
 
     /// Synchronizes the `top_bar_brand_dot` attention tint, Settings `owod.system_health` card,
@@ -5185,10 +5215,10 @@ impl BoringShell {
             }
         }
         self.last_mux_buddy_event = Some((topic.to_owned(), clean_summary.clone(), now_ms));
-        if self.pending_mux_buddy_events.len() >= MAX_PENDING_MUX_BUDDY_EVENTS {
-            let _ = self.pending_mux_buddy_events.remove(0);
+        if self.lock_outbox().mux_buddy_events.len() >= MAX_PENDING_MUX_BUDDY_EVENTS {
+            let _ = self.lock_outbox().mux_buddy_events.remove(0);
         }
-        self.pending_mux_buddy_events.push(MuxBuddyEvent {
+        self.lock_outbox().mux_buddy_events.push(MuxBuddyEvent {
             topic: topic.to_owned(),
             summary: clean_summary,
             session_id: session_id.filter(|s| !s.is_empty()).map(str::to_owned),
@@ -5198,7 +5228,7 @@ impl BoringShell {
 
     /// Drains queued outbound `mux.*` reaction events for `runtime_bridge.rs` (`events.emit`).
     pub fn take_mux_buddy_events(&mut self) -> Vec<MuxBuddyEvent> {
-        std::mem::take(&mut self.pending_mux_buddy_events)
+        std::mem::take(&mut self.lock_outbox().mux_buddy_events)
     }
 
     /// Records a ticket status change or completion (`mux.ticket_done` / `mux.ticket_updated`)
@@ -5257,7 +5287,7 @@ impl BoringShell {
         } else {
             vec![active_sess.clone()]
         };
-        self.pending_auth_actions.push(AuthShellAction::Switch {
+        self.lock_outbox().auth_actions.push(AuthShellAction::Switch {
             provider: Self::canonical_authd_provider(prov_id),
             profile: prof.to_owned(),
             active_sessions,
@@ -5281,7 +5311,7 @@ impl BoringShell {
             .as_ref()
             .and_then(|h| h.handoff_id.clone())
         {
-            self.pending_auth_actions
+            self.lock_outbox().auth_actions
                 .push(AuthShellAction::SwitchConfirm {
                     handoff_id,
                     approve,
@@ -5314,11 +5344,11 @@ impl BoringShell {
     fn trigger_auth_relogin(&mut self) -> String {
         let active_id = self.top_bar.active_auth_provider_id.clone();
         if let Some((provider, profile)) = self.active_auth_provider_and_profile() {
-            self.pending_auth_actions.push(AuthShellAction::Login {
+            self.lock_outbox().auth_actions.push(AuthShellAction::Login {
                 provider: provider.clone(),
                 profile,
             });
-            self.pending_auth_actions.push(AuthShellAction::Probe {
+            self.lock_outbox().auth_actions.push(AuthShellAction::Probe {
                 provider: Some(provider),
                 profile: None,
             });
@@ -5335,7 +5365,7 @@ impl BoringShell {
         }
         let active_id = self.top_bar.active_auth_provider_id.clone();
         if let Some((provider, profile)) = self.active_auth_provider_and_profile() {
-            self.pending_auth_actions.push(AuthShellAction::Logout {
+            self.lock_outbox().auth_actions.push(AuthShellAction::Logout {
                 provider,
                 profile: Some(profile),
             });
@@ -5348,17 +5378,18 @@ impl BoringShell {
 
     /// Returns `true` if a `Cmd+R` / `Cmd+Shift+R` refresh request is waiting to be drained.
     #[must_use]
-    pub const fn has_pending_refresh(&self) -> bool {
-        self.pending_refresh.is_some()
+    pub fn has_pending_refresh(&self) -> bool {
+        self.lock_outbox().refresh.is_some()
     }
 
     /// Drains any pending user refresh / binary hot-reload request queued by `Cmd+R` or `Cmd+Shift+R`.
     pub fn take_refresh_request(&mut self) -> Option<RefreshRequest> {
-        self.pending_refresh.take()
+        self.lock_outbox().refresh.take()
     }
 
     fn queue_refresh_request(&mut self, req: RefreshRequest) {
-        self.pending_refresh = match (self.pending_refresh, req) {
+        let current = self.lock_outbox().refresh;
+        self.lock_outbox().refresh = match (current, req) {
             (Some(RefreshRequest::ForceBinaryReload), _)
             | (_, RefreshRequest::ForceBinaryReload) => Some(RefreshRequest::ForceBinaryReload),
             (_, RefreshRequest::LiveRefresh) => Some(RefreshRequest::LiveRefresh),
@@ -5389,7 +5420,10 @@ impl BoringShell {
     /// Requested low-power Fun ambient pacing for Screensaver roaming (`20 Hz`) or poof/hop
     /// bursts (`60 Hz`), or `None` when Buddy is dormant in the habitat (`#404`).
     #[must_use]
-    pub fn screensaver_roam_pacing(&self, now_ms: u64) -> Option<crate::frame_pacing::FunAmbientState> {
+    pub fn screensaver_roam_pacing(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::frame_pacing::FunAmbientState> {
         if !self.habitat_active() || self.habitat_has_shm_quad || self.reduce_motion() {
             return None;
         }
@@ -5416,7 +5450,8 @@ impl BoringShell {
             }
             return reset;
         }
-        if phase != crate::screensaver::ScreensaverPhase::Active && !self.screensaver_roam.is_active()
+        if phase != crate::screensaver::ScreensaverPhase::Active
+            && !self.screensaver_roam.is_active()
         {
             return false;
         }
@@ -5597,12 +5632,18 @@ impl BoringShell {
         }
         if self.right_panel.is_open && right_panel_cards.is_empty() {
             if let Some([rx, ry, rw, rh]) = layout.right_panel {
-                right_panel_cards.push(Rect::new(rx + 8.0, ry + 72.0, (rw - 16.0).max(40.0), (rh * 0.25).clamp(48.0, 120.0)));
+                right_panel_cards.push(Rect::new(
+                    rx + 8.0,
+                    ry + 72.0,
+                    (rw - 16.0).max(40.0),
+                    (rh * 0.25).clamp(48.0, 120.0),
+                ));
             }
         }
 
         let grid_rect = self.terminal.grid_content_rect(term_pane);
-        let terminal_viewport = (grid_rect.width > 40.0 && grid_rect.height > 40.0).then_some(grid_rect);
+        let terminal_viewport =
+            (grid_rect.width > 40.0 && grid_rect.height > 40.0).then_some(grid_rect);
         let terminal_cursor = self.terminal.cursor_viewport_rect(term_pane);
         let terminal_line_height = self.terminal.cell_metrics().line_height.max(12.0);
         let terminal_streaming_active = self
@@ -5659,7 +5700,9 @@ impl BoringShell {
         }
         let clamped = ctx_pct.min(100);
         self.ensure_ledger_tracked(session_id);
-        let _ = self.session_ledger.set_fallback_ctx_pct(session_id, clamped);
+        let _ = self
+            .session_ledger
+            .set_fallback_ctx_pct(session_id, clamped);
         self.project_session_ctx_pct(session_id, Some(clamped))
     }
 
@@ -5698,13 +5741,20 @@ impl BoringShell {
     /// Records a Layer-A VT footer/OSC `ctx_pct` reading stamped at `now_ms`, updating
     /// [`SessionLedger`] and projecting onto left-rail/terminal telemetry unless explicit
     /// telemetry owns `session_id`.
-    pub(crate) fn record_layer_a_ctx(&mut self, session_id: &str, ctx_pct: u8, now_ms: u64) -> bool {
+    pub(crate) fn record_layer_a_ctx(
+        &mut self,
+        session_id: &str,
+        ctx_pct: u8,
+        now_ms: u64,
+    ) -> bool {
         if self.session_ledger.has_explicit_telemetry(session_id) {
             return false;
         }
         self.ensure_ledger_tracked(session_id);
         let clamped = ctx_pct.min(100);
-        let _ = self.session_ledger.record_layer_a_ctx(session_id, clamped, now_ms);
+        let _ = self
+            .session_ledger
+            .record_layer_a_ctx(session_id, clamped, now_ms);
         self.project_session_ctx_pct(session_id, Some(clamped))
     }
 
@@ -5725,9 +5775,11 @@ impl BoringShell {
         } else {
             self.session_terminals.get(session_id)
         };
-        let outcome = self.session_ledger.apply_layer_b_probe(session_id, probe, |canonical| {
-            term_ref.and_then(|t| live_footer_ctx(t, canonical))
-        });
+        let outcome = self
+            .session_ledger
+            .apply_layer_b_probe(session_id, probe, |canonical| {
+                term_ref.and_then(|t| live_footer_ctx(t, canonical))
+            });
         if let LayerBOutcome::Applied {
             ref effective_agent,
             effective_ctx_pct,
@@ -5854,11 +5906,9 @@ impl BoringShell {
         explicit_ctx_null: bool,
     ) -> Result<bool, TelemetryRejectReason> {
         self.ensure_ledger_tracked(session_id);
-        let mut changed = self.session_ledger.set_explicit_telemetry(
-            session_id,
-            telemetry,
-            explicit_ctx_null,
-        )?;
+        let mut changed =
+            self.session_ledger
+                .set_explicit_telemetry(session_id, telemetry, explicit_ctx_null)?;
         changed |= self.project_explicit_telemetry(session_id);
         Ok(changed)
     }
@@ -5892,9 +5942,7 @@ impl BoringShell {
             .filter(|s| s != "shell" && s != "print");
         let eff_ctx = self.session_ledger.effective_ctx_pct(session_id);
         if let Some(ref agent) = explicit_agent {
-            changed |= self
-                .left_rail
-                .set_session_agent_profile(session_id, agent);
+            changed |= self.left_rail.set_session_agent_profile(session_id, agent);
         }
         changed |= self.project_session_ctx_pct(session_id, eff_ctx);
         if self.left_rail.active_session_id() == session_id {
@@ -5919,11 +5967,7 @@ impl BoringShell {
 
     /// Updates in-band VT OSC metadata (`OSC 7501` attention/progress, `OSC 9;4` progress,
     /// `OSC 7577` resume token) for `session_id` without disabling legacy Layer B `ctx_pct` fallback.
-    pub fn set_session_vt_telemetry(
-        &mut self,
-        session_id: &str,
-        meta: SessionVtTelemetry,
-    ) -> bool {
+    pub fn set_session_vt_telemetry(&mut self, session_id: &str, meta: SessionVtTelemetry) -> bool {
         self.ensure_ledger_tracked(session_id);
         let changed = self.session_ledger.set_vt_telemetry(session_id, meta);
         if changed && self.left_rail.active_session_id() == session_id {
@@ -6263,9 +6307,9 @@ impl BoringShell {
         for sid in &ext_ids {
             self.cleanup_removed_session_state(sid);
         }
-        let was_active = self.active_external_service_id().is_some_and(|svc| {
-            target_svc.is_empty() || svc.eq_ignore_ascii_case(target_svc)
-        });
+        let was_active = self
+            .active_external_service_id()
+            .is_some_and(|svc| target_svc.is_empty() || svc.eq_ignore_ascii_case(target_svc));
         self.left_rail.remove_external_sessions(target_svc);
         if was_active {
             self.sync_terminal_session();
@@ -6295,8 +6339,7 @@ impl BoringShell {
     pub(crate) fn remove_print_device(&mut self, device_id: &str) -> bool {
         self.print_views.remove(device_id);
         self.print_ctx_agents.remove(device_id);
-        self.ctx_agent_request_ids
-            .retain(|_, dev| dev != device_id);
+        self.ctx_agent_request_ids.retain(|_, dev| dev != device_id);
         if self
             .right_panel
             .ctx_agent
@@ -6437,12 +6480,9 @@ impl BoringShell {
         let agent = if let Some(active) = self.right_panel.ctx_agent.as_mut() {
             active
         } else {
-            let restored = self
-                .print_ctx_agents
-                .remove(&device_id)
-                .unwrap_or_else(|| {
-                    ContextualAgentState::for_print(device_id.clone(), session_name.clone())
-                });
+            let restored = self.print_ctx_agents.remove(&device_id).unwrap_or_else(|| {
+                ContextualAgentState::for_print(device_id.clone(), session_name.clone())
+            });
             self.right_panel.ctx_agent.insert(restored)
         };
         agent.session_name = session_name;
@@ -6497,8 +6537,7 @@ impl BoringShell {
     fn queue_ctx_agent_request(&mut self, device_id: &str, prompt: &str) {
         let request_id = self.next_ctx_agent_request_id;
         self.next_ctx_agent_request_id = self.next_ctx_agent_request_id.saturating_add(1);
-        self.ctx_agent_request_ids
-            .retain(|_, dev| dev != device_id);
+        self.ctx_agent_request_ids.retain(|_, dev| dev != device_id);
         self.ctx_agent_request_ids
             .insert(request_id, device_id.to_owned());
 
@@ -6510,7 +6549,7 @@ impl BoringShell {
 
         if self.is_helper_brain_buddy_active() {
             let workspace_context = self.build_helper_buddy_workspace_context();
-            self.pending_buddy_actions.push(BuddyShellAction::Ask {
+            self.lock_outbox().buddy_actions.push(BuddyShellAction::Ask {
                 request_id,
                 prompt: prompt.to_owned(),
                 workspace_context,
@@ -6522,7 +6561,7 @@ impl BoringShell {
                 cwd: self.active_session_cwd().to_path_buf(),
                 workspace_summary: self.build_helper_workspace_summary(),
             };
-            self.pending_helper_agent_requests.push(req);
+            self.lock_outbox().helper_agent_requests.push(req);
         }
         self.anim_dirty = true;
     }
@@ -6593,10 +6632,9 @@ impl BoringShell {
         }
         for s in self.left_rail.sessions() {
             if s.kind == SessionKind::Print {
-                if let Some(device_id) = s
-                    .id
-                    .strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
-                    .filter(|d| !d.is_empty())
+                if let Some(device_id) =
+                    s.id.strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                        .filter(|d| !d.is_empty())
                 {
                     by_device
                         .entry(device_id)
@@ -6771,9 +6809,7 @@ impl BoringShell {
             Some(id) if self.custom_session_presets.iter().any(|p| p.id == id) => {
                 Some(id.to_owned())
             }
-            Some(id) if self.custom_picker_agents().any(|m| m.id == id) => {
-                Some(id.to_owned())
-            }
+            Some(id) if self.custom_picker_agents().any(|m| m.id == id) => Some(id.to_owned()),
             Some(id) if is_builtin_preset_id(id) => None,
             Some(_) => return false,
         };
@@ -6868,7 +6904,8 @@ impl BoringShell {
     }
 
     fn push_set_session_cwd_action(&mut self, session_id: String, cwd: String) {
-        if let Some(existing) = self.pending_pty_actions.iter_mut().rev().find_map(|a| match a {
+        let mut outbox = self.lock_outbox();
+        if let Some(existing) = outbox.pty_actions.iter_mut().rev().find_map(|a| match a {
             PtyShellAction::SetSessionCwd {
                 session_id: sid,
                 cwd: c,
@@ -6878,7 +6915,8 @@ impl BoringShell {
             *existing = cwd;
             return;
         }
-        self.pending_pty_actions
+        outbox
+            .pty_actions
             .push(PtyShellAction::SetSessionCwd { session_id, cwd });
     }
 
@@ -6919,19 +6957,12 @@ impl BoringShell {
                 fallback_session_label_for_cwd(Some(p), &current_agent, home_dir, env_user)
             });
             let base_current_name = strip_numeric_disambiguator(&current_name);
-            let should_refresh_fallback = is_generic_session_title_with_env(
-                &current_name,
-                home_dir,
-                env_user,
-            ) || old_ws.as_deref() == Some(base_current_name)
-                || old_fallback.as_deref() == Some(base_current_name);
+            let should_refresh_fallback =
+                is_generic_session_title_with_env(&current_name, home_dir, env_user)
+                    || old_ws.as_deref() == Some(base_current_name)
+                    || old_fallback.as_deref() == Some(base_current_name);
             should_refresh_fallback.then(|| {
-                fallback_session_label_for_cwd(
-                    Some(&validated),
-                    &current_agent,
-                    home_dir,
-                    env_user,
-                )
+                fallback_session_label_for_cwd(Some(&validated), &current_agent, home_dir, env_user)
             })
         } else {
             None
@@ -7047,8 +7078,8 @@ impl BoringShell {
     ) -> bool {
         let mut changed = false;
         if title_pinned {
-            if let Some(ext_title) = pinned_title
-                .and_then(|t| crate::terminal_pane::sanitize_terminal_title(t, 96))
+            if let Some(ext_title) =
+                pinned_title.and_then(|t| crate::terminal_pane::sanitize_terminal_title(t, 96))
             {
                 let already_longer_prefix = self
                     .left_rail
@@ -7109,7 +7140,10 @@ impl BoringShell {
     }
 
     pub(crate) fn report_preset_error(&mut self, message: &str) {
-        self.push_helper_line(HelperLogKind::Err, format!("[ERR] Session preset: {message}"));
+        self.push_helper_line(
+            HelperLogKind::Err,
+            format!("[ERR] Session preset: {message}"),
+        );
     }
 
     /// Returns the working directory associated with a specific session, if known.
@@ -7230,13 +7264,13 @@ impl BoringShell {
                 .replace_sessions(folders, sessions, active_opt);
         }
 
-        self.pending_workspace_restore = Some(ws);
+        self.lock_outbox().workspace_restore = Some(ws);
     }
 
     /// Clears any unconsumed boot workspace restore snapshot (e.g. when `ptyd.session_list`
     /// returned zero live sessions so subsequent `Cmd+R` refreshes use current live state).
     pub fn clear_pending_workspace_restore(&mut self) {
-        self.pending_workspace_restore = None;
+        self.lock_outbox().workspace_restore = None;
     }
 
     fn collect_folder_collapsed_map(
@@ -7266,8 +7300,8 @@ impl BoringShell {
     /// state from existing/persisted workspace snapshots.
     pub fn apply_live_ptyd_folders(&mut self, ptyd_folders: &[LivePtyFolderMeta]) {
         self.live_ptyd_folders = Some(ptyd_folders.to_vec());
-        let collapsed_by_key =
-            self.collect_folder_collapsed_map(self.pending_workspace_restore.as_ref());
+        let restored = self.lock_outbox().workspace_restore.clone();
+        let collapsed_by_key = self.collect_folder_collapsed_map(restored.as_ref());
         let mut folders: Vec<FolderGroup> = Vec::with_capacity(ptyd_folders.len());
         for f in ptyd_folders {
             let fid = f.folder_id.trim();
@@ -7310,7 +7344,7 @@ impl BoringShell {
     /// `PersistedMuxWorkspace` contributes only UI presentation (`collapsed`, ordering, buddy
     /// skin/hat/accessory, active selection).
     pub fn hydrate_live_pty_sessions(&mut self, sessions: &[LivePtySessionMeta]) {
-        let restored = self.pending_workspace_restore.take();
+        let restored = self.lock_outbox().workspace_restore.take();
         let prev_active_id = self.left_rail.active_session_id().to_owned();
         let prev_active_is_non_pty = self.is_active_session_non_pty();
         let existing_sessions: HashMap<String, SessionItem> = self
@@ -7387,10 +7421,7 @@ impl BoringShell {
                 .unwrap_or_default();
 
             if !folder_id.is_empty() && !folders.iter().any(|f| f.id == folder_id) {
-                let collapsed = existing_collapsed
-                    .get(&folder_id)
-                    .copied()
-                    .unwrap_or(false);
+                let collapsed = existing_collapsed.get(&folder_id).copied().unwrap_or(false);
                 folders.push(FolderGroup {
                     id: folder_id.clone(),
                     name: folder_id.clone(),
@@ -7403,7 +7434,7 @@ impl BoringShell {
                 || prev.is_some_and(|p| p.title_pinned);
             let dynamic_title = prev.and_then(|p| p.dynamic_title.clone());
 
-            let pending_cwd = self.pending_pty_actions.iter().rev().find_map(|a| match a {
+            let pending_cwd = self.lock_outbox().pty_actions.iter().rev().find_map(|a| match a {
                 PtyShellAction::SetSessionCwd { session_id, cwd }
                     if *session_id == meta.session_id =>
                 {
@@ -7422,9 +7453,9 @@ impl BoringShell {
                 })
                 .unwrap_or_else(|| self.workspace_root_cwd.clone());
             if let Some(pending) = pending_cwd {
-                let _ = self
-                    .session_ledger
-                    .record_explicit_ptyd_cwd(&meta.session_id, pending, None);
+                let _ =
+                    self.session_ledger
+                        .record_explicit_ptyd_cwd(&meta.session_id, pending, None);
             } else {
                 let _ = self
                     .session_ledger
@@ -7865,7 +7896,7 @@ impl BoringShell {
             self.terminal.poll_output().map(|n| (n, 0usize, false))
         };
         if let Some(clip) = self.terminal.take_pending_clipboard_store() {
-            self.pending_clipboard_copy = Some(clip);
+            self.lock_outbox().clipboard_copy = Some(clip);
         }
         let mut bg_total = 0usize;
         let mut bg_status_changed = false;
@@ -7923,7 +7954,8 @@ impl BoringShell {
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, TerminalError> {
-        self.poll_terminal_result().map(PollTerminalResult::total_bytes)
+        self.poll_terminal_result()
+            .map(PollTerminalResult::total_bytes)
     }
 
     #[must_use]
@@ -7992,24 +8024,28 @@ impl BoringShell {
     }
 
     fn push_resize_session_action(&mut self, session_id: String, cols: u16, rows: u16) {
-        self.synced_pty_dims.insert(session_id.clone(), (cols, rows));
-        if let Some(existing) = self.pending_pty_actions.iter_mut().rev().find_map(|a| match a {
-            PtyShellAction::ResizeSession {
-                session_id: sid,
-                cols: c,
-                rows: r,
-            } if *sid == session_id => Some((c, r)),
-            _ => None,
-        }) {
-            *existing.0 = cols;
-            *existing.1 = rows;
-            return;
+        self.synced_pty_dims
+            .insert(session_id.clone(), (cols, rows));
+        {
+            let mut outbox = self.lock_outbox();
+            if let Some(existing) = outbox.pty_actions.iter_mut().rev().find_map(|a| match a {
+                PtyShellAction::ResizeSession {
+                    session_id: sid,
+                    cols: c,
+                    rows: r,
+                } if *sid == session_id => Some((c, r)),
+                _ => None,
+            }) {
+                *existing.0 = cols;
+                *existing.1 = rows;
+                return;
+            }
+            outbox.pty_actions.push(PtyShellAction::ResizeSession {
+                session_id,
+                cols,
+                rows,
+            });
         }
-        self.pending_pty_actions.push(PtyShellAction::ResizeSession {
-            session_id,
-            cols,
-            rows,
-        });
     }
 
     /// Resizes ONLY the active terminal grid during live window resize drags, deferring
@@ -8116,7 +8152,7 @@ impl BoringShell {
                 hab.hat = next_hat;
                 hab.accessory = next_acc;
                 if buddy_id.is_some() && next_buddy != cur_buddy {
-                    self.pending_buddy_actions.push(BuddyShellAction::Select {
+                    self.lock_outbox().buddy_actions.push(BuddyShellAction::Select {
                         buddy_id: next_buddy.clone(),
                     });
                     let now_ms = self.last_shell_now_ms;
@@ -8138,7 +8174,7 @@ impl BoringShell {
                         other => Some(other.id()),
                     };
                     if next_gear != prev_gear {
-                        self.pending_buddy_actions.push(BuddyShellAction::Equip {
+                        self.lock_outbox().buddy_actions.push(BuddyShellAction::Equip {
                             buddy_id: next_buddy.clone(),
                             slot: "hat".to_owned(),
                             gear_id: next_gear.map(str::to_owned),
@@ -8164,7 +8200,7 @@ impl BoringShell {
                         other => Some(other.id()),
                     };
                     if next_gear != prev_gear {
-                        self.pending_buddy_actions.push(BuddyShellAction::Equip {
+                        self.lock_outbox().buddy_actions.push(BuddyShellAction::Equip {
                             buddy_id: next_buddy,
                             slot: "accessory".to_owned(),
                             gear_id: next_gear.map(str::to_owned),
@@ -8181,7 +8217,7 @@ impl BoringShell {
             anim.to_owned(),
             now_ms.saturating_add(HELPER_NAMED_ANIM_DURATION_MS),
         ));
-        self.pending_buddy_actions.push(BuddyShellAction::Animate {
+        self.lock_outbox().buddy_actions.push(BuddyShellAction::Animate {
             animation: anim.to_owned(),
         });
         self.queue_mux_buddy_event("mux.action", &format!("animate:{anim}"), None, None, now_ms);
@@ -8203,7 +8239,7 @@ impl BoringShell {
         if !matches!(action, "pet" | "feed" | "play" | "nap" | "wake") {
             return;
         }
-        self.pending_buddy_actions.push(BuddyShellAction::Care {
+        self.lock_outbox().buddy_actions.push(BuddyShellAction::Care {
             action: action.to_owned(),
         });
         self.anim_dirty = true;
@@ -8234,13 +8270,13 @@ impl BoringShell {
                     .helper_cleared_through_request_id
                     .max(self.next_helper_request_id.saturating_sub(1));
                 self.helper_thinking_request_id = None;
-                self.pending_helper_agent_requests
+                self.lock_outbox().helper_agent_requests
                     .retain(|r| is_ctx_agent_request_id(r.request_id));
                 self.helper_pending_approval = None;
                 self.helper_approval_submitting_id = None;
                 self.helper_approval_input.clear();
-                self.pending_helper_approval_actions.clear();
-                self.pending_buddy_actions.retain(|a| {
+                self.lock_outbox().helper_approval_actions.clear();
+                self.lock_outbox().buddy_actions.retain(|a| {
                     !matches!(
                         a,
                         BuddyShellAction::Ask { request_id, .. }
@@ -8461,16 +8497,18 @@ impl BoringShell {
                     .left_rail
                     .update_session_fallback_identity(sid, None, Some(&desired_title))
             {
-                self.pending_pty_actions.push(PtyShellAction::RenameSession {
-                    session_id: sid.clone(),
-                    title: desired_title,
-                });
+                self.lock_outbox().pty_actions
+                    .push(PtyShellAction::RenameSession {
+                        session_id: sid.clone(),
+                        title: desired_title,
+                    });
                 sessions_renamed += 1;
             }
 
-            if current_folder != &folder_id && self.left_rail.move_session_to_folder(sid, &folder_id)
+            if current_folder != &folder_id
+                && self.left_rail.move_session_to_folder(sid, &folder_id)
             {
-                self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                self.lock_outbox().pty_actions.push(PtyShellAction::MoveSession {
                     session_id: sid.clone(),
                     folder_id: Some(folder_id),
                 });
@@ -8485,7 +8523,7 @@ impl BoringShell {
         // Capture any folders auto-dissolved during moves in optional-folders mode.
         let mut deleted_folder_ids: Vec<String> = self.left_rail.take_dissolved_folder_ids();
         for fid in &deleted_folder_ids {
-            self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
+            self.lock_outbox().pty_actions.push(PtyShellAction::DeleteFolder {
                 folder_id: fid.clone(),
             });
         }
@@ -8508,7 +8546,7 @@ impl BoringShell {
                     .any(|id| id == &outcome.deleted_folder_id)
                 {
                     deleted_folder_ids.push(outcome.deleted_folder_id.clone());
-                    self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
+                    self.lock_outbox().pty_actions.push(PtyShellAction::DeleteFolder {
                         folder_id: outcome.deleted_folder_id,
                     });
                 }
@@ -8711,16 +8749,20 @@ impl BoringShell {
                 self.left_rail.set_inline_rename_draft(&custom_name);
                 let _ = self.left_rail.commit_inline_rename();
             }
-            for action in self.pending_pty_actions.iter_mut().rev() {
-                if let PtyShellAction::CreateSession {
-                    session_id, title, ..
-                } = action
-                {
-                    if *session_id == id {
-                        *title = custom_name.clone();
-                        break;
+            {
+                let mut actions = std::mem::take(&mut self.lock_outbox().pty_actions);
+                for action in actions.iter_mut().rev() {
+                    if let PtyShellAction::CreateSession {
+                        session_id, title, ..
+                    } = action
+                    {
+                        if *session_id == id {
+                            *title = custom_name.clone();
+                            break;
+                        }
                     }
                 }
+                self.lock_outbox().pty_actions = actions;
             }
             self.sync_terminal_session();
             custom_name
@@ -8832,7 +8874,7 @@ impl BoringShell {
             }
         }
         let active = self.left_rail.habitat().helper_buddy_id().to_owned();
-        self.pending_buddy_actions.push(BuddyShellAction::Select {
+        self.lock_outbox().buddy_actions.push(BuddyShellAction::Select {
             buddy_id: active.clone(),
         });
         self.queue_mux_buddy_event(
@@ -9009,7 +9051,7 @@ impl BoringShell {
         self.push_helper_line(HelperLogKind::Sys, HELPER_THINKING_LINE);
         if self.is_helper_brain_buddy_active() {
             let workspace_context = self.build_helper_buddy_workspace_context();
-            self.pending_buddy_actions.push(BuddyShellAction::Ask {
+            self.lock_outbox().buddy_actions.push(BuddyShellAction::Ask {
                 request_id,
                 prompt: prompt.to_owned(),
                 workspace_context,
@@ -9021,7 +9063,7 @@ impl BoringShell {
                 cwd: self.active_session_cwd().to_path_buf(),
                 workspace_summary: self.build_helper_workspace_summary(),
             };
-            self.pending_helper_agent_requests.push(req);
+            self.lock_outbox().helper_agent_requests.push(req);
         }
         self.anim_dirty = true;
     }
@@ -9988,10 +10030,7 @@ impl BoringShell {
                             label: preset.name.clone(),
                             danger: false,
                             separator_before: !sep_emitted,
-                            action: ContextMenuAction::OpenStudio(format!(
-                                "custom-{}",
-                                preset.id
-                            )),
+                            action: ContextMenuAction::OpenStudio(format!("custom-{}", preset.id)),
                         });
                         sep_emitted = true;
                     }
@@ -10048,7 +10087,7 @@ impl BoringShell {
                         .iter()
                         .find(|s| s.id == session_id)
                         .and_then(|s| s.folder_id().map(ToOwned::to_owned));
-                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                    self.lock_outbox().pty_actions.push(PtyShellAction::MoveSession {
                         session_id: session_id.clone(),
                         folder_id: target_fid,
                     });
@@ -10064,7 +10103,7 @@ impl BoringShell {
                     .filter(|s| s.folder_id().is_none())
                     .count();
                 if self.left_rail.ungroup_session(&sid, ungrouped_count) {
-                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                    self.lock_outbox().pty_actions.push(PtyShellAction::MoveSession {
                         session_id: sid.clone(),
                         folder_id: None,
                     });
@@ -10090,7 +10129,7 @@ impl BoringShell {
             }
             ContextMenuAction::DeleteFolder(folder) => {
                 if let Some(outcome) = self.left_rail.delete_folder_safe(&folder) {
-                    self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
+                    self.lock_outbox().pty_actions.push(PtyShellAction::DeleteFolder {
                         folder_id: outcome.deleted_folder_id.clone(),
                     });
                     if !self.live_workspace {
@@ -11163,16 +11202,17 @@ impl BoringShell {
         // Helper terminal log body + optional inline Pillar 5 Micro-Approval Card + composer
         let (input_wrap_h, input_box_rect, text_rect, _helper_max_cols) =
             self.helper_input_geometry((viewport_w as u32, viewport_h as u32));
-        let approval_card_h = self.helper_pending_approval.as_ref().map_or(0.0, |card| {
-            match card.method {
+        let approval_card_h = self
+            .helper_pending_approval
+            .as_ref()
+            .map_or(0.0, |card| match card.method {
                 HelperApprovalMethod::Confirm => 104.0,
                 HelperApprovalMethod::Select => {
                     let visible_opts = card.options.len().clamp(1, 4) as f64;
                     (86.0 + visible_opts * 24.0).min(196.0)
                 }
                 HelperApprovalMethod::Input | HelperApprovalMethod::Editor => 136.0,
-            }
-        });
+            });
         let input_wrap_y = my + modal_h - 2.0 - input_wrap_h;
         let log_h = (input_wrap_y - approval_card_h - cursor_y).max(40.0);
         scene.push_quad(
@@ -11680,7 +11720,14 @@ impl BoringShell {
                 pill_bg(theme)
             },
         )
-        .with_border(if preset_btn_active { t.accent } else { t.border }, 1.5)
+        .with_border(
+            if preset_btn_active {
+                t.accent
+            } else {
+                t.border
+            },
+            1.5,
+        )
         .with_z_layer(Z_MODAL);
         hit_rects.push(preset_btn.to_layout_rect());
         scene.push_quad(preset_btn);
@@ -11763,13 +11810,13 @@ impl BoringShell {
             let row_gap = 10.0;
 
             let draw_field = |scene: &mut RenderScene,
-                                  hit_rects: &mut Vec<LayoutRect>,
-                                  id: &str,
-                                  label: &str,
-                                  placeholder: &str,
-                                  editor: &TextEditor,
-                                  focused: bool,
-                                  ry: f64| {
+                              hit_rects: &mut Vec<LayoutRect>,
+                              id: &str,
+                              label: &str,
+                              placeholder: &str,
+                              editor: &TextEditor,
+                              focused: bool,
+                              ry: f64| {
                 scene.push_text(SceneText {
                     id: format!("{id}_lbl"),
                     x: mx + 14.0,
@@ -12173,7 +12220,14 @@ impl BoringShell {
                     ColorRgba::rgba(0, 0, 0, 72)
                 };
                 let card = SceneQuad::new(&card_id, "modal_item", cx, cy, card_w, card_h, bg)
-                    .with_border(if is_active || is_default { t.accent } else { t.border }, 2.0)
+                    .with_border(
+                        if is_active || is_default {
+                            t.accent
+                        } else {
+                            t.border
+                        },
+                        2.0,
+                    )
                     .with_z_layer(Z_MODAL);
                 hit_rects.push(card.to_layout_rect());
                 scene.push_quad(card);
@@ -14057,15 +14111,17 @@ impl BoringShell {
         h.u64(self.monitor_wire.wire_frames().len() as u64);
         h.bytes(self.monitor_wire.wire_filter().as_bytes());
         h.bytes(
-            self.monitor_wire
-                .constellation()
-                .nodes()[3]
+            self.monitor_wire.constellation().nodes()[3]
                 .service_id
                 .as_bytes(),
         );
         h.u64(u64::from(self.right_panel.is_open));
         h.u64(self.right_panel.active_tab as u64);
-        h.u64(self.right_panel.open_ticket_idx.map_or(u64::MAX, |i| i as u64));
+        h.u64(
+            self.right_panel
+                .open_ticket_idx
+                .map_or(u64::MAX, |i| i as u64),
+        );
         h.u64(self.right_panel.tickets.len() as u64);
         h.u64(self.right_panel.dictations.len() as u64);
         h.u64(self.right_panel.artifacts.len() as u64);
@@ -14418,7 +14474,7 @@ impl BoringShell {
                     && matches!(key_lower.as_str(), "k" | "n" | "m");
                 let action = if *count >= 2 && is_double_chord_key {
                     self.last_tap = None;
-                    self.pending_cmd_n_deadline = None;
+                    self.lock_outbox().cmd_n_deadline = None;
                     self.apply_key_tap(&key_lower, &norm, true, now)
                 } else {
                     let mut last_action = String::new();
@@ -14427,7 +14483,7 @@ impl BoringShell {
                             *lk == key_lower
                                 && *lm == norm
                                 // At the deadline poll_pending_chords already emitted the single.
-                                && (!(key_lower=="n" && is_double_chord_key) || self.pending_cmd_n_deadline.is_some())
+                                && (!(key_lower=="n" && is_double_chord_key) || self.lock_outbox().cmd_n_deadline.is_some())
                                 && is_within_window(*lts, now, DOUBLE_TAP_WINDOW_MS)
                         });
                         if is_double {
@@ -14669,7 +14725,7 @@ impl BoringShell {
                     matches!(tid, "terminal_viewport" | "terminal_pane")
                         || tid.starts_with("term_link_")
                 });
-                self.pending_hyperlink_open = None;
+                self.lock_outbox().hyperlink_open = None;
                 self.link_press = if is_primary
                     && self.cmd_held()
                     && !self.shift_held
@@ -14760,7 +14816,9 @@ impl BoringShell {
                         {
                             self.wire_scrub_dragging = true;
                             self.scrub_wire_track_at(rects, pt.0);
-                        } else if tid == "session_picker_name_input" && self.is_session_picker_open() {
+                        } else if tid == "session_picker_name_input"
+                            && self.is_session_picker_open()
+                        {
                             let (_, text_rect) =
                                 self.session_picker_name_geometry((logical_width, logical_height));
                             let (vrow, vcol, max_cols) = text_editor_point_to_visual(
@@ -14820,10 +14878,7 @@ impl BoringShell {
                             if self.link_press.is_none() {
                                 self.sync_terminal_surface_rect((logical_width, logical_height));
                                 let mods = self.current_terminal_modifiers();
-                                let _ = self
-                                    .terminal
-                                    .surface_mut()
-                                    .handle_click_count(pt, 1, mods);
+                                let _ = self.terminal.surface_mut().handle_click_count(pt, 1, mods);
                             }
                             self.focused_id = Some("terminal_viewport".to_owned());
                         }
@@ -14932,13 +14987,15 @@ impl BoringShell {
                                 if self.last_terminal_mouse_cell != Some(cell) {
                                     self.last_terminal_mouse_cell = Some(cell);
                                     let mods = self.current_terminal_modifiers();
-                                    if let Some(seq) = self.terminal.encode_viewport_mouse_with_mods(
-                                        pane,
-                                        (*x, *y),
-                                        btn,
-                                        TerminalMouseAction::Move,
-                                        mods,
-                                    ) {
+                                    if let Some(seq) =
+                                        self.terminal.encode_viewport_mouse_with_mods(
+                                            pane,
+                                            (*x, *y),
+                                            btn,
+                                            TerminalMouseAction::Move,
+                                            mods,
+                                        )
+                                    {
                                         self.write_pty_or_mark_offline(&seq);
                                     }
                                 }
@@ -14986,7 +15043,7 @@ impl BoringShell {
                 self.helper_selecting = false;
                 self.ctx_agent_selecting = false;
                 self.session_picker_name_selecting = false;
-                self.pending_hyperlink_open = None;
+                self.lock_outbox().hyperlink_open = None;
                 self.output_select_press = false;
                 let pressed = self.link_press.take();
                 if let Some(ref start) = pressed {
@@ -15008,7 +15065,7 @@ impl BoringShell {
                             })
                         && self.link_at(start.row, start.col).as_ref() == Some(start)
                     {
-                        self.pending_hyperlink_open = Some(start.clone());
+                        self.lock_outbox().hyperlink_open = Some(start.clone());
                         action = "pointer_up:term_link".into();
                     }
                 }
@@ -15059,10 +15116,12 @@ impl BoringShell {
                                         .find(|s| s.id == dragged_sid)
                                         .and_then(|s| s.folder_id().map(ToOwned::to_owned));
                                     if prev_folder != new_folder {
-                                        self.pending_pty_actions.push(PtyShellAction::MoveSession {
-                                            session_id: dragged_sid.clone(),
-                                            folder_id: new_folder,
-                                        });
+                                        self.lock_outbox().pty_actions.push(
+                                            PtyShellAction::MoveSession {
+                                                session_id: dragged_sid.clone(),
+                                                folder_id: new_folder,
+                                            },
+                                        );
                                     }
                                     self.enqueue_dissolved_folder_deletes();
                                     let label = folder.as_deref().unwrap_or("root");
@@ -15076,7 +15135,7 @@ impl BoringShell {
                                         .find(|s| s.id == dragged_sid)
                                         .and_then(|s| s.folder_id().map(ToOwned::to_owned))
                                         .or_else(|| Some(folder.clone()));
-                                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                                    self.lock_outbox().pty_actions.push(PtyShellAction::MoveSession {
                                         session_id: dragged_sid.clone(),
                                         folder_id: new_folder,
                                     });
@@ -15089,11 +15148,11 @@ impl BoringShell {
                                     dragged_session_id,
                                 } => {
                                     self.enqueue_created_folder(&folder);
-                                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                                    self.lock_outbox().pty_actions.push(PtyShellAction::MoveSession {
                                         session_id: target_session_id.clone(),
                                         folder_id: Some(folder.clone()),
                                     });
-                                    self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                                    self.lock_outbox().pty_actions.push(PtyShellAction::MoveSession {
                                         session_id: dragged_session_id.clone(),
                                         folder_id: Some(folder.clone()),
                                     });
@@ -15607,12 +15666,12 @@ impl BoringShell {
                     SessionIntent::SelectOutput { row, .. } => {
                         self.select_command_output(row).is_some()
                     }
-                }
+                };
             }
             SessionControl::Offline => {}
             SessionControl::AutoRepeat => return false,
             SessionControl::Connected(sender) => {
-                if sender.try_send((std::time::Instant::now(), intent)).is_ok() {
+                if sender.try_send((self.last_shell_now_ms, intent)).is_ok() {
                     return true;
                 }
             }
@@ -15647,7 +15706,7 @@ impl BoringShell {
 
     fn enqueue_dissolved_folder_deletes(&mut self) {
         for folder_id in self.left_rail.take_dissolved_folder_ids() {
-            self.pending_pty_actions
+            self.lock_outbox().pty_actions
                 .push(PtyShellAction::DeleteFolder { folder_id });
         }
     }
@@ -15660,7 +15719,7 @@ impl BoringShell {
             .enumerate()
             .find(|(_, f)| f.id == folder_id)
         {
-            self.pending_pty_actions.push(PtyShellAction::CreateFolder {
+            self.lock_outbox().pty_actions.push(PtyShellAction::CreateFolder {
                 folder_id: folder.id.clone(),
                 name: folder.name.clone(),
                 sort_order: i64::try_from(idx).unwrap_or(0),
@@ -15676,7 +15735,7 @@ impl BoringShell {
         let active = self.left_rail.active_session_id().to_owned();
         if self.terminal.session_id() != active {
             self.link_press = None;
-            self.pending_hyperlink_open = None;
+            self.lock_outbox().hyperlink_open = None;
             self.output_select_press = false;
         }
         if active.is_empty() {
@@ -15817,16 +15876,14 @@ impl BoringShell {
                 self.terminal.attached_fd(),
             );
         }
-        let active_is_non_pty = active_meta
-            .as_ref()
-            .is_some_and(|s| s.kind.is_non_pty());
+        let active_is_non_pty = active_meta.as_ref().is_some_and(|s| s.kind.is_non_pty());
         if allow_reconnect
             && !active_is_non_pty
             && self.live_pty_enabled
             && !self.terminal.is_attached()
             && self.terminal.link_state() != SessionLinkState::Disconnected
         {
-            self.pending_pty_actions
+            self.lock_outbox().pty_actions
                 .push(PtyShellAction::ReconnectActive { session_id: active });
         }
         self.sync_print_context_agent();
@@ -15857,9 +15914,7 @@ impl BoringShell {
         } else {
             "shell"
         };
-        let explicit_custom = custom_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let explicit_custom = custom_name.map(str::trim).filter(|s| !s.is_empty());
         let title = if let Some(name) = explicit_custom {
             name.to_owned()
         } else {
@@ -15896,7 +15951,7 @@ impl BoringShell {
         } else {
             Some(agent_slug.to_owned())
         };
-        self.pending_pty_actions
+        self.lock_outbox().pty_actions
             .push(PtyShellAction::CreateSession {
                 preset_id: None,
                 session_id: id.clone(),
@@ -15951,7 +16006,7 @@ impl BoringShell {
         }
         let _ = self.session_ledger.mark_tracked(&id);
         self.sync_terminal_session_inner(false);
-        self.pending_pty_actions
+        self.lock_outbox().pty_actions
             .push(PtyShellAction::CreateSession {
                 preset_id: None,
                 session_id: id.clone(),
@@ -16020,7 +16075,7 @@ impl BoringShell {
         let _ = self.session_ledger.mark_tracked(&id);
         let _ = self.session_ledger.seed_cwd(&id, dir);
         self.sync_terminal_session_inner(false);
-        self.pending_pty_actions
+        self.lock_outbox().pty_actions
             .push(PtyShellAction::CreateSession {
                 preset_id: Some(preset_id.to_owned()),
                 session_id: id.clone(),
@@ -16111,7 +16166,7 @@ impl BoringShell {
             .find(|s| s.id == id)
             .and_then(|s| s.folder_id().map(ToOwned::to_owned));
         self.sync_terminal_session_inner(false);
-        self.pending_pty_actions
+        self.lock_outbox().pty_actions
             .push(PtyShellAction::CreateSession {
                 preset_id: None,
                 session_id: id.clone(),
@@ -16161,12 +16216,8 @@ impl BoringShell {
                 .cloned()
             {
                 self.session_picker_agent_id = preset.agent_kind.clone();
-                let id = self.spawn_custom_session_preset(
-                    &preset,
-                    custom_name.as_deref(),
-                    None,
-                    now_ms,
-                );
+                let id =
+                    self.spawn_custom_session_preset(&preset, custom_name.as_deref(), None, now_ms);
                 return format!("session_picker:spawn:{id}");
             }
             return format!("session_picker:unknown:{template_id}");
@@ -16268,7 +16319,7 @@ impl BoringShell {
                         }
                         if self.request_selection(SessionIntent::Select(ext_sid.clone())) {
                             if let Some(pid) = self.active_external_pid() {
-                                self.pending_external_activate_pid = Some(pid);
+                                self.lock_outbox().external_activate_pid = Some(pid);
                             }
                             return format!("session_picker:focus:{ext_sid}");
                         }
@@ -16286,7 +16337,7 @@ impl BoringShell {
                     } else {
                         plugin.launch_action.clone()
                     };
-                    self.pending_pty_actions.push(PtyShellAction::LaunchPlugin {
+                    self.lock_outbox().pty_actions.push(PtyShellAction::LaunchPlugin {
                         service_id: plugin.service_id.clone(),
                         action,
                     });
@@ -16362,7 +16413,7 @@ impl BoringShell {
         self.left_rail
             .replace_sessions(folders, sessions, Some(&next_id));
         self.sync_terminal_session_inner(false);
-        self.pending_pty_actions
+        self.lock_outbox().pty_actions
             .push(PtyShellAction::CreateSession {
                 preset_id: None,
                 session_id: next_id.clone(),
@@ -16495,7 +16546,8 @@ impl BoringShell {
         let has_ctrl = mods.iter().any(|m| m == "ctrl" || m == "control");
         let has_alt = mods.iter().any(|m| m == "alt");
         if !(has_cmd && key == "n" && !has_shift) {
-            if let Some(deadline) = self.pending_cmd_n_deadline.take() {
+            let expired = self.lock_outbox().cmd_n_deadline.take();
+            if let Some(deadline) = expired {
                 if now_ms >= deadline {
                     let _ = self.spawn_quick_session(now_ms);
                 }
@@ -16523,7 +16575,7 @@ impl BoringShell {
                 "n" => {
                     if is_double {
                         // Cancel deferred tap-1 cleanly (zero orphan session / zero stray PTY!).
-                        self.pending_cmd_n_deadline = None;
+                        self.lock_outbox().cmd_n_deadline = None;
                         let was_open = self.is_session_picker_open();
                         if was_open {
                             self.close_all_overlays();
@@ -16542,13 +16594,13 @@ impl BoringShell {
                         self.active_overlay = ActiveOverlay::None;
                         self.session_picker_name_editor.clear();
                         self.session_picker_name_selecting = false;
-                        self.pending_cmd_n_deadline = None;
+                        self.lock_outbox().cmd_n_deadline = None;
                         self.clear_keycap_flash();
                         return "chord:cmd+n->picker_close".to_owned();
                     }
                     self.flash_keycap_tap(KeybarKeyId::CmdN, 1, DOUBLE_TAP_WINDOW_MS, now_ms);
                     // Defer single-tap quick spawn by DOUBLE_TAP_WINDOW_MS (300ms).
-                    self.pending_cmd_n_deadline = Some(now_ms.saturating_add(DOUBLE_TAP_WINDOW_MS));
+                    self.lock_outbox().cmd_n_deadline = Some(now_ms.saturating_add(DOUBLE_TAP_WINDOW_MS));
                     return "chord:cmd+n->pending_300ms".to_owned();
                 }
                 "k" if has_alt => {
@@ -16645,7 +16697,7 @@ impl BoringShell {
                     if self.top_bar.auth_popover_open {
                         self.flash_keycap(KeybarKeyId::CmdU, now_ms);
                         if self.is_live_auth_mode() {
-                            self.pending_auth_actions.push(AuthShellAction::Probe {
+                            self.lock_outbox().auth_actions.push(AuthShellAction::Probe {
                                 provider: None,
                                 profile: None,
                             });
@@ -16727,7 +16779,7 @@ impl BoringShell {
                         && !self.is_active_session_non_pty()
                         && (self.live_workspace || self.live_pty_enabled)
                     {
-                        self.pending_pty_actions
+                        self.lock_outbox().pty_actions
                             .push(PtyShellAction::ReconnectActive { session_id: sid });
                     }
                     return "chord:cmd+r->refresh".to_owned();
@@ -16811,10 +16863,8 @@ impl BoringShell {
                 }
                 "a" if has_shift && self.terminal_viewport_focused() => {
                     let session = self.active_session_opt();
-                    let _ = self.request_selection(SessionIntent::SelectOutput {
-                        row: None,
-                        session,
-                    });
+                    let _ =
+                        self.request_selection(SessionIntent::SelectOutput { row: None, session });
                     return "chord:cmd+shift+a->select_output".to_owned();
                 }
                 "a" if !has_shift
@@ -16843,7 +16893,8 @@ impl BoringShell {
                 }
                 "backspace" if self.is_helper_modal_open() => {
                     let max_cols = self.helper_input_geometry(self.last_viewport).3;
-                    self.active_helper_editor_mut().delete_to_line_start(max_cols);
+                    self.active_helper_editor_mut()
+                        .delete_to_line_start(max_cols);
                     return "chord:cmd+backspace->helper_delete_line_start".to_owned();
                 }
                 "backspace" if self.ctx_agent_input_active() => {
@@ -16999,11 +17050,8 @@ impl BoringShell {
                             return format!("chord:cmd+{d}->settings_cat");
                         }
                         if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
-                            if let Some(sid) = self
-                                .left_rail
-                                .sessions()
-                                .get(idx - 1)
-                                .map(|s| s.id.clone())
+                            if let Some(sid) =
+                                self.left_rail.sessions().get(idx - 1).map(|s| s.id.clone())
                             {
                                 self.request_selection(SessionIntent::Select(sid.clone()));
                                 return format!("chord:cmd+{d}->session:{sid}");
@@ -17053,8 +17101,7 @@ impl BoringShell {
                     if self.is_helper_modal_open() && self.helper_editor.clear_selection() {
                         return "key_tap:escape->helper_clear_selection".to_owned();
                     }
-                    if self.is_session_picker_open()
-                        && self.session_picker_preset_creator.is_some()
+                    if self.is_session_picker_open() && self.session_picker_preset_creator.is_some()
                     {
                         self.session_picker_preset_creator = None;
                         self.focused_id = Some("session_picker_name_input".to_owned());
@@ -17408,7 +17455,10 @@ impl BoringShell {
                     if self.is_session_picker_open() {
                         if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                             creator.step_focus(has_shift);
-                            return format!("key_tap:tab->session_picker_preset:{:?}", creator.focused);
+                            return format!(
+                                "key_tap:tab->session_picker_preset:{:?}",
+                                creator.focused
+                            );
                         }
                         let len = if self.live_workspace {
                             self.live_picker_slot_ids().len().max(1)
@@ -17501,13 +17551,10 @@ impl BoringShell {
                         );
                     }
                     if self.is_helper_modal_open() {
-                        let is_select_nav = self
-                            .helper_pending_approval
-                            .as_ref()
-                            .is_some_and(|c| {
+                        let is_select_nav =
+                            self.helper_pending_approval.as_ref().is_some_and(|c| {
                                 c.method == HelperApprovalMethod::Select && !c.options.is_empty()
-                            })
-                            && matches!(dir, "up" | "down");
+                            }) && matches!(dir, "up" | "down");
                         if !is_select_nav
                             && (self.helper_approval_uses_text_input()
                                 || !self.helper_editor.is_empty())
@@ -17966,7 +18013,8 @@ impl BoringShell {
             match dir {
                 "left" | "right" => {
                     if is_double {
-                        if let Some((undo_dir, undo, ts)) = self.pending_arrow_undo.take() {
+                        let undo = self.lock_outbox().arrow_undo.take();
+                        if let Some((undo_dir, undo, ts)) = undo {
                             if undo_dir == dir
                                 && is_within_window(ts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS)
                             {
@@ -17992,7 +18040,7 @@ impl BoringShell {
                         self.set_focused_panel(Some(next));
                         return Some(format!("chord:cmd+{dir}x2->focus:{:?}", self.focused_panel));
                     }
-                    self.pending_arrow_undo = None;
+                    self.lock_outbox().arrow_undo = None;
                     match self.focused_panel {
                         None | Some(PanelFocus::Center) => {
                             self.set_focused_panel(Some(PanelFocus::LeftRail));
@@ -18004,7 +18052,7 @@ impl BoringShell {
                         Some(PanelFocus::LeftRail) => {
                             let toggled = self.toggle_active_left_folder();
                             if let Some(ref folder) = toggled {
-                                self.pending_arrow_undo = Some((
+                                self.lock_outbox().arrow_undo = Some((
                                     dir.to_owned(),
                                     ArrowSingleTapUndo::LeftFolder(folder.clone()),
                                     now_ms,
@@ -18018,7 +18066,7 @@ impl BoringShell {
                             }
                             let prev_tab = self.right_panel.active_tab;
                             let tab = self.right_panel.cycle_tab(delta);
-                            self.pending_arrow_undo = Some((
+                            self.lock_outbox().arrow_undo = Some((
                                 dir.to_owned(),
                                 ArrowSingleTapUndo::RightTab(prev_tab),
                                 now_ms,
@@ -18029,12 +18077,11 @@ impl BoringShell {
                 }
                 "up" | "down" => {
                     if self.focused_panel == Some(PanelFocus::RightPanel) {
-                        self.pending_arrow_undo = None;
+                        self.lock_outbox().arrow_undo = None;
                         if self.right_panel.ctx_agent.is_some() {
                             if let Some(rp) = self.right_panel_rect(self.last_viewport) {
-                                let offset = self
-                                    .right_panel
-                                    .scroll_by_px((delta as f64) * 36.0, rp);
+                                let offset =
+                                    self.right_panel.scroll_by_px((delta as f64) * 36.0, rp);
                                 return Some(format!(
                                     "chord:cmd+{dir}->ctx_agent_scroll:{offset:.1}"
                                 ));
@@ -18052,22 +18099,22 @@ impl BoringShell {
                         return Some(format!("chord:cmd+{dir}->right_item:{idx:?}"));
                     }
                     if is_double && self.focused_panel == Some(PanelFocus::LeftRail) {
-                        let origin_id = if let Some((undo_dir, undo, ts)) =
-                            self.pending_arrow_undo.take()
-                        {
-                            if undo_dir == dir
-                                && is_within_window(ts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS)
-                            {
-                                match undo {
-                                    ArrowSingleTapUndo::LeftSession(prev_id) => Some(prev_id),
-                                    _ => None,
+                        let undo = self.lock_outbox().arrow_undo.take();
+                        let origin_id =
+                            if let Some((undo_dir, undo, ts)) = undo {
+                                if undo_dir == dir
+                                    && is_within_window(ts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS)
+                                {
+                                    match undo {
+                                        ArrowSingleTapUndo::LeftSession(prev_id) => Some(prev_id),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
                                 }
                             } else {
                                 None
-                            }
-                        } else {
-                            None
-                        };
+                            };
                         let start_id = origin_id
                             .as_deref()
                             .unwrap_or_else(|| self.left_rail.active_session_id());
@@ -18086,7 +18133,7 @@ impl BoringShell {
                     let prev_session = self.left_rail.active_session_id().to_owned();
                     self.set_focused_panel(Some(PanelFocus::LeftRail));
                     self.request_cycle(delta);
-                    self.pending_arrow_undo = Some((
+                    self.lock_outbox().arrow_undo = Some((
                         dir.to_owned(),
                         ArrowSingleTapUndo::LeftSession(prev_session),
                         now_ms,
@@ -18108,9 +18155,8 @@ impl BoringShell {
                     return match dir {
                         "up" | "down" => {
                             if let Some(rp) = self.right_panel_rect(self.last_viewport) {
-                                let offset = self
-                                    .right_panel
-                                    .scroll_by_px((delta as f64) * 36.0, rp);
+                                let offset =
+                                    self.right_panel.scroll_by_px((delta as f64) * 36.0, rp);
                                 Some(format!("nav:{dir}->ctx_agent_scroll:{offset:.1}"))
                             } else {
                                 Some(format!("nav:{dir}->ctx_agent_noop"))
@@ -18167,7 +18213,7 @@ impl BoringShell {
             if let Some(outcome) = self.left_rail.commit_inline_edit() {
                 let action = match &outcome {
                     crate::left_rail::RenameOutcome::Session { id, to, .. } => {
-                        self.pending_pty_actions
+                        self.lock_outbox().pty_actions
                             .push(PtyShellAction::RenameSession {
                                 session_id: id.clone(),
                                 title: to.clone(),
@@ -18175,11 +18221,10 @@ impl BoringShell {
                         "session_rename"
                     }
                     crate::left_rail::RenameOutcome::Folder { id, to, .. } => {
-                        self.pending_pty_actions
-                            .push(PtyShellAction::RenameFolder {
-                                folder_id: id.clone(),
-                                name: to.clone(),
-                            });
+                        self.lock_outbox().pty_actions.push(PtyShellAction::RenameFolder {
+                            folder_id: id.clone(),
+                            name: to.clone(),
+                        });
                         "folder_rename"
                     }
                 };
@@ -18425,7 +18470,7 @@ impl BoringShell {
         let targets: Vec<String> = self.left_rail.selected_session_ids().to_vec();
         let count = targets.len();
         for session_id in targets {
-            self.pending_pty_actions.push(PtyShellAction::SendInput {
+            self.lock_outbox().pty_actions.push(PtyShellAction::SendInput {
                 session_id,
                 data: payload.clone(),
             });
@@ -18441,7 +18486,7 @@ impl BoringShell {
         self.broadcast_input.clear();
         for session_id in targets {
             if !self.delete_session_and_sync(&session_id) {
-                self.pending_pty_actions
+                self.lock_outbox().pty_actions
                     .push(PtyShellAction::CloseSession { session_id });
             }
         }
@@ -18567,7 +18612,12 @@ impl BoringShell {
         scene.push_text(
             SceneText::new(
                 "broadcast_input_text",
-                Rect::new(card_x + pad + 8.0, input_y + 7.0, (input_w - 16.0).max(20.0), 16.0),
+                Rect::new(
+                    card_x + pad + 8.0,
+                    input_y + 7.0,
+                    (input_w - 16.0).max(20.0),
+                    16.0,
+                ),
                 display_text,
                 11.0,
                 false,
@@ -18703,7 +18753,7 @@ impl BoringShell {
                 self.top_bar.auth_popover_open = !was_open;
                 if self.top_bar.auth_popover_open {
                     if self.is_live_auth_mode() {
-                        self.pending_auth_actions.push(AuthShellAction::Probe {
+                        self.lock_outbox().auth_actions.push(AuthShellAction::Probe {
                             provider: None,
                             profile: None,
                         });
@@ -18825,10 +18875,11 @@ impl BoringShell {
                     if !self.left_rail.habitat().ambient().sleeping {
                         let _ = self.left_rail.habitat_interact_hearts();
                     }
-                    self.pending_buddy_actions.push(BuddyShellAction::PropEvent {
-                        prop_id: meta.prop_id.to_owned(),
-                        event: event.to_owned(),
-                    });
+                    self.lock_outbox().buddy_actions
+                        .push(BuddyShellAction::PropEvent {
+                            prop_id: meta.prop_id.to_owned(),
+                            event: event.to_owned(),
+                        });
                     return format!("click:{target_id}->{event}:{}", meta.prop_id);
                 }
                 format!("click:{target_id}")
@@ -18947,7 +18998,7 @@ impl BoringShell {
                 if let Some(idx) = self.right_panel.open_ticket_idx {
                     if let Some(t) = self.right_panel.tickets.get(idx) {
                         if let Some(ref url) = t.url {
-                            self.pending_clipboard_copy = Some(url.clone());
+                            self.lock_outbox().clipboard_copy = Some(url.clone());
                             if !self.live_workspace {
                                 self.monitor_wire.record_wire_frame(
                                     now_ms,
@@ -19014,13 +19065,13 @@ impl BoringShell {
                 }
                 let sid = self.terminal.session_id().to_owned();
                 let _ = self.apply_session_link_state(&sid, SessionLinkState::Reconnecting);
-                self.pending_pty_actions
+                self.lock_outbox().pty_actions
                     .push(PtyShellAction::ReconnectActive { session_id: sid });
                 "click:terminal_reconnect".to_owned()
             }
             crate::external_view::EXTERNAL_VIEWPORT_HIT_ID => {
                 if let Some(pid) = self.active_external_pid() {
-                    self.pending_external_activate_pid = Some(pid);
+                    self.lock_outbox().external_activate_pid = Some(pid);
                 }
                 "click:external_viewport".to_owned()
             }
@@ -19105,9 +19156,12 @@ impl BoringShell {
                 }
                 "click:ctx_agent_input".to_owned()
             }
-            "terminal_viewport" | "terminal_pane" => {
-                self.handle_terminal_viewport_click(target_id, count, pt, (logical_width, logical_height))
-            }
+            "terminal_viewport" | "terminal_pane" => self.handle_terminal_viewport_click(
+                target_id,
+                count,
+                pt,
+                (logical_width, logical_height),
+            ),
             "term_search_bar" => "click:term_search_bar".to_owned(),
             "term_search_prev" => {
                 let _ = self.terminal.surface_mut().search_prev();
@@ -19139,7 +19193,7 @@ impl BoringShell {
                 "click:monitor_close".to_owned()
             }
             "monitor_update_now" => {
-                self.pending_monitor_actions.push(MonitorAction::UpdateNow);
+                self.lock_outbox().monitor_actions.push(MonitorAction::UpdateNow);
                 "click:monitor_update_now".to_owned()
             }
             "monitor_perm_audit"
@@ -19148,7 +19202,7 @@ impl BoringShell {
             | "settings_perm_audit"
             | "settings_perm_audit_banner"
             | "settings_perm_audit_guide" => {
-                self.pending_monitor_actions
+                self.lock_outbox().monitor_actions
                     .push(MonitorAction::AuditPermissions);
                 format!("click:{target_id}")
             }
@@ -19156,12 +19210,12 @@ impl BoringShell {
             | "monitor_perm_refresh_guide"
             | "settings_perm_refresh"
             | "settings_perm_refresh_guide" => {
-                self.pending_monitor_actions
+                self.lock_outbox().monitor_actions
                     .push(MonitorAction::RefreshPermissions);
                 format!("click:{target_id}")
             }
             "monitor_perm_open_url" | "settings_perm_open_url" => {
-                self.pending_monitor_actions
+                self.lock_outbox().monitor_actions
                     .push(MonitorAction::OpenGuideSettingsUrl);
                 format!("click:{target_id}")
             }
@@ -19216,7 +19270,7 @@ impl BoringShell {
                 let undone = undone_entry.is_some();
                 if let Some(entry) = undone_entry {
                     self.sync_shell_from_settings();
-                    self.pending_config_undo_actions
+                    self.lock_outbox().config_undo_actions
                         .push(ConfigUndoAction::UndoLast { key: entry.key });
                 }
                 format!("click:{target_id}->undone:{undone}")
@@ -19409,10 +19463,7 @@ impl BoringShell {
                 return format!("click:{target_id}:x{count}");
             }
             if self.shift_held && self.terminal.selection().is_some() {
-                let _ = self
-                    .terminal
-                    .surface_mut()
-                    .handle_click_count(pt, 1, mods);
+                let _ = self.terminal.surface_mut().handle_click_count(pt, 1, mods);
                 if !was_selecting {
                     self.terminal.surface_mut().handle_pointer_up();
                 }
@@ -19438,7 +19489,7 @@ impl BoringShell {
                         .iter()
                         .find(|d| d.service_id == service_id)
                         .is_some_and(|d| d.online);
-                    self.pending_monitor_actions
+                    self.lock_outbox().monitor_actions
                         .push(MonitorAction::RestartService {
                             service_id: service_id.to_owned(),
                             online,
@@ -19454,7 +19505,7 @@ impl BoringShell {
             if let Some(rest) = other.strip_prefix(prefix) {
                 if let Some((svc, perm)) = rest.split_once(':') {
                     if !svc.is_empty() && !perm.is_empty() {
-                        self.pending_monitor_actions
+                        self.lock_outbox().monitor_actions
                             .push(MonitorAction::RequestPermission {
                                 service_id: svc.to_owned(),
                                 permission: perm.to_owned(),
@@ -19473,7 +19524,7 @@ impl BoringShell {
             if let Some(rest) = other.strip_prefix(prefix) {
                 if let Some((bundle_id, perm)) = rest.split_once(':') {
                     if !bundle_id.is_empty() && !perm.is_empty() {
-                        self.pending_monitor_actions
+                        self.lock_outbox().monitor_actions
                             .push(MonitorAction::OpenPermissionGuide {
                                 bundle_id: bundle_id.to_owned(),
                                 permission: perm.to_owned(),
@@ -19486,7 +19537,10 @@ impl BoringShell {
         }
         for (prefix, tag) in [
             ("monitor_perm_unlock_banner_", "monitor_perm_unlock_banner"),
-            ("settings_perm_unlock_banner_", "settings_perm_unlock_banner"),
+            (
+                "settings_perm_unlock_banner_",
+                "settings_perm_unlock_banner",
+            ),
             ("monitor_perm_unlock_", "monitor_perm_unlock"),
             ("settings_perm_unlock_", "settings_perm_unlock"),
         ] {
@@ -19496,7 +19550,7 @@ impl BoringShell {
                         let folder_label = crate::monitor_wire::tcc_folder_display_name(perm)
                             .unwrap_or("Folder")
                             .to_owned();
-                        self.pending_monitor_actions
+                        self.lock_outbox().monitor_actions
                             .push(MonitorAction::UnlockFolderScope {
                                 bundle_id: bundle_id.to_owned(),
                                 permission: perm.to_owned(),
@@ -19543,7 +19597,7 @@ impl BoringShell {
                 self.left_rail
                     .replace_sessions(folders, sessions, Some(&active));
                 self.apply_session_link_state(sid, SessionLinkState::Reconnecting);
-                self.pending_pty_actions
+                self.lock_outbox().pty_actions
                     .push(PtyShellAction::ReconnectActive {
                         session_id: sid.to_owned(),
                     });
@@ -19624,30 +19678,24 @@ impl BoringShell {
                     .and_then(|i| self.right_panel.tickets.get(i))
                     .map(|t| t.title.clone())
                     .unwrap_or_else(|| slug.to_owned());
-                self.queue_mux_buddy_event(
-                    "mux.ticket_updated",
-                    &ticket_title,
-                    None,
-                    None,
-                    now_ms,
-                );
+                self.queue_mux_buddy_event("mux.ticket_updated", &ticket_title, None, None, now_ms);
                 return format!("click:right_ticket:{slug}");
             }
         }
         if other == "right_speak_dictate_btn" {
-            self.pending_speak_actions
+            self.lock_outbox().speak_actions
                 .push(SpeakShellAction::DictationToggle);
             return "click:speak_dictate_toggle".to_owned();
         }
         if other == "right_speak_meeting_btn" {
             if self.right_panel.speak_meeting_active {
                 self.right_panel.speak_meeting_active = false;
-                self.pending_speak_actions
+                self.lock_outbox().speak_actions
                     .push(SpeakShellAction::MeetingStop);
                 return "click:speak_meeting_stop".to_owned();
             }
             self.right_panel.speak_meeting_active = true;
-            self.pending_speak_actions
+            self.lock_outbox().speak_actions
                 .push(SpeakShellAction::MeetingStart);
             return "click:speak_meeting_start".to_owned();
         }
@@ -19660,7 +19708,7 @@ impl BoringShell {
         }
         if let Some(folder) = other.strip_prefix("folder_delete_") {
             if let Some(outcome) = self.left_rail.delete_folder_safe(folder) {
-                self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
+                self.lock_outbox().pty_actions.push(PtyShellAction::DeleteFolder {
                     folder_id: outcome.deleted_folder_id.clone(),
                 });
                 if !self.live_workspace {
@@ -19720,7 +19768,7 @@ impl BoringShell {
                     return format!("dblclick:session_tile:{sid}->rename");
                 }
                 if let Some(pid) = self.active_external_pid() {
-                    self.pending_external_activate_pid = Some(pid);
+                    self.lock_outbox().external_activate_pid = Some(pid);
                 }
                 return format!("click:session_tile:{sid}");
             }
@@ -19804,7 +19852,7 @@ impl BoringShell {
                     .and_then(|(row, col)| self.link_at(row.parse().ok()?, col.parse().ok()?))
                 {
                     let action = format!("click:term_link:{}", link.text);
-                    self.pending_hyperlink_open = Some(link);
+                    self.lock_outbox().hyperlink_open = Some(link);
                     return action;
                 }
             }
@@ -19814,19 +19862,19 @@ impl BoringShell {
             return self.execute_command_palette_action(action_id, now_ms);
         }
         if other == "right_speak_dictate_btn" {
-            self.pending_speak_actions
+            self.lock_outbox().speak_actions
                 .push(SpeakShellAction::DictationToggle);
             return "click:speak_dictate_toggle".to_owned();
         }
         if other == "right_speak_meeting_btn" {
             if self.right_panel.speak_meeting_active {
                 self.right_panel.speak_meeting_active = false;
-                self.pending_speak_actions
+                self.lock_outbox().speak_actions
                     .push(SpeakShellAction::MeetingStop);
                 return "click:speak_meeting_stop".to_owned();
             }
             self.right_panel.speak_meeting_active = true;
-            self.pending_speak_actions
+            self.lock_outbox().speak_actions
                 .push(SpeakShellAction::MeetingStart);
             return "click:speak_meeting_start".to_owned();
         }
@@ -20274,7 +20322,9 @@ fn apply_shared_editor_cmd_arrow(
 }
 
 fn sanitize_single_line_text(text: &str) -> String {
-    text.chars().filter(|&ch| ch != '\r' && ch != '\n').collect()
+    text.chars()
+        .filter(|&ch| ch != '\r' && ch != '\n')
+        .collect()
 }
 
 fn apply_single_line_editor_arrow(
@@ -20465,7 +20515,7 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
     match joined.as_str() {
         "celebrate" | "party" | "confetti" => return HelperIntent::Animate("celebrate"),
         "coffee_sip" | "coffee" | "sip coffee" | "drink coffee" => {
-            return HelperIntent::Animate("coffee_sip")
+            return HelperIntent::Animate("coffee_sip");
         }
         "pet" | "pet buddy" => return HelperIntent::Care("pet"),
         "feed" | "feed buddy" => return HelperIntent::Care("feed"),
@@ -20473,15 +20523,15 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
         "nap" | "sleep" => return HelperIntent::Care("nap"),
         "wake" | "wake up" => return HelperIntent::Care("wake"),
         "help" | "commands" | "list commands" | "show commands" | "what can you do" => {
-            return HelperIntent::Help
+            return HelperIntent::Help;
         }
         "clear" | "clear log" | "clear chat" | "clear history" | "clear helper" => {
-            return HelperIntent::Clear
+            return HelperIntent::Clear;
         }
         "status" | "show status" | "check status" | "system status" | "daemon status"
         | "health" => return HelperIntent::Status,
         "refresh" | "reload" | "live refresh" | "refresh workspace" | "sync workspace" => {
-            return HelperIntent::Refresh
+            return HelperIntent::Refresh;
         }
         "tickets" | "show tickets" | "open tickets" | "view tickets" | "list tickets"
         | "my tickets" => return HelperIntent::Tickets,
@@ -20647,9 +20697,12 @@ fn parse_launch_component_nl(words: &[&str]) -> Option<HelperIntent> {
 fn is_clear_all_sessions_nl(words: &[&str]) -> bool {
     let mentions_sessions = words.iter().any(|w| matches!(*w, "sessions" | "session"));
     let mentions_all = words.contains(&"all");
-    let has_clear_verb = words
-        .iter()
-        .any(|w| matches!(*w, "clear" | "delete" | "close" | "wipe" | "remove" | "kill"));
+    let has_clear_verb = words.iter().any(|w| {
+        matches!(
+            *w,
+            "clear" | "delete" | "close" | "wipe" | "remove" | "kill"
+        )
+    });
     mentions_sessions && mentions_all && has_clear_verb
 }
 
@@ -20662,54 +20715,54 @@ fn is_organize_sessions_nl(words: &[&str]) -> bool {
     // name/rename/label/title them to the scrollback-capable helper agent instead of the CWD heuristic.
     let requires_scrollback_or_naming = words.iter().any(|word| {
         word.split(['\'', '/', '-', '.', '?', '!']).any(|sub| {
-                matches!(
-                    sub,
-                    "rename"
-                        | "renaming"
-                        | "name"
-                        | "names"
-                        | "named"
-                        | "naming"
-                        | "label"
-                        | "labels"
-                        | "labeled"
-                        | "labelled"
-                        | "relabel"
-                        | "title"
-                        | "titles"
-                        | "titled"
-                        | "retitle"
-                        | "work"
-                        | "working"
-                        | "doing"
-                        | "running"
-                        | "activity"
-                        | "task"
-                        | "tasks"
-                        | "topic"
-                        | "topics"
-                        | "scrollback"
-                        | "output"
-                        | "content"
-                        | "contents"
-                        | "context"
-                        | "history"
-                        | "logs"
-                        | "describe"
-                        | "summary"
-                        | "figure"
-                        | "inspect"
-                        | "check"
-                        | "read"
-                        | "look"
-                        | "understand"
-                        | "infer"
-                        | "summarize"
-                        | "summarise"
-                        | "detect"
-                        | "what"
-                )
-            })
+            matches!(
+                sub,
+                "rename"
+                    | "renaming"
+                    | "name"
+                    | "names"
+                    | "named"
+                    | "naming"
+                    | "label"
+                    | "labels"
+                    | "labeled"
+                    | "labelled"
+                    | "relabel"
+                    | "title"
+                    | "titles"
+                    | "titled"
+                    | "retitle"
+                    | "work"
+                    | "working"
+                    | "doing"
+                    | "running"
+                    | "activity"
+                    | "task"
+                    | "tasks"
+                    | "topic"
+                    | "topics"
+                    | "scrollback"
+                    | "output"
+                    | "content"
+                    | "contents"
+                    | "context"
+                    | "history"
+                    | "logs"
+                    | "describe"
+                    | "summary"
+                    | "figure"
+                    | "inspect"
+                    | "check"
+                    | "read"
+                    | "look"
+                    | "understand"
+                    | "infer"
+                    | "summarize"
+                    | "summarise"
+                    | "detect"
+                    | "what"
+            )
+        })
     });
     if requires_scrollback_or_naming {
         return false;
@@ -20731,13 +20784,12 @@ fn current_env_username() -> Option<String> {
 }
 
 fn strip_darwin_private_prefix(path: &Path) -> &Path {
-    path.strip_prefix("/private")
-        .map_or(path, |_| {
-            path.to_str()
-                .and_then(|s| s.strip_prefix("/private"))
-                .filter(|s| s.starts_with('/'))
-                .map_or(path, Path::new)
-        })
+    path.strip_prefix("/private").map_or(path, |_| {
+        path.to_str()
+            .and_then(|s| s.strip_prefix("/private"))
+            .filter(|s| s.starts_with('/'))
+            .map_or(path, Path::new)
+    })
 }
 
 fn paths_match_home(a: &Path, b: &Path) -> bool {
@@ -20905,10 +20957,7 @@ fn fallback_session_label_for_cwd(
             return None;
         }
         let ws = workspace_name_from_cwd(p);
-        if ws == "shell"
-            || ws == "/"
-            || is_home_username_noise(&ws, home_dir, user_env)
-        {
+        if ws == "shell" || ws == "/" || is_home_username_noise(&ws, home_dir, user_env) {
             None
         } else {
             Some(ws)
@@ -21050,12 +21099,10 @@ fn is_generic_session_title_with_env(
     ];
     GENERIC_PREFIXES.iter().any(|prefix| {
         lower == *prefix
-            || lower
-                .strip_prefix(prefix)
-                .is_some_and(|rest| {
-                    let r = rest.trim_start_matches([' ', '-', '_', '#']);
-                    !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
-                })
+            || lower.strip_prefix(prefix).is_some_and(|rest| {
+                let r = rest.trim_start_matches([' ', '-', '_', '#']);
+                !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
+            })
     })
 }
 
@@ -21165,7 +21212,14 @@ fn fuzzy_biome_alias_match(word: &str) -> Option<&'static str> {
         ),
         (
             "enchanted-forest",
-            &["enchanted", "forest", "woods", "trees", "mushroom", "nature"],
+            &[
+                "enchanted",
+                "forest",
+                "woods",
+                "trees",
+                "mushroom",
+                "nature",
+            ],
         ),
         (
             "fourth-of-july",
@@ -21178,7 +21232,9 @@ fn fuzzy_biome_alias_match(word: &str) -> Option<&'static str> {
         ),
         (
             "space",
-            &["space", "cosmos", "cosmic", "stars", "orbit", "galaxy", "nebula"],
+            &[
+                "space", "cosmos", "cosmic", "stars", "orbit", "galaxy", "nebula",
+            ],
         ),
     ];
 
@@ -21250,11 +21306,7 @@ fn wrap_helper_reply_lines(raw: &str, max_cols: usize, max_lines: usize) -> Vec<
     wrap_helper_lines_bounded(raw, max_cols, Some(max_lines.max(1)))
 }
 
-fn wrap_helper_lines_bounded(
-    raw: &str,
-    max_cols: usize,
-    max_lines: Option<usize>,
-) -> Vec<String> {
+fn wrap_helper_lines_bounded(raw: &str, max_cols: usize, max_lines: Option<usize>) -> Vec<String> {
     let limit = max_cols.max(16);
     let mut out: Vec<String> = Vec::new();
     let mut truncated = false;
@@ -21801,7 +21853,10 @@ mod helper_intent_tests {
             .position(|e| e.id == before_id)
             .unwrap_or(0);
         let _ = shell.apply_pointer_click("habitat_buddy", 1, (80.0, 80.0), &[], (1440, 900), 100);
-        assert_eq!(shell.buddy_picker_target(), Some(&BuddyPickerTarget::Helper));
+        assert_eq!(
+            shell.buddy_picker_target(),
+            Some(&BuddyPickerTarget::Helper)
+        );
         assert_eq!(shell.left_rail.habitat().helper_buddy_id(), before_id);
         assert_eq!(shell.buddy_picker_idx, expected_idx);
     }
@@ -21842,9 +21897,11 @@ mod helper_intent_tests {
             s.link_state = SessionLinkState::Connected;
             s.disconnected = false;
         }
-        shell
-            .left_rail
-            .replace_sessions(shell.left_rail.folders().to_vec(), sessions, Some("mux-dev"));
+        shell.left_rail.replace_sessions(
+            shell.left_rail.folders().to_vec(),
+            sessions,
+            Some("mux-dev"),
+        );
         shell.left_rail.tick_habitat(0, false, false);
         shell.left_rail.set_habitat_biome("ancient-temple");
 
@@ -21931,15 +21988,19 @@ mod helper_intent_tests {
             s.link_state = SessionLinkState::Connected;
             s.disconnected = false;
         }
-        shell
-            .left_rail
-            .replace_sessions(shell.left_rail.folders().to_vec(), sessions, Some("mux-dev"));
-        let _ = shell
-            .settings
-            .set_value("buddy.roaming", json!(false), 100);
+        shell.left_rail.replace_sessions(
+            shell.left_rail.folders().to_vec(),
+            sessions,
+            Some("mux-dev"),
+        );
+        let _ = shell.settings.set_value("buddy.roaming", json!(false), 100);
         assert!(!shell.buddy_roaming());
         let start_x = shell.left_rail.habitat().x;
-        let past_wander = shell.left_rail.habitat().next_wander_ms.saturating_add(5_000);
+        let past_wander = shell
+            .left_rail
+            .habitat()
+            .next_wander_ms
+            .saturating_add(5_000);
         let _ = shell.tick_animations(past_wander);
         assert!((shell.left_rail.habitat().x - start_x).abs() < f64::EPSILON);
         assert!((shell.left_rail.habitat().target_x - start_x).abs() < f64::EPSILON);
@@ -21965,9 +22026,11 @@ mod helper_intent_tests {
             s.link_state = SessionLinkState::Connected;
             s.disconnected = false;
         }
-        shell
-            .left_rail
-            .replace_sessions(shell.left_rail.folders().to_vec(), sessions, Some("mux-dev"));
+        shell.left_rail.replace_sessions(
+            shell.left_rail.folders().to_vec(),
+            sessions,
+            Some("mux-dev"),
+        );
 
         // Trigger both autonomous walking and an overflowing speech bubble.
         shell.left_rail.habitat_mut().target_x = shell.left_rail.habitat().x + 60.0;
@@ -22177,7 +22240,10 @@ mod helper_intent_tests {
 
         // Foreign OSC 7 host is ignored.
         let foreign = format!("\x1b]7;file://prod-box.example{}\x07", dir_b.display());
-        shell.terminal_mut().screen_mut().feed_bytes(foreign.as_bytes());
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(foreign.as_bytes());
         assert!(!shell.sync_terminal_cwds());
         assert_eq!(shell.active_session_cwd(), dir_a.as_path());
         assert!(shell.take_pty_actions().is_empty());
@@ -22262,7 +22328,10 @@ mod helper_intent_tests {
             extra: serde_json::Map::new(),
         };
         shell.inject_batch(&batch, &clock)?;
-        assert_eq!(shell.left_rail().selected_session_ids(), &[s0.clone(), s1.clone()]);
+        assert_eq!(
+            shell.left_rail().selected_session_ids(),
+            &[s0.clone(), s1.clone()]
+        );
 
         // Cmd+Click third session adds s2; Cmd+Click s2 again removes it.
         let toggle_s2 = InjectBatchParams {
@@ -22283,7 +22352,10 @@ mod helper_intent_tests {
             &[s0.clone(), s1.clone(), s2.clone()]
         );
         shell.inject_batch(&toggle_s2, &clock)?;
-        assert_eq!(shell.left_rail().selected_session_ids(), &[s0.clone(), s1.clone()]);
+        assert_eq!(
+            shell.left_rail().selected_session_ids(),
+            &[s0.clone(), s1.clone()]
+        );
 
         // Escape clears multi-selection.
         let esc = InjectBatchParams {
@@ -22329,7 +22401,10 @@ mod helper_intent_tests {
         // Not visible in single-select.
         let (scene_single, _) =
             shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 2_000)?;
-        assert!(!scene_single.quads.iter().any(|q| q.id == "broadcast_overlay"));
+        assert!(!scene_single
+            .quads
+            .iter()
+            .any(|q| q.id == "broadcast_overlay"));
 
         // Cmd+Click s1 -> 2 sessions selected -> broadcast overlay appears.
         shell.inject_batch(
@@ -22349,13 +22424,18 @@ mod helper_intent_tests {
         )?;
         let (scene_multi, rects_multi) =
             shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 2_000)?;
-        assert!(scene_multi.quads.iter().any(|q| q.id == "broadcast_overlay"));
+        assert!(scene_multi
+            .quads
+            .iter()
+            .any(|q| q.id == "broadcast_overlay"));
         assert!(scene_multi
             .texts
             .iter()
             .any(|t| t.id == "broadcast_header" && t.text == "2 sessions selected"));
         assert!(rects_multi.iter().any(|r| r.id == "broadcast_send_btn"));
-        assert!(rects_multi.iter().any(|r| r.id == "broadcast_close_all_btn"));
+        assert!(rects_multi
+            .iter()
+            .any(|r| r.id == "broadcast_close_all_btn"));
         assert!(rects_multi.iter().any(|r| r.id == "broadcast_clear_btn"));
 
         // Type "echo hix", Backspace -> "echo hi", Enter -> broadcasts "echo hi\n" to s0 and s1.
@@ -22402,9 +22482,7 @@ mod helper_intent_tests {
             &InjectBatchParams {
                 surface: Some("mux".into()),
                 events: vec![
-                    InjectEvent::Text {
-                        text: "pwd".into(),
-                    },
+                    InjectEvent::Text { text: "pwd".into() },
                     InjectEvent::PointerClick {
                         x: 0.0,
                         y: 0.0,
@@ -22689,11 +22767,7 @@ mod helper_intent_tests {
         shell.inject_batch(
             &InjectBatchParams {
                 surface: Some("mux".into()),
-                events: vec![
-                    cmd_down(),
-                    InjectEvent::AdvanceMs { ms: 80 },
-                    cmd_down(),
-                ],
+                events: vec![cmd_down(), InjectEvent::AdvanceMs { ms: 80 }, cmd_down()],
                 extra: serde_json::Map::new(),
             },
             &clock,
@@ -22761,7 +22835,10 @@ mod helper_intent_tests {
             .iter()
             .map(|s| s.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["local-1", "local-2", "print:x1c-lab", "print:a1-mini"]);
+        assert_eq!(
+            ids,
+            vec!["local-1", "local-2", "print:x1c-lab", "print:a1-mini"]
+        );
         assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
         assert!(shell.is_active_session_print());
         let post_hydrate_actions = shell.take_pty_actions();
@@ -22860,8 +22937,8 @@ mod helper_intent_tests {
     }
 
     #[test]
-    fn ticket_457_multi_printer_views_helper_context_and_cmd_p_picker(
-    ) -> Result<(), &'static str> {
+    fn ticket_457_multi_printer_views_helper_context_and_cmd_p_picker() -> Result<(), &'static str>
+    {
         let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".to_owned()));
         let clock = crate::clock::ManualClock::new(5_000);
 
@@ -23137,7 +23214,10 @@ mod helper_intent_tests {
         let user = Some("testalice");
 
         // Relative paths, traversal, and bare root "/" must not match as home dirs.
-        assert!(!is_home_dir_path(Path::new("users/testalice"), Some(&fake_home)));
+        assert!(!is_home_dir_path(
+            Path::new("users/testalice"),
+            Some(&fake_home)
+        ));
         assert!(!is_home_dir_path(&fake_home.join(".."), Some(&fake_home)));
         assert!(!is_home_dir_str("/", Some(&fake_home)));
 
@@ -23405,11 +23485,7 @@ mod helper_intent_tests {
 
         // 5. Noisy OSC 2 ("<user>@host: ~") falls through per layer to OSC 133 active_command.
         let (mut pty_tx2, mux_rx2) = std::os::unix::net::UnixStream::pair()?;
-        shell.attach_pty_stream_for_session_with_decoder(
-            &s2,
-            mux_rx2,
-            ReplayFrameDecoder::Live,
-        )?;
+        shell.attach_pty_stream_for_session_with_decoder(&s2, mux_rx2, ReplayFrameDecoder::Live)?;
         let noisy_osc2 = format!(
             "\x1b]2;{}@dev-mac: ~\x07\x1b]133;C;cmdline_url=cargo%20build\x07",
             shell.env_username.as_deref().unwrap_or("testuser")
@@ -23596,7 +23672,11 @@ mod helper_intent_tests {
         assert!(shell.left_rail().is_session_title_pinned(live_id));
 
         // Print session survives both LeftRailState and SessionLedger retention.
-        assert!(shell.left_rail().sessions().iter().any(|s| s.id == print_id));
+        assert!(shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == print_id));
         assert!(shell.session_ledger().is_tracked(print_id));
         assert_eq!(
             shell
@@ -23641,7 +23721,10 @@ mod helper_intent_tests {
         assert!(!shell.clear_session_ctx_pct(&sid));
         let _ = shell.set_session_agent_profile(&sid, "codex");
         assert_eq!(shell.session_ledger().effective_ctx_pct(&sid), Some(61));
-        assert_eq!(shell.left_rail().active_session().and_then(|s| s.ctx_pct), Some(61));
+        assert_eq!(
+            shell.left_rail().active_session().and_then(|s| s.ctx_pct),
+            Some(61)
+        );
         assert_eq!(shell.telemetry().ctx_pct, Some(61));
 
         // Explicit ctx_pct: null: fallback set_session_ctx_pct must never resurrect ctx_pct.
@@ -23659,7 +23742,10 @@ mod helper_intent_tests {
             .is_ok());
         assert!(!shell.set_session_ctx_pct(&sid, 88));
         assert_eq!(shell.session_ledger().effective_ctx_pct(&sid), None);
-        assert_eq!(shell.left_rail().active_session().and_then(|s| s.ctx_pct), None);
+        assert_eq!(
+            shell.left_rail().active_session().and_then(|s| s.ctx_pct),
+            None
+        );
         assert_eq!(shell.telemetry().ctx_pct, None);
         Ok(())
     }

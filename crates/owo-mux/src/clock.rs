@@ -6,9 +6,20 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub use owo_ctl::{Clock, UptimeClock};
+
+/// Live `owod` loops catch frozen test clocks up to wall time so debounce and
+/// retry windows still progress. Deterministic inject/sim paths never call this.
+pub trait LiveClockCatchUp: Clock {
+    fn catch_up_live(&self);
+}
+
+impl LiveClockCatchUp for UptimeClock {
+    fn catch_up_live(&self) {}
+}
 
 /// Lock-free, monotonically non-decreasing manual clock for deterministic headless runs.
 ///
@@ -17,6 +28,7 @@ pub use owo_ctl::{Clock, UptimeClock};
 #[derive(Debug, Clone)]
 pub struct ManualClock {
     now_ms: Arc<AtomicU64>,
+    live_anchor: Arc<Mutex<Option<Instant>>>,
 }
 
 impl ManualClock {
@@ -24,6 +36,7 @@ impl ManualClock {
     pub fn new(initial_ms: u64) -> Self {
         Self {
             now_ms: Arc::new(AtomicU64::new(initial_ms)),
+            live_anchor: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -62,6 +75,26 @@ impl Clock for ManualClock {
 
     fn sleep(&self, duration: Duration) {
         let _ = self.advance(duration);
+    }
+}
+
+impl LiveClockCatchUp for ManualClock {
+    fn catch_up_live(&self) {
+        let Ok(mut anchor) = self.live_anchor.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        match *anchor {
+            None => *anchor = Some(now),
+            Some(prev) => {
+                let delta_ms = u64::try_from(now.saturating_duration_since(prev).as_millis())
+                    .unwrap_or(u64::MAX);
+                if delta_ms > 0 {
+                    let _ = self.advance_ms(delta_ms);
+                    *anchor = Some(prev + Duration::from_millis(delta_ms));
+                }
+            }
+        }
     }
 }
 
@@ -109,6 +142,15 @@ impl Clock for MuxClock {
         match self {
             Self::Uptime(clock) => clock.sleep(duration),
             Self::Manual(clock) => clock.sleep(duration),
+        }
+    }
+}
+
+impl LiveClockCatchUp for MuxClock {
+    fn catch_up_live(&self) {
+        match self {
+            Self::Uptime(clock) => clock.catch_up_live(),
+            Self::Manual(clock) => clock.catch_up_live(),
         }
     }
 }
@@ -177,5 +219,18 @@ mod tests {
         let t0 = uptime.now_ms();
         let t1 = uptime.now_ms();
         assert!(t1 >= t0);
+    }
+
+    #[test]
+    fn manual_clock_live_catch_up_advances_with_wall_time() {
+        let clock = ManualClock::new(4_000);
+        clock.catch_up_live();
+        assert_eq!(clock.now_ms(), 4_000);
+        std::thread::sleep(Duration::from_millis(20));
+        clock.catch_up_live();
+        assert!(
+            clock.now_ms() >= 4_020,
+            "live catch-up must advance a frozen ManualClock with wall time"
+        );
     }
 }

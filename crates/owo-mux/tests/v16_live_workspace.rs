@@ -1180,7 +1180,7 @@ fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active
     );
     assert!(!rt.take_owod_refresh_requested());
     assert_eq!(
-        rt.take_pending_refresh_request(),
+        rt.take_refresh_request(),
         Some(RefreshRequest::LiveRefresh)
     );
 

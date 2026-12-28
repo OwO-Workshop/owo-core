@@ -29,6 +29,7 @@ use owo_hw_broker::{
 };
 use owo_mux::ChromeStyle;
 use owo_mux::audio_queue::MockAudioBackend;
+use owo_mux::clock::LiveClockCatchUp;
 use owo_mux::headless::DEFAULT_BORING_SKIN;
 use owo_mux::render_target::{DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MetalOffscreenTarget};
 use owo_mux::runtime_bridge::{MuxRuntime, run_owod_mux_loop};
@@ -86,12 +87,14 @@ impl Drop for ChildGuard {
 #[derive(Debug)]
 struct SharedManualClock {
     now_ms: AtomicU64,
+    live_anchor: Mutex<Option<Instant>>,
 }
 
 impl SharedManualClock {
     const fn new(start_ms: u64) -> Self {
         Self {
             now_ms: AtomicU64::new(start_ms),
+            live_anchor: Mutex::new(None),
         }
     }
 }
@@ -107,6 +110,26 @@ impl Clock for SharedManualClock {
     }
 }
 
+impl LiveClockCatchUp for SharedManualClock {
+    fn catch_up_live(&self) {
+        let Ok(mut anchor) = self.live_anchor.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        match *anchor {
+            None => *anchor = Some(now),
+            Some(prev) => {
+                let delta_ms = u64::try_from(now.saturating_duration_since(prev).as_millis())
+                    .unwrap_or(u64::MAX);
+                if delta_ms > 0 {
+                    self.now_ms.fetch_add(delta_ms, Ordering::AcqRel);
+                    *anchor = Some(prev + Duration::from_millis(delta_ms));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ArcClockAdapter(Arc<SharedManualClock>);
 
@@ -117,6 +140,12 @@ impl Clock for ArcClockAdapter {
 
     fn sleep(&self, duration: Duration) {
         self.0.sleep(duration);
+    }
+}
+
+impl LiveClockCatchUp for ArcClockAdapter {
+    fn catch_up_live(&self) {
+        self.0.catch_up_live();
     }
 }
 
