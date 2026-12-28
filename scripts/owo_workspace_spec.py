@@ -275,17 +275,38 @@ def check_debt_disjoint(debt: list[str] | None = None, cases: list[str] | None =
         raise SpecError("parity debt overlaps executable CASES: " + ", ".join(overlap))
 
 
+def _git_show_debt(root: Path, rev: str) -> str | None:
+    proc = _run(
+        ["git", "-C", str(root), "show", f"{rev}:spec/control-parity/debt-ed089b7.txt"],
+        cwd=root,
+    )
+    if proc.returncode == 0:
+        return proc.stdout
+    return None
+
+
+def _ensure_origin_main(root: Path) -> None:
+    if _git_show_debt(root, "origin/main") is not None:
+        return
+    if _git_show_debt(root, "main") is not None:
+        return
+    _run(
+        ["git", "-C", str(root), "fetch", "--no-tags", "origin", "main:refs/remotes/origin/main"],
+        cwd=root,
+    )
+
+
 def check_debt_monotonic(repo_root: Path | None = None) -> None:
     root = repo_root or REPO_ROOT
     current = load_debt(root / "spec/control-parity/debt-ed089b7.txt")
-    baseline_text = None
-    for rev in ("origin/main", "HEAD"):
-        proc = _run(["git", "-C", str(root), "show", f"{rev}:spec/control-parity/debt-ed089b7.txt"], cwd=root)
-        if proc.returncode == 0:
-            baseline_text = proc.stdout
-            break
+    _ensure_origin_main(root)
+    baseline_text = _git_show_debt(root, "origin/main")
     if baseline_text is None:
-        return
+        baseline_text = _git_show_debt(root, "main")
+    if baseline_text is None:
+        raise SpecError(
+            "parity debt baseline missing: fetch origin/main before checking monotonic debt"
+        )
     baseline = [line.strip() for line in baseline_text.splitlines() if line.strip()]
     extra = sorted(set(current) - set(baseline))
     if extra:

@@ -226,6 +226,10 @@ class CompanionAudit(unittest.TestCase):
                 ],
                 check=True,
             )
+            subprocess.run(
+                ["git", "-C", str(root), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                check=True,
+            )
             debt.write_text("buddy.status\nprint.get_status\n", encoding="utf-8")
             with self.assertRaises(spec.SpecError):
                 spec.check_debt_monotonic(root)

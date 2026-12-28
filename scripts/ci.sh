@@ -60,6 +60,9 @@ cargo test -p owo-mux --locked --all-features --doc
 echo "==> Tier 5 OwO Control audit and replay evidence"
 python3 -B scripts/test_companion_inventory.py
 python3 -B scripts/check_companions.py --monorepo
+if ! git rev-parse --verify --quiet origin/main >/dev/null; then
+  git fetch --no-tags origin main:refs/remotes/origin/main
+fi
 python3 -B scripts/owo_workspace_spec.py debt
 python3 -B scripts/owo_workspace_spec.py artifact
 python3 -B scripts/owo_workspace_spec.py handoff
