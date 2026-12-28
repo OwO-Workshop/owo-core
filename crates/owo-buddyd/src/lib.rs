@@ -34,8 +34,8 @@ pub mod watcher;
 pub use audio::{AudioController, AudioStatus};
 pub use brain::{
     BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyAskContext, BuddyAskResult, BuddyBrain,
-    BuddyBrainRuntime, BuddyReaction, CodeBrain, LocalLlmBrain, MAX_VOICE_PROMPT_CHARS, OffBrain,
-    WorkspaceAction, parse_and_validate_ask_json, pick_sanitized_quip, resolve_available_biomes,
+    BuddyReaction, MAX_VOICE_PROMPT_CHARS, ObservedReaction, WorkspaceAction,
+    parse_and_validate_ask_json, pick_sanitized_quip, resolve_available_biomes,
     validate_voice_prompt, validate_workspace_action,
 };
 pub use care::{

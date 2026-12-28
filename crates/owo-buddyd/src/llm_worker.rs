@@ -61,6 +61,9 @@ pub const LAZY_UNLOADED_REASON: &str = "lazy standby (loads on demand)";
 /// `fallback_reason` recorded when macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` evicts GGUF weights.
 pub const MEMORY_PRESSURE_UNLOAD_REASON: &str = "memory pressure";
 
+/// `fallback_reason` recorded while a lazy/idle reload is in flight.
+pub const LOADING_MODEL_REASON: &str = "loading local_llm model";
+
 /// macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` severity level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPressureLevel {
@@ -72,7 +75,7 @@ pub enum MemoryPressureLevel {
 /// Bounded command channel capacity between `BuddyService` and the inference worker thread.
 pub const WORKER_QUEUE_CAPACITY: usize = 8;
 
-/// Battery percentage threshold (while discharging) below which `LocalLlm` falls back to `CodeBrain`.
+/// Battery percentage threshold (while discharging) below which `LocalLlm` falls back to the code brain.
 pub const LOW_BATTERY_THRESHOLD_PCT: u8 = 20;
 
 /// Hard single-line character cap for OLED/HUD quips.
@@ -1521,6 +1524,7 @@ enum WorkerCommand {
     Ambient {
         req: AmbientLlmRequest,
         timeout: Duration,
+        generation: u64,
     },
     Ask {
         req: AskLlmRequest,
@@ -1538,7 +1542,7 @@ pub struct LlmWorker {
     cmd_tx: Option<SyncSender<WorkerCommand>>,
     thread: Option<JoinHandle<()>>,
     status: Arc<Mutex<LlmStatusSnapshot>>,
-    ambient_out: Arc<Mutex<Option<AmbientLlmResult>>>,
+    ambient_out: Arc<Mutex<Option<(u64, AmbientLlmResult)>>>,
     event_waker: Arc<Mutex<Option<FdPollerWaker>>>,
     #[cfg(target_os = "macos")]
     _memory_pressure: Option<macos_power_and_pressure::MemoryPressureWatcher>,
@@ -1548,7 +1552,7 @@ pub struct LlmWorker {
     ambient_timeout: Duration,
     ask_timeout: Duration,
     last_ambient_submit_ms: Option<u64>,
-    pending_ambient: Option<AmbientLlmRequest>,
+    pending_ambient: Option<(u64, AmbientLlmRequest)>,
     idle_unload_ms: u64,
     last_activity_ms: Option<u64>,
     enabled: bool,
@@ -1744,6 +1748,7 @@ impl LlmWorker {
                         IDLE_UNLOAD_REASON
                             | LAZY_UNLOADED_REASON
                             | MEMORY_PRESSURE_UNLOAD_REASON
+                            | LOADING_MODEL_REASON
                     )
                 ))
     }
@@ -1805,7 +1810,7 @@ impl LlmWorker {
         self.last_activity_ms = None;
         if let Ok(mut snap) = self.status.lock() {
             if !snap.model_loaded {
-                snap.fallback_reason = Some("loading local_llm model".to_owned());
+                snap.fallback_reason = Some(LOADING_MODEL_REASON.to_owned());
             }
         }
         if let Some(ref tx) = self.cmd_tx {
@@ -1829,7 +1834,7 @@ impl LlmWorker {
         self.last_activity_ms = None;
         if let Ok(mut snap) = self.status.lock() {
             if !snap.model_loaded {
-                snap.fallback_reason = Some("loading local_llm model".to_owned());
+                snap.fallback_reason = Some(LOADING_MODEL_REASON.to_owned());
             }
         }
         let Some(ref tx) = self.cmd_tx else {
@@ -1920,11 +1925,23 @@ impl LlmWorker {
     ///
     /// Returns `true` if dispatched immediately to the worker, `false` if coalesced/skipped.
     pub fn submit_ambient(&mut self, req: AmbientLlmRequest, now_ms: u64) -> bool {
+        self.submit_ambient_for_gen(req, now_ms, 0)
+    }
+
+    /// Submits an ambient request tagged with the originating quip `generation`.
+    pub fn submit_ambient_for_gen(
+        &mut self,
+        req: AmbientLlmRequest,
+        now_ms: u64,
+        generation: u64,
+    ) -> bool {
         if !self.model_loaded() {
             if self.is_available_or_idle() {
-                self.reload_models();
+                if self.status().fallback_reason.as_deref() != Some(LOADING_MODEL_REASON) {
+                    self.reload_models();
+                }
                 self.last_activity_ms = Some(now_ms);
-                self.pending_ambient = Some(req);
+                self.pending_ambient = Some((generation, req));
             }
             return false;
         }
@@ -1934,21 +1951,34 @@ impl LlmWorker {
             .is_some_and(|last| now_ms.saturating_sub(last) < self.ambient_cooldown_ms);
         if within_cooldown {
             // Coalesce bursty events (`pty_out` floods) by keeping only the latest observation.
-            self.pending_ambient = Some(req);
+            self.pending_ambient = Some((generation, req));
             return false;
         }
-        self.dispatch_ambient_now(req, now_ms)
+        self.dispatch_ambient_now(req, now_ms, generation)
+    }
+
+    /// Drops queued ambient work without unloading resident weights.
+    pub fn cancel_pending_ambient(&mut self) {
+        self.pending_ambient = None;
+        if let Ok(mut out) = self.ambient_out.lock() {
+            *out = None;
+        }
     }
 
     /// Flushes any coalesced ambient request whose cooldown elapsed and drains completed output.
     pub fn poll_ambient(&mut self, now_ms: u64) -> Option<AmbientLlmResult> {
+        self.poll_ambient_tagged(now_ms).map(|(_, result)| result)
+    }
+
+    /// Drains a completed ambient result tagged with the originating quip generation.
+    pub fn poll_ambient_tagged(&mut self, now_ms: u64) -> Option<(u64, AmbientLlmResult)> {
         if self.model_loaded() {
             let cooldown_ready = self
                 .last_ambient_submit_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= self.ambient_cooldown_ms);
             if cooldown_ready {
-                if let Some(pending) = self.pending_ambient.take() {
-                    let _ = self.dispatch_ambient_now(pending, now_ms);
+                if let Some((generation, pending)) = self.pending_ambient.take() {
+                    let _ = self.dispatch_ambient_now(pending, now_ms, generation);
                 }
             }
             if self.pending_ambient.is_none() && self.idle_unload_ms > 0 {
@@ -1964,7 +1994,7 @@ impl LlmWorker {
                 }
             }
         } else if self.pending_ambient.is_some()
-            && self.status().fallback_reason.as_deref() != Some("loading local_llm model")
+            && self.status().fallback_reason.as_deref() != Some(LOADING_MODEL_REASON)
         {
             // Clear pending ambient if lazy reload failed or weights were evicted asynchronously
             // so `has_pending_ambient()` never pins the daemon to a 10 Hz poll loop.
@@ -1973,20 +2003,26 @@ impl LlmWorker {
         self.ambient_out.lock().ok().and_then(|mut g| g.take())
     }
 
-    fn dispatch_ambient_now(&mut self, req: AmbientLlmRequest, now_ms: u64) -> bool {
+    fn dispatch_ambient_now(
+        &mut self,
+        req: AmbientLlmRequest,
+        now_ms: u64,
+        generation: u64,
+    ) -> bool {
         let Some(ref tx) = self.cmd_tx else {
             return false;
         };
         match tx.try_send(WorkerCommand::Ambient {
             req: req.clone(),
             timeout: self.ambient_timeout,
+            generation,
         }) {
             Ok(()) => {
                 self.last_ambient_submit_ms = Some(now_ms);
                 true
             }
             Err(TrySendError::Full(_)) => {
-                self.pending_ambient = Some(req);
+                self.pending_ambient = Some((generation, req));
                 false
             }
             Err(TrySendError::Disconnected(_)) => false,
@@ -2047,7 +2083,7 @@ fn worker_loop(
     rx: mpsc::Receiver<WorkerCommand>,
     mut backend: Box<dyn LlmBackend>,
     status: Arc<Mutex<LlmStatusSnapshot>>,
-    ambient_out: Arc<Mutex<Option<AmbientLlmResult>>>,
+    ambient_out: Arc<Mutex<Option<(u64, AmbientLlmResult)>>>,
     event_waker: Arc<Mutex<Option<FdPollerWaker>>>,
 ) {
     while let Ok(cmd) = rx.recv() {
@@ -2095,6 +2131,9 @@ fn worker_loop(
             WorkerCommand::Unload { reason, ack } => {
                 let was_loaded = backend.is_loaded();
                 backend.unload();
+                if let Ok(mut slot) = ambient_out.lock() {
+                    *slot = None;
+                }
                 let preserve_unloaded_reason =
                     !was_loaded && reason == MEMORY_PRESSURE_UNLOAD_REASON;
                 if let Ok(mut snap) = status.lock() {
@@ -2111,7 +2150,11 @@ fn worker_loop(
                     wake_if_attached(&event_waker);
                 }
             }
-            WorkerCommand::Ambient { req, timeout } => {
+            WorkerCommand::Ambient {
+                req,
+                timeout,
+                generation,
+            } => {
                 if !backend.is_loaded() {
                     continue;
                 }
@@ -2128,7 +2171,7 @@ fn worker_loop(
                         }
                         if let Some(quip) = sanitize_quip(&raw) {
                             if let Ok(mut slot) = ambient_out.lock() {
-                                *slot = Some(AmbientLlmResult { quip, latency_ms });
+                                *slot = Some((generation, AmbientLlmResult { quip, latency_ms }));
                             }
                             wake_if_attached(&event_waker);
                         }
@@ -2340,8 +2383,8 @@ mod tests {
             })
         );
 
-        // End-to-end BuddyBrainRuntime::ask check with real weights -> brain_used == "local_llm".
-        let mut rt = crate::brain::BuddyBrainRuntime::new_with_models_dir(
+        // End-to-end BuddyBrain::ask check with real weights -> brain_used == "local_llm".
+        let mut rt = crate::brain::BuddyBrain::new_with_models_dir(
             crate::brain::BrainKind::LocalLlm,
             models_dir,
         );

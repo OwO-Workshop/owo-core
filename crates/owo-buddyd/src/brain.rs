@@ -1,9 +1,10 @@
-//! Pluggable `BuddyBrain` (`code | local_llm | off`) with fail-closed infinite-loop guardrails:
+//! Deep `BuddyBrain` module (`code | local_llm | off`) with fail-closed infinite-loop guardrails:
 //! - Self-log suppression (`service == "buddy"` ignored; `exclude_service: "buddy"` on `log.subscribe`)
 //! - `reaction_depth == 0` (`ErrorCode::CycleDetected` on `> 0`)
-//! - `CodeBrain` exhaustive wildcard `_ => None` (unmatched events never synthesize mutations)
-//! - `CodeBrain` wired to active buddy's `buddy.json` `quips.{idle,work,react,alert}` pools
-//! - `LocalLlmBrain` backed by pure-Rust non-blocking `LlmWorker` (`candle` Metal/CPU GGUF)
+//! - Deterministic `code_react` exhaustive wildcard `_ => None` (unmatched events never synthesize mutations)
+//! - `code_react` wired to active buddy's `buddy.json` `quips.{idle,work,react,alert}` pools
+//! - `LocalLlm` backed by pure-Rust non-blocking `LlmWorker` (`candle` Metal/CPU GGUF)
+//! - Ambient-quip dwell and monotonic rewrite correlation owned entirely by [`BuddyBrain`]
 //! - Interactive `buddy.ask` structured `WorkspaceAction` planner with fail-closed validation
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,8 +23,8 @@ use serde_json::Value;
 
 use crate::error::BuddyError;
 use crate::llm_worker::{
-    AmbientLlmRequest, AmbientLlmResult, AskLlmRequest, InferenceDevice, LlmBackend,
-    LlmStatusSnapshot, LlmWorker, MODELS_SUBDIR, sanitize_quip, sanitize_reply,
+    sanitize_quip, sanitize_reply, AmbientLlmRequest, AmbientLlmResult, AskLlmRequest,
+    InferenceDevice, LlmBackend, LlmStatusSnapshot, LlmWorker, MODELS_SUBDIR,
 };
 
 /// Canonical service identifier for self-log suppression (`CHARTER.md` §6).
@@ -91,11 +92,7 @@ fn find_installed_pixel_biome(available_biomes: &[String]) -> Option<String> {
     available_biomes
         .iter()
         .find(|b| b.eq_ignore_ascii_case("ancient-temple"))
-        .or_else(|| {
-            available_biomes
-                .iter()
-                .find(|b| !is_minimal_biome_slug(b))
-        })
+        .or_else(|| available_biomes.iter().find(|b| !is_minimal_biome_slug(b)))
         .map(|b| b.to_ascii_lowercase())
 }
 
@@ -197,7 +194,7 @@ pub struct BuddyAskResult {
     pub latency_ms: u64,
 }
 
-/// Active buddy + workspace metadata supplied to `CodeBrain::ask` and `LocalLlmBrain::ask`.
+/// Active buddy + workspace metadata supplied to `code_ask` and `BuddyBrain::ask`.
 #[derive(Debug, Clone, Default)]
 pub struct BuddyAskContext {
     pub buddy_id: String,
@@ -208,7 +205,7 @@ pub struct BuddyAskContext {
     pub available_buddies: Vec<String>,
 }
 
-/// Returns `true` for alert-class kinds (the `CodeBrain` arms drawing from `quips.alert`), which
+/// Returns `true` for alert-class kinds (the `code_react` arms drawing from `quips.alert`), which
 /// may replace a quip before its minimum dwell has elapsed.
 #[must_use]
 pub(crate) fn is_alert_event_kind(kind: &str) -> bool {
@@ -216,12 +213,6 @@ pub(crate) fn is_alert_event_kind(kind: &str) -> bool {
         kind,
         "error" | "build_fail" | "needs_attention" | "mux.output_error" | "pty.command_error"
     )
-}
-
-/// Control-plane Buddy brain contract (`code | local_llm | off`).
-pub trait BuddyBrain: Send + Sync {
-    fn kind(&self) -> BrainKind;
-    fn react(&self, event: &BrainEvent) -> Option<BuddyReaction>;
 }
 
 /// Validates optional `voice_prompt` against the `<= 280` char limit.
@@ -235,647 +226,421 @@ pub fn validate_voice_prompt(prompt: &str) -> Result<(), BuddyError> {
     Ok(())
 }
 
-/// Zero-model deterministic rule brain (`0 MB` weights, `< 1 ms`).
+/// Deterministic reaction using the active buddy's `buddy.json` `quips` pools (`idle`, `work`,
+/// `react`, `alert`) with seeded rotation (`<= 40` chars, single-line).
 ///
 /// Enforces Infinite-Loop Guardrail #3 structurally: exhaustive wildcard `_ => None`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CodeBrain;
-
-impl CodeBrain {
-    /// Deterministic reaction using the active buddy's `buddy.json` `quips` pools (`idle`, `work`,
-    /// `react`, `alert`) with seeded rotation (`<= 40` chars, single-line).
-    #[must_use]
-    pub fn react_with_quips(
-        event: &BrainEvent,
-        quips: Option<&BuddyQuips>,
-        seed: u64,
-    ) -> Option<BuddyReaction> {
-        if event.service == BUDDY_SERVICE_ID || event.reaction_depth > 0 {
-            return None;
-        }
-        match event.kind.as_str() {
-            "error" | "build_fail" => {
-                let quip = quips
-                    .and_then(|q| q.alert.as_deref())
-                    .and_then(|pool| pick_sanitized_quip(pool, seed))
-                    .or_else(|| Some("snag detected!".to_owned()));
-                Some(BuddyReaction {
-                    pose: "alarmed".to_owned(),
-                    animation: "alarmed".to_owned(),
-                    marker: Some("?".to_owned()),
-                    quip,
-                    audio_cue: Some("buddy.alert".to_owned()),
-                    xp_delta: 0,
-                    happiness_delta: -2,
-                })
-            }
-            "build_green" => {
-                let quip = quips
-                    .and_then(|q| pick_sanitized_quip(&q.react, seed))
-                    .or_else(|| Some("all checks green!".to_owned()));
-                Some(BuddyReaction {
-                    pose: "reacting".to_owned(),
-                    animation: "waving".to_owned(),
-                    marker: Some("ok!".to_owned()),
-                    quip,
-                    audio_cue: Some("buddy.cheer".to_owned()),
-                    xp_delta: 15,
-                    happiness_delta: 6,
-                })
-            }
-            "macro.fired" => {
-                let quip = quips
-                    .and_then(|q| pick_sanitized_quip(&q.react, seed))
-                    .or_else(|| Some("macro fired!".to_owned()));
-                Some(BuddyReaction {
-                    pose: "reacting".to_owned(),
-                    animation: "waving".to_owned(),
-                    marker: Some("!".to_owned()),
-                    quip,
-                    audio_cue: Some("buddy.blip".to_owned()),
-                    xp_delta: 5,
-                    happiness_delta: 2,
-                })
-            }
-            "needs_attention" => {
-                let quip = quips
-                    .and_then(|q| q.alert.as_deref())
-                    .and_then(|pool| pick_sanitized_quip(pool, seed))
-                    .or_else(|| quips.and_then(|q| pick_sanitized_quip(&q.react, seed)))
-                    .or_else(|| Some("agent needs you!".to_owned()));
-                Some(BuddyReaction {
-                    pose: "watching".to_owned(),
-                    animation: "waving".to_owned(),
-                    marker: Some("!".to_owned()),
-                    quip,
-                    audio_cue: Some("buddy.ping".to_owned()),
-                    xp_delta: 0,
-                    happiness_delta: 0,
-                })
-            }
-            // Raw terminal output is activity, not speech: only `xp_delta` takes effect (a reaction
-            // without a quip never changes pose, marker or bubble).
-            // owo-mux classifies output at the source into `mux.output_ok` / `mux.output_error`,
-            // and owod's `state` journal checkpoints fall through to `_ => None`.
-            "pty_out" => Some(BuddyReaction {
-                pose: "working".to_owned(),
-                animation: "typing".to_owned(),
-                marker: None,
-                quip: None,
-                audio_cue: None,
-                xp_delta: 1,
-                happiness_delta: 0,
-            }),
-            "mux.prompt_submitted" => {
-                let quip = quips
-                    .and_then(|q| pick_sanitized_quip(&q.work, seed))
-                    .or_else(|| Some("on it! let's cook!".to_owned()));
-                Some(BuddyReaction {
-                    pose: "thinking".to_owned(),
-                    animation: "typing".to_owned(),
-                    marker: Some("...".to_owned()),
-                    quip,
-                    audio_cue: None,
-                    xp_delta: 2,
-                    happiness_delta: 1,
-                })
-            }
-            "mux.output_ok" | "pty.command_ok" | "mux.ticket_done" => {
-                let default_quip = if event.kind == "mux.ticket_done" {
-                    "ticket shipped! nice!"
-                } else {
-                    "nice! all green!"
-                };
-                let quip = quips
-                    .and_then(|q| pick_sanitized_quip(&q.react, seed))
-                    .or_else(|| Some(default_quip.to_owned()));
-                Some(BuddyReaction {
-                    pose: "happy".to_owned(),
-                    animation: "celebrate".to_owned(),
-                    marker: Some("ok!".to_owned()),
-                    quip,
-                    audio_cue: Some("buddy.cheer".to_owned()),
-                    xp_delta: 15,
-                    happiness_delta: 6,
-                })
-            }
-            "mux.output_error" | "pty.command_error" => {
-                let quip = quips
-                    .and_then(|q| q.alert.as_deref())
-                    .and_then(|pool| pick_sanitized_quip(pool, seed))
-                    .or_else(|| Some("uh oh, spotted an error!".to_owned()));
-                Some(BuddyReaction {
-                    pose: "alarmed".to_owned(),
-                    animation: "alarmed".to_owned(),
-                    marker: Some("?".to_owned()),
-                    quip,
-                    audio_cue: Some("buddy.alert".to_owned()),
-                    xp_delta: 0,
-                    happiness_delta: -2,
-                })
-            }
-            "mux.biome_changed" => {
-                let biome_quip = (!event.message.trim().is_empty())
-                    .then(|| sanitize_quip(&format!("ooh, {} vibes!", event.message.trim())))
-                    .flatten();
-                let quip = biome_quip
-                    .or_else(|| quips.and_then(|q| pick_sanitized_quip(&q.react, seed)))
-                    .or_else(|| Some("fresh biome vibes!".to_owned()));
-                Some(BuddyReaction {
-                    pose: "happy".to_owned(),
-                    animation: "waving".to_owned(),
-                    marker: Some("!".to_owned()),
-                    quip,
-                    audio_cue: Some("buddy.blip".to_owned()),
-                    xp_delta: 3,
-                    happiness_delta: 3,
-                })
-            }
-            "mux.session_created"
-            | "mux.session_closed"
-            | "mux.action"
-            | "mux.ticket_updated" => {
-                let default_quip = match event.kind.as_str() {
-                    "mux.session_created" => "fresh terminal ready!",
-                    "mux.session_closed" => "wrapping up that tab!",
-                    "mux.ticket_updated" => "ticket updated!",
-                    _ => "nice move!",
-                };
-                let quip = quips
-                    .and_then(|q| pick_sanitized_quip(&q.react, seed))
-                    .or_else(|| Some(default_quip.to_owned()));
-                Some(BuddyReaction {
-                    pose: "reacting".to_owned(),
-                    animation: "waving".to_owned(),
-                    marker: Some("!".to_owned()),
-                    quip,
-                    audio_cue: Some("buddy.blip".to_owned()),
-                    xp_delta: 2,
-                    happiness_delta: 1,
-                })
-            }
-            // Infinite-Loop Guardrail #3: unknown or unrecognized events ALWAYS return `None`.
-            _ => None,
-        }
+#[must_use]
+fn code_react(event: &BrainEvent, quips: Option<&BuddyQuips>, seed: u64) -> Option<BuddyReaction> {
+    if event.service == BUDDY_SERVICE_ID || event.reaction_depth > 0 {
+        return None;
     }
-
-    /// Deterministic interactive `buddy.ask` fallback with fuzzy/synonym biome & intent matching.
-    #[must_use]
-    pub fn ask(
-        prompt: &str,
-        workspace_context: Option<&Value>,
-        ctx: &BuddyAskContext,
-        seed: u64,
-    ) -> BuddyAskResult {
-        let start = Instant::now();
-        let lower = prompt.to_ascii_lowercase();
-        let words: Vec<&str> = lower
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-            .filter(|w| !w.is_empty())
-            .collect();
-        let buddy_name = if ctx.buddy_label.is_empty() {
-            "OwO Bot"
-        } else {
-            ctx.buddy_label.as_str()
-        };
-
-        let react_quip = ctx
-            .quips
-            .as_ref()
-            .and_then(|q| pick_sanitized_quip(&q.react, seed));
-        let idle_quip = ctx
-            .quips
-            .as_ref()
-            .and_then(|q| pick_sanitized_quip(&q.idle, seed));
-
-        // 0a. Launch an installed OwO component (`launch owo-speak`, `start speak`, etc.).
-        if let Some((service_id, display_label)) =
-            match_launch_component_intent(&lower, &words, workspace_context)
-        {
-            let reply = format!("{buddy_name}: Launching {display_label} ({service_id})!");
-            let quip = react_quip
-                .or_else(|| sanitize_quip(&format!("launching {service_id}!")))
-                .unwrap_or_else(|| "launching app!".to_owned());
-            return BuddyAskResult {
-                reply: sanitize_reply(&reply),
-                pose: "excited".to_owned(),
+    match event.kind.as_str() {
+        "error" | "build_fail" => {
+            let quip = quips
+                .and_then(|q| q.alert.as_deref())
+                .and_then(|pool| pick_sanitized_quip(pool, seed))
+                .or_else(|| Some("snag detected!".to_owned()));
+            Some(BuddyReaction {
+                pose: "alarmed".to_owned(),
+                animation: "alarmed".to_owned(),
+                marker: Some("?".to_owned()),
                 quip,
-                action: Some(WorkspaceAction::LaunchComponent { service_id }),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
+                audio_cue: Some("buddy.alert".to_owned()),
+                xp_delta: 0,
+                happiness_delta: -2,
+            })
         }
-
-        // 0b. Create or edit a custom session tile (name, script/command, icon, default).
-        if let Some(action) = match_upsert_tile_intent(prompt, &lower, &words, workspace_context) {
-            let reply = if let WorkspaceAction::UpsertTile {
-                ref name,
-                set_as_default,
-                ..
-            } = action
-            {
-                if set_as_default {
-                    format!("{buddy_name}: Saving tile '{name}' and setting it as default!")
-                } else {
-                    format!("{buddy_name}: Saving tile '{name}'!")
-                }
-            } else {
-                String::new()
-            };
-            let quip = react_quip.unwrap_or_else(|| "tile saved!".to_owned());
-            return BuddyAskResult {
-                reply: sanitize_reply(&reply),
-                pose: "excited".to_owned(),
-                quip,
-                action: Some(action),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
-        }
-
-        // 0c. Set default session tile (`set default tile to <id|shell>`).
-        if let Some(tile_id) = match_set_default_tile_intent(&lower, &words, workspace_context) {
-            let reply = format!("{buddy_name}: Setting default tile to '{tile_id}'!");
-            let quip = react_quip.unwrap_or_else(|| "default tile set!".to_owned());
-            return BuddyAskResult {
-                reply: sanitize_reply(&reply),
+        "build_green" => {
+            let quip = quips
+                .and_then(|q| pick_sanitized_quip(&q.react, seed))
+                .or_else(|| Some("all checks green!".to_owned()));
+            Some(BuddyReaction {
                 pose: "reacting".to_owned(),
+                animation: "waving".to_owned(),
+                marker: Some("ok!".to_owned()),
                 quip,
-                action: Some(WorkspaceAction::SetDefaultTile { tile_id }),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
+                audio_cue: Some("buddy.cheer".to_owned()),
+                xp_delta: 15,
+                happiness_delta: 6,
+            })
         }
-
-        // 1. Buddy selection (`select_buddy`) takes precedence when user explicitly asks to switch buddy.
-        if let Some(buddy_id) = match_select_buddy_intent(&lower, &words, &ctx.available_buddies) {
-            let reply = format!("{buddy_name}: Calling in {buddy_id} to take the helm!");
-            let quip = react_quip
-                .or_else(|| sanitize_quip(&format!("summoning {buddy_id}!")))
-                .unwrap_or_else(|| "switching buddies!".to_owned());
-            return BuddyAskResult {
-                reply,
+        "macro.fired" => {
+            let quip = quips
+                .and_then(|q| pick_sanitized_quip(&q.react, seed))
+                .or_else(|| Some("macro fired!".to_owned()));
+            Some(BuddyReaction {
                 pose: "reacting".to_owned(),
+                animation: "waving".to_owned(),
+                marker: Some("!".to_owned()),
                 quip,
-                action: Some(WorkspaceAction::SelectBuddy { buddy_id }),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
+                audio_cue: Some("buddy.blip".to_owned()),
+                xp_delta: 5,
+                happiness_delta: 2,
+            })
         }
-
-        // 2. Specific biome switches (exact slugs & synonyms) run before generic minimal/pixel style intent.
-        if let Some(biome) = match_biome_intent(&lower, &words, &ctx.available_biomes) {
-            let reply = format!("{buddy_name}: Setting the workspace biome to {biome}!");
-            let quip = react_quip
-                .or_else(|| sanitize_quip(&format!("biome -> {biome}!")))
-                .unwrap_or_else(|| "new biome incoming!".to_owned());
-            return BuddyAskResult {
-                reply,
-                pose: "excited".to_owned(),
+        "needs_attention" => {
+            let quip = quips
+                .and_then(|q| q.alert.as_deref())
+                .and_then(|pool| pick_sanitized_quip(pool, seed))
+                .or_else(|| quips.and_then(|q| pick_sanitized_quip(&q.react, seed)))
+                .or_else(|| Some("agent needs you!".to_owned()));
+            Some(BuddyReaction {
+                pose: "watching".to_owned(),
+                animation: "waving".to_owned(),
+                marker: Some("!".to_owned()),
                 quip,
-                action: Some(WorkspaceAction::SetBiome { biome }),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
+                audio_cue: Some("buddy.ping".to_owned()),
+                xp_delta: 0,
+                happiness_delta: 0,
+            })
         }
-
-        // 3. Minimal/focus vs. playful/pixel style switches.
-        if let Some(style) = match_mode_intent(&lower, &words) {
-            let (biome, reply, default_quip, pose) = if style == "minimal" {
-                let biome = find_installed_minimal_biome(&ctx.available_biomes)
-                    .unwrap_or_else(|| "slate-dark".to_owned());
-                (
-                    biome.clone(),
-                    format!("{buddy_name}: Switching to clean minimal biome {biome}."),
-                    "minimal focus armed!".to_owned(),
-                    "cozy".to_owned(),
-                )
+        // Raw terminal output is activity, not speech: only `xp_delta` takes effect (a reaction
+        // without a quip never changes pose, marker or bubble).
+        // owo-mux classifies output at the source into `mux.output_ok` / `mux.output_error`,
+        // and owod's `state` journal checkpoints fall through to `_ => None`.
+        "pty_out" => Some(BuddyReaction {
+            pose: "working".to_owned(),
+            animation: "typing".to_owned(),
+            marker: None,
+            quip: None,
+            audio_cue: None,
+            xp_delta: 1,
+            happiness_delta: 0,
+        }),
+        "mux.prompt_submitted" => {
+            let quip = quips
+                .and_then(|q| pick_sanitized_quip(&q.work, seed))
+                .or_else(|| Some("on it! let's cook!".to_owned()));
+            Some(BuddyReaction {
+                pose: "thinking".to_owned(),
+                animation: "typing".to_owned(),
+                marker: Some("...".to_owned()),
+                quip,
+                audio_cue: None,
+                xp_delta: 2,
+                happiness_delta: 1,
+            })
+        }
+        "mux.output_ok" | "pty.command_ok" | "mux.ticket_done" => {
+            let default_quip = if event.kind == "mux.ticket_done" {
+                "ticket shipped! nice!"
             } else {
-                let biome = find_installed_pixel_biome(&ctx.available_biomes)
-                    .unwrap_or_else(|| "ancient-temple".to_owned());
-                (
-                    biome.clone(),
-                    format!("{buddy_name}: Switching to playful pixel biome {biome}!"),
-                    "pixel biome activated!".to_owned(),
-                    "excited".to_owned(),
-                )
+                "nice! all green!"
             };
-            let quip = react_quip.unwrap_or(default_quip);
-            return BuddyAskResult {
-                reply,
-                pose,
+            let quip = quips
+                .and_then(|q| pick_sanitized_quip(&q.react, seed))
+                .or_else(|| Some(default_quip.to_owned()));
+            Some(BuddyReaction {
+                pose: "happy".to_owned(),
+                animation: "celebrate".to_owned(),
+                marker: Some("ok!".to_owned()),
                 quip,
-                action: Some(WorkspaceAction::SetBiome { biome }),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
+                audio_cue: Some("buddy.cheer".to_owned()),
+                xp_delta: 15,
+                happiness_delta: 6,
+            })
         }
-
-        // 4. Tamagotchi care actions (`pet` | `feed` | `play` | `nap` | `wake`).
-        if let Some(care) = match_care_intent(&words) {
-            let (reply, pose, default_quip) = match care {
-                "pet" => (format!("{buddy_name}: *purr* Thanks for the pets!"), "happy", "*purr* thanks!"),
-                "feed" => (format!("{buddy_name}: Crunchy snack received! +energy."), "reacting", "snack time!"),
-                "play" => (format!("{buddy_name}: Let's play! Ready for action."), "excited", "playtime!"),
-                "nap" => (format!("{buddy_name}: Curling up for a quick recharge..."), "snoozing", "zzz..."),
-                _ => (format!("{buddy_name}: Wide awake and back on watch!"), "cozy", "wide awake!"),
-            };
-            let quip = if care == "nap" {
-                "zzz...".to_owned()
-            } else {
-                react_quip.unwrap_or_else(|| default_quip.to_owned())
-            };
-            return BuddyAskResult {
-                reply,
-                pose: pose.to_owned(),
+        "mux.output_error" | "pty.command_error" => {
+            let quip = quips
+                .and_then(|q| q.alert.as_deref())
+                .and_then(|pool| pick_sanitized_quip(pool, seed))
+                .or_else(|| Some("uh oh, spotted an error!".to_owned()));
+            Some(BuddyReaction {
+                pose: "alarmed".to_owned(),
+                animation: "alarmed".to_owned(),
+                marker: Some("?".to_owned()),
                 quip,
-                action: Some(WorkspaceAction::Care {
-                    action: care.to_owned(),
-                }),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
+                audio_cue: Some("buddy.alert".to_owned()),
+                xp_delta: 0,
+                happiness_delta: -2,
+            })
         }
-
-        // 5. Workspace UI navigation intents (`open_settings`, `show_tickets`, `show_artifacts`, `new_session`).
-        if let Some((action, reply, default_quip)) = match_workspace_ui_intent(&lower, &words, buddy_name) {
-            let quip = react_quip.unwrap_or_else(|| default_quip.to_owned());
-            return BuddyAskResult {
-                reply,
+        "mux.biome_changed" => {
+            let biome_quip = (!event.message.trim().is_empty())
+                .then(|| sanitize_quip(&format!("ooh, {} vibes!", event.message.trim())))
+                .flatten();
+            let quip = biome_quip
+                .or_else(|| quips.and_then(|q| pick_sanitized_quip(&q.react, seed)))
+                .or_else(|| Some("fresh biome vibes!".to_owned()));
+            Some(BuddyReaction {
+                pose: "happy".to_owned(),
+                animation: "waving".to_owned(),
+                marker: Some("!".to_owned()),
+                quip,
+                audio_cue: Some("buddy.blip".to_owned()),
+                xp_delta: 3,
+                happiness_delta: 3,
+            })
+        }
+        "mux.session_created" | "mux.session_closed" | "mux.action" | "mux.ticket_updated" => {
+            let default_quip = match event.kind.as_str() {
+                "mux.session_created" => "fresh terminal ready!",
+                "mux.session_closed" => "wrapping up that tab!",
+                "mux.ticket_updated" => "ticket updated!",
+                _ => "nice move!",
+            };
+            let quip = quips
+                .and_then(|q| pick_sanitized_quip(&q.react, seed))
+                .or_else(|| Some(default_quip.to_owned()));
+            Some(BuddyReaction {
                 pose: "reacting".to_owned(),
+                animation: "waving".to_owned(),
+                marker: Some("!".to_owned()),
                 quip,
-                action: Some(action),
-                brain_used: "code".to_owned(),
-                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-            };
+                audio_cue: Some("buddy.blip".to_owned()),
+                xp_delta: 2,
+                happiness_delta: 1,
+            })
         }
+        // Infinite-Loop Guardrail #3: unknown or unrecognized events ALWAYS return `None`.
+        _ => None,
+    }
+}
 
-        // 6. General conversational response in buddy's own voice.
-        let quip = idle_quip
-            .or(react_quip)
-            .unwrap_or_else(|| "ready when you are!".to_owned());
-        let reply = format!("{buddy_name}: {quip} Ask me to change biomes, open tickets/settings, or start a new session.");
-        BuddyAskResult {
+/// Deterministic interactive `buddy.ask` fallback with fuzzy/synonym biome & intent matching.
+#[must_use]
+fn code_ask(
+    prompt: &str,
+    workspace_context: Option<&Value>,
+    ctx: &BuddyAskContext,
+    seed: u64,
+) -> BuddyAskResult {
+    let start = Instant::now();
+    let lower = prompt.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let buddy_name = if ctx.buddy_label.is_empty() {
+        "OwO Bot"
+    } else {
+        ctx.buddy_label.as_str()
+    };
+
+    let react_quip = ctx
+        .quips
+        .as_ref()
+        .and_then(|q| pick_sanitized_quip(&q.react, seed));
+    let idle_quip = ctx
+        .quips
+        .as_ref()
+        .and_then(|q| pick_sanitized_quip(&q.idle, seed));
+
+    // 0a. Launch an installed OwO component (`launch owo-speak`, `start speak`, etc.).
+    if let Some((service_id, display_label)) =
+        match_launch_component_intent(&lower, &words, workspace_context)
+    {
+        let reply = format!("{buddy_name}: Launching {display_label} ({service_id})!");
+        let quip = react_quip
+            .or_else(|| sanitize_quip(&format!("launching {service_id}!")))
+            .unwrap_or_else(|| "launching app!".to_owned());
+        return BuddyAskResult {
             reply: sanitize_reply(&reply),
-            pose: "cozy".to_owned(),
+            pose: "excited".to_owned(),
             quip,
-            action: None,
+            action: Some(WorkspaceAction::LaunchComponent { service_id }),
             brain_used: "code".to_owned(),
             latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
-        }
-    }
-}
-
-impl BuddyBrain for CodeBrain {
-    fn kind(&self) -> BrainKind {
-        BrainKind::Code
-    }
-
-    fn react(&self, event: &BrainEvent) -> Option<BuddyReaction> {
-        Self::react_with_quips(event, None, 0)
-    }
-}
-
-/// Optional local-only LLM brain (`< 1.25 GB` weights in `~/.owo/buddy/models/`, zero network).
-///
-/// Backed by a dedicated non-blocking [`LlmWorker`] running `candle` quantized Qwen2.5 GGUF on
-/// Apple Silicon Metal (or CPU fallback). Falls back cleanly to [`CodeBrain`] when no valid model
-/// is present, on corrupt GGUF, on timeout, or on low battery (`< 20%` discharging).
-#[derive(Debug)]
-pub struct LocalLlmBrain {
-    worker: LlmWorker,
-    voice_prompt: Option<String>,
-}
-
-impl Default for LocalLlmBrain {
-    fn default() -> Self {
-        Self {
-            worker: LlmWorker::new(PathBuf::from(MODELS_SUBDIR)),
-            voice_prompt: None,
-        }
-    }
-}
-
-impl LocalLlmBrain {
-    /// Constructs a [`LocalLlmBrain`] targeting a `models_dir` directory (non-blocking worker).
-    pub fn in_models_dir(
-        models_dir: PathBuf,
-        voice_prompt: Option<String>,
-    ) -> Result<Self, BuddyError> {
-        if let Some(ref prompt) = voice_prompt {
-            validate_voice_prompt(prompt)?;
-        }
-        Ok(Self {
-            worker: LlmWorker::new(models_dir),
-            voice_prompt,
-        })
-    }
-
-    /// Constructs a [`LocalLlmBrain`] from an explicit model path or directory (backwards-compatible
-    /// helper; validates fail-closed via the real Candle backend).
-    pub fn new(
-        model_path: Option<PathBuf>,
-        voice_prompt: Option<String>,
-    ) -> Result<Self, BuddyError> {
-        let models_dir = match model_path {
-            Some(ref p) if p.is_dir() => p.clone(),
-            Some(ref p) => p
-                .parent()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(MODELS_SUBDIR)),
-            None => PathBuf::from(MODELS_SUBDIR),
         };
-        Self::in_models_dir(models_dir, voice_prompt)
     }
 
-    /// Constructs a [`LocalLlmBrain`] with an explicit [`LlmWorker`] (for deterministic tests).
-    pub fn with_worker(
-        worker: LlmWorker,
-        voice_prompt: Option<String>,
-    ) -> Result<Self, BuddyError> {
-        if let Some(ref prompt) = voice_prompt {
-            validate_voice_prompt(prompt)?;
-        }
-        Ok(Self {
-            worker,
-            voice_prompt,
-        })
-    }
-
-    /// Constructs a [`LocalLlmBrain`] with a custom [`LlmBackend`] (for deterministic tests).
-    pub fn with_backend(
-        models_dir: PathBuf,
-        voice_prompt: Option<String>,
-        backend: Box<dyn LlmBackend>,
-    ) -> Result<Self, BuddyError> {
-        if let Some(ref prompt) = voice_prompt {
-            validate_voice_prompt(prompt)?;
-        }
-        let worker = LlmWorker::with_backend(
-            models_dir,
-            crate::llm_worker::DEFAULT_MAX_MODEL_BYTES,
-            crate::llm_worker::AMBIENT_COOLDOWN_MS,
-            std::time::Duration::from_millis(crate::llm_worker::DEFAULT_AMBIENT_TIMEOUT_MS),
-            std::time::Duration::from_millis(crate::llm_worker::DEFAULT_ASK_TIMEOUT_MS),
-            backend,
-        );
-        Ok(Self {
-            worker,
-            voice_prompt,
-        })
-    }
-
-    pub fn set_voice_prompt(&mut self, voice_prompt: Option<String>) -> Result<(), BuddyError> {
-        if let Some(ref prompt) = voice_prompt {
-            validate_voice_prompt(prompt)?;
-        }
-        self.voice_prompt = voice_prompt;
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn voice_prompt(&self) -> Option<&str> {
-        self.voice_prompt.as_deref()
-    }
-
-    /// Enables or disables local LLM weight loading (disabling drops weights to `0 MB` RAM).
-    pub fn set_active(&mut self, active: bool) {
-        self.worker.set_enabled(active);
-    }
-
-    /// Triggers a non-blocking model rescan/load if `LocalLlm` is active.
-    pub fn reload_models(&mut self) {
-        self.worker.reload_models();
-    }
-
-    /// Synchronously rescans and loads models (used on explicit reload or tests).
-    pub fn reload_models_sync(&mut self) {
-        self.worker.reload_models_sync();
-    }
-
-    pub fn on_models_dir_changed(&mut self) {
-        self.worker.on_models_dir_changed();
-    }
-
-    /// Synchronously unloads Metal/CPU weights (`0 MB` RAM) with an explicit `fallback_reason`.
-    pub fn unload_sync(&mut self, reason: &str) {
-        self.worker.unload_sync(reason);
-    }
-
-    pub fn record_fallback_reason(&self, reason: String) {
-        self.worker.record_fallback_reason(reason);
-    }
-
-    pub fn set_low_battery_fallback(&mut self, low_battery: bool) {
-        self.worker.set_low_battery_fallback(low_battery);
-    }
-
-    pub fn refresh_battery_status(&mut self) {
-        self.worker.refresh_battery_status();
-    }
-
-    pub fn set_event_waker(&mut self, waker: Option<owo_ctl::FdPollerWaker>) {
-        self.worker.set_event_waker(waker);
-    }
-
-    #[must_use]
-    pub fn has_pending_ambient(&self) -> bool {
-        self.worker.has_pending_ambient()
-    }
-
-    #[must_use]
-    pub fn next_idle_unload_ms(&self, now_ms: u64) -> Option<u64> {
-        self.worker.next_idle_unload_ms(now_ms)
-    }
-
-    #[must_use]
-    pub fn model_loaded(&self) -> bool {
-        self.worker.model_loaded()
-    }
-
-    #[must_use]
-    pub fn is_available_or_idle(&self) -> bool {
-        self.worker.is_available_or_idle()
-    }
-
-    #[must_use]
-    pub fn status(&self) -> LlmStatusSnapshot {
-        self.worker.status()
-    }
-
-    /// Submits a coalesced, non-blocking ambient quip request to the background worker.
-    pub fn submit_ambient(&mut self, req: AmbientLlmRequest, now_ms: u64) -> bool {
-        self.worker.submit_ambient(req, now_ms)
-    }
-
-    /// Polls any completed ambient quip from the background worker without blocking.
-    pub fn poll_ambient(&mut self, now_ms: u64) -> Option<AmbientLlmResult> {
-        self.worker.poll_ambient(now_ms)
-    }
-
-    /// Executes an interactive `buddy.ask` prompt via the background worker and validates JSON
-    /// fail-closed. Returns `Err(reason)` when weights are unavailable, timed out, or unparseable
-    /// so the caller can fall back seamlessly to [`CodeBrain::ask`].
-    pub fn ask(
-        &mut self,
-        prompt: &str,
-        workspace_context: Option<&Value>,
-        ctx: &BuddyAskContext,
-        seed: u64,
-    ) -> Result<BuddyAskResult, String> {
-        let req = AskLlmRequest {
-            prompt: prompt.to_owned(),
-            workspace_context: workspace_context.cloned(),
-            buddy_id: ctx.buddy_id.clone(),
-            buddy_label: ctx.buddy_label.clone(),
-            voice_prompt: self.voice_prompt.clone().or_else(|| ctx.voice_prompt.clone()),
-            available_biomes: ctx.available_biomes.clone(),
-            available_buddies: ctx.available_buddies.clone(),
+    // 0b. Create or edit a custom session tile (name, script/command, icon, default).
+    if let Some(action) = match_upsert_tile_intent(prompt, &lower, &words, workspace_context) {
+        let reply = if let WorkspaceAction::UpsertTile {
+            ref name,
+            set_as_default,
+            ..
+        } = action
+        {
+            if set_as_default {
+                format!("{buddy_name}: Saving tile '{name}' and setting it as default!")
+            } else {
+                format!("{buddy_name}: Saving tile '{name}'!")
+            }
+        } else {
+            String::new()
         };
-        let resp = self.worker.ask(req)?;
-        let fallback_quip = ctx
-            .quips
-            .as_ref()
-            .and_then(|q| pick_sanitized_quip(&q.react, seed))
-            .unwrap_or_else(|| "on it!".to_owned());
-        let (reply, pose, quip, action) = parse_and_validate_ask_json(
-            &resp.raw_text,
-            &ctx.available_biomes,
-            workspace_context,
-            &fallback_quip,
-        )?;
-        Ok(BuddyAskResult {
+        let quip = react_quip.unwrap_or_else(|| "tile saved!".to_owned());
+        return BuddyAskResult {
+            reply: sanitize_reply(&reply),
+            pose: "excited".to_owned(),
+            quip,
+            action: Some(action),
+            brain_used: "code".to_owned(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+        };
+    }
+
+    // 0c. Set default session tile (`set default tile to <id|shell>`).
+    if let Some(tile_id) = match_set_default_tile_intent(&lower, &words, workspace_context) {
+        let reply = format!("{buddy_name}: Setting default tile to '{tile_id}'!");
+        let quip = react_quip.unwrap_or_else(|| "default tile set!".to_owned());
+        return BuddyAskResult {
+            reply: sanitize_reply(&reply),
+            pose: "reacting".to_owned(),
+            quip,
+            action: Some(WorkspaceAction::SetDefaultTile { tile_id }),
+            brain_used: "code".to_owned(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+        };
+    }
+
+    // 1. Buddy selection (`select_buddy`) takes precedence when user explicitly asks to switch buddy.
+    if let Some(buddy_id) = match_select_buddy_intent(&lower, &words, &ctx.available_buddies) {
+        let reply = format!("{buddy_name}: Calling in {buddy_id} to take the helm!");
+        let quip = react_quip
+            .or_else(|| sanitize_quip(&format!("summoning {buddy_id}!")))
+            .unwrap_or_else(|| "switching buddies!".to_owned());
+        return BuddyAskResult {
+            reply,
+            pose: "reacting".to_owned(),
+            quip,
+            action: Some(WorkspaceAction::SelectBuddy { buddy_id }),
+            brain_used: "code".to_owned(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+        };
+    }
+
+    // 2. Specific biome switches (exact slugs & synonyms) run before generic minimal/pixel style intent.
+    if let Some(biome) = match_biome_intent(&lower, &words, &ctx.available_biomes) {
+        let reply = format!("{buddy_name}: Setting the workspace biome to {biome}!");
+        let quip = react_quip
+            .or_else(|| sanitize_quip(&format!("biome -> {biome}!")))
+            .unwrap_or_else(|| "new biome incoming!".to_owned());
+        return BuddyAskResult {
+            reply,
+            pose: "excited".to_owned(),
+            quip,
+            action: Some(WorkspaceAction::SetBiome { biome }),
+            brain_used: "code".to_owned(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+        };
+    }
+
+    // 3. Minimal/focus vs. playful/pixel style switches.
+    if let Some(style) = match_mode_intent(&lower, &words) {
+        let (biome, reply, default_quip, pose) = if style == "minimal" {
+            let biome = find_installed_minimal_biome(&ctx.available_biomes)
+                .unwrap_or_else(|| "slate-dark".to_owned());
+            (
+                biome.clone(),
+                format!("{buddy_name}: Switching to clean minimal biome {biome}."),
+                "minimal focus armed!".to_owned(),
+                "cozy".to_owned(),
+            )
+        } else {
+            let biome = find_installed_pixel_biome(&ctx.available_biomes)
+                .unwrap_or_else(|| "ancient-temple".to_owned());
+            (
+                biome.clone(),
+                format!("{buddy_name}: Switching to playful pixel biome {biome}!"),
+                "pixel biome activated!".to_owned(),
+                "excited".to_owned(),
+            )
+        };
+        let quip = react_quip.unwrap_or(default_quip);
+        return BuddyAskResult {
             reply,
             pose,
             quip,
-            action,
-            brain_used: "local_llm".to_owned(),
-            latency_ms: resp.latency_ms,
-        })
+            action: Some(WorkspaceAction::SetBiome { biome }),
+            brain_used: "code".to_owned(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+        };
+    }
+
+    // 4. Tamagotchi care actions (`pet` | `feed` | `play` | `nap` | `wake`).
+    if let Some(care) = match_care_intent(&words) {
+        let (reply, pose, default_quip) = match care {
+            "pet" => (
+                format!("{buddy_name}: *purr* Thanks for the pets!"),
+                "happy",
+                "*purr* thanks!",
+            ),
+            "feed" => (
+                format!("{buddy_name}: Crunchy snack received! +energy."),
+                "reacting",
+                "snack time!",
+            ),
+            "play" => (
+                format!("{buddy_name}: Let's play! Ready for action."),
+                "excited",
+                "playtime!",
+            ),
+            "nap" => (
+                format!("{buddy_name}: Curling up for a quick recharge..."),
+                "snoozing",
+                "zzz...",
+            ),
+            _ => (
+                format!("{buddy_name}: Wide awake and back on watch!"),
+                "cozy",
+                "wide awake!",
+            ),
+        };
+        let quip = if care == "nap" {
+            "zzz...".to_owned()
+        } else {
+            react_quip.unwrap_or_else(|| default_quip.to_owned())
+        };
+        return BuddyAskResult {
+            reply,
+            pose: pose.to_owned(),
+            quip,
+            action: Some(WorkspaceAction::Care {
+                action: care.to_owned(),
+            }),
+            brain_used: "code".to_owned(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+        };
+    }
+
+    // 5. Workspace UI navigation intents (`open_settings`, `show_tickets`, `show_artifacts`, `new_session`).
+    if let Some((action, reply, default_quip)) =
+        match_workspace_ui_intent(&lower, &words, buddy_name)
+    {
+        let quip = react_quip.unwrap_or_else(|| default_quip.to_owned());
+        return BuddyAskResult {
+            reply,
+            pose: "reacting".to_owned(),
+            quip,
+            action: Some(action),
+            brain_used: "code".to_owned(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
+        };
+    }
+
+    // 6. General conversational response in buddy's own voice.
+    let quip = idle_quip
+        .or(react_quip)
+        .unwrap_or_else(|| "ready when you are!".to_owned());
+    let reply = format!("{buddy_name}: {quip} Ask me to change biomes, open tickets/settings, or start a new session.");
+    BuddyAskResult {
+        reply: sanitize_reply(&reply),
+        pose: "cozy".to_owned(),
+        quip,
+        action: None,
+        brain_used: "code".to_owned(),
+        latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(0),
     }
 }
 
-/// Disabled brain (`0` reactions, `0 MB` weights).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct OffBrain;
-
-impl BuddyBrain for OffBrain {
-    fn kind(&self) -> BrainKind {
-        BrainKind::Off
-    }
-
-    fn react(&self, _event: &BrainEvent) -> Option<BuddyReaction> {
-        None
-    }
+/// Immediate reaction plus whether its quip cleared dwell/alert gating and is eligible for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedReaction {
+    pub reaction: BuddyReaction,
+    pub shown: bool,
 }
 
-/// Runtime wrapper managing active brain switching (`code | local_llm | off`), `buddy.json`
-/// personality quip pools, non-blocking Metal GGUF inference, self-log suppression, and
-/// `reaction_depth == 0` (`ErrorCode::CycleDetected`).
+/// Deep Buddy brain owning mode, `LlmWorker`, persona/quips, loop guardrails, and ambient-quip
+/// dwell/rewrite correlation (`code | local_llm | off`).
 #[derive(Debug)]
-pub struct BuddyBrainRuntime {
+pub struct BuddyBrain {
     kind: BrainKind,
-    local_llm: LocalLlmBrain,
+    worker: LlmWorker,
+    models_dir: PathBuf,
+    voice_prompt: Option<String>,
     active_buddy_id: String,
     active_buddy_label: String,
     active_quips: Option<BuddyQuips>,
@@ -884,15 +649,19 @@ pub struct BuddyBrainRuntime {
     quip_seq_by_kind: BTreeMap<String, u64>,
     suppressed_self_logs: u64,
     rejected_cycles: u64,
+    quip_min_dwell_ms: u64,
+    active_quip_shown_at_ms: Option<u64>,
+    active_quip_gen: u64,
+    pending_llm_quip_gen: Option<u64>,
 }
 
-impl Default for BuddyBrainRuntime {
+impl Default for BuddyBrain {
     fn default() -> Self {
         Self::new(BrainKind::Code)
     }
 }
 
-impl BuddyBrainRuntime {
+impl BuddyBrain {
     #[must_use]
     pub fn new(kind: BrainKind) -> Self {
         Self::new_with_models_dir(kind, PathBuf::from(MODELS_SUBDIR))
@@ -900,16 +669,15 @@ impl BuddyBrainRuntime {
 
     #[must_use]
     pub fn new_with_models_dir(kind: BrainKind, models_dir: PathBuf) -> Self {
-        let mut local_llm = LocalLlmBrain {
-            worker: LlmWorker::new(models_dir),
-            voice_prompt: None,
-        };
+        let mut worker = LlmWorker::new(models_dir.clone());
         if kind == BrainKind::LocalLlm {
-            local_llm.set_active(true);
+            worker.set_enabled(true);
         }
         Self {
             kind,
-            local_llm,
+            worker,
+            models_dir,
+            voice_prompt: None,
             active_buddy_id: "owo_bot".to_owned(),
             active_buddy_label: "OwO Bot".to_owned(),
             active_quips: None,
@@ -917,11 +685,47 @@ impl BuddyBrainRuntime {
             quip_seq_by_kind: BTreeMap::new(),
             suppressed_self_logs: 0,
             rejected_cycles: 0,
+            quip_min_dwell_ms: 8_000,
+            active_quip_shown_at_ms: None,
+            active_quip_gen: 0,
+            pending_llm_quip_gen: None,
         }
     }
 
+    /// Constructs a [`BuddyBrain`] with a custom [`LlmBackend`] (for deterministic tests).
+    pub fn with_backend(
+        kind: BrainKind,
+        models_dir: PathBuf,
+        backend: Box<dyn LlmBackend>,
+    ) -> Result<Self, BuddyError> {
+        let mut brain = Self::new_with_models_dir(kind, models_dir);
+        brain.set_backend(backend);
+        Ok(brain)
+    }
+
+    /// Replaces the inference worker with one driven by `backend`.
+    pub fn set_backend(&mut self, backend: Box<dyn LlmBackend>) {
+        let worker = LlmWorker::with_backend(
+            self.models_dir.clone(),
+            crate::llm_worker::DEFAULT_MAX_MODEL_BYTES,
+            crate::llm_worker::AMBIENT_COOLDOWN_MS,
+            std::time::Duration::from_millis(crate::llm_worker::DEFAULT_AMBIENT_TIMEOUT_MS),
+            std::time::Duration::from_millis(crate::llm_worker::DEFAULT_ASK_TIMEOUT_MS),
+            backend,
+        );
+        self.set_worker(worker);
+    }
+
+    /// Replaces the underlying [`LlmWorker`] (for deterministic timeout/lazy tests).
+    pub fn set_worker(&mut self, mut worker: LlmWorker) {
+        worker.set_enabled(self.kind == BrainKind::LocalLlm);
+        self.worker = worker;
+        self.invalidate_pending_rewrite();
+    }
+
     pub fn unload_with_reason(&mut self, reason: &str) {
-        self.local_llm.unload_sync(reason);
+        self.worker.unload_sync(reason);
+        self.invalidate_pending_rewrite();
     }
 
     #[must_use]
@@ -933,19 +737,21 @@ impl BuddyBrainRuntime {
     /// `0 MB` RAM; switching to `LocalLlm` enables lazy/on-demand model loading.
     pub fn set_kind(&mut self, kind: BrainKind) {
         self.kind = kind;
-        self.local_llm.set_active(kind == BrainKind::LocalLlm);
-    }
-
-    pub fn set_local_llm(&mut self, mut brain: LocalLlmBrain) {
-        brain.set_active(self.kind == BrainKind::LocalLlm);
-        self.local_llm = brain;
+        self.worker.set_enabled(kind == BrainKind::LocalLlm);
+        if kind != BrainKind::LocalLlm {
+            self.invalidate_pending_rewrite();
+        }
     }
 
     pub fn set_voice_prompt(&mut self, prompt: Option<String>) -> Result<(), BuddyError> {
-        self.local_llm.set_voice_prompt(prompt)
+        if let Some(ref p) = prompt {
+            validate_voice_prompt(p)?;
+        }
+        self.voice_prompt = prompt;
+        Ok(())
     }
 
-    /// Updates the active buddy's identity and `buddy.json` `quips` pools for `CodeBrain` & `ask`.
+    /// Updates the active buddy's identity and `buddy.json` `quips` pools for `code_react` & `ask`.
     pub fn set_buddy_persona(
         &mut self,
         buddy_id: String,
@@ -953,7 +759,10 @@ impl BuddyBrainRuntime {
         voice_prompt: Option<String>,
         quips: Option<BuddyQuips>,
     ) -> Result<(), BuddyError> {
-        self.local_llm.set_voice_prompt(voice_prompt)?;
+        self.set_voice_prompt(voice_prompt)?;
+        if self.active_buddy_id != buddy_id {
+            self.invalidate_pending_rewrite();
+        }
         self.active_buddy_id = buddy_id;
         self.active_buddy_label = buddy_label;
         self.active_quips = quips;
@@ -964,46 +773,63 @@ impl BuddyBrainRuntime {
         self.active_quips = quips;
     }
 
+    pub fn set_quip_min_dwell_ms(&mut self, ms: u64) {
+        self.quip_min_dwell_ms = ms;
+    }
+
+    #[must_use]
+    pub const fn quip_min_dwell_ms(&self) -> u64 {
+        self.quip_min_dwell_ms
+    }
+
     pub fn reload_models(&mut self) {
-        self.local_llm.reload_models();
+        self.worker.reload_models();
     }
 
     pub fn reload_models_sync(&mut self) {
-        self.local_llm.reload_models_sync();
+        self.worker.reload_models_sync();
     }
 
     pub fn on_models_dir_changed(&mut self) {
-        self.local_llm.on_models_dir_changed();
+        self.worker.on_models_dir_changed();
     }
 
     pub fn set_low_battery_fallback(&mut self, low_battery: bool) {
-        self.local_llm.set_low_battery_fallback(low_battery);
+        self.worker.set_low_battery_fallback(low_battery);
+        if low_battery {
+            self.pending_llm_quip_gen = None;
+            self.worker.cancel_pending_ambient();
+        }
     }
 
     pub fn refresh_battery_status(&mut self) {
         if self.kind == BrainKind::LocalLlm {
-            self.local_llm.refresh_battery_status();
+            self.worker.refresh_battery_status();
+            if self.worker.status().low_battery {
+                self.pending_llm_quip_gen = None;
+                self.worker.cancel_pending_ambient();
+            }
         }
     }
 
     pub fn set_event_waker(&mut self, waker: Option<owo_ctl::FdPollerWaker>) {
-        self.local_llm.set_event_waker(waker);
+        self.worker.set_event_waker(waker);
     }
 
     #[must_use]
     pub fn model_loaded(&self) -> bool {
-        self.kind == BrainKind::LocalLlm && self.local_llm.model_loaded()
+        self.kind == BrainKind::LocalLlm && self.worker.model_loaded()
     }
 
     #[must_use]
     pub fn has_pending_ambient(&self) -> bool {
-        self.kind == BrainKind::LocalLlm && self.local_llm.has_pending_ambient()
+        self.kind == BrainKind::LocalLlm && self.worker.has_pending_ambient()
     }
 
     #[must_use]
     pub fn next_idle_unload_ms(&self, now_ms: u64) -> Option<u64> {
         if self.kind == BrainKind::LocalLlm {
-            self.local_llm.next_idle_unload_ms(now_ms)
+            self.worker.next_idle_unload_ms(now_ms)
         } else {
             None
         }
@@ -1011,7 +837,7 @@ impl BuddyBrainRuntime {
 
     #[must_use]
     pub fn llm_status(&self) -> LlmStatusSnapshot {
-        let mut snap = self.local_llm.status();
+        let mut snap = self.worker.status();
         if self.kind != BrainKind::LocalLlm {
             snap.model_loaded = false;
             snap.inference_device = InferenceDevice::None;
@@ -1041,8 +867,7 @@ impl BuddyBrainRuntime {
     }
 
     /// Evaluates `event`, returning an immediate non-blocking reaction seeded from `buddy.json`
-    /// `quips` by the event kind's own seed. Callers report a displayed quip through
-    /// [`Self::note_quip_shown`], which also queues any `LocalLlm` enrichment.
+    /// `quips` by the event kind's own seed.
     pub fn evaluate_at(
         &mut self,
         event: &BrainEvent,
@@ -1062,42 +887,105 @@ impl BuddyBrainRuntime {
 
         let seed = self.quip_seq_by_kind.get(&event.kind).copied().unwrap_or(0);
         Ok(match self.kind {
-            BrainKind::Off => OffBrain.react(event),
+            BrainKind::Off => None,
             BrainKind::Code | BrainKind::LocalLlm => {
-                CodeBrain::react_with_quips(event, self.active_quips.as_ref(), seed)
+                code_react(event, self.active_quips.as_ref(), seed)
             }
         })
     }
 
+    /// Evaluates `event`, applies dwell/alert gating, and queues LocalLlm enrichment when shown.
+    pub fn observe_event(
+        &mut self,
+        event: &BrainEvent,
+        now_ms: u64,
+    ) -> Result<Option<ObservedReaction>, BuddyError> {
+        let Some(reaction) = self.evaluate_at(event, now_ms)? else {
+            return Ok(None);
+        };
+        let dwell_elapsed = self
+            .active_quip_shown_at_ms
+            .is_none_or(|shown| now_ms.saturating_sub(shown) >= self.quip_min_dwell_ms);
+        let shown = reaction.quip.is_some() && (dwell_elapsed || is_alert_event_kind(&event.kind));
+        if shown {
+            self.note_quip_shown(event, &reaction, now_ms);
+        }
+        Ok(Some(ObservedReaction { reaction, shown }))
+    }
+
     /// Records that `reaction`'s quip for `event` is now on screen: advances that kind's seed
-    /// (so a burst of one kind repeats a line until it is shown) and queues coalesced background
-    /// LLM enrichment when `LocalLlm` is active and loaded.
+    /// and queues coalesced background LLM enrichment when `LocalLlm` is active.
     pub fn note_quip_shown(&mut self, event: &BrainEvent, reaction: &BuddyReaction, now_ms: u64) {
         let seq = self.quip_seq_by_kind.entry(event.kind.clone()).or_insert(0);
         *seq = seq.wrapping_add(1);
-        if self.kind == BrainKind::LocalLlm && self.local_llm.is_available_or_idle() {
+        self.active_quip_gen = self.active_quip_gen.wrapping_add(1);
+        self.active_quip_shown_at_ms = Some(now_ms);
+        self.pending_llm_quip_gen = None;
+        if self.kind == BrainKind::LocalLlm && self.worker.is_available_or_idle() {
+            let quip_gen = self.active_quip_gen;
             let req = AmbientLlmRequest {
                 service: event.service.clone(),
                 event_kind: event.kind.clone(),
                 message: event.message.clone(),
                 buddy_label: self.active_buddy_label.clone(),
-                voice_prompt: self.local_llm.voice_prompt().map(str::to_owned),
+                voice_prompt: self.voice_prompt.clone(),
                 base_pose: reaction.pose.clone(),
             };
-            let _ = self.local_llm.submit_ambient(req, now_ms);
+            let _ = self.worker.submit_ambient_for_gen(req, now_ms, quip_gen);
+            self.pending_llm_quip_gen = Some(quip_gen);
+        } else {
+            self.worker.cancel_pending_ambient();
         }
     }
 
-    /// Polls for any asynchronously completed ambient quip from the `LocalLlm` worker.
-    pub fn poll_ambient_quip(&mut self, now_ms: u64) -> Option<AmbientLlmResult> {
+    /// Records an external quip (`care` / `ask`) so a stale ambient rewrite cannot overwrite it.
+    pub fn note_external_quip(&mut self, now_ms: u64) {
+        self.active_quip_gen = self.active_quip_gen.wrapping_add(1);
+        self.active_quip_shown_at_ms = Some(now_ms);
+        self.pending_llm_quip_gen = None;
+        self.worker.cancel_pending_ambient();
+    }
+
+    /// Clears the active bubble (`animate` / transient pose expiry) and drops pending rewrites.
+    pub fn clear_active_quip(&mut self) {
+        self.active_quip_gen = self.active_quip_gen.wrapping_add(1);
+        self.active_quip_shown_at_ms = None;
+        self.pending_llm_quip_gen = None;
+        self.worker.cancel_pending_ambient();
+    }
+
+    fn invalidate_pending_rewrite(&mut self) {
+        self.active_quip_gen = self.active_quip_gen.wrapping_add(1);
+        self.pending_llm_quip_gen = None;
+        self.worker.cancel_pending_ambient();
+    }
+
+    /// Polls for an ambient rewrite that still matches the active quip generation.
+    pub fn poll_ambient_rewrite(
+        &mut self,
+        now_ms: u64,
+        sleeping: bool,
+    ) -> Option<AmbientLlmResult> {
         if self.kind != BrainKind::LocalLlm {
             return None;
         }
-        self.local_llm.poll_ambient(now_ms)
+        let tagged = self.worker.poll_ambient_tagged(now_ms);
+        if sleeping || self.worker.status().low_battery {
+            return None;
+        }
+        let (result_gen, result) = tagged?;
+        if self.pending_llm_quip_gen == Some(self.active_quip_gen)
+            && result_gen == self.active_quip_gen
+        {
+            self.pending_llm_quip_gen = None;
+            Some(result)
+        } else {
+            None
+        }
     }
 
     /// Handles an interactive `buddy.ask` prompt via `LocalLlm` when loaded, seamlessly falling
-    /// back to deterministic `CodeBrain::ask` when weights are absent, degraded, or timed out.
+    /// back to deterministic `code_ask` when weights are absent, degraded, or timed out.
     pub fn ask(
         &mut self,
         prompt: &str,
@@ -1111,24 +999,60 @@ impl BuddyBrainRuntime {
         let ctx = BuddyAskContext {
             buddy_id: self.active_buddy_id.clone(),
             buddy_label: self.active_buddy_label.clone(),
-            voice_prompt: self.local_llm.voice_prompt().map(str::to_owned),
+            voice_prompt: self.voice_prompt.clone(),
             quips: self.active_quips.clone(),
-            available_biomes: resolve_available_biomes(
-                available_biomes.iter().map(String::as_str),
-            ),
+            available_biomes: resolve_available_biomes(available_biomes.iter().map(String::as_str)),
             available_buddies: available_buddies.to_vec(),
         };
 
-        if self.kind == BrainKind::LocalLlm && self.local_llm.is_available_or_idle() {
-            match self.local_llm.ask(prompt, workspace_context, &ctx, seed) {
+        if self.kind == BrainKind::LocalLlm && self.worker.is_available_or_idle() {
+            match self.ask_local_llm(prompt, workspace_context, &ctx, seed) {
                 Ok(llm_res) => return llm_res,
                 Err(reason) => {
                     eprintln!("owo-buddyd llm fallback: {reason}");
-                    self.local_llm.record_fallback_reason(reason);
+                    self.worker.record_fallback_reason(reason);
                 }
             }
         }
-        CodeBrain::ask(prompt, workspace_context, &ctx, seed)
+        code_ask(prompt, workspace_context, &ctx, seed)
+    }
+
+    fn ask_local_llm(
+        &mut self,
+        prompt: &str,
+        workspace_context: Option<&Value>,
+        ctx: &BuddyAskContext,
+        seed: u64,
+    ) -> Result<BuddyAskResult, String> {
+        let req = AskLlmRequest {
+            prompt: prompt.to_owned(),
+            workspace_context: workspace_context.cloned(),
+            buddy_id: ctx.buddy_id.clone(),
+            buddy_label: ctx.buddy_label.clone(),
+            voice_prompt: self.voice_prompt.clone(),
+            available_biomes: ctx.available_biomes.clone(),
+            available_buddies: ctx.available_buddies.clone(),
+        };
+        let resp = self.worker.ask(req)?;
+        let fallback_quip = ctx
+            .quips
+            .as_ref()
+            .and_then(|q| pick_sanitized_quip(&q.react, seed))
+            .unwrap_or_else(|| "on it!".to_owned());
+        let (reply, pose, quip, action) = parse_and_validate_ask_json(
+            &resp.raw_text,
+            &ctx.available_biomes,
+            workspace_context,
+            &fallback_quip,
+        )?;
+        Ok(BuddyAskResult {
+            reply,
+            pose,
+            quip,
+            action,
+            brain_used: "local_llm".to_owned(),
+            latency_ms: resp.latency_ms,
+        })
     }
 }
 
@@ -1511,9 +1435,12 @@ fn match_launch_component_intent(
     words: &[&str],
     workspace_context: Option<&Value>,
 ) -> Option<(String, String)> {
-    let has_strong_launch_verb = words
-        .iter()
-        .any(|w| matches!(*w, "launch" | "start" | "run" | "boot" | "spin" | "activate"));
+    let has_strong_launch_verb = words.iter().any(|w| {
+        matches!(
+            *w,
+            "launch" | "start" | "run" | "boot" | "spin" | "activate"
+        )
+    });
     let has_open_verb = words.contains(&"open");
     if !has_strong_launch_verb && !has_open_verb {
         return None;
@@ -1522,8 +1449,15 @@ fn match_launch_component_intent(
     if words.iter().any(|w| {
         matches!(
             *w,
-            "tile" | "tiles" | "preset" | "presets" | "session" | "terminal" | "settings"
-                | "tickets" | "artifacts"
+            "tile"
+                | "tiles"
+                | "preset"
+                | "presets"
+                | "session"
+                | "terminal"
+                | "settings"
+                | "tickets"
+                | "artifacts"
         )
     }) {
         return None;
@@ -1539,7 +1473,8 @@ fn match_launch_component_intent(
                 || words_contain_phrase(words, &owo_spaced)
                 || (dname_words.len() >= 2 && words_contain_phrase(words, &comp.display_name));
             let short_match = words.contains(&sid.as_str())
-                || (!comp.display_name.is_empty() && words_contain_phrase(words, &comp.display_name));
+                || (!comp.display_name.is_empty()
+                    && words_contain_phrase(words, &comp.display_name));
             if explicit_brand_match || (has_strong_launch_verb && short_match) {
                 return Some((comp.service_id.clone(), comp.display_name.clone()));
             }
@@ -1793,7 +1728,9 @@ fn match_upsert_tile_intent(
             if j < tokens.len()
                 && !tokens[j].quoted
                 && matches!(
-                    strip_trailing_punct(&tokens[j]).to_ascii_lowercase().as_str(),
+                    strip_trailing_punct(&tokens[j])
+                        .to_ascii_lowercase()
+                        .as_str(),
                     "named" | "called"
                 )
             {
@@ -1829,7 +1766,10 @@ fn match_upsert_tile_intent(
         }
 
         if !tok.quoted
-            && matches!(tok_lower.as_str(), "script" | "command" | "cmd" | "running" | "run")
+            && matches!(
+                tok_lower.as_str(),
+                "script" | "command" | "cmd" | "running" | "run"
+            )
         {
             let mut j = i + 1;
             let mut parts = Vec::new();
@@ -1905,9 +1845,8 @@ fn match_upsert_tile_intent(
                 _ => (None, 1),
             };
             if let Some(icon_raw) = val.filter(|s| !s.is_empty()) {
-                icon = Some(
-                    normalize_icon_synonym(icon_raw).unwrap_or_else(|| icon_raw.to_owned()),
-                );
+                icon =
+                    Some(normalize_icon_synonym(icon_raw).unwrap_or_else(|| icon_raw.to_owned()));
                 i += advance;
                 continue;
             }
@@ -1925,9 +1864,9 @@ fn match_upsert_tile_intent(
 
     let raw_name = name?;
     let matched_existing = extract_context_tiles(workspace_context).and_then(|tiles| {
-        tiles
-            .into_iter()
-            .find(|t| t.id.eq_ignore_ascii_case(&raw_name) || t.name.eq_ignore_ascii_case(&raw_name))
+        tiles.into_iter().find(|t| {
+            t.id.eq_ignore_ascii_case(&raw_name) || t.name.eq_ignore_ascii_case(&raw_name)
+        })
     });
     let (id, final_name) = match matched_existing {
         Some(existing) => {
@@ -1957,17 +1896,17 @@ fn match_set_default_tile_intent(
     words: &[&str],
     workspace_context: Option<&Value>,
 ) -> Option<String> {
-    let mentions_tile = words
-        .iter()
-        .any(|w| matches!(*w, "tile" | "preset"));
+    let mentions_tile = words.iter().any(|w| matches!(*w, "tile" | "preset"));
     let mentions_default = words.contains(&"default");
     if !mentions_tile || !mentions_default {
         return None;
     }
-    if words
-        .iter()
-        .any(|w| matches!(*w, "create" | "add" | "new" | "edit" | "update" | "script" | "command" | "icon"))
-    {
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "create" | "add" | "new" | "edit" | "update" | "script" | "command" | "icon"
+        )
+    }) {
         return None;
     }
     if words.contains(&"shell") {
@@ -2084,7 +2023,15 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
         ),
         (
             "space",
-            &["space", "cosmic", "stars", "galaxy", "nebula", "orbit", "astronaut"],
+            &[
+                "space",
+                "cosmic",
+                "stars",
+                "galaxy",
+                "nebula",
+                "orbit",
+                "astronaut",
+            ],
         ),
         (
             "ancient-temple",
@@ -2092,17 +2039,38 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
         ),
         (
             "christmas",
-            &["christmas", "xmas", "holiday", "winter", "snow", "festive", "santa"],
+            &[
+                "christmas",
+                "xmas",
+                "holiday",
+                "winter",
+                "snow",
+                "festive",
+                "santa",
+            ],
         ),
-        ("cozy-studio", &["cozy", "warm", "cabin", "lofi", "lo-fi", "amber"]),
+        (
+            "cozy-studio",
+            &["cozy", "warm", "cabin", "lofi", "lo-fi", "amber"],
+        ),
         ("clean-studio", &["clean-studio", "studio"]),
         (
             "deep-ocean",
-            &["ocean", "sea", "underwater", "aquarium", "reef", "aqua", "deep"],
+            &[
+                "ocean",
+                "sea",
+                "underwater",
+                "aquarium",
+                "reef",
+                "aqua",
+                "deep",
+            ],
         ),
         (
             "sakura-shrine",
-            &["sakura", "cherry", "blossom", "shrine", "pink", "zen", "japan"],
+            &[
+                "sakura", "cherry", "blossom", "shrine", "pink", "zen", "japan",
+            ],
         ),
         (
             "cyber-arcade",
@@ -2181,7 +2149,10 @@ fn match_select_buddy_intent(
 }
 
 fn match_care_intent(words: &[&str]) -> Option<&'static str> {
-    if words.iter().any(|w| matches!(*w, "pet" | "pat" | "boop" | "scratch")) {
+    if words
+        .iter()
+        .any(|w| matches!(*w, "pet" | "pat" | "boop" | "scratch"))
+    {
         return Some("pet");
     }
     if words
@@ -2196,7 +2167,10 @@ fn match_care_intent(words: &[&str]) -> Option<&'static str> {
     {
         return Some("nap");
     }
-    if words.iter().any(|w| matches!(*w, "wake" | "awake" | "morning")) {
+    if words
+        .iter()
+        .any(|w| matches!(*w, "wake" | "awake" | "morning"))
+    {
         return Some("wake");
     }
     if words
@@ -2336,17 +2310,17 @@ mod tests {
             available_buddies: vec!["pincer".to_owned()],
             ..BuddyAskContext::default()
         };
-        let reply = CodeBrain::ask("make it spooky halloween", None, &ctx_empty, 1);
+        let reply = code_ask("make it spooky halloween", None, &ctx_empty, 1);
         assert_eq!(
             reply.action, None,
-            "CodeBrain::ask must not emit SetBiome when no biome packs are installed"
+            "code_ask must not emit SetBiome when no biome packs are installed"
         );
 
         let ctx_installed = BuddyAskContext {
             available_biomes: vec!["halloween".to_owned()],
             ..ctx_empty
         };
-        let installed_reply = CodeBrain::ask("make it spooky halloween", None, &ctx_installed, 1);
+        let installed_reply = code_ask("make it spooky halloween", None, &ctx_installed, 1);
         assert_eq!(
             installed_reply.action,
             Some(WorkspaceAction::SetBiome {
@@ -2370,30 +2344,131 @@ mod tests {
             ..BuddyAskContext::default()
         };
         assert_eq!(
-            CodeBrain::ask("are all systems nominal?", None, &ctx, 1).action,
+            code_ask("are all systems nominal?", None, &ctx, 1).action,
             None,
             "ordinary word 'nominal' must not fuzzy-match minimal mode"
         );
         assert_eq!(
-            CodeBrain::ask("fun spooky theme", None, &ctx, 1).action,
+            code_ask("fun spooky theme", None, &ctx, 1).action,
             Some(WorkspaceAction::SetBiome {
                 biome: "halloween".to_owned()
             }),
             "specific biome synonym 'spooky' must win over generic 'fun' style"
         );
         assert_eq!(
-            CodeBrain::ask("clean theme", None, &ctx, 1).action,
+            code_ask("clean theme", None, &ctx, 1).action,
             Some(WorkspaceAction::SetBiome {
                 biome: "slate-dark".to_owned()
             }),
             "'clean theme' must pick default minimal biome slate-dark"
         );
         assert_eq!(
-            CodeBrain::ask("switch to nord-clean", None, &ctx, 1).action,
+            code_ask("switch to nord-clean", None, &ctx, 1).action,
             Some(WorkspaceAction::SetBiome {
                 biome: "nord-clean".to_owned()
             }),
             "explicit slug 'nord-clean' must resolve to nord-clean"
         );
+    }
+
+    #[test]
+    fn parse_and_validate_ask_json_rejects_adversarial_payloads() {
+        let biomes = vec!["halloween".to_owned(), "slate-dark".to_owned()];
+        let nested = r#"noise {"reply":"ok","pose":"happy","quip":"hi","action":{"type":"set_biome","biome":"halloween"},"extra":{"nested":{"brace":"}"}}} trailing"#;
+        let parsed = parse_and_validate_ask_json(nested, &biomes, None, "fallback");
+        assert!(parsed.is_ok(), "nested braces inside strings must parse");
+
+        let escaped = r#"{"reply":"say \"hello\"","pose":"cozy","quip":"ok","action":null}"#;
+        let escaped_parsed = parse_and_validate_ask_json(escaped, &biomes, None, "fallback");
+        assert!(escaped_parsed.is_ok(), "escaped quotes must parse");
+
+        let oversized = format!(
+            "{{\"reply\":\"{}\",\"pose\":\"cozy\",\"quip\":\"ok\",\"action\":null}}",
+            "x".repeat(400)
+        );
+        let oversized_parsed = parse_and_validate_ask_json(&oversized, &biomes, None, "fallback");
+        assert!(oversized_parsed.is_ok());
+        if let Ok((reply, _, _, _)) = oversized_parsed {
+            assert!(reply.chars().count() <= crate::llm_worker::MAX_REPLY_CHARS);
+        }
+
+        let control =
+            "{\"reply\":\"bad\\u0007reply\",\"pose\":\"cozy\",\"quip\":\"ok\",\"action\":null}";
+        let control_parsed = parse_and_validate_ask_json(control, &biomes, None, "fallback");
+        if let Ok((reply, _, quip, _)) = control_parsed {
+            assert!(!reply.chars().any(char::is_control));
+            assert!(!quip.chars().any(char::is_control));
+        }
+
+        let uninstalled = r#"{"reply":"nope","pose":"cozy","quip":"ok","action":{"type":"set_biome","biome":"not-installed"}}"#;
+        let uninstalled_parsed =
+            parse_and_validate_ask_json(uninstalled, &biomes, None, "fallback");
+        assert!(uninstalled_parsed.is_ok());
+        if let Ok(parsed) = uninstalled_parsed {
+            assert_eq!(parsed.3, None);
+        }
+
+        assert!(extract_first_json_object("no braces here").is_none());
+        assert!(parse_and_validate_ask_json("[]", &biomes, None, "fallback").is_err());
+        assert!(
+            parse_and_validate_ask_json(r#"{"pose":"cozy"}"#, &biomes, None, "fallback").is_err()
+        );
+    }
+
+    #[test]
+    fn seeded_interleaved_buddy_brain_state_transitions_preserve_all_invariants() {
+        let mut brain = BuddyBrain::new(BrainKind::LocalLlm);
+        brain.set_quip_min_dwell_ms(4_000);
+        let mut seed = 0xC0FFEE_u64;
+        let kinds = [
+            "build_green",
+            "error",
+            "mux.output_error",
+            "unknown.custom.event",
+        ];
+        for step in 0..64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let now_ms = 10_000 + step * 250;
+            match seed % 6 {
+                0 => {
+                    let kind = kinds[(seed as usize) % kinds.len()];
+                    let observed = brain.observe_event(&BrainEvent::new("owod", kind), now_ms);
+                    assert!(observed.is_ok());
+                    if kind == "unknown.custom.event" {
+                        assert!(observed.ok().flatten().is_none());
+                    }
+                }
+                1 => brain.note_external_quip(now_ms),
+                2 => brain.clear_active_quip(),
+                3 => {
+                    let _ = brain.poll_ambient_rewrite(now_ms, seed & 1 == 0);
+                }
+                4 => {
+                    let next = if seed & 1 == 0 {
+                        BrainKind::Code
+                    } else {
+                        BrainKind::LocalLlm
+                    };
+                    brain.set_kind(next);
+                    if next != BrainKind::LocalLlm {
+                        assert!(!brain.model_loaded());
+                    }
+                }
+                _ => {
+                    let cycle = brain.observe_event(
+                        &BrainEvent::new("owod", "build_green").with_reaction_depth(1),
+                        now_ms,
+                    );
+                    assert!(cycle.is_err());
+                }
+            }
+            if brain.kind() != BrainKind::LocalLlm {
+                assert!(!brain.has_pending_ambient());
+            }
+        }
+        let self_log = brain.observe_event(&BrainEvent::new("buddy", "build_green"), 30_000);
+        assert!(self_log.is_ok());
+        assert!(self_log.ok().flatten().is_none());
+        assert!(brain.suppressed_self_logs() >= 1);
     }
 }
