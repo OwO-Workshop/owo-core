@@ -341,6 +341,8 @@ public final class OwodProductLink: @unchecked Sendable {
     public let coordinator: SpeakInteractionCoordinator
     public let skinRegistry: SpeakSkinRegistry
     public let dispatcher: SpeakServiceDispatcher
+    /// Backoff used by `run(modeLabel:)`. Tests raise `initialMs` so a directory-watcher wake is distinguishable from timeout.
+    public var reconnectBackoff = BackoffConfig()
 
     public var hello: HelloResult? { lock.withLock { helloResult } }
     public var registration: RegisterResult? { lock.withLock { registerResult } }
@@ -530,7 +532,7 @@ public final class OwodProductLink: @unchecked Sendable {
 
     public func run(modeLabel: String) {
         let seed = UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
-        var reconnect = ReconnectMachine(seed: seed)
+        var reconnect = ReconnectMachine(config: reconnectBackoff, seed: seed)
         let dirWatcher = SocketDirectoryWatcher(
             socketPath: resolvedSocketPath,
             queueLabel: "dev.owo-workshop.owo-speak.dir-watcher"

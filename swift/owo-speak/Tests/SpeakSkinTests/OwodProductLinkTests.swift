@@ -165,15 +165,17 @@ final class OwodProductLinkTests: XCTestCase {
         )
         defer { link.close() }
 
-        let started = expectation(description: "run entered idle")
         let finished = expectation(description: "run exited")
         DispatchQueue.global().async {
-            started.fulfill()
             link.run(modeLabel: "headless")
             finished.fulfill()
         }
-        wait(for: [started], timeout: 2.0)
-        Thread.sleep(forTimeInterval: 0.15)
+        let idleDeadline = Date().addingTimeInterval(2.0)
+        while link.inboundSession == nil && Date() < idleDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertNotNil(link.inboundSession)
+        Thread.sleep(forTimeInterval: 0.05)
         let t0 = Date()
         link.signalStop()
         wait(for: [finished], timeout: 1.0)
@@ -252,10 +254,312 @@ final class OwodProductLinkTests: XCTestCase {
         link.signalStop()
     }
 
+    func testRunReconnectsAfterOutboundPoison() throws {
+        let tmp = try makeTempDir("owo-poison-run")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let firstHello = expectation(description: "first product session")
+        let secondHello = expectation(description: "reconnected product session")
+        let poisonArmed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do {
+                let first = try server.acceptVerified(timeoutMs: 5_000)
+                defer { first.close() }
+                try Self.completeSpeakHandshake(on: first)
+                firstHello.fulfill()
+                poisonArmed.wait()
+                let env = try Self.readEnvelope(from: first)
+                if case .req = env {
+                    try Self.writeEnvelope(.resOk(id: 99, result: [:]), to: first)
+                }
+                let second = try server.acceptVerified(timeoutMs: 8_000)
+                defer { second.close() }
+                try Self.completeSpeakHandshake(on: second)
+                secondHello.fulfill()
+                while true {
+                    let next = try Self.readEnvelope(from: second)
+                    switch next {
+                    case .req(let id, _, _):
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: second)
+                    case .ping(let ts):
+                        try Self.writeEnvelope(.pong(tsMs: ts), to: second)
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                // Stop closes the socket.
+            }
+        }
+
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmp.appendingPathComponent("vault"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmp.path]
+        )
+        defer { link.close() }
+        link.reconnectBackoff = BackoffConfig(initialMs: 20, maxMs: 40, jitterPct: 0)
+
+        let finished = expectation(description: "run exited")
+        DispatchQueue.global().async {
+            link.run(modeLabel: "headless")
+            finished.fulfill()
+        }
+        wait(for: [firstHello], timeout: 3.0)
+        Thread.sleep(forTimeInterval: 0.1)
+        poisonArmed.signal()
+        link.controller.republishCurrentState()
+        wait(for: [secondHello], timeout: 5.0)
+        link.signalStop()
+        wait(for: [finished], timeout: 2.0)
+    }
+
+    func testDirectoryWatcherWakesReconnectBeforeBackoffTimeout() throws {
+        let tmp = try makeTempDir("owo-watch-run")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmp.appendingPathComponent("vault"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmp.path]
+        )
+        defer { link.close() }
+        XCTAssertTrue(link.isStandalone)
+        link.reconnectBackoff = BackoffConfig(initialMs: 4_000, maxMs: 4_000, jitterPct: 0)
+
+        let finished = expectation(description: "run exited")
+        DispatchQueue.global().async {
+            link.run(modeLabel: "headless")
+            finished.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.15)
+
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+        let connected = expectation(description: "watcher reconnect handshake")
+        DispatchQueue.global().async {
+            do {
+                let conn = try server.acceptVerified(timeoutMs: 3_000)
+                defer { conn.close() }
+                try Self.completeSpeakHandshake(on: conn)
+                connected.fulfill()
+                while true {
+                    let env = try Self.readEnvelope(from: conn)
+                    switch env {
+                    case .req(let id, _, _):
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
+                    case .ping(let ts):
+                        try Self.writeEnvelope(.pong(tsMs: ts), to: conn)
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                // Stop closes the socket.
+            }
+        }
+
+        let t0 = Date()
+        wait(for: [connected], timeout: 2.0)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 2.0, "directory watcher must wake reconnect before the 4s backoff")
+        link.signalStop()
+        wait(for: [finished], timeout: 2.0)
+    }
+
+    func testRunHaltsFailClosedOnSecurityHalted() throws {
+        let tmp = try makeTempDir("owo-sec-run")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let parked = expectation(description: "first session parked")
+        let closeFirst = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do {
+                let conn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { conn.close() }
+                try Self.completeSpeakHandshake(on: conn)
+                parked.fulfill()
+                closeFirst.wait()
+            } catch {
+                parked.fulfill()
+            }
+        }
+
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmp.appendingPathComponent("vault"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmp.path]
+        )
+        defer { link.close() }
+        link.reconnectBackoff = BackoffConfig(initialMs: 20, maxMs: 40, jitterPct: 0)
+
+        let finished = expectation(description: "run halted")
+        DispatchQueue.global().async {
+            link.run(modeLabel: "headless")
+            finished.fulfill()
+        }
+        wait(for: [parked], timeout: 3.0)
+        XCTAssertEqual(Darwin.chmod(sockPath, 0o666), 0)
+        closeFirst.signal()
+        wait(for: [finished], timeout: 3.0)
+        XCTAssertNil(link.inboundSession)
+    }
+
+    func testBackpressureBurstEmitsGapInsteadOfSilentDrop() throws {
+        let tmp = try makeTempDir("owo-gap-run")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let handshakeDone = expectation(description: "handshake complete")
+        let releaseReads = DispatchSemaphore(value: 0)
+        let sawGap = expectation(description: "gap publish observed")
+        sawGap.assertForOverFulfill = false
+        let gapSeen = LockedUInt64()
+        DispatchQueue.global().async {
+            do {
+                let conn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { conn.close() }
+                try Self.completeSpeakHandshake(on: conn)
+                handshakeDone.fulfill()
+                releaseReads.wait()
+                for _ in 0..<120 {
+                    let env = try Self.readEnvelope(from: conn)
+                    switch env {
+                    case .req(let id, "state.publish", let params):
+                        if params["payload"]?.objectValue?["gap"]?.boolValue == true
+                            || params["gap"]?.boolValue == true {
+                            gapSeen.set(1)
+                            sawGap.fulfill()
+                        }
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
+                    case .req(let id, _, _):
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
+                    case .ping(let ts):
+                        try Self.writeEnvelope(.pong(tsMs: ts), to: conn)
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                // Stop closes the socket.
+            }
+        }
+
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmp.appendingPathComponent("vault"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmp.path]
+        )
+        defer { link.close() }
+
+        DispatchQueue.global().async {
+            link.run(modeLabel: "headless")
+        }
+        wait(for: [handshakeDone], timeout: 3.0)
+        for i in 1...70 {
+            link.controller.republishCurrentState()
+            _ = i
+        }
+        releaseReads.signal()
+        wait(for: [sawGap], timeout: 5.0)
+        XCTAssertEqual(gapSeen.get(), 1, "overflow must emit an explicit gap publish")
+        link.signalStop()
+    }
+
+    func testDictationEmitsAudioMutedEvent() throws {
+        let tmp = try makeTempDir("owo-mute-evt")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let sawMuted = expectation(description: "speak.audio.muted emitted")
+        sawMuted.assertForOverFulfill = false
+        DispatchQueue.global().async {
+            do {
+                let conn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { conn.close() }
+                try Self.completeSpeakHandshake(on: conn)
+                try Self.writeEnvelope(.req(
+                    id: 10,
+                    method: "service.call",
+                    params: [
+                        "service_id": .string("speak"),
+                        "action": .string("dictation_start"),
+                        "arguments": .object([:]),
+                    ]
+                ), to: conn)
+                while true {
+                    let env = try Self.readEnvelope(from: conn)
+                    switch env {
+                    case .req(let id, "events.emit", let params):
+                        if params["topic"]?.stringValue == "speak.audio.muted" {
+                            sawMuted.fulfill()
+                        }
+                        try Self.writeEnvelope(.resOk(id: id, result: ["emitted": .bool(true)]), to: conn)
+                    case .req(let id, "service.call", let params) where params["service_id"]?.stringValue == "hw":
+                        try Self.writeEnvelope(.resOk(id: id, result: [
+                            "lease_id": .string("lease-mute-1"),
+                            "ttl_ms": .int(30_000),
+                        ]), to: conn)
+                    case .req(let id, _, _):
+                        try Self.writeEnvelope(.resOk(id: id, result: [:]), to: conn)
+                    case .ping(let ts):
+                        try Self.writeEnvelope(.pong(tsMs: ts), to: conn)
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                // Stop closes the socket.
+            }
+        }
+
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmp.appendingPathComponent("vault"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmp.path]
+        )
+        defer { link.close() }
+
+        DispatchQueue.global().async {
+            link.run(modeLabel: "headless")
+        }
+        wait(for: [sawMuted], timeout: 4.0)
+        link.signalStop()
+    }
+
     private func makeTempDir(_ prefix: String) throws -> URL {
         let url = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         return url
     }
 
