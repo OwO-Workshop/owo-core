@@ -2566,15 +2566,13 @@ mod tests {
     fn assert_pool_active_exclusivity(workspace: &TerminalWorkspace) {
         assert!(
             workspace.pool_active_count() <= 1,
-            "pool_active_count={} for active={}",
+            "pool_active_count={} exceeds exclusive pool-active",
             workspace.pool_active_count(),
-            workspace.active_session_id()
         );
         if let Some(active) = workspace.session(workspace.active_session_id()) {
             assert!(
                 active.slot().is_active(),
-                "active session {} must be pool-active",
-                workspace.active_session_id()
+                "active session must be pool-active"
             );
             assert_eq!(workspace.pool_active_count(), 1);
         }
