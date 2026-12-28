@@ -2,10 +2,11 @@
 //! `poll(2)` + wake-pipe elsewhere), zero-churn one-shot `poll(2)` [`wait_ready`], and
 //! `EVFILT_VNODE` socket-directory watcher for zero-CPU reconnects.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use crate::error::CtlError;
@@ -164,11 +165,14 @@ impl FdPollerWaker {
     }
 }
 
-/// Persistent multi-FD event poller with zero per-wait descriptor churn and `0%` idle CPU.
+/// Persistent multi-FD event poller / reactor with zero per-wait descriptor churn and `0%` idle CPU.
 ///
 /// - macOS: persistent `kqueue(2)` with `EVFILT_USER` (`NOTE_TRIGGER`), `EVFILT_READ`,
 ///   on-demand `EVFILT_WRITE`, and on-demand oneshot `EVFILT_TIMER`.
 /// - Other POSIX: `poll(2)` with a non-blocking wake pipe and deadline timers.
+///
+/// Passing `None` to [`Self::wait`] (or calling [`Self::wait_indefinite`]) passes `NULL` to
+/// `kevent(2)` / `-1` to `poll(2)`, guaranteeing **0 kernel timer wakeups** when idle.
 ///
 /// Callers must call [`Self::deregister`] before closing any registered file descriptor.
 pub struct FdPoller {
@@ -176,6 +180,7 @@ pub struct FdPoller {
     inner: macos::KqueuePoller,
     #[cfg(not(target_os = "macos"))]
     inner: posix::PollPoller,
+    wakeups: u64,
 }
 
 impl FdPoller {
@@ -185,12 +190,14 @@ impl FdPoller {
         {
             Ok(Self {
                 inner: macos::KqueuePoller::new()?,
+                wakeups: 0,
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
             Ok(Self {
                 inner: posix::PollPoller::new()?,
+                wakeups: 0,
             })
         }
     }
@@ -201,6 +208,11 @@ impl FdPoller {
         FdPollerWaker {
             inner: self.inner.waker(),
         }
+    }
+
+    /// Registers `fd` for readability with `token`.
+    pub fn register_read(&mut self, fd: RawFd, token: usize) -> Result<(), CtlError> {
+        self.register(fd, token, PollInterest::Readable)
     }
 
     /// Registers `fd` with `interest`, delivering `token` in subsequent [`PollEvent`]s.
@@ -257,9 +269,25 @@ impl FdPoller {
         events: &mut Vec<PollEvent>,
         timeout: Option<Duration>,
     ) -> Result<usize, CtlError> {
-        self.inner.wait(events, timeout)
+        let count = self.inner.wait(events, timeout)?;
+        self.wakeups = self.wakeups.saturating_add(1);
+        Ok(count)
+    }
+
+    /// Blocks indefinitely until a registered FD, timer, or waker fires (`0 Hz` idle).
+    pub fn wait_indefinite(&mut self, events: &mut Vec<PollEvent>) -> Result<usize, CtlError> {
+        self.wait(events, None)
+    }
+
+    /// Total number of [`Self::wait`] returns observed by this poller.
+    #[must_use]
+    pub const fn wakeups(&self) -> u64 {
+        self.wakeups
     }
 }
+
+/// Alias for [`FdPoller`] preserving source compatibility across daemon reactors.
+pub type EventReactor = FdPoller;
 
 fn set_fd_nonblocking(fd: RawFd) -> Result<(), CtlError> {
     // SAFETY: `F_GETFL` takes no extra arguments on an open file descriptor.
@@ -443,91 +471,118 @@ impl AsRawFd for WakePipe {
     }
 }
 
-/// Zero-wakeup multi-FD daemon event reactor built over [`FdPoller`] (`kqueue` + `EVFILT_USER` on
-/// macOS, `poll(2)` + wake pipe elsewhere).
-///
-/// Passing `None` to [`Self::wait`] (or calling [`Self::wait_indefinite`]) passes `NULL` to
-/// `kevent(2)` / `-1` to `poll(2)`, guaranteeing **0 kernel timer wakeups** when idle.
-pub struct EventReactor {
-    poller: FdPoller,
-    wakeups: u64,
+static SIGNAL_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn handle_process_termination_signal(_sig: libc::c_int) {
+    SIGNAL_STOP_REQUESTED.store(true, Ordering::SeqCst);
+    wake_raw_fd(SIGNAL_WAKE_WRITE_FD.load(Ordering::Acquire));
 }
 
-impl EventReactor {
-    /// Creates a new persistent [`EventReactor`].
-    pub fn new() -> Result<Self, CtlError> {
+/// Process-wide async-signal-safe `SIGINT`/`SIGTERM` wake guard backed by a [`WakePipe`].
+///
+/// The signal handler touches only lock-free atomics and `errno`-preserving [`wake_raw_fd`],
+/// allowing daemons to park indefinitely on [`FdPoller::wait_indefinite`] (`0 Hz` idle) and
+/// still wake within `< 50 ms` on `SIGINT`/`SIGTERM`. Dropping [`SignalWake`] disarms the
+/// global descriptor and restores `SIG_DFL` before closing the self-pipe.
+pub struct SignalWake {
+    pipe: WakePipe,
+    restore_sighup: bool,
+}
+
+impl SignalWake {
+    /// Installs async-signal-safe `SIGINT` and `SIGTERM` handlers wired to a fresh [`WakePipe`].
+    pub fn install() -> Result<Self, CtlError> {
+        Self::install_inner(false)
+    }
+
+    /// Installs `SIGINT`/`SIGTERM` handlers and sets `SIGHUP` to `SIG_IGN` (used by `owo-ptyd`
+    /// so terminal-parent restarts never kill live headless PTYs).
+    pub fn install_ignoring_sighup() -> Result<Self, CtlError> {
+        Self::install_inner(true)
+    }
+
+    fn install_inner(ignore_sighup: bool) -> Result<Self, CtlError> {
+        let pipe = WakePipe::new()?;
+        SIGNAL_STOP_REQUESTED.store(false, Ordering::SeqCst);
+        SIGNAL_WAKE_WRITE_FD.store(pipe.raw_write_fd(), Ordering::Release);
+        // SAFETY: `handle_process_termination_signal` touches only lock-free atomics and
+        // `errno`-preserving async-signal-safe `wake_raw_fd`.
+        unsafe {
+            if ignore_sighup {
+                let _ = libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
+            let _ = libc::signal(
+                libc::SIGTERM,
+                handle_process_termination_signal as *const () as libc::sighandler_t,
+            );
+            let _ = libc::signal(
+                libc::SIGINT,
+                handle_process_termination_signal as *const () as libc::sighandler_t,
+            );
+        }
+        if SIGNAL_STOP_REQUESTED.load(Ordering::SeqCst) {
+            let _ = pipe.wake();
+        }
         Ok(Self {
-            poller: FdPoller::new()?,
-            wakeups: 0,
+            pipe,
+            restore_sighup: ignore_sighup,
         })
     }
 
-    /// Returns a cloneable, thread-safe [`FdPollerWaker`] that wakes this reactor immediately.
+    /// Returns the process-wide shutdown flag set by `SIGINT`/`SIGTERM` or [`Self::request_stop`].
     #[must_use]
-    pub fn waker(&self) -> FdPollerWaker {
-        self.poller.waker()
+    pub fn stop_flag(&self) -> &'static AtomicBool {
+        &SIGNAL_STOP_REQUESTED
     }
 
-    /// Registers `fd` for readability with `token`.
-    pub fn register_read(&mut self, fd: RawFd, token: usize) -> Result<(), CtlError> {
-        self.poller.register(fd, token, PollInterest::Readable)
-    }
-
-    /// Registers `fd` with `interest` and `token`.
-    pub fn register(
-        &mut self,
-        fd: RawFd,
-        token: usize,
-        interest: PollInterest,
-    ) -> Result<(), CtlError> {
-        self.poller.register(fd, token, interest)
-    }
-
-    /// Updates readiness `interest` (and `token`) for a previously registered `fd`.
-    pub fn modify(
-        &mut self,
-        fd: RawFd,
-        token: usize,
-        interest: PollInterest,
-    ) -> Result<(), CtlError> {
-        self.poller.modify(fd, token, interest)
-    }
-
-    /// Deregisters `fd` before it is closed.
-    pub fn deregister(&mut self, fd: RawFd) -> Result<(), CtlError> {
-        self.poller.deregister(fd)
-    }
-
-    /// Arms (or resets) a oneshot kernel timer identified by `token`.
-    pub fn arm_timer(&mut self, token: usize, after: Duration) -> Result<(), CtlError> {
-        self.poller.arm_timer(token, after)
-    }
-
-    /// Disarms a previously armed kernel timer.
-    pub fn disarm_timer(&mut self, token: usize) -> Result<(), CtlError> {
-        self.poller.disarm_timer(token)
-    }
-
-    /// Blocks until an event arrives or `timeout` elapses (`None` = indefinite, `0 Hz` idle).
-    pub fn wait(
-        &mut self,
-        events: &mut Vec<PollEvent>,
-        timeout: Option<Duration>,
-    ) -> Result<usize, CtlError> {
-        let count = self.poller.wait(events, timeout)?;
-        self.wakeups = self.wakeups.saturating_add(1);
-        Ok(count)
-    }
-
-    /// Blocks indefinitely until a registered FD, timer, or waker fires (`0 Hz` idle).
-    pub fn wait_indefinite(&mut self, events: &mut Vec<PollEvent>) -> Result<usize, CtlError> {
-        self.wait(events, None)
-    }
-
-    /// Total number of [`Self::wait`] returns observed by this reactor.
+    /// Returns `true` if a termination signal or [`Self::request_stop`] has been observed.
     #[must_use]
-    pub const fn wakeups(&self) -> u64 {
-        self.wakeups
+    pub fn is_stop_requested(&self) -> bool {
+        SIGNAL_STOP_REQUESTED.load(Ordering::Acquire)
+    }
+
+    /// Programmatically triggers shutdown and wakes the pipe (useful for tests and internal stops).
+    pub fn request_stop(&self) {
+        SIGNAL_STOP_REQUESTED.store(true, Ordering::SeqCst);
+        let _ = self.pipe.wake();
+    }
+
+    /// Returns the read descriptor to register in [`FdPoller::register_read`].
+    #[must_use]
+    pub fn read_fd(&self) -> RawFd {
+        self.pipe.read_fd()
+    }
+
+    /// Returns the raw write descriptor (useful for passing to legacy wake hooks).
+    #[must_use]
+    pub fn raw_write_fd(&self) -> RawFd {
+        self.pipe.raw_write_fd()
+    }
+
+    /// Returns a cloneable, thread-safe waker sharing the same self-pipe.
+    #[must_use]
+    pub fn waker(&self) -> WakePipeWaker {
+        self.pipe.waker()
+    }
+
+    /// Drains all pending bytes from the wake pipe without blocking.
+    pub fn drain(&self) -> bool {
+        self.pipe.drain()
+    }
+}
+
+impl Drop for SignalWake {
+    fn drop(&mut self) {
+        SIGNAL_WAKE_WRITE_FD.store(-1, Ordering::Release);
+        // SAFETY: Restoring `SIG_DFL` before closing the self-pipe prevents stale writes.
+        unsafe {
+            let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
+            if self.restore_sighup {
+                let _ = libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            }
+        }
     }
 }
 
@@ -566,10 +621,24 @@ impl DirWatcher {
 }
 
 #[cfg(target_os = "macos")]
+impl AsRawFd for DirWatcher {
+    fn as_raw_fd(&self) -> RawFd {
+        self.inner.kq_raw_fd()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AsFd for DirWatcher {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.kq_fd()
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod macos {
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::Arc;
@@ -879,9 +948,7 @@ mod macos {
             events.clear();
             let mut raw_events = [empty_kevent(); KEVENT_BATCH_CAP];
             let ts = timeout.map(to_timespec);
-            let ts_ptr = ts
-                .as_ref()
-                .map_or(std::ptr::null(), std::ptr::from_ref);
+            let ts_ptr = ts.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
             // SAFETY: `raw_events` is valid stack memory for `KEVENT_BATCH_CAP` items
             // and `ts_ptr` is either null or points to a valid `timespec`.
             let n = unsafe {
@@ -947,6 +1014,14 @@ mod macos {
     }
 
     impl KqueueDirWatcher {
+        pub(super) fn kq_raw_fd(&self) -> RawFd {
+            self.kq.as_raw_fd()
+        }
+
+        pub(super) fn kq_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.kq.as_fd()
+        }
+
         pub(super) fn new(dir: &Path) -> Result<Self, CtlError> {
             let c_path =
                 CString::new(dir.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
@@ -1022,16 +1097,8 @@ mod macos {
             let mut ev = empty_kevent();
             let ts = to_timespec(timeout);
             // SAFETY: `ev` and `ts` are valid stack pointers.
-            let n = unsafe {
-                libc::kevent(
-                    self.kq.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    &mut ev,
-                    1,
-                    &ts,
-                )
-            };
+            let n =
+                unsafe { libc::kevent(self.kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1048,7 +1115,7 @@ mod macos {
 mod posix {
     use std::collections::HashMap;
     use std::fs;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime};
@@ -1061,7 +1128,10 @@ mod posix {
         // SAFETY: `F_GETFL` takes no extra args on an open descriptor.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags < 0 {
-            return Err(CtlError::io("fcntl(F_GETFL)", std::io::Error::last_os_error()));
+            return Err(CtlError::io(
+                "fcntl(F_GETFL)",
+                std::io::Error::last_os_error(),
+            ));
         }
         // SAFETY: sets `O_NONBLOCK` on the open descriptor.
         if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
@@ -1122,12 +1192,8 @@ mod posix {
                 return Err(CtlError::io("pipe", std::io::Error::last_os_error()));
             }
             // SAFETY: both ends returned by `pipe(2)` are valid new descriptors.
-            let (wake_read, wake_write) = unsafe {
-                (
-                    OwnedFd::from_raw_fd(fds[0]),
-                    OwnedFd::from_raw_fd(fds[1]),
-                )
-            };
+            let (wake_read, wake_write) =
+                unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
             set_fd_cloexec(wake_read.as_raw_fd())?;
             set_fd_cloexec(wake_write.as_raw_fd())?;
             set_nonblocking(wake_read.as_raw_fd())?;
@@ -1397,27 +1463,47 @@ mod tests {
         let (a, mut b) = UnixStream::pair()?;
 
         // Sub-millisecond non-zero timeout does not error and returns idle cleanly.
-        let sub_ms = wait_ready(a.as_raw_fd(), PollInterest::Readable, Duration::from_micros(100))?;
+        let sub_ms = wait_ready(
+            a.as_raw_fd(),
+            PollInterest::Readable,
+            Duration::from_micros(100),
+        )?;
         assert!(!sub_ms.readable && !sub_ms.hangup);
 
         // Timeout when nothing is readable.
-        let idle = wait_ready(a.as_raw_fd(), PollInterest::Readable, Duration::from_millis(10))?;
+        let idle = wait_ready(
+            a.as_raw_fd(),
+            PollInterest::Readable,
+            Duration::from_millis(10),
+        )?;
         assert!(!idle.readable && !idle.hangup);
 
         // Writable immediately on fresh socketpair.
-        let writable = wait_ready(a.as_raw_fd(), PollInterest::Writable, Duration::from_millis(50))?;
+        let writable = wait_ready(
+            a.as_raw_fd(),
+            PollInterest::Writable,
+            Duration::from_millis(50),
+        )?;
         assert!(writable.writable);
 
         // Readable after peer writes.
         b.write_all(b"ping")?;
-        let readable = wait_ready(a.as_raw_fd(), PollInterest::Readable, Duration::from_millis(50))?;
+        let readable = wait_ready(
+            a.as_raw_fd(),
+            PollInterest::Readable,
+            Duration::from_millis(50),
+        )?;
         assert!(readable.readable);
 
         // Hangup after peer drops.
         drop(b);
         let mut drain = [0u8; 4];
         (&a).read_exact(&mut drain)?;
-        let hup = wait_ready(a.as_raw_fd(), PollInterest::Readable, Duration::from_millis(50))?;
+        let hup = wait_ready(
+            a.as_raw_fd(),
+            PollInterest::Readable,
+            Duration::from_millis(50),
+        )?;
         assert!(hup.hangup || hup.readable);
 
         // Invalid negative fd and closed fd both fail closed with EBADF.
@@ -1461,7 +1547,10 @@ mod tests {
         // 2. Register EVFILT_READ and verify delivery + token.
         const TOK_A: usize = 42;
         poller.register(a.as_raw_fd(), TOK_A, PollInterest::Readable)?;
-        assert_eq!(poller.wait(&mut events, Some(Duration::from_millis(10)))?, 0);
+        assert_eq!(
+            poller.wait(&mut events, Some(Duration::from_millis(10)))?,
+            0
+        );
 
         b.write_all(b"hello")?;
         let n = poller.wait(&mut events, Some(Duration::from_millis(200)))?;
@@ -1493,12 +1582,18 @@ mod tests {
         assert!(n >= 1);
         assert!(events.iter().any(|e| e.token == TIMER_TOK && e.timer));
         // Oneshot: must not fire a second time when idle.
-        assert_eq!(poller.wait(&mut events, Some(Duration::from_millis(40)))?, 0);
+        assert_eq!(
+            poller.wait(&mut events, Some(Duration::from_millis(40)))?,
+            0
+        );
 
         // Armed then disarmed timer must not fire.
         poller.arm_timer(TIMER_TOK, Duration::from_millis(20))?;
         poller.disarm_timer(TIMER_TOK)?;
-        assert_eq!(poller.wait(&mut events, Some(Duration::from_millis(50)))?, 0);
+        assert_eq!(
+            poller.wait(&mut events, Some(Duration::from_millis(50)))?,
+            0
+        );
 
         // 5. Negative fd rejected fail-closed with EBADF on both register and modify.
         assert!(matches!(
@@ -1514,7 +1609,11 @@ mod tests {
         drop(b);
         let n = poller.wait(&mut events, Some(Duration::from_millis(200)))?;
         assert!(n >= 1);
-        assert!(events.iter().any(|e| e.token == TOK_A && (e.hangup || e.readable)));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.token == TOK_A && (e.hangup || e.readable))
+        );
         poller.deregister(a.as_raw_fd())?;
         drop(a);
 
@@ -1541,7 +1640,11 @@ mod tests {
         let started = Instant::now();
         let n = reactor.wait_indefinite(&mut events)?;
         assert!(n >= 1);
-        assert!(events.iter().any(|e| e.token == TOK_WAKE_PIPE && e.readable));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.token == TOK_WAKE_PIPE && e.readable)
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(reactor.wakeups(), 1);
         assert!(wake_pipe.drain());
@@ -1600,7 +1703,10 @@ mod tests {
                     std::ptr::null(),
                 )
             };
-            assert!(rc >= 0, "EVFILT_PROC registration on live /bin/cat must succeed");
+            assert!(
+                rc >= 0,
+                "EVFILT_PROC registration on live /bin/cat must succeed"
+            );
             drop(child_stdin);
             let n = reactor.wait(&mut events, Some(Duration::from_secs(2)))?;
             assert!(n >= 1);
@@ -1610,6 +1716,55 @@ mod tests {
         }
 
         reactor.deregister(wake_pipe.read_fd())?;
+        Ok(())
+    }
+
+    #[test]
+    fn signal_wake_wakes_indefinite_fd_poller_under_50ms_and_resets_on_drop() -> TestResult {
+        use std::sync::atomic::Ordering;
+
+        let signal_wake = super::SignalWake::install()?;
+        assert!(!signal_wake.is_stop_requested());
+
+        let mut poller = FdPoller::new()?;
+        const TOK_SIG: usize = 77;
+        poller.register_read(signal_wake.read_fd(), TOK_SIG)?;
+
+        let waker = signal_wake.waker();
+        let stop_flag = signal_wake.stop_flag();
+        let trigger_at = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let trigger_writer = std::sync::Arc::clone(&trigger_at);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            if let Ok(mut slot) = trigger_writer.lock() {
+                *slot = Some(Instant::now());
+            }
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = waker.wake();
+        });
+
+        let mut events = Vec::new();
+        let n = poller.wait_indefinite(&mut events)?;
+        let elapsed = trigger_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed())
+            .ok_or("missing trigger time")?;
+        assert!(n >= 1);
+        assert!(events.iter().any(|e| e.token == TOK_SIG && e.readable));
+        assert!(signal_wake.is_stop_requested());
+        assert_eq!(poller.wakeups(), 1);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "SignalWake wake latency {elapsed:?} exceeded 50ms"
+        );
+        assert!(signal_wake.drain());
+
+        handle.join().map_err(|_| "trigger thread panicked")?;
+        poller.deregister(signal_wake.read_fd())?;
+        drop(signal_wake);
+        assert_eq!(super::SIGNAL_WAKE_WRITE_FD.load(Ordering::Acquire), -1);
         Ok(())
     }
 }

@@ -666,7 +666,8 @@ public enum MacroDaemonRunner {
     }
 
     private struct ConnectedSession {
-        let client: OwoCtlClient<UnixSocketStream>
+        let host: OwoDaemonHost
+        var client: OwoCtlClient<UnixSocketStream> { host.client }
         let hello: HelloResult
         let reg: RegisterResult
         let watchSnapshot: [StateEntry]
@@ -758,10 +759,11 @@ public enum MacroDaemonRunner {
         permissionsSnapshot: MacroPermissionsSnapshot,
         capabilities: [String] = ["commands", "events", "state"]
     ) throws -> ConnectedSession {
-        let client = try OwoCtlClient.connect(path: socketPath)
-        do {
-            let pid = UInt32(Darwin.getpid())
-            let hello = try client.handshake(HelloParams(
+        let pid = UInt32(Darwin.getpid())
+        let manifest = MacroDispatcher.defaultAbilityManifest()
+        let host = try OwoDaemonHost.connect(
+            path: socketPath,
+            hello: HelloParams(
                 role: .product,
                 client: ClientIdentity(
                     serviceId: MacroDispatcher.canonicalServiceId,
@@ -770,28 +772,31 @@ public enum MacroDaemonRunner {
                     instanceId: "macros-\(pid)"
                 ),
                 capabilities: capabilities
-            ))
-
-            let manifest = MacroDispatcher.defaultAbilityManifest()
-            let reg = try client.register(RegisterParams(
+            ),
+            register: RegisterParams(
                 serviceId: MacroDispatcher.canonicalServiceId,
                 version: "2.0.0",
                 pid: pid,
                 capabilities: capabilities,
                 abilities: manifest
-            ))
-
-            try publishPause(dispatcher.isPaused, to: client)
-            try publishPermissions(permissionsSnapshot, to: client)
-            _ = try client.subscribeEvents(EventSubscribeParams(topics: [
+            )
+        )
+        do {
+            guard let reg = host.registration else {
+                throw OwoCtlError.invalidFrame("OwoDaemonHost.register did not return a registration")
+            }
+            let hello = host.hello
+            try publishPause(dispatcher.isPaused, to: host.client)
+            try publishPermissions(permissionsSnapshot, to: host.client)
+            _ = try host.subscribeEvents(EventSubscribeParams(topics: [
                 HwInputKeyParser.topicName,
                 configChangedTopic,
                 themeChangedTopic,
             ]))
-            let watchRes = try client.watchState(StateWatchParams())
-            return ConnectedSession(client: client, hello: hello, reg: reg, watchSnapshot: watchRes.snapshot)
+            let watchRes = try host.watchState(StateWatchParams())
+            return ConnectedSession(host: host, hello: hello, reg: reg, watchSnapshot: watchRes.snapshot)
         } catch {
-            client.close()
+            host.close()
             throw error
         }
     }
@@ -870,7 +875,7 @@ public enum MacroDaemonRunner {
             return session
         } catch {
             outboundSink.bind(nil)
-            session.client.close()
+            session.host.close()
             throw error
         }
     }
@@ -1094,7 +1099,8 @@ public enum MacroDaemonRunner {
         var discoveredLayerIds = Set<String>()
         var cachedState: [String: StateEntry] = [:]
         var authServiceOnline = false
-        var activeClient: OwoCtlClient<UnixSocketStream>? = nil
+        var activeHost: OwoDaemonHost? = nil
+        var activeClient: OwoCtlClient<UnixSocketStream>? { activeHost?.client }
         var reconnectMachine = ReconnectMachine(
             seed: UInt64(Darwin.getpid()) ^ 0x4D41_4352_4F53
         )
@@ -1216,7 +1222,7 @@ public enum MacroDaemonRunner {
         func demoteToStandalone(closing client: OwoCtlClient<UnixSocketStream>, error: OwoCtlError? = nil) {
             outboundSink.bind(nil)
             client.close()
-            activeClient = nil
+            activeHost = nil
             authServiceOnline = false
             permissionRuntime.onSessionReset()
             switchableSink.replace(with: StandaloneControlPlaneSink())
@@ -1256,7 +1262,7 @@ public enum MacroDaemonRunner {
                 logError: logError
             )
             reconnectMachine.onHandshakeComplete()
-            activeClient = connected.client
+            activeHost = connected.host
             switchableSink.replace(with: OwoCtlControlPlaneSink(client: connected.client))
             daemonSession.recordConnectionChanged(true)
 
@@ -1267,8 +1273,8 @@ public enum MacroDaemonRunner {
                     "service_id": .string(connected.reg.serviceId),
                     "registry_rev": .int(Int64(clamping: connected.reg.registryRev)),
                 ])
-                connected.client.close()
-                activeClient = nil
+                connected.host.close()
+                activeHost = nil
                 return 0
             }
         } catch let err as OwoCtlError {
@@ -1296,7 +1302,7 @@ public enum MacroDaemonRunner {
         }
 
         defer {
-            activeClient?.close()
+            activeHost?.close()
         }
 
         let inputQueue = MacroInputEventQueue()
@@ -1447,7 +1453,7 @@ public enum MacroDaemonRunner {
                             logError: logError
                         )
                         reconnectMachine.onHandshakeComplete()
-                        activeClient = connected.client
+                        activeHost = connected.host
                         switchableSink.replace(with: OwoCtlControlPlaneSink(client: connected.client))
                         daemonSession.recordConnectionChanged(true)
                         continue
@@ -1491,15 +1497,27 @@ public enum MacroDaemonRunner {
                 } else {
                     timeoutMs = 0
                 }
-                guard let nextFrame = try waitForFrameOrWake(
-                    client: client,
-                    wakePipe: wakePipe,
-                    timeoutMs: timeoutMs
+                guard let hostEvent = try activeHost?.waitForEvent(
+                    timeoutMs: timeoutMs,
+                    wakeFd: wakePipe.readFileDescriptor
                 ) else {
                     continue
                 }
                 guard shouldContinue?() ?? true else { break }
-                frame = nextFrame
+                switch hostEvent {
+                case .ping:
+                    continue
+                case .exit:
+                    if reconnectOnDisconnect || startedInStandalone {
+                        demoteToStandalone(closing: client, error: nil)
+                        continue
+                    }
+                    return 0
+                case .request(let id, let method, let params):
+                    frame = .control(.req(id: id, method: method, params: params))
+                case .notify(let method, let seq, let tsMs, let params, _):
+                    frame = .control(.notify(method: method, seq: seq, tsMs: tsMs, params: params))
+                }
             } catch {
                 if case OwoCtlError.ioError("poll(wakePipe)", _, _) = error {
                     logError("wake_poll_error", error, [:])

@@ -1,11 +1,10 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use owo_ctl::{
-    resolve_socket_path, wake_raw_fd, ClientIdentity, CtlClient, EventReactor, HelloParams,
-    PeerRole, PollEvent, ServiceInstanceLock, WakePipe, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    resolve_socket_path, ClientIdentity, CtlClient, EventReactor, HelloParams, PeerRole, PollEvent,
+    ServiceInstanceLock, SignalWake, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use owo_ptyd::{
     detect_tcc_attribution, LinkState, PtydConfig, PtydDaemon, PtydService, PtydTccAttribution,
@@ -13,22 +12,6 @@ use owo_ptyd::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn handle_termination_signal(_sig: libc::c_int) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-    wake_raw_fd(SIGNAL_WAKE_FD.load(Ordering::SeqCst));
-}
-
-struct SignalWakeResetGuard;
-
-impl Drop for SignalWakeResetGuard {
-    fn drop(&mut self) {
-        SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStatus {
@@ -107,28 +90,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     }
 }
 
-fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` only performs lock-free `SeqCst` atomic ops and an
-    // async-signal-safe 1-byte `write(2)` via `wake_raw_fd` (preserving `errno`), while
-    // `SignalWakeResetGuard` clears `SIGNAL_WAKE_FD` before the wake pipe closes; ignoring
-    // `SIGHUP` prevents `owod` or terminal-parent restarts from killing live PTYs (child PTYs
-    // restore `SIGHUP` to `SIG_DFL` inside `pre_exec`).
-    unsafe {
-        let _ = libc::signal(libc::SIGHUP, libc::SIG_IGN);
-        let _ = libc::signal(
-            libc::SIGTERM,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-        let _ = libc::signal(
-            libc::SIGINT,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-    }
-}
-
 fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<(), String> {
-    STOP_REQUESTED.store(false, Ordering::SeqCst);
-    install_signal_handlers();
+    let signal_wake = SignalWake::install_ignoring_sighup()
+        .map_err(|err| format!("install signal wake: {err}"))?;
 
     let sock = match socket_path {
         Some(p) => p,
@@ -137,7 +101,9 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
     let Some(_instance_lock) = ServiceInstanceLock::try_acquire_for_socket(&sock, SERVICE_ID)
         .map_err(|err| format!("acquire singleton lock: {err}"))?
     else {
-        eprintln!("owo-ptyd: another live instance already holds the singleton lock; exiting cleanly");
+        eprintln!(
+            "owo-ptyd: another live instance already holds the singleton lock; exiting cleanly"
+        );
         return Ok(());
     };
     let cfg = match data_dir {
@@ -153,25 +119,19 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
         }
     }
 
-    let wake_pipe = WakePipe::new().map_err(|err| format!("create wake pipe: {err}"))?;
     let mut reactor = EventReactor::new().map_err(|err| format!("create event reactor: {err}"))?;
     const TOK_WAKE: usize = 1;
     reactor
-        .register_read(wake_pipe.read_fd(), TOK_WAKE)
-        .map_err(|err| format!("register wake pipe: {err}"))?;
-    SIGNAL_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::SeqCst);
-    let _wake_reset = SignalWakeResetGuard;
-    if STOP_REQUESTED.load(Ordering::SeqCst) {
-        let _ = wake_pipe.wake();
-    }
+        .register_read(signal_wake.read_fd(), TOK_WAKE)
+        .map_err(|err| format!("register signal wake: {err}"))?;
 
     let service = PtydService::open(cfg).map_err(|err| format!("open ptyd service: {err}"))?;
-    let mut daemon = PtydDaemon::start_with_exit_waker(sock, service, Some(wake_pipe.waker()))
+    let mut daemon = PtydDaemon::start_with_exit_waker(sock, service, Some(signal_wake.waker()))
         .map_err(|err| format!("start ptyd daemon: {err}"))?;
 
     let mut events: Vec<PollEvent> = Vec::with_capacity(4);
     let result = loop {
-        if STOP_REQUESTED.load(Ordering::Acquire) {
+        if signal_wake.is_stop_requested() {
             break Ok(());
         }
         if daemon.is_halted() {
@@ -195,10 +155,10 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
         if let Err(err) = reactor.wait_indefinite(&mut events) {
             break Err(format!("wait on daemon wake reactor: {err}"));
         }
-        let _ = wake_pipe.drain();
+        let _ = signal_wake.drain();
     };
 
-    let _ = reactor.deregister(wake_pipe.read_fd());
+    let _ = reactor.deregister(signal_wake.read_fd());
     daemon.stop();
     result
 }
@@ -237,7 +197,10 @@ fn probe_hub_link_state(socket_path: Option<&std::path::Path>) -> LinkState {
         return LinkState::Disconnected;
     }
     let mut params = Map::new();
-    params.insert("service_id".to_owned(), Value::String(SERVICE_ID.to_owned()));
+    params.insert(
+        "service_id".to_owned(),
+        Value::String(SERVICE_ID.to_owned()),
+    );
     params.insert("include_offline".to_owned(), Value::Bool(true));
     let Ok(resp) = client.call("service.discover", params) else {
         return LinkState::Disconnected;
@@ -311,7 +274,9 @@ mod tests {
             tcc_attribution: Some(PtydTccAttribution {
                 mode: TccAttributionMode::Bundle,
                 bundle_id: Some("dev.owo.ptyd".to_owned()),
-                bundle_path: Some("/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app".to_owned()),
+                bundle_path: Some(
+                    "/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app".to_owned(),
+                ),
                 stable_path: true,
             }),
         };

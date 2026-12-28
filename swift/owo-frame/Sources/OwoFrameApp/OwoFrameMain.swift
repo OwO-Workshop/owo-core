@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import OwoCtlSwift
 import OwoFrameCore
+import OwoKit
 
 @main
 struct OwoFrameMain {
@@ -79,9 +80,9 @@ struct OwoFrameMain {
     }
 
     private static func runHeadless(socketPath: String) -> Int32 {
-        let instanceLock: FrameInstanceLock
+        let instanceLock: InstanceLock
         do {
-            instanceLock = try FrameInstanceLock.acquire()
+            instanceLock = try InstanceLock.acquire(at: InstanceLock.defaultLockURL(serviceId: "frame"))
         } catch {
             FrameDaemonSession.printJSON([
                 "ok": .bool(false),
@@ -125,9 +126,9 @@ struct OwoFrameMain {
 
     @MainActor
     private static func runWindowApp(socketPath: String) -> Int32 {
-        let instanceLock: FrameInstanceLock
+        let instanceLock: InstanceLock
         do {
-            instanceLock = try FrameInstanceLock.acquire()
+            instanceLock = try InstanceLock.acquire(at: InstanceLock.defaultLockURL(serviceId: "frame"))
         } catch {
             FrameDaemonSession.printJSON([
                 "ok": .bool(false),

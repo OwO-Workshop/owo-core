@@ -20,7 +20,7 @@ dbg_macro = "deny"
 
 [dependencies]
 libc.workspace = true
-owo-ctl.workspace = true
+owo-ctl = { workspace = true, features = ["tokio"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror = "2.0"

@@ -1936,17 +1936,25 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 )
                 defer { in1.close(); out1.close() }
 
-                // Read outbound auth.perm_report call.
-                let outReq = try MockOwodWire.readEnv(out1)
-                if case .req(let oid, "service.call", let params) = outReq,
-                   params["service_id"]?.stringValue == "auth",
-                   params["action"]?.stringValue == "perm_report",
-                   let argObj = params["arguments"]?.objectValue {
-                    receivedPermReports.append(argObj)
-                    try MockOwodWire.writeEnv(.resOk(id: oid, result: ["reported_count": .int(3)]), to: out1)
-                    firstReportReceived.fulfill()
-                } else {
-                    throw OwoCtlError.invalidFrame("unexpected outbound frame: \(outReq)")
+                // Read auth.perm_report on the unified product session, acking interleaved publishes.
+                var sawFirstReport = false
+                while !sawFirstReport {
+                    let outReq = try MockOwodWire.readEnv(in1)
+                    if case .req(let pid, "state.publish", _) = outReq {
+                        try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in1)
+                        continue
+                    }
+                    if case .req(let oid, "service.call", let params) = outReq,
+                       params["service_id"]?.stringValue == "auth",
+                       params["action"]?.stringValue == "perm_report",
+                       let argObj = params["arguments"]?.objectValue {
+                        receivedPermReports.append(argObj)
+                        try MockOwodWire.writeEnv(.resOk(id: oid, result: ["reported_count": .int(3)]), to: in1)
+                        firstReportReceived.fulfill()
+                        sawFirstReport = true
+                    } else {
+                        throw OwoCtlError.invalidFrame("unexpected unified-session frame: \(outReq)")
+                    }
                 }
 
                 // Send inbound service.call speak.dictation_start while mic is denied -> expect FORBIDDEN reply.
@@ -1966,23 +1974,35 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                     break
                 }
 
-                // Accept second session pair after reconnectToOwod and verify auth.perm_report + headless gui_capable=false!
+                // Accept the reconnected unified product session and verify auth.perm_report + headless gui_capable=false!
                 let (in2, out2) = try MockOwodWire.acceptHandshakePair(
                     on: server,
                     inSessionId: "ses_0000000000000093",
                     outSessionId: "ses_0000000000000094"
                 )
                 defer { in2.close(); out2.close() }
-                let outReq2 = try MockOwodWire.readEnv(out2)
-                if case .req(let oid2, "service.call", let params2) = outReq2,
-                   params2["service_id"]?.stringValue == "auth",
-                   params2["action"]?.stringValue == "perm_report",
-                   let argObj2 = params2["arguments"]?.objectValue {
-                    receivedPermReports.append(argObj2)
-                    try MockOwodWire.writeEnv(.resOk(id: oid2, result: ["reported_count": .int(3)]), to: out2)
-                    reconnectReportReceived.fulfill()
-                } else {
-                    throw OwoCtlError.invalidFrame("unexpected post-reconnect outbound frame: \(outReq2)")
+                var sawReconnectReport = false
+                while !sawReconnectReport {
+                    let outReq2 = try MockOwodWire.readEnv(in2)
+                    if case .req(let pid, "state.publish", let p) = outReq2 {
+                        if p["key"]?.stringValue == "permissions",
+                           let gui = p["payload"]?.objectValue?["gui_capable"]?.boolValue {
+                            reconnectGuiCapable.append(gui)
+                        }
+                        try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in2)
+                        continue
+                    }
+                    if case .req(let oid2, "service.call", let params2) = outReq2,
+                       params2["service_id"]?.stringValue == "auth",
+                       params2["action"]?.stringValue == "perm_report",
+                       let argObj2 = params2["arguments"]?.objectValue {
+                        receivedPermReports.append(argObj2)
+                        try MockOwodWire.writeEnv(.resOk(id: oid2, result: ["reported_count": .int(3)]), to: in2)
+                        reconnectReportReceived.fulfill()
+                        sawReconnectReport = true
+                    } else {
+                        throw OwoCtlError.invalidFrame("unexpected post-reconnect unified-session frame: \(outReq2)")
+                    }
                 }
                 while reconnectGuiCapable.items.isEmpty {
                     let frame = try MockOwodWire.readEnv(in2)
@@ -2050,12 +2070,16 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let root = repoRootURL()
         let packageSwift = try String(contentsOf: root.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertTrue(
-            packageSwift.contains(#".package(path: "../owo-macros")"#),
-            "Package.swift must use local monorepo path dependency .package(path: \"../owo-macros\")"
+            packageSwift.contains(#".package(path: "../owo-sdk")"#),
+            "Package.swift must use local monorepo path dependency .package(path: \"../owo-sdk\")"
         )
         XCTAssertFalse(
             packageSwift.contains("owo-macros.git"),
             "Package.swift must not reference remote owo-macros.git URL"
+        )
+        XCTAssertFalse(
+            packageSwift.contains(#".package(path: "../owo-macros")"#),
+            "Package.swift must not host the shared SDK through owo-macros"
         )
 
         for relPath in [
@@ -2543,6 +2567,8 @@ private enum MockOwodWire {
         inSessionId: String,
         outSessionId: String
     ) throws -> (UnixSocketStream, UnixSocketStream) {
+        // Unified product session: one accepted socket owns inbound and outbound RPCs.
+        _ = outSessionId
         let inConn = try server.acceptVerified(timeoutMs: 5_000)
         for expected in ["hello", "config.get", "events.subscribe", "service.register"] {
             let env = try readEnv(inConn)
@@ -2576,25 +2602,7 @@ private enum MockOwodWire {
             }
             try writeEnv(.resOk(id: reqID, result: reply), to: inConn)
         }
-        let outConn = try server.acceptVerified(timeoutMs: 5_000)
-        if case .req(let oid, "hello", _) = try readEnv(outConn) {
-            try writeEnv(.resOk(id: oid, result: [
-                "protocol": .string("owo-ctl"),
-                "negotiated_protocol_version": .string("2.0.0"),
-                "server_protocol_version": .string("2.0.0"),
-                "server_min_protocol_version": .string("2.0.0"),
-                "daemon_version": .string("2.0.0"),
-                "session_id": .string(outSessionId),
-                "max_frame_bytes": .int(262_144),
-                "ping_interval_ms": .int(0),
-                "idle_timeout_ms": .int(45_000),
-                "capabilities": .array([.string("commands"), .string("state")]),
-                "snapshot": .object(["config_rev": .int(1)]),
-                "features": .array([]),
-                "hub_epoch": .int(1),
-            ]), to: outConn)
-        }
-        return (inConn, outConn)
+        return (inConn, inConn)
     }
 }
 

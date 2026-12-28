@@ -8,16 +8,15 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use owo_ctl::{
-    drain_wake_fd, recv_stream_fd, wait_ready, write_frame, AbilityManifest, AudioCmd,
-    ClientIdentity, Clock, CommandSpec, CtlClient, Envelope, ErrorCode, EventEmitParams,
-    EventReactor, EventSpec, EventSubscribeParams, FdPollerWaker, HelloParams, MacroLayerSpec,
-    MacroLayerTrigger, PeerAuthPolicy, PeerRole, PollEvent, PollInterest, RegisterParams, RiskTier,
-    ServiceCallParams, ShmRegion, StatePublishParams, StateWatchParams, StreamFdKind, SummaryState,
-    UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    drain_wake_fd, recv_stream_fd, write_frame, AbilityManifest, AudioCmd, Clock, CommandSpec,
+    DaemonHost, Envelope, ErrorCode, EventEmitParams, EventReactor, EventSpec,
+    EventSubscribeParams, FdPollerWaker, HelloParams, HostEvent, MacroLayerSpec, MacroLayerTrigger,
+    PeerAuthPolicy, PendingStreamOpen, PollEvent, RegisterParams, RiskTier, ServiceCallParams,
+    ShmRegion, StatePublishParams, StateWatchParams, StreamFdKind, SummaryState, SyncCursor,
+    UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_STATE_PAYLOAD_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -2697,9 +2696,7 @@ pub fn run_owod_service_loop_with_wake(
 }
 
 struct BuddyLiveSession {
-    stream: std::os::unix::net::UnixStream,
-    max_frame_bytes: usize,
-    next_req_id: u64,
+    host: DaemonHost<std::os::unix::net::UnixStream>,
     pending_reqs: HashMap<u64, PendingOutboundReq>,
 }
 
@@ -2707,36 +2704,25 @@ fn connect_buddy_session(
     socket_path: &Path,
     service: &Arc<Mutex<BuddyService>>,
 ) -> Result<BuddyLiveSession, BuddyError> {
-    let mut client = CtlClient::connect_with_policy(
+    let pid = std::process::id().max(1);
+    let hello = HelloParams::product(
+        BUDDY_SERVICE_ID,
+        env!("CARGO_PKG_VERSION"),
+        &["commands", "state", "events"],
+        &[FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS],
+    );
+    let mut host = DaemonHost::connect(
         socket_path,
         Duration::from_secs(5),
         &PeerAuthPolicy::default(),
+        &hello,
+        SyncCursor::new(),
     )?;
-
-    let pid = std::process::id().max(1);
-    let hello_res = client.handshake(&HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Product,
-        client: ClientIdentity {
-            service_id: Some(BUDDY_SERVICE_ID.to_owned()),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid,
-            instance_id: format!("owo-buddyd-{pid}"),
-        },
-        capabilities: vec!["commands".into(), "state".into(), "events".into()],
-        features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
-        required_features: Vec::new(),
-    })?;
-    let max_frame_bytes = (hello_res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
 
     // 1. Fetch initial config before registering so biome / buddy.enabled / brain are live,
     //    preserving any HW lease release / audio stop effects on reconnect.
     let mut startup_hw_effects = BuddyEffects::default();
-    let cfg_res = client.call("config.get", Map::new())?;
+    let cfg_res = host.call("config.get", Map::new())?;
     if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
         let cfg_eff = guard.apply_config_map(cfg_map)?;
@@ -2750,7 +2736,7 @@ fn connect_buddy_session(
         "exclude_service".into(),
         Value::String(BUDDY_SERVICE_ID.to_owned()),
     );
-    let _ = client.call("log.subscribe", log_sub)?;
+    let _ = host.call("log.subscribe", log_sub)?;
 
     // 3. Subscribe to `config.changed`, `speak.*`, `mux.*`, and `pty.*` events.
     let ev_sub = EventSubscribeParams {
@@ -2764,7 +2750,7 @@ fn connect_buddy_session(
         since_seq: None,
         extra: Map::new(),
     };
-    let _ = client.call("events.subscribe", to_json_map(&ev_sub)?)?;
+    let _ = host.call("events.subscribe", to_json_map(&ev_sub)?)?;
 
     // 4. Issue additive targeted `state.watch` filters for `hw` and `speak` and apply any
     // pre-existing `hw.display_active` or `speak.*` entries from the initial snapshots.
@@ -2776,7 +2762,7 @@ fn connect_buddy_session(
             hub_epoch: None,
             since_seq: None,
         };
-        let watch_res = client.call("state.watch", to_json_map(&watch)?)?;
+        let watch_res = host.call("state.watch", to_json_map(&watch)?)?;
         if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
             for entry in entries {
@@ -2793,7 +2779,7 @@ fn connect_buddy_session(
     }
 
     // 5. Register `service_id = "buddy"` + `AbilityManifest` LAST so `service.call` cannot race
-    // with the startup `client.call(...)` exchanges above.
+    // with the startup `host.call(...)` exchanges above.
     let reg = RegisterParams {
         service_id: BUDDY_SERVICE_ID.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -2803,32 +2789,19 @@ fn connect_buddy_session(
         host_id: None,
         extra: Map::new(),
     };
-    let _ = client.call("service.register", to_json_map(&reg)?)?;
+    let _ = host.register(&reg)?;
 
-    let mut stream = client.into_inner();
-    let mut next_req_id: u64 = 10_001;
     let mut pending_reqs: HashMap<u64, PendingOutboundReq> = HashMap::new();
 
     // Publish initial bounded `< 4 KiB` state projections and any startup HW lease acquire.
+    let max_frame_bytes = host.max_frame_bytes();
     {
         let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        publish_all_states(&mut stream, &guard, max_frame_bytes)?;
+        publish_all_states(host.stream_mut(), &guard, max_frame_bytes)?;
     }
-    flush_effects(
-        &mut stream,
-        service,
-        &startup_hw_effects,
-        &mut next_req_id,
-        &mut pending_reqs,
-        max_frame_bytes,
-    )?;
+    flush_effects(&mut host, service, &startup_hw_effects, &mut pending_reqs)?;
 
-    Ok(BuddyLiveSession {
-        stream,
-        max_frame_bytes,
-        next_req_id,
-        pending_reqs,
-    })
+    Ok(BuddyLiveSession { host, pending_reqs })
 }
 
 fn serve_buddy_session(
@@ -2840,9 +2813,7 @@ fn serve_buddy_session(
     fatal_error: &mut Option<BuddyError>,
 ) -> owo_ctl::SessionExit {
     match serve_buddy_session_inner(
-        &mut session.stream,
-        session.max_frame_bytes,
-        &mut session.next_req_id,
+        &mut session.host,
         &mut session.pending_reqs,
         service,
         shutdown,
@@ -2859,87 +2830,28 @@ fn serve_buddy_session(
     }
 }
 
-fn send_clean_self_stop(
-    stream: &mut std::os::unix::net::UnixStream,
-    next_req_id: &mut u64,
-    max_frame_bytes: usize,
-) {
-    let req_id = *next_req_id;
-    *next_req_id = next_req_id.saturating_add(2);
+fn send_clean_self_stop(host: &mut DaemonHost<std::os::unix::net::UnixStream>) {
     let mut params = Map::new();
     params.insert(
         "service_id".into(),
         Value::String(BUDDY_SERVICE_ID.to_owned()),
     );
     params.insert("self_stop".into(), Value::Bool(true));
-    if let Err(err) = write_frame(
-        stream,
-        &Envelope::Req {
-            id: req_id,
-            method: "service.stop".to_owned(),
-            params,
-        },
-        max_frame_bytes,
-    ) {
+    let _ = host
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = host
+        .stream_mut()
+        .set_write_timeout(Some(Duration::from_secs(1)));
+    if let Err(err) = host.call("service.stop", params) {
         if !err.is_peer_closed() {
-            eprintln!("owo-buddyd: clean service.stop write failed (continuing exit): {err}");
-        }
-        return;
-    }
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if remaining.is_zero() {
-            break;
-        }
-        match wait_ready(stream.as_raw_fd(), PollInterest::Readable, remaining) {
-            Ok(ready) if ready.readable => {
-                let _ = stream.set_read_timeout(Some(remaining));
-                match owo_ctl::read_frame(stream, max_frame_bytes) {
-                    Ok(Envelope::ResOk { id, .. }) if id == req_id => break,
-                    Ok(Envelope::ResErr { id, error }) if id == req_id => {
-                        eprintln!(
-                            "owo-buddyd: clean service.stop rejected (continuing exit): {}",
-                            error.message
-                        );
-                        break;
-                    }
-                    Ok(Envelope::Notify { method, params, .. }) if method == "stream.open" => {
-                        // Drain trailing 4-byte stream_id tag + SCM_RIGHTS FD so framing stays synced.
-                        let kind = match params.get("fd_kind").and_then(Value::as_str) {
-                            Some("socket") => StreamFdKind::Socket,
-                            Some("blob") => StreamFdKind::Blob,
-                            _ => StreamFdKind::Shm,
-                        };
-                        let mut tag = [0u8; 4];
-                        if recv_stream_fd(stream.as_raw_fd(), &mut tag, kind).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(_) => continue,
-                    Err(err) => {
-                        if !err.is_peer_closed() {
-                            eprintln!(
-                                "owo-buddyd: clean service.stop read failed (continuing exit): {err}"
-                            );
-                        }
-                        break;
-                    }
-                }
-            }
-            Ok(_) => break,
-            Err(err) => {
-                eprintln!("owo-buddyd: clean service.stop wait failed (continuing exit): {err}");
-                break;
-            }
+            eprintln!("owo-buddyd: clean service.stop failed (continuing exit): {err}");
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn serve_buddy_session_inner(
-    stream: &mut std::os::unix::net::UnixStream,
-    max_frame_bytes: usize,
-    next_req_id: &mut u64,
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
     pending_reqs: &mut HashMap<u64, PendingOutboundReq>,
     service: &Arc<Mutex<BuddyService>>,
     shutdown: &AtomicBool,
@@ -2949,8 +2861,12 @@ fn serve_buddy_session_inner(
     const TOK_STREAM: usize = 1;
     const TOK_WAKE: usize = 2;
 
+    let stream_fd = host.raw_fd().ok_or_else(|| {
+        BuddyError::Ctl(owo_ctl::CtlError::InvalidFrame(
+            "missing buddy socket fd".into(),
+        ))
+    })?;
     let mut reactor = EventReactor::new()?;
-    let stream_fd = stream.as_raw_fd();
     reactor.register_read(stream_fd, TOK_STREAM)?;
     if let Some(wfd) = wake_fd {
         reactor.register_read(wfd, TOK_WAKE)?;
@@ -3001,90 +2917,87 @@ fn serve_buddy_session_inner(
             }
             guard.tick()?
         };
-        flush_effects(
-            stream,
-            service,
-            &tick_effects,
-            next_req_id,
-            pending_reqs,
-            max_frame_bytes,
-        )?;
+        flush_effects(host, service, &tick_effects, pending_reqs)?;
 
-        let poll_timeout = {
-            let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-            guard.idle_poll_timeout()
-        };
-        let effective_timeout = if reactor_guard.wake_fd.is_some() {
-            poll_timeout
-        } else {
-            let cap = Duration::from_millis(50);
-            Some(poll_timeout.map_or(cap, |t| t.min(cap)))
-        };
+        if !host.has_pending() {
+            let poll_timeout = {
+                let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                guard.idle_poll_timeout()
+            };
+            let effective_timeout = if reactor_guard.wake_fd.is_some() {
+                poll_timeout
+            } else {
+                let cap = Duration::from_millis(50);
+                Some(poll_timeout.map_or(cap, |t| t.min(cap)))
+            };
 
-        reactor_guard
-            .reactor
-            .wait(&mut events, effective_timeout)
-            .map_err(BuddyError::Ctl)?;
+            reactor_guard
+                .reactor
+                .wait(&mut events, effective_timeout)
+                .map_err(BuddyError::Ctl)?;
 
-        let mut stream_readable = false;
-        let mut stream_hangup = false;
-        for ev in &events {
-            if ev.token == TOK_WAKE {
-                if let Some(wfd) = reactor_guard.wake_fd {
-                    let _ = drain_wake_fd(wfd);
+            let mut stream_readable = false;
+            let mut stream_hangup = false;
+            for ev in &events {
+                if ev.token == TOK_WAKE {
+                    if let Some(wfd) = reactor_guard.wake_fd {
+                        let _ = drain_wake_fd(wfd);
+                        if ev.hangup {
+                            let _ = reactor_guard.reactor.deregister(wfd);
+                            reactor_guard.wake_fd = None;
+                        }
+                    }
+                } else if ev.token == TOK_STREAM {
+                    if ev.readable {
+                        stream_readable = true;
+                    }
                     if ev.hangup {
-                        let _ = reactor_guard.reactor.deregister(wfd);
-                        reactor_guard.wake_fd = None;
+                        stream_hangup = true;
                     }
                 }
-            } else if ev.token == TOK_STREAM {
-                if ev.readable {
-                    stream_readable = true;
-                }
-                if ev.hangup {
-                    stream_hangup = true;
-                }
             }
-        }
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        if !stream_readable {
-            if stream_hangup {
-                return Ok(owo_ctl::SessionExit::Disconnected);
+            if shutdown.load(Ordering::Acquire) {
+                break;
             }
-            continue;
+            if !stream_readable {
+                if stream_hangup {
+                    return Ok(owo_ctl::SessionExit::Disconnected);
+                }
+                continue;
+            }
         }
 
-        let env = match owo_ctl::read_frame(stream, max_frame_bytes) {
-            Ok(e) => e,
+        let host_ev = match host.next_event() {
+            Ok(ev) => ev,
             Err(err) if err.is_peer_closed() => return Ok(owo_ctl::SessionExit::Disconnected),
             Err(err) => return Err(BuddyError::Ctl(err)),
         };
 
-        match env {
-            Envelope::Ping { ts_ms } => {
-                write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+        match host_ev {
+            HostEvent::Exit(owo_ctl::SessionExit::Shutdown) => {
+                let (_, shut_effects) = {
+                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                    guard.shutdown_cleanly()?
+                };
+                let _ = flush_effects(host, service, &shut_effects, pending_reqs);
+                *exit_reason = DaemonExitReason::ShutdownSignal;
+                return Ok(owo_ctl::SessionExit::Shutdown);
             }
-            Envelope::Pong { .. } => {}
-            Envelope::Notify { method, params, .. } => {
-                if method == "lifecycle.quit" {
-                    let (_, shut_effects) = {
+            HostEvent::Exit(exit) => return Ok(exit),
+            HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
+                let kind = notify.fd_kind.unwrap_or(StreamFdKind::Shm);
+                if kind == StreamFdKind::Shm {
+                    if let Ok(region) = ShmRegion::map_from_fd(&fd, true) {
                         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                        guard.shutdown_cleanly()?
-                    };
-                    let _ = flush_effects(
-                        stream,
-                        service,
-                        &shut_effects,
-                        next_req_id,
-                        pending_reqs,
-                        max_frame_bytes,
-                    );
-                    *exit_reason = DaemonExitReason::ShutdownSignal;
-                    return Ok(owo_ctl::SessionExit::Shutdown);
-                } else if method == "stream.open" {
-                    handle_incoming_stream_open(stream, &params, service)?;
+                        let _ = guard.attach_shm_stream(notify.stream_id, region);
+                    }
+                } else {
+                    drop(fd);
+                }
+            }
+            HostEvent::Notify { method, params, .. } => {
+                if method == "stream.open" {
+                    handle_incoming_stream_open(host.stream_mut(), &params, service)?;
                 } else {
                     let effects = {
                         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
@@ -3095,17 +3008,10 @@ fn serve_buddy_session_inner(
                             reconnect_after_ms: owo_ctl::parse_hub_draining_reconnect_ms(&params),
                         });
                     }
-                    flush_effects(
-                        stream,
-                        service,
-                        &effects,
-                        next_req_id,
-                        pending_reqs,
-                        max_frame_bytes,
-                    )?;
+                    flush_effects(host, service, &effects, pending_reqs)?;
                 }
             }
-            Envelope::Req { id, method, params } => {
+            HostEvent::Request { id, method, params } => {
                 if method == "service.call" {
                     let action = params
                         .get("action")
@@ -3119,14 +3025,7 @@ fn serve_buddy_session_inner(
                             let err = BuddyError::InvalidParams(
                                 "service.call arguments must be a JSON object".into(),
                             );
-                            write_frame(
-                                stream,
-                                &Envelope::ResErr {
-                                    id,
-                                    error: err.to_error_object(),
-                                },
-                                max_frame_bytes,
-                            )?;
+                            host.reply_err(id, err.to_error_object())?;
                             continue;
                         }
                     };
@@ -3138,63 +3037,31 @@ fn serve_buddy_session_inner(
 
                     match dispatch_res {
                         Ok(outcome) => {
-                            write_frame(
-                                stream,
-                                &Envelope::ResOk {
-                                    id,
-                                    result: outcome.result,
-                                },
-                                max_frame_bytes,
-                            )?;
-                            flush_effects(
-                                stream,
-                                service,
-                                &outcome.effects,
-                                next_req_id,
-                                pending_reqs,
-                                max_frame_bytes,
-                            )?;
+                            host.reply_ok(id, outcome.result)?;
+                            flush_effects(host, service, &outcome.effects, pending_reqs)?;
                         }
                         Err(err) => {
-                            write_frame(
-                                stream,
-                                &Envelope::ResErr {
-                                    id,
-                                    error: err.to_error_object(),
-                                },
-                                max_frame_bytes,
-                            )?;
+                            host.reply_err(id, err.to_error_object())?;
                         }
                     }
                 } else {
-                    write_frame(
-                        stream,
-                        &Envelope::ResErr {
-                            id,
-                            error: owo_ctl::ErrorObject::new(
-                                ErrorCode::MethodNotFound,
-                                format!("owo-buddyd does not handle direct method '{method}'"),
-                            ),
-                        },
-                        max_frame_bytes,
+                    host.reply_err(
+                        id,
+                        owo_ctl::ErrorObject::new(
+                            ErrorCode::MethodNotFound,
+                            format!("owo-buddyd does not handle direct method '{method}'"),
+                        ),
                     )?;
                 }
             }
-            Envelope::ResOk { id, result } => match pending_reqs.remove(&id) {
+            HostEvent::Response(Envelope::ResOk { id, result }) => match pending_reqs.remove(&id) {
                 Some(PendingOutboundReq::ConfigGet) => {
                     if let Some(Value::Object(cfg_map)) = result.get("config") {
                         let effects = {
                             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                             guard.apply_config_map(cfg_map)?
                         };
-                        flush_effects(
-                            stream,
-                            service,
-                            &effects,
-                            next_req_id,
-                            pending_reqs,
-                            max_frame_bytes,
-                        )?;
+                        flush_effects(host, service, &effects, pending_reqs)?;
                     }
                 }
                 Some(PendingOutboundReq::HwLeaseAcquire { tier, generation }) => {
@@ -3213,14 +3080,7 @@ fn serve_buddy_session_inner(
                                 generation,
                             })?
                         };
-                        flush_effects(
-                            stream,
-                            service,
-                            &effects,
-                            next_req_id,
-                            pending_reqs,
-                            max_frame_bytes,
-                        )?;
+                        flush_effects(host, service, &effects, pending_reqs)?;
                     }
                 }
                 Some(
@@ -3230,7 +3090,7 @@ fn serve_buddy_session_inner(
                 )
                 | None => {}
             },
-            Envelope::ResErr { id, .. } => match pending_reqs.remove(&id) {
+            HostEvent::Response(Envelope::ResErr { id, .. }) => match pending_reqs.remove(&id) {
                 Some(PendingOutboundReq::HwAssetUpload { digest }) => {
                     let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                     let _ = guard.handle_hw_reply(HwReply::AssetUploadFailed { digest })?;
@@ -3249,7 +3109,7 @@ fn serve_buddy_session_inner(
                 Some(PendingOutboundReq::ConfigGet | PendingOutboundReq::HwLeaseRelease) | None => {
                 }
             },
-            _ => {}
+            HostEvent::Response(_) => {}
         }
     }
 
@@ -3258,16 +3118,9 @@ fn serve_buddy_session_inner(
         .map_err(|_| BuddyError::LockPoisoned)
         .and_then(|mut guard| guard.shutdown_cleanly())
     {
-        let _ = flush_effects(
-            stream,
-            service,
-            &shut_effects,
-            next_req_id,
-            pending_reqs,
-            max_frame_bytes,
-        );
+        let _ = flush_effects(host, service, &shut_effects, pending_reqs);
     }
-    send_clean_self_stop(stream, next_req_id, max_frame_bytes);
+    send_clean_self_stop(host);
     *exit_reason = DaemonExitReason::ShutdownSignal;
     Ok(owo_ctl::SessionExit::Shutdown)
 }
@@ -3313,24 +3166,23 @@ fn handle_incoming_stream_open(
     Ok(())
 }
 
-fn flush_effects<W: io::Write>(
-    stream: &mut W,
+fn flush_effects<S: io::Read + io::Write>(
+    host: &mut DaemonHost<S>,
     service: &Arc<Mutex<BuddyService>>,
     effects: &BuddyEffects,
-    next_req_id: &mut u64,
     pending_reqs: &mut HashMap<u64, PendingOutboundReq>,
-    max_frame_bytes: usize,
 ) -> Result<(), BuddyError> {
+    let max_frame_bytes = host.max_frame_bytes();
     if effects.state_dirty {
         let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        publish_ambient_and_minigame_states(stream, &guard, max_frame_bytes)?;
+        publish_ambient_and_minigame_states(host.stream_mut(), &guard, max_frame_bytes)?;
     }
     if effects.pack_updated {
         let summary_map = {
             let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
             guard.pack_index_state_map()?
         };
-        publish_pack_index_state_map(stream, summary_map.clone(), max_frame_bytes)?;
+        publish_pack_index_state_map(host.stream_mut(), summary_map.clone(), max_frame_bytes)?;
         let emit = EventEmitParams {
             topic: EVENT_TOPIC_PACK_UPDATED.to_owned(),
             source_service: BUDDY_SERVICE_ID.to_owned(),
@@ -3340,30 +3192,11 @@ fn flush_effects<W: io::Write>(
             origin_host: None,
             hop_count: None,
         };
-        write_frame(
-            stream,
-            &Envelope::Notify {
-                method: "events.emit".to_owned(),
-                seq: None,
-                ts_ms: None,
-                params: to_json_map(&emit)?,
-            },
-            max_frame_bytes,
-        )?;
+        host.send_notify("events.emit", to_json_map(&emit)?)?;
     }
     if effects.refresh_config {
-        let req_id = *next_req_id;
-        *next_req_id = next_req_id.saturating_add(2);
+        let req_id = host.send_request("config.get", Map::new())?;
         pending_reqs.insert(req_id, PendingOutboundReq::ConfigGet);
-        write_frame(
-            stream,
-            &Envelope::Req {
-                id: req_id,
-                method: "config.get".to_owned(),
-                params: Map::new(),
-            },
-            max_frame_bytes,
-        )?;
     }
     for audio_cmd in &effects.audio_cmds {
         let emit = EventEmitParams {
@@ -3375,20 +3208,9 @@ fn flush_effects<W: io::Write>(
             origin_host: None,
             hop_count: None,
         };
-        write_frame(
-            stream,
-            &Envelope::Notify {
-                method: "events.emit".to_owned(),
-                seq: None,
-                ts_ms: None,
-                params: to_json_map(&emit)?,
-            },
-            max_frame_bytes,
-        )?;
+        host.send_notify("events.emit", to_json_map(&emit)?)?;
     }
     for hw_call in &effects.hw_calls {
-        let req_id = *next_req_id;
-        *next_req_id = next_req_id.saturating_add(2);
         let kind = match hw_call {
             HwIntent::LeaseAcquire {
                 tier, generation, ..
@@ -3404,7 +3226,6 @@ fn flush_effects<W: io::Write>(
             },
             HwIntent::LeaseRelease { .. } => PendingOutboundReq::HwLeaseRelease,
         };
-        pending_reqs.insert(req_id, kind);
         let call = ServiceCallParams {
             service_id: crate::hw_push::HW_SERVICE_ID.to_owned(),
             action: hw_call.action_name().to_owned(),
@@ -3416,15 +3237,8 @@ fn flush_effects<W: io::Write>(
             target_host: None,
             approval_token: None,
         };
-        write_frame(
-            stream,
-            &Envelope::Req {
-                id: req_id,
-                method: "service.call".to_owned(),
-                params: to_json_map(&call)?,
-            },
-            max_frame_bytes,
-        )?;
+        let req_id = host.send_request("service.call", to_json_map(&call)?)?;
+        pending_reqs.insert(req_id, kind);
     }
     Ok(())
 }
@@ -3562,7 +3376,13 @@ fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, BuddyError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use owo_ctl::read_frame;
+    use owo_ctl::{
+        read_frame, CallerOrigin, CtlClient, VerifiedPeer, MAX_FRAME_BYTES, PROTOCOL_NAME,
+        PROTOCOL_VERSION_STR,
+    };
+    use serde_json::json;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
 
     fn decode_all_envelopes(bytes: &[u8]) -> Result<Vec<Envelope>, Box<dyn std::error::Error>> {
         let mut cursor = io::Cursor::new(bytes);
@@ -3571,6 +3391,75 @@ mod tests {
             out.push(read_frame(&mut cursor, MAX_FRAME_BYTES)?);
         }
         Ok(out)
+    }
+
+    fn test_daemon_host_pair(
+    ) -> Result<(DaemonHost<UnixStream>, UnixStream), Box<dyn std::error::Error>> {
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let server_thread = std::thread::spawn(move || -> Result<UnixStream, String> {
+            let Envelope::Req { id, .. } =
+                read_frame(&mut server_sock, MAX_FRAME_BYTES).map_err(|e| e.to_string())?
+            else {
+                return Err("expected hello".into());
+            };
+            let res: Map<String, Value> = serde_json::from_value(json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": PROTOCOL_VERSION_STR,
+                "server_protocol_version": PROTOCOL_VERSION_STR,
+                "server_min_protocol_version": PROTOCOL_VERSION_STR,
+                "daemon_version": "2.0.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 0,
+                "idle_timeout_ms": 45000,
+                "capabilities": [],
+                "snapshot": { "config_rev": 1 },
+                "features": [],
+                "hub_epoch": 1
+            }))
+            .map_err(|e| e.to_string())?;
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk { id, result: res },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(server_sock)
+        });
+        let peer = VerifiedPeer {
+            euid: 501,
+            egid: 20,
+            pid: 100,
+            pidversion: 1,
+            audit_token: [501, 501, 20, 501, 20, 100, 1, 1],
+            origin: CallerOrigin::LocalCli,
+            code_signing: None,
+        };
+        let hello = HelloParams::product(BUDDY_SERVICE_ID, "2.0.0", &["state"], &[]);
+        let host = DaemonHost::from_client(
+            CtlClient::from_stream(client_sock, peer),
+            &hello,
+            SyncCursor::new(),
+        )?;
+        let peer_sock = server_thread.join().map_err(|_| "server panicked")??;
+        peer_sock.set_nonblocking(true)?;
+        Ok((host, peer_sock))
+    }
+
+    fn drain_socket_envelopes(
+        sock: &mut UnixStream,
+    ) -> Result<Vec<Envelope>, Box<dyn std::error::Error>> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match sock.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        decode_all_envelopes(&buf)
     }
 
     #[test]
@@ -3626,23 +3515,15 @@ mod tests {
 
         // 2. Routine ambient tick (state_dirty = true, pack_updated = false) must emit
         //    buddy.ambient + buddy.minigame and ZERO buddy.pack_index / buddy.pack.updated frames.
-        let mut ambient_buf = Vec::new();
-        let mut next_req_id = 1u64;
+        let (mut host, mut peer_sock) = test_daemon_host_pair()?;
         let mut pending = HashMap::new();
         let ambient_effects = BuddyEffects {
             state_dirty: true,
             pack_updated: false,
             ..BuddyEffects::default()
         };
-        flush_effects(
-            &mut ambient_buf,
-            &shared,
-            &ambient_effects,
-            &mut next_req_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-        )?;
-        let ambient_frames = decode_all_envelopes(&ambient_buf)?;
+        flush_effects(&mut host, &shared, &ambient_effects, &mut pending)?;
+        let ambient_frames = drain_socket_envelopes(&mut peer_sock)?;
         let ambient_keys: Vec<String> = ambient_frames
             .iter()
             .filter_map(|env| match env {
@@ -3673,21 +3554,13 @@ mod tests {
         );
 
         // 3. Genuine pack update (pack_updated = true) emits buddy.pack_index + buddy.pack.updated.
-        let mut pack_buf = Vec::new();
         let pack_effects = BuddyEffects {
             state_dirty: true,
             pack_updated: true,
             ..BuddyEffects::default()
         };
-        flush_effects(
-            &mut pack_buf,
-            &shared,
-            &pack_effects,
-            &mut next_req_id,
-            &mut pending,
-            MAX_FRAME_BYTES,
-        )?;
-        let pack_frames = decode_all_envelopes(&pack_buf)?;
+        flush_effects(&mut host, &shared, &pack_effects, &mut pending)?;
+        let pack_frames = drain_socket_envelopes(&mut peer_sock)?;
         let pack_keys: Vec<String> = pack_frames
             .iter()
             .filter_map(|env| match env {

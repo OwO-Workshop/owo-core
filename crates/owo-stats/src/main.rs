@@ -1,28 +1,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use owo_ctl::{Clock, ServiceInstanceLock, UptimeClock, resolve_socket_path};
+use owo_ctl::{resolve_socket_path, Clock, ServiceInstanceLock, SignalWake, UptimeClock};
 use owo_stats::{
-    DEFAULT_CADENCE_MS, MAX_CADENCE_MS, MIN_CADENCE_MS, MacosMetricsSampler, MetricsSampler,
-    SERVICE_ID, SessionsSummary, StatsConfig, StatsDaemon, StatsSnapshot, UsageMetrics,
-    current_memory_footprint, validate_cadence_ms,
+    current_memory_footprint, validate_cadence_ms, MacosMetricsSampler, MetricsSampler,
+    SessionsSummary, StatsConfig, StatsDaemon, StatsSnapshot, UsageMetrics, DEFAULT_CADENCE_MS,
+    MAX_CADENCE_MS, MIN_CADENCE_MS, SERVICE_ID,
 };
-
-/// Async-signal-safe shutdown flag + self-pipe write descriptor for `SIGINT`/`SIGTERM`.
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-    let fd = SIGNAL_WAKE_FD.load(Ordering::Acquire);
-    if fd >= 0 {
-        let byte: [u8; 1] = [1];
-        // SAFETY: `write(2)` is POSIX async-signal-safe and `byte` is stack-allocated.
-        let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
-    }
-}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliOpts {
@@ -61,9 +46,9 @@ fn parse_args(args: &[String]) -> Result<CliOpts, String> {
                 let Some(val) = args.get(idx + 1) else {
                     return Err("--cadence-ms requires an integer (500..=1000)".to_owned());
                 };
-                let parsed = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --cadence-ms '{val}' (expected integer 500..=1000)"))?;
+                let parsed = val.parse::<u64>().map_err(|_| {
+                    format!("invalid --cadence-ms '{val}' (expected integer 500..=1000)")
+                })?;
                 validate_cadence_ms(parsed).map_err(|err| err.to_string())?;
                 opts.cadence_ms = Some(parsed);
                 idx += 2;
@@ -179,31 +164,25 @@ fn main() -> ExitCode {
         }
     };
 
-    STOP_REQUESTED.store(false, Ordering::SeqCst);
-    SIGNAL_WAKE_FD.store(-1, Ordering::Release);
-    // SAFETY: `handle_shutdown_signal` only performs atomic operations and async-signal-safe `write(2)`.
-    unsafe {
-        libc::signal(
-            libc::SIGINT,
-            handle_shutdown_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGTERM,
-            handle_shutdown_signal as *const () as libc::sighandler_t,
-        );
-    }
+    let signal_wake = match SignalWake::install() {
+        Ok(sw) => sw,
+        Err(err) => {
+            eprintln!("owo-stats signal wake setup error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let clock = Arc::new(UptimeClock::new());
-    let res = StatsDaemon::run_reconnecting(
+    let res = StatsDaemon::run_reconnecting_with_wake(
         &socket_path,
         config,
         opts.cadence_ms.is_none(),
         MacosMetricsSampler::new,
         clock,
-        &STOP_REQUESTED,
-        Some(&SIGNAL_WAKE_FD),
+        signal_wake.stop_flag(),
+        Some(signal_wake.read_fd()),
     );
-    SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+    drop(signal_wake);
 
     match res {
         Ok(()) => ExitCode::SUCCESS,

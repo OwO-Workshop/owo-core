@@ -2,24 +2,25 @@
 
 //! Leaf async `owo-ctl` v2 transport seam shared downward by `daemon.rs` and `bridge_stdio.rs`.
 //!
-//! Owns `u32 BE` length-prefixed framing (`RawFrameReader`, `write_raw_frame`, `EnvelopeReader`,
-//! `write_envelope`), `MAX_FRAME_BYTES`/`MAX_JSON_DEPTH`/UTF-8 validation, verified `AF_UNIX`
-//! connect + build peer-auth policy resolution, cold-`launchd` post-`hello` peer re-verification,
-//! and unexpected `stream.open` `SCM_RIGHTS` FD draining. Designed to swap cleanly onto
-//! `owo-ctl`'s optional Tokio adapter once `OwO-Workshop/owo-core#587` lands.
+//! Framing, verified connect, cold-`launchd` re-verification, and unexpected `stream.open`
+//! draining are owned by `owo_ctl::tokio_host`. This module keeps the product-facing names
+//! used by the OSRS daemon and signed stdio bridge.
 
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use owo_ctl::error::CtlError;
 use owo_ctl::model::Envelope;
 use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
-use owo_ctl::stream::{StreamFdKind, StreamTransport};
-use owo_ctl::{StreamOpenNotify, is_launchd_socket_activation_peer};
-use serde_json::{Map, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
+use owo_ctl::tokio_host::{
+    AsyncFrameReader, DEFAULT_STREAM_FD_DRAIN_TIMEOUT,
+    connect_verified_async as ctl_connect_verified_async, drain_unexpected_stream_open_async,
+    reverify_post_hello_peer as ctl_reverify_post_hello_peer,
+    reverify_post_hello_peer_async as ctl_reverify_post_hello_peer_async, write_envelope_async,
+    write_raw_frame_async,
+};
+use serde_json::Map;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 
 use crate::error::DaemonError;
@@ -37,7 +38,6 @@ pub const MAX_FRAME_BYTES: usize = owo_ctl::MAX_FRAME_BYTES;
 pub const MAX_JSON_DEPTH: usize = owo_ctl::MAX_JSON_DEPTH;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const STREAM_FD_RECV_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Resolves the `owod.sock` path via `owo_ctl::transport` (fail-closed, zero `/tmp` fallback).
 pub fn resolve_socket_path(cli_socket: Option<&Path>) -> Result<PathBuf, DaemonError> {
@@ -61,28 +61,14 @@ pub async fn default_peer_auth_policy_async() -> Result<PeerAuthPolicy, DaemonEr
 }
 
 /// Validates a raw JSON wire frame payload (non-empty, no trailing CR/LF, valid UTF-8,
-/// and nesting depth within [`MAX_JSON_DEPTH`]).
+/// and nesting depth within [`MAX_JSON_DEPTH`]). Full JSON parse stays with envelope readers.
 pub fn validate_raw_json_payload(payload: &[u8]) -> Result<(), DaemonError> {
-    if payload.is_empty() {
-        return Err(CtlError::InvalidFrame("zero-length payload is forbidden".into()).into());
-    }
-    if matches!(payload.last(), Some(b'\n' | b'\r')) {
-        return Err(
-            CtlError::InvalidFrame("trailing CR/LF is forbidden on wire frames".into()).into(),
-        );
-    }
-    let _ = std::str::from_utf8(payload)
-        .map_err(|err| CtlError::InvalidUtf8(format!("invalid UTF-8 payload: {err}")))?;
-    owo_ctl::codec::check_json_depth(payload, MAX_JSON_DEPTH)?;
-    Ok(())
+    Ok(owo_ctl::tokio_host::validate_raw_payload_bytes(payload)?)
 }
 
-/// Cancel-safe exact-boundary `u32 BE` raw JSON frame reader preserving payload bytes 1:1.
+/// Cancel-safe exact-boundary `u32 BE` raw JSON frame reader backed by [`AsyncFrameReader`].
 pub struct RawFrameReader {
-    header: [u8; 4],
-    header_pos: usize,
-    body: Vec<u8>,
-    body_pos: usize,
+    inner: AsyncFrameReader,
 }
 
 impl Default for RawFrameReader {
@@ -95,10 +81,7 @@ impl RawFrameReader {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            header: [0u8; 4],
-            header_pos: 0,
-            body: Vec::new(),
-            body_pos: 0,
+            inner: AsyncFrameReader::new(),
         }
     }
 
@@ -107,67 +90,16 @@ impl RawFrameReader {
         &mut self,
         reader: &mut R,
     ) -> Result<Option<Vec<u8>>, DaemonError> {
-        loop {
-            if self.header_pos < 4 {
-                let n = reader.read(&mut self.header[self.header_pos..]).await?;
-                if n == 0 {
-                    if self.header_pos == 0 {
-                        return Ok(None);
-                    }
-                    return Err(DaemonError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated u32 BE frame header at EOF",
-                    )));
-                }
-                self.header_pos += n;
-                if self.header_pos < 4 {
-                    continue;
-                }
-                let word = u32::from_be_bytes(self.header);
-                let len = match owo_ctl::codec::validate_frame_len(word, MAX_FRAME_BYTES) {
-                    Ok(len) => len,
-                    Err(err) => {
-                        self.header_pos = 0;
-                        return Err(err.into());
-                    }
-                };
-                self.body.resize(len, 0);
-                self.body_pos = 0;
-            }
-
-            let n = reader.read(&mut self.body[self.body_pos..]).await?;
-            if n == 0 {
-                return Err(DaemonError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated JSON frame body at EOF",
-                )));
-            }
-            self.body_pos += n;
-            if self.body_pos == self.body.len() {
-                let payload = std::mem::take(&mut self.body);
-                self.header_pos = 0;
-                self.body_pos = 0;
-                validate_raw_json_payload(&payload)?;
-                return Ok(Some(payload));
-            }
-        }
+        Ok(self.inner.next_raw_payload(reader).await?)
     }
 }
 
-/// Writes a validated `u32 BE` length-prefixed raw JSON frame and flushes immediately.
+/// Writes a validated `u32 BE` length-prefixed raw JSON frame via `owo_ctl::tokio_host`.
 pub async fn write_raw_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), DaemonError> {
-    let len = u32::try_from(payload.len()).map_err(|_| CtlError::FrameTooLarge {
-        len: payload.len(),
-        max: MAX_FRAME_BYTES,
-    })?;
-    let _ = owo_ctl::codec::validate_frame_len(len, MAX_FRAME_BYTES)?;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(payload).await?;
-    writer.flush().await?;
-    Ok(())
+    Ok(write_raw_frame_async(writer, payload, MAX_FRAME_BYTES).await?)
 }
 
 /// Typed `owo_ctl::model::Envelope` reader layered over [`RawFrameReader`].
@@ -207,159 +139,53 @@ pub async fn write_envelope<W: AsyncWrite + Unpin>(
     envelope: &Envelope,
 ) -> Result<(), DaemonError> {
     envelope.validate()?;
-    let bytes = serde_json::to_vec(envelope)?;
-    write_raw_frame(writer, &bytes).await
+    Ok(write_envelope_async(writer, envelope, MAX_FRAME_BYTES).await?)
 }
 
-/// Re-verifies peer credentials after `hello` completes when the initial connect landed on a cold
-/// macOS `launchd` socket-activation stub (`uid == 0, pid == 1`).
+/// Re-verifies peer credentials after `hello` via `owo_ctl::tokio_host`.
 pub fn reverify_post_hello_peer(
     initial_peer: &VerifiedPeer,
     policy: &PeerAuthPolicy,
     reverify: impl FnOnce(&PeerAuthPolicy) -> Result<VerifiedPeer, CtlError>,
 ) -> Result<VerifiedPeer, DaemonError> {
-    if !is_launchd_socket_activation_peer(initial_peer.euid, initial_peer.pid) {
-        return Ok(initial_peer.clone());
-    }
-    let refreshed = reverify(policy)?;
-    if is_launchd_socket_activation_peer(refreshed.euid, refreshed.pid) {
-        return Err(CtlError::PeerAuth(
-            "cold launchd peer did not transition to user-UID daemon after hello handshake".into(),
-        )
-        .into());
-    }
-    if policy.verify_code_signing && refreshed.code_signing.is_none() {
-        return Err(CtlError::PeerAuth(
-            "post-handshake re-verification omitted required code-signing identity".into(),
-        )
-        .into());
-    }
-    Ok(refreshed)
+    Ok(ctl_reverify_post_hello_peer(
+        initial_peer,
+        policy,
+        reverify,
+    )?)
 }
 
-/// Async post-`hello` peer re-verification for a connected [`UnixStream`].
+/// Async post-`hello` peer re-verification via `owo_ctl::tokio_host`.
 pub async fn reverify_post_hello_peer_async(
     stream: &UnixStream,
     initial_peer: &VerifiedPeer,
     policy: &PeerAuthPolicy,
 ) -> Result<VerifiedPeer, DaemonError> {
-    if !is_launchd_socket_activation_peer(initial_peer.euid, initial_peer.pid) {
-        return Ok(initial_peer.clone());
-    }
-    // SAFETY: `F_DUPFD_CLOEXEC` atomically duplicates a live socket descriptor with `FD_CLOEXEC`.
-    let dup_raw = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_raw < 0 {
-        return Err(DaemonError::Io(io::Error::last_os_error()));
-    }
-    // SAFETY: `dup_raw` is a fresh descriptor returned by `fcntl`.
-    let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
-    let peer_clone = initial_peer.clone();
-    let policy_clone = policy.clone();
-    tokio::task::spawn_blocking(move || {
-        reverify_post_hello_peer(&peer_clone, &policy_clone, |p| {
-            owo_ctl::verify_client_peer_with_policy(dup_fd.as_raw_fd(), p)
-        })
-    })
-    .await
-    .map_err(|err| DaemonError::Protocol(format!("peer re-verification task join error: {err}")))?
+    Ok(ctl_reverify_post_hello_peer_async(stream, initial_peer, policy).await?)
 }
 
-/// Connects outbound-only to `socket_path` via `owo_ctl::transport::connect_verified_with_policy`
-/// and converts the verified socket into a non-blocking Tokio [`UnixStream`].
+/// Connects outbound-only to `socket_path` via `owo_ctl::tokio_host`.
 pub async fn connect_verified_async(
     socket_path: &Path,
     policy: &PeerAuthPolicy,
 ) -> Result<(UnixStream, VerifiedPeer), DaemonError> {
-    let path = socket_path.to_path_buf();
-    let policy = policy.clone();
-    let (std_stream, peer) = tokio::task::spawn_blocking(move || {
-        let (stream, peer) =
-            owo_ctl::transport::connect_verified_with_policy(&path, CONNECT_TIMEOUT, &policy)?;
-        stream
-            .set_read_timeout(None)
-            .map_err(|err| CtlError::io("clear read timeout", err))?;
-        stream
-            .set_write_timeout(None)
-            .map_err(|err| CtlError::io("clear write timeout", err))?;
-        stream
-            .set_nonblocking(true)
-            .map_err(|err| CtlError::io("set_nonblocking", err))?;
-        Ok::<_, CtlError>((stream, peer))
-    })
-    .await
-    .map_err(|err| DaemonError::Protocol(format!("connect task join error: {err}")))??;
-
-    let stream = UnixStream::from_std(std_stream)?;
-    Ok((stream, peer))
-}
-
-async fn try_ctl_read_async<T>(
-    stream: &UnixStream,
-    mut op: impl FnMut(RawFd) -> Result<T, CtlError>,
-) -> Result<T, DaemonError> {
-    loop {
-        stream.readable().await?;
-        let mut ctl_err: Option<CtlError> = None;
-        let res = stream.try_io(Interest::READABLE, || match op(stream.as_raw_fd()) {
-            Ok(val) => Ok(val),
-            Err(CtlError::Timeout(_)) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            Err(err) => {
-                ctl_err = Some(err);
-                Err(io::Error::other("owo-ctl stream read failed"))
-            }
-        });
-        match res {
-            Ok(val) => return Ok(val),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => {
-                if let Some(ctl) = ctl_err {
-                    return Err(ctl.into());
-                }
-                return Err(DaemonError::Io(err));
-            }
-        }
-    }
-}
-
-fn resolve_stream_fd_kind(notify: &StreamOpenNotify) -> Option<StreamFdKind> {
-    if let Some(fd_kind) = notify.fd_kind {
-        return Some(fd_kind);
-    }
-    match notify.transport {
-        Some(StreamTransport::Shm) => Some(StreamFdKind::Shm),
-        Some(StreamTransport::Fd) => Some(StreamFdKind::Socket),
-        _ => None,
-    }
+    Ok(ctl_connect_verified_async(socket_path, CONNECT_TIMEOUT, policy).await?)
 }
 
 /// Validates an unexpected `stream.open` notification and drains any accompanying `SCM_RIGHTS` FD
 /// so the control stream stays framed cleanly.
 pub async fn drain_unexpected_stream_open(
     stream: &UnixStream,
-    params: Map<String, Value>,
+    params: Map<String, serde_json::Value>,
 ) -> Result<(), DaemonError> {
-    let notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))
-        .map_err(|err| CtlError::InvalidParams(format!("malformed stream.open notify: {err}")))?;
-    notify.validate()?;
-    if let Some(expected_kind) = resolve_stream_fd_kind(&notify) {
-        let _ = tokio::time::timeout(
-            STREAM_FD_RECV_TIMEOUT,
-            try_ctl_read_async(stream, |fd| {
-                owo_ctl::stream::drain_stream_fd(fd, expected_kind)
-            }),
-        )
-        .await
-        .map_err(|_| {
-            DaemonError::Protocol("timed out draining unexpected stream.open SCM_RIGHTS FD".into())
-        })??;
-    }
-    Ok(())
+    Ok(drain_unexpected_stream_open_async(stream, params, DEFAULT_STREAM_FD_DRAIN_TIMEOUT).await?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use owo_ctl::peer::{CallerOrigin, PeerCodeSigningIdentity};
+    use tokio::io::AsyncWriteExt;
     use tokio::io::duplex;
 
     #[test]

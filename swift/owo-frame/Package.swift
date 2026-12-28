@@ -18,14 +18,14 @@ let package = Package(
         ),
     ],
     dependencies: [
-        .package(path: "../owo-macros"),
+        .package(path: "../owo-sdk"),
     ],
     targets: [
         .target(
             name: "OwoFrameCore",
             dependencies: [
-                .product(name: "OwoCtlSwift", package: "owo-macros"),
-                .product(name: "OwoKit", package: "owo-macros"),
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
             ],
             path: "Sources/OwoFrameCore"
         ),
@@ -33,8 +33,8 @@ let package = Package(
             name: "owo-frame",
             dependencies: [
                 "OwoFrameCore",
-                .product(name: "OwoCtlSwift", package: "owo-macros"),
-                .product(name: "OwoKit", package: "owo-macros"),
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
             ],
             path: "Sources/OwoFrameApp"
         ),
@@ -43,8 +43,8 @@ let package = Package(
             dependencies: [
                 "OwoFrameCore",
                 "owo-frame",
-                .product(name: "OwoCtlSwift", package: "owo-macros"),
-                .product(name: "OwoKit", package: "owo-macros"),
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
             ],
             path: "Tests/OwoFrameTests"
         ),

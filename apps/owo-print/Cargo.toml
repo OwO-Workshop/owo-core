@@ -27,7 +27,7 @@ sim = []
 async-trait = "0.1"
 libc.workspace = true
 md-5 = { version = "0.10", default-features = false }
-owo-ctl.workspace = true
+owo-ctl = { workspace = true, features = ["tokio"] }
 quick-xml = { version = "0.42", default-features = false }
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

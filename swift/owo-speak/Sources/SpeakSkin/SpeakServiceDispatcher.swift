@@ -1236,10 +1236,10 @@ private final class InboundQueuedStateTransport: OwoSpeakRPCTransport, @unchecke
             try queue.executeSync(params: parsed) { bridge.inbound }
             return ["ok": .bool(true)]
         }
-        guard let outbound = bridge.outbound else {
-            throw OwoCtlError.ioError(context: method, code: ENOTCONN, message: "owod outbound session disconnected")
+        guard let session = bridge.inbound ?? bridge.outbound else {
+            throw OwoCtlError.ioError(context: method, code: ENOTCONN, message: "owod session disconnected")
         }
-        return try outbound.sendRequest(method: method, params: params)
+        return try session.sendRequest(method: method, params: params)
     }
 }
 
@@ -1283,7 +1283,9 @@ private final class SpeakSessionBridge: @unchecked Sendable {
             return prev
         }
         old.0?.close()
-        old.1?.close()
+        if old.1 !== old.0 {
+            old.1?.close()
+        }
     }
 }
 
@@ -1294,6 +1296,8 @@ public final class SpeakDaemonStack: @unchecked Sendable {
     private let dynamicBroker: DynamicHardwareOverlayBroker
     private let lkgConfigURL: URL
     private let onStartupWarning: (@Sendable (String) -> Void)?
+    private let uiClientLock = NSLock()
+    private var uiClient: OwoSpeakCtlSession<UnixSocketStream>?
 
     public let resolvedSocketPath: String
     public let initialConfig: SpeakRuntimeConfig
@@ -1345,11 +1349,43 @@ public final class SpeakDaemonStack: @unchecked Sendable {
         )
         dynamicBroker.setLiveBroker(nil)
         sessionBridge.replace(inbound: nil, outbound: nil, hello: nil, registration: nil)
+        closeUIClient()
         dispatcher.resetStaleSkinHealGuard()
         dispatcher.resetAuthPermReportGuard()
     }
 
-    /// Attempts a full `owod` reconnect (`hello` -> `config.get` -> `events.subscribe` -> `service.register` -> outbound `hello`),
+    /// Issues a Tier 5 UI `service.call` through one persistent `role=client` session.
+    public func callAsUIClient(_ request: ServiceCallParams) throws -> [String: JSONValue] {
+        let session = try uiClientLock.withLock { () throws -> OwoSpeakCtlSession<UnixSocketStream> in
+            if let uiClient, !uiClient.isPoisoned {
+                return uiClient
+            }
+            uiClient?.close()
+            let connected = try OwoSpeakCtlSession<UnixSocketStream>.connect(
+                path: resolvedSocketPath,
+                timeoutMs: request.timeoutMs ?? 5_000
+            )
+            let identity = ClientIdentity(
+                serviceId: nil,
+                version: OwoCtlConstants.runtimeVersion,
+                pid: UInt32(ProcessInfo.processInfo.processIdentifier),
+                instanceId: "speak-ui-\(UUID().uuidString.prefix(8).lowercased())"
+            )
+            _ = try connected.handshake(HelloParams(role: .client, client: identity))
+            uiClient = connected
+            return connected
+        }
+        return try session.callService(request)
+    }
+
+    private func closeUIClient() {
+        uiClientLock.withLock {
+            uiClient?.close()
+            uiClient = nil
+        }
+    }
+
+    /// Attempts a full `owod` reconnect on one product session (`hello` -> `config.get` -> `events.subscribe` -> `service.register`),
     /// advancing `ReconnectMachine` and halting fail-closed on host-security violations.
     public func reconnectToOwod(
         socketPath: String? = nil,
@@ -1376,7 +1412,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
             )
             let stateTransport = InboundQueuedStateTransport(bridge: sessionBridge, queue: inboundPublishQueue)
             let liveBroker = OwoCtlHardwareOverlayBroker(
-                transport: connected.outbound,
+                transport: connected.inbound,
                 stateTransport: stateTransport,
                 onFallbackWarning: onStartupWarning
             )
@@ -1488,32 +1524,10 @@ public enum SpeakDaemonBootstrap {
                 hydratedConfig = fetchedConfig
             }
 
-            // Dedicated role=client outbound write socket keeps `hw.*`, `config.get`, and `config.set`
-            // (including global `display.biome` and `speak.*`) strictly off the inbound serve loop.
-            let outbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(
-                path: socketPath,
-                timeoutMs: Self.outboundSocketTimeoutMs
-            )
-            do {
-                let outboundIdentity = ClientIdentity(
-                    serviceId: nil,
-                    version: OwoCtlConstants.runtimeVersion,
-                    pid: UInt32(max(1, ProcessInfo.processInfo.processIdentifier)),
-                    instanceId: "speak-outbound-\(UUID().uuidString.prefix(8).lowercased())"
-                )
-                _ = try outbound.handshake(HelloParams(role: .client, client: outboundIdentity))
-            } catch {
-                outbound.close()
-                throw error
-            }
-            // Close inbound when outbound poisons/closes so `runOwodReconnectLoop` heals both sessions.
-            outbound.setOnPoisoned { [weak inbound] in
-                inbound?.close()
-            }
-
+            // One full-duplex product session owns inbound `service.call` and outbound RPCs.
             return ConnectedSessions(
                 inbound: inbound,
-                outbound: outbound,
+                outbound: inbound,
                 hello: helloRes,
                 registration: reg,
                 config: hydratedConfig
@@ -1585,7 +1599,7 @@ public enum SpeakDaemonBootstrap {
             let stateTransport = InboundQueuedStateTransport(bridge: sessionBridge, queue: inboundPublishQueue)
             let initialLiveBroker = connected.map {
                 OwoCtlHardwareOverlayBroker(
-                    transport: $0.outbound,
+                    transport: $0.inbound,
                     stateTransport: stateTransport,
                     onFallbackWarning: onStartupWarning
                 )
@@ -1644,25 +1658,25 @@ public enum SpeakDaemonBootstrap {
                 fixtureAudio: fixtureAudio
             )
             let refresher: @Sendable () throws -> SpeakRuntimeConfig = {
-                guard let outbound = sessionBridge.outbound else {
+                guard let session = sessionBridge.inbound else {
                     throw OwoCtlError.ioError(context: "config.get", code: ENOTCONN, message: "owod disconnected")
                 }
-                return try outbound.fetchConfig(file: "config")
+                return try session.fetchConfig(file: "config")
             }
             let configWriter: @Sendable ([SpeakConfigEntry]) throws -> Void = { entries in
-                guard let outbound = sessionBridge.outbound else {
+                guard let session = sessionBridge.inbound else {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
                 }
-                _ = try outbound.setConfigEntries(entries)
+                _ = try session.setConfigEntries(entries)
             }
             let globalConfigWriter: @Sendable ([SpeakConfigEntry]) throws -> Void = { entries in
-                guard let outbound = sessionBridge.outbound else {
+                guard let session = sessionBridge.inbound else {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
                 }
-                _ = try outbound.setGlobalConfigEntries(entries)
+                _ = try session.setGlobalConfigEntries(entries)
             }
             let authPermReporter: @Sendable ([String: JSONValue]) throws -> Void = { arguments in
-                guard let outbound = sessionBridge.outbound else {
+                guard let session = sessionBridge.inbound else {
                     throw OwoCtlError.ioError(context: "auth.perm_report", code: ENOTCONN, message: "owod disconnected")
                 }
                 let params = ServiceCallParams(
@@ -1672,7 +1686,7 @@ public enum SpeakDaemonBootstrap {
                     timeoutMs: 2_000,
                     callStack: [OwoCtlConstants.speakServiceID]
                 )
-                _ = try outbound.callService(params)
+                _ = try session.callService(params)
             }
             let authReportQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.auth-perm-report", qos: .utility)
             let dispatcher = SpeakServiceDispatcher(
@@ -1711,7 +1725,6 @@ public enum SpeakDaemonBootstrap {
             )
         } catch {
             connected?.inbound.close()
-            connected?.outbound.close()
             throw error
         }
     }

@@ -61,9 +61,7 @@ jobs:
             java_osrs:
               - 'apps/owo-osrs/runelite-plugin/**'
             swift_shared:
-              - 'swift/owo-macros/Sources/OwoCtlSwift/**'
-              - 'swift/owo-macros/Sources/OwoKit/**'
-              - 'swift/owo-macros/Package.swift'
+              - 'swift/owo-sdk/**'
             swift_macros:
               - 'swift/owo-macros/**'
             swift_speak:
@@ -221,6 +219,34 @@ jobs:
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           category: /language:java-osrs
+
+  codeql-swift-sdk:
+    name: CodeQL (swift-sdk)
+    needs: changes
+    if: needs.changes.outputs.swift_shared == 'true'
+    runs-on: macos-15
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: swift
+          build-mode: manual
+
+      - name: Build swift/owo-sdk for CodeQL extraction
+        working-directory: swift/owo-sdk
+        run: swift build
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: /language:swift-sdk
 
   codeql-swift-macros:
     name: CodeQL (swift-macros)

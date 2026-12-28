@@ -9,28 +9,28 @@
 //!   and `service.call("hw", "draw")` with non-blocking request correlation so incoming `state.delta`,
 //!   `Ping`, and `service.call("stats", ...)` frames are never dropped or deadlocked.
 
-use std::collections::{HashMap, VecDeque};
-use std::os::fd::{AsRawFd, RawFd};
+use std::collections::HashMap;
+use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    BackoffConfig, Clock, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventReactor,
-    FEATURE_RPC_CANCEL, HelloParams, PeerAuthPolicy, PollEvent, ProductDaemonRunner,
+    drain_wake_fd, BackoffConfig, Clock, CtlError, DaemonHost, Envelope, ErrorCode, ErrorObject,
+    EventReactor, HelloParams, HostEvent, PeerAuthPolicy, PollEvent, ProductDaemonRunner,
     RegisterParams, RunnerExit, ServiceCallParams, SessionExit, StateDeltaParams, StateEntry,
-    StateGetParams, StateGetResult, StateWatchParams, StateWatchResult, WakePipe, WakePipeWaker,
-    parse_hub_draining_reconnect_ms, read_frame, write_frame,
+    StateGetParams, StateGetResult, StateWatchParams, StateWatchResult, SyncCursor, WakePipe,
+    WakePipeWaker, FEATURE_RPC_CANCEL,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
-use crate::card::{FALLBACK_TIER, StatsCardFrame};
+use crate::card::{StatsCardFrame, FALLBACK_TIER};
 use crate::error::StatsError;
 use crate::gate::{
-    CardSink, DisplayGateState, HW_SERVICE_ID, SERVICE_ID, StatsConfig, StatsEngine, WaitTimeout,
-    build_ability_manifest, to_json_map,
+    build_ability_manifest, to_json_map, CardSink, DisplayGateState, StatsConfig, StatsEngine,
+    WaitTimeout, HW_SERVICE_ID, SERVICE_ID,
 };
 use crate::metrics::MetricsSampler;
 
@@ -98,12 +98,14 @@ pub struct Reactor {
     inner: EventReactor,
     socket_fd: RawFd,
     wake_pipe: WakePipe,
+    extra_wake_fd: Option<RawFd>,
     events: Vec<PollEvent>,
 }
 
 impl Reactor {
     const TOK_SOCKET: usize = 1;
     const TOK_WAKE: usize = 2;
+    const TOK_EXTRA_WAKE: usize = 3;
 
     /// Creates a reactor monitoring `socket_fd` and `wake_pipe` for readability.
     pub fn new(socket_fd: RawFd, wake_pipe: WakePipe) -> Result<Self, StatsError> {
@@ -117,8 +119,16 @@ impl Reactor {
             inner,
             socket_fd,
             wake_pipe,
+            extra_wake_fd: None,
             events: Vec::with_capacity(4),
         })
+    }
+
+    /// Registers an additional wake descriptor (such as [`owo_ctl::SignalWake::read_fd`]).
+    pub fn register_extra_wake(&mut self, fd: RawFd) -> Result<(), StatsError> {
+        self.inner.register_read(fd, Self::TOK_EXTRA_WAKE)?;
+        self.extra_wake_fd = Some(fd);
+        Ok(())
     }
 
     /// Waits for `socket_fd`, `wake_pipe`, or `timeout`.
@@ -133,7 +143,7 @@ impl Reactor {
         let started = opt_timeout.map(|_| Instant::now());
         let n = self.inner.wait(&mut self.events, opt_timeout)?;
         if n == 0 {
-            if self.wake_pipe.drain() {
+            if self.wake_pipe.drain() || self.extra_wake_fd.is_some_and(drain_wake_fd) {
                 return Ok(ReactorReady {
                     woken: true,
                     ..ReactorReady::default()
@@ -161,6 +171,11 @@ impl Reactor {
             } else if ev.token == Self::TOK_WAKE {
                 let _ = self.wake_pipe.drain();
                 ready.woken = true;
+            } else if ev.token == Self::TOK_EXTRA_WAKE {
+                if let Some(fd) = self.extra_wake_fd {
+                    let _ = drain_wake_fd(fd);
+                }
+                ready.woken = true;
             }
         }
         Ok(ready)
@@ -177,22 +192,30 @@ impl Drop for Reactor {
     fn drop(&mut self) {
         let _ = self.inner.deregister(self.socket_fd);
         let _ = self.inner.deregister(self.wake_pipe.read_fd());
+        if let Some(fd) = self.extra_wake_fd {
+            let _ = self.inner.deregister(fd);
+        }
     }
 }
 
 /// Outbound RPC tracked across the single non-blocking `owod.sock` stream.
 enum PendingRpc {
-    HwLeaseAcquire { pending_frame: StatsCardFrame },
-    HwDraw { lease_id: String, used_external: bool },
-    StateSync { reply_to_req_id: u64 },
+    HwLeaseAcquire {
+        pending_frame: StatsCardFrame,
+    },
+    HwDraw {
+        lease_id: String,
+        used_external: bool,
+    },
+    StateSync {
+        reply_to_req_id: u64,
+    },
 }
 
 /// Non-blocking `owod.sock` card sink translating `show_card` into `hw.lease_acquire` (Tier 0
 /// `fallback`) + `hw.draw` (`DrawCmd` batch).
 struct OwodHwCardSink<'a> {
-    stream: &'a mut UnixStream,
-    max_frame_bytes: usize,
-    next_odd_id: &'a mut u64,
+    host: &'a mut DaemonHost<UnixStream>,
     pending_rpcs: &'a mut HashMap<u64, PendingRpc>,
     owned_lease_id: &'a mut Option<String>,
     lease_expires_mono_ms: &'a mut u64,
@@ -208,54 +231,28 @@ impl CardSink for OwodHwCardSink<'_> {
     ) -> Result<(), StatsError> {
         let now = self.now_mono_ms;
 
-        // 1. If we hold our own Tier 0 lease, verify it has not been replaced on Tier 0 and draw
-        //    directly while comfortably inside its renewal margin.
         if let Some(lid) = self.owned_lease_id.clone() {
             if gate.active_tier == Some(FALLBACK_TIER)
                 && gate.active_lease_id.as_deref() != Some(lid.as_str())
             {
                 *self.owned_lease_id = None;
                 *self.lease_expires_mono_ms = 0;
-            } else if now.saturating_add(FALLBACK_LEASE_RENEW_MARGIN_MS) < *self.lease_expires_mono_ms
+            } else if now.saturating_add(FALLBACK_LEASE_RENEW_MARGIN_MS)
+                < *self.lease_expires_mono_ms
             {
-                return send_hw_draw_req(
-                    self.stream,
-                    self.max_frame_bytes,
-                    self.next_odd_id,
-                    self.pending_rpcs,
-                    &lid,
-                    false,
-                    frame,
-                );
+                return send_hw_draw_req(self.host, self.pending_rpcs, &lid, false, frame);
             }
         }
 
-        // 2. If `hw.display_active` already exposes an active Tier 0 lease held by another owner,
-        //    draw onto that active Tier 0 surface directly without fabricating a local TTL.
         if self.owned_lease_id.is_none() && gate.active_tier == Some(FALLBACK_TIER) {
             if let Some(ref active_lid) = gate.active_lease_id {
                 if self.failed_external_lease_id.as_deref() != Some(active_lid.as_str()) {
-                    return send_hw_draw_req(
-                        self.stream,
-                        self.max_frame_bytes,
-                        self.next_odd_id,
-                        self.pending_rpcs,
-                        active_lid,
-                        true,
-                        frame,
-                    );
+                    return send_hw_draw_req(self.host, self.pending_rpcs, active_lid, true, frame);
                 }
             }
         }
 
-        // 3. Otherwise acquire/renew our Tier 0 `fallback` lease and draw once `ResOk` arrives.
-        send_hw_lease_acquire_req(
-            self.stream,
-            self.max_frame_bytes,
-            self.next_odd_id,
-            self.pending_rpcs,
-            frame.clone(),
-        )
+        send_hw_lease_acquire_req(self.host, self.pending_rpcs, frame.clone())
     }
 }
 
@@ -265,13 +262,10 @@ pub struct StatsDaemon<M: MetricsSampler> {
     engine: StatsEngine,
     sampler: M,
     clock: Arc<dyn Clock + Send + Sync>,
-    // Declare `reactor` before `stream` so `reactor` deregisters and drops before closing `stream`.
+    // Declare `reactor` before `host` so `reactor` deregisters and drops before closing the socket.
     reactor: Reactor,
-    stream: UnixStream,
-    max_frame_bytes: usize,
-    next_odd_id: u64,
+    host: DaemonHost<UnixStream>,
     pending_rpcs: HashMap<u64, PendingRpc>,
-    pending_inbound: VecDeque<Envelope>,
     owned_lease_id: Option<String>,
     lease_expires_mono_ms: u64,
     failed_external_lease_id: Option<String>,
@@ -309,18 +303,21 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             &["commands", "state.publish"],
             &[FEATURE_RPC_CANCEL],
         );
-        let mut client =
-            CtlClient::connect_with_policy(socket_path, connect_timeout, &PeerAuthPolicy::default())?;
-        let _ = client.handshake(&hello)?;
+        let mut host = DaemonHost::connect(
+            socket_path,
+            connect_timeout,
+            &PeerAuthPolicy::default(),
+            &hello,
+            SyncCursor::new(),
+        )?;
+        host.set_drain_unexpected_stream_fds(true);
 
-        let mut buffered = Vec::new();
-        // Subscribe to `StateTable` BEFORE `service.register`, buffering any async `state.delta`
-        // notifications so startup RPCs never collide with interleaved frames.
         let watch_params = StateWatchParams::default();
-        let watch_raw =
-            client.call_buffering("state.watch", to_json_map(&watch_params)?, &mut buffered)?;
+        let watch_raw = host.call("state.watch", to_json_map(&watch_params)?)?;
         let watch_res: StateWatchResult = serde_json::from_value(Value::Object(watch_raw))
-            .map_err(|err| StatsError::InvalidParams(format!("invalid state.watch result: {err}")))?;
+            .map_err(|err| {
+                StatsError::InvalidParams(format!("invalid state.watch result: {err}"))
+            })?;
 
         let mut engine = StatsEngine::new(config);
         let _ = engine.apply_state_snapshot(&watch_res.snapshot);
@@ -328,7 +325,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         if sync_cadence_from_hub {
             let mut get_cfg = Map::new();
             get_cfg.insert("key".into(), Value::String("stats.cadence_ms".to_owned()));
-            if let Ok(cfg_res) = client.call_buffering("config.get", get_cfg, &mut buffered) {
+            if let Ok(cfg_res) = host.call("config.get", get_cfg) {
                 if cfg_res.get("found").and_then(Value::as_bool) == Some(true) {
                     if let Some(ms) = cfg_res.get("value").and_then(Value::as_u64) {
                         let _ = engine.set_cadence_ms(ms, clock.now_ms());
@@ -346,17 +343,13 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             abilities: build_ability_manifest(),
             extra: Map::new(),
         };
-        let _ = client.call_buffering("service.register", to_json_map(&reg)?, &mut buffered)?;
-        let pending_inbound = VecDeque::from(buffered);
+        let _ = host.register(&reg)?;
 
-        let max_frame_bytes = client.max_frame_bytes();
-        let next_odd_id = client.next_request_id();
-        let stream = client.into_inner();
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-
+        let raw_fd = host.raw_fd().ok_or_else(|| {
+            StatsError::Ctl(CtlError::InvalidFrame("missing control socket fd".into()))
+        })?;
         let wake_pair = create_wake_pair()?;
-        let reactor = Reactor::new(stream.as_raw_fd(), wake_pair.read_fd)?;
+        let reactor = Reactor::new(raw_fd, wake_pair.read_fd)?;
         let external_handle = wake_pair.handle.clone();
 
         let mut daemon = Self {
@@ -364,11 +357,8 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             sampler,
             clock,
             reactor,
-            stream,
-            max_frame_bytes,
-            next_odd_id,
+            host,
             pending_rpcs: HashMap::new(),
-            pending_inbound,
             owned_lease_id: None,
             lease_expires_mono_ms: 0,
             failed_external_lease_id: None,
@@ -392,14 +382,19 @@ impl<M: MetricsSampler> StatsDaemon<M> {
     /// [`owo_ctl::ProductDaemonRunner`].
     pub fn run_session(&mut self) -> Result<SessionExit, StatsError> {
         while !self.wake_handle.is_shutdown() {
-            if let Some(env) = self.pending_inbound.pop_front() {
-                if let Some(exit) = self.handle_envelope(env)? {
-                    return Ok(exit);
+            if self.host.has_pending() {
+                match self.host.next_event() {
+                    Ok(ev) => {
+                        if let Some(exit) = self.handle_host_event(ev)? {
+                            return Ok(exit);
+                        }
+                        continue;
+                    }
+                    Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
+                    Err(err) => return Ok(SessionExit::Error(err)),
                 }
-                continue;
             }
 
-            // Execute an immediate tick ONLY if Tier 0 is visible and due right now.
             let now = self.clock.now_ms();
             if self.engine.next_wait_timeout(now) == WaitTimeout::After(Duration::ZERO)
                 && self.run_tick_if_due(now)?
@@ -415,12 +410,12 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             }
 
             if ready.socket_readable {
-                let env = match read_frame(&mut self.stream, self.max_frame_bytes) {
+                let ev = match self.host.next_event() {
                     Ok(e) => e,
                     Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
                     Err(err) => return Ok(SessionExit::Error(err)),
                 };
-                if let Some(exit) = self.handle_envelope(env)? {
+                if let Some(exit) = self.handle_host_event(ev)? {
                     return Ok(exit);
                 }
             } else if ready.socket_hangup {
@@ -444,10 +439,56 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         socket_path: &Path,
         config: StatsConfig,
         sync_cadence_from_hub: bool,
+        sampler_factory: impl FnMut() -> M,
+        clock: Arc<dyn Clock + Send + Sync>,
+        shutdown: &AtomicBool,
+        signal_wake_fd: Option<&AtomicI32>,
+    ) -> Result<(), StatsError> {
+        Self::run_reconnecting_inner(
+            socket_path,
+            config,
+            sync_cadence_from_hub,
+            sampler_factory,
+            clock,
+            shutdown,
+            signal_wake_fd,
+            None,
+        )
+    }
+
+    /// Runs `owo-stats` with automatic hub reconnection and an optional [`owo_ctl::SignalWake`]
+    /// read descriptor registered directly on the reactor for `0 Hz` idle waits.
+    pub fn run_reconnecting_with_wake(
+        socket_path: &Path,
+        config: StatsConfig,
+        sync_cadence_from_hub: bool,
+        sampler_factory: impl FnMut() -> M,
+        clock: Arc<dyn Clock + Send + Sync>,
+        shutdown: &AtomicBool,
+        wake_read_fd: Option<RawFd>,
+    ) -> Result<(), StatsError> {
+        Self::run_reconnecting_inner(
+            socket_path,
+            config,
+            sync_cadence_from_hub,
+            sampler_factory,
+            clock,
+            shutdown,
+            None,
+            wake_read_fd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_reconnecting_inner(
+        socket_path: &Path,
+        config: StatsConfig,
+        sync_cadence_from_hub: bool,
         mut sampler_factory: impl FnMut() -> M,
         clock: Arc<dyn Clock + Send + Sync>,
         shutdown: &AtomicBool,
         signal_wake_fd: Option<&AtomicI32>,
+        wake_read_fd: Option<RawFd>,
     ) -> Result<(), StatsError> {
         let fatal_error: std::cell::RefCell<Option<StatsError>> = std::cell::RefCell::new(None);
         let mut last_logged_err: Option<String> = None;
@@ -459,37 +500,44 @@ impl<M: MetricsSampler> StatsDaemon<M> {
 
         let exit = runner.run(
             shutdown,
-            || {
-                match Self::connect_with_cadence_sync(
-                    socket_path,
-                    Duration::from_secs(5),
-                    config,
-                    sync_cadence_from_hub,
-                    sampler_factory(),
-                    Arc::clone(&clock),
-                ) {
-                    Ok(pair) => {
-                        last_logged_err = None;
-                        Ok(Some(pair))
+            || match Self::connect_with_cadence_sync(
+                socket_path,
+                Duration::from_secs(5),
+                config,
+                sync_cadence_from_hub,
+                sampler_factory(),
+                Arc::clone(&clock),
+            ) {
+                Ok(pair) => {
+                    last_logged_err = None;
+                    Ok(Some(pair))
+                }
+                Err(StatsError::Ctl(err)) => {
+                    let msg = err.to_string();
+                    if last_logged_err.as_deref() != Some(msg.as_str()) {
+                        eprintln!("owo-stats: hub connect/register failed (will retry): {msg}");
+                        last_logged_err = Some(msg);
                     }
-                    Err(StatsError::Ctl(err)) => {
-                        let msg = err.to_string();
-                        if last_logged_err.as_deref() != Some(msg.as_str()) {
-                            eprintln!("owo-stats: hub connect/register failed (will retry): {msg}");
-                            last_logged_err = Some(msg);
-                        }
-                        Err(err)
-                    }
-                    Err(err) => {
-                        *fatal_error.borrow_mut() = Some(err);
-                        Ok(None)
-                    }
+                    Err(err)
+                }
+                Err(err) => {
+                    *fatal_error.borrow_mut() = Some(err);
+                    Ok(None)
                 }
             },
             |maybe_pair| {
                 let Some((mut daemon, wake_handle)) = maybe_pair else {
                     return SessionExit::Shutdown;
                 };
+                if let Some(wfd) = wake_read_fd {
+                    if let Err(err) = daemon.reactor.register_extra_wake(wfd) {
+                        *fatal_error.borrow_mut() = Some(err);
+                        return SessionExit::Shutdown;
+                    }
+                    if shutdown.load(Ordering::Acquire) {
+                        wake_handle.wake();
+                    }
+                }
                 if let Some(slot) = signal_wake_fd {
                     slot.store(wake_handle.raw_write_fd(), Ordering::Release);
                     if shutdown.load(Ordering::Acquire) {
@@ -518,9 +566,10 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         }
         if exit == RunnerExit::SecurityHalted {
             return Err(StatsError::Ctl(CtlError::PeerAuth(
-                runner
-                    .last_error()
-                    .map_or_else(|| "hub peer security check failed".to_owned(), ToString::to_string),
+                runner.last_error().map_or_else(
+                    || "hub peer security check failed".to_owned(),
+                    ToString::to_string,
+                ),
             )));
         }
         Ok(())
@@ -558,9 +607,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
 
     fn run_tick_if_due(&mut self, now_mono_ms: u64) -> Result<bool, StatsError> {
         let mut sink = OwodHwCardSink {
-            stream: &mut self.stream,
-            max_frame_bytes: self.max_frame_bytes,
-            next_odd_id: &mut self.next_odd_id,
+            host: &mut self.host,
             pending_rpcs: &mut self.pending_rpcs,
             owned_lease_id: &mut self.owned_lease_id,
             lease_expires_mono_ms: &mut self.lease_expires_mono_ms,
@@ -571,26 +618,10 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             .tick_if_due(now_mono_ms, &mut self.sampler, &mut sink)
     }
 
-    fn handle_envelope(&mut self, env: Envelope) -> Result<Option<SessionExit>, StatsError> {
-        match env {
-            Envelope::Ping { ts_ms } => {
-                write_frame(
-                    &mut self.stream,
-                    &Envelope::Pong { ts_ms },
-                    self.max_frame_bytes,
-                )?;
-                Ok(None)
-            }
-            Envelope::Pong { .. } => Ok(None),
-            Envelope::Notify { method, params, .. } => {
-                if method == "hub.draining" {
-                    return Ok(Some(SessionExit::Draining {
-                        reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
-                    }));
-                }
-                if method == "lifecycle.quit" {
-                    return Ok(Some(SessionExit::Shutdown));
-                }
+    fn handle_host_event(&mut self, ev: HostEvent) -> Result<Option<SessionExit>, StatsError> {
+        match ev {
+            HostEvent::Exit(exit) => Ok(Some(exit)),
+            HostEvent::Notify { method, params, .. } => {
                 if method == "state.delta" {
                     if let Ok(delta) =
                         serde_json::from_value::<StateDeltaParams>(Value::Object(params))
@@ -603,33 +634,29 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                 }
                 Ok(None)
             }
-            Envelope::Req { id, method, params } => {
+            HostEvent::Request { id, method, params } => {
                 if method == "service.call" {
                     self.handle_service_call(id, params)?;
                 } else {
-                    write_frame(
-                        &mut self.stream,
-                        &Envelope::ResErr {
-                            id,
-                            error: ErrorObject::new(
-                                ErrorCode::MethodNotFound,
-                                format!("owo-stats does not handle direct method '{method}'"),
-                            ),
-                        },
-                        self.max_frame_bytes,
+                    self.host.reply_err(
+                        id,
+                        ErrorObject::new(
+                            ErrorCode::MethodNotFound,
+                            format!("owo-stats does not handle direct method '{method}'"),
+                        ),
                     )?;
                 }
                 Ok(None)
             }
-            Envelope::ResOk { id, result } => {
+            HostEvent::Response(Envelope::ResOk { id, result }) => {
                 self.handle_rpc_ok(id, result)?;
                 Ok(None)
             }
-            Envelope::ResErr { id, error } => {
+            HostEvent::Response(Envelope::ResErr { id, error }) => {
                 self.handle_rpc_err(id, error)?;
                 Ok(None)
             }
-            _ => Ok(None),
+            HostEvent::Response(_) | HostEvent::StreamOpen(_) => Ok(None),
         }
     }
 
@@ -640,16 +667,12 @@ impl<M: MetricsSampler> StatsDaemon<M> {
     ) -> Result<(), StatsError> {
         if let Some(sid_val) = params.get("service_id") {
             if sid_val.as_str() != Some(SERVICE_ID) {
-                write_frame(
-                    &mut self.stream,
-                    &Envelope::ResErr {
-                        id: req_id,
-                        error: StatsError::InvalidParams(format!(
-                            "unexpected target service_id, expected '{SERVICE_ID}'"
-                        ))
-                        .to_error_object(),
-                    },
-                    self.max_frame_bytes,
+                self.host.reply_err(
+                    req_id,
+                    StatsError::InvalidParams(format!(
+                        "unexpected target service_id, expected '{SERVICE_ID}'"
+                    ))
+                    .to_error_object(),
                 )?;
                 return Ok(());
             }
@@ -659,16 +682,12 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(map)) => map.clone(),
             Some(_) => {
-                write_frame(
-                    &mut self.stream,
-                    &Envelope::ResErr {
-                        id: req_id,
-                        error: StatsError::InvalidParams(
-                            "service.call arguments must be a JSON object".into(),
-                        )
-                        .to_error_object(),
-                    },
-                    self.max_frame_bytes,
+                self.host.reply_err(
+                    req_id,
+                    StatsError::InvalidParams(
+                        "service.call arguments must be a JSON object".into(),
+                    )
+                    .to_error_object(),
                 )?;
                 return Ok(());
             }
@@ -681,21 +700,12 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         let normalized = action.strip_prefix("stats.").unwrap_or(action);
 
         if normalized == "sync_state" {
-            let get_req_id = alloc_odd_id(&mut self.next_odd_id);
             let get_params = to_json_map(&StateGetParams {
                 service_id: None,
                 key: None,
                 host_id: None,
             })?;
-            write_frame(
-                &mut self.stream,
-                &Envelope::Req {
-                    id: get_req_id,
-                    method: "state.get".to_owned(),
-                    params: get_params,
-                },
-                self.max_frame_bytes,
-            )?;
+            let get_req_id = self.host.send_request("state.get", get_params)?;
             self.pending_rpcs.insert(
                 get_req_id,
                 PendingRpc::StateSync {
@@ -711,24 +721,10 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                 if outcome.state_dirty {
                     self.publish_state_notify()?;
                 }
-                write_frame(
-                    &mut self.stream,
-                    &Envelope::ResOk {
-                        id: req_id,
-                        result: outcome.result,
-                    },
-                    self.max_frame_bytes,
-                )?;
+                self.host.reply_ok(req_id, outcome.result)?;
             }
             Err(err) => {
-                write_frame(
-                    &mut self.stream,
-                    &Envelope::ResErr {
-                        id: req_id,
-                        error: err.to_error_object(),
-                    },
-                    self.max_frame_bytes,
-                )?;
+                self.host.reply_err(req_id, err.to_error_object())?;
             }
         }
         Ok(())
@@ -752,9 +748,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
 
                     if self.engine.gate().is_tier0_visible() {
                         send_hw_draw_req(
-                            &mut self.stream,
-                            self.max_frame_bytes,
-                            &mut self.next_odd_id,
+                            &mut self.host,
                             &mut self.pending_rpcs,
                             lid,
                             false,
@@ -770,16 +764,10 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                 let entries: Vec<StateEntry> = match parsed {
                     Ok(res) => res.entries,
                     Err(err) => {
-                        write_frame(
-                            &mut self.stream,
-                            &Envelope::ResErr {
-                                id: reply_to_req_id,
-                                error: StatsError::InvalidParams(format!(
-                                    "invalid state.get response: {err}"
-                                ))
+                        self.host.reply_err(
+                            reply_to_req_id,
+                            StatsError::InvalidParams(format!("invalid state.get response: {err}"))
                                 .to_error_object(),
-                            },
-                            self.max_frame_bytes,
                         )?;
                         return Ok(());
                     }
@@ -788,23 +776,17 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                 let changed = self.engine.apply_state_snapshot(&entries);
                 self.sync_lease_tracking_with_gate();
                 let now = self.clock.now_ms();
-                let ticked = if self.engine.next_wait_timeout(now) == WaitTimeout::After(Duration::ZERO)
-                {
-                    self.run_tick_if_due(now)?
-                } else {
-                    false
-                };
+                let ticked =
+                    if self.engine.next_wait_timeout(now) == WaitTimeout::After(Duration::ZERO) {
+                        self.run_tick_if_due(now)?
+                    } else {
+                        false
+                    };
                 if changed || ticked {
                     self.publish_state_notify()?;
                 }
-                write_frame(
-                    &mut self.stream,
-                    &Envelope::ResOk {
-                        id: reply_to_req_id,
-                        result: to_json_map(&self.engine.status())?,
-                    },
-                    self.max_frame_bytes,
-                )?;
+                self.host
+                    .reply_ok(reply_to_req_id, to_json_map(&self.engine.status())?)?;
             }
         }
         Ok(())
@@ -823,8 +805,6 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                 lease_id,
                 used_external,
             } => {
-                // Clear expired/evicted lease state so the next tick acquires a clean Tier 0 lease
-                // rather than re-attempting the failing external or owned lease_id.
                 if matches!(
                     error.code,
                     ErrorCode::InvalidParams | ErrorCode::Conflict | ErrorCode::Unavailable
@@ -838,14 +818,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                 }
             }
             PendingRpc::StateSync { reply_to_req_id } => {
-                write_frame(
-                    &mut self.stream,
-                    &Envelope::ResErr {
-                        id: reply_to_req_id,
-                        error,
-                    },
-                    self.max_frame_bytes,
-                )?;
+                self.host.reply_err(reply_to_req_id, error)?;
             }
         }
         Ok(())
@@ -853,31 +826,17 @@ impl<M: MetricsSampler> StatsDaemon<M> {
 
     fn publish_state_notify(&mut self) -> Result<(), StatsError> {
         let pub_params = self.engine.build_state_publication()?;
-        let notify = Envelope::Notify {
-            method: "state.publish".to_owned(),
-            seq: None,
-            ts_ms: None,
-            params: to_json_map(&pub_params)?,
-        };
-        write_frame(&mut self.stream, &notify, self.max_frame_bytes)?;
+        self.host
+            .send_notify("state.publish", to_json_map(&pub_params)?)?;
         Ok(())
     }
 }
 
-fn alloc_odd_id(next_odd_id: &mut u64) -> u64 {
-    let id = (*next_odd_id).max(1) | 1;
-    *next_odd_id = id.saturating_add(2);
-    id
-}
-
 fn send_hw_lease_acquire_req(
-    stream: &mut UnixStream,
-    max_frame_bytes: usize,
-    next_odd_id: &mut u64,
+    host: &mut DaemonHost<UnixStream>,
     pending_rpcs: &mut HashMap<u64, PendingRpc>,
     pending_frame: StatsCardFrame,
 ) -> Result<(), StatsError> {
-    // Coalesce duplicate ticks while an initial/renewal `hw.lease_acquire` RPC is still in flight.
     for existing in pending_rpcs.values_mut() {
         if let PendingRpc::HwLeaseAcquire {
             pending_frame: slot,
@@ -908,24 +867,13 @@ fn send_hw_lease_acquire_req(
         target_host: None,
         approval_token: None,
     };
-    let req_id = alloc_odd_id(next_odd_id);
-    write_frame(
-        stream,
-        &Envelope::Req {
-            id: req_id,
-            method: "service.call".to_owned(),
-            params: to_json_map(&call)?,
-        },
-        max_frame_bytes,
-    )?;
+    let req_id = host.send_request("service.call", to_json_map(&call)?)?;
     pending_rpcs.insert(req_id, PendingRpc::HwLeaseAcquire { pending_frame });
     Ok(())
 }
 
 fn send_hw_draw_req(
-    stream: &mut UnixStream,
-    max_frame_bytes: usize,
-    next_odd_id: &mut u64,
+    host: &mut DaemonHost<UnixStream>,
     pending_rpcs: &mut HashMap<u64, PendingRpc>,
     lease_id: &str,
     used_external: bool,
@@ -950,16 +898,7 @@ fn send_hw_draw_req(
         target_host: None,
         approval_token: None,
     };
-    let req_id = alloc_odd_id(next_odd_id);
-    write_frame(
-        stream,
-        &Envelope::Req {
-            id: req_id,
-            method: "service.call".to_owned(),
-            params: to_json_map(&call)?,
-        },
-        max_frame_bytes,
-    )?;
+    let req_id = host.send_request("service.call", to_json_map(&call)?)?;
     pending_rpcs.insert(
         req_id,
         PendingRpc::HwDraw {

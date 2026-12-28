@@ -11,11 +11,13 @@ default = []
 sim = []
 debug-metrics = []
 keychain = []
+tokio = ["dep:tokio"]
 
 [dependencies]
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [lints.clippy]
 unwrap_used = "deny"

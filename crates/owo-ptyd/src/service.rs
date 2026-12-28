@@ -15,17 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use owo_ctl::{
-    aggregate_scope_permission, drain_stream_fd, is_valid_host_id,
-    parse_hub_draining_reconnect_ms, read_frame, recv_stream_fd, set_fd_cloexec, wait_ready,
-    write_frame, AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec,
-    CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventReactor, EventSpec, FdPollerWaker,
-    HelloParams, PeerRole, PollEvent, PollInterest, ProductDaemonRunner, RegisterParams,
-    Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind, StreamOpenNotify,
-    StreamTransport, SummaryState, TccProtectedFolder, TccScopeGate, TccScopePermission,
-    UptimeClock, WakePipeWaker, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES,
-    METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
-};
 use owo_ctl::agent_registry::AgentRegistry;
 use owo_ctl::helper::{
     build_contextual_agent_argv, find_executable_in_path, ContextBriefing, EffortLevel,
@@ -33,17 +22,27 @@ use owo_ctl::helper::{
 };
 use owo_ctl::keychain::{KeychainBackend, MacOsKeychainBackend};
 use owo_ctl::session_presets::validate_agent_kind;
+use owo_ctl::{
+    aggregate_scope_permission, drain_stream_fd, is_valid_host_id, recv_stream_fd, set_fd_cloexec,
+    wait_ready, AbilityManifest, ArtifactRef, BackoffConfig, Clock, CommandSpec, CtlError,
+    DaemonHost, Envelope, ErrorCode, ErrorObject, EventReactor, EventSpec, FdPollerWaker,
+    HelloParams, HostEvent, HostRpcSlot, PeerAuthPolicy, PendingStreamOpen, PollEvent,
+    PollInterest, ProductDaemonRunner, RegisterParams, Reversibility, RiskTier, RunnerExit,
+    SessionExit, StreamFdKind, StreamOpenNotify, StreamTransport, SummaryState, SyncCursor,
+    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker,
+    FEATURE_SCM_RIGHTS, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, RESERVED_HOST_ALL,
+    RESERVED_HOST_LOCAL,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::agents::AgentCatalog;
-use crate::presets::Catalog;
 use crate::agent_profile::{
     detect_agent_profile, parse_ctx_pct_for_profile, probe_local_ctx_for_profile,
     split_command_line, AgentCapabilities, LocalSessionProbe, OscProgramStatus,
     OscProgramStatusKind, OscProgramStatusState, OscSessionResume, ProviderQuotaReading,
     SessionTelemetry, TelemetrySource, TokenUsage,
 };
+use crate::agents::AgentCatalog;
 use crate::db::{
     default_ptyd_data_dir, default_ssh_control_dir, default_ssh_control_dir_path,
     ensure_hardened_dir, validate_auth_bindings, AuthBinding, DbError, FolderDeleteReport,
@@ -59,6 +58,7 @@ use crate::multibox::{
     CommandRunner, FilePushOutcome, LinkState, MultiBoxError, NoopAuthRotationHook,
     ResolvedAuthRef, SystemCommandRunner, TransportKind, UnconfiguredAuthRefResolver,
 };
+use crate::presets::Catalog;
 use crate::pty::{
     EphemeralSecretEnv, LivePtySession, PtyError, PtyIoPool, PtyLogChunk, PtySpawnConfig,
     PtyTelemetryEvent, PtyTelemetryUpdate, ReplayFraming, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
@@ -357,43 +357,44 @@ impl WorkspaceResolver for MapWorkspaceResolver {
 }
 
 /// Live `owod.sock`-backed [`WorkspaceResolver`] delegating to `config.workspace_resolve`.
+///
+/// When wired via [`Self::with_rpc_slot`] inside [`PtydDaemon`], routes directly over the
+/// persistent `owod.sock` [`DaemonHost`] connection without dialing an ephemeral `PeerRole::Client`
+/// socket.
 #[derive(Debug, Clone)]
 pub struct OwodWorkspaceResolver {
-    socket_path: PathBuf,
+    rpc_slot: Option<HostRpcSlot<UnixStream>>,
 }
 
 impl OwodWorkspaceResolver {
-    /// Creates a resolver targeting `socket_path` (`owod.sock`).
+    /// Creates a standalone resolver. Outbound RPCs fail closed until [`Self::with_rpc_slot`]
+    /// wires the live [`DaemonHost`] session.
     #[must_use]
-    pub fn new(socket_path: PathBuf) -> Self {
-        Self { socket_path }
+    pub fn new(_socket_path: PathBuf) -> Self {
+        Self { rpc_slot: None }
+    }
+
+    /// Creates a resolver multiplexing `config.workspace_resolve` over the live [`DaemonHost`]
+    /// connection (`0` ephemeral `PeerRole::Client` sockets).
+    #[must_use]
+    pub fn with_rpc_slot(rpc_slot: HostRpcSlot<UnixStream>) -> Self {
+        Self {
+            rpc_slot: Some(rpc_slot),
+        }
     }
 }
 
 impl WorkspaceResolver for OwodWorkspaceResolver {
     fn resolve_workspace_uri(&self, uri: &WorkspaceUri) -> Result<PathBuf, PtydError> {
-        let hello = HelloParams {
-            protocol: PROTOCOL_NAME.to_owned(),
-            protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: PROTOCOL_VERSION,
-            spec_version: None,
-            max_frame_bytes: MAX_FRAME_BYTES as u32,
-            role: PeerRole::Client,
-            client: ClientIdentity {
-                instance_id: format!("owo-ptyd-ws-{}", std::process::id()),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                pid: std::process::id(),
-                service_id: None,
-            },
-            capabilities: vec!["config.get".to_owned()],
-            features: Vec::new(),
-            required_features: Vec::new(),
-        };
-        let mut client = CtlClient::connect(&self.socket_path, Duration::from_secs(2))?;
-        let _ = client.handshake(&hello)?;
         let mut params = Map::new();
         params.insert("uri".into(), Value::String(uri.canonical()));
-        let res = client.call("config.workspace_resolve", params)?;
+        let res = if let Some(ref slot) = self.rpc_slot {
+            slot.call("config.workspace_resolve", params)?
+        } else {
+            return Err(PtydError::NotFound(
+                "workspace resolver requires the live DaemonHost rpc slot".into(),
+            ));
+        };
         let resolved = res
             .get("resolved_path")
             .and_then(Value::as_str)
@@ -418,14 +419,24 @@ struct AuthRefTarget<'a> {
 /// `auth.resolve_ref` from `owo-authd` (never transfers raw credential bytes over `owod.sock`).
 #[derive(Debug, Clone)]
 pub struct OwodAuthRefResolver {
-    socket_path: PathBuf,
+    rpc_slot: Option<HostRpcSlot<UnixStream>>,
 }
 
 impl OwodAuthRefResolver {
-    /// Creates an [`OwodAuthRefResolver`] targeting `socket_path` (`owod.sock`).
+    /// Creates a standalone [`OwodAuthRefResolver`]. Outbound RPCs fail closed until
+    /// [`Self::with_rpc_slot`] wires the live [`DaemonHost`] session.
     #[must_use]
-    pub fn new(socket_path: PathBuf) -> Self {
-        Self { socket_path }
+    pub fn new(_socket_path: PathBuf) -> Self {
+        Self { rpc_slot: None }
+    }
+
+    /// Creates a resolver multiplexing `auth.resolve_ref` over the live [`DaemonHost`] session
+    /// (`0` ephemeral `PeerRole::Client` sockets).
+    #[must_use]
+    pub fn with_rpc_slot(rpc_slot: HostRpcSlot<UnixStream>) -> Self {
+        Self {
+            rpc_slot: Some(rpc_slot),
+        }
     }
 }
 
@@ -436,29 +447,6 @@ impl AuthRefResolver for OwodAuthRefResolver {
         provider: &str,
         profile: Option<&str>,
     ) -> Result<ResolvedAuthRef, MultiBoxError> {
-        let hello = HelloParams {
-            protocol: PROTOCOL_NAME.to_owned(),
-            protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: PROTOCOL_VERSION,
-            spec_version: None,
-            max_frame_bytes: MAX_FRAME_BYTES as u32,
-            role: PeerRole::Client,
-            client: ClientIdentity {
-                instance_id: format!("owo-ptyd-ref-{}", std::process::id()),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                pid: std::process::id(),
-                service_id: None,
-            },
-            capabilities: Vec::new(),
-            features: Vec::new(),
-            required_features: Vec::new(),
-        };
-        let mut client = CtlClient::connect(&self.socket_path, Duration::from_secs(2))
-            .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("connect owod: {err}")))?;
-        let _ = client
-            .handshake(&hello)
-            .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("owod handshake: {err}")))?;
-
         let mut args = Map::new();
         args.insert("host_id".to_owned(), Value::String(host_id.to_owned()));
         args.insert("provider".to_owned(), Value::String(provider.to_owned()));
@@ -470,11 +458,19 @@ impl AuthRefResolver for OwodAuthRefResolver {
         params.insert("action".to_owned(), Value::String("resolve_ref".to_owned()));
         params.insert("arguments".to_owned(), Value::Object(args));
 
-        let res = client
-            .call("service.call", params)
-            .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("auth.resolve_ref: {err}")))?;
-        let resolved: ResolvedAuthRef = serde_json::from_value(Value::Object(res))
-            .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("parse auth.resolve_ref: {err}")))?;
+        let res = if let Some(ref slot) = self.rpc_slot {
+            slot.call("service.call", params).map_err(|err| {
+                MultiBoxError::AuthHandoffFailed(format!("auth.resolve_ref: {err}"))
+            })?
+        } else {
+            return Err(MultiBoxError::AuthHandoffFailed(
+                "auth ref resolver requires the live DaemonHost rpc slot".into(),
+            ));
+        };
+        let resolved: ResolvedAuthRef =
+            serde_json::from_value(Value::Object(res)).map_err(|err| {
+                MultiBoxError::AuthHandoffFailed(format!("parse auth.resolve_ref: {err}"))
+            })?;
         let _ = resolved.validate_for(host_id, provider, profile)?;
         Ok(resolved)
     }
@@ -485,40 +481,32 @@ impl AuthRefResolver for OwodAuthRefResolver {
 /// (`AWS_PROFILE`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`) without ever persisting raw secrets.
 #[derive(Debug)]
 pub struct OwodAuthRotationHook {
-    socket_path: PathBuf,
+    rpc_slot: Option<HostRpcSlot<UnixStream>>,
     cached_config_dirs: Mutex<HashMap<(String, String), Option<String>>>,
 }
 
 impl OwodAuthRotationHook {
-    /// Creates a rotation hook backed by the live `owod` control-plane socket.
+    /// Creates a standalone rotation hook. Outbound RPCs fail closed until
+    /// [`Self::with_rpc_slot`] wires the live [`DaemonHost`] session.
     #[must_use]
-    pub fn new(socket_path: PathBuf) -> Self {
+    pub fn new(_socket_path: PathBuf) -> Self {
         Self {
-            socket_path,
+            rpc_slot: None,
+            cached_config_dirs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Creates a rotation hook multiplexing `auth.list` over the live [`DaemonHost`] session
+    /// (`0` ephemeral `PeerRole::Client` sockets).
+    #[must_use]
+    pub fn with_rpc_slot(rpc_slot: HostRpcSlot<UnixStream>) -> Self {
+        Self {
+            rpc_slot: Some(rpc_slot),
             cached_config_dirs: Mutex::new(HashMap::new()),
         }
     }
 
     fn fetch_profile_config_dir(&self, provider: &str, target_profile: &str) -> Option<String> {
-        let hello = HelloParams {
-            protocol: PROTOCOL_NAME.to_owned(),
-            protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: PROTOCOL_VERSION,
-            spec_version: None,
-            max_frame_bytes: MAX_FRAME_BYTES as u32,
-            role: PeerRole::Client,
-            client: ClientIdentity {
-                instance_id: format!("owo-ptyd-auth-{}", std::process::id()),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                pid: std::process::id(),
-                service_id: None,
-            },
-            capabilities: Vec::new(),
-            features: Vec::new(),
-            required_features: Vec::new(),
-        };
-        let mut client = CtlClient::connect(&self.socket_path, Duration::from_secs(2)).ok()?;
-        let _ = client.handshake(&hello).ok()?;
         let mut args = Map::new();
         args.insert(
             "host_id".to_owned(),
@@ -528,7 +516,11 @@ impl OwodAuthRotationHook {
         params.insert("service_id".to_owned(), Value::String("auth".to_owned()));
         params.insert("action".to_owned(), Value::String("list".to_owned()));
         params.insert("arguments".to_owned(), Value::Object(args));
-        let res = client.call("service.call", params).ok()?;
+
+        let res = {
+            let slot = self.rpc_slot.as_ref()?;
+            slot.call("service.call", params).ok()?
+        };
         let profiles = res.get("profiles").and_then(Value::as_array)?;
         for entry in profiles {
             let Some(obj) = entry.as_object() else {
@@ -1038,7 +1030,7 @@ struct ForwardedServiceCallParams {
 // shortcut: keep service.register frame < 8 KiB Darwin AF_UNIX sendspace (owod uses O_NONBLOCK reactor); omits output_schema and lists core session_telemetry keys.
 #[must_use]
 pub fn build_ability_manifest() -> AbilityManifest {
-        let schema = |req: &[&str], props: &[(&str, &str)]| -> Map<String, Value> {
+    let schema = |req: &[&str], props: &[(&str, &str)]| -> Map<String, Value> {
         let mut root = Map::new();
         root.insert("type".into(), Value::String("object".into()));
         if !props.is_empty() {
@@ -1084,7 +1076,10 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
-                schema(&["op"], &[("op", "string"), ("id", "string"), ("agent", "object")]),
+                schema(
+                    &["op"],
+                    &[("op", "string"), ("id", "string"), ("agent", "object")],
+                ),
             ),
             cmd(
                 "preset",
@@ -1092,7 +1087,10 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
-                schema(&["op"], &[("op", "string"), ("id", "string"), ("preset", "object")]),
+                schema(
+                    &["op"],
+                    &[("op", "string"), ("id", "string"), ("preset", "object")],
+                ),
             ),
             cmd(
                 "session_create",
@@ -1538,7 +1536,6 @@ impl PtydService {
         self.helpers.search = Some(path);
     }
 
-
     /// Opens `ptyd.db` (creating/migrating with `0600` + WAL + `fullfsync=ON`), reconciles
     /// stale `'running'` rows from any prior process exit to `'detached'`, and seeds
     /// [`BoxLinkTracker`] with persisted remote hosts.
@@ -1553,11 +1550,8 @@ impl PtydService {
                     "ssm" => TransportKind::Ssm,
                     _ => TransportKind::Ssh,
                 };
-                let _ = boxes.register_restored_box(
-                    &rec.host_id,
-                    transport,
-                    rec.ssh_target.clone(),
-                );
+                let _ =
+                    boxes.register_restored_box(&rec.host_id, transport, rec.ssh_target.clone());
             }
         }
 
@@ -1640,8 +1634,7 @@ impl PtydService {
                     .get("dr_fingerprint")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty());
-                let is_unstable =
-                    dr_stable == Some(false) && (has_fp || id == "code_signing");
+                let is_unstable = dr_stable == Some(false) && (has_fp || id == "code_signing");
                 if is_unstable
                     && matches!(
                         bid,
@@ -2118,10 +2111,7 @@ impl PtydService {
         self.session_view(&canonical_id)
     }
 
-    fn prepare_contextual_launch(
-        &self,
-        params: &mut CreateSessionParams,
-    ) -> Result<(), PtydError> {
+    fn prepare_contextual_launch(&self, params: &mut CreateSessionParams) -> Result<(), PtydError> {
         let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
         let requested = params
             .context_agent
@@ -2595,8 +2585,10 @@ impl PtydService {
         match ctx_pct {
             PatchField::Unchanged => {
                 if incoming_ctx_tokens {
-                    candidate.ctx_pct =
-                        candidate.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct);
+                    candidate.ctx_pct = candidate
+                        .tokens
+                        .as_ref()
+                        .and_then(TokenUsage::derived_ctx_pct);
                 }
             }
             PatchField::Clear => {
@@ -2661,7 +2653,10 @@ impl PtydService {
             }
         }
         if candidate.ctx_pct.is_none() && !explicit_ctx_clear {
-            candidate.ctx_pct = candidate.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct);
+            candidate.ctx_pct = candidate
+                .tokens
+                .as_ref()
+                .and_then(TokenUsage::derived_ctx_pct);
         }
         candidate.updated_unix_ms = crate::db::now_unix_ms();
 
@@ -2670,7 +2665,8 @@ impl PtydService {
             || prev_attention_kind != candidate.attention_kind
             || prev_attention_message != candidate.attention_message;
 
-        self.telemetry.insert(canonical_id.clone(), candidate.clone());
+        self.telemetry
+            .insert(canonical_id.clone(), candidate.clone());
         self.ever_published_usage = true;
         self.mark_telemetry_dirty(immediate, now);
 
@@ -2746,9 +2742,7 @@ impl PtydService {
             PtyTelemetryUpdate::TerminalTitle(title) => {
                 self.apply_osc_terminal_title(&sid, title, now)
             }
-            PtyTelemetryUpdate::ActiveCommand(cmd) => {
-                self.apply_osc_active_command(&sid, cmd, now)
-            }
+            PtyTelemetryUpdate::ActiveCommand(cmd) => self.apply_osc_active_command(&sid, cmd, now),
             PtyTelemetryUpdate::ChildExited => {
                 self.exited_telemetry_cleared.insert(sid.clone());
                 self.cwd_ownership.remove(&sid);
@@ -2812,13 +2806,9 @@ impl PtydService {
         }
     }
 
-    fn apply_osc_terminal_title(
-        &mut self,
-        sid: &str,
-        title: Option<String>,
-        now: Instant,
-    ) -> bool {
-        let changed = self.set_dynamic_title_field(sid, title.as_deref(), |e| &mut e.terminal_title);
+    fn apply_osc_terminal_title(&mut self, sid: &str, title: Option<String>, now: Instant) -> bool {
+        let changed =
+            self.set_dynamic_title_field(sid, title.as_deref(), |e| &mut e.terminal_title);
         if changed {
             self.mark_telemetry_dirty(false, now);
         }
@@ -2863,7 +2853,11 @@ impl PtydService {
         if record.cwd.as_deref() == Some(path) {
             return;
         }
-        if self.store.update_session_cwd(&record.session_id, path).is_ok() {
+        if self
+            .store
+            .update_session_cwd(&record.session_id, path)
+            .is_ok()
+        {
             if let Some(cfg) = self.spawn_configs.get_mut(&record.session_id) {
                 cfg.cwd = Some(PathBuf::from(path));
             }
@@ -3351,7 +3345,11 @@ impl PtydService {
         let cwd = match rec.cwd.as_deref() {
             Some(raw) if raw.contains(':') && !raw.starts_with('/') => {
                 let parsed = parse_workspace_uri(raw)?;
-                Some(self.config.workspace_resolver.resolve_workspace_uri(&parsed)?)
+                Some(
+                    self.config
+                        .workspace_resolver
+                        .resolve_workspace_uri(&parsed)?,
+                )
             }
             Some(raw) => Some(PathBuf::from(raw)),
             None => None,
@@ -3745,7 +3743,8 @@ impl PtydService {
                         .update_session_auth_profile(sid, Some(&target_profile))?;
                 }
                 if rec.auth_bindings.iter().any(|b| b.provider == provider) {
-                    let updated = rebind_provider_profile(&rec.auth_bindings, &provider, &target_profile);
+                    let updated =
+                        rebind_provider_profile(&rec.auth_bindings, &provider, &target_profile);
                     self.store.update_session_auth_bindings(sid, &updated)?;
                 }
             }
@@ -3826,15 +3825,17 @@ impl PtydService {
                         )
                     });
                     if let Some(Ok((ephemeral_non_secret, ephemeral_secrets))) = resolved_recovery {
-                        if let Ok(recovered) = LivePtySession::spawn_with_sinks_and_ephemeral_env_in_pool(
-                            Arc::clone(&self.io_pool),
-                            sid.clone(),
-                            &cfg,
-                            &ephemeral_non_secret,
-                            ephemeral_secrets,
-                            Some(self.log_tx.clone()),
-                            Some(self.telemetry_tx.clone()),
-                        ) {
+                        if let Ok(recovered) =
+                            LivePtySession::spawn_with_sinks_and_ephemeral_env_in_pool(
+                                Arc::clone(&self.io_pool),
+                                sid.clone(),
+                                &cfg,
+                                &ephemeral_non_secret,
+                                ephemeral_secrets,
+                                Some(self.log_tx.clone()),
+                                Some(self.telemetry_tx.clone()),
+                            )
+                        {
                             self.live_ptys.insert(sid.clone(), recovered);
                             self.exited_telemetry_cleared.remove(sid);
                             self.cwd_ownership.remove(sid);
@@ -3884,12 +3885,13 @@ impl PtydService {
                 } else {
                     rec_opt.and_then(|r| r.auth_profile.as_deref())
                 };
-                let (ephemeral_non_secret, ephemeral_secrets) = match self.resolve_spawn_auth_bundle(
-                    host_id,
-                    &updated_bindings,
-                    legacy_provider,
-                    legacy_profile,
-                ) {
+                let (ephemeral_non_secret, ephemeral_secrets) = match self
+                    .resolve_spawn_auth_bundle(
+                        host_id,
+                        &updated_bindings,
+                        legacy_provider,
+                        legacy_profile,
+                    ) {
                     Ok(bundle) => bundle,
                     Err(err) => {
                         let _ = self.store.update_session_status(sid, "exited");
@@ -3901,10 +3903,7 @@ impl PtydService {
                 };
                 next_cfg.initial_scrollback = match preserved_scrollbacks.remove(sid) {
                     Some(snap) => snap,
-                    None => self
-                        .store
-                        .load_session_scrollback(sid)?
-                        .unwrap_or_default(),
+                    None => self.store.load_session_scrollback(sid)?.unwrap_or_default(),
                 };
                 next_cfg.env.retain(|(k, _)| {
                     k != "OWO_AUTH_PROVIDER" && k != "OWO_AUTH_PROFILE" && k != "OWO_HANDOFF_FILE"
@@ -4025,7 +4024,9 @@ impl PtydService {
                 let mut params: CreateSessionParams = parse_args(val, action)?;
                 let mut created = None;
                 if let Some(id) = preset_id {
-                    let id = id.as_str().ok_or_else(|| PtydError::InvalidParams("expected string preset_id".into()))?;
+                    let id = id.as_str().ok_or_else(|| {
+                        PtydError::InvalidParams("expected string preset_id".into())
+                    })?;
                     if let Some(sid) = params
                         .session_id
                         .as_deref()
@@ -4037,8 +4038,11 @@ impl PtydService {
                         }
                     }
                     let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
-                    created =
-                        Catalog::beside(&self.config.db_path).prepare(id, &registry, &mut params)?;
+                    created = Catalog::beside(&self.config.db_path).prepare(
+                        id,
+                        &registry,
+                        &mut params,
+                    )?;
                 }
                 match self.create_session(params) {
                     Ok(view) => to_map(&view),
@@ -4219,11 +4223,9 @@ impl PtydService {
                             25,
                             &mut self.tcc_gate,
                         ),
-                        None => crate::artifacts::session_history_gated(
-                            &home,
-                            id,
-                            &mut self.tcc_gate,
-                        ),
+                        None => {
+                            crate::artifacts::session_history_gated(&home, id, &mut self.tcc_gate)
+                        }
                     }
                 } else {
                     let dir = self.config.artifact_home.join("artifacts");
@@ -4350,7 +4352,11 @@ impl PtydService {
                 }
                 item.insert(
                     "folder_id".to_owned(),
-                    json!(s.session.folder_id.as_deref().map(|f| truncate_chars(f, 24))),
+                    json!(s
+                        .session
+                        .folder_id
+                        .as_deref()
+                        .map(|f| truncate_chars(f, 24))),
                 );
                 item.insert(
                     "host_id".to_owned(),
@@ -4367,10 +4373,7 @@ impl PtydService {
                     item.insert("telemetry_source".to_owned(), json!(src));
                 }
                 if let Some(agent) = s.telemetry.as_ref().and_then(|t| t.agent.as_deref()) {
-                    item.insert(
-                        "agent".to_owned(),
-                        Value::String(truncate_chars(agent, 32)),
-                    );
+                    item.insert("agent".to_owned(), Value::String(truncate_chars(agent, 32)));
                 }
                 if let Some(ctx) = s.ctx_pct {
                     item.insert("ctx_pct".to_owned(), Value::from(ctx));
@@ -4628,10 +4631,7 @@ impl Drop for PtydService {
     }
 }
 
-fn apply_explicit_agent_profile(
-    agent_profile: &mut String,
-    explicit: Option<&SessionTelemetry>,
-) {
+fn apply_explicit_agent_profile(agent_profile: &mut String, explicit: Option<&SessionTelemetry>) {
     if agent_profile == "generic_shell" {
         if let Some(agent) = explicit
             .and_then(|t| t.agent.as_deref())
@@ -4824,7 +4824,9 @@ fn is_unix_socket_stale_nonblocking(path: &Path, timeout: Duration) -> bool {
     }
     // SAFETY: set `O_NONBLOCK` on our freshly created probe socket.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    if flags < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
         return false;
     }
 
@@ -4913,12 +4915,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 fn mutation_event_topic(action: &str) -> Option<&'static str> {
     match action {
-        "session_create"
-        | "session_rename"
-        | "session_move"
-        | "session_set_cwd"
-        | "session_close"
-        | "auth_handoff" => Some("ptyd.session.changed"),
+        "session_create" | "session_rename" | "session_move" | "session_set_cwd"
+        | "session_close" | "auth_handoff" => Some("ptyd.session.changed"),
         "folder_create" | "folder_rename" | "folder_delete" => Some("ptyd.folder.changed"),
         "box_register" | "box_wake" | "box_probe" | "reconnect" => Some("ptyd.link.changed"),
         _ => None,
@@ -4996,6 +4994,7 @@ fn spawn_wake_relay<T: Send + 'static>(
 
 struct ControlLoopState {
     service: Arc<Mutex<PtydService>>,
+    rpc_slot: HostRpcSlot<UnixStream>,
     log_queue: Arc<Mutex<VecDeque<PtyLogChunk>>>,
     close_tx: Sender<u32>,
     close_queue: Arc<Mutex<VecDeque<u32>>>,
@@ -5049,16 +5048,18 @@ impl PtydDaemon {
         mut service: PtydService,
         exit_waker: Option<WakePipeWaker>,
     ) -> Result<Self, PtydError> {
+        let rpc_slot = HostRpcSlot::new();
         if !service.has_custom_workspace_resolver {
             service.config.workspace_resolver =
-                Arc::new(OwodWorkspaceResolver::new(socket_path.clone()));
+                Arc::new(OwodWorkspaceResolver::with_rpc_slot(rpc_slot.clone()));
         }
         if service.config.auth_hook.is_noop() {
-            service.config.auth_hook = Arc::new(OwodAuthRotationHook::new(socket_path.clone()));
+            service.config.auth_hook =
+                Arc::new(OwodAuthRotationHook::with_rpc_slot(rpc_slot.clone()));
         }
         if service.config.auth_ref_resolver.is_unconfigured() {
             service.config.auth_ref_resolver =
-                Arc::new(OwodAuthRefResolver::new(socket_path.clone()));
+                Arc::new(OwodAuthRefResolver::with_rpc_slot(rpc_slot.clone()));
         }
         let queue_cap = service.config.log_queue_capacity.max(1);
         let raw_log_rx = service.take_log_receiver_for_daemon()?;
@@ -5109,6 +5110,7 @@ impl PtydDaemon {
                 socket_path,
                 control: ControlLoopState {
                     service: Arc::clone(&service),
+                    rpc_slot,
                     log_queue,
                     close_tx,
                     close_queue,
@@ -5193,10 +5195,7 @@ impl PtydDaemon {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.exited.load(Ordering::Acquire)
-            || self
-                .worker
-                .as_ref()
-                .is_none_or(JoinHandle::is_finished)
+            || self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Returns `true` when clean shutdown was requested (either externally or via `lifecycle.quit`).
@@ -5296,10 +5295,9 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
                 Err(err)
             }
         },
-        |(mut stream, buffered)| {
-            let outcome = serve_control_loop(&mut stream, buffered, &mut control);
+        |host| {
+            let outcome = serve_control_loop(host, &mut control);
             connected.store(false, Ordering::Release);
-            drop(stream);
             if let Ok(mut guard) = service.lock() {
                 if let Err(err) = guard.flush_dirty_sizes() {
                     eprintln!(
@@ -5325,9 +5323,7 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
 fn connect_and_register(
     socket_path: &Path,
     service: &Arc<Mutex<PtydService>>,
-) -> Result<(UnixStream, VecDeque<Envelope>), CtlError> {
-    // Pre-build `hello` and `service.register` payloads BEFORE `connect(2)` so the mandatory
-    // frame #1 `hello` hits the kernel socket buffer immediately on connect.
+) -> Result<DaemonHost<UnixStream>, CtlError> {
     let hello = HelloParams::product(
         SERVICE_ID,
         env!("CARGO_PKG_VERSION"),
@@ -5343,37 +5339,41 @@ fn connect_and_register(
         abilities: build_ability_manifest(),
         extra: Map::new(),
     };
-    let reg_map = match serde_json::to_value(&reg) {
-        Ok(Value::Object(m)) => m,
-        _ => {
-            return Err(CtlError::InvalidFrame(
-                "register params failed to serialize".into(),
-            ));
-        }
-    };
 
-    let mut client = CtlClient::connect(socket_path, Duration::from_secs(2))?;
-    let _ = client.handshake(&hello)?;
+    let mut host = DaemonHost::connect(
+        socket_path,
+        Duration::from_secs(2),
+        &PeerAuthPolicy::default(),
+        &hello,
+        SyncCursor::new(),
+    )?;
+
     // Import the old config before exposing the owner. An empty catalog records
     // intentional deletion, so a restart can never resurrect removed entries.
-    let catalog = service.lock().map(|guard| Catalog::beside(&guard.config.db_path))
+    let catalog = service
+        .lock()
+        .map(|guard| Catalog::beside(&guard.config.db_path))
         .map_err(|_| CtlError::InvalidFrame("ptyd service lock poisoned".into()))?;
-    if catalog.missing().map_err(|e| CtlError::InvalidFrame(e.to_string()))? {
+    if catalog
+        .missing()
+        .map_err(|e| CtlError::InvalidFrame(e.to_string()))?
+    {
         let mut params = Map::new();
         params.insert("key".into(), json!("mux.session_presets"));
-        let config = client.call("config.get", params)?;
+        let config = host.call("config.get", params)?;
         if let Some(entries) = config.get("value").filter(|v| !v.is_null()) {
-            catalog.import_legacy(entries).map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
+            catalog
+                .import_legacy(entries)
+                .map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
         }
     }
     // Subscribe to `auth:permissions.local` BEFORE `service.register` so no inbound
-    // `service.call` or `stream.open` can race with the watch round-trip; buffer any
-    // interleaved `state.delta` frames arriving during `service.register` for the control loop.
-    let mut buffered = Vec::new();
+    // `service.call` or `stream.open` can race with the watch round-trip; `DaemonHost::call`
+    // buffers any interleaved `state.delta` frames automatically.
     let mut watch_params = Map::new();
     watch_params.insert("service_id".into(), json!("auth"));
     watch_params.insert("key".into(), json!("permissions.local"));
-    if let Ok(watch_res) = client.call_buffering("state.watch", watch_params, &mut buffered) {
+    if let Ok(watch_res) = host.call("state.watch", watch_params) {
         if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
             for entry in entries {
                 if entry.get("service_id").and_then(Value::as_str) == Some("auth")
@@ -5389,52 +5389,57 @@ fn connect_and_register(
         }
     }
 
-    let _ = client.call_buffering("service.register", reg_map, &mut buffered)?;
+    let _ = host.register(&reg)?;
 
-    let mut stream = client.into_inner();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    // Publish initial immutable `StateTable` projections via one-way `Notify` frames so we never
-    // run a blocking `client.call` read loop after `service.register` (which could drop an
-    // interleaved inbound `service.call` or desynchronize `stream.open` SCM_RIGHTS delivery).
+    // Publish initial immutable `StateTable` projections via one-way `Notify` frames.
     if let Ok(mut guard) = service.lock() {
         if let Ok((summary_state, payload)) = guard.build_state_projection() {
-            write_state_publish_notify(&mut stream, STATE_KEY_OVERVIEW, summary_state, payload);
+            write_state_publish_notify(&mut host, STATE_KEY_OVERVIEW, summary_state, payload);
         }
         if let Ok((summary_state, payload)) = guard.build_telemetry_projection() {
-            write_state_publish_notify(&mut stream, STATE_KEY_TELEMETRY, summary_state, payload);
+            write_state_publish_notify(&mut host, STATE_KEY_TELEMETRY, summary_state, payload);
         }
         if guard.should_publish_usage() {
             if let Ok((summary_state, payload)) = guard.build_usage_projection() {
-                write_state_publish_notify(&mut stream, STATE_KEY_USAGE, summary_state, payload);
+                write_state_publish_notify(&mut host, STATE_KEY_USAGE, summary_state, payload);
             }
         }
         let (approval_summary, approval_payload) = guard.helpers.build_approvals_projection();
         write_state_publish_notify(
-            &mut stream,
+            &mut host,
             STATE_KEY_HELPER_APPROVALS,
             approval_summary,
             approval_payload,
         );
     }
 
-    Ok((stream, VecDeque::from(buffered)))
+    Ok(host)
+}
+
+struct RpcSlotGuard<'a>(&'a HostRpcSlot<UnixStream>);
+
+impl Drop for RpcSlotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.take();
+    }
 }
 
 /// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`,
-/// `lifecycle.quit`, and `hub.draining` frames from `owod` without ever touching or killing
-/// live PTYs on disconnect, while draining queued semantic PTY events and `stream.close` notices
-/// on a persistent zero-wakeup [`EventReactor`].
-fn serve_control_loop(
-    stream: &mut UnixStream,
-    mut buffered: VecDeque<Envelope>,
-    state: &mut ControlLoopState,
-) -> SessionExit {
+/// `lifecycle.quit`, and `hub.draining` frames from `owod` over [`DaemonHost`] + [`HostRpcSlot`]
+/// so outbound workspace/auth lookups multiplex on the persistent session (zero ephemeral client
+/// sockets) while keeping `0 Hz` idle wakeups on [`EventReactor`].
+fn serve_control_loop(host: DaemonHost<UnixStream>, state: &mut ControlLoopState) -> SessionExit {
     const TOK_STREAM: usize = 1;
     const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-    let raw_fd = stream.as_raw_fd();
+    let Some(raw_fd) = host.raw_fd() else {
+        return SessionExit::Error(CtlError::InvalidFrame("missing ptyd control fd".into()));
+    };
+    if let Err(err) = state.rpc_slot.install(host) {
+        return SessionExit::Error(err);
+    }
+    let _slot_guard = RpcSlotGuard(&state.rpc_slot);
+
     let mut reactor = match EventReactor::new() {
         Ok(r) => r,
         Err(err) => return SessionExit::Error(err),
@@ -5445,7 +5450,6 @@ fn serve_control_loop(
     state.control_waker.set(Some(reactor.waker()));
     let _waker_guard = ControlWakerGuard(&state.control_waker);
 
-    // Discard any stale viewer-close tokens from prior hub connections before this session begins.
     if let Ok(mut queue) = state.close_queue.lock() {
         queue.clear();
     }
@@ -5457,13 +5461,21 @@ fn serve_control_loop(
         if state.shutdown.load(Ordering::Acquire) {
             break SessionExit::Shutdown;
         }
-        let (close_ok, has_more_closes) =
-            drain_and_emit_stream_closes(stream, &state.close_queue, &mut active_streams);
-        if !close_ok {
+        let Ok((close_ok, has_more_closes, logs_ok, has_more_logs)) =
+            state.rpc_slot.with_host(|h| {
+                let (c_ok, more_c) =
+                    drain_and_emit_stream_closes(h, &state.close_queue, &mut active_streams);
+                let (l_ok, more_l) = if c_ok {
+                    drain_and_emit_pty_logs(h, &state.log_queue)
+                } else {
+                    (false, false)
+                };
+                (c_ok, more_c, l_ok, more_l)
+            })
+        else {
             break SessionExit::Disconnected;
-        }
-        let (logs_ok, has_more_logs) = drain_and_emit_pty_logs(stream, &state.log_queue);
-        if !logs_ok {
+        };
+        if !close_ok || !logs_ok {
             break SessionExit::Disconnected;
         }
         let mut maintenance_wait = None;
@@ -5477,16 +5489,23 @@ fn serve_control_loop(
             let approval_updates = guard.helpers.take_approval_updates();
             maintenance_wait = guard.next_maintenance_deadline(now);
             drop(guard);
-            if publish_due {
-                publish_telemetry_bundle_notify(stream, &state.service);
-            }
-            if let Some(updates) = approval_updates {
-                publish_helper_approval_updates_notify(stream, updates);
+            if publish_due || approval_updates.is_some() {
+                let _ = state.rpc_slot.with_host(|h| {
+                    if publish_due {
+                        publish_telemetry_bundle_notify(h, &state.service);
+                    }
+                    if let Some(updates) = approval_updates {
+                        publish_helper_approval_updates_notify(h, updates);
+                    }
+                });
             }
         }
-        let env = if let Some(frame) = buffered.pop_front() {
-            frame
-        } else {
+
+        let has_pending = state
+            .rpc_slot
+            .with_host(|h| h.has_pending())
+            .unwrap_or(false);
+        if !has_pending {
             if state.shutdown.load(Ordering::Acquire) {
                 break SessionExit::Shutdown;
             }
@@ -5523,30 +5542,68 @@ fn serve_control_loop(
             if !stream_ready {
                 continue;
             }
+        }
 
-            match read_frame(stream, MAX_FRAME_BYTES) {
-                Ok(frame) => frame,
-                Err(err) if err.is_peer_closed() => break SessionExit::Disconnected,
-                Err(err) => break SessionExit::Error(err),
-            }
+        let host_ev = match state.rpc_slot.with_host(DaemonHost::next_event) {
+            Ok(Ok(ev)) => ev,
+            Ok(Err(err)) if err.is_peer_closed() => break SessionExit::Disconnected,
+            Ok(Err(err)) => break SessionExit::Error(err),
+            Err(_) => break SessionExit::Disconnected,
         };
 
-        match env {
-            Envelope::Ping { ts_ms } => {
-                if write_frame(stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES).is_err() {
-                    break SessionExit::Disconnected;
+        match host_ev {
+            HostEvent::Exit(exit) => {
+                if matches!(exit, SessionExit::Shutdown) {
+                    state.shutdown.store(true, Ordering::Release);
+                }
+                break exit;
+            }
+            HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
+                let expected_stream_id = notify.stream_id;
+                let purpose = notify.purpose;
+                let fd_kind = notify.fd_kind.unwrap_or(StreamFdKind::Socket);
+                if fd_kind == StreamFdKind::Socket {
+                    let mut close_token = state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                    while active_streams.contains_key(&close_token) {
+                        close_token = state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                    }
+                    active_streams.insert(close_token, expected_stream_id);
+                    let attached = state.service.lock().ok().is_some_and(|guard| {
+                        guard
+                            .attach_stream_fd_with_close(
+                                &purpose,
+                                fd,
+                                true,
+                                Some((close_token, state.close_tx.clone())),
+                            )
+                            .is_ok()
+                    });
+                    if !attached {
+                        active_streams.remove(&close_token);
+                        if !state
+                            .rpc_slot
+                            .with_host(|h| {
+                                emit_stream_close_notify(h, expected_stream_id, "attach_failed")
+                            })
+                            .unwrap_or(false)
+                        {
+                            break SessionExit::Disconnected;
+                        }
+                    }
+                } else {
+                    drop(fd);
+                    if !state
+                        .rpc_slot
+                        .with_host(|h| {
+                            emit_stream_close_notify(h, expected_stream_id, "unsupported_fd_kind")
+                        })
+                        .unwrap_or(false)
+                    {
+                        break SessionExit::Disconnected;
+                    }
                 }
             }
-            Envelope::Notify { method, params, .. } if method == "hub.draining" => {
-                break SessionExit::Draining {
-                    reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
-                };
-            }
-            Envelope::Notify { method, .. } if method == "lifecycle.quit" => {
-                state.shutdown.store(true, Ordering::Release);
-                break SessionExit::Shutdown;
-            }
-            Envelope::Notify { method, params, .. } if method == "state.delta" => {
+            HostEvent::Notify { method, params, .. } if method == "state.delta" => {
                 if params.get("service_id").and_then(Value::as_str) == Some("auth")
                     && params.get("key").and_then(Value::as_str) == Some("permissions.local")
                 {
@@ -5561,7 +5618,7 @@ fn serve_control_loop(
                     }
                 }
             }
-            Envelope::Notify { method, params, .. } if method == "stream.open" => {
+            HostEvent::Notify { method, params, .. } if method == "stream.open" => {
                 let Ok(notify) = serde_json::from_value::<StreamOpenNotify>(Value::Object(params))
                 else {
                     break SessionExit::Disconnected;
@@ -5574,11 +5631,17 @@ fn serve_control_loop(
                 let fd_kind = match notify.fd_kind {
                     Some(kind) => kind,
                     None if notify.transport == Some(StreamTransport::Inband) => {
-                        if !emit_stream_close_notify(
-                            stream,
-                            expected_stream_id,
-                            "unsupported_transport",
-                        ) {
+                        if !state
+                            .rpc_slot
+                            .with_host(|h| {
+                                emit_stream_close_notify(
+                                    h,
+                                    expected_stream_id,
+                                    "unsupported_transport",
+                                )
+                            })
+                            .unwrap_or(false)
+                        {
                             break SessionExit::Disconnected;
                         }
                         continue;
@@ -5615,31 +5678,39 @@ fn serve_control_loop(
                         });
                         if !attached {
                             active_streams.remove(&close_token);
-                            if !emit_stream_close_notify(stream, expected_stream_id, "attach_failed")
+                            if !state
+                                .rpc_slot
+                                .with_host(|h| {
+                                    emit_stream_close_notify(h, expected_stream_id, "attach_failed")
+                                })
+                                .unwrap_or(false)
                             {
                                 break SessionExit::Disconnected;
                             }
                         }
                     }
                     kind @ (StreamFdKind::Shm | StreamFdKind::Blob) => {
-                        // Drain and drop the paired 4-byte tag + SCM_RIGHTS FD so the control
-                        // stream never desynchronizes if an unexpected `shm`/`blob` stream is
-                        // routed here.
                         match drain_stream_fd(raw_fd, kind) {
                             Ok(tag_id) if tag_id == expected_stream_id => {}
                             _ => break SessionExit::Disconnected,
                         }
-                        if !emit_stream_close_notify(
-                            stream,
-                            expected_stream_id,
-                            "unsupported_fd_kind",
-                        ) {
+                        if !state
+                            .rpc_slot
+                            .with_host(|h| {
+                                emit_stream_close_notify(
+                                    h,
+                                    expected_stream_id,
+                                    "unsupported_fd_kind",
+                                )
+                            })
+                            .unwrap_or(false)
+                        {
                             break SessionExit::Disconnected;
                         }
                     }
                 }
             }
-            Envelope::Req { id, method, params } if method == "service.call" => {
+            HostEvent::Request { id, method, params } if method == "service.call" => {
                 let helper_op = if params.get("action").and_then(Value::as_str) == Some("helper") {
                     let args = params.get("arguments");
                     let op = args
@@ -5660,6 +5731,8 @@ fn serve_control_loop(
                 } else {
                     None
                 };
+                // `rpc_slot` is unlocked here so workspace/auth resolvers inside `handle_service_call`
+                // can execute full-duplex outbound RPCs directly over the persistent `DaemonHost`.
                 let (reply, mutated_topic) = handle_service_call(id, params, &state.service);
                 if let (Some((op, start_timeout_ms)), Envelope::ResOk { result, .. }) =
                     (helper_op, &reply)
@@ -5685,59 +5758,67 @@ fn serve_control_loop(
                         }
                     }
                 }
-                match write_frame(stream, &reply, MAX_FRAME_BYTES) {
-                    Ok(()) => {}
-                    Err(CtlError::FrameTooLarge { len, max }) => {
-                        let fallback = Envelope::ResErr {
-                            id,
-                            error: ErrorObject::new(
-                                ErrorCode::FrameTooLarge,
-                                format!("ptyd response ({len} B) exceeded max frame {max} B"),
-                            ),
-                        };
-                        if write_frame(stream, &fallback, MAX_FRAME_BYTES).is_err() {
-                            break SessionExit::Disconnected;
-                        }
-                    }
-                    Err(_) => break SessionExit::Disconnected,
+                let sent_ok = state
+                    .rpc_slot
+                    .with_host(|h| match h.send_envelope(&reply) {
+                        Ok(()) => true,
+                        Err(CtlError::FrameTooLarge { len, max }) => h
+                            .reply_err(
+                                id,
+                                ErrorObject::new(
+                                    ErrorCode::FrameTooLarge,
+                                    format!("ptyd response ({len} B) exceeded max frame {max} B"),
+                                ),
+                            )
+                            .is_ok(),
+                        Err(_) => false,
+                    })
+                    .unwrap_or(false);
+                if !sent_ok {
+                    break SessionExit::Disconnected;
                 }
-                let (telemetry_due, approval_updates) = state
-                    .service
-                    .lock()
-                    .ok()
-                    .map_or((false, None), |mut g| {
+                let (telemetry_due, approval_updates) =
+                    state.service.lock().ok().map_or((false, None), |mut g| {
                         (
                             g.take_due_telemetry_publish(Instant::now()),
                             g.helpers.take_approval_updates(),
                         )
                     });
-                if let Some((topic, action_name)) = mutated_topic {
-                    emit_domain_event_notify(stream, topic, &action_name);
-                    if telemetry_due {
-                        publish_telemetry_bundle_notify(stream, &state.service);
-                    } else {
-                        publish_state_notify(stream, &state.service);
+                let _ = state.rpc_slot.with_host(|h| {
+                    if let Some((topic, action_name)) = mutated_topic {
+                        emit_domain_event_notify(h, topic, &action_name);
+                        if telemetry_due {
+                            publish_telemetry_bundle_notify(h, &state.service);
+                        } else {
+                            publish_state_notify(h, &state.service);
+                        }
+                    } else if telemetry_due {
+                        publish_telemetry_bundle_notify(h, &state.service);
                     }
-                } else if telemetry_due {
-                    publish_telemetry_bundle_notify(stream, &state.service);
-                }
-                if let Some(updates) = approval_updates {
-                    publish_helper_approval_updates_notify(stream, updates);
-                }
+                    if let Some(updates) = approval_updates {
+                        publish_helper_approval_updates_notify(h, updates);
+                    }
+                });
             }
-            Envelope::Req { id, method, .. } => {
-                let err = Envelope::ResErr {
-                    id,
-                    error: ErrorObject::new(
-                        ErrorCode::MethodNotFound,
-                        format!("owo-ptyd does not handle control method '{method}'"),
-                    ),
-                };
-                if write_frame(stream, &err, MAX_FRAME_BYTES).is_err() {
+            HostEvent::Request { id, method, .. } => {
+                let sent_ok = state
+                    .rpc_slot
+                    .with_host(|h| {
+                        h.reply_err(
+                            id,
+                            ErrorObject::new(
+                                ErrorCode::MethodNotFound,
+                                format!("owo-ptyd does not handle control method '{method}'"),
+                            ),
+                        )
+                        .is_ok()
+                    })
+                    .unwrap_or(false);
+                if !sent_ok {
                     break SessionExit::Disconnected;
                 }
             }
-            _ => {}
+            HostEvent::Notify { .. } | HostEvent::Response(_) => {}
         }
     };
 
@@ -5745,25 +5826,19 @@ fn serve_control_loop(
     outcome
 }
 
-fn emit_stream_close_notify(stream: &mut UnixStream, stream_id: u32, reason: &str) -> bool {
+fn emit_stream_close_notify(
+    host: &mut DaemonHost<UnixStream>,
+    stream_id: u32,
+    reason: &str,
+) -> bool {
     let mut params = Map::new();
     params.insert("stream_id".into(), Value::from(stream_id));
     params.insert("reason".into(), Value::String(reason.to_owned()));
-    write_frame(
-        stream,
-        &Envelope::Notify {
-            method: METHOD_STREAM_CLOSE.to_owned(),
-            seq: None,
-            ts_ms: None,
-            params,
-        },
-        MAX_FRAME_BYTES,
-    )
-    .is_ok()
+    host.send_notify(METHOD_STREAM_CLOSE, params).is_ok()
 }
 
 fn drain_and_emit_stream_closes(
-    stream: &mut UnixStream,
+    host: &mut DaemonHost<UnixStream>,
     close_queue: &Arc<Mutex<VecDeque<u32>>>,
     active_streams: &mut HashMap<u32, u32>,
 ) -> (bool, bool) {
@@ -5781,7 +5856,7 @@ fn drain_and_emit_stream_closes(
     }
     for token in batch {
         if let Some(stream_id) = active_streams.remove(&token) {
-            if !emit_stream_close_notify(stream, stream_id, "viewer_closed") {
+            if !emit_stream_close_notify(host, stream_id, "viewer_closed") {
                 return (false, false);
             }
         }
@@ -5862,7 +5937,7 @@ fn handle_service_call(
 }
 
 fn drain_and_emit_pty_logs(
-    stream: &mut UnixStream,
+    host: &mut DaemonHost<UnixStream>,
     log_queue: &Arc<Mutex<VecDeque<PtyLogChunk>>>,
 ) -> (bool, bool) {
     const MAX_DRAIN_PER_TICK: usize = 64;
@@ -5890,31 +5965,24 @@ fn drain_and_emit_pty_logs(
         if !chunk.payload.is_null() {
             params.insert("payload".into(), chunk.payload);
         }
-        if write_frame(
-            stream,
-            &Envelope::Notify {
-                method: "log.emit".to_owned(),
-                seq: None,
-                ts_ms: None,
-                params,
-            },
-            MAX_FRAME_BYTES,
-        )
-        .is_err()
-        {
+        if host.send_notify("log.emit", params).is_err() {
             return (false, false);
         }
     }
     (true, has_more)
 }
 
-fn emit_domain_event_notify(stream: &mut UnixStream, topic: &str, action: &str) {
+fn emit_domain_event_notify(host: &mut DaemonHost<UnixStream>, topic: &str, action: &str) {
     let mut payload = Map::new();
     payload.insert("action".into(), Value::String(action.to_owned()));
-    emit_event_payload_notify(stream, topic, payload);
+    emit_event_payload_notify(host, topic, payload);
 }
 
-fn emit_event_payload_notify(stream: &mut UnixStream, topic: &str, payload: Map<String, Value>) {
+fn emit_event_payload_notify(
+    host: &mut DaemonHost<UnixStream>,
+    topic: &str,
+    payload: Map<String, Value>,
+) {
     let mut params = Map::new();
     params.insert("topic".into(), Value::String(topic.to_owned()));
     params.insert(
@@ -5922,27 +5990,18 @@ fn emit_event_payload_notify(stream: &mut UnixStream, topic: &str, payload: Map<
         Value::String(SERVICE_ID.to_owned()),
     );
     params.insert("payload".into(), Value::Object(payload));
-    let _ = write_frame(
-        stream,
-        &Envelope::Notify {
-            method: "events.emit".to_owned(),
-            seq: None,
-            ts_ms: None,
-            params,
-        },
-        MAX_FRAME_BYTES,
-    );
+    let _ = host.send_notify("events.emit", params);
 }
 
 fn publish_helper_approval_updates_notify(
-    stream: &mut UnixStream,
+    host: &mut DaemonHost<UnixStream>,
     updates: crate::helper::HelperApprovalUpdates,
 ) {
     for event_payload in updates.events {
-        emit_event_payload_notify(stream, "ptyd.helper.approval_required", event_payload);
+        emit_event_payload_notify(host, "ptyd.helper.approval_required", event_payload);
     }
     write_state_publish_notify(
-        stream,
+        host,
         STATE_KEY_HELPER_APPROVALS,
         updates.summary_state,
         updates.state_payload,
@@ -5966,24 +6025,18 @@ fn state_publish_params(
 }
 
 fn write_state_publish_notify(
-    stream: &mut UnixStream,
+    host: &mut DaemonHost<UnixStream>,
     key: &str,
     summary_state: SummaryState,
     payload: Map<String, Value>,
 ) {
-    let _ = write_frame(
-        stream,
-        &Envelope::Notify {
-            method: "state.publish".to_owned(),
-            seq: None,
-            ts_ms: None,
-            params: state_publish_params(key, summary_state, payload),
-        },
-        MAX_FRAME_BYTES,
+    let _ = host.send_notify(
+        "state.publish",
+        state_publish_params(key, summary_state, payload),
     );
 }
 
-fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService>>) {
+fn publish_state_notify(host: &mut DaemonHost<UnixStream>, service: &Arc<Mutex<PtydService>>) {
     let (summary_state, payload) = match service.lock() {
         Ok(mut guard) => match guard.build_state_projection() {
             Ok(pair) => pair,
@@ -5994,10 +6047,13 @@ fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService
         },
         Err(_) => return,
     };
-    write_state_publish_notify(stream, STATE_KEY_OVERVIEW, summary_state, payload);
+    write_state_publish_notify(host, STATE_KEY_OVERVIEW, summary_state, payload);
 }
 
-fn publish_telemetry_bundle_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService>>) {
+fn publish_telemetry_bundle_notify(
+    host: &mut DaemonHost<UnixStream>,
+    service: &Arc<Mutex<PtydService>>,
+) {
     let (overview, telemetry, usage) = match service.lock() {
         Ok(mut guard) => {
             let overview = match guard.build_state_projection() {
@@ -6030,13 +6086,13 @@ fn publish_telemetry_bundle_notify(stream: &mut UnixStream, service: &Arc<Mutex<
         Err(_) => return,
     };
     if let Some((summary_state, payload)) = overview {
-        write_state_publish_notify(stream, STATE_KEY_OVERVIEW, summary_state, payload);
+        write_state_publish_notify(host, STATE_KEY_OVERVIEW, summary_state, payload);
     }
     if let Some((summary_state, payload)) = telemetry {
-        write_state_publish_notify(stream, STATE_KEY_TELEMETRY, summary_state, payload);
+        write_state_publish_notify(host, STATE_KEY_TELEMETRY, summary_state, payload);
     }
     if let Some((summary_state, payload)) = usage {
-        write_state_publish_notify(stream, STATE_KEY_USAGE, summary_state, payload);
+        write_state_publish_notify(host, STATE_KEY_USAGE, summary_state, payload);
     }
 }
 
@@ -6307,7 +6363,9 @@ mod set_cwd_tests {
         let canon_shared = fs::canonicalize(&shared)?;
         let canon_unique = fs::canonicalize(&unique)?;
         assert_eq!(
-            batch.shared_cwd_counts.get(&("claude", canon_shared.clone())),
+            batch
+                .shared_cwd_counts
+                .get(&("claude", canon_shared.clone())),
             Some(&2),
             "direct path and symlink alias must canonicalize to the same shared count"
         );
@@ -6404,7 +6462,10 @@ mod set_cwd_tests {
             .count()
             < 2
         {
-            assert!(Instant::now() < deadline, "shell did not complete cd repo-a");
+            assert!(
+                Instant::now() < deadline,
+                "shell did not complete cd repo-a"
+            );
             thread::sleep(Duration::from_millis(15));
         }
 
@@ -6430,7 +6491,10 @@ mod set_cwd_tests {
                 .get("files")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| arr.iter().any(|f| f["title"] == "alpha.md"));
-            assert!(has_alpha, "artifact_list must resolve live cwd repo-a: {arts:?}");
+            assert!(
+                has_alpha,
+                "artifact_list must resolve live cwd repo-a: {arts:?}"
+            );
 
             // 2. Explicit `set_session_cwd` to dir_osc7 stays preserved while shell remains in repo-a,
             //    and yields once the shell genuinely `cd`s into repo-b!
@@ -6453,7 +6517,10 @@ mod set_cwd_tests {
                 .count()
                 < 2
             {
-                assert!(Instant::now() < deadline_b, "shell did not complete cd repo-b");
+                assert!(
+                    Instant::now() < deadline_b,
+                    "shell did not complete cd repo-b"
+                );
                 thread::sleep(Duration::from_millis(15));
             }
             let canon_b = fs::canonicalize(&dir_repo_b)?;
@@ -6511,7 +6578,10 @@ mod set_cwd_tests {
         assert!(is_local_osc7_host("myhost", "myhost.local"));
 
         for seq in [
-            format!("\x1b]7;file://remote-prod-box{}\x07\n", dir_repo_a.display()),
+            format!(
+                "\x1b]7;file://remote-prod-box{}\x07\n",
+                dir_repo_a.display()
+            ),
             format!("\x1b]7;file://🎉abc{}\x07\n", dir_repo_a.display()),
             format!("\x1b]7;file://localhost{}\x07\n", reg_file.display()),
             #[cfg(unix)]
@@ -6693,7 +6763,10 @@ mod set_cwd_tests {
             thread::sleep(Duration::from_millis(15));
             v1 = svc.session_view("sess-450")?;
         }
-        assert_eq!(v1.session.title, "shell", "persisted title must not be clobbered");
+        assert_eq!(
+            v1.session.title, "shell",
+            "persisted title must not be clobbered"
+        );
         assert_eq!(v1.dynamic_title.as_deref(), Some("Fix OSC titles"));
         assert_eq!(v1.active_command.as_deref(), Some("cargo check"));
         assert!(!v1.title_pinned);
@@ -6769,7 +6842,8 @@ mod set_cwd_tests {
             "ptyd.overview dynamic_title must redact secrets: {ov2b:?}"
         );
 
-        let cmd3 = "printf '\\033]7501;state=clear\\007'; printf '\\033]133;D;0\\007'; echo STEP3_DONE\n";
+        let cmd3 =
+            "printf '\\033]7501;state=clear\\007'; printf '\\033]133;D;0\\007'; echo STEP3_DONE\n";
         let _ = svc.send_input("sess-450", cmd3.as_bytes())?;
         let deadline3 = Instant::now() + Duration::from_secs(5);
         while !String::from_utf8_lossy(&svc.read_scrollback("sess-450", None)?)
@@ -6923,7 +6997,10 @@ mod set_cwd_tests {
         assert_eq!(first.session.session_role, "contextual");
         assert_eq!(first.session.context_key.as_deref(), Some("print:h2c"));
         let first_pid = first.child_pid;
-        assert!(first_pid.is_some(), "contextual ensure must spawn a live PTY");
+        assert!(
+            first_pid.is_some(),
+            "contextual ensure must spawn a live PTY"
+        );
 
         let second = svc.create_session(CreateSessionParams {
             title: "Print H2C Agent".into(),
@@ -6946,8 +7023,9 @@ mod set_cwd_tests {
         assert_eq!(contextual.len(), 1);
         assert_eq!(contextual[0].session.session_id, first.session.session_id);
 
-        let scrollback = String::from_utf8_lossy(&svc.read_scrollback(&first.session.session_id, None)?)
-            .into_owned();
+        let scrollback =
+            String::from_utf8_lossy(&svc.read_scrollback(&first.session.session_id, None)?)
+                .into_owned();
         assert!(
             !scrollback.contains("12345678"),
             "briefing must not leak access codes: {scrollback}"
@@ -7004,6 +7082,38 @@ mod set_cwd_tests {
         assert_eq!(created.session.program.as_deref(), Some("/bin/sh"));
         let _ = svc.close_session(&created.session.session_id);
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_resolvers_fail_closed_without_daemon_host_rpc_slot(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let resolver = OwodWorkspaceResolver::new(PathBuf::from("/tmp/owod.sock"));
+        let uri = parse_workspace_uri("local:default")?;
+        let err = match resolver.resolve_workspace_uri(&uri) {
+            Ok(_) => {
+                return Err("standalone resolver must not dial an ephemeral client socket".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("DaemonHost rpc slot"),
+            "unexpected error: {err}"
+        );
+
+        let auth = OwodAuthRefResolver::new(PathBuf::from("/tmp/owod.sock"));
+        let auth_err = match auth.resolve_ref("local", "aws", Some("default")) {
+            Ok(_) => {
+                return Err(
+                    "standalone auth resolver must not dial an ephemeral client socket".into(),
+                );
+            }
+            Err(err) => err,
+        };
+        assert!(
+            auth_err.to_string().contains("DaemonHost rpc slot"),
+            "unexpected error: {auth_err}"
+        );
         Ok(())
     }
 }

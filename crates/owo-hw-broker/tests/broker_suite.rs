@@ -866,17 +866,26 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     assert!(discovered_hw, "hw service must register online on owod");
 
     // Verify `hw.display_active` is published in `StateTable` and auto-wakes for `--sim-window`.
+    // Register makes `hw` discoverable before the follow-up `state.publish` notify lands.
     let state_params: Map<String, Value> =
         serde_json::from_value(serde_json::to_value(StateGetParams {
             service_id: Some("hw".into()),
             key: Some(STATE_KEY_DISPLAY_ACTIVE.into()),
             host_id: None,
         })?)?;
-    let state_res = client.call("state.get", state_params)?;
-    let entries = state_res
-        .get("entries")
-        .and_then(Value::as_array)
-        .ok_or("expected state.get entries")?;
+    let mut published_entries = None;
+    for _ in 0..40 {
+        let state_res = client.call("state.get", state_params.clone())?;
+        if let Some(found) = state_res.get("entries").and_then(Value::as_array) {
+            if found.len() == 1 {
+                published_entries = Some(found.clone());
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let entries =
+        published_entries.ok_or("hw.display_active must be published after hw registers")?;
     assert_eq!(entries.len(), 1);
     assert_eq!(
         entries[0]

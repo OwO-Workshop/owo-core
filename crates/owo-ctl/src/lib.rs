@@ -10,6 +10,7 @@ pub mod codec;
 pub mod error;
 pub mod hash;
 pub mod helper;
+pub mod host;
 pub mod io_poll;
 #[cfg(feature = "keychain")]
 pub mod keychain;
@@ -29,6 +30,8 @@ pub mod sim;
 pub mod sqlite_fs;
 pub mod stream;
 pub mod tcc_gate;
+#[cfg(feature = "tokio")]
+pub mod tokio_host;
 pub mod transport;
 pub mod umask;
 pub mod version;
@@ -104,9 +107,12 @@ pub use hash::{
     Sha256, blake3_hash, blake3_hex, bytes_to_lower_hex, crc32, rgb8_to_rgb565, sha256_hash,
     sha256_hex,
 };
+pub use host::{
+    DaemonHost, HostEvent, HostRpcSlot, HostStep, PendingStreamOpen, ReactorOutcome, StepAction,
+};
 pub use io_poll::{
     DirWatcher, EventReactor, FdPoller, FdPollerWaker, PollEvent, PollInterest, PollReady,
-    SplitStream, WakePipe, WakePipeWaker, drain_wake_fd, wait_ready, wake_raw_fd,
+    SignalWake, SplitStream, WakePipe, WakePipeWaker, drain_wake_fd, wait_ready, wake_raw_fd,
 };
 pub use legacy_toml::{
     LEGACY_TOML_IMPORT_TAG, LegacyTomlParseResult, RejectedSecretKey, is_legacy_secret_key,
