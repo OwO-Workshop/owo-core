@@ -2111,28 +2111,52 @@ fn a6_8_rpc_client_retries_once_on_boot_reconciling() -> TestResult {
 
     // Case 1: First call hits `boot_reconciling`, second call succeeds -> transparent single retry.
     let (dir1, sock1, seen1, h1) = spawn_boot_reconcile_hub("a68-ok", 1)?;
-    let mut client1 = RpcClient::connect(&sock1, Duration::from_secs(3))?;
-    let mut sleeps1 = Vec::new();
-    let res1 = client1.call_raw_with_sleep("health.get", Map::new(), |d| sleeps1.push(d))?;
+    let client1 = RpcClient::connect(&sock1, Duration::from_secs(3))?;
+    let sleeps1 = Arc::new(Mutex::new(Vec::new()));
+    let sleeps1_bg = Arc::clone(&sleeps1);
+    let mut session1 = owo_cli::rpc_client::ControlSession::from_client(client1)
+        .with_retry_schedule(vec![Duration::from_millis(250)], move |d| {
+            if let Ok(mut g) = sleeps1_bg.lock() {
+                g.push(d);
+            }
+        });
+    let res1 = session1.execute(owo_cli::rpc_client::RetryPolicy::Idempotent, |rpc| {
+        rpc.call_raw("health.get", Map::new())
+    })?;
     assert_eq!(res1.get("reconciled"), Some(&json!(true)));
     assert_eq!(seen1.load(Ordering::SeqCst), 2);
-    assert_eq!(sleeps1, vec![Duration::from_millis(50)]);
-    drop(client1);
+    assert_eq!(
+        *sleeps1.lock().map_err(|_| "lock poisoned")?,
+        vec![Duration::from_millis(50)]
+    );
+    drop(session1);
     let _ = h1.join();
     let _ = std::fs::remove_dir_all(&dir1);
 
     // Case 2: Both calls hit `boot_reconciling` -> retries at most once, then surfaces error.
     let (dir2, sock2, seen2, h2) = spawn_boot_reconcile_hub("a68-fail", 5)?;
-    let mut client2 = RpcClient::connect(&sock2, Duration::from_secs(3))?;
-    let mut sleeps2 = Vec::new();
-    let err2 = client2
-        .call_raw_with_sleep("health.get", Map::new(), |d| sleeps2.push(d))
+    let client2 = RpcClient::connect(&sock2, Duration::from_secs(3))?;
+    let sleeps2 = Arc::new(Mutex::new(Vec::new()));
+    let sleeps2_bg = Arc::clone(&sleeps2);
+    let mut session2 = owo_cli::rpc_client::ControlSession::from_client(client2)
+        .with_retry_schedule(vec![Duration::from_millis(250)], move |d| {
+            if let Ok(mut g) = sleeps2_bg.lock() {
+                g.push(d);
+            }
+        });
+    let err2 = session2
+        .execute(owo_cli::rpc_client::RetryPolicy::Idempotent, |rpc| {
+            rpc.call_raw("health.get", Map::new())
+        })
         .err()
         .ok_or("expected persistent boot_reconciling to return error after 1 retry")?;
     assert!(err2.to_string().contains("reconciling"), "{err2}");
     assert_eq!(seen2.load(Ordering::SeqCst), 2);
-    assert_eq!(sleeps2, vec![Duration::from_millis(50)]);
-    drop(client2);
+    assert_eq!(
+        *sleeps2.lock().map_err(|_| "lock poisoned")?,
+        vec![Duration::from_millis(50)]
+    );
+    drop(session2);
     let _ = h2.join();
     let _ = std::fs::remove_dir_all(&dir2);
     Ok(())

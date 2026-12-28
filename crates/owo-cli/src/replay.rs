@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::rpc_client::{RpcClient, RpcError};
+use crate::control;
+use crate::rpc_client::{ControlSession, RpcError};
 use crate::{io_err, open_regular_nofollow, reject_traversal, write_pretty_json};
 
 /// Maximum JSONL stream size accepted in a single offline replay (`16 MiB`).
@@ -406,7 +407,7 @@ fn replay_from_owod(
     until_seq: Option<u64>,
     limit: Option<usize>,
 ) -> Result<ReplaySummary, RpcError> {
-    let mut rpc = RpcClient::connect_default()?;
+    let mut session = ControlSession::connect_default();
     let mut params = Map::new();
     params.insert("kind".to_owned(), Value::String("rpc".to_owned()));
     if let Some(start) = from_seq {
@@ -417,7 +418,7 @@ fn replay_from_owod(
     if let Some(lim) = limit {
         params.insert("limit".to_owned(), Value::from(lim as u64));
     }
-    let resp = rpc.call_raw("log.query", params)?;
+    let resp = control::log_query(&mut session, &params)?;
     let records = resp
         .get("records")
         .and_then(Value::as_array)

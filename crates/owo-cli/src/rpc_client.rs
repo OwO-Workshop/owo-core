@@ -5,15 +5,15 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use owo_ctl::{
     connect_verified_with_policy, is_security_error, is_valid_approval_id, is_valid_config_key,
     is_valid_service_id, parse_hub_draining_reconnect_ms, resolve_socket_path, validate_host_id,
     validate_third_party_service_id, verify_client_peer_with_policy, AbilitiesGetParams,
-    AbilitiesGetResult, ClientIdentity, ComponentListParams, ComponentListResult, ComponentState,
-    ConfigGetParams, ConfigSetEntry, ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode,
+    AbilitiesGetResult, ClientIdentity, ComponentListParams, ComponentListResult, ConfigGetParams,
+    ConfigSetEntry, ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode,
     EventSubscribeParams, HelloParams, PeerAuthPolicy, PeerRole, ServiceCallParams, VerifiedPeer,
     FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
     PROTOCOL_VERSION_STR, RESERVED_HOST_ALL,
@@ -61,6 +61,12 @@ pub enum RpcError {
     },
     Protocol(String),
     StreamPoisoned,
+    /// Host-security violation previously halted this session fail-closed (`CHARTER.md` §2.2).
+    SecurityHalted,
+    /// Third-party plugin is blocked fail-closed until explicitly enabled via `owo plugin enable`.
+    PluginDisabled {
+        service_id: String,
+    },
     /// Local child process spawned by `owo auth exec` exited with non-zero status code.
     ChildExited(u8),
 }
@@ -179,6 +185,12 @@ impl RpcError {
             Self::StreamPoisoned => {
                 "Error: Control-plane RPC stream is poisoned.\nCause: An earlier timeout or framing error desynchronized the `owod.sock` stream.\nFix: Reconnect to `owod.sock` and retry.".to_owned()
             }
+            Self::SecurityHalted => {
+                "Error: Control-plane session halted after security error.\nCause: A prior host-security violation halted further connection attempts on this session.\nFix: Verify socket permissions and code-signing trust (`owo doctor`) and restart.".to_owned()
+            }
+            Self::PluginDisabled { service_id } => format!(
+                "Error: Third-party plugin '{service_id}' is disabled.\nCause: Third-party plugins are blocked fail-closed until explicitly opted in.\nFix: Run `owo plugin enable {service_id}` to opt in."
+            ),
             Self::ChildExited(code) => format!(
                 "Error: Child command exited with status {code}.\nCause: The command executed by `owo auth exec` returned a non-zero exit code.\nFix: Inspect the child command output and retry."
             ),
@@ -230,14 +242,15 @@ pub fn default_hello_params() -> HelloParams {
     }
 }
 
-/// Thin synchronous RPC client over `owod.sock` wrapping [`owo_ctl::CtlClient`].
+/// Thin synchronous single-connection RPC client over `owod.sock` wrapping [`owo_ctl::CtlClient`].
+///
+/// Carries zero internal retry/reconnect state machine; lifecycle recovery lives in [`ControlSession`].
 pub struct RpcClient<S> {
     client: CtlClient<S>,
     raw_fd: Option<RawFd>,
     notifications: VecDeque<String>,
     catalog_changed: bool,
     hub_draining_reconnect_ms: Option<u64>,
-    retry_boot_reconciling: bool,
     last_error_pre_exec: bool,
     /// Set on stream timeout/framing errors so late responses can never desync later calls.
     poisoned: bool,
@@ -291,7 +304,6 @@ impl<S: Read + Write> RpcClient<S> {
             notifications: VecDeque::new(),
             catalog_changed: false,
             hub_draining_reconnect_ms: None,
-            retry_boot_reconciling: true,
             last_error_pre_exec: false,
             poisoned: false,
         })
@@ -309,20 +321,12 @@ impl<S: Read + Write> RpcClient<S> {
         self.poisoned
     }
 
-    /// Returns `true` when the most recent `call_raw_once` failure occurred before `owod` could
+    /// Returns `true` when the most recent `call_raw` failure occurred before `owod` could
     /// execute the request (already poisoned, pre-send write failure, `boot_reconciling`, or
     /// `hub is draining`), making retry safe even for non-idempotent mutations (`PROG-104`).
     #[must_use]
     pub(crate) const fn last_error_was_pre_exec(&self) -> bool {
         self.last_error_pre_exec
-    }
-
-    /// Controls whether `call_raw` performs its internal single `boot_reconciling` retry.
-    ///
-    /// Outer retry owners (such as `McpServer::with_rpc`) disable this so only one retry budget
-    /// and injectable sleep hook runs per call.
-    pub(crate) fn set_retry_boot_reconciling(&mut self, enabled: bool) {
-        self.retry_boot_reconciling = enabled;
     }
 
     /// Drains notification method names observed while awaiting RPC responses.
@@ -418,43 +422,9 @@ impl<S: Read + Write> RpcClient<S> {
         self.handle_unsolicited_envelope(env)
     }
 
-    /// Sends a synchronous RPC request, answering interleaved `Ping` frames and buffering
-    /// valid monotonic `Notify` methods until the matching response arrives.
-    ///
-    /// If `owod` is inside its cold-boot `boot_reconciling` window, retries once cleanly after
-    /// the advertised `retry_after_ms` backoff (`A6.8`).
+    /// Sends a single synchronous RPC request on this connection, answering interleaved `Ping`
+    /// frames and buffering valid monotonic `Notify` methods until the matching response arrives.
     pub fn call_raw(
-        &mut self,
-        method: &str,
-        params: Map<String, Value>,
-    ) -> Result<Map<String, Value>, RpcError> {
-        if !self.retry_boot_reconciling {
-            return self.call_raw_once(method, params);
-        }
-        self.call_raw_with_sleep(method, params, std::thread::sleep)
-    }
-
-    /// Testable variant of [`Self::call_raw`] with an injectable backoff sleep hook.
-    pub fn call_raw_with_sleep<F>(
-        &mut self,
-        method: &str,
-        params: Map<String, Value>,
-        mut sleep_fn: F,
-    ) -> Result<Map<String, Value>, RpcError>
-    where
-        F: FnMut(Duration),
-    {
-        match self.call_raw_once(method, params.clone()) {
-            Err(RpcError::Ctl(CtlError::Remote(ref err))) if is_boot_reconciling_error(err) => {
-                let wait = boot_reconciling_retry_delay(err);
-                sleep_fn(wait);
-                self.call_raw_once(method, params)
-            }
-            other => other,
-        }
-    }
-
-    fn call_raw_once(
         &mut self,
         method: &str,
         params: Map<String, Value>,
@@ -628,7 +598,7 @@ impl<S: Read + Write> RpcClient<S> {
     }
 
     /// Dynamically discovers `<service_id>` and dispatches `service.call` with an optional
-    /// validated Pillar 5 single-use `approval_token`.
+    /// validated Pillar 5 single-use `approval_token` via the shared `control` dispatch layer.
     pub fn dispatch_dynamic_with_approval_token(
         &mut self,
         service_id: &str,
@@ -637,90 +607,15 @@ impl<S: Read + Write> RpcClient<S> {
         timeout_ms: Option<u64>,
         approval_token: Option<String>,
     ) -> Result<Map<String, Value>, RpcError> {
-        if !is_valid_service_id(service_id) {
-            return Err(RpcError::InvalidArgument(format!(
-                "invalid service_id '{service_id}' (expected lowercase letters, digits, or '-')"
-            )));
-        }
-        if raw_action.is_empty() {
-            return Err(RpcError::InvalidArgument(
-                "missing command action name".to_owned(),
-            ));
-        }
-        let normalized = raw_action.replace('-', "_");
-        if !is_valid_dynamic_action(&normalized) {
-            return Err(RpcError::InvalidArgument(format!(
-                "invalid action '{raw_action}' (expected lowercase letters, digits, '-', or '_')"
-            )));
-        }
-        if let Some(ref token) = approval_token {
-            let _ = validate_cli_approval_token(token)?;
-        }
-
-        let discovered = self.service_discover(Some(service_id), true)?;
-        let action = if let Some(product) = discovered
-            .products
-            .iter()
-            .find(|p| p.service_id == service_id)
-        {
-            if !product.online && crate::mcp::is_third_party_plugin(product) {
-                return Err(RpcError::ServiceOffline {
-                    service_id: service_id.to_owned(),
-                });
-            }
-            resolve_dynamic_action(service_id, raw_action, &normalized, product)?
-        } else {
-            let component = match self.service_component_list(true) {
-                Ok(list) => list
-                    .components
-                    .into_iter()
-                    .find(|c| c.service_id == service_id),
-                Err(RpcError::Ctl(CtlError::Remote(ref err)))
-                    if err.code == ErrorCode::MethodNotFound =>
-                {
-                    None
-                }
-                Err(err) => return Err(err),
-            };
-            match component {
-                Some(comp) => match comp.state {
-                    ComponentState::Running | ComponentState::Starting => normalized,
-                    ComponentState::Stopped | ComponentState::Failed
-                        if comp.cold_start_supported =>
-                    {
-                        normalized
-                    }
-                    ComponentState::Stopped | ComponentState::Failed => {
-                        return Err(RpcError::ServiceOffline {
-                            service_id: service_id.to_owned(),
-                        });
-                    }
-                    ComponentState::NotInstalled | _ => {
-                        return Err(RpcError::ServiceNotFound {
-                            service_id: service_id.to_owned(),
-                        });
-                    }
-                },
-                None => {
-                    return Err(RpcError::ServiceNotFound {
-                        service_id: service_id.to_owned(),
-                    });
-                }
-            }
-        };
-
-        let call = ServiceCallParams {
-            service_id: service_id.to_owned(),
-            action,
+        crate::control::dispatch_dynamic_rpc(
+            self,
+            crate::control::CallerSurface::Cli,
+            service_id,
+            raw_action,
             arguments,
             timeout_ms,
-            call_stack: Vec::new(),
-            deadline_unix_ms: None,
-            idempotency_key: None,
-            target_host: None,
             approval_token,
-        };
-        self.service_call(&call)
+        )
     }
 
     /// Reads the full `owod` config map or a single dotted key via `config.get`.
@@ -1069,7 +964,7 @@ pub(crate) fn validate_cli_approval_token(raw: &str) -> Result<String, RpcError>
     Ok(raw.to_owned())
 }
 
-fn try_consume_approval_token(
+pub(crate) fn try_consume_approval_token(
     args: &[String],
     idx: &mut usize,
     slot: &mut Option<String>,
@@ -1277,7 +1172,7 @@ const MAX_STDERR_TAIL_DISPLAY_CHARS: usize = 256;
 /// Maximum length accepted for a sanitized `owod` `recovery_cmd` hint.
 const MAX_RECOVERY_CMD_CHARS: usize = 96;
 
-fn is_valid_dynamic_action(normalized: &str) -> bool {
+pub(crate) fn is_valid_dynamic_action(normalized: &str) -> bool {
     !normalized.is_empty()
         && normalized.len() <= 64
         && normalized.as_bytes()[0].is_ascii_lowercase()
@@ -1344,7 +1239,7 @@ fn trusted_cold_start_recovery_cmd(remote: &owo_ctl::ErrorObject) -> Option<Stri
     Some(cmd.to_owned())
 }
 
-fn resolve_dynamic_action(
+pub(crate) fn resolve_dynamic_action(
     service_id: &str,
     raw_action: &str,
     normalized: &str,
@@ -1573,6 +1468,19 @@ pub(crate) fn is_hub_draining_rpc_error(err: &RpcError) -> bool {
     matches!(err, RpcError::Ctl(CtlError::Remote(remote)) if is_hub_draining_error(remote))
 }
 
+/// Returns the bounded reconnect delay when `err` is a `hub.draining` rejection carrying
+/// `data.reconnect_ms` (or the default drain backoff if omitted).
+pub(crate) fn hub_draining_rpc_delay(err: &RpcError) -> Option<Duration> {
+    match err {
+        RpcError::Ctl(CtlError::Remote(remote)) if is_hub_draining_error(remote) => {
+            let empty = Map::new();
+            let data = remote.data.as_ref().unwrap_or(&empty);
+            Some(Duration::from_millis(parse_hub_draining_reconnect_ms(data)))
+        }
+        _ => None,
+    }
+}
+
 /// Returns `true` when a connection/handshake error is transient and eligible for bounded retry.
 pub(crate) fn is_retryable_connect_error(err: &RpcError) -> bool {
     if is_security_rpc_error(err) {
@@ -1610,6 +1518,410 @@ pub(crate) fn is_retryable_call_error(err: &RpcError) -> bool {
         ),
         RpcError::StreamPoisoned => true,
         _ => false,
+    }
+}
+
+/// Bounded per-attempt reconnect backoff schedule (milliseconds) shared by CLI and MCP sessions.
+pub(crate) const DEFAULT_RECONNECT_BACKOFF_MS: &[u64] = &[50, 100, 200, 400, 500];
+
+/// Initial fallback retry delay (milliseconds) when a retry schedule entry is absent.
+pub(crate) const IDLE_RECONNECT_INITIAL_MS: u64 = 50;
+
+/// Retry discipline governing [`ControlSession::execute`] (`PROG-104`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPolicy {
+    /// Read-only or idempotent operation: safe to retry on post-send transport disconnects.
+    Idempotent,
+    /// Potentially mutating operation: only retry pre-execution failures (`boot_reconciling`,
+    /// `hub.draining` rejection, pre-send write errors); never replay post-send timeouts/EOFs.
+    AtMostOnce,
+}
+
+type ConnectFn<S> = Box<dyn FnMut() -> Result<RpcClient<S>, RpcError>>;
+type SleepFn = Box<dyn FnMut(Duration)>;
+
+fn default_retry_delays() -> Vec<Duration> {
+    DEFAULT_RECONNECT_BACKOFF_MS
+        .iter()
+        .copied()
+        .map(Duration::from_millis)
+        .collect()
+}
+
+/// Unified, lazy, auto-reconnecting `owod.sock` control session shared by `owo` CLI and `owo mcp`.
+///
+/// Owns the single client-side retry/recovery state machine:
+/// - Lazy connect and bounded reconnect backoff (`boot_reconciling`, `hub.draining` with
+///   advertised `reconnect_ms`, and transient connect/disconnect I/O).
+/// - Fail-closed `SecurityHalted` termination on host-security errors (zero retries and refuses
+///   further reconnect attempts on the halted session).
+/// - Poisoned-stream discard on timeout/framing errors without duplicating `AtMostOnce` mutations.
+/// - Optional `events.subscribe` and catalog-change notification tracking for long-lived callers.
+pub struct ControlSession<S = UnixStream> {
+    rpc: Option<RpcClient<S>>,
+    connector: Option<ConnectFn<S>>,
+    subscribe_topics: Vec<&'static str>,
+    ever_connected: bool,
+    saw_offline_failure: bool,
+    pending_catalog_changed: bool,
+    pending_hub_draining_ms: Option<u64>,
+    security_halted: bool,
+    retry_delays: Vec<Duration>,
+    sleep_fn: SleepFn,
+}
+
+impl ControlSession<UnixStream> {
+    /// Creates a lazy, auto-reconnecting session targeting the default resolved `owod.sock`.
+    #[must_use]
+    pub fn connect_default() -> Self {
+        Self::with_connector(RpcClient::connect_default)
+    }
+
+    /// Creates a lazy, auto-reconnecting session targeting `path` with an explicit
+    /// [`PeerAuthPolicy`].
+    #[must_use]
+    pub fn connect_with_policy(
+        path: PathBuf,
+        timeout: Duration,
+        policy: PeerAuthPolicy,
+    ) -> Self {
+        Self::with_connector(move || RpcClient::connect_with_policy(&path, timeout, &policy))
+    }
+}
+
+impl<S: Read + Write> ControlSession<S> {
+    /// Wraps an already-connected single-connection [`RpcClient`] with no reconnect connector.
+    ///
+    /// Retains a 1-retry budget strictly for same-connection `boot_reconciling` responses.
+    #[must_use]
+    pub fn from_client(rpc: RpcClient<S>) -> Self {
+        Self {
+            rpc: Some(rpc),
+            connector: None,
+            subscribe_topics: Vec::new(),
+            ever_connected: true,
+            saw_offline_failure: false,
+            pending_catalog_changed: false,
+            pending_hub_draining_ms: None,
+            security_halted: false,
+            retry_delays: vec![Duration::from_millis(250)],
+            sleep_fn: Box::new(std::thread::sleep),
+        }
+    }
+
+    /// Creates a lazy, auto-reconnecting session backed by an injectable connector closure.
+    #[must_use]
+    pub fn with_connector<F>(connector: F) -> Self
+    where
+        F: FnMut() -> Result<RpcClient<S>, RpcError> + 'static,
+    {
+        Self {
+            rpc: None,
+            connector: Some(Box::new(connector)),
+            subscribe_topics: Vec::new(),
+            ever_connected: false,
+            saw_offline_failure: false,
+            pending_catalog_changed: false,
+            pending_hub_draining_ms: None,
+            security_halted: false,
+            retry_delays: default_retry_delays(),
+            sleep_fn: Box::new(std::thread::sleep),
+        }
+    }
+
+    /// Configures EventBus topics subscribed best-effort on every new connection.
+    #[must_use]
+    pub fn with_event_topics(mut self, topics: &[&'static str]) -> Self {
+        self.subscribe_topics = topics.to_vec();
+        self
+    }
+
+    /// Overrides the bounded retry backoff schedule and sleep hook (for deterministic tests).
+    #[must_use]
+    pub fn with_retry_schedule<F>(mut self, delays: Vec<Duration>, sleep_fn: F) -> Self
+    where
+        F: FnMut(Duration) + 'static,
+    {
+        self.retry_delays = delays;
+        self.sleep_fn = Box::new(sleep_fn);
+        self
+    }
+
+    /// Returns `true` when an active `owod.sock` connection is currently held.
+    #[must_use]
+    pub const fn is_connected(&self) -> bool {
+        self.rpc.is_some()
+    }
+
+    /// Returns `true` when a host-security violation permanently halted reconnects on this session.
+    #[must_use]
+    pub const fn is_security_halted(&self) -> bool {
+        self.security_halted
+    }
+
+    /// Returns `true` when this session has a connector capable of dialing/reconnecting.
+    #[must_use]
+    pub const fn has_connector(&self) -> bool {
+        self.connector.is_some()
+    }
+
+    /// Returns the active Unix socket descriptor when backed by a connected `UnixStream`.
+    #[must_use]
+    pub(crate) fn raw_fd(&self) -> Option<RawFd> {
+        self.rpc.as_ref().and_then(RpcClient::raw_fd)
+    }
+
+    /// Returns and clears whether a catalog-affecting notification or reconnect occurred.
+    #[must_use]
+    pub(crate) fn take_catalog_changed(&mut self) -> bool {
+        self.sync_client_flags();
+        std::mem::replace(&mut self.pending_catalog_changed, false)
+    }
+
+    /// Returns and clears any pending `hub.draining` reconnect delay (ms).
+    #[must_use]
+    pub(crate) fn take_hub_draining_ms(&mut self) -> Option<u64> {
+        self.sync_client_flags();
+        self.pending_hub_draining_ms.take()
+    }
+
+    fn sync_client_flags(&mut self) {
+        let Some(rpc) = self.rpc.as_mut() else {
+            return;
+        };
+        if rpc.take_catalog_changed() {
+            self.pending_catalog_changed = true;
+        }
+        if let Some(drain_ms) = rpc.take_hub_draining_ms() {
+            self.pending_hub_draining_ms = Some(drain_ms);
+        }
+        let _ = rpc.drain_notifications();
+    }
+
+    fn connect_once(&mut self) -> Result<(), RpcError> {
+        if self.security_halted {
+            return Err(RpcError::SecurityHalted);
+        }
+        let Some(connector) = self.connector.as_mut() else {
+            return Err(RpcError::Protocol(
+                "control session has no active owod connection or reconnect connector".to_owned(),
+            ));
+        };
+        let mut client = match connector() {
+            Ok(client) => client,
+            Err(err) => {
+                if is_security_rpc_error(&err) {
+                    self.security_halted = true;
+                }
+                return Err(err);
+            }
+        };
+
+        if !self.subscribe_topics.is_empty() {
+            match client.subscribe_events(&self.subscribe_topics) {
+                Ok(()) => {}
+                Err(RpcError::Ctl(CtlError::Remote(ref err)))
+                    if matches!(err.code, ErrorCode::MethodNotFound | ErrorCode::InvalidParams) => {
+                }
+                Err(err) => {
+                    if is_security_rpc_error(&err) {
+                        self.security_halted = true;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if client.take_catalog_changed() || self.ever_connected || self.saw_offline_failure {
+            self.pending_catalog_changed = true;
+        }
+        if let Some(drain_ms) = client.take_hub_draining_ms() {
+            self.pending_hub_draining_ms = Some(drain_ms);
+        }
+        let _ = client.drain_notifications();
+        self.ever_connected = true;
+        self.saw_offline_failure = false;
+        self.rpc = Some(client);
+        Ok(())
+    }
+
+    /// Reads one unsolicited envelope when the socket is idle and readable.
+    ///
+    /// Returns `Ok(Some(delay_ms))` when `hub.draining` dropped a reconnectable connection,
+    /// `Ok(None)` when the connection remains healthy, or `Err(err)` on transport/protocol error
+    /// (having already dropped the connection if a connector is configured).
+    pub(crate) fn poll_incoming(&mut self) -> Result<Option<u64>, RpcError> {
+        let poll_outcome = match self.rpc.as_mut() {
+            Some(rpc) => rpc.poll_incoming_envelope(),
+            None => return Ok(None),
+        };
+        self.sync_client_flags();
+        let draining_ms = self.pending_hub_draining_ms.take();
+        if let Err(err) = poll_outcome {
+            if is_security_rpc_error(&err) {
+                self.security_halted = true;
+            }
+            if self.connector.is_some() {
+                self.rpc = None;
+            }
+            return Err(err);
+        }
+        if let Some(delay_ms) = draining_ms {
+            if self.connector.is_some() {
+                self.rpc = None;
+            }
+            return Ok(Some(delay_ms));
+        }
+        Ok(None)
+    }
+
+    /// Performs a single non-blocking idle reconnect attempt for multiplexed loops.
+    ///
+    /// Returns `Ok(Some(drain_ms))` if the hub immediately signaled `hub.draining` during setup
+    /// (dropping the socket so the caller reschedules after `drain_ms`), or `Ok(None)` when ready.
+    pub(crate) fn try_connect_idle(&mut self) -> Result<Option<u64>, RpcError> {
+        self.connect_once()?;
+        if let Some(drain_ms) = self.pending_hub_draining_ms.take() {
+            self.rpc = None;
+            return Ok(Some(drain_ms));
+        }
+        Ok(None)
+    }
+
+    /// Executes `op` against `owod` with unified lazy connect, `hub.draining` / `boot_reconciling`
+    /// recovery, `SecurityHalted` fail-closed termination, poisoned-stream cleanup, and
+    /// `RetryPolicy::Idempotent` vs `RetryPolicy::AtMostOnce` (`pre_exec`) retry discipline.
+    pub fn execute<T, F>(&mut self, policy: RetryPolicy, mut op: F) -> Result<T, RpcError>
+    where
+        F: FnMut(&mut RpcClient<S>) -> Result<T, RpcError>,
+    {
+        if self.security_halted {
+            return Err(RpcError::SecurityHalted);
+        }
+        let max_attempts = 1usize.saturating_add(self.retry_delays.len());
+
+        for attempt in 0..max_attempts {
+            if self.connector.is_some()
+                && (self.pending_hub_draining_ms.is_some()
+                    || self.rpc.as_ref().is_some_and(RpcClient::is_poisoned))
+            {
+                if let Some(wait_ms) = self.pending_hub_draining_ms.take() {
+                    (self.sleep_fn)(Duration::from_millis(wait_ms));
+                }
+                self.rpc = None;
+            }
+
+            if self.rpc.is_none() {
+                if self.connector.is_none() {
+                    return Err(RpcError::Protocol(
+                        "control session has no active owod connection or reconnect connector"
+                            .to_owned(),
+                    ));
+                }
+                if let Err(err) = self.connect_once() {
+                    if is_security_rpc_error(&err) {
+                        return Err(err);
+                    }
+                    let can_retry =
+                        is_retryable_connect_error(&err) && attempt + 1 < max_attempts;
+                    if !can_retry {
+                        self.saw_offline_failure = true;
+                        return Err(err);
+                    }
+                    let wait = boot_reconciling_rpc_delay(&err)
+                        .or_else(|| {
+                            self.pending_hub_draining_ms
+                                .take()
+                                .map(Duration::from_millis)
+                        })
+                        .or_else(|| hub_draining_rpc_delay(&err))
+                        .unwrap_or_else(|| {
+                            self.retry_delays
+                                .get(attempt)
+                                .copied()
+                                .unwrap_or(Duration::from_millis(IDLE_RECONNECT_INITIAL_MS))
+                        });
+                    (self.sleep_fn)(wait);
+                    continue;
+                }
+            }
+
+            let Some(rpc) = self.rpc.as_mut() else {
+                return Err(RpcError::Protocol(
+                    "control session has no active owod connection".to_owned(),
+                ));
+            };
+            let outcome = op(rpc);
+            let pre_exec = rpc.last_error_was_pre_exec();
+            let poisoned = rpc.is_poisoned();
+            self.sync_client_flags();
+            let draining = self.pending_hub_draining_ms.is_some();
+
+            match outcome {
+                Ok(val) => {
+                    if self.connector.is_some() && (draining || poisoned) {
+                        self.rpc = None;
+                    }
+                    return Ok(val);
+                }
+                Err(err) => {
+                    if is_security_rpc_error(&err) {
+                        self.security_halted = true;
+                        if self.connector.is_some() {
+                            self.rpc = None;
+                        }
+                        return Err(err);
+                    }
+                    // Never replay a timed-out call (`PROG-104`), but drop the poisoned
+                    // stream so subsequent calls recover cleanly instead of staying wedged.
+                    if is_timeout_rpc_error(&err) {
+                        if self.connector.is_some() {
+                            self.rpc = None;
+                        }
+                        return Err(err);
+                    }
+                    let boot_delay = boot_reconciling_rpc_delay(&err);
+                    let same_conn_boot_retry = boot_delay.is_some() && !poisoned && !draining;
+                    if self.connector.is_none() && !same_conn_boot_retry {
+                        return Err(err);
+                    }
+                    let policy_allows =
+                        matches!(policy, RetryPolicy::Idempotent) || pre_exec;
+                    let can_retry = policy_allows
+                        && is_retryable_call_error(&err)
+                        && attempt + 1 < max_attempts;
+                    if !can_retry {
+                        if self.connector.is_some()
+                            && (poisoned || draining || is_hub_draining_rpc_error(&err))
+                        {
+                            self.rpc = None;
+                        }
+                        if self.rpc.is_none() && is_retryable_connect_error(&err) {
+                            self.saw_offline_failure = true;
+                        }
+                        return Err(err);
+                    }
+                    let draining_delay = self
+                        .pending_hub_draining_ms
+                        .take()
+                        .map(Duration::from_millis)
+                        .or_else(|| hub_draining_rpc_delay(&err));
+                    if !same_conn_boot_retry {
+                        self.rpc = None;
+                    }
+                    let wait = boot_delay.or(draining_delay).unwrap_or_else(|| {
+                        self.retry_delays
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(Duration::from_millis(IDLE_RECONNECT_INITIAL_MS))
+                    });
+                    (self.sleep_fn)(wait);
+                }
+            }
+        }
+        Err(RpcError::Protocol(
+            "exhausted control session reconnect retry budget".to_owned(),
+        ))
     }
 }
 
