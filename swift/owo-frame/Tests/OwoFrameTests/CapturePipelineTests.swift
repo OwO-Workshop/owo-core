@@ -386,19 +386,19 @@ final class CapturePipelineTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(directStart) * 1_000.0, 2_000.0)
         XCTAssertEqual(directController.inFlightCaptureCount, 0)
 
-        // 2. Over isolated AF_UNIX FrameDaemonSession (30ms < MockOwodHub 100ms read timeout):
+        // 2. Over isolated AF_UNIX FrameDaemonSession (150ms bounded capture timeout):
         // timed-out screenshot returns ErrorCode.timeout without wedging subsequent RPCs.
         let controller = FrameController(
             windowBackend: windowBackend,
             captureBackend: captureBackend,
             captureDirectory: tmpDir,
-            captureTimeoutMs: 30,
+            captureTimeoutMs: 150,
             permissions: PermissionCoordinator(backend: permBackend, guiCapable: true)
         )
         let session = FrameDaemonSession(socketPath: hub.socketPath, controller: controller, standaloneFallback: false)
         let daemonDone = expectation(description: "daemon exited")
         let daemonThread = Thread {
-            _ = session.run(pollIntervalMs: 5)
+            _ = session.run(pollIntervalMs: 10)
             daemonDone.fulfill()
         }
         daemonThread.start()

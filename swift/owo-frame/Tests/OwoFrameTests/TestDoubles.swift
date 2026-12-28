@@ -889,7 +889,22 @@ final class MockOwodHub: @unchecked Sendable {
     }
 
     private func readUntilResponse(id expectedId: UInt64, on conn: UnixSocketStream) throws -> WireEnvelope {
-        while true {
+        // Poll explicitly instead of relying on acceptVerified(timeoutMs: 100)'s SO_RCVTIMEO
+        // so RPCs lasting >100ms (e.g. bounded capture timeouts on busy CI runners) don't false-timeout.
+        let deadline = Date().addingTimeInterval(5.0)
+        while !isStopped() {
+            let remainingMs = deadline.timeIntervalSinceNow * 1_000.0
+            guard remainingMs > 0 else {
+                throw OwoCtlError.ioError(
+                    context: "readUntilResponse",
+                    code: ETIMEDOUT,
+                    message: "product did not reply within timeout"
+                )
+            }
+            let waitSlice = Int32(min(100.0, max(1.0, remainingMs)))
+            guard try conn.pollReadable(timeoutMs: waitSlice) else {
+                continue
+            }
             let env = try readEnvelope(from: conn)
             switch env {
             case .resOk(let id, _) where id == expectedId,
@@ -899,6 +914,7 @@ final class MockOwodHub: @unchecked Sendable {
                 handleProductFrame(env, on: conn)
             }
         }
+        throw OwoCtlError.ioError(context: "readUntilResponse", code: ECONNRESET, message: "hub stopped")
     }
 
     private func readEnvelope(from conn: UnixSocketStream) throws -> WireEnvelope {
