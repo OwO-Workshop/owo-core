@@ -587,7 +587,7 @@ fn wire_replay_journal_records_mutating_rpcs_with_redacted_secrets_and_checkpoin
 
     // 5. Verify periodic compact `StateTable` checkpoint fires at 64 mutating RPCs.
     {
-        let hub_handle = server.hub_handle();
+        let hub_handle = server.hub_handle().ok_or("hub handle missing")?;
         let mut guard = hub_handle.lock().map_err(|_| "hub lock poisoned")?;
         let mut ctx = SessionContext {
             session_id: "ses_checkpoint_test".into(),

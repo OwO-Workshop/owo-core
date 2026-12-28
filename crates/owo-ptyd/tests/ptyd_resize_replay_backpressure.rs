@@ -429,7 +429,7 @@ fn session_resize_decouples_fullfsync_and_persists_on_debounce_and_shutdown() ->
 
     // Wait past debounce window (~250ms) and verify SQLite has the coalesced final geometry.
     let daemon_db = ptyd_dir.join("ptyd.db");
-    let (observer_store, _) = PtydStore::open(&daemon_db)?;
+    let (observer_store, _) = PtydStore::open_readonly(&daemon_db)?;
     let flushed = wait_until(Duration::from_secs(2), || {
         observer_store
             .get_session("hot-daemon")

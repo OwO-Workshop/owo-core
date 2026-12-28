@@ -1,0 +1,17 @@
+[package]
+name = "owo-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zone B1 hardened SQLite lifecycle, migrations, flock writer fence, and LKG recovery"
+publish = false
+
+[dependencies]
+libc.workspace = true
+owo-ctl.workspace = true
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

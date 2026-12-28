@@ -649,6 +649,7 @@ pub struct LogStore {
     db_path: PathBuf,
     shared: Arc<SharedLogState>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    _writer_lock: owo_sqlite::DbLock,
 }
 
 impl LogStore {
@@ -662,6 +663,9 @@ impl LogStore {
         config: LogStoreConfig,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Self, LogStoreError> {
+        let writer_lock = owo_sqlite::DbLock::acquire(&config.db_path).map_err(|err| {
+            LogStoreError::Db(DbError::InvalidPath(format!("database writer lock: {err}")))
+        })?;
         let mut conn = open_hardened_connection(&config.db_path, DbOpenOptions::owo_log())?;
         initialize_log_schema(&mut conn, &config.db_path)?;
 
@@ -729,6 +733,7 @@ impl LogStore {
             db_path: config.db_path,
             shared,
             writer: Mutex::new(Some(handle)),
+            _writer_lock: writer_lock,
         })
     }
 

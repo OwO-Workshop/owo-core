@@ -1154,6 +1154,7 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         thread::sleep(Duration::from_millis(25));
     }
     attach_shutdown.store(true, Ordering::Release);
+    attach_bridge.request_shutdown();
     attach_thread.join().map_err(|_| "attach worker failed")?;
     assert!(!attach_bridge.is_available());
     assert!(!attach_bridge.push_key_event(PadKey::K3, true));
@@ -1166,6 +1167,33 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         count_before_attach + 2,
         "one press and one release, with no replay of offline keys"
     );
+
+    // AtomicBool-only stop must unblock the indefinite sim-attach wait.
+    let stop_only = Arc::new(AtomicBool::new(false));
+    let stop_bridge = Arc::new(SimWindowBridge::new_client());
+    let stop_sock = sock_path.clone();
+    let stop_b = Arc::clone(&stop_bridge);
+    let stop_s = Arc::clone(&stop_only);
+    let stop_thread = thread::spawn(move || run_sim_attach_client_loop(&stop_sock, stop_b, stop_s));
+    let attach_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !stop_bridge.is_available() && std::time::Instant::now() < attach_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stop_bridge.is_available());
+    stop_only.store(true, Ordering::Release);
+    let join_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !stop_thread.is_finished() && std::time::Instant::now() < join_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        stop_thread.is_finished(),
+        "sim-attach must observe AtomicBool shutdown without request_shutdown"
+    );
+    stop_thread
+        .join()
+        .map_err(|_| "atomic stop worker failed")?
+        .map_err(|err| format!("atomic stop loop failed: {err}"))?;
+
     assert!(
         attach_delivered,
         "--sim-attach client must forward K2 clicks through owod without Conflict"

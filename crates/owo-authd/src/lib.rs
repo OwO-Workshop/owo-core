@@ -46,10 +46,11 @@ pub use service::{
     ReconnectCompleteRequest, ReconnectFailRequest, ResolveRefRequest, ResolveRefResult,
     SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest, SystemSwitchExecutor,
 };
-pub use workspace::DEFAULT_PROBE_HELPER_TIMEOUT;
 pub use store::{
     apply_migrations, authd_db_migrations, default_authd_db_path, lkg_path,
-    pre_migration_backup_path, read_sqlite_header_user_version, AuthStore, DbVersionRecord,
-    Migration, MigrationOutcome, UpsertProfileInput, AUTHD_DB_FILENAME, AUTHD_DB_SCHEMA_VERSION,
+    pre_migration_backup_path, read_sqlite_header_user_version, recover_from_lkg,
+    restore_pre_migration_backup, AuthStore, DbVersionRecord, Migration, MigrationOutcome,
+    RecoveryReport, UpsertProfileInput, AUTHD_DB_FILENAME, AUTHD_DB_SCHEMA_VERSION,
     DB_VERSIONS_FILENAME,
 };
+pub use workspace::DEFAULT_PROBE_HELPER_TIMEOUT;

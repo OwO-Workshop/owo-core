@@ -7,26 +7,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use owo_ctl::{Clock, CtlError, ErrorCode, PeerAuthPolicy, UptimeClock, resolve_socket_path};
-use serde_json::{Map, Value, json};
+use owo_ctl::{resolve_socket_path, Clock, CtlError, ErrorCode, PeerAuthPolicy, UptimeClock};
+use serde_json::{json, Map, Value};
 
 use crate::doctor_backup::discover_component_dbs;
 use crate::rpc_client::{RpcClient, RpcError};
 use crate::{
-    O_NOFOLLOW, TempPathGuard, check_no_symlink_components_under, check_not_symlink,
-    ensure_dir_0700, ensure_external_dir, expand_eq_flags, fsync_dir, io_err,
-    is_socket_actively_listening, now_unix_ms, open_regular_nofollow, read_json_object_bounded,
-    reject_traversal, remove_sqlite_sidecars, resolve_owo_home, stage_and_commit_0600,
-    validate_safe_filename, write_atomic_0600, write_pretty_json,
+    check_no_symlink_components_under, check_not_symlink, ensure_dir_0700, ensure_external_dir,
+    expand_eq_flags, fsync_dir, io_err, is_socket_actively_listening, now_unix_ms,
+    open_regular_nofollow, read_json_object_bounded, reject_traversal, remove_sqlite_sidecars,
+    resolve_owo_home, stage_and_commit_0600, validate_safe_filename, write_atomic_0600,
+    write_pretty_json, TempPathGuard, O_NOFOLLOW,
 };
 
 /// SQLite 3 file header magic bytes (`[0..16]`).
@@ -104,11 +104,7 @@ unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
     fn access(path: *const core::ffi::c_char, amode: i32) -> i32;
     #[cfg(target_os = "macos")]
-    fn renamex_np(
-        from: *const core::ffi::c_char,
-        to: *const core::ffi::c_char,
-        flags: u32,
-    ) -> i32;
+    fn renamex_np(from: *const core::ffi::c_char, to: *const core::ffi::c_char, flags: u32) -> i32;
 }
 
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -473,29 +469,12 @@ impl RollbackReport {
 /// `u32`) via `std::fs::File` with `O_NOFOLLOW` and zero `rusqlite` dependency.
 pub fn read_sqlite_header_user_version(path: &Path) -> Result<u32, RpcError> {
     reject_traversal(path, "SQLite database path")?;
-    let mut file = open_regular_nofollow(path)?;
-    let mut header = [0u8; SQLITE_HEADER_MIN_LEN];
-    file.read_exact(&mut header).map_err(|err| {
+    owo_ctl::read_sqlite_header_user_version(path).map_err(|err| {
         RpcError::Protocol(format!(
-            "SQLite header on '{}' is truncated or unreadable (< {SQLITE_HEADER_MIN_LEN} bytes): {err}",
+            "SQLite header on '{}' is truncated, unreadable, or not a SQLite 3 file: {err}",
             path.display()
         ))
-    })?;
-
-    if &header[..SQLITE_MAGIC.len()] != SQLITE_MAGIC {
-        return Err(RpcError::Protocol(format!(
-            "invalid SQLite 3 magic header on '{}'",
-            path.display()
-        )));
-    }
-
-    let ver_bytes = [
-        header[SQLITE_USER_VERSION_OFFSET],
-        header[SQLITE_USER_VERSION_OFFSET + 1],
-        header[SQLITE_USER_VERSION_OFFSET + 2],
-        header[SQLITE_USER_VERSION_OFFSET + 3],
-    ];
-    Ok(u32::from_be_bytes(ver_bytes))
+    })
 }
 
 /// Reads and validates `<db_dir>/db-versions.json` with `O_NOFOLLOW` and bounded size.
@@ -566,7 +545,10 @@ pub fn write_db_versions_file(
         obj.insert("user_version".to_owned(), Value::from(rec.user_version));
         if let Some(ref bak) = rec.pre_migration_backup {
             let _ = validate_safe_filename(bak, "pre_migration_backup")?;
-            obj.insert("pre_migration_backup".to_owned(), Value::String(bak.clone()));
+            obj.insert(
+                "pre_migration_backup".to_owned(),
+                Value::String(bak.clone()),
+            );
         } else {
             obj.remove("pre_migration_backup");
         }
@@ -742,7 +724,11 @@ pub fn execute_update_from_dir_with_restarter(
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .map(ToOwned::to_owned);
-    if !staging_guard.path().join(RELEASE_METADATA_FILENAME).exists() {
+    if !staging_guard
+        .path()
+        .join(RELEASE_METADATA_FILENAME)
+        .exists()
+    {
         let meta = ReleaseMetadata {
             schema_version: 1,
             release_id: release_id.clone(),
@@ -1088,6 +1074,12 @@ pub fn execute_offline_rollback(
                         &step.db_path,
                         Some(backup_version),
                     )?;
+                    owo_ctl::refresh_lkg_from_db_file(&step.db_path).map_err(|err| {
+                        RpcError::Protocol(format!(
+                            "refresh {}.lkg after rollback: {err}",
+                            step.db_path.display()
+                        ))
+                    })?;
 
                     let extra = dir_plan
                         .records
@@ -1155,11 +1147,9 @@ pub fn run_update_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), R
     )?;
     write_pretty_json(stdout, &report.to_json_value())?;
     if !report.ok {
-        return Err(RpcError::Protocol(
-            report
-                .failure_reason
-                .unwrap_or_else(|| "update health check failed; rolled back".to_owned()),
-        ));
+        return Err(RpcError::Protocol(report.failure_reason.unwrap_or_else(
+            || "update health check failed; rolled back".to_owned(),
+        )));
     }
     Ok(())
 }
@@ -1202,7 +1192,9 @@ fn plan_db_dir_rollback(
 
         let backup_name = match &record.pre_migration_backup {
             Some(explicit) => Some(explicit.clone()),
-            None => find_pre_migration_backup_name(db_dir, db_name, live_version, record.user_version)?,
+            None => {
+                find_pre_migration_backup_name(db_dir, db_name, live_version, record.user_version)?
+            }
         };
 
         let Some(backup_file) = backup_name else {
@@ -1280,11 +1272,11 @@ fn find_pre_migration_backup_name(
     // `<db>.pre-v<M>.bak` with `M >= live_version`.
     let prefix = format!("{db_name}.pre-v");
     let mut best: Option<(u32, String)> = None;
-    for entry_res in
-        fs::read_dir(db_dir).map_err(|err| io_err(format!("read_dir '{}'", db_dir.display()), err))?
+    for entry_res in fs::read_dir(db_dir)
+        .map_err(|err| io_err(format!("read_dir '{}'", db_dir.display()), err))?
     {
-        let entry =
-            entry_res.map_err(|err| io_err(format!("read_dir entry '{}'", db_dir.display()), err))?;
+        let entry = entry_res
+            .map_err(|err| io_err(format!("read_dir entry '{}'", db_dir.display()), err))?;
         let Some(fname) = entry.file_name().to_str().map(ToOwned::to_owned) else {
             continue;
         };
@@ -1401,9 +1393,11 @@ fn plan_release_rollback(
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
                 .map(ToOwned::to_owned);
-            let current_meta = current_name
-                .as_deref()
-                .and_then(|name| read_release_metadata(&releases_dir.join(name)).ok().flatten());
+            let current_meta = current_name.as_deref().and_then(|name| {
+                read_release_metadata(&releases_dir.join(name))
+                    .ok()
+                    .flatten()
+            });
 
             // Prefer the recorded `previous_release_id` from `release.json` when it still exists.
             if let Some(ref meta) = current_meta {
@@ -1450,13 +1444,14 @@ fn plan_release_rollback(
                     continue;
                 }
                 let cand_meta = read_release_metadata(&path).ok().flatten();
-                match (cur_created_ms, cand_meta.as_ref().map(|m| m.created_unix_ms)) {
+                match (
+                    cur_created_ms,
+                    cand_meta.as_ref().map(|m| m.created_unix_ms),
+                ) {
                     (Some(cur_ts), Some(cand_ts)) => {
                         if cand_ts > cur_ts
                             || (cand_ts == cur_ts
-                                && current_name
-                                    .as_deref()
-                                    .is_some_and(|c| name.as_str() >= c))
+                                && current_name.as_deref().is_some_and(|c| name.as_str() >= c))
                         {
                             continue;
                         }
@@ -1474,10 +1469,7 @@ fn plan_release_rollback(
                     }
                     (None, None) => {
                         // Legacy lexicographic ordering when neither release carries `release.json`.
-                        if current_name
-                            .as_deref()
-                            .is_some_and(|c| name.as_str() >= c)
-                        {
+                        if current_name.as_deref().is_some_and(|c| name.as_str() >= c) {
                             continue;
                         }
                         ranked.push((0, 0, name));
@@ -1568,11 +1560,7 @@ fn atomic_swap_symlink(
     fsync_dir(releases_dir)
 }
 
-fn copy_dir_tree_hardened(
-    src_dir: &Path,
-    dst_dir: &Path,
-    depth: usize,
-) -> Result<usize, RpcError> {
+fn copy_dir_tree_hardened(src_dir: &Path, dst_dir: &Path, depth: usize) -> Result<usize, RpcError> {
     copy_dir_tree(src_dir, dst_dir, depth, 0o700, 0o700, 0o600, None)
 }
 
@@ -1615,8 +1603,12 @@ fn copy_dir_tree(
             }
             let canon_root = fs::canonicalize(root)
                 .map_err(|err| io_err(format!("canonicalize '{}'", root.display()), err))?;
-            let canon_target = fs::canonicalize(&src_path)
-                .map_err(|err| io_err(format!("canonicalize symlink '{}'", src_path.display()), err))?;
+            let canon_target = fs::canonicalize(&src_path).map_err(|err| {
+                io_err(
+                    format!("canonicalize symlink '{}'", src_path.display()),
+                    err,
+                )
+            })?;
             if !canon_target.starts_with(&canon_root) {
                 return Err(RpcError::Ctl(CtlError::SymlinkRefused(src_path)));
             }
@@ -1723,10 +1715,7 @@ pub fn acquire_activate_lock(releases_dir: &Path) -> Result<ActivateLock, RpcErr
                 lock_path.display()
             )));
         }
-        return Err(io_err(
-            format!("flock '{}'", lock_path.display()),
-            err,
-        ));
+        return Err(io_err(format!("flock '{}'", lock_path.display()), err));
     }
     Ok(ActivateLock { file })
 }
@@ -1824,15 +1813,24 @@ impl ReleaseMetadata {
     #[must_use]
     pub fn to_json_value(&self) -> Value {
         let mut obj = self.extra.clone();
-        obj.insert("schema_version".to_owned(), Value::from(self.schema_version));
-        obj.insert("release_id".to_owned(), Value::String(self.release_id.clone()));
+        obj.insert(
+            "schema_version".to_owned(),
+            Value::from(self.schema_version),
+        );
+        obj.insert(
+            "release_id".to_owned(),
+            Value::String(self.release_id.clone()),
+        );
         obj.insert(
             "created_unix_ms".to_owned(),
             Value::from(self.created_unix_ms),
         );
         obj.insert("source".to_owned(), Value::String(self.source.clone()));
         if let Some(ref prev) = self.previous_release_id {
-            obj.insert("previous_release_id".to_owned(), Value::String(prev.clone()));
+            obj.insert(
+                "previous_release_id".to_owned(),
+                Value::String(prev.clone()),
+            );
         } else {
             obj.insert("previous_release_id".to_owned(), Value::Null);
         }
@@ -1913,10 +1911,7 @@ pub fn read_release_metadata(release_dir: &Path) -> Result<Option<ReleaseMetadat
 }
 
 /// Atomically writes `<release_dir>/release.json` with `0600` permissions.
-pub fn write_release_metadata(
-    release_dir: &Path,
-    meta: &ReleaseMetadata,
-) -> Result<(), RpcError> {
+pub fn write_release_metadata(release_dir: &Path, meta: &ReleaseMetadata) -> Result<(), RpcError> {
     let encoded = serde_json::to_vec_pretty(&meta.to_json_value())
         .map_err(|err| RpcError::Protocol(format!("serialize release.json: {err}")))?;
     write_atomic_0600(
@@ -2015,7 +2010,8 @@ pub fn select_continuity_dr(
 ) -> Option<String> {
     let expr = SystemAppSwapper::extract_dr_expression(existing_dr_raw)?;
     if !strict_v_ok && strict_seal_ok {
-        let info = crate::doctor_backup::parse_codesign_output(false, existing_dvv, existing_dr_raw);
+        let info =
+            crate::doctor_backup::parse_codesign_output(false, existing_dvv, existing_dr_raw);
         if let (Some(dr_ou), Some(team_id), Some(identifier)) = (
             crate::doctor_backup::extract_dr_subject_ou(&expr),
             info.team_id.as_deref(),
@@ -2025,8 +2021,8 @@ pub fn select_continuity_dr(
                 && identifier
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-            let team_valid = !team_id.is_empty()
-                && team_id.bytes().all(|b| b.is_ascii_alphanumeric());
+            let team_valid =
+                !team_id.is_empty() && team_id.bytes().all(|b| b.is_ascii_alphanumeric());
             if !info.is_adhoc
                 && expr.contains("anchor apple generic")
                 && dr_ou != team_id
@@ -2282,14 +2278,12 @@ pub fn atomic_swap_directories(a: &Path, b: &Path) -> Result<(), RpcError> {
         })?;
         let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".owo-swap-old.{}.{seq}", std::process::id()));
-        fs::rename(b, &tmp)
-            .map_err(|err| io_err(format!("stage old '{}'", b.display()), err))?;
+        fs::rename(b, &tmp).map_err(|err| io_err(format!("stage old '{}'", b.display()), err))?;
         if let Err(err) = fs::rename(a, b) {
             let _ = fs::rename(&tmp, b);
             return Err(io_err(format!("swap into '{}'", b.display()), err));
         }
-        fs::rename(&tmp, a)
-            .map_err(|err| io_err(format!("finish swap '{}'", a.display()), err))?;
+        fs::rename(&tmp, a).map_err(|err| io_err(format!("finish swap '{}'", a.display()), err))?;
         Ok(())
     }
 }
@@ -2415,7 +2409,10 @@ pub fn swap_app_bundle(
             staged_app.display()
         )));
     }
-    if staged_app.join("Contents/Library/SystemExtensions").exists() {
+    if staged_app
+        .join("Contents/Library/SystemExtensions")
+        .exists()
+    {
         return Err(RpcError::Protocol(format!(
             "refusing to swap bundle '{}' containing a SystemExtension",
             staged_app.display()
@@ -2467,7 +2464,10 @@ pub fn swap_app_bundle(
         .create(staging_guard.path())
         .map_err(|err| {
             io_err(
-                format!("create app staging dir '{}'", staging_guard.path().display()),
+                format!(
+                    "create app staging dir '{}'",
+                    staging_guard.path().display()
+                ),
                 err,
             )
         })?;
@@ -2542,8 +2542,12 @@ pub fn swap_app_bundle(
 /// Activation source mode for `owo activate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivateMode {
-    FromHomebrew { prefix: Option<PathBuf> },
-    FromDir { from_dir: PathBuf },
+    FromHomebrew {
+        prefix: Option<PathBuf>,
+    },
+    FromDir {
+        from_dir: PathBuf,
+    },
     SwapApp {
         staged_app: PathBuf,
         bundle_name: Option<String>,
@@ -2871,8 +2875,7 @@ fn copy_regular_file_materialized(
         ensure_dir_0700(parent)?;
     }
     if check_not_symlink(dst)?.is_some() {
-        fs::remove_file(dst)
-            .map_err(|err| io_err(format!("replace '{}'", dst.display()), err))?;
+        fs::remove_file(dst).map_err(|err| io_err(format!("replace '{}'", dst.display()), err))?;
     }
     let mut writer = OpenOptions::new()
         .write(true)
@@ -2944,13 +2947,8 @@ fn copy_tree_materialized(
                     }
                 }
             }
-            count += copy_tree_materialized(
-                &src_path,
-                &dst_path,
-                allowed_root,
-                allow_deref,
-                depth + 1,
-            )?;
+            count +=
+                copy_tree_materialized(&src_path, &dst_path, allowed_root, allow_deref, depth + 1)?;
         } else if meta.is_file() {
             let exec = (meta.permissions().mode() & 0o111) != 0;
             copy_regular_file_materialized(&src_path, &dst_path, allowed_root, allow_deref, exec)?;
@@ -2961,8 +2959,7 @@ fn copy_tree_materialized(
 }
 
 fn is_owo_libexec_entry(fname: &str) -> bool {
-    fname.starts_with("owo")
-        || matches!(fname, "cutting-edge-worker.sh" | "cutting_edge.py")
+    fname.starts_with("owo") || matches!(fname, "cutting-edge-worker.sh" | "cutting_edge.py")
 }
 
 fn check_source_subdir(dir: &Path, from_homebrew: bool) -> Result<bool, RpcError> {
@@ -3000,7 +2997,13 @@ fn materialize_canonical_release(
             candidates.push(bin_sub.join(bin_name));
         }
         if from_homebrew {
-            candidates.push(src_root.join("opt").join("owo-core").join("bin").join(bin_name));
+            candidates.push(
+                src_root
+                    .join("opt")
+                    .join("owo-core")
+                    .join("bin")
+                    .join(bin_name),
+            );
         }
         candidates.push(src_root.join(bin_name));
         if let Some(found) = candidates.iter().find(|p| p.exists()) {
@@ -3138,15 +3141,31 @@ fn materialize_canonical_release(
     // 4. Optional biome & buddy packs -> `share/owo/{packs/biomes,buddies}`.
     let mut pack_roots = vec![src_root.join("share").join("owo")];
     if from_homebrew {
-        pack_roots.push(src_root.join("opt").join("owo-core").join("share").join("owo"));
-        pack_roots.push(src_root.join("opt").join("owo-buddy").join("share").join("owo"));
+        pack_roots.push(
+            src_root
+                .join("opt")
+                .join("owo-core")
+                .join("share")
+                .join("owo"),
+        );
+        pack_roots.push(
+            src_root
+                .join("opt")
+                .join("owo-buddy")
+                .join("share")
+                .join("owo"),
+        );
     }
     for proot in pack_roots {
         let biomes = proot.join("packs").join("biomes");
         if check_source_subdir(&biomes, from_homebrew)? {
             count += copy_tree_materialized(
                 &biomes,
-                &staging_dir.join("share").join("owo").join("packs").join("biomes"),
+                &staging_dir
+                    .join("share")
+                    .join("owo")
+                    .join("packs")
+                    .join("biomes"),
                 allowed,
                 from_homebrew,
                 0,
@@ -3169,7 +3188,10 @@ fn materialize_canonical_release(
     let mut staged_apps = Vec::new();
     for app_name in MANAGED_APP_BUNDLES {
         let candidate = src_root.join(app_name);
-        if candidate.is_dir() && !candidate.is_symlink() && candidate.join("Contents/Info.plist").is_file() {
+        if candidate.is_dir()
+            && !candidate.is_symlink()
+            && candidate.join("Contents/Info.plist").is_file()
+        {
             staged_apps.push(((*app_name).to_owned(), candidate));
         }
     }

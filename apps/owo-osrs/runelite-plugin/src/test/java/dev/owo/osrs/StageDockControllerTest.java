@@ -505,4 +505,29 @@ final class StageDockControllerTest {
         assertEquals(765, camel.width);
         assertEquals(503, camel.height);
     }
+
+    @Test
+    void foreignDockOwnerYieldsWithoutSetBounds() {
+        System.setProperty(StageDockController.DOCK_OWNER_PROPERTY, "legacy-bridge");
+        MockFrameAdapter frame = new MockFrameAdapter();
+        ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
+        try {
+            StageDockController ctrl = new StageDockController(
+                () -> frame,
+                Runnable::run,
+                sched,
+                () -> 1080,
+                null,
+                0L
+            );
+            ctrl.applyStageNow(new StageSnapshot(
+                true, false, true, true, false, true,
+                200, 200, 800, 600, "top_left_logical", null
+            ));
+            assertEquals(0, frame.setBoundsCalls.get(), "foreign dock owner must yield");
+        } finally {
+            System.clearProperty(StageDockController.DOCK_OWNER_PROPERTY);
+            sched.shutdownNow();
+        }
+    }
 }

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/owo-ctl",
+    "crates/owo-sqlite",
     "crates/owo-packs",
     "crates/owod",
     "crates/owo-cli",
@@ -27,6 +28,7 @@ repository = "https://github.com/OwO-Workshop/owo-core"
 [workspace.dependencies]
 libc = "0.2"
 owo-ctl = { path = "crates/owo-ctl" }
+owo-sqlite = { path = "crates/owo-sqlite" }
 owo-ssh-bridge = { path = "crates/owo-ssh-bridge" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }

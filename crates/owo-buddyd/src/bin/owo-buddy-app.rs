@@ -112,6 +112,7 @@ fn run() -> Result<(), BuddyError> {
             buddy_root,
             initial_brain: cli.brain,
             open_window_on_launch: cli.open_window,
+            embed_service: true,
         })
     }
 

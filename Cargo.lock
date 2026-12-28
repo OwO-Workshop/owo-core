@@ -1338,6 +1338,7 @@ version = "2.0.0"
 dependencies = [
  "libc",
  "owo-ctl",
+ "owo-sqlite",
  "owod",
  "rusqlite",
  "serde",
@@ -1354,6 +1355,7 @@ dependencies = [
  "libc",
  "owo-ctl",
  "owo-packs",
+ "owo-sqlite",
  "owod",
  "rusqlite",
  "serde",
@@ -1476,7 +1478,19 @@ dependencies = [
  "owo-authd",
  "owo-cli",
  "owo-ctl",
+ "owo-sqlite",
  "owod",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "owo-sqlite"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "owo-ctl",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1519,6 +1533,7 @@ version = "2.0.0"
 dependencies = [
  "libc",
  "owo-ctl",
+ "owo-sqlite",
  "rusqlite",
  "serde",
  "serde_json",

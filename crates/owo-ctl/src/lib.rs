@@ -26,9 +26,11 @@ pub mod server;
 pub mod session_presets;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
+pub mod sqlite_fs;
 pub mod stream;
 pub mod tcc_gate;
 pub mod transport;
+pub mod umask;
 pub mod version;
 
 /// Canonical protocol identifier negotiated during `hello`.
@@ -96,7 +98,7 @@ pub use codec::{
     write_wire_frame,
 };
 pub use error::{
-    CtlError, ErrorCode, ErrorObject, ErrorReason, is_valid_approval_id, MAX_ERROR_REASON_BYTES,
+    CtlError, ErrorCode, ErrorObject, ErrorReason, MAX_ERROR_REASON_BYTES, is_valid_approval_id,
 };
 pub use hash::{
     Sha256, blake3_hash, blake3_hex, bytes_to_lower_hex, crc32, rgb8_to_rgb565, sha256_hash,
@@ -125,34 +127,34 @@ pub use model::{
     ComponentInfo, ComponentList, ComponentListParams, ComponentListResult, ComponentState,
     ConfigChanged, ConfigChangedParams, ConfigGet, ConfigGetParams, ConfigGetResult, ConfigSet,
     ConfigSetEntry, ConfigSetParams, ConfigSetResult, DrawCmd, EXTRA_BUILD_COMMIT_KEY, Envelope,
-    EventEmit, EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe,
-    EventSubscribeParams, EventSubscribeResult, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL,
-    FEATURE_SCM_RIGHTS, FEATURE_STREAM_CREDIT, FleetHealthEntry, FleetHealthStatus,
-    HealthGetParams, HealthGetResult, HealthReport, HealthReportParams, Hello, HelloParams,
-    HelloResult, HelloSnapshot, HubDraining, HubDrainingParams, HubDrainingReason, HubHandoffMode,
-    InjectBatchParams, InjectEvent, LastError, LayoutRect, MAX_BUILD_COMMIT_LEN,
-    MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_CREDIT_WINDOW_BYTES,
-    MAX_NOTIFICATION_HOP_COUNT, MAX_STATE_KEYS_PER_SERVICE, MAX_STREAM_OPEN_EXTRA_BYTES,
-    MAX_STREAM_OPEN_EXTRA_KEY_LEN, MAX_STREAM_OPEN_EXTRA_KEYS, METHOD_STREAM_CLOSE,
-    METHOD_STREAM_CREDIT, MIN_NEGOTIATED_FRAME_BYTES, MacroLayerSpec, MacroLayerTrigger, PeerRole,
+    EventEmit, EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe, EventSubscribeParams,
+    EventSubscribeResult, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
+    FEATURE_STREAM_CREDIT, FleetHealthEntry, FleetHealthStatus, HealthGetParams, HealthGetResult,
+    HealthReport, HealthReportParams, Hello, HelloParams, HelloResult, HelloSnapshot, HubDraining,
+    HubDrainingParams, HubDrainingReason, HubHandoffMode, InjectBatchParams, InjectEvent,
+    JournalPolicy, KernelTrust, LastError, LayoutRect, MAX_BUILD_COMMIT_LEN, MAX_CALL_STACK_DEPTH,
+    MAX_CONNS_PER_SERVICE, MAX_CREDIT_WINDOW_BYTES, MAX_NOTIFICATION_HOP_COUNT, MAX_REDACT_ARGS,
+    MAX_STATE_KEYS_PER_SERVICE, MAX_STREAM_OPEN_EXTRA_BYTES, MAX_STREAM_OPEN_EXTRA_KEY_LEN,
+    MAX_STREAM_OPEN_EXTRA_KEYS, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
+    MIN_NEGOTIATED_FRAME_BYTES, MacroLayerSpec, MacroLayerTrigger, PeerRole,
     ProductAbilitiesRecord, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, Register, RegisterParams,
     RegisterResult, Reversibility, RiskTier, RpcCancel, RpcCancelParams, RpcCancelResult,
     ServiceCall, ServiceCallParams, ServiceHealthStatus, StateDelta, StateDeltaParams, StateEntry,
     StateGet, StateGetParams, StateGetResult, StatePublish, StatePublishParams, StateWatch,
     StateWatchParams, StateWatchResult, StreamCloseParams, StreamCreditParams, StreamOpen,
     StreamOpenNotify, StreamOpenParams, StreamOpenResult, SubsystemHealth, SummaryState,
-    SurfaceSpec, ThemePreset,
-    compiled_build_commit, enforce_call_deadline, event_topic_matches_service,
-    is_canonical_noop_config_value, is_circuit_breaker_fault, is_reserved_host_id,
-    is_reserved_owo_service_id, is_valid_artifact_id, is_valid_blake3_hex, is_valid_build_commit,
-    is_valid_command_name, is_valid_config_file, is_valid_config_key, is_valid_event_topic,
-    is_valid_feature_name, is_valid_host_id, is_valid_job_id, is_valid_method_name,
-    is_valid_mime_type, is_valid_owo_prefixed_name, is_valid_remote_host_id, is_valid_service_id,
-    is_valid_sha256_hex, is_valid_state_key, is_valid_surface_id, is_valid_third_party_service_id,
-    is_valid_topic_pattern, validate_artifact_path, validate_call_stack, validate_host_id,
-    validate_peering_notification, validate_product_write_scope, validate_secret_config_write,
+    SurfaceSpec, ThemePreset, compiled_build_commit, enforce_call_deadline,
+    event_topic_matches_service, is_canonical_noop_config_value, is_circuit_breaker_fault,
+    is_reserved_host_id, is_reserved_owo_service_id, is_valid_artifact_id, is_valid_blake3_hex,
+    is_valid_build_commit, is_valid_command_name, is_valid_config_file, is_valid_config_key,
+    is_valid_event_topic, is_valid_feature_name, is_valid_host_id, is_valid_job_id,
+    is_valid_method_name, is_valid_mime_type, is_valid_owo_prefixed_name, is_valid_remote_host_id,
+    is_valid_service_id, is_valid_sha256_hex, is_valid_state_key, is_valid_surface_id,
+    is_valid_third_party_service_id, is_valid_topic_pattern, validate_artifact_path,
+    validate_call_stack, validate_host_id, validate_peering_notification,
+    validate_product_write_scope, validate_secret_config_write,
     validate_service_namespace_registration, validate_service_quotas,
-    validate_third_party_service_id, JournalPolicy, KernelTrust, MAX_REDACT_ARGS,
+    validate_third_party_service_id,
 };
 pub use owor::{
     MAX_OWOR_DIM, MAX_OWOR_FRAMEBUFFER_BYTES, OWOR_FORMAT_RGBA8, OWOR_HEADER_BYTES, OWOR_MAGIC,
@@ -180,6 +182,13 @@ pub use server::{
 };
 #[cfg(any(test, feature = "sim"))]
 pub use sim::SimClock;
+pub use sqlite_fs::{
+    DB_VERSIONS_FILENAME, O_NOFOLLOW, SQLITE_HEADER_MIN_LEN, SQLITE_MAGIC,
+    SQLITE_USER_VERSION_OFFSET, TempPathGuard, append_suffix, copy_atomic_0600, ensure_dir_0700,
+    ensure_external_dir, fsync_dir, harden_regular_file_0600, open_regular_nofollow,
+    read_sqlite_header_user_version, refresh_lkg_from_db_file, remove_sqlite_sidecars,
+    stage_and_commit_0600, unique_tmp_path, write_atomic_0600, write_atomic_0600_external,
+};
 pub use stream::{
     CBOR_RESERVED_BIT, FRAME_LEN_MASK, FrameHeaderKind, INBAND_FRAME_BIT, INBAND_STREAM_ID_LEN,
     InbandFrame, MAX_OPEN_STREAMS_PER_PEER, MAX_SHM_BYTES, SHM_HEADER_BYTES, ShmRegion,
@@ -198,6 +207,7 @@ pub use transport::{
     resolve_socket_path_with, resolve_socket_path_with_home, set_nosigpipe, validate_socket_path,
     verify_socket_dir, verify_socket_file,
 };
+pub use umask::UmaskGuard;
 pub use version::{
     DEFAULT_UPGRADE_CMD, LEGACY_V1_VERSION_STR, ProtocolCompat, ProtocolTransport, ProtocolVersion,
     ProtocolVersionParseError, UnsupportedVersionData, classify_compat, is_valid_semver_or_legacy,

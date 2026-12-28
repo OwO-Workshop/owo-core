@@ -617,7 +617,7 @@ fn deadlines_and_evfilt_proc_wake_reactor_without_polling() -> TestResult {
             protocol_compat: None,
         };
         {
-            let hub_handle = server.hub_handle();
+            let hub_handle = server.hub_handle().ok_or("hub handle missing")?;
             let mut guard = hub_handle
                 .lock()
                 .map_err(|_| "hub lock poisoned in proc test")?;
@@ -707,7 +707,7 @@ fn buddy_final_response_survives_a_failed_concurrent_hub_write() -> TestResult {
         // Buddy watches all state, including its own minigame publishes.
         // Hold the hub lock until close to force state.delta delivery to
         // fail before the reactor processes the final config_sync response.
-        let hub = server.hub_handle();
+        let hub = server.hub_handle().ok_or("hub handle missing")?;
         let guard = hub.lock().map_err(|_| "hub lock")?;
         write_frame(
             &mut service,

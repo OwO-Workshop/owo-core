@@ -3400,7 +3400,7 @@ fn hub_server_drains_over_64kib_final_reply_on_service_teardown(
     // Hold the hub lock so the hub's concurrent `state.delta` write fails after `svc_io` drops,
     // forcing `close_peer(write_failed=true)` -> `drain_final_replies` to drain the 200 KiB reply.
     let big_reply = "r".repeat(200 * 1024);
-    let hub_handle = server.hub_handle();
+    let hub_handle = server.hub_handle().ok_or("hub handle missing")?;
     let guard = hub_handle.lock().map_err(|_| "hub lock poisoned")?;
     write_frame(
         &mut svc_io,
