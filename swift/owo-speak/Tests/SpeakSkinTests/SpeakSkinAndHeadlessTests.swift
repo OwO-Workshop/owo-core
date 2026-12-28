@@ -1707,11 +1707,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let serverErr = LockedStringBox()
         let serverDone = expectation(description: "mock owod handled startup hydration + config.changed hot reload")
         let inboundReady = DispatchSemaphore(value: 0)
-        let outboundReady = DispatchSemaphore(value: 0)
-        let stopOutbound = DispatchSemaphore(value: 0)
 
-        // Connection 1 (inbound): hello -> config.get -> events.subscribe -> service.register -> push config.changed + events.event -> ping
-        // Connection 2 (outbound): hello -> serve config.get hot-reload requests
+        // Unified product session: hello -> config.get -> events.subscribe -> service.register -> push config.changed + events.event -> ping
         DispatchQueue.global().async {
             do {
                 let inConn = try server.acceptVerified(timeoutMs: 5_000)
@@ -1754,46 +1751,18 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     "registry_rev": .int(1),
                 ]), to: inConn)
 
-                // Accept connection 2 (outbound) inside its own worker queue so UnixSocketStream never crosses closures.
-                let outGroup = DispatchGroup()
-                outGroup.enter()
-                DispatchQueue.global().async {
-                    defer { outGroup.leave() }
-                    do {
-                        let outConn = try server.acceptVerified(timeoutMs: 5_000)
-                        defer { outConn.close() }
-                        let outHello = try Self.readEnvelope(from: outConn)
-                        guard case .req(let oid, "hello", _) = outHello else {
-                            throw OwoCtlError.invalidFrame("expected outbound hello")
-                        }
-                        try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_0000000000000002")), to: outConn)
-                        outboundReady.signal()
-
-                        // Handle two config.get hot-reload requests from outbound transport.
-                        for _ in 0..<2 {
-                            let req = try Self.readEnvelope(from: outConn)
-                            guard case .req(let rid, "config.get", _) = req else {
-                                throw OwoCtlError.invalidFrame("expected outbound config.get, got \(req)")
-                            }
-                            try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: outConn)
-                        }
-                        _ = stopOutbound.wait(timeout: .now() + 5.0)
-                    } catch {
-                        serverErr.set("outbound: \(error)")
-                    }
-                }
-
-                _ = outboundReady.wait(timeout: .now() + 5.0)
                 inboundReady.signal()
 
                 func awaitStatus(reqID: UInt64) throws -> [String: JSONValue] {
-                    for _ in 0..<16 {
+                    for _ in 0..<24 {
                         let env = try Self.readEnvelope(from: inConn)
                         switch env {
                         case .resOk(let id, let result) where id == reqID:
                             return result
                         case .req(let pubID, "state.publish", _):
                             try Self.writeEnvelope(.resOk(id: pubID, result: ["ok": .bool(true)]), to: inConn)
+                        case .req(let rid, "config.get", _):
+                            try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: inConn)
                         default:
                             throw OwoCtlError.invalidFrame("expected resOk(\(reqID)), got \(env)")
                         }
@@ -1841,9 +1810,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 guard status2["encrypt"]?.boolValue == true else {
                     throw OwoCtlError.invalidFrame("unexpected status2 after events.event config.changed: \(status2)")
                 }
-
-                stopOutbound.signal()
-                outGroup.wait()
             } catch {
                 serverErr.set("inbound: \(error)")
             }
@@ -1930,8 +1896,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let serverErr = LockedStringBox()
         let serverDone = expectation(description: "mock owod handled stale speak.skin auto-heal + display.biome sync")
         let inboundReady = DispatchSemaphore(value: 0)
-        let outboundReady = DispatchSemaphore(value: 0)
-        let stopOutbound = DispatchSemaphore(value: 0)
 
         DispatchQueue.global().async {
             do {
@@ -1981,56 +1945,28 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 configState.clearStaleSpeakSkin()
                 try Self.writeEnvelope(.resOk(id: id5, result: ["ok": .bool(true)]), to: inConn)
 
-                let outGroup = DispatchGroup()
-                outGroup.enter()
-                DispatchQueue.global().async {
-                    defer { outGroup.leave() }
-                    do {
-                        let outConn = try server.acceptVerified(timeoutMs: 5_000)
-                        defer { outConn.close() }
-                        guard case .req(let oid, "hello", _) = try Self.readEnvelope(from: outConn) else {
-                            throw OwoCtlError.invalidFrame("expected outbound hello")
-                        }
-                        try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_0000000000000092")), to: outConn)
-                        outboundReady.signal()
-
-                        // Expect config.get (config.changed -> cyber-arcade), then outbound config.set from speak.skin_set("native-minimal").
-                        for _ in 0..<2 {
-                            let req = try Self.readEnvelope(from: outConn)
-                            switch req {
-                            case .req(let rid, "config.get", _):
-                                try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: outConn)
-                            case .req(let rid, "config.set", let cp):
-                                if case .array(let setEntries)? = cp["entries"] {
-                                    for item in setEntries {
-                                        if let key = item.objectValue?["key"]?.stringValue,
-                                           let val = item.objectValue?["value"]?.stringValue {
-                                            outboundGlobalWrites.append("\(key)=\(val)")
-                                        }
-                                    }
-                                }
-                                try Self.writeEnvelope(.resOk(id: rid, result: ["ok": .bool(true)]), to: outConn)
-                            default:
-                                throw OwoCtlError.invalidFrame("unexpected outbound request: \(req)")
-                            }
-                        }
-                        _ = stopOutbound.wait(timeout: .now() + 5.0)
-                    } catch {
-                        serverErr.set("outbound: \(error)")
-                    }
-                }
-
-                _ = outboundReady.wait(timeout: .now() + 5.0)
                 inboundReady.signal()
 
                 func awaitReply(reqID: UInt64) throws -> [String: JSONValue] {
-                    for _ in 0..<16 {
+                    for _ in 0..<24 {
                         let env = try Self.readEnvelope(from: inConn)
                         switch env {
                         case .resOk(let id, let result) where id == reqID:
                             return result
                         case .req(let pubID, "state.publish", _):
                             try Self.writeEnvelope(.resOk(id: pubID, result: ["ok": .bool(true)]), to: inConn)
+                        case .req(let rid, "config.get", _):
+                            try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: inConn)
+                        case .req(let rid, "config.set", let cp):
+                            if case .array(let setEntries)? = cp["entries"] {
+                                for item in setEntries {
+                                    if let key = item.objectValue?["key"]?.stringValue,
+                                       let val = item.objectValue?["value"]?.stringValue {
+                                        outboundGlobalWrites.append("\(key)=\(val)")
+                                    }
+                                }
+                            }
+                            try Self.writeEnvelope(.resOk(id: rid, result: ["ok": .bool(true)]), to: inConn)
                         default:
                             throw OwoCtlError.invalidFrame("expected resOk(\(reqID)), got \(env)")
                         }
@@ -2063,9 +1999,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 else {
                     throw OwoCtlError.invalidFrame("unexpected speak.skin_set reply: \(skinReply)")
                 }
-
-                stopOutbound.signal()
-                outGroup.wait()
             } catch {
                 serverErr.set("inbound: \(error)")
             }
@@ -2204,13 +2137,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     error: ErrorObject(code: .invalidParams, message: "deprecated speak.skin rejected", retryable: false)
                 ), to: in1)
 
-                let out1 = try server.acceptVerified(timeoutMs: 5_000)
-                guard case .req(let o1, "hello", _) = try Self.readEnvelope(from: out1) else {
-                    throw OwoCtlError.invalidFrame("expected outbound hello 1")
-                }
-                try Self.writeEnvelope(.resOk(id: o1, result: Self.helloResultPayload(sessionId: "ses_0000000000000102")), to: out1)
                 in1.close()
-                out1.close()
 
                 // --- Round 2: reconnect auto-heals speak.skin=auto cleanly, then accepts outbound display.biome write ---
                 let in2 = try server.acceptVerified(timeoutMs: 5_000)
@@ -2229,23 +2156,17 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 configState.clearStaleSpeakSkin()
                 try Self.writeEnvelope(.resOk(id: h2, result: ["ok": .bool(true)]), to: in2)
 
-                let out2 = try server.acceptVerified(timeoutMs: 5_000)
-                defer { out2.close() }
-                guard case .req(let o2, "hello", _) = try Self.readEnvelope(from: out2) else {
-                    throw OwoCtlError.invalidFrame("expected outbound hello 2")
-                }
-                try Self.writeEnvelope(.resOk(id: o2, result: Self.helloResultPayload(sessionId: "ses_0000000000000104")), to: out2)
-                guard case .req(let m2, "config.set", let mp2) = try Self.readEnvelope(from: out2),
+                guard case .req(let m2, "config.set", let mp2) = try Self.readEnvelope(from: in2),
                       case .array(let modeArr)? = mp2["entries"]
                 else {
-                    throw OwoCtlError.invalidFrame("expected outbound display.biome config.set")
+                    throw OwoCtlError.invalidFrame("expected unified-session display.biome config.set")
                 }
                 for item in modeArr {
                     if let k = item.objectValue?["key"]?.stringValue, let v = item.objectValue?["value"]?.stringValue {
                         outboundWrites.append("\(k)=\(v)")
                     }
                 }
-                try Self.writeEnvelope(.resOk(id: m2, result: ["ok": .bool(true)]), to: out2)
+                try Self.writeEnvelope(.resOk(id: m2, result: ["ok": .bool(true)]), to: in2)
 
                 // --- Round 3: transport EOF during stale speak.skin heal must fail closed ---
                 let in3 = try server.acceptVerified(timeoutMs: 5_000)
@@ -2492,11 +2413,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                         "registry_rev": .int(rev),
                     ]), to: inConn)
 
-                    let outConn = try listener.acceptVerified(timeoutMs: 5_000)
-                    defer { outConn.close() }
-                    let outHello = try Self.readEnvelope(from: outConn)
-                    guard case .req(let oid, "hello", _) = outHello else { throw OwoCtlError.invalidFrame("expected outbound hello") }
-                    try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_00000000000000ff")), to: outConn)
                     let ui = try listener.acceptVerified(timeoutMs: 5_000)
                     defer { ui.close() }
                     guard case .req(let helloID, "hello", let hello) = try Self.readEnvelope(from: ui),
@@ -3837,20 +3753,10 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 }
                 try Self.writeEnvelope(.resOk(id: id5, result: ["config_rev": .int(3), "ok": .bool(true)]), to: inConn)
 
-                // 6. Accept dedicated role=client outbound write socket hello
-                let outConn = try server.acceptVerified(timeoutMs: 5_000)
-                defer { outConn.close() }
-                guard case .req(let oid, "hello", let outHelloParams) = try Self.readEnvelope(from: outConn),
-                      outHelloParams["role"]?.stringValue == "client"
-                else {
-                    throw OwoCtlError.invalidFrame("expected role=client outbound hello")
-                }
-                try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_0000000000000012")), to: outConn)
-
-                // 7. Handle live connected config.set on dedicated role=client outbound write socket (never touching inbound).
+                // 6. Handle live connected config.set on the unified product session.
                 var sawLiveConfigSet = false
-                for _ in 0..<4 {
-                    let nextEnv = try Self.readEnvelope(from: outConn)
+                for _ in 0..<8 {
+                    let nextEnv = try Self.readEnvelope(from: inConn)
                     switch nextEnv {
                     case .req(let cid, "config.set", let cp):
                         for entry in cp["entries"]?.arrayValue ?? [] {
@@ -3858,15 +3764,17 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                                 liveSetKeysBox.append(key)
                             }
                         }
-                        try Self.writeEnvelope(.resOk(id: cid, result: ["config_rev": .int(4), "ok": .bool(true)]), to: outConn)
+                        try Self.writeEnvelope(.resOk(id: cid, result: ["config_rev": .int(4), "ok": .bool(true)]), to: inConn)
                         sawLiveConfigSet = true
+                    case .req(let pid, "state.publish", _):
+                        try Self.writeEnvelope(.resOk(id: pid, result: ["ok": .bool(true)]), to: inConn)
                     default:
-                        throw OwoCtlError.invalidFrame("unexpected outbound envelope: \(nextEnv)")
+                        throw OwoCtlError.invalidFrame("unexpected unified-session envelope: \(nextEnv)")
                     }
                     if sawLiveConfigSet { break }
                 }
                 guard sawLiveConfigSet else {
-                    throw OwoCtlError.invalidFrame("never received live connected config.set on outbound socket")
+                    throw OwoCtlError.invalidFrame("never received live connected config.set on unified session")
                 }
             } catch {
                 serverErr.set(String(describing: error))

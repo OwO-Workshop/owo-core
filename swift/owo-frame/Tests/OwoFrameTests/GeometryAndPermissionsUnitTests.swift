@@ -1,6 +1,7 @@
 import Foundation
 import OwoCtlSwift
 import OwoFrameCore
+import OwoKit
 import XCTest
 
 final class GeometryAndPermissionsUnitTests: XCTestCase {
@@ -336,17 +337,29 @@ final class GeometryAndPermissionsUnitTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: lockDir) }
         let lockURL = lockDir.appendingPathComponent("frame.lock")
 
-        let first = try FrameInstanceLock.acquire(at: lockURL, pid: 12345)
-        XCTAssertThrowsError(try FrameInstanceLock.acquire(at: lockURL, pid: 12346)) { error in
-            guard case FrameInstanceLockError.alreadyRunning(let pid, _) = error else {
+        let first = try InstanceLock.acquire(at: lockURL, pid: 12345)
+        XCTAssertThrowsError(try InstanceLock.acquire(at: lockURL, pid: 12346)) { error in
+            guard case InstanceLockError.alreadyRunning(let pid, _) = error else {
                 return XCTFail("Expected alreadyRunning, got \(error)")
             }
             XCTAssertEqual(pid, 12345)
         }
         first.release()
 
-        let second = try FrameInstanceLock.acquire(at: lockURL, pid: 12346)
+        let second = try InstanceLock.acquire(at: lockURL, pid: 12346)
         second.release()
+
+        // Ancestor symlink under products/ must fail closed (OwoKit.InstanceLock).
+        let realParent = lockDir.appendingPathComponent("real-parent", isDirectory: true)
+        try FileManager.default.createDirectory(at: realParent, withIntermediateDirectories: true)
+        let linkedParent = lockDir.appendingPathComponent("linked-parent", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkedParent, withDestinationURL: realParent)
+        let linkedLock = linkedParent.appendingPathComponent("frame.lock")
+        XCTAssertThrowsError(try InstanceLock.acquire(at: linkedLock, pid: 12347)) { error in
+            guard case OwoCtlError.symlinkRefused = error else {
+                return XCTFail("Expected symlinkRefused for ancestor symlink, got \(error)")
+            }
+        }
     }
 
     // MARK: - Tier 1: Screenshot Storage (0700/0600), Downscale Math & Coord Roundtrip

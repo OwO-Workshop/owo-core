@@ -16,14 +16,14 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    drain_wake_fd, parse_hub_draining_reconnect_ms, write_frame, AbilityManifest, BackoffConfig,
-    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError,
-    DrawCmd, Envelope, ErrorCode, EventEmitParams, EventReactor, EventSpec, FdPoller,
-    FdPollerWaker, HelloParams, InjectBatchParams, InjectEvent, PeerAuthPolicy, PeerRole,
-    PollEvent, PollInterest, ProductDaemonRunner, RegisterParams, RiskTier, RunnerExit,
-    ServiceCallParams, SessionExit, StatePublishParams, SummaryState, SurfaceSpec, UptimeClock,
-    WakePipe, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    drain_wake_fd, write_frame, AbilityManifest, BackoffConfig, CaptureRequest, CaptureResult,
+    ClientIdentity, Clock, CommandSpec, CtlClient, CtlError, DaemonHost, DrawCmd, Envelope,
+    ErrorCode, EventEmitParams, EventReactor, EventSpec, FdPoller, FdPollerWaker, HelloParams,
+    HostEvent, InjectBatchParams, InjectEvent, PeerAuthPolicy, PeerRole, PollEvent, PollInterest,
+    ProductDaemonRunner, RegisterParams, RiskTier, RunnerExit, ServiceCallParams, SessionExit,
+    StatePublishParams, SummaryState, SurfaceSpec, SyncCursor, UptimeClock, WakePipe,
+    FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -2015,17 +2015,10 @@ pub fn run_owod_service_loop_with_wake(
             }
         },
         |maybe_session| {
-            let Some((mut stream, max_frame_bytes, mut published_state)) = maybe_session else {
+            let Some((mut host, mut published_state)) = maybe_session else {
                 return SessionExit::Shutdown;
             };
-            match serve_hw_session(
-                &mut stream,
-                max_frame_bytes,
-                &mut published_state,
-                &broker,
-                shutdown,
-                wake_fd,
-            ) {
+            match serve_hw_session(&mut host, &mut published_state, &broker, shutdown, wake_fd) {
                 Ok(session_exit) => session_exit,
                 Err(HwError::Ctl(err)) if err.is_peer_closed() => SessionExit::Disconnected,
                 Err(HwError::Ctl(err)) => SessionExit::Error(err),
@@ -2197,8 +2190,8 @@ impl PublishedHwState {
     }
 }
 
-fn discover_auth_online(client: &mut CtlClient<std::os::unix::net::UnixStream>) -> bool {
-    let Ok(resp) = client.call("service.discover", Map::new()) else {
+fn discover_auth_online(host: &mut DaemonHost<std::os::unix::net::UnixStream>) -> bool {
+    let Ok(resp) = host.call("service.discover", Map::new()) else {
         return false;
     };
     resp.get("products")
@@ -2214,37 +2207,14 @@ fn discover_auth_online(client: &mut CtlClient<std::os::unix::net::UnixStream>) 
 fn connect_hw_session(
     socket_path: &Path,
     broker: &Arc<Mutex<HwBroker>>,
-) -> Result<(std::os::unix::net::UnixStream, usize, PublishedHwState), HwError> {
-    let mut client = CtlClient::connect_with_policy(
-        socket_path,
-        Duration::from_secs(5),
-        &PeerAuthPolicy::default(),
-    )?;
-
+) -> Result<(DaemonHost<std::os::unix::net::UnixStream>, PublishedHwState), HwError> {
     let pid = std::process::id().max(1);
-    let hello = HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Product,
-        client: ClientIdentity {
-            service_id: Some(HW_SERVICE_ID.to_owned()),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid,
-            instance_id: format!("owo-hw-broker-{pid}"),
-        },
-        capabilities: vec![
-            "commands".into(),
-            "events.emit".into(),
-            "state.publish".into(),
-        ],
-        features: vec![FEATURE_RPC_CANCEL.into()],
-        required_features: Vec::new(),
-    };
-    let _ = client.handshake(&hello)?;
-
+    let hello = HelloParams::product(
+        HW_SERVICE_ID,
+        env!("CARGO_PKG_VERSION"),
+        &["commands", "events.emit", "state.publish"],
+        &[FEATURE_RPC_CANCEL],
+    );
     let reg = RegisterParams {
         service_id: HW_SERVICE_ID.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -2258,11 +2228,18 @@ fn connect_hw_session(
         abilities: build_ability_manifest(),
         extra: Map::new(),
     };
-    let reg_map = to_json_map(&reg)?;
-    let _ = client.call("service.register", reg_map)?;
+    let mut host = DaemonHost::connect_and_register(
+        socket_path,
+        Duration::from_secs(5),
+        &PeerAuthPolicy::default(),
+        &hello,
+        &reg,
+        SyncCursor::new(),
+    )?;
+    host.set_drain_unexpected_stream_fds(true);
 
     let mut published = PublishedHwState {
-        auth_online: discover_auth_online(&mut client),
+        auth_online: discover_auth_online(&mut host),
         ..PublishedHwState::default()
     };
     if published.auth_online {
@@ -2288,16 +2265,11 @@ fn connect_hw_session(
             call.insert("action".into(), Value::String("perm_report".into()));
             call.insert("arguments".into(), arguments);
             call.insert("timeout_ms".into(), Value::from(2_000u64));
-            if client.call("service.call", call).is_ok() {
+            if host.call("service.call", call).is_ok() {
                 published.reported_input_monitoring = Some(status);
             }
         }
     }
-
-    let max_frame_bytes = client.max_frame_bytes();
-    let mut stream = client.into_inner();
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
     // Publish initial `hw.display_active` and `hw:permissions` via one-way Notify to avoid any
     // interleaved-frame race.
@@ -2308,20 +2280,15 @@ fn connect_hw_session(
                 .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
             (guard.display_active_state(), guard.permissions_state())
         };
-        published.publish_if_changed(
-            &mut stream,
-            &initial_display,
-            &initial_perms,
-            max_frame_bytes,
-        )?;
+        let cap = host.max_frame_bytes();
+        published.publish_if_changed(host.stream_mut(), &initial_display, &initial_perms, cap)?;
     }
 
-    Ok((stream, max_frame_bytes, published))
+    Ok((host, published))
 }
 
 fn serve_hw_session(
-    stream: &mut std::os::unix::net::UnixStream,
-    max_frame_bytes: usize,
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
     published: &mut PublishedHwState,
     broker: &Arc<Mutex<HwBroker>>,
     shutdown: &AtomicBool,
@@ -2331,8 +2298,10 @@ fn serve_hw_session(
     const TOK_WAKE: usize = 2;
     const TOK_PROC_KQ: usize = 3;
 
+    let stream_fd = host
+        .raw_fd()
+        .ok_or_else(|| HwError::Ctl(CtlError::InvalidFrame("missing hw socket fd".into())))?;
     let mut reactor = EventReactor::new()?;
-    let stream_fd = stream.as_raw_fd();
     reactor.register_read(stream_fd, TOK_STREAM)?;
     if let Some(wfd) = wake_fd {
         reactor.register_read(wfd, TOK_WAKE)?;
@@ -2397,79 +2366,80 @@ fn serve_hw_session(
             )
         };
 
-        published.publish_if_changed(stream, &current_display, &current_perms, max_frame_bytes)?;
+        let max_frame_bytes = host.max_frame_bytes();
+        published.publish_if_changed(
+            host.stream_mut(),
+            &current_display,
+            &current_perms,
+            max_frame_bytes,
+        )?;
         for ev in pad_events {
-            emit_pad_key_notify(stream, &ev, max_frame_bytes)?;
+            emit_pad_key_notify(host.stream_mut(), &ev, max_frame_bytes)?;
         }
 
-        // Indefinite wait when a live wake FD is wired and no timer is active (`0 Hz` idle);
-        // bounded fallback only for legacy `&AtomicBool`-only test harnesses (or closed wake pipe).
-        let effective_timeout = if reactor_guard.active_wake_fd.is_some() {
-            wake_timeout
-        } else {
-            let cap = Duration::from_millis(50);
-            Some(wake_timeout.map_or(cap, |t| t.min(cap)))
-        };
+        if !host.has_pending() {
+            // Indefinite wait when a live wake FD is wired and no timer is active (`0 Hz` idle);
+            // bounded fallback only for legacy `&AtomicBool`-only test harnesses (or closed wake pipe).
+            let effective_timeout = if reactor_guard.active_wake_fd.is_some() {
+                wake_timeout
+            } else {
+                let cap = Duration::from_millis(50);
+                Some(wake_timeout.map_or(cap, |t| t.min(cap)))
+            };
 
-        reactor_guard
-            .reactor
-            .wait(&mut events, effective_timeout)
-            .map_err(HwError::Ctl)?;
+            reactor_guard
+                .reactor
+                .wait(&mut events, effective_timeout)
+                .map_err(HwError::Ctl)?;
 
-        let mut stream_readable = false;
-        let mut stream_hangup = false;
-        for ev in &events {
-            if ev.token == TOK_WAKE {
-                if let Some(wfd) = reactor_guard.active_wake_fd {
-                    let _ = drain_wake_fd(wfd);
+            let mut stream_readable = false;
+            let mut stream_hangup = false;
+            for ev in &events {
+                if ev.token == TOK_WAKE {
+                    if let Some(wfd) = reactor_guard.active_wake_fd {
+                        let _ = drain_wake_fd(wfd);
+                        if ev.hangup {
+                            let _ = reactor_guard.reactor.deregister(wfd);
+                            reactor_guard.active_wake_fd = None;
+                        }
+                    }
+                } else if ev.token == TOK_STREAM {
+                    if ev.readable {
+                        stream_readable = true;
+                    }
                     if ev.hangup {
-                        let _ = reactor_guard.reactor.deregister(wfd);
-                        reactor_guard.active_wake_fd = None;
+                        stream_hangup = true;
                     }
                 }
-            } else if ev.token == TOK_STREAM {
-                if ev.readable {
-                    stream_readable = true;
-                }
-                if ev.hangup {
-                    stream_hangup = true;
-                }
             }
-        }
-        if shutdown.load(Ordering::Acquire) {
-            return Ok(SessionExit::Shutdown);
-        }
-        if !stream_readable {
-            if stream_hangup {
-                return Ok(SessionExit::Disconnected);
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(SessionExit::Shutdown);
             }
-            continue;
+            if !stream_readable {
+                if stream_hangup {
+                    return Ok(SessionExit::Disconnected);
+                }
+                continue;
+            }
         }
 
-        let env = match owo_ctl::read_frame(stream, max_frame_bytes) {
-            Ok(e) => e,
+        let host_ev = match host.next_event() {
+            Ok(ev) => ev,
             Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
             Err(err) => return Err(HwError::Ctl(err)),
         };
 
-        match env {
-            Envelope::Ping { ts_ms } => {
-                write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+        match host_ev {
+            HostEvent::Exit(exit) => return Ok(exit),
+            HostEvent::Notify { .. } | HostEvent::StreamOpen(_) => {}
+            HostEvent::Response(Envelope::ResOk { id, .. }) => {
+                published.note_perm_report_reply(id, true);
             }
-            Envelope::Notify {
-                ref method,
-                ref params,
-                ..
-            } if method == "hub.draining" => {
-                return Ok(SessionExit::Draining {
-                    reconnect_after_ms: parse_hub_draining_reconnect_ms(params),
-                });
+            HostEvent::Response(Envelope::ResErr { id, .. }) => {
+                published.note_perm_report_reply(id, false);
             }
-            Envelope::Notify { ref method, .. } if method == "lifecycle.quit" => {
-                return Ok(SessionExit::Shutdown);
-            }
-            Envelope::Pong { .. } | Envelope::Notify { .. } => {}
-            Envelope::Req { id, method, params } => {
+            HostEvent::Response(_) => {}
+            HostEvent::Request { id, method, params } => {
                 if published.reported_input_monitoring.is_none()
                     && published.pending_perm_report.is_none()
                 {
@@ -2490,14 +2460,7 @@ fn serve_hw_session(
                             let err = HwError::InvalidParams(
                                 "service.call arguments must be a JSON object".into(),
                             );
-                            write_frame(
-                                stream,
-                                &Envelope::ResErr {
-                                    id,
-                                    error: err.to_error_object(),
-                                },
-                                max_frame_bytes,
-                            )?;
+                            host.reply_err(id, err.to_error_object())?;
                             continue;
                         }
                     };
@@ -2512,7 +2475,7 @@ fn serve_hw_session(
 
                     // Always publish state deltas — even if an action errored after sweeping an expired lease!
                     published.publish_if_changed(
-                        stream,
+                        host.stream_mut(),
                         &post_display,
                         &post_perms,
                         max_frame_bytes,
@@ -2521,49 +2484,24 @@ fn serve_hw_session(
                     match dispatch_res {
                         Ok(outcome) => {
                             for ev in &outcome.emitted_input_events {
-                                emit_pad_key_notify(stream, ev, max_frame_bytes)?;
+                                emit_pad_key_notify(host.stream_mut(), ev, max_frame_bytes)?;
                             }
-                            write_frame(
-                                stream,
-                                &Envelope::ResOk {
-                                    id,
-                                    result: outcome.result,
-                                },
-                                max_frame_bytes,
-                            )?;
+                            host.reply_ok(id, outcome.result)?;
                         }
                         Err(err) => {
-                            write_frame(
-                                stream,
-                                &Envelope::ResErr {
-                                    id,
-                                    error: err.to_error_object(),
-                                },
-                                max_frame_bytes,
-                            )?;
+                            host.reply_err(id, err.to_error_object())?;
                         }
                     }
                 } else {
-                    write_frame(
-                        stream,
-                        &Envelope::ResErr {
-                            id,
-                            error: owo_ctl::ErrorObject::new(
-                                ErrorCode::MethodNotFound,
-                                format!("owo-hw-broker does not handle direct method '{method}'"),
-                            ),
-                        },
-                        max_frame_bytes,
+                    host.reply_err(
+                        id,
+                        owo_ctl::ErrorObject::new(
+                            ErrorCode::MethodNotFound,
+                            format!("owo-hw-broker does not handle direct method '{method}'"),
+                        ),
                     )?;
                 }
             }
-            Envelope::ResOk { id, .. } => {
-                published.note_perm_report_reply(id, true);
-            }
-            Envelope::ResErr { id, .. } => {
-                published.note_perm_report_reply(id, false);
-            }
-            _ => {}
         }
     }
 }

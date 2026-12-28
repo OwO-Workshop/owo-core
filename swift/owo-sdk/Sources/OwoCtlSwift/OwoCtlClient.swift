@@ -32,6 +32,10 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     /// Interleaved server pushes received while waiting for a correlated `res` frame.
     private var pendingIncoming: [WireFrame] = []
 
+    /// When `true`, a `stream.open` notify immediately consumes the trailing `SCM_RIGHTS` FD
+    /// so subsequent `u32 BE` JSON framing stays aligned. Speak keeps this `false` and recvs the FD itself.
+    public var autoConsumeStreamFDs: Bool = false
+
     /// Request IDs whose awaits stopped cleanly at a frame boundary (0-byte header timeout or interleaved cap).
     private var abandonedRequestIds: Set<UInt64> = []
 
@@ -334,6 +338,19 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         }
     }
 
+    private func consumeStreamOpenFDIfNeeded(_ frame: WireFrame) throws {
+        guard autoConsumeStreamFDs else { return }
+        guard case .control(.notify(let method, _, _, let params)) = frame, method == "stream.open" else {
+            return
+        }
+        guard let unix = transport as? UnixSocketStream else { return }
+        let (tag, fd) = try StreamFdHandoff.recv(sockFD: unix.fd)
+        defer { _ = Darwin.close(fd) }
+        if let expected = params["stream_id"]?.uintValue, UInt32(exactly: expected) != tag {
+            throw OwoCtlError.invalidFrame("stream.open SCM_RIGHTS tag mismatch")
+        }
+    }
+
     private func consumeAbandonedReplyIfPresent(_ frame: WireFrame) {
         switch frame {
         case .control(.resOk(let id, _)), .control(.resErr(let id, _)):
@@ -377,7 +394,9 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
             switch kind {
             case .json(let payloadLen):
                 let payloadBytes = try transport.readExact(count: payloadLen)
-                return .control(try WireCodec.decodePayload(payloadBytes))
+                let frame = WireFrame.control(try WireCodec.decodePayload(payloadBytes))
+                try consumeStreamOpenFDIfNeeded(frame)
+                return frame
             case .inband(let payloadLen):
                 let bodyBytes = try transport.readExact(count: payloadLen)
                 let streamId = WireCodec.readBigEndianUInt32(bodyBytes, offset: 0)

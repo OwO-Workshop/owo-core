@@ -1,23 +1,27 @@
 //! Opt-in development updates. Only the external worker uses GitHub.
 mod hub;
 
-use hub::{Hub, HubRecv};
+use hub::Hub;
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, Envelope, ErrorCode, ErrorObject, ProductDaemonRunner,
-    RunnerExit, SessionExit,
+    AbilityManifest, BackoffConfig, CtlError, ErrorCode, ErrorObject, FdPollerWaker, HostEvent,
+    HostStep, ProductDaemonRunner, RunnerExit, SessionExit, StepAction,
 };
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
+    os::fd::RawFd,
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -182,7 +186,11 @@ pub fn load_updater_env(home: &Path) -> BTreeMap<String, String> {
         return BTreeMap::new();
     };
     let mut buf = Vec::new();
-    if file.take(MAX_ENV_FILE_BYTES + 1).read_to_end(&mut buf).is_err() {
+    if file
+        .take(MAX_ENV_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
         return BTreeMap::new();
     }
     if buf.len() as u64 > MAX_ENV_FILE_BYTES {
@@ -193,10 +201,7 @@ pub fn load_updater_env(home: &Path) -> BTreeMap<String, String> {
     };
     let mut out = BTreeMap::new();
     for (k, v) in map {
-        if k.is_empty()
-            || k == "OWO_UPDATE_MANAGED"
-            || k.bytes().any(|b| b == 0 || b == b'=')
-        {
+        if k.is_empty() || k == "OWO_UPDATE_MANAGED" || k.bytes().any(|b| b == 0 || b == b'=') {
             continue;
         }
         if let Some(s) = v.as_str() {
@@ -435,7 +440,10 @@ pub fn run_worker(worker: &Path, home: Option<&Path>, timeout: Duration) -> io::
         report.insert("output".to_owned(), Value::String(output_str));
     }
     if let Some(lp) = log_path {
-        report.insert("log_path".to_owned(), Value::String(lp.display().to_string()));
+        report.insert(
+            "log_path".to_owned(),
+            Value::String(lp.display().to_string()),
+        );
     }
     Ok(Value::Object(report))
 }
@@ -447,6 +455,7 @@ pub struct Updater {
     release: Option<(PathBuf, PathBuf)>,
     home: Option<PathBuf>,
     watchdog_timeout: Duration,
+    last_session_wakeups: u64,
 }
 
 impl Updater {
@@ -458,7 +467,14 @@ impl Updater {
             release: None,
             home: None,
             watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
+            last_session_wakeups: 0,
         }
+    }
+
+    /// Returns the reactor wakeup count recorded by the most recent session (0 during idle wait).
+    #[must_use]
+    pub const fn last_session_wakeups(&self) -> u64 {
+        self.last_session_wakeups
     }
 
     /// Configures `$OWO_HOME` for durable `updater-state.json`, persistent last-5 build logs,
@@ -506,10 +522,7 @@ impl Updater {
         match serde_json::to_vec_pretty(&payload) {
             Ok(bytes) => {
                 if let Err(err) = write_atomic_0600(&path, &bytes) {
-                    eprintln!(
-                        "owo-updater: failed to persist '{}': {err}",
-                        path.display()
-                    );
+                    eprintln!("owo-updater: failed to persist '{}': {err}", path.display());
                 }
             }
             Err(err) => {
@@ -565,17 +578,24 @@ impl Updater {
         Ok(())
     }
 
-    fn status(&self, hub: &mut Hub, setting: Option<(bool, u64)>) -> Result<Value> {
-        let mut config = hub.call("config.get", json!({"key": KEY}))?;
+    fn status(
+        &self,
+        host: &mut owo_ctl::DaemonHost<std::os::unix::net::UnixStream>,
+        setting: Option<(bool, u64)>,
+    ) -> Result<Value> {
+        let mut config =
+            Value::Object(host.call("config.get", serde_json::from_value(json!({"key": KEY}))?)?);
         let mut enabled = config["value"] == true;
         if let Some((want, deadline)) = setting.filter(|(want, _)| *want != enabled) {
             if now()? >= deadline {
                 return Err("Update request expired".into());
             }
-            config = hub.call(
+            config = Value::Object(host.call(
                 "config.set",
-                json!({"entries": [{"key": KEY, "value": want}], "expected_rev": config["config_rev"]}),
-            )?;
+                serde_json::from_value(
+                    json!({"entries": [{"key": KEY, "value": want}], "expected_rev": config["config_rev"]}),
+                )?,
+            )?);
             enabled = want;
         }
         Ok(json!({
@@ -587,15 +607,25 @@ impl Updater {
         }))
     }
 
-    fn publish(hub: &mut Hub, status: &Value) -> Result<()> {
-        hub.call(
+    fn publish(
+        host: &mut owo_ctl::DaemonHost<std::os::unix::net::UnixStream>,
+        status: &Value,
+    ) -> Result<()> {
+        let _ = host.call(
             "state.publish",
-            json!({"service_id": "updater", "key": "status", "payload": status}),
+            serde_json::from_value(
+                json!({"service_id": "updater", "key": "status", "payload": status}),
+            )?,
         )?;
         Ok(())
     }
 
-    fn invoke(&mut self, hub: &mut Hub, params: Value) -> Result<Value> {
+    fn invoke(
+        &mut self,
+        host: &mut owo_ctl::DaemonHost<std::os::unix::net::UnixStream>,
+        params: Value,
+        worker_waker: Option<FdPollerWaker>,
+    ) -> Result<Value> {
         if params["service_id"] != "updater" || params["arguments"] != json!({}) {
             return Err("Expected updater action with no arguments".into());
         }
@@ -611,7 +641,7 @@ impl Updater {
         if now()? >= deadline {
             return Err("Update request expired".into());
         }
-        let mut status = self.status(hub, setting.map(|want| (want, deadline)))?;
+        let mut status = self.status(host, setting.map(|want| (want, deadline)))?;
         if params["action"] == "check" {
             if status["cutting-edge"] != true {
                 return Err("Cutting-edge disabled. Run owo updater enable first".into());
@@ -625,10 +655,13 @@ impl Updater {
             if now()? >= deadline {
                 return Err("Update request expired".into());
             }
-            self.active = Some(
-                thread::Builder::new()
-                    .spawn(move || run_worker(&worker, home.as_deref(), timeout))?,
-            );
+            self.active = Some(thread::Builder::new().spawn(move || {
+                let res = run_worker(&worker, home.as_deref(), timeout);
+                if let Some(w) = worker_waker {
+                    let _ = w.wake();
+                }
+                res
+            })?);
             status["running"] = json!(true);
         }
         Ok(status)
@@ -637,13 +670,25 @@ impl Updater {
     pub fn serve(&mut self, socket: &Path) -> Result<()> {
         let mut hub = Hub::open(socket)?;
         let shutdown = AtomicBool::new(false);
-        let _ = self.serve_session(&mut hub, &shutdown)?;
+        let _ = self.serve_session(&mut hub, &shutdown, None)?;
         Ok(())
     }
 
     /// Runs `owo-updater` with automatic hub reconnection via [`owo_ctl::ProductDaemonRunner`],
     /// exiting cleanly on `shutdown` / `lifecycle.quit` or returning `Err` on security halt.
     pub fn serve_reconnecting(&mut self, socket: &Path, shutdown: &AtomicBool) -> Result<()> {
+        self.serve_reconnecting_with_wake(socket, shutdown, None)
+    }
+
+    /// Same as [`Self::serve_reconnecting`], registering `wake_fd` (e.g., from
+    /// [`owo_ctl::SignalWake::read_fd`]) on [`owo_ctl::FdPoller`] so idle sessions block
+    /// indefinitely (`0 Hz` wakeups) and exit within `< 50 ms` on `SIGINT`/`SIGTERM`.
+    pub fn serve_reconnecting_with_wake(
+        &mut self,
+        socket: &Path,
+        shutdown: &AtomicBool,
+        wake_fd: Option<RawFd>,
+    ) -> Result<()> {
         let last_logged_err: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
         let mut runner = ProductDaemonRunner::new_uptime(
             BackoffConfig::default(),
@@ -670,7 +715,7 @@ impl Updater {
                     Err(err)
                 }
             },
-            |mut hub| match self.serve_session(&mut hub, shutdown) {
+            |mut hub| match self.serve_session(&mut hub, shutdown, wake_fd) {
                 Ok(session_exit) => session_exit,
                 Err(err) => {
                     let msg = err.to_string();
@@ -687,76 +732,129 @@ impl Updater {
         );
 
         if exit == RunnerExit::SecurityHalted {
-            let msg = runner
-                .last_error()
-                .map_or_else(|| "hub peer security check failed".to_owned(), ToString::to_string);
+            let msg = runner.last_error().map_or_else(
+                || "hub peer security check failed".to_owned(),
+                ToString::to_string,
+            );
             return Err(msg.into());
         }
         Ok(())
     }
 
-    fn serve_session(&mut self, hub: &mut Hub, shutdown: &AtomicBool) -> Result<SessionExit> {
-        let mut published = self.status(hub, None)?;
-        Self::publish(hub, &published)?;
-        while !shutdown.load(Ordering::Acquire) {
-            if self.active.as_ref().is_some_and(JoinHandle::is_finished) {
-                let task = self.active.take().ok_or("Missing worker")?;
-                self.last = match task.join().map_err(|_| "Update worker thread failed")? {
-                    Ok(report) => report,
-                    Err(err) => json!({"success": false, "output": err.to_string()}),
-                };
-                self.last["finished_unix_ms"] = json!(now()?);
-                self.persist_state();
-                published = self.status(hub, None)?;
-                Self::publish(hub, &published)?;
-                if let Err(err) = self.refresh() {
-                    eprintln!("Could not reload updater: {err}");
-                }
-            }
-            match hub.receive_session(self.active.is_some()) {
-                Ok(HubRecv::Timeout) => continue,
-                Ok(HubRecv::Exit(exit)) => return Ok(exit),
-                Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
-                Err(err) => return Ok(SessionExit::Error(err)),
-                Ok(HubRecv::Frame(Envelope::Req { id, method, params })) => {
-                    let result = if method == "service.call" {
-                        self.invoke(hub, Value::Object(params))
-                    } else {
-                        Err("Expected service.call".into())
-                    };
-                    let response = match result {
-                        Ok(status) => {
-                            if published != status {
-                                Self::publish(hub, &status)?;
-                                published = status.clone();
-                            }
-                            Envelope::ResOk {
-                                id,
-                                result: serde_json::from_value(status)?,
+    fn serve_session(
+        &mut self,
+        hub: &mut Hub,
+        shutdown: &AtomicBool,
+        wake_fd: Option<RawFd>,
+    ) -> Result<SessionExit> {
+        let mut published = self.status(hub.host_mut(), None)?;
+        Self::publish(hub.host_mut(), &published)?;
+
+        let reactor_waker: Arc<Mutex<Option<FdPollerWaker>>> = Arc::new(Mutex::new(None));
+        let waker_setter = Arc::clone(&reactor_waker);
+
+        let outcome = hub
+            .host_mut()
+            .run_reactor::<Box<dyn std::error::Error>, _, _>(
+                shutdown,
+                wake_fd,
+                move |w| {
+                    if let Ok(mut slot) = waker_setter.lock() {
+                        *slot = Some(w);
+                    }
+                },
+                |host, step| match step {
+                    HostStep::Tick => {
+                        if self.active.as_ref().is_some_and(JoinHandle::is_finished) {
+                            let task = self.active.take().ok_or("Missing worker")?;
+                            self.last = match task
+                                .join()
+                                .map_err(|_| "Update worker thread failed")?
+                            {
+                                Ok(report) => report,
+                                Err(err) => json!({"success": false, "output": err.to_string()}),
+                            };
+                            self.last["finished_unix_ms"] = json!(now()?);
+                            self.persist_state();
+                            published = self.status(host, None)?;
+                            Self::publish(host, &published)?;
+                            if let Err(err) = self.refresh() {
+                                eprintln!("Could not reload updater: {err}");
                             }
                         }
-                        Err(e) => Envelope::ResErr {
-                            id,
-                            error: ErrorObject::new(ErrorCode::InvalidParams, e.to_string()),
-                        },
-                    };
-                    hub.send(response)?;
+                        let timeout = if wake_fd.is_some() {
+                            None
+                        } else {
+                            Some(Duration::from_millis(200))
+                        };
+                        Ok(StepAction::Wait(timeout))
+                    }
+                    HostStep::Event(ev) => match ev {
+                        HostEvent::Request { id, method, params } => {
+                            let w = reactor_waker.lock().ok().and_then(|g| g.clone());
+                            let result = if method == "service.call" {
+                                self.invoke(host, Value::Object(params), w)
+                            } else {
+                                Err("Expected service.call".into())
+                            };
+                            match result {
+                                Ok(status) => {
+                                    if published != status {
+                                        Self::publish(host, &status)?;
+                                        published = status.clone();
+                                    }
+                                    let res_map: Map<String, Value> =
+                                        serde_json::from_value(status)?;
+                                    host.reply_ok(id, res_map)?;
+                                }
+                                Err(e) => {
+                                    host.reply_err(
+                                        id,
+                                        ErrorObject::new(ErrorCode::InvalidParams, e.to_string()),
+                                    )?;
+                                }
+                            }
+                            Ok(StepAction::Continue)
+                        }
+                        HostEvent::Exit(exit) => Ok(StepAction::Exit(exit)),
+                        HostEvent::Notify { .. }
+                        | HostEvent::Response(_)
+                        | HostEvent::StreamOpen(_) => Ok(StepAction::Continue),
+                    },
+                },
+            );
+
+        let exit = match outcome {
+            Ok(reactor_out) => {
+                self.last_session_wakeups = reactor_out.wakeups;
+                reactor_out.exit
+            }
+            Err(err) => {
+                if let Some(ctl) = err.downcast_ref::<CtlError>() {
+                    if ctl.is_peer_closed() {
+                        SessionExit::Disconnected
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
                 }
-                Ok(HubRecv::Frame(_)) => {}
+            }
+        };
+
+        if matches!(exit, SessionExit::Shutdown) {
+            if let Some(task) = self.active.take() {
+                if let Ok(res) = task.join() {
+                    self.last = match res {
+                        Ok(report) => report,
+                        Err(err) => json!({"success": false, "output": err.to_string()}),
+                    };
+                    self.last["finished_unix_ms"] = json!(now_saturating_ms());
+                    self.persist_state();
+                }
             }
         }
-        // Let any in-flight worker finish cleanly (avoiding BrokenPipe mid-activation) and persist state.
-        if let Some(task) = self.active.take() {
-            if let Ok(res) = task.join() {
-                self.last = match res {
-                    Ok(report) => report,
-                    Err(err) => json!({"success": false, "output": err.to_string()}),
-                };
-                self.last["finished_unix_ms"] = json!(now_saturating_ms());
-                self.persist_state();
-            }
-        }
-        Ok(SessionExit::Shutdown)
+        Ok(exit)
     }
 }
 
@@ -767,10 +865,7 @@ mod tests {
 
     fn temp_home(tag: &str) -> Result<PathBuf> {
         let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!(
-            "/tmp/owoupd-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir = PathBuf::from(format!("/tmp/owoupd-{tag}-{}-{seq}", std::process::id()));
         fs::create_dir_all(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         Ok(dir)
@@ -870,7 +965,10 @@ mod tests {
         assert_eq!(out["success"], true);
         let text = out["output"].as_str().ok_or("missing output")?;
         assert!(text.contains("M=1"), "expected M=1, got {text}");
-        assert!(text.contains("C=hello-env"), "expected C=hello-env, got {text}");
+        assert!(
+            text.contains("C=hello-env"),
+            "expected C=hello-env, got {text}"
+        );
         assert!(text.contains("L="), "expected log file env, got {text}");
 
         // Persist durable updater-state.json and verify reload into a fresh Updater instance.
@@ -897,7 +995,8 @@ mod tests {
         write_atomic_0600(&rel.join(".cutting-edge-macros"), macros_sha.as_bytes())?;
         symlink(rel.file_name().ok_or("rel name")?, releases.join("current"))?;
 
-        let resolved_updater = Updater::resolve_refresh_target(&releases.join("current/owo-updater"))?;
+        let resolved_updater =
+            Updater::resolve_refresh_target(&releases.join("current/owo-updater"))?;
         assert_eq!(
             resolved_updater,
             rel.join("libexec/owo-updater").canonicalize()?
@@ -909,6 +1008,133 @@ mod tests {
         assert!(commits.get("speak").is_none());
 
         fs::remove_dir_all(&home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn updater_idles_at_zero_hz_and_wakes_within_50ms_on_shutdown() -> Result<()> {
+        use owo_ctl::{
+            read_frame, write_frame, CallerOrigin, CtlClient, DaemonHost, Envelope, HelloParams,
+            SyncCursor, VerifiedPeer, WakePipe, MAX_FRAME_BYTES, PROTOCOL_NAME,
+            PROTOCOL_VERSION_STR,
+        };
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let server = thread::spawn(move || -> std::result::Result<(), String> {
+            let Envelope::Req { id: h_id, .. } =
+                read_frame(&mut server_sock, MAX_FRAME_BYTES).map_err(|e| e.to_string())?
+            else {
+                return Err("expected hello".into());
+            };
+            let hello_res: Map<String, Value> = serde_json::from_value(json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": PROTOCOL_VERSION_STR,
+                "server_protocol_version": PROTOCOL_VERSION_STR,
+                "server_min_protocol_version": PROTOCOL_VERSION_STR,
+                "daemon_version": "2.0.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 0,
+                "idle_timeout_ms": 45000,
+                "capabilities": [],
+                "snapshot": { "config_rev": 1 },
+                "features": [],
+                "hub_epoch": 1
+            }))
+            .map_err(|e| e.to_string())?;
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: h_id,
+                    result: hello_res,
+                },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+            // Respond to initial `config.get` + `state.publish`.
+            for _ in 0..2 {
+                let Envelope::Req { id, method, .. } =
+                    read_frame(&mut server_sock, MAX_FRAME_BYTES).map_err(|e| e.to_string())?
+                else {
+                    return Err("expected startup req".into());
+                };
+                let res = if method == "config.get" {
+                    json!({"value": false, "config_rev": 1})
+                } else {
+                    json!({"published": true})
+                };
+                let res_map: Map<String, Value> =
+                    serde_json::from_value(res).map_err(|e| e.to_string())?;
+                write_frame(
+                    &mut server_sock,
+                    &Envelope::ResOk {
+                        id,
+                        result: res_map,
+                    },
+                    MAX_FRAME_BYTES,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            thread::sleep(Duration::from_millis(600));
+            Ok(())
+        });
+
+        let peer = VerifiedPeer {
+            euid: 501,
+            egid: 20,
+            pid: 100,
+            pidversion: 1,
+            audit_token: [501, 501, 20, 501, 20, 100, 1, 1],
+            origin: CallerOrigin::LocalCli,
+            code_signing: None,
+        };
+        let hello = HelloParams::product("updater", "2.0.0", &["commands"], &[]);
+        let host = DaemonHost::from_client(
+            CtlClient::from_stream(client_sock, peer),
+            &hello,
+            SyncCursor::new(),
+        )?
+        .with_unix_fd();
+        let mut hub = Hub::from_host(host);
+        let mut updater = Updater::new(PathBuf::from("/bin/true"));
+        let wake_pipe = WakePipe::new()?;
+        let waker = wake_pipe.waker();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_trigger = Arc::clone(&shutdown);
+        let trigger_at = Arc::new(Mutex::new(None::<Instant>));
+        let trigger_writer = Arc::clone(&trigger_at);
+
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(450));
+            if let Ok(mut slot) = trigger_writer.lock() {
+                *slot = Some(Instant::now());
+            }
+            shutdown_trigger.store(true, Ordering::SeqCst);
+            let _ = waker.wake();
+        });
+
+        let exit = updater.serve_session(&mut hub, &shutdown, Some(wake_pipe.read_fd()))?;
+        let wake_latency = trigger_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| t.elapsed())
+            .ok_or("missing trigger time")?;
+
+        assert!(matches!(exit, SessionExit::Shutdown));
+        assert_eq!(
+            updater.last_session_wakeups(),
+            1,
+            "idle updater must record 0 timer wakeups and exactly 1 wakeup on shutdown"
+        );
+        assert!(
+            wake_latency < Duration::from_millis(50),
+            "updater shutdown wake latency {wake_latency:?} exceeded 50 ms"
+        );
+
+        stopper.join().map_err(|_| "stopper panicked")?;
+        server.join().map_err(|_| "server panicked")??;
         Ok(())
     }
 }

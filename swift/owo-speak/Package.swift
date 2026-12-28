@@ -14,14 +14,14 @@ let package = Package(
         .executable(name: "owo-core-xpc", targets: ["OwoSpeakXPCService"]),
     ],
     dependencies: [
-        .package(path: "../owo-macros"),
+        .package(path: "../owo-sdk"),
     ],
     targets: [
         .target(
             name: "OwoSpeakCore",
             dependencies: [
-                .product(name: "OwoCtlSwift", package: "owo-macros"),
-                .product(name: "OwoKit", package: "owo-macros"),
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
             ],
             path: "Sources/OwoSpeakCore"
         ),
@@ -40,8 +40,8 @@ let package = Package(
             dependencies: [
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
-                .product(name: "OwoCtlSwift", package: "owo-macros"),
-                .product(name: "OwoKit", package: "owo-macros"),
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
             ],
             path: "Sources/SpeakSkin"
         ),
@@ -51,8 +51,8 @@ let package = Package(
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
                 "SpeakSkin",
-                .product(name: "OwoCtlSwift", package: "owo-macros"),
-                .product(name: "OwoKit", package: "owo-macros"),
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
             ],
             path: "Sources/OwoSpeakApp"
         ),
@@ -61,8 +61,8 @@ let package = Package(
             dependencies: [
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
-                .product(name: "OwoCtlSwift", package: "owo-macros"),
-                .product(name: "OwoKit", package: "owo-macros"),
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
             ],
             path: "Tests/OwoSpeakCoreTests"
         ),
@@ -72,8 +72,8 @@ let package = Package(
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
                 "SpeakSkin",
-                .product(name: "OwoCtlSwift", package: "owo-macros"),
-                .product(name: "OwoKit", package: "owo-macros"),
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
             ],
             path: "Tests/SpeakSkinTests"
         ),

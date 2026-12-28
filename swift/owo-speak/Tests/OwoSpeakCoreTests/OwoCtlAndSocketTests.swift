@@ -1448,21 +1448,17 @@ final class OwoCtlAndSocketTests: XCTestCase {
         defer { server.close() }
 
         let serverReady = DispatchSemaphore(value: 0)
-        let serverDone = expectation(description: "server accepted inbound and poisoned outbound")
+        let serverDone = expectation(description: "server accepted one full-duplex session and poisoned it")
         let serverErr = LockedErrorBox()
 
         DispatchQueue.global().async {
             do {
-                let inboundServer = try server.acceptVerified(timeoutMs: 5_000)
-                defer { inboundServer.close() }
-                let outboundServer = try server.acceptVerified(timeoutMs: 5_000)
-                defer { outboundServer.close() }
+                let sessionServer = try server.acceptVerified(timeoutMs: 5_000)
+                defer { sessionServer.close() }
                 serverReady.signal()
 
-                // Read outbound request id=1 and reply with an unknown mismatched id=99 to poison outbound.
-                _ = try Self.readEnvelope(from: outboundServer)
-                try Self.writeEnvelope(.resOk(id: 99, result: [:]), to: outboundServer)
-                // Keep inbound open on the server side so only outbound's onPoisoned -> inbound.close() wakes it.
+                _ = try Self.readEnvelope(from: sessionServer)
+                try Self.writeEnvelope(.resOk(id: 99, result: [:]), to: sessionServer)
                 Thread.sleep(forTimeInterval: 0.25)
             } catch {
                 serverErr.set(error)
@@ -1471,39 +1467,32 @@ final class OwoCtlAndSocketTests: XCTestCase {
             serverDone.fulfill()
         }
 
-        let inbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath, timeoutMs: 2_000)
-        defer { inbound.close() }
-        let outbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath, timeoutMs: 2_000)
-        defer { outbound.close() }
+        let session = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath, timeoutMs: 2_000)
+        defer { session.close() }
         XCTAssertEqual(serverReady.wait(timeout: .now() + 5.0), .success)
 
-        // Exact recovery link wired in SpeakDaemonBootstrap.connectSessions.
-        outbound.setOnPoisoned { [weak inbound] in
-            inbound?.close()
-        }
-
-        let inboundUnblocked = expectation(description: "inbound waitForNextFrameOrWake(-1) unblocked when outbound poisoned")
-        let inboundErr = LockedErrorBox()
+        let waitUnblocked = expectation(description: "waitForNextFrameOrWake(-1) unblocked when the unified session poisoned")
+        let waitErr = LockedErrorBox()
         DispatchQueue.global().async {
             do {
-                _ = try inbound.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: nil)
+                _ = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: nil)
             } catch {
-                inboundErr.set(error)
+                waitErr.set(error)
             }
-            inboundUnblocked.fulfill()
+            waitUnblocked.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.04)
 
-        XCTAssertThrowsError(try outbound.sendRequest(method: "config.get", params: [:])) { err in
+        XCTAssertThrowsError(try session.sendRequest(method: "config.get", params: [:])) { err in
             guard case OwoCtlError.invalidFrame(let msg) = err else {
                 return XCTFail("expected invalidFrame on unknown mismatch, got \(err)")
             }
             XCTAssertTrue(msg.contains("99"))
         }
-        XCTAssertTrue(outbound.isPoisoned)
+        XCTAssertTrue(session.isPoisoned)
 
-        wait(for: [inboundUnblocked], timeout: 2.0)
-        XCTAssertNotNil(inboundErr.get(), "poisoning outbound must close inbound and wake serve loop for reconnect")
+        wait(for: [waitUnblocked], timeout: 2.0)
+        XCTAssertNotNil(waitErr.get(), "poisoning the unified session must wake the serve loop for reconnect")
         wait(for: [serverDone], timeout: 5.0)
         if let err = serverErr.get() {
             XCTFail("server error: \(err)")

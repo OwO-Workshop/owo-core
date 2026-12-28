@@ -9,14 +9,6 @@ let package = Package(
     ],
     products: [
         .library(
-            name: "OwoCtlSwift",
-            targets: ["OwoCtlSwift"]
-        ),
-        .library(
-            name: "OwoKit",
-            targets: ["OwoKit"]
-        ),
-        .library(
             name: "OwoMacros",
             targets: ["OwoMacros"]
         ),
@@ -29,47 +21,45 @@ let package = Package(
             targets: ["owo-macrosd"]
         ),
     ],
-    dependencies: [],
+    dependencies: [
+        .package(path: "../owo-sdk"),
+    ],
     targets: [
         .target(
-            name: "OwoCtlSwift",
-            dependencies: [],
-            path: "Sources/OwoCtlSwift"
-        ),
-        .target(
-            name: "OwoKit",
-            dependencies: ["OwoCtlSwift"],
-            path: "Sources/OwoKit"
-        ),
-        .target(
             name: "OwoMacros",
-            dependencies: ["OwoCtlSwift", "OwoKit"],
+            dependencies: [
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
+            ],
             path: "Sources/OwoMacros/Core"
         ),
         .target(
             name: "OwoMacrosUI",
-            dependencies: ["OwoMacros", "OwoCtlSwift", "OwoKit"],
+            dependencies: [
+                "OwoMacros",
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
+            ],
             path: "Sources/OwoMacros/UI"
         ),
         .executableTarget(
             name: "owo-macrosd",
-            dependencies: ["OwoCtlSwift", "OwoKit", "OwoMacros", "OwoMacrosUI"],
+            dependencies: [
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
+                "OwoMacros",
+                "OwoMacrosUI",
+            ],
             path: "Sources/OwoMacros/Daemon"
         ),
         .testTarget(
-            name: "OwoCtlSwiftTests",
-            dependencies: ["OwoCtlSwift"],
-            path: "Tests/OwoCtlSwiftTests",
-            resources: [.copy("Fixtures")]
-        ),
-        .testTarget(
-            name: "OwoKitTests",
-            dependencies: ["OwoKit", "OwoCtlSwift"],
-            path: "Tests/OwoKitTests"
-        ),
-        .testTarget(
             name: "OwoMacrosTests",
-            dependencies: ["OwoMacros", "OwoMacrosUI", "OwoCtlSwift", "OwoKit"],
+            dependencies: [
+                "OwoMacros",
+                "OwoMacrosUI",
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
+            ],
             path: "Tests/OwoMacrosTests"
         ),
     ]

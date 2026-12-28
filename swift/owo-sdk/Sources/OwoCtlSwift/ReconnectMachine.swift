@@ -32,6 +32,29 @@ public enum ReconnectState: Sendable, Equatable {
     case securityHalted
 }
 
+/// Default `hub.draining` reconnect delay when notification params omit `reconnect_after_ms`.
+public let defaultDrainReconnectMs: UInt64 = 100
+
+/// Minimum clamped `hub.draining` reconnect wait in milliseconds.
+public let minDrainReconnectMs: UInt64 = 10
+
+/// Maximum clamped `hub.draining` reconnect wait in milliseconds.
+public let maxDrainReconnectMs: UInt64 = 10_000
+
+/// Extracts and clamps `reconnect_after_ms` from `hub.draining` notification params.
+public func parseHubDrainingReconnectMs(_ params: [String: JSONValue]) -> UInt64 {
+    let raw = params["reconnect_after_ms"]?.uintValue ?? defaultDrainReconnectMs
+    return min(max(raw, minDrainReconnectMs), maxDrainReconnectMs)
+}
+
+/// Returns `true` when `error` is a duplicate live registration (`CONFLICT`) that must exit cleanly.
+public func isConflictError(_ error: OwoCtlError) -> Bool {
+    if case .remoteError(let obj) = error {
+        return obj.code == .conflict
+    }
+    return false
+}
+
 /// Returns `true` when `error` represents a host-security violation that MUST transition
 /// `ReconnectMachine` into terminal `.securityHalted` with zero retry.
 public func isSecurityError(_ error: OwoCtlError) -> Bool {
@@ -127,14 +150,34 @@ public struct ReconnectMachine: Sendable, Equatable {
     }
 
     /// Classifies `error`: enters terminal `.securityHalted` and returns `nil` on security errors,
-    /// or records a retryable failure and returns the next jittered backoff delay in milliseconds.
+    /// returns `nil` without retry on `CONFLICT`, or records a retryable failure and returns the
+    /// next jittered backoff delay in milliseconds.
     public mutating func onError(_ error: OwoCtlError) -> UInt64? {
         guard !isSecurityHalted else { return nil }
         if isSecurityError(error) {
             onSecurityHalt()
             return nil
         }
+        if isConflictError(error) {
+            onConflictCleanExit()
+            return nil
+        }
         return onFailure()
+    }
+
+    /// Duplicate live registration (`CONFLICT`): leave reconnect idle with zero retry and no backoff escalation.
+    public mutating func onConflictCleanExit() {
+        guard !isSecurityHalted else { return }
+        state = .disconnected
+    }
+
+    /// `hub.draining` reconnect wait: `reconnect_after_ms` plus `50..=300 ms` jitter, without escalating `attempt`.
+    public mutating func onHubDraining(reconnectAfterMs: UInt64) -> UInt64 {
+        guard !isSecurityHalted else { return 0 }
+        let base = min(max(reconnectAfterMs, minDrainReconnectMs), maxDrainReconnectMs)
+        let jitter = nextWakeJitterMs() ?? 0
+        state = .disconnected
+        return saturatingAdd(base, jitter)
     }
 
     /// Records a connection/handshake failure or disconnect and returns the next jittered delay

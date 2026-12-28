@@ -1,42 +1,17 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use owo_ctl::{
-    resolve_socket_path, wake_raw_fd, BackoffConfig, ProductDaemonRunner, SessionExit, UptimeClock,
-    WakePipe,
+    resolve_socket_path, BackoffConfig, ProductDaemonRunner, SessionExit, SignalWake, UptimeClock,
 };
 use owo_hw_broker::{
     run_headless_self_capture, run_owod_service_loop_with_wake, run_sim_attach_client_loop,
     run_sim_window, HwBroker, HwBrokerConfig, HwError, SimWindowBridge, DEFAULT_PSRAM_BUDGET_BYTES,
     USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
-
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static STOP_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
-static PROCESS_WAKE_PIPE: OnceLock<WakePipe> = OnceLock::new();
-
-extern "C" fn handle_termination_signal(_sig: libc::c_int) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-    wake_raw_fd(STOP_WAKE_FD.load(Ordering::Acquire));
-}
-
-fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` touches only lock-free atomics (`STOP_REQUESTED`,
-    // `STOP_WAKE_FD`) and `errno`-preserving `wake_raw_fd` on the process-lifetime `WakePipe`.
-    unsafe {
-        let _ = libc::signal(
-            libc::SIGTERM,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-        let _ = libc::signal(
-            libc::SIGINT,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-    }
-}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliOpts {
@@ -167,8 +142,14 @@ fn main() -> ExitCode {
         },
     };
 
-    STOP_REQUESTED.store(false, Ordering::SeqCst);
-    install_signal_handlers();
+    let signal_wake = match SignalWake::install() {
+        Ok(sw) => sw,
+        Err(err) => {
+            eprintln!("owo-hw-broker signal wake initialization error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stop_flag = signal_wake.stop_flag();
 
     if opts.sim_window {
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -189,7 +170,7 @@ fn main() -> ExitCode {
                     &worker_shutdown,
                     || Ok(()),
                     |()| {
-                        if worker_bridge.is_shutdown() || STOP_REQUESTED.load(Ordering::Acquire) {
+                        if worker_bridge.is_shutdown() || stop_flag.load(Ordering::Acquire) {
                             return SessionExit::Shutdown;
                         }
                         match run_sim_attach_client_loop(
@@ -200,7 +181,7 @@ fn main() -> ExitCode {
                             Ok(()) => {
                                 if worker_bridge.is_shutdown()
                                     || worker_shutdown.load(Ordering::Acquire)
-                                    || STOP_REQUESTED.load(Ordering::Acquire)
+                                    || stop_flag.load(Ordering::Acquire)
                                 {
                                     SessionExit::Shutdown
                                 } else {
@@ -259,32 +240,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let wake_pipe = match PROCESS_WAKE_PIPE.get() {
-        Some(pipe) => pipe,
-        None => {
-            let created = match WakePipe::new() {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!("owo-hw-broker wake pipe initialization error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let _ = PROCESS_WAKE_PIPE.set(created);
-            match PROCESS_WAKE_PIPE.get() {
-                Some(p) => p,
-                None => return ExitCode::FAILURE,
-            }
-        }
-    };
-    let _ = wake_pipe.drain();
-    STOP_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::Release);
-
     let broker_arc = Arc::new(Mutex::new(broker));
     match run_owod_service_loop_with_wake(
         &socket_path,
         broker_arc,
-        &STOP_REQUESTED,
-        Some(wake_pipe.read_fd()),
+        signal_wake.stop_flag(),
+        Some(signal_wake.read_fd()),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

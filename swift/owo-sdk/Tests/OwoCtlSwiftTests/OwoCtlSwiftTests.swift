@@ -652,11 +652,14 @@ final class OwoCtlSwiftTests: XCTestCase {
     // MARK: - Component Manifest (`owo-component.json`) Validation
 
     func testRepositoryOwoComponentJsonIsValidAndRejectsViolations() throws {
-        let packageRoot = URL(fileURLWithPath: #filePath)
+        let sdkRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let manifestURL = packageRoot.appendingPathComponent("owo-component.json")
+        let manifestURL = sdkRoot
+            .deletingLastPathComponent()
+            .appendingPathComponent("owo-macros")
+            .appendingPathComponent("owo-component.json")
         let data = try Data(contentsOf: manifestURL)
         let manifest = try ComponentManifest.loadAndValidate(data: data)
         XCTAssertEqual(manifest.schemaVersion, 2)

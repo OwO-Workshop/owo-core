@@ -1,26 +1,9 @@
+use owo_ctl::SignalWake;
 use owo_updater::{Result, Updater};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{env, path::{Path, PathBuf}};
-
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_termination_signal(_sig: libc::c_int) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
-    unsafe {
-        let _ = libc::signal(
-            libc::SIGTERM,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-        let _ = libc::signal(
-            libc::SIGINT,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-    }
-}
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 fn resolve_worker_path(executable: &Path) -> PathBuf {
     let sibling = executable.with_file_name("cutting-edge-worker.sh");
@@ -52,8 +35,7 @@ fn resolve_owo_home_from_env() -> Option<PathBuf> {
 }
 
 fn main() -> Result<()> {
-    STOP_REQUESTED.store(false, Ordering::SeqCst);
-    install_signal_handlers();
+    let signal_wake = SignalWake::install()?;
 
     let executable = env::current_exe()?.canonicalize()?;
     let worker = resolve_worker_path(&executable);
@@ -73,5 +55,9 @@ fn main() -> Result<()> {
         );
         return Ok(());
     };
-    updater.serve_reconnecting(&socket, &STOP_REQUESTED)
+    updater.serve_reconnecting_with_wake(
+        &socket,
+        signal_wake.stop_flag(),
+        Some(signal_wake.read_fd()),
+    )
 }

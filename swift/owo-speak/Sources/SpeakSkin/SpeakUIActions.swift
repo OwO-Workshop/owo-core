@@ -2,8 +2,8 @@ import Foundation
 import OwoCtlSwift
 import OwoSpeakCore
 
-/// UI requests use a client connection independent of the registration and hardware
-/// channels. A hardware call inside an owner action must never wait on its own caller.
+/// UI requests use one persistent `role=client` connection through `owod`.
+/// A hardware call inside an owner action must never wait on its own caller.
 public struct SpeakUIActions: Sendable {
     private let dispatcher: SpeakServiceDispatcher
     private let send: @Sendable (ServiceCallParams) throws -> [String: JSONValue]
@@ -17,19 +17,8 @@ public struct SpeakUIActions: Sendable {
     }
 
     public init(stack: SpeakDaemonStack) {
-        let socketPath = stack.resolvedSocketPath
         self.init(dispatcher: stack.dispatcher) { request in
-            let session = try OwoSpeakCtlSession<UnixSocketStream>.connect(
-                path: socketPath, timeoutMs: request.timeoutMs ?? 5_000
-            )
-            defer { session.close() }
-            let identity = ClientIdentity(
-                serviceId: nil, version: OwoCtlConstants.runtimeVersion,
-                pid: UInt32(ProcessInfo.processInfo.processIdentifier),
-                instanceId: "speak-ui-\(UUID().uuidString.prefix(8).lowercased())"
-            )
-            _ = try session.handshake(HelloParams(role: .client, client: identity))
-            return try session.callService(request)
+            try stack.callAsUIClient(request)
         }
     }
 

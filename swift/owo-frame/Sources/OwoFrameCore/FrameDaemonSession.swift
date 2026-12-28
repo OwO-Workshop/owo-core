@@ -3,9 +3,6 @@ import Foundation
 import OwoCtlSwift
 import OwoKit
 
-@_silgen_name("flock")
-private func framePosixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
 // MARK: - CLI Option Parsing
 
 public enum FrameCLIParseError: Error, Sendable, Equatable, CustomStringConvertible {
@@ -108,258 +105,6 @@ public enum FrameCLIOptions: Sendable, Equatable {
             expanded = home + expanded.dropFirst(1)
         }
         return expanded
-    }
-}
-
-// MARK: - Single-Instance 0600 Flock Guard
-
-public enum FrameInstanceLockError: Error, Sendable, Equatable, CustomStringConvertible {
-    case alreadyRunning(pid: Int32?, lockPath: String)
-    case ioError(context: String, code: Int32, path: String)
-
-    public var description: String {
-        switch self {
-        case .alreadyRunning(let pid, let path):
-            if let pid {
-                return "Another OwO Frame instance (pid \(pid)) already holds \(path)."
-            }
-            return "Another OwO Frame instance already holds \(path)."
-        case .ioError(let context, let code, let path):
-            return "Instance lock failed in \(context) at '\(path)': errno=\(code) (\(String(cString: Darwin.strerror(code))))"
-        }
-    }
-}
-
-/// Exclusive non-blocking POSIX `flock(2)` guard at `~/.owo/products/frame/frame.lock` (`0700` dir / `0600` file).
-public final class FrameInstanceLock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var fd: Int32
-    public let lockURL: URL
-
-    public static func defaultProductDir(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> URL {
-        let owoHome: URL
-        if let raw = environment["OWO_HOME"], !raw.isEmpty {
-            owoHome = URL(fileURLWithPath: raw, isDirectory: true)
-        } else if let home = environment["HOME"], !home.isEmpty {
-            owoHome = URL(fileURLWithPath: home, isDirectory: true)
-                .appendingPathComponent(".owo", isDirectory: true)
-        } else {
-            owoHome = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".owo", isDirectory: true)
-        }
-        return owoHome
-            .appendingPathComponent("products", isDirectory: true)
-            .appendingPathComponent("frame", isDirectory: true)
-    }
-
-    public static func defaultLockURL(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> URL {
-        defaultProductDir(environment: environment)
-            .appendingPathComponent("frame.lock", isDirectory: false)
-    }
-
-    public static func acquire(
-        at lockURL: URL = defaultLockURL(),
-        pid: Int32 = ProcessInfo.processInfo.processIdentifier
-    ) throws -> FrameInstanceLock {
-        let parentDir = lockURL.deletingLastPathComponent().path
-        try ensureSocketDir(parentDir)
-
-        let opened = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-        guard opened >= 0 else {
-            let code = errno
-            if code == ELOOP {
-                throw OwoCtlError.symlinkRefused(lockURL.path)
-            }
-            throw FrameInstanceLockError.ioError(context: "open", code: code, path: lockURL.path)
-        }
-
-        var st = Darwin.stat()
-        guard Darwin.fstat(opened, &st) == 0 else {
-            let code = errno
-            _ = Darwin.close(opened)
-            throw FrameInstanceLockError.ioError(context: "fstat", code: code, path: lockURL.path)
-        }
-        guard (st.st_mode & S_IFMT) == S_IFREG else {
-            _ = Darwin.close(opened)
-            throw FrameInstanceLockError.ioError(context: "fstat(non-regular)", code: EINVAL, path: lockURL.path)
-        }
-        let expectedUid = Darwin.geteuid()
-        guard st.st_uid == expectedUid else {
-            _ = Darwin.close(opened)
-            throw OwoCtlError.insecurePermissions(
-                path: lockURL.path,
-                mode: UInt32(st.st_mode & 0o777),
-                uid: st.st_uid,
-                expectedUid: expectedUid,
-                reason: "lock file owner uid \(st.st_uid) does not match current uid \(expectedUid)"
-            )
-        }
-        guard Darwin.fchmod(opened, mode_t(0o600)) == 0 else {
-            let code = errno
-            _ = Darwin.close(opened)
-            throw FrameInstanceLockError.ioError(context: "fchmod", code: code, path: lockURL.path)
-        }
-        if framePosixFlock(opened, LOCK_EX | LOCK_NB) != 0 {
-            let code = errno
-            let existingPid = Self.readPid(fd: opened)
-            _ = Darwin.close(opened)
-            if code == EWOULDBLOCK || code == EAGAIN {
-                throw FrameInstanceLockError.alreadyRunning(pid: existingPid, lockPath: lockURL.path)
-            }
-            throw FrameInstanceLockError.ioError(context: "flock", code: code, path: lockURL.path)
-        }
-
-        _ = Darwin.ftruncate(opened, 0)
-        _ = Darwin.lseek(opened, 0, SEEK_SET)
-        let pidBytes = Array("\(pid)\n".utf8)
-        _ = pidBytes.withUnsafeBytes { raw in
-            Darwin.write(opened, raw.baseAddress, raw.count)
-        }
-        return FrameInstanceLock(fd: opened, lockURL: lockURL)
-    }
-
-    private static func readPid(fd: Int32) -> Int32? {
-        _ = Darwin.lseek(fd, 0, SEEK_SET)
-        var buf = [UInt8](repeating: 0, count: 64)
-        let n = Darwin.read(fd, &buf, buf.count)
-        guard n > 0 else { return nil }
-        let text = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let text, let parsed = Int32(text), parsed > 0 else { return nil }
-        return parsed
-    }
-
-    private init(fd: Int32, lockURL: URL) {
-        self.fd = fd
-        self.lockURL = lockURL
-    }
-
-    public func release() {
-        let fdToClose: Int32 = lock.withLock {
-            let current = fd
-            fd = -1
-            return current
-        }
-        if fdToClose >= 0 {
-            _ = framePosixFlock(fdToClose, LOCK_UN)
-            _ = Darwin.close(fdToClose)
-        }
-    }
-
-    deinit {
-        release()
-    }
-}
-
-// MARK: - kqueue Socket Directory Watcher
-
-/// Watches the parent directory of `owod.sock` (or nearest existing ancestor) using `O_EVTONLY`
-/// `DispatchSourceFileSystemObject` so `ReconnectMachine.onDirEvent()` wakes immediately when `owod` starts.
-public final class SocketDirectoryWatcher: @unchecked Sendable {
-    private let lock = NSLock()
-    private let queue = DispatchQueue(label: "dev.owo.frame.socket-dir-watcher")
-    private let targetDirPath: String
-    private let onDirEvent: @Sendable () -> Void
-    private var watchedPath: String?
-    private var source: DispatchSourceFileSystemObject?
-    private var stopped = false
-
-    public init(socketPath: String, onDirEvent: @escaping @Sendable () -> Void) {
-        self.targetDirPath = URL(fileURLWithPath: socketPath)
-            .deletingLastPathComponent()
-            .standardizedFileURL
-            .path
-        self.onDirEvent = onDirEvent
-    }
-
-    deinit {
-        stop()
-    }
-
-    public func start() {
-        lock.withLock {
-            guard !stopped else { return }
-            installWatchLocked(forceReopen: false)
-        }
-    }
-
-    public func stop() {
-        let src: DispatchSourceFileSystemObject? = lock.withLock {
-            stopped = true
-            let current = source
-            source = nil
-            watchedPath = nil
-            return current
-        }
-        src?.cancel()
-    }
-
-    private func openWatchableDirectory() -> (path: String, fd: Int32)? {
-        var current = URL(fileURLWithPath: targetDirPath, isDirectory: true).standardizedFileURL
-        for _ in 0..<16 {
-            let fd = Darwin.open(current.path, O_EVTONLY | O_CLOEXEC)
-            if fd >= 0 {
-                var st = stat()
-                if Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
-                    return (current.path, fd)
-                }
-                _ = Darwin.close(fd)
-            }
-            let parent = current.deletingLastPathComponent()
-            if parent.path == current.path {
-                break
-            }
-            current = parent
-        }
-        return nil
-    }
-
-    private func installWatchLocked(forceReopen: Bool) {
-        guard !stopped else { return }
-        if !forceReopen, watchedPath == targetDirPath, source != nil {
-            return
-        }
-        guard let opened = openWatchableDirectory() else { return }
-        if !forceReopen, watchedPath == opened.path, source != nil {
-            _ = Darwin.close(opened.fd)
-            return
-        }
-
-        let oldSource = source
-        let fd = opened.fd
-        let path = opened.path
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .link, .delete],
-            queue: queue
-        )
-        src.setEventHandler { [weak self] in
-            guard let self else { return }
-            let eventData = src.data
-            self.onDirEvent()
-            self.lock.withLock {
-                guard !self.stopped, self.source === src else { return }
-                let mustReopen = eventData.contains(.rename) || eventData.contains(.delete)
-                let needsUpgrade = self.watchedPath != self.targetDirPath
-                if mustReopen || needsUpgrade {
-                    self.installWatchLocked(forceReopen: mustReopen)
-                }
-            }
-        }
-        src.setCancelHandler {
-            _ = Darwin.close(fd)
-        }
-        self.source = src
-        self.watchedPath = path
-        src.resume()
-        oldSource?.cancel()
-
-        if path != targetDirPath, Darwin.access(targetDirPath, F_OK) == 0 {
-            installWatchLocked(forceReopen: false)
-        }
     }
 }
 
@@ -501,6 +246,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
     private var _dirEventPending = false
     private var _pendingLogs: [LogEmitParams] = []
     private var _authServiceOnline = false
+    private var _wakePipe: WakePipe?
 
     public init(
         socketPath: String,
@@ -531,22 +277,32 @@ public final class FrameDaemonSession: @unchecked Sendable {
     }
 
     public func requestStop() {
-        lock.withLock { _stopRequested = true }
+        let wake = lock.withLock { () -> WakePipe? in
+            _stopRequested = true
+            return _wakePipe
+        }
+        wake?.signal()
     }
 
     public func markStateDirty() {
-        lock.withLock { _stateDirty = true }
+        let wake = lock.withLock { () -> WakePipe? in
+            _stateDirty = true
+            return _wakePipe
+        }
+        wake?.signal()
     }
 
     /// Enqueues a structured `log.emit` frame for non-blocking emission on the daemon serve thread.
     /// Drops the oldest queued record if the ring exceeds `maxPendingLogs` so faults never grow memory unboundedly.
     public func enqueueLog(_ entry: LogEmitParams) {
-        lock.withLock {
+        let wake = lock.withLock { () -> WakePipe? in
             if _pendingLogs.count >= Self.maxPendingLogs {
                 _pendingLogs.removeFirst()
             }
             _pendingLogs.append(entry)
+            return _wakePipe
         }
+        wake?.signal()
     }
 
     private func drainPendingLogs() -> [LogEmitParams] {
@@ -571,7 +327,27 @@ public final class FrameDaemonSession: @unchecked Sendable {
     }
 
     private func markDirEvent() {
-        lock.withLock { _dirEventPending = true }
+        let wake = lock.withLock { () -> WakePipe? in
+            _dirEventPending = true
+            return _wakePipe
+        }
+        wake?.signal()
+    }
+
+    private func waitForWake(timeoutMs: Int32, wakePipe: WakePipe) {
+        let fd = wakePipe.readFileDescriptor
+        guard fd >= 0 else { return }
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            let rc = Darwin.poll(&pfd, 1, timeoutMs)
+            if rc > 0 {
+                wakePipe.drain()
+                return
+            }
+            if rc == 0 { return }
+            if errno == EINTR { continue }
+            return
+        }
     }
 
     private func consumeDirEvent() -> Bool {
@@ -583,12 +359,14 @@ public final class FrameDaemonSession: @unchecked Sendable {
     }
 
     /// Runs the product daemon loop until `requestStop()`, `lifecycle.quit`, or fatal host-security halt.
+    /// Connected idle parks at 0 Hz on [`OwoDaemonHost`] plus [`WakePipe`].
     @discardableResult
     public func run(
         pollIntervalMs: Int32 = 25,
         maxConnectedRequests: Int? = nil,
         onConnected: (@Sendable () -> Void)? = nil
     ) -> Int32 {
+        _ = pollIntervalMs
         lock.withLock { _isRunning = true }
         defer {
             lock.withLock { _isRunning = false }
@@ -604,6 +382,19 @@ public final class FrameDaemonSession: @unchecked Sendable {
             self?.onStateChanged?()
         }
 
+        let wakePipe: WakePipe
+        do {
+            wakePipe = try WakePipe()
+        } catch {
+            logError("wake_pipe_failed", error)
+            return 1
+        }
+        lock.withLock { _wakePipe = wakePipe }
+        defer {
+            lock.withLock { _wakePipe = nil }
+            wakePipe.close()
+        }
+
         let dirWatcher = SocketDirectoryWatcher(socketPath: socketPath) { [weak self] in
             self?.markDirEvent()
         }
@@ -613,18 +404,18 @@ public final class FrameDaemonSession: @unchecked Sendable {
         var reconnectMachine = ReconnectMachine(
             seed: UInt64(Darwin.getpid()) ^ 0x4F46_524D
         )
-        var activeClient: OwoCtlClient<UnixSocketStream>?
+        var activeHost: OwoDaemonHost?
         var nextReconnectAtMs: UInt64 = 0
         var handledRequests = 0
 
         defer {
-            activeClient?.close()
+            activeHost?.close()
             onConnectionChanged?(false)
         }
 
-        func disconnect(closing client: OwoCtlClient<UnixSocketStream>, error: OwoCtlError? = nil) {
-            client.close()
-            activeClient = nil
+        func disconnect(closing host: OwoDaemonHost, error: OwoCtlError? = nil) {
+            host.close()
+            activeHost = nil
             onConnectionChanged?(false)
             if let error {
                 if let delayMs = reconnectMachine.onError(error) {
@@ -638,13 +429,20 @@ public final class FrameDaemonSession: @unchecked Sendable {
             }
         }
 
+        func publishDirty(_ host: OwoDaemonHost) throws {
+            for entry in try controller.allStatePublishes() {
+                _ = try host.publishState(entry)
+            }
+            reportAuthPermIfNeeded(host)
+        }
+
         while !isStopRequested() {
             if let maxConnectedRequests, handledRequests >= maxConnectedRequests {
                 break
             }
 
             // Reconnect if not currently connected.
-            if activeClient == nil {
+            if activeHost == nil {
                 if consumeDirEvent(), !reconnectMachine.isSecurityHalted {
                     reconnectMachine.onDirEvent()
                     if let jitterMs = reconnectMachine.nextWakeJitterMs() {
@@ -653,15 +451,15 @@ public final class FrameDaemonSession: @unchecked Sendable {
                 }
                 if reconnectMachine.isSecurityHalted {
                     if !standaloneFallback { return 1 }
-                    usleep(useconds_t(max(10, pollIntervalMs)) * 1_000)
+                    waitForWake(timeoutMs: -1, wakePipe: wakePipe)
                     continue
                 }
                 if controller.clock.nowMs() >= nextReconnectAtMs {
                     reconnectMachine.onConnectStart()
                     do {
-                        let client = try connectAndRegister()
+                        let host = try connectAndRegister()
                         reconnectMachine.onHandshakeComplete()
-                        activeClient = client
+                        activeHost = host
                         _ = consumeStateDirty()
                         onConnectionChanged?(true)
                         onConnected?()
@@ -686,25 +484,29 @@ public final class FrameDaemonSession: @unchecked Sendable {
                         nextReconnectAtMs = controller.clock.nowMs() &+ delayMs
                     }
                 }
-                usleep(useconds_t(max(10, pollIntervalMs)) * 1_000)
+                let nowMs = controller.clock.nowMs()
+                let waitMs: Int32
+                if nextReconnectAtMs > nowMs {
+                    waitMs = Int32(min(nextReconnectAtMs &- nowMs, UInt64(Int32.max)))
+                } else {
+                    waitMs = 0
+                }
+                waitForWake(timeoutMs: waitMs, wakePipe: wakePipe)
                 continue
             }
 
-            guard let client = activeClient else { continue }
+            guard let host = activeHost else { continue }
 
             // Publish dirty StateTable entries strictly on the serve thread.
             if consumeStateDirty() {
                 do {
-                    for entry in try controller.allStatePublishes() {
-                        _ = try client.publishState(entry)
-                    }
-                    reportAuthPermIfNeeded(client)
+                    try publishDirty(host)
                 } catch OwoCtlError.remoteError(let errObj) {
                     logError("state_publish_error", OwoCtlError.remoteError(errObj))
                 } catch {
                     markStateDirty()
                     logError("state_publish_transport_error", error)
-                    disconnect(closing: client, error: error as? OwoCtlError)
+                    disconnect(closing: host, error: error as? OwoCtlError)
                     continue
                 }
             }
@@ -714,47 +516,50 @@ public final class FrameDaemonSession: @unchecked Sendable {
             if !queuedLogs.isEmpty {
                 do {
                     for entry in queuedLogs {
-                        try client.emitLog(entry)
+                        try host.emitLog(entry)
                     }
                 } catch {
                     logError("log_emit_transport_error", error)
-                    disconnect(closing: client, error: error as? OwoCtlError)
+                    disconnect(closing: host, error: error as? OwoCtlError)
                     continue
                 }
             }
 
-            let maybeFrame: WireFrame?
+            let maybeEvent: OwoDaemonHostEvent?
             do {
-                maybeFrame = try client.waitForNextFrame(timeoutMs: pollIntervalMs)
+                maybeEvent = try host.waitForEvent(timeoutMs: -1, wakeFd: wakePipe.readFileDescriptor)
             } catch {
                 logError("transport_closed", error)
-                disconnect(closing: client, error: error as? OwoCtlError)
+                disconnect(closing: host, error: error as? OwoCtlError)
                 continue
             }
 
-            guard let frame = maybeFrame else { continue }
+            guard let event = maybeEvent else { continue }
 
-            switch frame {
-            case .inband:
+            switch event {
+            case .ping:
                 continue
 
-            case .control(.ping(let tsMs)):
-                do {
-                    try client.sendEnvelope(.pong(tsMs: tsMs))
-                } catch {
-                    logError("pong_error", error)
-                    disconnect(closing: client, error: error as? OwoCtlError)
-                }
-
-            case .control(.notify(let method, _, _, _)):
-                if method == "lifecycle.quit" {
+            case .exit(let reason):
+                if reason == "lifecycle.quit" {
                     _ = try? controller.handleCommand(name: "lifecycle.quit", arguments: [:])
                     requestStop()
-                } else if method == "hub.draining" {
-                    disconnect(closing: client, error: nil)
+                } else if reason == "hub.draining" {
+                    host.close()
+                    activeHost = nil
+                    onConnectionChanged?(false)
+                    let waitMs = reconnectMachine.onHubDraining(
+                        reconnectAfterMs: host.lastHubDrainingReconnectMs
+                    )
+                    nextReconnectAtMs = controller.clock.nowMs() &+ waitMs
+                } else {
+                    disconnect(closing: host, error: nil)
                 }
 
-            case .control(.req(let id, let method, let params)):
+            case .notify:
+                continue
+
+            case .request(let id, let method, let params):
                 let outcome = handleIncomingRequest(method: method, params: params)
                 let isQuitRequest = Self.isQuitRequest(method: method, params: params)
                 do {
@@ -762,43 +567,36 @@ public final class FrameDaemonSession: @unchecked Sendable {
                     case .success(let payload):
                         // Publish updated StateTable before replying so CLI/MCP observers see consistent state.
                         if consumeStateDirty() {
-                            for entry in try controller.allStatePublishes() {
-                                _ = try client.publishState(entry)
-                            }
-                            reportAuthPermIfNeeded(client)
+                            try publishDirty(host)
                         }
-                        try client.sendEnvelope(.resOk(id: id, result: payload))
+                        try host.replyOk(id: id, result: payload)
                         if isQuitRequest {
                             requestStop()
                         }
                     case .failure(let err):
                         if consumeStateDirty() {
-                            for entry in try controller.allStatePublishes() {
-                                _ = try client.publishState(entry)
-                            }
-                            reportAuthPermIfNeeded(client)
+                            try publishDirty(host)
                         }
-                        try client.sendEnvelope(.resErr(id: id, error: Self.errorObject(for: err)))
+                        try host.replyErr(id: id, error: Self.errorObject(for: err))
                     }
                     handledRequests += 1
                 } catch {
                     logError("reply_error", error)
-                    disconnect(closing: client, error: error as? OwoCtlError)
+                    disconnect(closing: host, error: error as? OwoCtlError)
                 }
-
-            case .control(.resOk), .control(.resErr), .control(.pong):
-                continue
             }
         }
 
         return 0
     }
 
-    private func connectAndRegister() throws -> OwoCtlClient<UnixSocketStream> {
-        let client = try OwoCtlClient.connect(path: socketPath)
-        do {
-            let pid = UInt32(Darwin.getpid())
-            _ = try client.handshake(HelloParams(
+    private func connectAndRegister() throws -> OwoDaemonHost {
+        let pid = UInt32(Darwin.getpid())
+        let manifest = FrameController.abilityManifest()
+        try manifest.validate()
+        let host = try OwoDaemonHost.connect(
+            path: socketPath,
+            hello: HelloParams(
                 role: .product,
                 client: ClientIdentity(
                     serviceId: FrameController.canonicalServiceId,
@@ -807,33 +605,33 @@ public final class FrameDaemonSession: @unchecked Sendable {
                     instanceId: "frame-\(pid)"
                 ),
                 capabilities: ["commands", "state"]
-            ))
-            let manifest = FrameController.abilityManifest()
-            try manifest.validate()
-            _ = try client.register(RegisterParams(
+            ),
+            register: RegisterParams(
                 serviceId: FrameController.canonicalServiceId,
                 version: FrameController.canonicalVersion,
                 pid: pid,
                 capabilities: ["commands", "state"],
                 abilities: manifest
-            ))
+            )
+        )
+        do {
             for entry in try controller.allStatePublishes() {
-                _ = try client.publishState(entry)
+                _ = try host.publishState(entry)
             }
             controller.permissions.resetAuthPermReportLatch()
-            try refreshAuthServiceOnline(client)
-            reportAuthPermIfNeeded(client)
-            return client
+            try refreshAuthServiceOnline(host)
+            reportAuthPermIfNeeded(host)
+            return host
         } catch {
-            client.close()
+            host.close()
             throw error
         }
     }
 
     /// Discovers whether `auth` is online. Isolated hubs that reject discover stay report-silent.
-    private func refreshAuthServiceOnline(_ client: OwoCtlClient<UnixSocketStream>) throws {
+    private func refreshAuthServiceOnline(_ host: OwoDaemonHost) throws {
         do {
-            let discovered = try client.discoverServices()
+            let discovered = try host.discoverServices()
             let online = discovered.products.contains { $0.online && $0.serviceId == "auth" }
             lock.withLock { _authServiceOnline = online }
         } catch let err as OwoCtlError {
@@ -847,11 +645,11 @@ public final class FrameDaemonSession: @unchecked Sendable {
     }
 
     /// Best-effort `auth.perm_report` after `service.discover` shows `auth` online.
-    private func reportAuthPermIfNeeded(_ client: OwoCtlClient<UnixSocketStream>) {
+    private func reportAuthPermIfNeeded(_ host: OwoDaemonHost) {
         guard lock.withLock({ _authServiceOnline }) else { return }
         guard let prepared = controller.permissions.prepareAuthPermReport() else { return }
         do {
-            _ = try client.callService(ServiceCallParams(
+            _ = try host.callService(ServiceCallParams(
                 serviceId: AuthPermReport.serviceId,
                 action: AuthPermReport.action,
                 arguments: prepared.arguments,

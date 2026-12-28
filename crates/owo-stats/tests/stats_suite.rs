@@ -7,33 +7,33 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    ClientIdentity, Clock, CtlClient, CtlError, CtlServerSession, CtlUnixListener, DrawCmd,
-    Envelope, HelloParams, HelloSnapshot, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerRole, RegisterParams, ServerConfig,
-    ServiceCallParams, StateDeltaParams, StateEntry, StateGetParams, SummaryState, ThemePreset,
-    UptimeClock, encode_frame, read_frame, write_frame,
+    encode_frame, read_frame, write_frame, ClientIdentity, Clock, CtlClient, CtlError,
+    CtlServerSession, CtlUnixListener, DrawCmd, Envelope, HelloParams, HelloSnapshot, PeerRole,
+    RegisterParams, ServerConfig, ServiceCallParams, StateDeltaParams, StateEntry, StateGetParams,
+    SummaryState, ThemePreset, UptimeClock, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use owo_hw_broker::{
-    HwBroker, HwBrokerConfig, MAX_COBS_PACKET_BYTES, PsramAssetCache, Rgb565Framebuffer,
-    encode_draw_batch_cobs, run_owod_service_loop,
+    encode_draw_batch_cobs, run_owod_service_loop, HwBroker, HwBrokerConfig, PsramAssetCache,
+    Rgb565Framebuffer, MAX_COBS_PACKET_BYTES,
 };
 use owo_stats::{
-    CARD_HEIGHT, CARD_WIDTH, CardSink, DisplayGateState, FALLBACK_TIER, FALLBACK_TIER_NAME,
-    HW_SERVICE_ID, HostMetrics, MAX_CADENCE_MS, MIN_CADENCE_MS, MacosMetricsSampler,
-    MetricsSampler, PTYD_SERVICE_ID, Reactor, SERVICE_ID, STATE_KEY_HW_DISPLAY_ACTIVE,
-    STATE_KEY_PTYD_OVERVIEW, STATE_KEY_STATS_CARD, SessionsSummary, SetUsageParams, StatsCardFrame,
-    StatsConfig, StatsDaemon, StatsEngine, StatsError, StatsSnapshot, UsageMetrics, WaitTimeout,
     build_ability_manifest, build_boring_card_draw_cmds, compute_cpu_pct_from_ticks,
-    compute_ram_pct, create_wake_pair, current_memory_footprint, validate_cadence_ms,
+    compute_ram_pct, create_wake_pair, current_memory_footprint, validate_cadence_ms, CardSink,
+    DisplayGateState, HostMetrics, MacosMetricsSampler, MetricsSampler, Reactor, SessionsSummary,
+    SetUsageParams, StatsCardFrame, StatsConfig, StatsDaemon, StatsEngine, StatsError,
+    StatsSnapshot, UsageMetrics, WaitTimeout, CARD_HEIGHT, CARD_WIDTH, FALLBACK_TIER,
+    FALLBACK_TIER_NAME, HW_SERVICE_ID, MAX_CADENCE_MS, MIN_CADENCE_MS, PTYD_SERVICE_ID, SERVICE_ID,
+    STATE_KEY_HW_DISPLAY_ACTIVE, STATE_KEY_PTYD_OVERVIEW, STATE_KEY_STATS_CARD,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -114,10 +114,7 @@ static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_test_dir(prefix: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "owo-st-{prefix}-{}-{seq}",
-        std::process::id(),
-    ));
+    let dir = std::env::temp_dir().join(format!("owo-st-{prefix}-{}-{seq}", std::process::id(),));
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -229,7 +226,10 @@ fn parked_when_display_inactive_guarantees_zero_wakeups_samples_and_cards() -> T
 
     // Starts fail-closed parked.
     assert!(engine.is_parked());
-    assert_eq!(engine.next_wait_timeout(clock.now_ms()), WaitTimeout::Indefinite);
+    assert_eq!(
+        engine.next_wait_timeout(clock.now_ms()),
+        WaitTimeout::Indefinite
+    );
 
     // Explicitly apply `hw.display_active == false`.
     let mut payload = Map::new();
@@ -254,7 +254,10 @@ fn parked_when_display_inactive_guarantees_zero_wakeups_samples_and_cards() -> T
     // Advance 60 full seconds in 250 ms steps: MUST stay parked with 0 wakeups, 0 samples, 0 cards!
     for _ in 0..240 {
         clock.advance_ms(250);
-        assert_eq!(engine.next_wait_timeout(clock.now_ms()), WaitTimeout::Indefinite);
+        assert_eq!(
+            engine.next_wait_timeout(clock.now_ms()),
+            WaitTimeout::Indefinite
+        );
         let pushed = engine.tick_if_due(clock.now_ms(), &mut sampler, &mut sink)?;
         assert!(!pushed);
     }
@@ -308,8 +311,14 @@ fn higher_tier_preemption_hides_tier0_and_parks_with_zero_wakeups() -> TestResul
             active_lease_id: Some(format!("lease_t{tier}_000002")),
             active_owner_id: Some("other".to_owned()),
         });
-        assert!(engine.is_parked(), "tier {tier} must hide tier 0 and park owo-stats");
-        assert_eq!(engine.next_wait_timeout(clock.now_ms()), WaitTimeout::Indefinite);
+        assert!(
+            engine.is_parked(),
+            "tier {tier} must hide tier 0 and park owo-stats"
+        );
+        assert_eq!(
+            engine.next_wait_timeout(clock.now_ms()),
+            WaitTimeout::Indefinite
+        );
 
         clock.advance_ms(2_000);
         assert!(!engine.tick_if_due(clock.now_ms(), &mut sampler, &mut sink)?);
@@ -375,11 +384,17 @@ fn cadence_enforces_strict_1_to_2_hz_bounds_and_paces_ticks() -> TestResult {
 
     // t = 5_000 (initial immediate render)
     assert!(engine.tick_if_due(clock.now_ms(), &mut sampler, &mut sink)?);
-    assert_eq!(engine.next_wait_timeout(clock.now_ms()), WaitTimeout::After(Duration::from_millis(500)));
+    assert_eq!(
+        engine.next_wait_timeout(clock.now_ms()),
+        WaitTimeout::After(Duration::from_millis(500))
+    );
 
     // t = 5_499 (1 ms early -> must not fire)
     clock.advance_ms(499);
-    assert_eq!(engine.next_wait_timeout(clock.now_ms()), WaitTimeout::After(Duration::from_millis(1)));
+    assert_eq!(
+        engine.next_wait_timeout(clock.now_ms()),
+        WaitTimeout::After(Duration::from_millis(1))
+    );
     assert!(!engine.tick_if_due(clock.now_ms(), &mut sampler, &mut sink)?);
 
     // t = 5_500, 6_000, 6_500, 7_000 -> 4 scheduled wakeups at exact 2 Hz
@@ -478,7 +493,10 @@ fn boring_card_renders_all_six_metrics_and_fits_single_cobs_packet() -> TestResu
         })
         .collect();
     let joined = texts.join(" | ");
-    for expected in ["CPU%", "24%", "RAM%", "61%", "CTX%", "42%", "5H", "38%", "7D", "64%", "3 LIVE", "5 TOTAL", "API-SRV"] {
+    for expected in [
+        "CPU%", "24%", "RAM%", "61%", "CTX%", "42%", "5H", "38%", "7D", "64%", "3 LIVE", "5 TOTAL",
+        "API-SRV",
+    ] {
         assert!(
             joined.contains(expected),
             "rendered card text missing '{expected}': {joined}"
@@ -525,7 +543,10 @@ fn boring_card_renders_all_six_metrics_and_fits_single_cobs_packet() -> TestResu
 
     let mut draw_args = Map::new();
     draw_args.insert("lease_id".into(), json!("lease_t0_000001"));
-    draw_args.insert("commands".into(), serde_json::to_value(&frame.draw_commands)?);
+    draw_args.insert(
+        "commands".into(),
+        serde_json::to_value(&frame.draw_commands)?,
+    );
     let draw_call = ServiceCallParams {
         service_id: HW_SERVICE_ID.to_owned(),
         action: "draw".to_owned(),
@@ -562,7 +583,10 @@ fn cpu_tick_wraparound_ram_calc_and_real_macos_sampler_work() -> TestResult {
     let pct = compute_cpu_pct_from_ticks(Some(prev), curr);
     assert!((pct - 50.0).abs() < 0.01, "expected ~50%, got {pct}");
 
-    assert_eq!(compute_cpu_pct_from_ticks(Some([10, 10, 10, 0]), [10, 10, 10, 0]), 0.0);
+    assert_eq!(
+        compute_cpu_pct_from_ticks(Some([10, 10, 10, 0]), [10, 10, 10, 0]),
+        0.0
+    );
     assert_eq!(compute_ram_pct(0, 0), 0.0);
     assert!((compute_ram_pct(8, 16) - 50.0).abs() < 0.01);
     assert!((compute_ram_pct(20, 16) - 100.0).abs() < 0.01);
@@ -622,15 +646,14 @@ fn cpu_tick_wraparound_ram_calc_and_real_macos_sampler_work() -> TestResult {
     }
 
     // Smoke-check standalone card builder with missing optional usage fields (`--%`).
-    let snap = StatsSnapshot::compose(
-        42,
-        s2,
-        UsageMetrics::default(),
-        &SessionsSummary::default(),
-    );
+    let snap = StatsSnapshot::compose(42, s2, UsageMetrics::default(), &SessionsSummary::default());
     let cmds = build_boring_card_draw_cmds(&snap);
-    assert!(cmds.iter().any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text.contains("--%"))));
-    assert!(cmds.iter().any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text.contains("0 IDLE"))));
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text.contains("--%"))));
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text.contains("0 IDLE"))));
     Ok(())
 }
 
@@ -666,7 +689,10 @@ fn component_manifest_and_ability_manifest_satisfy_v2_schema_and_charter() -> Te
         concat!("/", "Volumes", "/"),
         concat!("/", "opt", "/", "homebrew"),
     ] {
-        assert!(!raw.contains(forbidden), "manifest leaked forbidden path {forbidden}");
+        assert!(
+            !raw.contains(forbidden),
+            "manifest leaked forbidden path {forbidden}"
+        );
     }
 
     // Verify AbilityManifest command names (`stats.*`) and zero `_` in `service_id`.
@@ -851,7 +877,11 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
             if hw_shutdown_ref.load(Ordering::Acquire) {
                 break;
             }
-            match run_owod_service_loop(&hw_sock, Arc::clone(&hw_broker_ref), Arc::clone(&hw_shutdown_ref)) {
+            match run_owod_service_loop(
+                &hw_sock,
+                Arc::clone(&hw_broker_ref),
+                Arc::clone(&hw_shutdown_ref),
+            ) {
                 Ok(()) => break,
                 Err(_) if attempt < 4 && !hw_shutdown_ref.load(Ordering::Acquire) => {
                     thread::sleep(Duration::from_millis(10));
@@ -890,11 +920,26 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
     // with ZERO timer wakeups, ZERO samples, ZERO `hw.draw` calls!
     thread::sleep(Duration::from_millis(650));
     let parked_status = call_service(&mut client, SERVICE_ID, "status", Map::new())?;
-    assert_eq!(parked_status.get("parked").and_then(Value::as_bool), Some(true));
-    assert_eq!(parked_status.get("display_active").and_then(Value::as_bool), Some(false));
-    assert_eq!(parked_status.get("timer_wakeups").and_then(Value::as_u64), Some(0));
-    assert_eq!(parked_status.get("samples_taken").and_then(Value::as_u64), Some(0));
-    assert_eq!(parked_status.get("cards_pushed").and_then(Value::as_u64), Some(0));
+    assert_eq!(
+        parked_status.get("parked").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        parked_status.get("display_active").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        parked_status.get("timer_wakeups").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        parked_status.get("samples_taken").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        parked_status.get("cards_pushed").and_then(Value::as_u64),
+        Some(0)
+    );
     assert_eq!(sample_calls.load(Ordering::Acquire), 0);
 
     // Populate CTX%, 5H, 7D, and active sessions via `stats.set_usage`.
@@ -904,7 +949,10 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
     usage_args.insert("window_7d_pct".into(), json!(64.0));
     usage_args.insert("active_sessions".into(), json!(3));
     usage_args.insert("total_sessions".into(), json!(5));
-    usage_args.insert("active_titles".into(), json!(["api-srv", "web-dev", "db-mig"]));
+    usage_args.insert(
+        "active_titles".into(),
+        json!(["api-srv", "web-dev", "db-mig"]),
+    );
     let _ = call_service(&mut client, SERVICE_ID, "set_usage", usage_args)?;
 
     // PHASE 2: Activate Tier 0 (`fallback`) on `hw`, sync `owo-stats`, and verify `2 Hz` rendering!
@@ -918,8 +966,14 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
     assert_eq!(t0_lease.get("tier").and_then(Value::as_u64), Some(0));
 
     let synced_active = call_service(&mut client, SERVICE_ID, "sync_state", Map::new())?;
-    assert_eq!(synced_active.get("parked").and_then(Value::as_bool), Some(false));
-    assert_eq!(synced_active.get("tier0_visible").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        synced_active.get("parked").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        synced_active.get("tier0_visible").and_then(Value::as_bool),
+        Some(true)
+    );
 
     // Wait 650 ms (> 1 `500 ms` tick) so initial render + at least 1 scheduled `2 Hz` tick fire.
     thread::sleep(Duration::from_millis(650));
@@ -953,13 +1007,12 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
     );
 
     // Verify `stats.card` projection is published on `owod` `StateTable`.
-    let get_card_params: Map<String, Value> = serde_json::from_value(serde_json::to_value(
-        StateGetParams {
+    let get_card_params: Map<String, Value> =
+        serde_json::from_value(serde_json::to_value(StateGetParams {
             service_id: Some(SERVICE_ID.to_owned()),
             key: Some(STATE_KEY_STATS_CARD.to_owned()),
             host_id: None,
-        },
-    )?)?;
+        })?)?;
     let card_state = client.call("state.get", get_card_params)?;
     let card_entries = card_state
         .get("entries")
@@ -980,8 +1033,14 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
     cap_args.insert("surface".into(), json!("hw"));
     cap_args.insert("out_path".into(), json!(capture_out.to_string_lossy()));
     let cap_res = call_service(&mut client, HW_SERVICE_ID, "capture", cap_args)?;
-    assert_eq!(cap_res.get("width").and_then(Value::as_u64), Some(u64::from(CARD_WIDTH)));
-    assert_eq!(cap_res.get("height").and_then(Value::as_u64), Some(u64::from(CARD_HEIGHT)));
+    assert_eq!(
+        cap_res.get("width").and_then(Value::as_u64),
+        Some(u64::from(CARD_WIDTH))
+    );
+    assert_eq!(
+        cap_res.get("height").and_then(Value::as_u64),
+        Some(u64::from(CARD_HEIGHT))
+    );
     assert!(capture_out.exists() && fs::metadata(&capture_out)?.len() > 100);
     if let Some(proof_png) = std::env::var_os("OWO_STATS_PROOF_PNG") {
         let _ = fs::copy(&capture_out, proof_png);
@@ -999,14 +1058,29 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
 
     let reparked = call_service(&mut client, SERVICE_ID, "sync_state", Map::new())?;
     assert_eq!(reparked.get("parked").and_then(Value::as_bool), Some(true));
-    assert_eq!(reparked.get("tier0_visible").and_then(Value::as_bool), Some(false));
-    let wakeups_at_park = reparked.get("timer_wakeups").and_then(Value::as_u64).unwrap_or(0);
-    let samples_at_park = reparked.get("samples_taken").and_then(Value::as_u64).unwrap_or(0);
-    let cards_at_park = reparked.get("cards_pushed").and_then(Value::as_u64).unwrap_or(0);
+    assert_eq!(
+        reparked.get("tier0_visible").and_then(Value::as_bool),
+        Some(false)
+    );
+    let wakeups_at_park = reparked
+        .get("timer_wakeups")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let samples_at_park = reparked
+        .get("samples_taken")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cards_at_park = reparked
+        .get("cards_pushed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
 
     thread::sleep(Duration::from_millis(650));
     let still_parked = call_service(&mut client, SERVICE_ID, "status", Map::new())?;
-    assert_eq!(still_parked.get("parked").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        still_parked.get("parked").and_then(Value::as_bool),
+        Some(true)
+    );
     assert_eq!(
         still_parked.get("timer_wakeups").and_then(Value::as_u64),
         Some(wakeups_at_park),
@@ -1025,20 +1099,17 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
 
     // Clean teardown.
     stats_wake.wake();
-    stats_thread
-        .join()
-        .map_err(|_| "stats_thread panicked")??;
+    stats_thread.join().map_err(|_| "stats_thread panicked")??;
     hw_shutdown.store(true, Ordering::Release);
-    hw_thread
-        .join()
-        .map_err(|_| "hw_thread panicked")??;
+    hw_thread.join().map_err(|_| "hw_thread panicked")??;
     hub_server.stop();
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
 
 #[test]
-fn state_snapshot_clears_stale_ptyd_sessions_and_set_usage_updates_card_while_parked() -> TestResult {
+fn state_snapshot_clears_stale_ptyd_sessions_and_set_usage_updates_card_while_parked() -> TestResult
+{
     let mut engine = StatsEngine::new(StatsConfig::default());
 
     // 1. `ptyd.overview` populates sessions, and a later snapshot without `ptyd.overview` clears them.
@@ -1056,10 +1127,16 @@ fn state_snapshot_clears_stale_ptyd_sessions_and_set_usage_updates_card_while_pa
     };
     assert!(engine.apply_state_snapshot(&[ptyd_entry]));
     let pub1 = engine.build_state_publication()?;
-    assert_eq!(pub1.payload.get("active_sessions").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        pub1.payload.get("active_sessions").and_then(Value::as_u64),
+        Some(2)
+    );
     assert!(engine.apply_state_snapshot(&[]));
     let pub2 = engine.build_state_publication()?;
-    assert_eq!(pub2.payload.get("active_sessions").and_then(Value::as_u64), Some(0));
+    assert_eq!(
+        pub2.payload.get("active_sessions").and_then(Value::as_u64),
+        Some(0)
+    );
 
     // 2. Manual `stats.set_usage` updates `stats.card` usage fields immediately even while parked
     //    (and survives an empty `apply_state_snapshot`).
@@ -1073,15 +1150,28 @@ fn state_snapshot_clears_stale_ptyd_sessions_and_set_usage_updates_card_while_pa
     });
     assert!(!engine.apply_state_snapshot(&[]));
     let pub3 = engine.build_state_publication()?;
-    assert_eq!(pub3.payload.get("ctx_pct").and_then(Value::as_f64), Some(51.0));
-    assert_eq!(pub3.payload.get("window_5h_pct").and_then(Value::as_f64), Some(22.0));
-    assert_eq!(pub3.payload.get("window_7d_pct").and_then(Value::as_f64), Some(77.0));
-    assert_eq!(pub3.payload.get("active_sessions").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        pub3.payload.get("ctx_pct").and_then(Value::as_f64),
+        Some(51.0)
+    );
+    assert_eq!(
+        pub3.payload.get("window_5h_pct").and_then(Value::as_f64),
+        Some(22.0)
+    );
+    assert_eq!(
+        pub3.payload.get("window_7d_pct").and_then(Value::as_f64),
+        Some(77.0)
+    );
+    assert_eq!(
+        pub3.payload.get("active_sessions").and_then(Value::as_u64),
+        Some(1)
+    );
     Ok(())
 }
 
 #[test]
-fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snapshot() -> TestResult {
+fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snapshot() -> TestResult
+{
     let mut engine = StatsEngine::new(StatsConfig::default());
     let mk_delta = |service_id: &str,
                     key: &str,
@@ -1131,9 +1221,18 @@ fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snap
     )?;
     assert!(engine.apply_state_delta(&ptyd_usage_set));
     let card1 = engine.build_state_publication()?;
-    assert_eq!(card1.payload.get("ctx_pct").and_then(Value::as_f64), Some(64.0));
-    assert_eq!(card1.payload.get("window_5h_pct").and_then(Value::as_f64), Some(31.0));
-    assert_eq!(card1.payload.get("window_7d_pct").and_then(Value::as_f64), Some(19.0));
+    assert_eq!(
+        card1.payload.get("ctx_pct").and_then(Value::as_f64),
+        Some(64.0)
+    );
+    assert_eq!(
+        card1.payload.get("window_5h_pct").and_then(Value::as_f64),
+        Some(31.0)
+    );
+    assert_eq!(
+        card1.payload.get("window_7d_pct").and_then(Value::as_f64),
+        Some(19.0)
+    );
 
     // 2. Explicit `ctx_pct: null` clears stale `ctx_pct` without wiping `auth.quota` 5H.
     let ptyd_usage_null = mk_delta(
@@ -1146,7 +1245,10 @@ fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snap
     )?;
     assert!(engine.apply_state_delta(&ptyd_usage_null));
     let card2 = engine.build_state_publication()?;
-    assert!(card2.payload.get("ctx_pct").is_none(), "ctx_pct must be cleared");
+    assert!(
+        card2.payload.get("ctx_pct").is_none(),
+        "ctx_pct must be cleared"
+    );
     assert_eq!(
         card2.payload.get("window_5h_pct").and_then(Value::as_f64),
         Some(31.0),
@@ -1179,7 +1281,10 @@ fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snap
     assert!(engine.apply_state_delta(&ptyd_usage_clear));
     let card3 = engine.build_state_publication()?;
     assert!(card3.payload.get("ctx_pct").is_none());
-    assert_eq!(card3.payload.get("window_5h_pct").and_then(Value::as_f64), Some(31.0));
+    assert_eq!(
+        card3.payload.get("window_5h_pct").and_then(Value::as_f64),
+        Some(31.0)
+    );
     assert!(card3.payload.get("window_7d_pct").is_none());
 
     // 4. BTreeMap-ordered `apply_state_snapshot` (`auth.quota` before cleared `ptyd.usage`)
@@ -1212,7 +1317,10 @@ fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snap
     let _ = engine.apply_state_snapshot(&[auth_entry, cleared_ptyd_entry]);
     let card_snap = engine.build_state_publication()?;
     assert_eq!(
-        card_snap.payload.get("window_5h_pct").and_then(Value::as_f64),
+        card_snap
+            .payload
+            .get("window_5h_pct")
+            .and_then(Value::as_f64),
         Some(31.0),
         "cleared ptyd.usage in snapshot must not wipe auth.quota 5H"
     );
@@ -1239,7 +1347,11 @@ fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snap
     // 6. Snapshot absence clears ptyd-owned `ctx_pct`, while manual `stats.set_usage` survives.
     assert!(engine.apply_state_delta(&ptyd_usage_set));
     assert!(engine.apply_state_snapshot(&[]));
-    assert!(engine.build_state_publication()?.payload.get("ctx_pct").is_none());
+    assert!(engine
+        .build_state_publication()?
+        .payload
+        .get("ctx_pct")
+        .is_none());
 
     engine.set_usage(SetUsageParams {
         ctx_pct: Some(52.0),
@@ -1247,7 +1359,11 @@ fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snap
     });
     assert!(!engine.apply_state_snapshot(&[]));
     assert_eq!(
-        engine.build_state_publication()?.payload.get("ctx_pct").and_then(Value::as_f64),
+        engine
+            .build_state_publication()?
+            .payload
+            .get("ctx_pct")
+            .and_then(Value::as_f64),
         Some(52.0)
     );
     Ok(())
@@ -1298,8 +1414,12 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
                     "value": 500
                 }))
                 .map_err(|e| e.to_string())?,
-                "service.register" => serde_json::from_value(json!({ "registered": true }))
-                    .map_err(|e| e.to_string())?,
+                "service.register" => serde_json::from_value(json!({
+                    "service_id": SERVICE_ID,
+                    "registered": true,
+                    "registry_rev": 1
+                }))
+                .map_err(|e| e.to_string())?,
                 other => return Err(format!("unexpected startup method {other}")),
             };
             write_frame(&mut s1, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES)
@@ -1324,7 +1444,9 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
         .map_err(|e| e.to_string())?;
         let bad_svc_res = read_frame(&mut s1, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
         if !matches!(bad_svc_res, Envelope::ResErr { id: 2, .. }) {
-            return Err(format!("expected ResErr for mismatched service_id, got {bad_svc_res:?}"));
+            return Err(format!(
+                "expected ResErr for mismatched service_id, got {bad_svc_res:?}"
+            ));
         }
 
         let mut bad_sync = Map::new();
@@ -1343,7 +1465,9 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
         .map_err(|e| e.to_string())?;
         let bad_sync_res = read_frame(&mut s1, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
         if !matches!(bad_sync_res, Envelope::ResErr { id: 4, .. }) {
-            return Err(format!("expected ResErr for invalid sync_state args, got {bad_sync_res:?}"));
+            return Err(format!(
+                "expected ResErr for invalid sync_state args, got {bad_sync_res:?}"
+            ));
         }
 
         // Send `state.delta` activating Tier 0 with external `lease_ext_1`.
@@ -1435,7 +1559,9 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
             }
         }
         if !rejected_ext || !saw_own_draw {
-            return Err("daemon did not recover from failed external lease to own lease_acquire".into());
+            return Err(
+                "daemon did not recover from failed external lease to own lease_acquire".into(),
+            );
         }
 
         // Send `hub.draining` -> daemon must exit cleanly with `Ok(())`.
@@ -1471,8 +1597,12 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
                     "seq": 1
                 }))
                 .map_err(|e| e.to_string())?,
-                _ => serde_json::from_value(json!({ "registered": true }))
-                    .map_err(|e| e.to_string())?,
+                _ => serde_json::from_value(json!({
+                    "service_id": SERVICE_ID,
+                    "registered": true,
+                    "registry_rev": 2
+                }))
+                .map_err(|e| e.to_string())?,
             };
             write_frame(&mut s2, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES)
                 .map_err(|e| e.to_string())?;
@@ -1536,11 +1666,17 @@ fn cli_once_snapshot_and_invalid_cadence_fail_closed() -> TestResult {
         String::from_utf8_lossy(&ok_out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&ok_out.stdout)?;
-    assert_eq!(parsed.get("service_id").and_then(Value::as_str), Some(SERVICE_ID));
+    assert_eq!(
+        parsed.get("service_id").and_then(Value::as_str),
+        Some(SERVICE_ID)
+    );
     assert!(parsed.get("memory").is_some_and(Value::is_object));
 
     let bad_out = Command::new(bin).args(["--cadence-ms", "499"]).output()?;
-    assert!(!bad_out.status.success(), "--cadence-ms 499 must fail closed");
+    assert!(
+        !bad_out.status.success(),
+        "--cadence-ms 499 must fail closed"
+    );
     Ok(())
 }
 
@@ -1557,7 +1693,10 @@ fn cluster_aware_pe_cpu_activity_monitor_ram_and_cobs_card_budget() -> TestResul
         core[2] += 100; // P-cores 100% idle
     }
     let (overall, p_pct, e_pct) = owo_stats::compute_cluster_cpu_pcts(Some(&prev), &curr, 8, 4);
-    assert!((overall - 33.33).abs() < 0.5, "overall expected ~33.3%, got {overall}");
+    assert!(
+        (overall - 33.33).abs() < 0.5,
+        "overall expected ~33.3%, got {overall}"
+    );
     assert_eq!(p_pct, Some(0.0));
     assert_eq!(e_pct, Some(100.0));
     assert_eq!(
@@ -1588,7 +1727,10 @@ fn cluster_aware_pe_cpu_activity_monitor_ram_and_cobs_card_budget() -> TestResul
     assert!((wrap_all - 50.0).abs() < 0.5);
     assert_eq!(wrap_e, Some(100.0));
     assert_eq!(wrap_p, Some(0.0));
-    assert_eq!(owo_stats::compute_cluster_cpu_pcts(None, &[], 4, 4), (0.0, None, None));
+    assert_eq!(
+        owo_stats::compute_cluster_cpu_pcts(None, &[], 4, 4),
+        (0.0, None, None)
+    );
     let (mm_all, mm_p, mm_e) =
         owo_stats::compute_cluster_cpu_pcts(Some(&wrap_prev[..1]), &wrap_curr, 1, 1);
     assert!((mm_all - 50.0).abs() < 0.5);
@@ -1644,7 +1786,9 @@ fn cluster_aware_pe_cpu_activity_monitor_ram_and_cobs_card_budget() -> TestResul
         .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text == "P:0% E:100%")));
     let packets = encode_draw_batch_cobs(&cmds)?;
     assert!(!packets.is_empty());
-    assert!(packets.iter().all(|p| p.len() < owo_hw_broker::MAX_COBS_PACKET_BYTES));
+    assert!(packets
+        .iter()
+        .all(|p| p.len() < owo_hw_broker::MAX_COBS_PACKET_BYTES));
 
     // 4. Homogeneous single-perf-level VM fallback (`hw.nperflevels == 1`, `e_cores == 0` or `(0, 0)`):
     //    must cleanly omit P/E cluster split and format flat aggregate CPU%.

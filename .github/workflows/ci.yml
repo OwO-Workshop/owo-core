@@ -66,9 +66,7 @@ jobs:
               - 'apps/owo-osrs/runelite-plugin/**'
               - 'apps/owo-osrs/scripts/package-app.sh'
             swift_shared:
-              - 'swift/owo-macros/Sources/OwoCtlSwift/**'
-              - 'swift/owo-macros/Sources/OwoKit/**'
-              - 'swift/owo-macros/Package.swift'
+              - 'swift/owo-sdk/**'
             macros:
               - 'swift/owo-macros/**'
             speak:
@@ -144,7 +142,7 @@ jobs:
           fi
 
           # Swift: Zone B1 zero-network guard across all Swift package sources
-          for swift_dir in swift/owo-macros/Sources swift/owo-speak/Sources swift/owo-frame/Sources; do
+          for swift_dir in swift/owo-sdk/Sources swift/owo-macros/Sources swift/owo-speak/Sources swift/owo-frame/Sources; do
             if [ ! -d "$swift_dir" ]; then
               echo "ERROR: expected Swift source directory $swift_dir not found" >&2
               exit 1
@@ -316,6 +314,26 @@ jobs:
         run: >-
           bash apps/owo-osrs/scripts/package-app.sh --check --no-sign
           --plugin-jar apps/owo-osrs/runelite-plugin/build/libs/owo-osrs-bridge.jar
+
+  swift-sdk:
+    name: Swift OwO SDK (macOS)
+    needs: changes
+    if: >-
+      needs.changes.outputs.swift_shared == 'true' ||
+      needs.changes.outputs.ci_meta == 'true'
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: swift/owo-sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Build (debug, warnings as errors)
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Test (debug)
+        run: swift test -Xswiftc -warnings-as-errors
 
   swift-macros:
     name: Swift OwO Macros (macOS)

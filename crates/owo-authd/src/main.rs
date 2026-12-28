@@ -1,7 +1,5 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use owo_authd::{
@@ -10,31 +8,7 @@ use owo_authd::{
     MacOsKeychainBackend, ProbeSchedule, SystemSwitchExecutor, COMPONENT_MANIFEST_JSON,
     DEFAULT_PROBE_HELPER_TIMEOUT, DEFAULT_PROBE_INTERVAL,
 };
-use owo_ctl::{wake_raw_fd, WakePipe};
-
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static STOP_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
-static PROCESS_WAKE_PIPE: OnceLock<WakePipe> = OnceLock::new();
-
-extern "C" fn handle_termination_signal(_sig: libc::c_int) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-    wake_raw_fd(STOP_WAKE_FD.load(Ordering::Acquire));
-}
-
-fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` touches only lock-free atomics (`STOP_REQUESTED`,
-    // `STOP_WAKE_FD`) and `errno`-preserving `wake_raw_fd` on the process-lifetime `WakePipe`.
-    unsafe {
-        let _ = libc::signal(
-            libc::SIGTERM,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-        let _ = libc::signal(
-            libc::SIGINT,
-            handle_termination_signal as *const () as libc::sighandler_t,
-        );
-    }
-}
+use owo_ctl::SignalWake;
 
 fn main() -> ExitCode {
     match run() {
@@ -117,12 +91,12 @@ fn run() -> Result<(), String> {
                             .get(idx)
                             .ok_or_else(|| "--probe-interval-secs requires seconds".to_owned())?;
                         let secs: u64 = raw.parse().map_err(|_| {
-                            format!("invalid --probe-interval-secs '{raw}': expected positive integer")
+                            format!(
+                                "invalid --probe-interval-secs '{raw}': expected positive integer"
+                            )
                         })?;
                         if secs == 0 {
-                            return Err(
-                                "--probe-interval-secs must be greater than 0".to_owned(),
-                            );
+                            return Err("--probe-interval-secs must be greater than 0".to_owned());
                         }
                         probe_interval_secs = Some(secs);
                     }
@@ -149,26 +123,13 @@ fn run() -> Result<(), String> {
                 AuthService::new(store, MacOsKeychainBackend::new(), AuthConfig::default());
             service.set_switch_executor(Box::new(SystemSwitchExecutor));
             let schedule = configure_probe_helper(&mut service, probe_helper, probe_interval);
-            STOP_REQUESTED.store(false, Ordering::SeqCst);
-            let wake_pipe = match PROCESS_WAKE_PIPE.get() {
-                Some(pipe) => pipe,
-                None => {
-                    let created = WakePipe::new().map_err(|e| e.to_string())?;
-                    let _ = PROCESS_WAKE_PIPE.set(created);
-                    PROCESS_WAKE_PIPE
-                        .get()
-                        .ok_or_else(|| "process wake pipe unavailable".to_owned())?
-                }
-            };
-            let _ = wake_pipe.drain();
-            STOP_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::Release);
-            install_signal_handlers();
+            let signal_wake = SignalWake::install().map_err(|e| e.to_string())?;
             AuthDaemon::run_reconnecting_with_wake(
                 &sock,
                 service,
                 Some(schedule),
-                &STOP_REQUESTED,
-                Some(wake_pipe.read_fd()),
+                signal_wake.stop_flag(),
+                Some(signal_wake.read_fd()),
             )
             .map_err(|e| e.to_string())
         }
@@ -225,10 +186,8 @@ mod tests {
 
     #[test]
     fn configure_probe_helper_wires_workspace_helper() -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!(
-            "owo-authd-main-helper-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("owo-authd-main-helper-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root)?;
         let helper = root.join("probe-helper");
@@ -241,11 +200,7 @@ mod tests {
         let (store, _) = AuthStore::open(&root.join("auth.db"))?;
         let mut service =
             AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
-        let _schedule = configure_probe_helper(
-            &mut service,
-            Some(helper),
-            Duration::from_secs(30),
-        );
+        let _schedule = configure_probe_helper(&mut service, Some(helper), Duration::from_secs(30));
 
         let args = serde_json::from_value(json!({ "cwd": root }))?;
         let (started, _) = service.dispatch_action("workspace_refresh", args)?;
@@ -274,7 +229,10 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         let _ = fs::remove_dir_all(&root);
-        assert!(loaded, "workspace_refresh should use configured OWO_AUTH_PROBE_HELPER");
+        assert!(
+            loaded,
+            "workspace_refresh should use configured OWO_AUTH_PROBE_HELPER"
+        );
         Ok(())
     }
 }
