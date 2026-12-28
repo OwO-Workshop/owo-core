@@ -1385,7 +1385,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
         }
     }
 
-    /// Attempts a full `owod` reconnect (`hello` -> `config.get` -> `events.subscribe` -> `service.register` -> outbound `hello`),
+    /// Attempts a full `owod` reconnect on one product session (`hello` -> `config.get` -> `events.subscribe` -> `service.register`),
     /// advancing `ReconnectMachine` and halting fail-closed on host-security violations.
     public func reconnectToOwod(
         socketPath: String? = nil,

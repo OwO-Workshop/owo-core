@@ -366,6 +366,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
         maxConnectedRequests: Int? = nil,
         onConnected: (@Sendable () -> Void)? = nil
     ) -> Int32 {
+        // Connected idle parks at 0 Hz on OwoDaemonHost; pollIntervalMs is retained for call-site compatibility.
         _ = pollIntervalMs
         lock.withLock { _isRunning = true }
         defer {

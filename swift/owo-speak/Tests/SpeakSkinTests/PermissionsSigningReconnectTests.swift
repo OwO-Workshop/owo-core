@@ -1974,7 +1974,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                     break
                 }
 
-                // Accept second session pair after reconnectToOwod and verify auth.perm_report + headless gui_capable=false!
+                // Accept the reconnected unified product session and verify auth.perm_report + headless gui_capable=false!
                 let (in2, out2) = try MockOwodWire.acceptHandshakePair(
                     on: server,
                     inSessionId: "ses_0000000000000093",
@@ -2567,6 +2567,7 @@ private enum MockOwodWire {
         inSessionId: String,
         outSessionId: String
     ) throws -> (UnixSocketStream, UnixSocketStream) {
+        // Unified product session: one accepted socket owns inbound and outbound RPCs.
         _ = outSessionId
         let inConn = try server.acceptVerified(timeoutMs: 5_000)
         for expected in ["hello", "config.get", "events.subscribe", "service.register"] {

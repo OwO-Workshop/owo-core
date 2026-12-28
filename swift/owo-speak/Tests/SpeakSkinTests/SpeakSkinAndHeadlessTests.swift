@@ -2069,7 +2069,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         // Bring up mock owod:
         // Round 1 (reconnect): accepts standalone seed (`speak.position=top`), rejects `speak.skin=auto` with remoteError -> recovers cleanly!
-        // Round 2 (reconnect after detach): accepts `speak.skin=auto` -> heals cleanly, then Studio `applyGlobalDisplayBiome("paper-light")` writes over outbound!
+        // Round 2 (reconnect after detach): accepts `speak.skin=auto` -> heals cleanly, then Studio `applyGlobalDisplayBiome("paper-light")` writes over the unified product session!
         // Round 3 (reconnect after detach): drops inbound socket (EOF) during `speak.skin=auto` heal -> connectSessions fails closed (does NOT swallow transport error)!
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }

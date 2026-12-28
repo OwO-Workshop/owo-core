@@ -1,6 +1,6 @@
 # OwO Macros
 
-Native macOS (Apple Silicon, macOS 15+) macro & keypad app (`OwO Macros.app`) and shared `OwoCtlSwift` SwiftPM client library for the OwO Line.
+Native macOS (Apple Silicon, macOS 15+) macro & keypad app (`OwO Macros.app`) for the OwO Line.
 
 ## Install
 
@@ -62,13 +62,9 @@ Connected Studio sends edits, resets, triggers, capture and pause requests to th
 
 Run `owo macros set_paused paused=true` to suspend gesture recognition and `owo macros set_paused paused=false` to resume. Repeated values are safe. The owner reports `paused` in `owo macros status` and publishes the `macros.paused` state on registration, reconnect and pause requests. Pause clears pending gestures. Explicit triggers and press-to-record remain available. Existing layouts stay unchanged on startup. Use **Keypad → Reset UwU Defaults** or `owo macros reset_wooting` to restore the five preset bindings, including replacing the former middle session shortcut with Tab. Other macro IDs are retained. Within the base layout, the restored bindings take precedence when gestures overlap.
 
-## Shared `OwoCtlSwift` Library
+## Control-plane SDK
 
-This package exports `OwoCtlSwift` for Swift macOS apps talking to `owod` over `0600` `AF_UNIX` (`~/.owo/global/run/owod.sock`):
-
-- Darwin `LOCAL_PEERPID` / `LOCAL_PEERTOKEN` (`audit_token_t`) peer verification and offline `Security.framework` code-signing identity checks.
-- Wire codec & models with v2 `HelloSnapshot` and `AbilityManifest` interop.
-- Shared `ReconnectMachine` with parity to Rust `owo_ctl::reconnect`.
+`OwoCtlSwift` and `OwoKit` live in the standalone [`swift/owo-sdk`](../owo-sdk) package. This product depends on that package and talks to `owod` over `0600` `AF_UNIX` (`~/.owo/global/run/owod.sock`) through `OwoDaemonHost`.
 
 ## Security & Permissions
 
