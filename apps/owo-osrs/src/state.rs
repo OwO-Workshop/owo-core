@@ -147,7 +147,8 @@ impl OsrsSessionState {
     }
 
     /// Clears transient bridge-owned fields when the bridge or `owod` session disconnects.
-    pub fn on_bridge_disconnected(&mut self, has_managed_child: bool, now_unix_ms: u64) {
+    /// Session stop vs keep-running is decided by [`crate::supervisor::RuneLiteSupervisor`].
+    pub fn on_bridge_disconnected(&mut self, now_unix_ms: u64) {
         self.bridge_connected = false;
         self.docked = false;
         self.world = None;
@@ -155,13 +156,6 @@ impl OsrsSessionState {
         self.needs_attention = false;
         self.attention_reason = None;
         self.subtitle.clear();
-        if !has_managed_child {
-            self.pid = 0;
-            self.running = false;
-            if self.state == SessionLifecycleState::Running {
-                self.state = SessionLifecycleState::Stopped;
-            }
-        }
         self.updated_at_unix_ms = now_unix_ms;
     }
 
@@ -181,41 +175,17 @@ impl OsrsSessionState {
     }
 
     /// Applies an incremental update pushed by the in-process RuneLite bridge.
-    pub fn apply_bridge_update(
-        &mut self,
-        update: BridgeStateUpdate,
-        has_managed_child: bool,
-        now_unix_ms: u64,
-    ) {
+    /// Lifecycle resurrection and stop decisions belong to the supervisor.
+    pub fn apply_bridge_update(&mut self, update: BridgeStateUpdate, now_unix_ms: u64) {
         if let Some(connected) = update.bridge_connected {
             if !connected {
-                self.on_bridge_disconnected(has_managed_child, now_unix_ms);
+                self.on_bridge_disconnected(now_unix_ms);
             } else {
                 self.bridge_connected = true;
             }
         }
         if let Some(running) = update.running {
             self.running = running;
-            if running
-                && matches!(
-                    self.state,
-                    SessionLifecycleState::Stopped
-                        | SessionLifecycleState::Launching
-                        | SessionLifecycleState::Error
-                )
-            {
-                self.state = SessionLifecycleState::Running;
-            } else if !running && !has_managed_child {
-                self.pid = 0;
-                self.bridge_connected = false;
-                self.docked = false;
-                self.world = None;
-                self.game_state = None;
-                self.needs_attention = false;
-                self.attention_reason = None;
-                self.subtitle.clear();
-                self.state = SessionLifecycleState::Stopped;
-            }
         }
         if let Some(pid) = update.pid
             && pid > 0
@@ -247,15 +217,18 @@ impl OsrsSessionState {
         if let Some(docked) = update.docked {
             self.docked = docked;
         }
-        if self.bridge_connected
-            && matches!(
-                self.state,
-                SessionLifecycleState::Stopped
-                    | SessionLifecycleState::Launching
-                    | SessionLifecycleState::Error
-            )
-        {
-            self.running = true;
+        self.updated_at_unix_ms = now_unix_ms;
+    }
+
+    /// Marks an external or managed session running after a live bridge connect.
+    pub fn on_bridge_running(&mut self, now_unix_ms: u64) {
+        self.running = true;
+        if matches!(
+            self.state,
+            SessionLifecycleState::Stopped
+                | SessionLifecycleState::Launching
+                | SessionLifecycleState::Error
+        ) {
             self.state = SessionLifecycleState::Running;
         }
         self.updated_at_unix_ms = now_unix_ms;
@@ -359,9 +332,9 @@ mod tests {
                 pid: Some(4242),
                 running: None,
             },
-            false,
             40,
         );
+        s.on_bridge_running(40);
         assert_eq!(s.state, SessionLifecycleState::Running);
         assert!(s.running);
         assert!(s.bridge_connected);
@@ -370,16 +343,16 @@ mod tests {
         assert!(!s.needs_attention);
         assert!(s.attention_reason.is_none());
 
-        // Bridge disconnect without managed child clears transient fields and stops session.
+        // Bridge disconnect clears transient fields; supervisor stops a childless session.
         s.apply_bridge_update(
             BridgeStateUpdate {
                 bridge_connected: Some(false),
                 running: Some(false),
                 ..BridgeStateUpdate::default()
             },
-            false,
             50,
         );
+        s.on_stopped(50);
         assert_eq!(s.state, SessionLifecycleState::Stopped);
         assert!(!s.running);
         assert!(!s.bridge_connected);
@@ -405,7 +378,6 @@ mod tests {
                     pid: Some(9999),
                     running: Some(true),
                 },
-                true,
                 100,
             );
             let map = s.to_bounded_json_map();

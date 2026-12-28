@@ -14,3 +14,4 @@ pub mod error;
 pub mod launcher;
 pub mod service;
 pub mod state;
+pub mod supervisor;
