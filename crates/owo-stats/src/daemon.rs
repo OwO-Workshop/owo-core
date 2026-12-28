@@ -479,6 +479,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         )
     }
 
+    // Why: reconnect inner keeps socket, config, sampler, clock, shutdown, signal wake, and wake FD as separate session inputs.
     #[allow(clippy::too_many_arguments)]
     fn run_reconnecting_inner(
         socket_path: &Path,
