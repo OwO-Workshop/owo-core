@@ -157,9 +157,9 @@ pub struct ContextualAgentState {
     pub logs: Vec<AgentLogLine>,
     /// Latest in-flight request ID for this printer (supersedes older responses).
     pub latest_request_id: Option<u64>,
-    /// Vertical scroll offset in logical pixels for the message feed.
+    /// Vertical scroll offset in logical pixels retained for Contextual Agent layout helpers.
     pub scroll_offset_px: f64,
-    /// When `true`, pins the message feed viewport to the latest message.
+    /// When `true`, pins Contextual Agent layout helpers to the latest line.
     pub follow_latest: bool,
     /// Stable contextual surface key such as `print:<device_id>` or `buddy:workspace`.
     pub context_key: String,
@@ -671,7 +671,7 @@ impl RightPanelState {
         ))
     }
 
-    /// Returns the monospace column budget for the Contextual Agent input inside `panel_rect`.
+    /// Returns the monospace column budget for Contextual Agent layout helpers inside `panel_rect`.
     #[must_use]
     pub fn ctx_agent_max_cols(&self, panel_rect: Rect) -> usize {
         let Some(agent) = self.ctx_agent.as_ref() else {
@@ -691,7 +691,7 @@ impl RightPanelState {
         }
     }
 
-    /// Current vertical scroll offset in logical pixels for the active tab (or Contextual Agent feed).
+    /// Current vertical scroll offset in logical pixels for the active tab (or Contextual Agent layout helpers).
     #[must_use]
     pub const fn scroll_offset_px(&self) -> f64 {
         match &self.ctx_agent {
@@ -706,7 +706,7 @@ impl RightPanelState {
         self.scroll_offsets_px[Self::tab_scroll_index(tab)]
     }
 
-    /// Sets vertical scroll offset in logical pixels for the active tab (or Contextual Agent feed).
+    /// Sets vertical scroll offset in logical pixels for the active tab (or Contextual Agent layout helpers).
     pub fn set_scroll_offset_px(&mut self, offset_px: f64) {
         if !offset_px.is_finite() {
             return;
@@ -721,7 +721,7 @@ impl RightPanelState {
     }
 
     /// Computes maximum vertical scroll offset in logical pixels for the active tab or
-    /// Contextual Agent feed within `panel_bounds`.
+    /// Contextual Agent layout helpers within `panel_bounds`.
     #[must_use]
     pub fn max_scroll_px(&self, panel_bounds: Rect) -> f64 {
         if let Some(agent) = self.ctx_agent.as_ref() {
@@ -750,7 +750,7 @@ impl RightPanelState {
             .max_scroll
     }
 
-    /// Scrolls the active tab (or Contextual Agent feed) vertically by `delta_px`
+    /// Scrolls the active tab (or Contextual Agent layout helpers) vertically by `delta_px`
     /// (positive scrolls down) clamped to `0..=max_scroll_px`.
     pub fn scroll_by_px(&mut self, delta_px: f64, panel_bounds: Rect) -> f64 {
         if self.ctx_agent.is_some() {

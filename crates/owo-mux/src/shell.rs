@@ -3140,7 +3140,7 @@ impl BoringShell {
     }
 
     /// Returns the active text selection for clipboard copy (`Cmd+C`): Left Rail inline rename,
-    /// Session Picker custom name, Helper modal, Contextual Agent input,
+    /// Session Picker custom name, Helper modal, Contextual Agent terminal,
     /// or terminal viewport selection.
     #[must_use]
     pub fn copy_selection(&self) -> Option<String> {
@@ -3193,7 +3193,7 @@ impl BoringShell {
         })
     }
 
-    /// Pastes clipboard text into the active modal, inline edit, Contextual Agent input, or attached PTY.
+    /// Pastes clipboard text into the active modal, inline edit, Contextual Agent terminal, or attached PTY.
     ///
     /// When targeting an attached PTY viewport with bracketed paste (`?2004h`) enabled,
     /// frames the sanitized payload in `\x1b[200~...\x1b[201~`; otherwise writes directly to the PTY.
@@ -3366,7 +3366,7 @@ impl BoringShell {
     }
 
     /// Cuts and returns the active text selection for clipboard cut (`Cmd+X`) across
-    /// Left Rail inline rename, Session Picker name, Helper modal, or Contextual Agent input.
+    /// Left Rail inline rename, Session Picker name, Helper modal, or Contextual Agent terminal.
     pub fn cut_selection(&mut self) -> Option<String> {
         if let Some(edit) = self.left_rail.inline_edit_mut() {
             return edit.editor.cut_selection();
@@ -3387,7 +3387,7 @@ impl BoringShell {
     }
 
     /// Handles a native file drop at logical viewport point `pt`, formatting paths safely and
-    /// routing into the focused modal/Contextual Agent editor or attached PTY.
+    /// routing into the focused modal, Contextual Agent terminal, or attached PTY.
     pub fn handle_dropped_files(
         &mut self,
         paths: &[String],
