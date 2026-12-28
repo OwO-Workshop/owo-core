@@ -5,8 +5,8 @@
 //! keep-alive, stall timeout, and `TEARDOWN`.
 
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,13 +14,16 @@ use owo_printd::bambu::camera::{
     DEFAULT_RTSP_KEEPALIVE_SECS, FFMPEG_STDERR_TAIL_MAX_BYTES, StderrTailBuffer,
     format_rtsp_session_request, keepalive_interval, parse_rtsp_session_header,
 };
+use owo_printd::core::backend::{PrinterBackend, ProgressCallback};
+use owo_printd::core::domain::{
+    PrinterCommand, PrinterTelemetry, UploadTarget, UploadedProjectFile,
+};
 use owo_printd::core::{CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
 use owo_printd::daemon::{
-    CameraStreamProvider, MAX_CAMERA_SHM_STREAMS, read_json_frame, run_daemon_session_with_camera,
-    write_json_frame,
+    MAX_CAMERA_SHM_STREAMS, read_json_frame, run_daemon_session, write_json_frame,
 };
 use owo_printd::models::ModelLibrary;
-use owo_printd::service::PrintService;
+use owo_printd::service::{PrintService, PrinterEntry};
 use owo_printd::shm_camera::{
     OWOR_FORMAT_RGBA8, OWOR_HEADER_BYTES, OWOR_MAGIC, OWOR_VERSION, SHM_HEADER_BYTES,
     ShmCameraWriter, decode_owor_rgba8_frame,
@@ -29,42 +32,69 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 use owo_ctl::stream::send_stream_fd;
 
-struct SyntheticRgbaCameraProvider {
+struct SyntheticRgbaCameraBackend {
     width: u32,
     height: u32,
     starts: Arc<AtomicUsize>,
     stream_dropped: Arc<AtomicBool>,
-    last_printer_id: Arc<Mutex<Option<String>>>,
+    telem_tx: watch::Sender<Option<PrinterTelemetry>>,
 }
 
-impl SyntheticRgbaCameraProvider {
+impl SyntheticRgbaCameraBackend {
     fn new(width: u32, height: u32) -> Self {
+        let (telem_tx, _) = watch::channel(None);
         Self {
             width,
             height,
             starts: Arc::new(AtomicUsize::new(0)),
             stream_dropped: Arc::new(AtomicBool::new(false)),
-            last_printer_id: Arc::new(Mutex::new(None)),
+            telem_tx,
         }
     }
 }
 
 #[async_trait]
-impl CameraStreamProvider for SyntheticRgbaCameraProvider {
-    async fn start_camera_stream(
+impl PrinterBackend for SyntheticRgbaCameraBackend {
+    async fn connect(&self) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
+        self.telem_tx.subscribe()
+    }
+
+    async fn send_command(&self, _cmd: PrinterCommand) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    async fn upload_3mf(
         &self,
-        printer_id: Option<&str>,
-    ) -> Result<CameraFrameStream, PrintError> {
+        _file: std::fs::File,
+        target: UploadTarget,
+        _plate_index: u32,
+        _on_progress: ProgressCallback,
+    ) -> Result<UploadedProjectFile, PrintError> {
+        Ok(UploadedProjectFile {
+            remote_path: format!("/{}", target.remote_filename),
+            project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+            bytes_written: 0,
+            sha256_hex: "0".repeat(64),
+        })
+    }
+
+    async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut guard) = self.last_printer_id.lock() {
-            *guard = printer_id.map(str::to_owned);
-        }
         let (tx, rx) = mpsc::channel(4);
         let width = self.width;
         let height = self.height;
@@ -94,6 +124,19 @@ impl CameraStreamProvider for SyntheticRgbaCameraProvider {
         });
         Ok(rx)
     }
+}
+
+fn register_camera_printer(
+    svc: &mut PrintService,
+    id: &str,
+    backend: Arc<SyntheticRgbaCameraBackend>,
+) {
+    svc.register_printer(PrinterEntry {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        model: "bambu-h2c".to_owned(),
+        backend: backend as Arc<dyn PrinterBackend>,
+    });
 }
 
 async fn perform_mock_owod_handshake(hub: &mut UnixStream) -> TestResult {
@@ -171,21 +214,18 @@ fn read_raw_owor_from_shm_file(shm_fd: i32, total_len: usize) -> TestResult<(u64
 #[tokio::test]
 async fn owod_stream_open_scm_rights_pumps_rgba8_owor_frames_and_cleans_up_on_stream_close()
 -> TestResult {
-    let dir = std::env::temp_dir().join(format!(
-        "owo-printd-cam-shm-e2e-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("owo-printd-cam-shm-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let models = ModelLibrary::open(dir.join("models"))?;
-    let svc = Arc::new(PrintService::new(models));
-
-    let provider = Arc::new(SyntheticRgbaCameraProvider::new(64, 32));
+    let mut svc = PrintService::new(models);
+    let provider = Arc::new(SyntheticRgbaCameraBackend::new(64, 32));
+    register_camera_printer(&mut svc, "h2c-lab", Arc::clone(&provider));
+    let svc = Arc::new(svc);
     let (mut hub, daemon_sock) = UnixStream::pair()?;
 
     let daemon_task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        let provider: Arc<dyn CameraStreamProvider> = provider.clone();
-        async move { run_daemon_session_with_camera(daemon_sock, svc, Some(provider)).await }
+        async move { run_daemon_session(daemon_sock, svc).await }
     });
 
     perform_mock_owod_handshake(&mut hub).await?;
@@ -253,6 +293,14 @@ async fn owod_stream_open_scm_rights_pumps_rgba8_owor_frames_and_cleans_up_on_st
     );
     assert!(decode_owor_rgba8_frame(&raw_payload).is_ok());
 
+    let live = svc
+        .handle_call("print.get_camera_frame", &serde_json::Map::new())
+        .await?;
+    assert_eq!(live.get("available"), Some(&json!(true)));
+    assert_eq!(live.get("width"), Some(&json!(64)));
+    assert_eq!(live.get("height"), Some(&json!(32)));
+    assert_eq!(live.get("format"), Some(&json!("owor_rgba8")));
+
     // Send stream.close and verify the upstream camera pump stops promptly.
     write_json_frame(
         &mut hub,
@@ -275,6 +323,10 @@ async fn owod_stream_open_scm_rights_pumps_rgba8_owor_frames_and_cleans_up_on_st
         provider.stream_dropped.load(Ordering::Acquire),
         "camera stream must drop cleanly on stream.close"
     );
+    let after = svc
+        .handle_call("print.get_camera_frame", &serde_json::Map::new())
+        .await?;
+    assert_eq!(after.get("available"), Some(&json!(false)));
 
     // Verify control-plane framing stays completely synchronized after SCM_RIGHTS + stream.close.
     assert_ping_pong(&mut hub, 4242).await?;
@@ -287,20 +339,21 @@ async fn owod_stream_open_scm_rights_pumps_rgba8_owor_frames_and_cleans_up_on_st
 
 #[tokio::test]
 async fn owod_session_disconnect_cancels_active_camera_pump_and_routes_printer_id() -> TestResult {
-    let dir = std::env::temp_dir().join(format!(
-        "owo-printd-cam-disconnect-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("owo-printd-cam-disconnect-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let models = ModelLibrary::open(dir.join("models"))?;
-    let svc = Arc::new(PrintService::new(models));
-    let provider = Arc::new(SyntheticRgbaCameraProvider::new(16, 16));
+    let mut svc = PrintService::new(models);
+    let studio = Arc::new(SyntheticRgbaCameraBackend::new(16, 16));
+    let other = Arc::new(SyntheticRgbaCameraBackend::new(16, 16));
+    register_camera_printer(&mut svc, "h2c-other", Arc::clone(&other));
+    register_camera_printer(&mut svc, "h2c-studio", Arc::clone(&studio));
+    let svc = Arc::new(svc);
     let (mut hub, daemon_sock) = UnixStream::pair()?;
 
     let daemon_task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        let provider: Arc<dyn CameraStreamProvider> = provider.clone();
-        async move { run_daemon_session_with_camera(daemon_sock, svc, Some(provider)).await }
+        async move { run_daemon_session(daemon_sock, svc).await }
     });
 
     perform_mock_owod_handshake(&mut hub).await?;
@@ -329,16 +382,84 @@ async fn owod_session_disconnect_cancels_active_camera_pump_and_routes_printer_i
         sleep(Duration::from_millis(10)).await;
     }
     assert!(hub_shm.seq() >= 2, "expected at least one SHM frame");
-    let captured_id = provider
-        .last_printer_id
-        .lock()
-        .map_err(|_| "lock poisoned")?
-        .clone();
-    assert_eq!(captured_id.as_deref(), Some("h2c-studio"));
+    assert_eq!(studio.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(other.starts.load(Ordering::SeqCst), 0);
 
     // Disconnect owod without sending stream.close — daemon must cancel pump on disconnect.
     drop(hub);
     timeout(Duration::from_secs(2), daemon_task).await???;
+
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < stop_deadline {
+        if studio.stream_dropped.load(Ordering::Acquire) {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        studio.stream_dropped.load(Ordering::Acquire),
+        "camera stream must drop cleanly on session disconnect"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn owod_session_protocol_error_cancels_active_camera_pump() -> TestResult {
+    let dir =
+        std::env::temp_dir().join(format!("owo-printd-cam-session-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models = ModelLibrary::open(dir.join("models"))?;
+    let mut svc = PrintService::new(models);
+    let provider = Arc::new(SyntheticRgbaCameraBackend::new(16, 16));
+    register_camera_printer(&mut svc, "h2c-studio", Arc::clone(&provider));
+    let svc = Arc::new(svc);
+    let (mut hub, daemon_sock) = UnixStream::pair()?;
+
+    let daemon_task = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { run_daemon_session(daemon_sock, svc).await }
+    });
+
+    perform_mock_owod_handshake(&mut hub).await?;
+
+    let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
+    let stream_id: u32 = 23;
+    write_json_frame(
+        &mut hub,
+        &json!({
+            "type": "notify",
+            "method": "stream.open",
+            "params": {
+                "stream_id": stream_id,
+                "purpose": "print_camera",
+                "transport": "shm",
+                "device_id": "h2c-studio",
+            }
+        }),
+    )
+    .await?;
+    send_stream_fd(hub.as_raw_fd(), &stream_id.to_be_bytes(), hub_shm.fd())?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && hub_shm.seq() < 2 {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hub_shm.seq() >= 2, "expected at least one SHM frame");
+    assert!(
+        !provider.stream_dropped.load(Ordering::Acquire),
+        "camera stream must remain active before the protocol error"
+    );
+
+    hub.write_all(&0xC000_0002u32.to_be_bytes()).await?;
+    hub.write_all(b"{}").await?;
+    hub.flush().await?;
+    let session_res = timeout(Duration::from_secs(2), daemon_task).await??;
+    assert!(
+        session_res.is_err(),
+        "reserved header bits must fail the daemon session, got {session_res:?}"
+    );
 
     let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < stop_deadline {
@@ -349,8 +470,12 @@ async fn owod_session_disconnect_cancels_active_camera_pump_and_routes_printer_i
     }
     assert!(
         provider.stream_dropped.load(Ordering::Acquire),
-        "camera stream must drop cleanly on session disconnect"
+        "camera stream must drop when the daemon session fails closed"
     );
+    let after = svc
+        .handle_call("print.get_camera_frame", &serde_json::Map::new())
+        .await?;
+    assert_eq!(after.get("available"), Some(&json!(false)));
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -359,20 +484,18 @@ async fn owod_session_disconnect_cancels_active_camera_pump_and_routes_printer_i
 #[tokio::test]
 async fn owod_stream_open_handles_mismatched_tag_non_shm_fd_and_fails_closed_on_zero_fds()
 -> TestResult {
-    let dir = std::env::temp_dir().join(format!(
-        "owo-printd-cam-neg-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("owo-printd-cam-neg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let models = ModelLibrary::open(dir.join("models"))?;
-    let svc = Arc::new(PrintService::new(models));
-    let provider = Arc::new(SyntheticRgbaCameraProvider::new(16, 16));
+    let mut svc = PrintService::new(models);
+    let provider = Arc::new(SyntheticRgbaCameraBackend::new(16, 16));
+    register_camera_printer(&mut svc, "h2c-lab", Arc::clone(&provider));
+    let svc = Arc::new(svc);
     let (mut hub, daemon_sock) = UnixStream::pair()?;
 
     let daemon_task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        let provider: Arc<dyn CameraStreamProvider> = provider.clone();
-        async move { run_daemon_session_with_camera(daemon_sock, svc, Some(provider)).await }
+        async move { run_daemon_session(daemon_sock, svc).await }
     });
 
     perform_mock_owod_handshake(&mut hub).await?;
@@ -437,17 +560,41 @@ async fn owod_stream_open_handles_mismatched_tag_non_shm_fd_and_fails_closed_on_
 
 #[tokio::test]
 async fn owod_stream_open_prunes_finished_camera_tasks_across_max_streams() -> TestResult {
-    struct FailThenSucceedProvider {
+    struct FailThenSucceedBackend {
         fail_first: usize,
         calls: AtomicUsize,
+        telem_tx: watch::Sender<Option<PrinterTelemetry>>,
     }
 
     #[async_trait]
-    impl CameraStreamProvider for FailThenSucceedProvider {
-        async fn start_camera_stream(
+    impl PrinterBackend for FailThenSucceedBackend {
+        async fn connect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
+            self.telem_tx.subscribe()
+        }
+        async fn send_command(&self, _cmd: PrinterCommand) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn upload_3mf(
             &self,
-            _printer_id: Option<&str>,
-        ) -> Result<CameraFrameStream, PrintError> {
+            _file: std::fs::File,
+            target: UploadTarget,
+            _plate_index: u32,
+            _on_progress: ProgressCallback,
+        ) -> Result<UploadedProjectFile, PrintError> {
+            Ok(UploadedProjectFile {
+                remote_path: format!("/{}", target.remote_filename),
+                project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+                bytes_written: 0,
+                sha256_hex: "0".repeat(64),
+            })
+        }
+        async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call < self.fail_first {
                 return Err(PrintError::LanLiveviewDisabled("offline".to_owned()));
@@ -469,23 +616,27 @@ async fn owod_stream_open_prunes_finished_camera_tasks_across_max_streams() -> T
         }
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "owo-printd-cam-prune-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("owo-printd-cam-prune-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let models = ModelLibrary::open(dir.join("models"))?;
-    let svc = Arc::new(PrintService::new(models));
-    let provider = Arc::new(FailThenSucceedProvider {
-        fail_first: MAX_CAMERA_SHM_STREAMS + 2,
-        calls: AtomicUsize::new(0),
+    let mut svc = PrintService::new(models);
+    let (telem_tx, _) = watch::channel(None);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-lab".to_owned(),
+        name: "h2c-lab".to_owned(),
+        model: "bambu-h2c".to_owned(),
+        backend: Arc::new(FailThenSucceedBackend {
+            fail_first: MAX_CAMERA_SHM_STREAMS + 2,
+            calls: AtomicUsize::new(0),
+            telem_tx,
+        }) as Arc<dyn PrinterBackend>,
     });
+    let svc = Arc::new(svc);
     let (mut hub, daemon_sock) = UnixStream::pair()?;
 
     let daemon_task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        let provider: Arc<dyn CameraStreamProvider> = provider.clone();
-        async move { run_daemon_session_with_camera(daemon_sock, svc, Some(provider)).await }
+        async move { run_daemon_session(daemon_sock, svc).await }
     });
 
     perform_mock_owod_handshake(&mut hub).await?;
@@ -539,7 +690,10 @@ async fn owod_stream_open_prunes_finished_camera_tasks_across_max_streams() -> T
 fn rtsp_session_teardown_and_stderr_tail_helpers_enforce_bounds() -> TestResult {
     let info = parse_rtsp_session_header("LIVE555;timeout=40")?;
     assert_eq!(info.session_id, "LIVE555");
-    assert_eq!(keepalive_interval(info.timeout_secs), Duration::from_secs(20));
+    assert_eq!(
+        keepalive_interval(info.timeout_secs),
+        Duration::from_secs(20)
+    );
     assert_eq!(
         keepalive_interval(None),
         Duration::from_secs(DEFAULT_RTSP_KEEPALIVE_SECS)
@@ -598,9 +752,8 @@ mod rtsps_loopback {
             cert_sha256.push(char::from(HEX[usize::from(b >> 4)]));
             cert_sha256.push(char::from(HEX[usize::from(b & 0x0F)]));
         }
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            cert.signing_key.serialize_der(),
-        ));
+        let key_der =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
         let server_cfg = ServerConfig::builder_with_provider(lan_crypto_provider())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
@@ -690,8 +843,13 @@ mod rtsps_loopback {
         session_header: &'static str,
         stall_after_play: bool,
     ) -> TestResult<(u16, mpsc::Receiver<String>, tokio::task::JoinHandle<()>)> {
-        spawn_mock_rtsps_server_with_pre_play(acceptor, session_header, stall_after_play, Vec::new())
-            .await
+        spawn_mock_rtsps_server_with_pre_play(
+            acceptor,
+            session_header,
+            stall_after_play,
+            Vec::new(),
+        )
+        .await
     }
 
     async fn spawn_mock_rtsps_server_with_pre_play(
@@ -714,7 +872,8 @@ mod rtsps_loopback {
             let mut reader = BufReader::new(tls);
 
             // Handshake: OPTIONS -> DESCRIBE -> SETUP -> PLAY
-            let sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n";
+            let sdp =
+                "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n";
             loop {
                 let Ok(Some((method, _uri, headers))) = read_rtsp_req(&mut reader).await else {
                     return;
@@ -731,7 +890,9 @@ mod rtsps_loopback {
                 }
 
                 let resp = match method.as_str() {
-                    "OPTIONS" => format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n"),
+                    "OPTIONS" => format!(
+                        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n"
+                    ),
                     "DESCRIBE" => format!(
                         "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
                         sdp.len()
@@ -842,7 +1003,10 @@ mod rtsps_loopback {
             }
         }
         assert!(frames_received >= 1, "expected RTP H.264 frames");
-        assert!(saw_keepalive, "expected periodic OPTIONS keep-alive with Session: SESS42");
+        assert!(
+            saw_keepalive,
+            "expected periodic OPTIONS keep-alive with Session: SESS42"
+        );
 
         // Drop the camera stream receiver and verify clean TEARDOWN is sent.
         drop(stream);
@@ -856,7 +1020,10 @@ mod rtsps_loopback {
                 break;
             }
         }
-        assert!(saw_teardown, "expected clean TEARDOWN:SESS42 on stream drop");
+        assert!(
+            saw_teardown,
+            "expected clean TEARDOWN:SESS42 on stream drop"
+        );
 
         server_task.abort();
         Ok(())
@@ -957,6 +1124,50 @@ mod rtsps_loopback {
         assert!(!frame.bytes.is_empty());
 
         drop(stream);
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_6000_enforces_stream_read_timeout_on_stall() -> TestResult {
+        let tls = generate_loopback_tls()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let acceptor = tls.acceptor.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await
+                && let Ok(mut tls_stream) = acceptor.accept(tcp).await
+            {
+                let mut auth = [0u8; owo_printd::bambu::LEGACY_AUTH_PACKET_LEN];
+                let _ = tokio::io::AsyncReadExt::read_exact(&mut tls_stream, &mut auth).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let guard = LanGuard::allow_loopback_for_tests();
+        let addr = guard.parse_socket_addr(&format!("127.0.0.1:{port}"))?;
+        let mut cfg = BambuCameraConfig::new(
+            addr,
+            TEST_SERIAL,
+            PrinterModel::P1S,
+            CameraProtocol::LegacyJpeg6000,
+            Some(tls.cert_sha256),
+        )?;
+        cfg.stream_read_timeout = Duration::from_millis(200);
+
+        let streamer = BambuCameraStreamer::new(cfg, test_credentials()?)?;
+        let mut stream = streamer.start_stream().await?;
+        let item = timeout(Duration::from_secs(2), stream.recv())
+            .await?
+            .ok_or("expected stall error before EOF")?;
+        let Err(PrintError::ProtocolError(msg)) = item else {
+            return Err(format!("expected stall ProtocolError, got {item:?}").into());
+        };
+        assert!(
+            msg.contains("stalled"),
+            "expected stall diagnostic in error message, got: {msg}"
+        );
+
         server_task.abort();
         Ok(())
     }

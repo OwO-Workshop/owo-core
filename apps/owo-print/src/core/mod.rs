@@ -13,7 +13,7 @@ pub mod local_network;
 pub mod printer_id;
 pub mod safety;
 
-pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
+pub use backend::{CameraFrameStream, CameraShmSession, PrinterBackend, ProgressCallback};
 pub use config::{
     CameraProtocol, DEFAULT_CONFIG_REL_PATH, DaemonConfig, FleetConfig, MAX_CONFIG_TOML_BYTES,
     PRINT_SCHEMA_VERSION, PrinterBackendKind, PrinterProfile, SafetyConfig, SlicerBackendKind,

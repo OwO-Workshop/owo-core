@@ -25,8 +25,8 @@ use owo_printd::core::domain::{
 };
 use owo_printd::core::error::PrintError;
 use owo_printd::daemon::{
-    ReconnectConfig, connect_and_run_with_shutdown, connect_and_run_with_shutdown_camera_and_policy,
-    read_json_frame, run_daemon_session, write_json_frame,
+    DaemonConnectOptions, ReconnectConfig, connect_and_run, read_json_frame, run_daemon_session,
+    write_json_frame,
 };
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::{PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, PrinterEntry};
@@ -176,7 +176,10 @@ async fn accept_minimal_handshake(
         .ok_or("missing hello frame")?;
     assert_eq!(hello.get("method"), Some(&json!("hello")));
     assert_eq!(hello["params"]["role"], json!("product"));
-    assert_eq!(hello["params"]["client"]["service_id"], json!(PRINT_SERVICE_ID));
+    assert_eq!(
+        hello["params"]["client"]["service_id"],
+        json!(PRINT_SERVICE_ID)
+    );
     write_json_frame(
         server,
         &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
@@ -222,7 +225,16 @@ async fn daemon_reconnects_after_owod_socket_drop() -> Result<(), Box<dyn std::e
         max_backoff: Duration::from_millis(200),
     };
     let daemon_task = tokio::spawn(async move {
-        connect_and_run_with_shutdown(&sock_clone, svc_clone, cfg, shutdown_rx).await
+        connect_and_run(
+            &sock_clone,
+            svc_clone,
+            DaemonConnectOptions {
+                reconnect: cfg,
+                shutdown: Some(shutdown_rx),
+                ..DaemonConnectOptions::default()
+            },
+        )
+        .await
     });
 
     // Session 1: accept, handshake, then drop the socket to simulate an abrupt owod restart.
@@ -386,7 +398,10 @@ fn owo_component_manifest_conforms_to_v2_schema() -> Result<(), Box<dyn std::err
     assert_eq!(manifest["service_id"], json!("print"));
     assert_eq!(manifest["transport"], json!("owod"));
     assert_eq!(manifest["bundle_name"], json!("OwO Print.app"));
-    assert_eq!(manifest["executable_rel"], json!("Contents/MacOS/owo-printd"));
+    assert_eq!(
+        manifest["executable_rel"],
+        json!("Contents/MacOS/owo-printd")
+    );
     assert_eq!(manifest["launch"]["bundle_name"], json!("OwO Print.app"));
     assert_eq!(
         manifest["launch"]["executable_rel"],
@@ -453,7 +468,15 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
     let (_tx1, rx1) = watch::channel(false);
     let res_dir = tokio::time::timeout(
         Duration::from_secs(2),
-        connect_and_run_with_shutdown(&bad_dir_sock, Arc::clone(&svc), cfg, rx1),
+        connect_and_run(
+            &bad_dir_sock,
+            Arc::clone(&svc),
+            DaemonConnectOptions {
+                reconnect: cfg,
+                shutdown: Some(rx1),
+                ..DaemonConnectOptions::default()
+            },
+        ),
     )
     .await?;
     assert!(
@@ -471,7 +494,15 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
     let (_tx2, rx2) = watch::channel(false);
     let res_sock = tokio::time::timeout(
         Duration::from_secs(2),
-        connect_and_run_with_shutdown(&bad_sock, Arc::clone(&svc), cfg, rx2),
+        connect_and_run(
+            &bad_sock,
+            Arc::clone(&svc),
+            DaemonConnectOptions {
+                reconnect: cfg,
+                shutdown: Some(rx2),
+                ..DaemonConnectOptions::default()
+            },
+        ),
     )
     .await?;
     assert!(
@@ -488,7 +519,15 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
     let (_tx3, rx3) = watch::channel(false);
     let res_sym = tokio::time::timeout(
         Duration::from_secs(2),
-        connect_and_run_with_shutdown(&sym_sock, Arc::clone(&svc), cfg, rx3),
+        connect_and_run(
+            &sym_sock,
+            Arc::clone(&svc),
+            DaemonConnectOptions {
+                reconnect: cfg,
+                shutdown: Some(rx3),
+                ..DaemonConnectOptions::default()
+            },
+        ),
     )
     .await?;
     assert!(
@@ -503,7 +542,15 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
     let (_tx4, rx4) = watch::channel(false);
     let res_sym_dir = tokio::time::timeout(
         Duration::from_secs(2),
-        connect_and_run_with_shutdown(&sym_dir_sock, Arc::clone(&svc), cfg, rx4),
+        connect_and_run(
+            &sym_dir_sock,
+            Arc::clone(&svc),
+            DaemonConnectOptions {
+                reconnect: cfg,
+                shutdown: Some(rx4),
+                ..DaemonConnectOptions::default()
+            },
+        ),
     )
     .await?;
     assert!(
@@ -520,18 +567,21 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
     let (_tx5, rx5) = watch::channel(false);
     let res_untrusted = tokio::time::timeout(
         Duration::from_secs(2),
-        connect_and_run_with_shutdown_camera_and_policy(
+        connect_and_run(
             &real_sock,
             Arc::clone(&svc),
-            None,
-            cfg,
-            untrusted_policy,
-            rx5,
+            DaemonConnectOptions {
+                reconnect: cfg,
+                peer_auth: Some(untrusted_policy),
+                shutdown: Some(rx5),
+            },
         ),
     )
     .await?;
     assert!(
-        res_untrusted.as_ref().is_err_and(|e| e.is_security_halted()),
+        res_untrusted
+            .as_ref()
+            .is_err_and(|e| e.is_security_halted()),
         "untrusted peer must fail closed with SecurityHalted, got: {res_untrusted:?}"
     );
 
@@ -558,7 +608,8 @@ async fn adversarial_framing_rejects_deep_json_and_reserved_header_bits()
     writer.write_all(deep_bytes).await?;
     writer.flush().await?;
 
-    let deep_res = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut reader)).await?;
+    let deep_res =
+        tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut reader)).await?;
     assert!(
         deep_res.is_err(),
         "JSON depth 65 (> MAX_JSON_DEPTH=64) must be rejected, got: {deep_res:?}"
@@ -629,11 +680,14 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
     let (_tx_inv, rx_inv) = watch::channel(false);
     let inv_res = tokio::time::timeout(
         Duration::from_secs(2),
-        connect_and_run_with_shutdown(
+        connect_and_run(
             Path::new("/tmp/../etc/owod.sock"),
             Arc::clone(&svc),
-            cfg,
-            rx_inv,
+            DaemonConnectOptions {
+                reconnect: cfg,
+                shutdown: Some(rx_inv),
+                ..DaemonConnectOptions::default()
+            },
         ),
     )
     .await?;
@@ -663,7 +717,15 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
         let (_tx, rx) = watch::channel(false);
         let res = tokio::time::timeout(
             Duration::from_secs(2),
-            connect_and_run_with_shutdown(&sock_path, Arc::clone(&svc), cfg, rx),
+            connect_and_run(
+                &sock_path,
+                Arc::clone(&svc),
+                DaemonConnectOptions {
+                    reconnect: cfg,
+                    shutdown: Some(rx),
+                    ..DaemonConnectOptions::default()
+                },
+            ),
         )
         .await?;
         assert!(
@@ -703,7 +765,15 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
     let (_tx_c, rx_c) = watch::channel(false);
     let conflict_res = tokio::time::timeout(
         Duration::from_secs(2),
-        connect_and_run_with_shutdown(&conflict_sock, svc, cfg, rx_c),
+        connect_and_run(
+            &conflict_sock,
+            svc,
+            DaemonConnectOptions {
+                reconnect: cfg,
+                shutdown: Some(rx_c),
+                ..DaemonConnectOptions::default()
+            },
+        ),
     )
     .await?;
     assert!(

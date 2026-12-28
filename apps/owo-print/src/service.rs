@@ -3,24 +3,25 @@
 //! Lean 13-tool `AbilityManifest`, compact `PrintViewState` (`<= 4_096` B JSON) builder,
 //! and `PrintService` action dispatcher for `owo-printd`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::core::backend::PrinterBackend;
+use crate::core::backend::{CameraShmSession, PrinterBackend};
 use crate::core::domain::{
     AmsMapping, AmsSlotRef, LightMode, PrinterCommand, PrinterModel, PrinterTelemetry,
     ProjectFileRequest, SpeedProfile, UploadTarget,
 };
+use crate::core::error::PrintError;
 use crate::core::safety::TempCaps;
 use crate::models::ModelLibrary;
 use crate::shm_camera::ShmCameraWriter;
@@ -37,6 +38,9 @@ use crate::slicer::{
 
 /// Canonical `owod` service identifier.
 pub const PRINT_SERVICE_ID: &str = "print";
+
+/// Maximum concurrent `stream.open` SHM camera feeds owned by one `PrintService`.
+pub const MAX_CAMERA_SHM_STREAMS: usize = 16;
 
 /// Canonical `owod` `StateTable` key for live printer status.
 pub const PRINT_STATUS_STATE_KEY: &str = "print.status";
@@ -161,30 +165,21 @@ pub fn print_ability_manifest() -> AbilityManifest {
         cmd(
             "print.get_status",
             "Get live printer telemetry, temperatures, active job, and loaded AMS trays.",
-            object_schema(
-                json!({ "printer_id": { "type": "string" } }),
-                &[],
-            ),
+            object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
             "read_only",
             false,
         ),
         cmd(
             "print.get_camera_frame",
             "Get metadata for the latest local printer bed camera frame.",
-            object_schema(
-                json!({ "printer_id": { "type": "string" } }),
-                &[],
-            ),
+            object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
             "read_only",
             false,
         ),
         cmd(
             "print.list_models",
             "List local 3D models (.stl, .3mf, .step) with optional case-insensitive token query.",
-            object_schema(
-                json!({ "query": { "type": "string" } }),
-                &[],
-            ),
+            object_schema(json!({ "query": { "type": "string" } }), &[]),
             "read_only",
             false,
         ),
@@ -233,30 +228,21 @@ pub fn print_ability_manifest() -> AbilityManifest {
         cmd(
             "print.pause_job",
             "Pause the currently running print job.",
-            object_schema(
-                json!({ "printer_id": { "type": "string" } }),
-                &[],
-            ),
+            object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
             "write",
             false,
         ),
         cmd(
             "print.resume_job",
             "Resume a paused print job.",
-            object_schema(
-                json!({ "printer_id": { "type": "string" } }),
-                &[],
-            ),
+            object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
             "write",
             false,
         ),
         cmd(
             "print.cancel_job",
             "Cancel and stop the active print job.",
-            object_schema(
-                json!({ "printer_id": { "type": "string" } }),
-                &[],
-            ),
+            object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
             "physical",
             true,
         ),
@@ -371,9 +357,17 @@ pub fn build_print_view_state_payload(
     if let Some(rem) = t.remaining_minutes {
         map.insert("remaining_mins".to_owned(), json!(rem));
     }
-    if let Some(active_noz) = t.nozzles.iter().find(|n| n.is_active).or_else(|| t.nozzles.first()) {
+    if let Some(active_noz) = t
+        .nozzles
+        .iter()
+        .find(|n| n.is_active)
+        .or_else(|| t.nozzles.first())
+    {
         map.insert("nozzle_c".to_owned(), json!(active_noz.temp_c));
-        map.insert("nozzle_target_c".to_owned(), json!(active_noz.target_temp_c));
+        map.insert(
+            "nozzle_target_c".to_owned(),
+            json!(active_noz.target_temp_c),
+        );
     }
     if let Some(bed) = t.bed_temp_c {
         map.insert("bed_c".to_owned(), json!(bed));
@@ -397,7 +391,11 @@ pub fn build_print_view_state_payload(
             if ams_slots.len() >= 16 {
                 break;
             }
-            let slot_num = unit.id.saturating_mul(4).saturating_add(tray.id).saturating_add(1);
+            let slot_num = unit
+                .id
+                .saturating_mul(4)
+                .saturating_add(tray.id)
+                .saturating_add(1);
             let material = tray.material.as_deref().unwrap_or("PLA");
             let raw_color = tray.color_rgba.as_deref().unwrap_or("CCCCCCFF");
             let color_hex = normalize_hex_color(raw_color);
@@ -414,7 +412,10 @@ pub fn build_print_view_state_payload(
     map.insert("ams".to_owned(), Value::Array(ams_slots));
 
     if let Some(code) = t.print_error.filter(|&c| c != 0) {
-        map.insert("print_error".to_owned(), Value::String(format!("{code:08X}")));
+        map.insert(
+            "print_error".to_owned(),
+            Value::String(format!("{code:08X}")),
+        );
     }
     if !t.hms_alerts.is_empty() {
         let alerts: Vec<Value> = t
@@ -544,6 +545,53 @@ impl PrinterEntry {
     }
 }
 
+/// One reserved or live SHM camera feed owned by [`PrintService`].
+enum CameraShmSlot {
+    /// Slot reserved for `stream_id` before the backend session starts.
+    Starting {
+        /// Printer that will own this feed.
+        printer_id: String,
+        /// Writer mapped from the inbound `SCM_RIGHTS` SHM fd.
+        writer: Arc<ShmCameraWriter>,
+    },
+    /// Backend session is writing frames into `writer`.
+    Active {
+        /// Printer that owns this feed.
+        printer_id: String,
+        /// Writer mapped from the inbound `SCM_RIGHTS` SHM fd.
+        writer: Arc<ShmCameraWriter>,
+        /// Stoppable camera session for this slot.
+        session: CameraShmSession,
+    },
+}
+
+impl CameraShmSlot {
+    fn printer_id(&self) -> &str {
+        match self {
+            Self::Starting { printer_id, .. } | Self::Active { printer_id, .. } => printer_id,
+        }
+    }
+
+    fn writer(&self) -> &Arc<ShmCameraWriter> {
+        match self {
+            Self::Starting { writer, .. } | Self::Active { writer, .. } => writer,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Starting { .. } => false,
+            Self::Active { session, .. } => session.is_finished(),
+        }
+    }
+
+    fn stop(self) {
+        if let Self::Active { mut session, .. } = self {
+            session.stop();
+        }
+    }
+}
+
 /// Core `owo-printd` service handling all 13 `AbilityManifest` actions.
 pub struct PrintService {
     printers: BTreeMap<String, PrinterEntry>,
@@ -551,7 +599,8 @@ pub struct PrintService {
     models: ModelLibrary,
     slicer: Option<Arc<dyn SlicerBackend>>,
     profiles_dir: Option<PathBuf>,
-    shm_camera: Option<Arc<ShmCameraWriter>>,
+    /// Live `stream.open` SHM camera feeds keyed by `stream_id`.
+    camera_streams: Mutex<HashMap<u32, CameraShmSlot>>,
 }
 
 impl PrintService {
@@ -564,7 +613,7 @@ impl PrintService {
             models,
             slicer: None,
             profiles_dir: None,
-            shm_camera: None,
+            camera_streams: Mutex::new(HashMap::new()),
         }
     }
 
@@ -586,11 +635,180 @@ impl PrintService {
         self.profiles_dir = Some(dir);
     }
 
-    /// Attaches a `ShmCameraWriter` for camera frame status reporting.
-    pub fn set_shm_camera(&mut self, writer: Arc<ShmCameraWriter>) {
-        self.shm_camera = Some(writer);
+    fn lock_camera_streams(&self) -> std::sync::MutexGuard<'_, HashMap<u32, CameraShmSlot>> {
+        self.camera_streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn prune_finished_camera_streams_locked(slots: &mut HashMap<u32, CameraShmSlot>) {
+        slots.retain(|_, slot| !slot.is_finished());
+    }
+
+    /// Returns `true` when `PrintService` has at least one registered printer.
+    #[must_use]
+    pub fn has_printers(&self) -> bool {
+        !self.printers.is_empty()
+    }
+
+    /// Returns `true` when a new SHM camera stream can be accepted for `stream_id`.
+    #[must_use]
+    pub fn can_accept_camera_stream(&self, stream_id: u32) -> bool {
+        let mut slots = self.lock_camera_streams();
+        Self::prune_finished_camera_streams_locked(&mut slots);
+        slots.contains_key(&stream_id) || slots.len() < MAX_CAMERA_SHM_STREAMS
+    }
+
+    /// Resolves the printer that should own an inbound camera SHM stream.
+    pub fn resolve_camera_printer_id(
+        &self,
+        printer_id: Option<&str>,
+    ) -> Result<String, PrintError> {
+        if self.printers.is_empty() {
+            return Err(PrintError::ConfigError(
+                "no printers configured for camera streaming".to_owned(),
+            ));
+        }
+        if let Some(id) = printer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .printers
+                .get(id)
+                .map(|entry| entry.id.clone())
+                .ok_or_else(|| PrintError::ConfigError(format!("unknown printer_id '{id}'")));
+        }
+        self.default_printer_id
+            .clone()
+            .or_else(|| self.printers.keys().next().cloned())
+            .ok_or_else(|| {
+                PrintError::ConfigError("no printers configured for camera streaming".to_owned())
+            })
+    }
+
+    /// Occupies a SHM camera slot, replacing any previous session with the same `stream_id`.
+    pub fn reserve_camera_shm_stream(
+        &self,
+        stream_id: u32,
+        printer_id: String,
+        writer: Arc<ShmCameraWriter>,
+    ) -> Result<(), PrintError> {
+        let mut slots = self.lock_camera_streams();
+        Self::prune_finished_camera_streams_locked(&mut slots);
+        if !slots.contains_key(&stream_id) && slots.len() >= MAX_CAMERA_SHM_STREAMS {
+            return Err(PrintError::ProtocolError(format!(
+                "max {MAX_CAMERA_SHM_STREAMS} concurrent SHM camera streams reached"
+            )));
+        }
+        if let Some(prev) = slots.insert(stream_id, CameraShmSlot::Starting { printer_id, writer })
+        {
+            prev.stop();
+        }
+        Ok(())
+    }
+
+    /// Starts the reserved camera session for `stream_id`.
+    pub async fn start_reserved_camera_shm_stream(&self, stream_id: u32) -> Result<(), PrintError> {
+        let (printer_id, writer) = {
+            let slots = self.lock_camera_streams();
+            match slots.get(&stream_id) {
+                Some(CameraShmSlot::Starting { printer_id, writer }) => {
+                    (printer_id.clone(), Arc::clone(writer))
+                }
+                Some(CameraShmSlot::Active { .. }) => return Ok(()),
+                None => {
+                    return Err(PrintError::ProtocolError(format!(
+                        "no reserved camera stream for stream_id={stream_id}"
+                    )));
+                }
+            }
+        };
+        let backend = self
+            .printers
+            .get(&printer_id)
+            .map(|entry| Arc::clone(&entry.backend))
+            .ok_or_else(|| PrintError::ConfigError(format!("unknown printer_id '{printer_id}'")))?;
+        match backend.start_camera_shm_stream(Arc::clone(&writer)).await {
+            Ok(session) => {
+                let mut slots = self.lock_camera_streams();
+                match slots.get(&stream_id) {
+                    Some(CameraShmSlot::Starting {
+                        printer_id: reserved_printer,
+                        writer: reserved_writer,
+                    }) if reserved_printer == &printer_id
+                        && Arc::ptr_eq(reserved_writer, &writer) =>
+                    {
+                        let writer = Arc::clone(reserved_writer);
+                        let printer_id = reserved_printer.clone();
+                        slots.insert(
+                            stream_id,
+                            CameraShmSlot::Active {
+                                printer_id,
+                                writer,
+                                session,
+                            },
+                        );
+                        Ok(())
+                    }
+                    _ => {
+                        let mut session = session;
+                        session.stop();
+                        Ok(())
+                    }
+                }
+            }
+            Err(err) => {
+                let mut slots = self.lock_camera_streams();
+                let same_reservation = matches!(
+                    slots.get(&stream_id),
+                    Some(CameraShmSlot::Starting {
+                        printer_id: reserved_printer,
+                        writer: reserved_writer,
+                    }) if reserved_printer == &printer_id
+                        && Arc::ptr_eq(reserved_writer, &writer)
+                );
+                if same_reservation && let Some(slot) = slots.remove(&stream_id) {
+                    slot.stop();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Reserves and starts a live SHM camera stream owned by this service.
+    pub async fn open_camera_shm_stream(
+        &self,
+        stream_id: u32,
+        printer_id: Option<&str>,
+        writer: Arc<ShmCameraWriter>,
+    ) -> Result<(), PrintError> {
+        let resolved = self.resolve_camera_printer_id(printer_id)?;
+        self.reserve_camera_shm_stream(stream_id, resolved, writer)?;
+        self.start_reserved_camera_shm_stream(stream_id).await
+    }
+
+    /// Stops and removes the SHM camera stream identified by `stream_id`.
+    pub fn close_camera_stream(&self, stream_id: u32) {
+        let mut slots = self.lock_camera_streams();
+        if let Some(slot) = slots.remove(&stream_id) {
+            slot.stop();
+        }
+    }
+
+    /// Stops every active SHM camera stream owned by this service.
+    pub fn close_all_camera_streams(&self) {
+        let mut slots = self.lock_camera_streams();
+        for (_, slot) in slots.drain() {
+            slot.stop();
+        }
+    }
+}
+
+impl Drop for PrintService {
+    fn drop(&mut self) {
+        self.close_all_camera_streams();
+    }
+}
+
+impl PrintService {
     /// Returns a live telemetry watch receiver for the default (or first) registered printer.
     #[must_use]
     pub fn default_telemetry_receiver(
@@ -639,9 +857,18 @@ impl PrintService {
             "list_profiles" => self.call_list_profiles(),
             "slice" => self.call_slice(args),
             "start_job" => self.call_start_job(args).await,
-            "pause_job" => self.call_simple_cmd(args, PrinterCommand::Pause, "paused").await,
-            "resume_job" => self.call_simple_cmd(args, PrinterCommand::Resume, "resumed").await,
-            "cancel_job" => self.call_simple_cmd(args, PrinterCommand::Stop, "cancelled").await,
+            "pause_job" => {
+                self.call_simple_cmd(args, PrinterCommand::Pause, "paused")
+                    .await
+            }
+            "resume_job" => {
+                self.call_simple_cmd(args, PrinterCommand::Resume, "resumed")
+                    .await
+            }
+            "cancel_job" => {
+                self.call_simple_cmd(args, PrinterCommand::Stop, "cancelled")
+                    .await
+            }
             "set_temperatures" => self.call_set_temperatures(args).await,
             "set_speed" => self.call_set_speed(args).await,
             "control_aux" => self.call_control_aux(args).await,
@@ -657,9 +884,7 @@ impl PrintService {
             .values()
             .map(|p| {
                 let telem = p.backend.telemetry_receiver().borrow().clone();
-                let state = telem
-                    .as_ref()
-                    .map_or("offline", |t| t.gcode_state.as_str());
+                let state = telem.as_ref().map_or("offline", |t| t.gcode_state.as_str());
                 json!({
                     "id": p.id,
                     "name": p.name,
@@ -673,7 +898,10 @@ impl PrintService {
         out
     }
 
-    fn call_get_status(&self, args: &Map<String, Value>) -> Result<Map<String, Value>, ServiceError> {
+    fn call_get_status(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, ServiceError> {
         let entry = self.resolve_printer(args)?;
         let telemetry = entry.backend.telemetry_receiver().borrow().clone();
         Ok(build_print_view_state_payload(
@@ -683,6 +911,15 @@ impl PrintService {
         ))
     }
 
+    fn live_camera_writer_for_printer(&self, printer_id: &str) -> Option<Arc<ShmCameraWriter>> {
+        let mut slots = self.lock_camera_streams();
+        Self::prune_finished_camera_streams_locked(&mut slots);
+        slots
+            .values()
+            .find(|slot| slot.printer_id() == printer_id)
+            .map(|slot| Arc::clone(slot.writer()))
+    }
+
     fn call_get_camera_frame(
         &self,
         args: &Map<String, Value>,
@@ -690,22 +927,34 @@ impl PrintService {
         let entry = self.resolve_printer(args)?;
         let mut out = Map::new();
         out.insert("printer_id".to_owned(), Value::String(entry.id.clone()));
-        if let Some(ref writer) = self.shm_camera
-            && let Some(frame) = writer.read_latest_frame()
-        {
-            out.insert("available".to_owned(), Value::Bool(true));
-            out.insert("width".to_owned(), json!(frame.width));
-            out.insert("height".to_owned(), json!(frame.height));
-            out.insert("timestamp_ms".to_owned(), json!(frame.timestamp_ms));
-            out.insert("format".to_owned(), Value::String("owor_rgba8".to_owned()));
-            out.insert("seq".to_owned(), json!(writer.seq()));
-            return Ok(out);
+        // Seqlock readers can miss a committed frame while the producer is mid-write.
+        // Retry immediately while a live slot exists; never sleep on the current-thread runtime.
+        for _ in 0..32 {
+            let Some(writer) = self.live_camera_writer_for_printer(&entry.id) else {
+                break;
+            };
+            if let Some(frame) = writer.read_latest_frame() {
+                out.insert("available".to_owned(), Value::Bool(true));
+                out.insert("width".to_owned(), json!(frame.width));
+                out.insert("height".to_owned(), json!(frame.height));
+                out.insert("timestamp_ms".to_owned(), json!(frame.timestamp_ms));
+                out.insert("format".to_owned(), Value::String("owor_rgba8".to_owned()));
+                out.insert("seq".to_owned(), json!(writer.seq()));
+                return Ok(out);
+            }
+            if writer.seq() == 0 {
+                break;
+            }
+            std::hint::spin_loop();
         }
         out.insert("available".to_owned(), Value::Bool(false));
         Ok(out)
     }
 
-    fn call_list_models(&self, args: &Map<String, Value>) -> Result<Map<String, Value>, ServiceError> {
+    fn call_list_models(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, ServiceError> {
         let query = args.get("query").and_then(Value::as_str);
         let models = self
             .models
@@ -788,7 +1037,9 @@ impl PrintService {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServiceError::InvalidParams("missing required 'model' argument".to_owned()))?;
+            .ok_or_else(|| {
+                ServiceError::InvalidParams("missing required 'model' argument".to_owned())
+            })?;
 
         // Resolve either an existing path or a query/name in the local model library.
         let model_path = {
@@ -800,13 +1051,9 @@ impl PrintService {
                     .models
                     .list_models(Some(model_arg))
                     .map_err(|e| ServiceError::Failed(e.to_string()))?;
-                matches
-                    .into_iter()
-                    .next()
-                    .map(|m| m.path)
-                    .ok_or_else(|| {
-                        ServiceError::NotFound(format!("no local model matches '{model_arg}'"))
-                    })?
+                matches.into_iter().next().map(|m| m.path).ok_or_else(|| {
+                    ServiceError::NotFound(format!("no local model matches '{model_arg}'"))
+                })?
             }
         };
 
@@ -842,15 +1089,15 @@ impl PrintService {
         let target_model = target_printer
             .map(PrinterEntry::parsed_model)
             .unwrap_or(PrinterModel::H2C);
-        let live_telemetry = target_printer
-            .and_then(|entry| entry.backend.telemetry_receiver().borrow().clone());
+        let live_telemetry =
+            target_printer.and_then(|entry| entry.backend.telemetry_receiver().borrow().clone());
 
         let matched_tray_json = if let Some(color) = color_hint {
             let telemetry = live_telemetry.as_ref().ok_or_else(|| {
                 ServiceError::Failed("printer telemetry unavailable for color matching".to_owned())
             })?;
-            let mut trays = loaded_trays(telemetry, None)
-                .map_err(|e| ServiceError::Failed(e.to_string()))?;
+            let mut trays =
+                loaded_trays(telemetry, None).map_err(|e| ServiceError::Failed(e.to_string()))?;
             if use_ams_hint == Some(false) {
                 trays.retain(|tray| matches!(tray.source, TraySource::External));
             }
@@ -970,7 +1217,9 @@ impl PrintService {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ServiceError::InvalidParams("missing required 'file' argument".to_owned()))?;
+            .ok_or_else(|| {
+                ServiceError::InvalidParams("missing required 'file' argument".to_owned())
+            })?;
         let plate_index = parse_plate_index(args)?;
         let use_ams_arg = parse_optional_bool(args, "use_ams")?;
         let explicit_mapping = parse_explicit_ams_mapping(args)?;
@@ -984,8 +1233,7 @@ impl PrintService {
             }
             if use_ams_arg == Some(false) && mapping.uses_ams() {
                 return Err(ServiceError::InvalidParams(
-                    "cannot set use_ams=false when explicit mapping targets an AMS tray"
-                        .to_owned(),
+                    "cannot set use_ams=false when explicit mapping targets an AMS tray".to_owned(),
                 ));
             }
         }
@@ -1140,36 +1388,38 @@ impl PrintService {
         let temp_caps = entry.temp_caps();
 
         // Validate every requested heater cap upfront so a rejected target never partially heats.
-        let parse_heater = |key: &str,
-                            validate: fn(&TempCaps, f64) -> Result<u16, crate::core::error::PrintError>|
-         -> Result<Option<u16>, ServiceError> {
-            match args.get(key) {
-                None | Some(Value::Null) => Ok(None),
-                Some(raw) => {
-                    let val = raw.as_f64().ok_or_else(|| {
-                        ServiceError::InvalidParams(format!("{key} must be a number"))
-                    })?;
-                    validate(&temp_caps, val)
-                        .map(Some)
-                        .map_err(|e| ServiceError::InvalidParams(e.to_string()))
+        let parse_heater =
+            |key: &str,
+             validate: fn(&TempCaps, f64) -> Result<u16, crate::core::error::PrintError>|
+             -> Result<Option<u16>, ServiceError> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(raw) => {
+                        let val = raw.as_f64().ok_or_else(|| {
+                            ServiceError::InvalidParams(format!("{key} must be a number"))
+                        })?;
+                        validate(&temp_caps, val)
+                            .map(Some)
+                            .map_err(|e| ServiceError::InvalidParams(e.to_string()))
+                    }
                 }
-            }
-        };
-
-        let nozzle_target = if let Some(target_c) = parse_heater("nozzle_c", TempCaps::validate_nozzle)? {
-            let extruder_index = match args.get("extruder_index") {
-                None | Some(Value::Null) => 0,
-                Some(raw_ext) => raw_ext
-                    .as_u64()
-                    .and_then(|v| u8::try_from(v).ok())
-                    .ok_or_else(|| {
-                        ServiceError::InvalidParams("extruder_index out of range".to_owned())
-                    })?,
             };
-            Some((extruder_index, target_c))
-        } else {
-            None
-        };
+
+        let nozzle_target =
+            if let Some(target_c) = parse_heater("nozzle_c", TempCaps::validate_nozzle)? {
+                let extruder_index = match args.get("extruder_index") {
+                    None | Some(Value::Null) => 0,
+                    Some(raw_ext) => raw_ext
+                        .as_u64()
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| {
+                            ServiceError::InvalidParams("extruder_index out of range".to_owned())
+                        })?,
+                };
+                Some((extruder_index, target_c))
+            } else {
+                None
+            };
         let bed_target = parse_heater("bed_c", TempCaps::validate_bed)?;
         let chamber_target = parse_heater("chamber_c", TempCaps::validate_chamber)?;
 
@@ -1216,10 +1466,9 @@ impl PrintService {
         args: &Map<String, Value>,
     ) -> Result<Map<String, Value>, ServiceError> {
         let entry = self.resolve_printer(args)?;
-        let speed_str = args
-            .get("speed")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ServiceError::InvalidParams("missing required 'speed' argument".to_owned()))?;
+        let speed_str = args.get("speed").and_then(Value::as_str).ok_or_else(|| {
+            ServiceError::InvalidParams("missing required 'speed' argument".to_owned())
+        })?;
         let profile = match speed_str.trim().to_ascii_lowercase().as_str() {
             "silent" => SpeedProfile::Silent,
             "standard" => SpeedProfile::Standard,
@@ -1307,7 +1556,9 @@ fn parse_plate_index(args: &Map<String, Value>) -> Result<u32, ServiceError> {
     Ok(value)
 }
 
-fn parse_explicit_ams_mapping(args: &Map<String, Value>) -> Result<Option<AmsMapping>, ServiceError> {
+fn parse_explicit_ams_mapping(
+    args: &Map<String, Value>,
+) -> Result<Option<AmsMapping>, ServiceError> {
     let a = args.get("ams_id").filter(|v| !v.is_null());
     let s = args.get("slot_id").filter(|v| !v.is_null());
     match (a, s) {
@@ -1343,7 +1594,9 @@ fn parse_part_filaments(args: &Map<String, Value>) -> Result<Vec<PartFilament>, 
         Some(v) => v,
     };
     let items = raw.as_array().ok_or_else(|| {
-        ServiceError::InvalidParams("'part_filaments' must be an array of '<object>=<filament>' strings".to_owned())
+        ServiceError::InvalidParams(
+            "'part_filaments' must be an array of '<object>=<filament>' strings".to_owned(),
+        )
     })?;
     items
         .iter()
@@ -1464,7 +1717,10 @@ fn validate_local_job_archive(
         ));
     }
     let local_path = Path::new(file_arg);
-    if local_path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if local_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(ServiceError::InvalidParams(
             "job file path must not contain '..' traversal".to_owned(),
         ));
@@ -1513,9 +1769,9 @@ fn validate_local_job_archive(
         &InspectLimits::default(),
     )
     .map_err(|e| ServiceError::InvalidParams(format!("pre-upload 3MF safety check failed: {e}")))?;
-    safety_report
-        .validate_against(temp_caps)
-        .map_err(|e| ServiceError::InvalidParams(format!("pre-upload safety gate rejected job: {e}")))?;
+    safety_report.validate_against(temp_caps).map_err(|e| {
+        ServiceError::InvalidParams(format!("pre-upload safety gate rejected job: {e}"))
+    })?;
 
     file.seek(SeekFrom::Start(0))
         .map_err(|e| ServiceError::Failed(format!("failed to rewind validated archive: {e}")))?;
@@ -1532,8 +1788,9 @@ fn validate_local_job_archive(
             },
         )
         .ok();
-        file.seek(SeekFrom::Start(0))
-            .map_err(|e| ServiceError::Failed(format!("failed to rewind validated archive: {e}")))?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| {
+            ServiceError::Failed(format!("failed to rewind validated archive: {e}"))
+        })?;
         parsed
     } else {
         None
@@ -1579,9 +1836,10 @@ mod tests {
             !surf_bytes.is_empty()
                 && surf_bytes.len() <= 32
                 && (surf_bytes[0].is_ascii_lowercase() || surf_bytes[0].is_ascii_digit())
-                && surf_bytes[1..]
-                    .iter()
-                    .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+                && surf_bytes[1..].iter().all(|&b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'_'
+                    || b == b'-')
         );
 
         for cmd in &manifest.commands {
@@ -1621,21 +1879,35 @@ mod tests {
     #[test]
     fn service_error_codes_are_canonical_screaming_snake_case() {
         let cases = [
-            (ServiceError::InvalidParams("bad".to_owned()), "INVALID_PARAMS"),
-            (ServiceError::MethodNotFound("nope".to_owned()), "METHOD_NOT_FOUND"),
+            (
+                ServiceError::InvalidParams("bad".to_owned()),
+                "INVALID_PARAMS",
+            ),
+            (
+                ServiceError::MethodNotFound("nope".to_owned()),
+                "METHOD_NOT_FOUND",
+            ),
             (ServiceError::NotFound("missing".to_owned()), "UNAVAILABLE"),
-            (ServiceError::PolicyDenied("blocked".to_owned()), "POLICY_DENIED"),
+            (
+                ServiceError::PolicyDenied("blocked".to_owned()),
+                "POLICY_DENIED",
+            ),
             (ServiceError::Failed("boom".to_owned()), "INTERNAL_ERROR"),
         ];
         for (err, expected) in cases {
             assert_eq!(err.code(), expected);
             assert_ne!(err.code(), "NOT_FOUND");
-            assert!(err.code().bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
+            assert!(
+                err.code()
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b == b'_')
+            );
         }
     }
 
     #[test]
-    fn print_view_state_payload_fits_within_4096_bytes_and_matches_schema() -> Result<(), serde_json::Error> {
+    fn print_view_state_payload_fits_within_4096_bytes_and_matches_schema()
+    -> Result<(), serde_json::Error> {
         let telemetry = PrinterTelemetry {
             gcode_state: GcodeState::Running,
             print_percent: Some(42),
@@ -1681,7 +1953,10 @@ mod tests {
         assert_eq!(payload.get("device_id"), Some(&json!("h2c-lab")));
         assert_eq!(payload.get("state"), Some(&json!("printing")));
         assert_eq!(payload.get("progress_pct"), Some(&json!(42)));
-        assert_eq!(payload.get("active_job"), Some(&json!("3DBenchy.gcode.3mf")));
+        assert_eq!(
+            payload.get("active_job"),
+            Some(&json!("3DBenchy.gcode.3mf"))
+        );
         assert!(payload.get("print_error").is_none());
         assert!(payload.get("hms_alerts").is_none());
         Ok(())
@@ -1784,7 +2059,8 @@ mod tests {
             ..PrinterTelemetry::default()
         };
         let huge_name = "N".repeat(5_000);
-        let heavy_payload = build_print_view_state_payload(&huge_name, &huge_name, Some(&adversarial));
+        let heavy_payload =
+            build_print_view_state_payload(&huge_name, &huge_name, Some(&adversarial));
         let heavy_bytes = serde_json::to_vec(&heavy_payload)?;
         assert!(
             heavy_bytes.len() <= PRINT_STATE_MAX_BYTES,
@@ -1840,7 +2116,9 @@ mod tests {
         symlink(&real_profiles, &symlink_root)?;
         let mut sym_svc = PrintService::new(models.clone());
         sym_svc.set_profiles_dir(symlink_root.clone());
-        let sym_res = sym_svc.handle_call("print.list_profiles", &Map::new()).await;
+        let sym_res = sym_svc
+            .handle_call("print.list_profiles", &Map::new())
+            .await;
         assert!(
             sym_res.is_err(),
             "call_list_profiles must reject symlinked profiles_dir root, got {sym_res:?}"
@@ -1858,6 +2136,308 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    struct ShmCameraBackend {
+        telem_tx: tokio::sync::watch::Sender<Option<crate::core::domain::PrinterTelemetry>>,
+        width: u32,
+        height: u32,
+        starts: std::sync::atomic::AtomicUsize,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ShmCameraBackend {
+        fn new(width: u32, height: u32) -> Self {
+            let (telem_tx, _) = tokio::sync::watch::channel(None);
+            Self {
+                telem_tx,
+                width,
+                height,
+                starts: std::sync::atomic::AtomicUsize::new(0),
+                dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PrinterBackend for ShmCameraBackend {
+        async fn connect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        fn telemetry_receiver(
+            &self,
+        ) -> tokio::sync::watch::Receiver<Option<crate::core::domain::PrinterTelemetry>> {
+            self.telem_tx.subscribe()
+        }
+        async fn send_command(
+            &self,
+            _cmd: crate::core::domain::PrinterCommand,
+        ) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn upload_3mf(
+            &self,
+            _file: File,
+            target: crate::core::domain::UploadTarget,
+            _plate_index: u32,
+            _on_progress: crate::core::backend::ProgressCallback,
+        ) -> Result<crate::core::domain::UploadedProjectFile, PrintError> {
+            Ok(crate::core::domain::UploadedProjectFile {
+                remote_path: format!("/{}", target.remote_filename),
+                project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+                bytes_written: 0,
+                sha256_hex: "0".repeat(64),
+            })
+        }
+        async fn start_camera_stream(
+            &self,
+        ) -> Result<crate::core::backend::CameraFrameStream, PrintError> {
+            self.starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let width = self.width;
+            let height = self.height;
+            let dropped = Arc::clone(&self.dropped);
+            tokio::spawn(async move {
+                let byte_len = (width as usize) * (height as usize) * 4;
+                for idx in 1u64..=1_000 {
+                    let frame = crate::core::domain::CameraFrame {
+                        format: crate::core::domain::CameraFrameFormat::Rgba,
+                        bytes: vec![0xAB; byte_len],
+                        timestamp_ms: 50_000 + idx,
+                        width: Some(width),
+                        height: Some(height),
+                    };
+                    if tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                dropped.store(true, std::sync::atomic::Ordering::Release);
+            });
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn get_camera_frame_reports_live_per_printer_shm_and_clears_on_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("owo-printd-service-shm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = ModelLibrary::open(dir.join("models"))?;
+        let mut svc = PrintService::new(models);
+        let backend_a = Arc::new(ShmCameraBackend::new(8, 4));
+        let backend_b = Arc::new(ShmCameraBackend::new(8, 4));
+        svc.register_printer(PrinterEntry {
+            id: "h2c-a".to_owned(),
+            name: "A".to_owned(),
+            model: "bambu-h2c".to_owned(),
+            backend: Arc::clone(&backend_a) as Arc<dyn PrinterBackend>,
+        });
+        svc.register_printer(PrinterEntry {
+            id: "h2c-b".to_owned(),
+            name: "B".to_owned(),
+            model: "bambu-h2c".to_owned(),
+            backend: Arc::clone(&backend_b) as Arc<dyn PrinterBackend>,
+        });
+
+        let mut args_a = Map::new();
+        args_a.insert("printer_id".to_owned(), json!("h2c-a"));
+        let mut args_b = Map::new();
+        args_b.insert("printer_id".to_owned(), json!("h2c-b"));
+        let before_a = svc.handle_call("print.get_camera_frame", &args_a).await?;
+        let before_b = svc.handle_call("print.get_camera_frame", &args_b).await?;
+        assert_eq!(before_a.get("available"), Some(&json!(false)));
+        assert_eq!(before_b.get("available"), Some(&json!(false)));
+
+        let writer = Arc::new(ShmCameraWriter::create_in(
+            &dir.join("shm"),
+            crate::shm_camera::OWOR_HEADER_BYTES + 8 * 4 * 4 + 64,
+        )?);
+        svc.open_camera_shm_stream(7, Some("h2c-a"), Arc::clone(&writer))
+            .await?;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && writer.seq() < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(writer.seq() >= 4, "expected committed SHM frames");
+
+        let live_a = svc.handle_call("print.get_camera_frame", &args_a).await?;
+        let live_b = svc.handle_call("print.get_camera_frame", &args_b).await?;
+        assert_eq!(live_a.get("available"), Some(&json!(true)));
+        assert_eq!(live_a.get("width"), Some(&json!(8)));
+        assert_eq!(live_a.get("height"), Some(&json!(4)));
+        assert_eq!(live_a.get("format"), Some(&json!("owor_rgba8")));
+        assert_eq!(live_b.get("available"), Some(&json!(false)));
+
+        svc.close_camera_stream(7);
+        let after_a = svc.handle_call("print.get_camera_frame", &args_a).await?;
+        assert_eq!(after_a.get("available"), Some(&json!(false)));
+
+        let writer2 = Arc::new(ShmCameraWriter::create_in(
+            &dir.join("shm2"),
+            crate::shm_camera::OWOR_HEADER_BYTES + 8 * 4 * 4 + 64,
+        )?);
+        svc.open_camera_shm_stream(7, Some("h2c-a"), Arc::clone(&writer2))
+            .await?;
+        let replace_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < replace_deadline && writer2.seq() < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            writer2.seq() >= 4,
+            "replacement stream must write the new SHM writer"
+        );
+        let replaced = svc.handle_call("print.get_camera_frame", &args_a).await?;
+        assert_eq!(replaced.get("available"), Some(&json!(true)));
+        svc.close_camera_stream(7);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    struct GatedFailThenSucceedBackend {
+        telem_tx: tokio::sync::watch::Sender<Option<crate::core::domain::PrinterTelemetry>>,
+        calls: std::sync::atomic::AtomicUsize,
+        first_started: Arc<tokio::sync::Notify>,
+        release_first: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl PrinterBackend for GatedFailThenSucceedBackend {
+        async fn connect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        fn telemetry_receiver(
+            &self,
+        ) -> tokio::sync::watch::Receiver<Option<crate::core::domain::PrinterTelemetry>> {
+            self.telem_tx.subscribe()
+        }
+        async fn send_command(
+            &self,
+            _cmd: crate::core::domain::PrinterCommand,
+        ) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn upload_3mf(
+            &self,
+            _file: File,
+            target: crate::core::domain::UploadTarget,
+            _plate_index: u32,
+            _on_progress: crate::core::backend::ProgressCallback,
+        ) -> Result<crate::core::domain::UploadedProjectFile, PrintError> {
+            Ok(crate::core::domain::UploadedProjectFile {
+                remote_path: format!("/{}", target.remote_filename),
+                project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+                bytes_written: 0,
+                sha256_hex: "0".repeat(64),
+            })
+        }
+        async fn start_camera_stream(
+            &self,
+        ) -> Result<crate::core::backend::CameraFrameStream, PrintError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                self.first_started.notify_one();
+                self.release_first.notified().await;
+                return Err(PrintError::LanLiveviewDisabled("offline".to_owned()));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let dropped = Arc::clone(&self.dropped);
+            tokio::spawn(async move {
+                for idx in 1u64..=1_000 {
+                    let frame = crate::core::domain::CameraFrame {
+                        format: crate::core::domain::CameraFrameFormat::Rgba,
+                        bytes: vec![0xCD; 8 * 4 * 4],
+                        timestamp_ms: 70_000 + idx,
+                        width: Some(8),
+                        height: Some(4),
+                    };
+                    if tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                dropped.store(true, std::sync::atomic::Ordering::Release);
+            });
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_camera_start_does_not_close_reused_stream_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("owo-printd-service-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = ModelLibrary::open(dir.join("models"))?;
+        let mut svc = PrintService::new(models);
+        let (telem_tx, _) = tokio::sync::watch::channel(None);
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(GatedFailThenSucceedBackend {
+            telem_tx,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            first_started: Arc::clone(&first_started),
+            release_first: Arc::clone(&release_first),
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        svc.register_printer(PrinterEntry {
+            id: "h2c-a".to_owned(),
+            name: "A".to_owned(),
+            model: "bambu-h2c".to_owned(),
+            backend: Arc::clone(&backend) as Arc<dyn PrinterBackend>,
+        });
+        let svc = Arc::new(svc);
+
+        let writer1 = Arc::new(ShmCameraWriter::create_in(
+            &dir.join("shm1"),
+            crate::shm_camera::OWOR_HEADER_BYTES + 8 * 4 * 4 + 64,
+        )?);
+        svc.reserve_camera_shm_stream(7, "h2c-a".to_owned(), writer1)?;
+        let start_svc = Arc::clone(&svc);
+        let first_start =
+            tokio::spawn(async move { start_svc.start_reserved_camera_shm_stream(7).await });
+        first_started.notified().await;
+
+        let writer2 = Arc::new(ShmCameraWriter::create_in(
+            &dir.join("shm2"),
+            crate::shm_camera::OWOR_HEADER_BYTES + 8 * 4 * 4 + 64,
+        )?);
+        svc.reserve_camera_shm_stream(7, "h2c-a".to_owned(), Arc::clone(&writer2))?;
+        release_first.notify_one();
+        let first_res = first_start.await?;
+        assert!(
+            first_res.is_err(),
+            "first start must fail after the gated backend is released, got {first_res:?}"
+        );
+
+        svc.start_reserved_camera_shm_stream(7).await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && writer2.seq() < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            writer2.seq() >= 4,
+            "replacement reservation must survive a stale failed start"
+        );
+        let mut args_a = Map::new();
+        args_a.insert("printer_id".to_owned(), json!("h2c-a"));
+        let live = svc.handle_call("print.get_camera_frame", &args_a).await?;
+        assert_eq!(live.get("available"), Some(&json!(true)));
+        svc.close_camera_stream(7);
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
