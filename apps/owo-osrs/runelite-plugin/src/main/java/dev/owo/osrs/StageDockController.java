@@ -1,6 +1,7 @@
 package dev.owo.osrs;
 
 import java.awt.Frame;
+import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -13,6 +14,8 @@ import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import net.runelite.client.ui.ContainableFrame;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Zero-TCC 3-state {@code JFrame} docking controller synchronized with {@code mux.stage}
@@ -22,6 +25,9 @@ import net.runelite.client.ui.ContainableFrame;
 public final class StageDockController {
     public static final long COALESCE_DELAY_MS = 16L;
     public static final int JITTER_DEADBAND_PT = 1;
+    // shortcut: 1080pt fallback when headless/AWT query fails and mux.stage omits primary_display_height, upgrade if headless config is needed.
+    private static final int DEFAULT_PRIMARY_HEIGHT = 1080;
+    private static final Logger log = LoggerFactory.getLogger(StageDockController.class);
 
     private final Supplier<FrameAdapter> frameSupplier;
     private final Consumer<Runnable> edtDispatcher;
@@ -51,7 +57,9 @@ public final class StageDockController {
         this.frameSupplier = frameSupplier;
         this.edtDispatcher = edtDispatcher;
         this.scheduler = scheduler;
-        this.primaryDisplayHeightSupplier = primaryDisplayHeightSupplier;
+        this.primaryDisplayHeightSupplier = primaryDisplayHeightSupplier != null
+            ? primaryDisplayHeightSupplier
+            : StageDockController::detectPrimaryDisplayHeight;
         this.dockedListener = dockedListener != null ? dockedListener : ignored -> {};
         this.coalesceDelayMs = Math.max(0L, coalesceDelayMs);
     }
@@ -146,7 +154,7 @@ public final class StageDockController {
                 int primaryHeight = snap.primaryDisplayHeight != null
                     ? snap.primaryDisplayHeight
                     : primaryDisplayHeightSupplier.getAsInt();
-                Rectangle target = StageCoordinateConverter.toAwtBounds(
+                Rectangle target = toAwtBounds(
                     snap.x,
                     snap.y,
                     snap.width,
@@ -221,6 +229,45 @@ public final class StageDockController {
         closed.set(true);
         generation.incrementAndGet();
         cancelPendingCoalesce();
+    }
+
+    boolean isShutdown() {
+        return closed.get();
+    }
+
+    static boolean isCocoaBottomLeft(String coordinateSystem) {
+        return coordinateSystem != null
+            && "cocoa_bottom_left".equalsIgnoreCase(coordinateSystem.trim());
+    }
+
+    static Rectangle toAwtBounds(
+        int x,
+        int y,
+        int width,
+        int height,
+        String coordinateSystem,
+        int primaryDisplayHeight
+    ) {
+        int awtY = isCocoaBottomLeft(coordinateSystem)
+            ? primaryDisplayHeight - (y + height)
+            : y;
+        return new Rectangle(x, awtY, width, height);
+    }
+
+    static int detectPrimaryDisplayHeight() {
+        try {
+            if (GraphicsEnvironment.isHeadless()) {
+                return DEFAULT_PRIMARY_HEIGHT;
+            }
+            Rectangle bounds = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                .getDefaultScreenDevice()
+                .getDefaultConfiguration()
+                .getBounds();
+            return bounds.height > 0 ? bounds.height : DEFAULT_PRIMARY_HEIGHT;
+        } catch (Throwable t) {
+            log.debug("Falling back to default primary display height {}: {}", DEFAULT_PRIMARY_HEIGHT, t.toString());
+            return DEFAULT_PRIMARY_HEIGHT;
+        }
     }
 
     private void cancelPendingCoalesce() {
