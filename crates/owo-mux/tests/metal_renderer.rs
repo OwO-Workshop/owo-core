@@ -9,18 +9,18 @@ use std::process::Command;
 use std::sync::Arc;
 
 use owo_ctl::CaptureRequest;
+use owo_mux::ChromeStyle;
 use owo_mux::clock::ManualClock;
-use owo_mux::fps_overlay::{append_fps_overlay, card_rect, FpsHistory};
+use owo_mux::fps_overlay::{FpsHistory, append_fps_overlay, card_rect};
 use owo_mux::headless::{HeadlessCaptureState, HeadlessMuxHost};
 use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
-    ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneGlow, SceneQuad, SceneSprite, SceneText,
-    TextAlign, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_BACKDROP, Z_CHROME_ORNAMENT,
+    ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, Rect, RenderScene,
+    SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign, Z_BACKDROP, Z_CHROME_ORNAMENT,
     Z_PANEL,
 };
 use owo_mux::shell::BoringShell;
-use owo_mux::ChromeStyle;
 use serde_json::{Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -42,7 +42,7 @@ fn build_fun_ancient_temple_2880x1800_scene(
         );
         term_bytes.extend_from_slice(line.as_bytes());
     }
-    shell.terminal_mut().screen_mut().feed_bytes(&term_bytes);
+    shell.terminal_mut().feed_bytes(&term_bytes);
     let (scene, _rects) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, now_ms)?;
     Ok(scene)
@@ -518,7 +518,8 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
     // 3. Bounded text atlas eviction (> 2048 unique (style, grapheme) pairs triggers non-blocking shelf-LRU eviction).
     // Use a wide unclipped rect so every grapheme in `alphabet` (78 chars) enters the atlas
     // across 36 distinct font sizes (78 * 36 = 2,808 > 2,048).
-    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}";
+    let alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}";
     for size_step in 0..36u32 {
         let mut scene = RenderScene::new(
             1600,
@@ -1011,11 +1012,17 @@ fn metal_renderer_zero_stalls_over_2500_unicode_cjk_emoji_and_ring_buffers() -> 
 
 #[test]
 fn gamma_corrected_text_blending_boosts_dark_mode_and_preserves_metal_cpu_parity() -> TestResult {
-    use owo_mux::render_target::{gamma_correct_text_mask, CellGridStyle};
+    use owo_mux::render_target::{CellGridStyle, gamma_correct_text_mask};
 
     // Endpoints stay exact (zero background bleed, exact solid strokes).
-    assert_eq!(gamma_correct_text_mask(0.0, ColorRgba::rgb(255, 255, 255)), 0.0);
-    assert_eq!(gamma_correct_text_mask(1.0, ColorRgba::rgb(255, 255, 255)), 1.0);
+    assert_eq!(
+        gamma_correct_text_mask(0.0, ColorRgba::rgb(255, 255, 255)),
+        0.0
+    );
+    assert_eq!(
+        gamma_correct_text_mask(1.0, ColorRgba::rgb(255, 255, 255)),
+        1.0
+    );
     assert_eq!(gamma_correct_text_mask(0.0, ColorRgba::rgb(0, 0, 0)), 0.0);
     assert_eq!(gamma_correct_text_mask(1.0, ColorRgba::rgb(0, 0, 0)), 1.0);
 
@@ -1036,8 +1043,16 @@ fn gamma_corrected_text_blending_boosts_dark_mode_and_preserves_metal_cpu_parity
 
     // Verify both dark-mode and light-mode scenes achieve tight Metal vs CPU parity.
     for (label, bg, fg) in [
-        ("dark", ColorRgba::rgb(13, 17, 23), ColorRgba::rgb(230, 237, 243)),
-        ("light", ColorRgba::rgb(248, 250, 252), ColorRgba::rgb(15, 23, 42)),
+        (
+            "dark",
+            ColorRgba::rgb(13, 17, 23),
+            ColorRgba::rgb(230, 237, 243),
+        ),
+        (
+            "light",
+            ColorRgba::rgb(248, 250, 252),
+            ColorRgba::rgb(15, 23, 42),
+        ),
     ] {
         let mut scene = RenderScene::new(360, 72, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
         scene.push_text(SceneText::cell_grid(
@@ -1067,9 +1082,9 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
     let mut shell = BoringShell::new();
     let _ = shell.select_biome("slate-dark");
     // Focus terminal viewport and enable DEC ?12h blinking cursor.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?12hhello world");
+    shell.terminal_mut().feed_bytes(b"\x1b[?12hhello world");
     assert!(
-        shell.terminal().screen().cursor_state().blinking,
+        shell.terminal().with_vt(|vt| vt.cursor()).blinking,
         "DEC ?12h must set CursorState.blinking = true"
     );
     assert!(
@@ -1078,7 +1093,8 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
     );
 
     // Deterministic Clock blink: visible at t=0, hidden at t=500ms, visible again at t=1000ms.
-    let (scene_on_0, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 0)?;
+    let (scene_on_0, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 0)?;
     let (scene_off_500, _) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 500)?;
     let (scene_on_1000, _) =
@@ -1088,11 +1104,17 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
         "blinking cursor must be visible at t=0ms"
     );
     assert!(
-        !scene_off_500.quads.iter().any(|q| q.id == "terminal_cursor"),
+        !scene_off_500
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_cursor"),
         "blinking cursor must hide during off-phase at t=500ms"
     );
     assert!(
-        scene_on_1000.quads.iter().any(|q| q.id == "terminal_cursor"),
+        scene_on_1000
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_cursor"),
         "blinking cursor must reappear at t=1000ms"
     );
 
@@ -1144,8 +1166,8 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
     shell.set_reduce_motion(false, 1000);
 
     // DEC ?12l turns off cursor blinking -> zero idle wakeups & steady cursor at t=500ms.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?12l");
-    assert!(!shell.terminal().screen().cursor_state().blinking);
+    shell.terminal_mut().feed_bytes(b"\x1b[?12l");
+    assert!(!shell.terminal().with_vt(|vt| vt.cursor()).blinking);
     assert!(!shell.has_blinking_terminal_cursor());
     let (scene_steady_500, _) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 500)?;
@@ -1176,7 +1198,7 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
         ),
     ];
     for &(marker, seq, explicit_bg) in cases {
-        shell.terminal_mut().screen_mut().feed_bytes(seq);
+        shell.terminal_mut().feed_bytes(seq);
         let _ = shell.terminal_mut().surface_mut().select_all();
         let (sel_scene, _) =
             shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 0)?;
@@ -1219,8 +1241,16 @@ fn b64_encode_test(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
@@ -1252,24 +1282,24 @@ fn make_gradient_rgba(w: u32, h: u32, alpha: u8) -> Vec<u8> {
 }
 
 #[test]
-fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear_and_parity(
-) -> TestResult {
+fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear_and_parity()
+-> TestResult {
     use owo_mux::headless::encode_rgba_png;
     use owo_mux::palette::PaletteRegistry;
     use owo_mux::render_target::{RenderedFrame, Z_CHROME_ORNAMENT, Z_MODAL_SCRIM};
-    use owo_mux::terminal_pane::PtyStreamTerminal;
+    use owo_mux::terminal_workspace::TerminalSession;
 
     let theme = PaletteRegistry::new().resolve("slate-dark");
     let pane_rect = Rect::new(0.0, 0.0, 640.0, 320.0);
-    let mut term = PtyStreamTerminal::new("kitty-354", 64, 12)?;
-    term.screen_mut().feed_bytes(b"\x1b[2J\x1b[H\x1b[?25l");
+    let mut term = TerminalSession::new("kitty-354", 64, 12)?;
+    term.feed_bytes(b"\x1b[2J\x1b[H\x1b[?25l");
 
     // 1. Hostile file-medium (`t=f`) transmission must be rejected by sandbox.
     let hostile_path = b64_encode_test(b"/etc/passwd");
     let hostile_seq = format!("\x1b_Ga=T,f=32,t=f,s=1,v=1,i=99;{hostile_path}\x1b\\");
-    term.screen_mut().feed_bytes(hostile_seq.as_bytes());
+    term.feed_bytes(hostile_seq.as_bytes());
     assert!(
-        term.screen().with_vt(|vt| vt.image_placements().is_empty()),
+        term.with_vt(|vt| vt.image_placements().is_empty()),
         "file-medium Kitty graphics transmission must remain blocked"
     );
 
@@ -1278,14 +1308,14 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
     let png_bytes = encode_rgba_png(48, 42, &png_rgba)?;
     let b64_png = b64_encode_test(&png_bytes);
     let cmd_png = format!("\x1b[1;3H\x1b_Ga=T,f=100,i=1,p=1,c=6,r=2,z=5;{b64_png}\x1b\\");
-    term.screen_mut().feed_bytes(cmd_png.as_bytes());
+    term.feed_bytes(cmd_png.as_bytes());
 
     // 3. Raw RGBA (`f=32`) with semi-transparent alpha (a=128) placed at row 0, col 12.
     let alpha_rgba = [255u8, 64, 192, 128].repeat(16 * 16);
     let b64_alpha = b64_encode_test(&alpha_rgba);
     let cmd_alpha =
         format!("\x1b[1;13H\x1b_Ga=T,f=32,s=16,v=16,i=2,p=2,c=4,r=2,z=2;{b64_alpha}\x1b\\");
-    term.screen_mut().feed_bytes(cmd_alpha.as_bytes());
+    term.feed_bytes(cmd_alpha.as_bytes());
 
     // 4. Raw RGB (`f=24`, 4x4 4-quadrant color block) cropped to bottom-right quadrant (x=2,y=2,w=2,h=2 -> pure blue).
     let mut quad_rgb = Vec::with_capacity(4 * 4 * 3);
@@ -1304,7 +1334,7 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
     let cmd_crop = format!(
         "\x1b[1;21H\x1b_Ga=T,f=24,s=4,v=4,x=2,y=2,w=2,h=2,i=3,p=3,c=4,r=2,z=3;{b64_quad}\x1b\\"
     );
-    term.screen_mut().feed_bytes(cmd_crop.as_bytes());
+    term.feed_bytes(cmd_crop.as_bytes());
 
     // 5. Z-order comparison on row 4:
     //    - cols 2..8: red image z=-1 (BelowText) with bright white text "BELOW" -> text stays visible!
@@ -1326,9 +1356,9 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
         "\x1b[5;26H\x1b[48;2;25;45;140m   \x1b[0m\x1b[5;23H\x1b_Ga=T,f=32,s=8,v=8,i=7,p=7,c=6,r=1,z=-1100000000;{}\x1b\\",
         b64_encode_test(&yellow_px)
     );
-    term.screen_mut().feed_bytes(cmd_below.as_bytes());
-    term.screen_mut().feed_bytes(cmd_above.as_bytes());
-    term.screen_mut().feed_bytes(cmd_below_bg.as_bytes());
+    term.feed_bytes(cmd_below.as_bytes());
+    term.feed_bytes(cmd_above.as_bytes());
+    term.feed_bytes(cmd_below_bg.as_bytes());
 
     // 6. Unicode placeholder virtual placement (`U=1`, cyan 8x8 image) on row 7, cols 2..4.
     let cyan_px = [0u8, 210, 240, 255].repeat(8 * 8);
@@ -1336,20 +1366,23 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
         "\x1b_Ga=T,U=1,f=32,s=8,v=8,i=6,c=2,r=1;{}\x1b\\\x1b[8;3H\x1b[38;5;6m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m",
         b64_encode_test(&cyan_px)
     );
-    term.screen_mut().feed_bytes(cmd_virt.as_bytes());
+    term.feed_bytes(cmd_virt.as_bytes());
     // Add crisp captions next to each fixture for visual inspection (never overlapping test cells).
-    term.screen_mut().feed_bytes(
+    term.feed_bytes(
         b"\x1b[3;3H\x1b[38;2;160;175;195mPNG(f=100) Alpha    Crop(f=24)\x1b[0m\
           \x1b[6;3H\x1b[38;2;160;175;195mz=-1 Below z=+10 Above z<<0 BelowBg\x1b[0m\
           \x1b[8;7H\x1b[38;2;160;175;195m<- U+10EEEE Unicode placeholder (U=1)\x1b[0m",
     );
 
     // Render full scene in both Metal GPU and CPU SceneRasterTarget at 2x Retina scale.
-    let render_pane = |t: &PtyStreamTerminal,
+    let render_pane = |t: &TerminalSession,
                        gpu: &mut MetalSceneRenderer,
                        cpu: &mut SceneRasterTarget,
                        with_overlays: bool|
-     -> Result<(RenderScene, RenderedFrame, RenderedFrame), Box<dyn std::error::Error>> {
+     -> Result<
+        (RenderScene, RenderedFrame, RenderedFrame),
+        Box<dyn std::error::Error>,
+    > {
         let mut scene = RenderScene::new(
             640,
             320,
@@ -1359,7 +1392,17 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
             ChromeStyle::Minimal,
         );
         let mut hits = Vec::new();
-        t.append_terminal_scene_with_focus(pane_rect, &theme, true, &mut scene, &mut hits);
+        t.append_terminal_scene_with_options(
+            pane_rect,
+            &theme,
+            owo_mux::terminal_workspace::TerminalRenderOptions {
+                viewport_focused: true,
+                cursor_blink_visible: true,
+                empty_placeholder: None,
+            },
+            &mut scene,
+            &mut hits,
+        );
         if with_overlays {
             // Fun ornament at z=25 and modal scrim at Z_MODAL_SCRIM (40) overlapping top-left image.
             scene.push_quad(
@@ -1541,15 +1584,15 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
 
     // 6b. Verify cursor & selection highlight remain visible ABOVE an opaque `BelowText` (z=-1) image.
     {
-        use owo_mux::terminal_pane::TerminalSelection;
-        let mut cursor_term = PtyStreamTerminal::new("kitty-cursor-sel", 40, 8)?;
+        use owo_mux::terminal_workspace::TerminalSelection;
+        let mut cursor_term = TerminalSession::new("kitty-cursor-sel", 40, 8)?;
         let red_block = [220u8, 20, 30, 255].repeat(8 * 8);
         let seq = format!(
             "\x1b[2J\x1b[H\x1b[?25h\x1b[1;1HHELLO\x1b[1;1H\x1b_Ga=T,f=32,s=8,v=8,i=30,c=6,r=1,z=-1;{}\x1b\\\x1b[1;2H",
             b64_encode_test(&red_block)
         );
-        cursor_term.screen_mut().feed_bytes(seq.as_bytes());
-        cursor_term.screen_mut().set_selection(TerminalSelection {
+        cursor_term.feed_bytes(seq.as_bytes());
+        cursor_term.surface_mut().set_selection(TerminalSelection {
             anchor: (0, 3),
             focus: (0, 4),
         });
@@ -1603,8 +1646,9 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
         .find(|s| s.id.starts_with("kitty_img_1_"))
         .map(|s| s.y)
         .ok_or("missing kitty_img_1 sprite before scroll")?;
-    term.screen_mut().feed_bytes(b"\x1b[12;1H\r\n\r\n");
-    let (scrolled_scene, scrolled_gpu, scrolled_cpu) = render_pane(&term, &mut gpu, &mut cpu, false)?;
+    term.feed_bytes(b"\x1b[12;1H\r\n\r\n");
+    let (scrolled_scene, scrolled_gpu, scrolled_cpu) =
+        render_pane(&term, &mut gpu, &mut cpu, false)?;
     assert!(
         scrolled_scene.sprites.iter().all(|s| s.y >= 16.0),
         "all scrolled Kitty sprites must clip inside grid_content_rect"
@@ -1632,9 +1676,8 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
         b64_encode_test(&f1),
         b64_encode_test(&f2)
     );
-    term.screen_mut().feed_bytes(anim_seq.as_bytes());
+    term.feed_bytes(anim_seq.as_bytes());
     let gen_before = term
-        .screen()
         .with_vt(|vt| {
             vt.image_placements()
                 .iter()
@@ -1642,10 +1685,9 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
                 .map(|p| p.image_generation)
         })
         .ok_or("missing animated image 20")?;
-    assert!(term.tick_kitty_animations(0).is_some());
-    assert!(term.tick_kitty_animations(100).is_some());
+    assert!(term.surface_mut().tick_kitty_animations(0).is_some());
+    assert!(term.surface_mut().tick_kitty_animations(100).is_some());
     let gen_after = term
-        .screen()
         .with_vt(|vt| {
             vt.image_placements()
                 .iter()
@@ -1667,9 +1709,8 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
         b64_encode_test(&f1),
         b64_encode_test(&f2)
     );
-    term.screen_mut().feed_bytes(fin_seq.as_bytes());
+    term.feed_bytes(fin_seq.as_bytes());
     let fin_gen0 = term
-        .screen()
         .with_vt(|vt| {
             vt.image_placements()
                 .iter()
@@ -1677,11 +1718,10 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
                 .map(|p| p.image_generation)
         })
         .ok_or("missing finite-loop animated image 21")?;
-    let screen_gen0 = term.screen().generation();
-    let _ = term.tick_kitty_animations(0);
-    let _ = term.tick_kitty_animations(100);
+    let screen_gen0 = term.with_vt(|vt| vt.generation());
+    let _ = term.surface_mut().tick_kitty_animations(0);
+    let _ = term.surface_mut().tick_kitty_animations(100);
     let fin_gen1 = term
-        .screen()
         .with_vt(|vt| {
             vt.image_placements()
                 .iter()
@@ -1694,25 +1734,25 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
         "finite-loop animation must sync final frame even when animation stops"
     );
     assert!(
-        term.screen().generation() > screen_gen0,
-        "finite-loop final frame sync must advance Vt100Screen::generation()"
+        term.with_vt(|vt| vt.generation()) > screen_gen0,
+        "finite-loop final frame sync must advance TerminalSession::generation()"
     );
 
     // 9. Alt-screen enter clears visible Kitty placements; exit restores primary placements;
     //    CSI 2 J + Kitty delete clears all placements cleanly.
-    term.screen_mut().feed_bytes(b"\x1b[?1049h");
+    term.feed_bytes(b"\x1b[?1049h");
     assert!(
-        term.screen().with_vt(|vt| vt.image_placements().is_empty()),
+        term.with_vt(|vt| vt.image_placements().is_empty()),
         "entering alt screen must clear primary Kitty placements from active viewport"
     );
-    term.screen_mut().feed_bytes(b"\x1b[?1049l");
+    term.feed_bytes(b"\x1b[?1049l");
     assert!(
-        !term.screen().with_vt(|vt| vt.image_placements().is_empty()),
+        !term.with_vt(|vt| vt.image_placements().is_empty()),
         "exiting alt screen must restore primary Kitty placements"
     );
-    term.screen_mut().feed_bytes(b"\x1b[2J\x1b_Ga=d,d=A;\x1b\\");
+    term.feed_bytes(b"\x1b[2J\x1b_Ga=d,d=A;\x1b\\");
     assert!(
-        term.screen().with_vt(|vt| vt.image_placements().is_empty()),
+        term.with_vt(|vt| vt.image_placements().is_empty()),
         "ED + Kitty delete-all must clear all image placements"
     );
 

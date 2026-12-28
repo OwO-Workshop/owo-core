@@ -42,12 +42,19 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
             .filter(|&r| vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
             .collect()
     });
-    assert_eq!(prompt_rows_wide.len(), 5, "expected 4 completed + 1 live prompt");
+    assert_eq!(
+        prompt_rows_wide.len(),
+        5,
+        "expected 4 completed + 1 live prompt"
+    );
     assert_eq!(surface.with_vt(GhosttyVt::scroll_offset), 0);
 
     // Jump backward twice, then forward once.
     let j1 = surface.prompt_jump(PromptJumpDirection::Prev);
-    assert!(j1.jumped, "first prev jump must move into scrollback: {j1:?}");
+    assert!(
+        j1.jumped,
+        "first prev jump must move into scrollback: {j1:?}"
+    );
     assert!(j1.scroll_offset > 0);
     let p1 = j1.prompt_row.ok_or("expected prompt_row on first jump")?;
     assert_eq!(
@@ -56,13 +63,19 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
     );
 
     let j2 = surface.prompt_jump(PromptJumpDirection::Prev);
-    assert!(j2.jumped, "second prev jump must reach an older prompt: {j2:?}");
+    assert!(
+        j2.jumped,
+        "second prev jump must reach an older prompt: {j2:?}"
+    );
     assert!(j2.scroll_offset > j1.scroll_offset);
     let p2 = j2.prompt_row.ok_or("expected prompt_row on second jump")?;
     assert!(p2 < p1);
 
     let j_next = surface.prompt_jump(PromptJumpDirection::Next);
-    assert!(j_next.jumped, "next jump must move forward toward newer prompt: {j_next:?}");
+    assert!(
+        j_next.jumped,
+        "next jump must move forward toward newer prompt: {j_next:?}"
+    );
     assert!(j_next.scroll_offset < j2.scroll_offset);
 
     // Resize narrow (32 cols) to force heavy soft-wrap reflow of every long output line,
@@ -98,11 +111,17 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
         !latest_narrow.contains("cmd-4"),
         "command-output selection must exclude the prompt/input line: {latest_narrow:?}"
     );
-    assert_eq!(surface.selected_text().as_deref(), Some(latest_narrow.as_str()));
+    assert_eq!(
+        surface.selected_text().as_deref(),
+        Some(latest_narrow.as_str())
+    );
 
     // Jump to an older prompt after reflow, then select that visible command's output by row.
     let jumped_narrow = surface.prompt_jump(PromptJumpDirection::Prev);
-    assert!(jumped_narrow.jumped, "prev jump must work after narrow reflow");
+    assert!(
+        jumped_narrow.jumped,
+        "prev jump must work after narrow reflow"
+    );
     let jumped_row = jumped_narrow
         .prompt_row
         .ok_or("expected prompt_row after narrow jump")?;
@@ -124,7 +143,10 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
             && row_output.contains("-gamma"),
         "unexpected row-targeted output after reflow: {row_output:?}"
     );
-    assert_eq!(surface.selected_text().as_deref(), Some(row_output.as_str()));
+    assert_eq!(
+        surface.selected_text().as_deref(),
+        Some(row_output.as_str())
+    );
 
     // Widen back to 80 cols and confirm marks + selection remain intact.
     surface.with_vt_mut(GhosttyVt::scroll_to_bottom);
@@ -167,7 +189,11 @@ fn osc133_no_prompts_and_alt_screen_fail_closed_without_mutation() -> TestResult
 
     // Alt-screen with prior primary OSC 133 marks must also be a safe no-op.
     surface.feed_bytes(&osc133_transcript(), FeedMode::Live, &mut events);
-    surface.feed_bytes(b"\x1b[?1049hALT SCREEN CONTENT\r\n", FeedMode::Live, &mut events);
+    surface.feed_bytes(
+        b"\x1b[?1049hALT SCREEN CONTENT\r\n",
+        FeedMode::Live,
+        &mut events,
+    );
     let alt_jump = surface.prompt_jump(PromptJumpDirection::Prev);
     assert!(!alt_jump.jumped);
     assert_eq!(alt_jump.scroll_offset, 0);
@@ -181,17 +207,11 @@ fn osc133_no_prompts_and_alt_screen_fail_closed_without_mutation() -> TestResult
 fn shell_gestures_do_not_collide_with_session_switch_or_links() -> TestResult {
     let mut shell = BoringShell::new();
     let clock = ManualClock::new(1_000);
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .resize(80, 6)?;
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(&osc133_transcript());
+    shell.terminal_mut().resize(80, 6)?;
+    shell.terminal_mut().feed_bytes(&osc133_transcript());
 
     let initial_session = shell.left_rail().active_session_id().to_owned();
-    assert_eq!(shell.terminal().screen().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     // Shift+Cmd+Up jumps to previous prompt WITHOUT switching left-rail session.
     let shift_cmd_up = InjectBatchParams {
@@ -209,8 +229,11 @@ fn shell_gestures_do_not_collide_with_session_switch_or_links() -> TestResult {
         initial_session,
         "Shift+Cmd+Up must never switch sessions: {out:?}"
     );
-    let jumped_offset = shell.terminal().screen().scroll_offset();
-    assert!(jumped_offset > 0, "Shift+Cmd+Up must scroll to previous prompt");
+    let jumped_offset = shell.terminal().with_vt(|vt| vt.scroll_offset());
+    assert!(
+        jumped_offset > 0,
+        "Shift+Cmd+Up must scroll to previous prompt"
+    );
 
     // Shift+Cmd+Down jumps forward WITHOUT switching left-rail session.
     let shift_cmd_down = InjectBatchParams {
@@ -224,7 +247,7 @@ fn shell_gestures_do_not_collide_with_session_switch_or_links() -> TestResult {
     };
     let _ = shell.inject_batch(&shift_cmd_down, &clock)?;
     assert_eq!(shell.left_rail().active_session_id(), initial_session);
-    assert!(shell.terminal().screen().scroll_offset() < jumped_offset);
+    assert!(shell.terminal().with_vt(|vt| vt.scroll_offset()) < jumped_offset);
 
     // Shift+Cmd+A selects the latest command output (not all scrollback).
     let shift_cmd_a = InjectBatchParams {
@@ -266,8 +289,8 @@ fn shell_gestures_do_not_collide_with_session_switch_or_links() -> TestResult {
 fn shift_cmd_click_selects_output_without_opening_link_or_clobbering_on_prompt_row() -> TestResult {
     let mut shell = BoringShell::new();
     let clock = ManualClock::new(1_000);
-    shell.terminal_mut().screen_mut().resize(80, 10)?;
-    shell.terminal_mut().screen_mut().feed_bytes(
+    shell.terminal_mut().resize(80, 10)?;
+    shell.terminal_mut().feed_bytes(
         concat!(
             "\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h",
             "\x1b]133;A\x07$ \x1b]133;B\x07echo link\r\n",
@@ -396,7 +419,10 @@ fn shift_cmd_click_selects_output_without_opening_link_or_clobbering_on_prompt_r
 fn mux_ability_manifest_declares_osc133_actions_under_8kb_cap() -> TestResult {
     let manifest = build_mux_ability_manifest();
     let names: Vec<&str> = manifest.commands.iter().map(|c| c.name.as_str()).collect();
-    assert!(names.contains(&"mux.prompt_jump"), "missing mux.prompt_jump");
+    assert!(
+        names.contains(&"mux.prompt_jump"),
+        "missing mux.prompt_jump"
+    );
     assert!(
         names.contains(&"mux.select_output"),
         "missing mux.select_output"
@@ -434,8 +460,8 @@ fn large_plain_scrollback_and_search_bar_focus_guards_stay_fast_and_safe() -> Te
     // 2. Shift+Cmd+Up/Down while Cmd+F search bar is open must NOT fall through to session switch.
     let mut shell = BoringShell::new();
     let clock = ManualClock::new(1_000);
-    shell.terminal_mut().screen_mut().resize(80, 6)?;
-    shell.terminal_mut().screen_mut().feed_bytes(&osc133_transcript());
+    shell.terminal_mut().resize(80, 6)?;
+    shell.terminal_mut().feed_bytes(&osc133_transcript());
     let initial_session = shell.left_rail().active_session_id().to_owned();
     shell.terminal_mut().surface_mut().open_search();
     assert!(shell.is_terminal_search_open());
@@ -455,7 +481,7 @@ fn large_plain_scrollback_and_search_bar_focus_guards_stay_fast_and_safe() -> Te
         initial_session,
         "Shift+Cmd+Up with Cmd+F open must never switch left-rail sessions"
     );
-    assert_eq!(shell.terminal().screen().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     // 3. Shift+Cmd+A with LeftRail focused must NOT mutate terminal selection.
     shell.terminal_mut().surface_mut().close_search();

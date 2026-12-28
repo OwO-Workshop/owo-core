@@ -57,7 +57,6 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
             let shell = rt.shell_mut();
             shell
                 .terminal_mut()
-                .screen_mut()
                 .feed_bytes("\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h\x1b[?2004hhello漢".as_bytes());
             let (scene, _) = shell.build_scene(1440, 900, 1., 0)?;
             let row = scene
@@ -134,7 +133,6 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
             let shell = rt.shell_mut();
             shell
                 .terminal_mut()
-                .screen_mut()
                 .feed_bytes(b"\x1b[2J\x1b[H\x1b[?1000l\x1b[?1006laa bb cc\r\n11 22 33");
             let (scene, _) = shell.build_scene(1440, 900, 1., 0)?;
             let r0 = scene
@@ -202,13 +200,15 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
         let mut expected = String::new();
         let mut replies = vec![];
         if paste {
-            for (idx, text) in ["hello漢\nworld", "draft\nline", "!"].into_iter().enumerate() {
+            for (idx, text) in ["hello漢\nworld", "draft\nline", "!"]
+                .into_iter()
+                .enumerate()
+            {
                 if idx == 1 {
                     mux.lock()
                         .map_err(|_| "mux lock")?
                         .shell_mut()
                         .terminal_mut()
-                        .screen_mut()
                         .feed_bytes(b"\x1b[?2004l");
                 }
                 let reply = if human {

@@ -14,7 +14,7 @@ use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign,
     MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM, Z_PANEL,
 };
-use crate::terminal_pane::{main_frame_rect, telemetry_frame_rect};
+use crate::terminal_surface::{main_frame_rect, telemetry_frame_rect};
 
 /// Maximum JSON payload size accepted for `print.*` `StateTable` deltas (`4 KiB`).
 pub const PRINT_STATE_MAX_BYTES: usize = 4_096;

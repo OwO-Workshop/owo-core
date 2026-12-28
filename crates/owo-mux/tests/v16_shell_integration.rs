@@ -18,11 +18,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    ClientIdentity, Clock, CtlClient, HelloParams, InjectBatchParams, InjectEvent, LayoutRect,
-    PeerAuthPolicy, PeerRole, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    ClientIdentity, Clock, CtlClient, FEATURE_SCM_RIGHTS, HelloParams, InjectBatchParams,
+    InjectEvent, LayoutRect, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, UptimeClock,
 };
-use owo_mux::atlas_cache::{decode_png_rgba, ALL_BUDDIES};
+use owo_mux::ChromeStyle;
+use owo_mux::MonitorOverlay;
+use owo_mux::atlas_cache::{ALL_BUDDIES, decode_png_rgba};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::headless::DOUBLE_TAP_WINDOW_MS;
@@ -34,21 +36,19 @@ use owo_mux::headless::{
 use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
-    MuxRenderTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_BACKDROP, Z_CHROME_ORNAMENT,
+    DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, Z_BACKDROP, Z_CHROME_ORNAMENT,
     Z_MODAL, Z_MODAL_ORNAMENT,
 };
 use owo_mux::right_panel::RightPanelTab;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::{MuxRuntime, run_owod_mux_loop};
 use owo_mux::shell::{
-    compute_v16_layout, load_buddy_sprite_sheet, terminal_grid_for_viewport, BoringShell,
-    BuddyPickerTab, PanelFocus,
+    BoringShell, BuddyPickerTab, PanelFocus, compute_v16_layout, load_buddy_sprite_sheet,
+    terminal_grid_for_viewport,
 };
-use owo_mux::terminal_pane::TelemetryStripData;
-use owo_mux::ChromeStyle;
-use owo_mux::MonitorOverlay;
+use owo_mux::terminal_workspace::TelemetryStripData;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -93,7 +93,7 @@ fn click_target(id: &str) -> InjectEvent {
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.to_owned()),
-                meta: false,
+        meta: false,
     }
 }
 
@@ -278,7 +278,7 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
 fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() -> TestResult {
     let mut host = HeadlessMuxHost::new_raster(ManualClock::new(2_000))?;
     let mut shell = BoringShell::new();
-    shell.terminal_mut().screen_mut().feed_bytes(
+    shell.terminal_mut().feed_bytes(
         b"\x1b[1;32mowo@mac\x1b[0m \x1b[38;2;245;158;11m~/owo-core-v2\x1b[0m $ cargo test --workspace\r\nrunning 65 tests ... ok\r\n",
     );
     shell.set_telemetry(TelemetryStripData {
@@ -382,10 +382,9 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     for i in 0..48 {
         shell
             .terminal_mut()
-            .screen_mut()
             .feed_bytes(format!("line {i:02}\r\n").as_bytes());
     }
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     // 1. Live cmd_held flag tracks Cmd key down / up.
     assert!(!shell.cmd_held());
@@ -436,7 +435,6 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     for idx in 0..48 {
         shell
             .terminal_mut()
-            .screen_mut()
             .feed_bytes(format!("scrollback line {idx}\r\n").as_bytes());
     }
     let _ = shell.inject_batch(
@@ -521,9 +519,9 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
         }]),
         &clock,
     )?;
-    assert!(shell.terminal().scroll_offset() > 0);
+    assert!(shell.terminal().with_vt(|vt| vt.scroll_offset()) > 0);
     shell.scroll_terminal(-100);
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     // 8. Command Palette search + click executes action cleanly, and modal scrim click dismisses modal.
     let _ = shell.inject_batch(
@@ -563,7 +561,7 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
             button: Some("left".into()),
             count: 1,
             target_id: None,
-                meta: false,
+            meta: false,
         }]),
         &clock,
     )?;
@@ -588,13 +586,13 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     let tmp = TempDir::new("interactive-wired-habitat")?;
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let target = SceneRasterTarget::new()?;
-    let mut rt = MuxRuntime::new(
-        ManualClock::new(1_000),
-        target,
-        MockAudioBackend::new(),
-    )?
-    .with_owo_home(tmp.path().to_path_buf());
-    let _ = rt.apply_config_map(json!({ "display.biome": "ancient-temple" }).as_object().ok_or("obj")?)?;
+    let mut rt = MuxRuntime::new(ManualClock::new(1_000), target, MockAudioBackend::new())?
+        .with_owo_home(tmp.path().to_path_buf());
+    let _ = rt.apply_config_map(
+        json!({ "display.biome": "ancient-temple" })
+            .as_object()
+            .ok_or("obj")?,
+    )?;
     let (rt_fun_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
     assert!(
         !rt_fun_scene
@@ -722,7 +720,11 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
     while Instant::now() < echo_deadline {
         if let Ok(mut guard) = rt.lock() {
             let _ = guard.poll_active_terminal();
-            let screen_text = guard.shell().terminal().screen().visible_lines().join("\n");
+            let screen_text = guard
+                .shell()
+                .terminal()
+                .with_vt(|vt| vt.visible_lines())
+                .join("\n");
             if screen_text.contains("OWO_V16_LIVE_PTY_OK") {
                 saw_echo = true;
                 break;
@@ -821,8 +823,8 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
 }
 
 #[test]
-fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_ticket_detail(
-) -> TestResult {
+fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_ticket_detail()
+-> TestResult {
     let clock = ManualClock::new(50_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
@@ -832,18 +834,24 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
     let res = shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 1)]), &clock)?;
     assert!(res.command_palette_open);
     let (pal_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(pal_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "COMMAND PALETTE" && t.z_layer == Z_MODAL));
-    assert!(pal_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "navigate" && t.z_layer == Z_MODAL));
-    assert!(pal_scene
-        .sprites
-        .iter()
-        .any(|s| s.z_layer == Z_MODAL_ORNAMENT));
+    assert!(
+        pal_scene
+            .texts
+            .iter()
+            .any(|t| t.text == "COMMAND PALETTE" && t.z_layer == Z_MODAL)
+    );
+    assert!(
+        pal_scene
+            .texts
+            .iter()
+            .any(|t| t.text == "navigate" && t.z_layer == Z_MODAL)
+    );
+    assert!(
+        pal_scene
+            .sprites
+            .iter()
+            .any(|s| s.z_layer == Z_MODAL_ORNAMENT)
+    );
 
     // Filter to Helper and press Enter -> opens Master OwO Helper Hallway!
     let res = shell.inject_batch(
@@ -860,18 +868,24 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
 
     // 2. Master OwO Helper Hallway: quick chips + commands + click-to-walk + celebrate/coffee_sip.
     let (helper_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(helper_scene
-        .sprites
-        .iter()
-        .any(|s| s.id == "helper_hallway_bg"));
-    assert!(helper_scene
-        .sprites
-        .iter()
-        .any(|s| s.id == "helper_hallway_buddy"));
-    assert!(helper_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "MASTER OWO HELPER"));
+    assert!(
+        helper_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "helper_hallway_bg")
+    );
+    assert!(
+        helper_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "helper_hallway_buddy")
+    );
+    assert!(
+        helper_scene
+            .texts
+            .iter()
+            .any(|t| t.text == "MASTER OWO HELPER")
+    );
 
     let _ = shell.inject_batch(
         &batch(vec![
@@ -892,15 +906,19 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
     )?;
     assert_eq!(shell.palette_id(), "space");
     assert_eq!(shell.left_rail().habitat().helper_buddy_id(), "neko");
-    assert!(shell
-        .helper_lines()
-        .iter()
-        .any(|l| l.text.contains("owod 0.0% idle")));
-    assert!(shell
-        .monitor_wire()
-        .wire_frames()
-        .iter()
-        .any(|f| f.method == "buddy.animate"));
+    assert!(
+        shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("owod 0.0% idle"))
+    );
+    assert!(
+        shell
+            .monitor_wire()
+            .wire_frames()
+            .iter()
+            .any(|f| f.method == "buddy.animate")
+    );
 
     // 3. New OwO Session Picker (Core v2 ONLY — 6 built-in sessions, zero parked plugin studios).
     let res = shell.inject_batch(
@@ -909,14 +927,18 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
     )?;
     assert!(res.session_picker_open);
     let (picker_scene, picker_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(picker_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "NEW OWO SESSION"));
-    assert!(picker_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "CORE V2 SESSIONS"));
+    assert!(
+        picker_scene
+            .texts
+            .iter()
+            .any(|t| t.text == "NEW OWO SESSION")
+    );
+    assert!(
+        picker_scene
+            .texts
+            .iter()
+            .any(|t| t.text == "CORE V2 SESSIONS")
+    );
     let core_cards: Vec<_> = picker_rects
         .iter()
         .filter(|r| r.id.starts_with("session_picker_core_"))
@@ -940,17 +962,20 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
 
     // 4. 456px Buddy Customizer: clicking inactive session_avatar_<id> selects it first (#399),
     //    then clicking the active session's avatar opens the Buddy Customizer (16 buddies + 13 hats + 12 accessories).
-    let select_res = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
+    let select_res =
+        shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
     assert_eq!(shell.left_rail().active_session_id(), "mux-dev");
     assert!(!select_res.buddy_picker_open);
     let res = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
     assert!(res.buddy_picker_open);
     assert_eq!(shell.buddy_picker_tab(), BuddyPickerTab::Buddy);
     let (bp_scene, bp_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(bp_scene
-        .sprites
-        .iter()
-        .any(|s| s.id == "buddy_dressing_room"));
+    assert!(
+        bp_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "buddy_dressing_room")
+    );
     let buddy_opts: Vec<_> = bp_rects
         .iter()
         .filter(|r| r.id.starts_with("buddy_opt_"))
@@ -1010,10 +1035,12 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
     let res = shell.inject_batch(&batch(vec![click_target("right_ticket_140")]), &clock)?;
     assert!(res.ticket_modal_open);
     let (ticket_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(ticket_scene
-        .quads
-        .iter()
-        .any(|q| q.id == "ticket_detail_modal" && q.z_layer == Z_MODAL));
+    assert!(
+        ticket_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "ticket_detail_modal" && q.z_layer == Z_MODAL)
+    );
     let res = shell.inject_batch(&batch(vec![click_target("ticket_modal_close")]), &clock)?;
     assert!(!res.ticket_modal_open);
     Ok(())
@@ -1064,10 +1091,12 @@ fn wave3_double_tap_260ms_chords_pending_cmd_n_cancel_and_panel_focus_ring() -> 
     let _ = shell.inject_batch(&batch(vec![key_tap("arrowleft", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
     let (focus_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(focus_scene
-        .quads
-        .iter()
-        .any(|q| q.id == "panel_focus_ring_top"));
+    assert!(
+        focus_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "panel_focus_ring_top")
+    );
 
     clock.sleep(Duration::from_millis(500));
     let _ = shell.inject_batch(&batch(vec![key_tap("arrowright", &["cmd"], 2)]), &clock)?;
@@ -1169,10 +1198,7 @@ fn wave3_habitat_settings_bidirectional_sync_pty_speak_and_drag_to_folder() -> T
     )?;
     assert_eq!(drain_pty_nonblocking(&mut pty_peer)?, b"echo line1\r");
 
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[?2004h");
+    shell.terminal_mut().feed_bytes(b"\x1b[?2004h");
     let _ = shell.inject_batch(
         &batch(vec![
             click_target("right_tab_speak"),
@@ -1241,12 +1267,13 @@ fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> Test
     pty_b.flush()?;
     let _ = shell.poll_active_terminal()?;
 
-    assert!(shell
-        .terminal()
-        .screen()
-        .visible_lines()
-        .join("\n")
-        .contains("SESSION_A_MARKER"));
+    assert!(
+        shell
+            .terminal()
+            .with_vt(|vt| vt.visible_lines())
+            .join("\n")
+            .contains("SESSION_A_MARKER")
+    );
 
     let clock = ManualClock::new(10_000);
     let _ = shell.inject_batch(
@@ -1254,18 +1281,20 @@ fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> Test
         &clock,
     )?;
     let _ = shell.poll_active_terminal()?;
-    assert!(shell
-        .terminal()
-        .screen()
-        .visible_lines()
-        .join("\n")
-        .contains("SESSION_B_MARKER"));
-    assert!(!shell
-        .terminal()
-        .screen()
-        .visible_lines()
-        .join("\n")
-        .contains("SESSION_A_MARKER"));
+    assert!(
+        shell
+            .terminal()
+            .with_vt(|vt| vt.visible_lines())
+            .join("\n")
+            .contains("SESSION_B_MARKER")
+    );
+    assert!(
+        !shell
+            .terminal()
+            .with_vt(|vt| vt.visible_lines())
+            .join("\n")
+            .contains("SESSION_A_MARKER")
+    );
 
     // 2. HeadlessCaptureState presets switch biomes, palettes, popovers, modals, tabs, collapse-right.
     let state = HeadlessCaptureState {
@@ -1294,23 +1323,23 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     // 1. Demo terminal starts sized for default 1440px viewport (~92 cols), never splitting "online".
     let mut shell = BoringShell::with_v16_demo_workspace();
     assert!(
-        shell.terminal().screen().cols() >= 90,
+        shell.terminal().with_vt(|vt| vt.cols()) >= 90,
         "seeded demo terminal must fit >=90 cols, got {}",
-        shell.terminal().screen().cols()
+        shell.terminal().with_vt(|vt| vt.cols())
     );
-    let demo_lines = shell.terminal().screen().visible_lines().join("\n");
+    let demo_lines = shell.terminal().with_vt(|vt| vt.visible_lines()).join("\n");
     assert!(
         demo_lines.contains("speak: online"),
         "speak: online must not wrap mid-word:\n{demo_lines}"
     );
 
     // 2. Cmd+B toggles right panel AND immediately resizes active PTY/VT100 columns.
-    let cols_before = shell.terminal().screen().cols();
+    let cols_before = shell.terminal().with_vt(|vt| vt.cols());
     let _ = shell.take_pty_actions();
     let clock = ManualClock::new(20_000);
     let _ = shell.inject_batch(&batch(vec![key_tap("b", &["cmd"], 1)]), &clock)?;
     assert!(!shell.right_panel().is_open);
-    let cols_collapsed = shell.terminal().screen().cols();
+    let cols_collapsed = shell.terminal().with_vt(|vt| vt.cols());
     assert!(
         cols_collapsed > cols_before + 20,
         "Cmd+B collapse must expand terminal columns ({cols_before} -> {cols_collapsed})"
@@ -1324,7 +1353,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
         "Cmd+B must queue PtyShellAction::ResizeSession for live PTY"
     );
     let _ = shell.inject_batch(&batch(vec![key_tap("b", &["cmd"], 1)]), &clock)?;
-    assert_eq!(shell.terminal().screen().cols(), cols_before);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.cols()), cols_before);
 
     // 3. Christmas Santa + Deep Ocean Scuba auto-hats apply both in HabitatState and under live
     //    WiredHabitatSlotBridge ambient rendering.
@@ -1334,18 +1363,10 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     assert_eq!(hab.effective_hat("ancient-temple"), BuddyHat::None);
 
     let target = SceneRasterTarget::new()?;
-    let mut rt = MuxRuntime::new_demo(
-        ManualClock::new(1_000),
-        target,
-        MockAudioBackend::new(),
-    )?;
+    let mut rt = MuxRuntime::new_demo(ManualClock::new(1_000), target, MockAudioBackend::new())?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
     for biome in ["christmas", "deep-ocean"] {
-        let _ = rt.apply_config_map(
-            json!({ "display.biome": biome })
-                .as_object()
-                .ok_or("obj")?,
-        )?;
+        let _ = rt.apply_config_map(json!({ "display.biome": biome }).as_object().ok_or("obj")?)?;
         let (scene, _) = rt.build_scene(1_440, 900, 1.0)?;
         assert!(
             scene
@@ -1407,10 +1428,12 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
             .ok_or("obj")?,
     )?;
     let (sakura_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
-    assert!(sakura_scene
-        .quads
-        .iter()
-        .any(|q| q.id == "orn_sakura_petal_0" && q.z_layer == Z_CHROME_ORNAMENT));
+    assert!(
+        sakura_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "orn_sakura_petal_0" && q.z_layer == Z_CHROME_ORNAMENT)
+    );
     let sakura_tex_count = sakura_scene
         .quads
         .iter()
@@ -1454,7 +1477,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
             button: Some("left".into()),
             count: 1,
             target_id: None,
-                meta: false,
+            meta: false,
         }]),
         &clock,
     )?;
@@ -1526,7 +1549,11 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     let target = SceneRasterTarget::new()?;
     let mut rt = MuxRuntime::new_demo(ManualClock::new(0), target, MockAudioBackend::new())?
         .with_owo_home(tmp.path().to_path_buf());
-    let _ = rt.apply_config_map(json!({ "display.biome": "ancient-temple" }).as_object().ok_or("obj")?)?;
+    let _ = rt.apply_config_map(
+        json!({ "display.biome": "ancient-temple" })
+            .as_object()
+            .ok_or("obj")?,
+    )?;
 
     // 1. Even with WiredHabitatSlotBridge mounted, autonomous roaming moves `buddy_ambient_sprite.x`!
     let (s0, _) = rt.build_scene(1_440, 900, 1.0)?;
@@ -1563,7 +1590,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
             button: Some("left".into()),
             count: 1,
             target_id: None,
-                meta: false,
+            meta: false,
         }]),
         1_440,
         900,
@@ -1594,7 +1621,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
             button: Some("left".into()),
             count: 1,
             target_id: None,
-                meta: false,
+            meta: false,
         }]),
         1_440,
         900,
@@ -1625,7 +1652,12 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
         .helper_buddy_id()
         .to_owned();
     let _ = rt.inject_in_viewport(&batch(vec![click_target("habitat_buddy")]), 1_440, 900)?;
-    let after_open_species = rt.shell().left_rail().habitat().helper_buddy_id().to_owned();
+    let after_open_species = rt
+        .shell()
+        .left_rail()
+        .habitat()
+        .helper_buddy_id()
+        .to_owned();
     assert_eq!(
         before_species, after_open_species,
         "single-clicking habitat_buddy must open Buddy Customizer without cycling species"
@@ -1674,7 +1706,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
             button: Some("left".into()),
             count: 1,
             target_id: None,
-                meta: false,
+            meta: false,
         }]),
         1_440,
         900,
@@ -1899,7 +1931,10 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
     // 10. System Monitor (`Cmd+M`) & Wire Inspector: double-tap flips Monitor <-> Wire, Cmd+Up/Down selects frame, Cmd+Left scrubs replay, Enter toggles pause.
     clock.sleep(Duration::from_millis(500));
     let _ = shell.inject_batch(&batch(vec![key_tap("m", &["cmd"], 1)]), &clock)?;
-    assert_eq!(shell.monitor_wire().mode(), owo_mux::MonitorOverlay::Monitor);
+    assert_eq!(
+        shell.monitor_wire().mode(),
+        owo_mux::MonitorOverlay::Monitor
+    );
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 2)]), &clock)?;
     assert_eq!(shell.monitor_wire().mode(), MonitorOverlay::WireInspector);
     let seq0 = shell.monitor_wire().selected_seq();
@@ -2152,11 +2187,13 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
     let _ = shell.inject_batch(&batch(vec![InjectEvent::AdvanceMs { ms: 450 }]), &clock)?;
     assert!(shell.active_hold_delete().is_none());
     assert_eq!(shell.left_rail().sessions().len(), initial_count - 1);
-    assert!(!shell
-        .left_rail()
-        .sessions()
-        .iter()
-        .any(|s| s.id == "mini-shell"));
+    assert!(
+        !shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "mini-shell")
+    );
 
     // 5. Focus LeftRail, hold Escape on active session to 1600ms -> deletes active session and switches cleanly!
     let doomed_active = shell.left_rail().active_session_id().to_owned();
@@ -2481,7 +2518,7 @@ fn ticket_87_drag_to_reorder_within_folder_and_across_folders_respects_6px_thres
 
 #[test]
 fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_motion() -> TestResult {
-    use owo_mux::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
+    use owo_mux::anim::{OrganicAnim, SeededAnimation, derive_anim_seed};
 
     let anim = OrganicAnim::new(450, 12);
     let seed_l = derive_anim_seed(0x1234_5678, "torch_top_l");
@@ -2799,11 +2836,13 @@ fn ticket_114_apple_style_drag_to_group_edge_reorder_and_dissolve() -> TestResul
     let id_c = shell
         .left_rail_mut()
         .create_live_shell_session(None, "shell-c", "macbook", "shell-c");
-    assert!(shell
-        .left_rail()
-        .sessions()
-        .iter()
-        .any(|s| s.id == id_c && s.folder_id().is_none()));
+    assert!(
+        shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == id_c && s.folder_id().is_none())
+    );
     let (_, rects3b) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     let rect_c = find_rect(&rects3b, &format!("session_tile_{id_c}")).ok_or("missing tile C")?;
     let rect_b_in =
@@ -2873,11 +2912,13 @@ fn ticket_114_apple_style_drag_to_group_edge_reorder_and_dissolve() -> TestResul
             &clock,
         )?;
         assert_eq!(shell.left_rail().folders().len(), 1);
-        assert!(shell
-            .left_rail()
-            .sessions()
-            .iter()
-            .any(|s| s.id == *sid && s.folder_id().is_none()));
+        assert!(
+            shell
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == *sid && s.folder_id().is_none())
+        );
     }
 
     // Drag the final remaining session (B) out of "Group 1" -> dissolves "Group 1" cleanly!
@@ -2909,11 +2950,13 @@ fn ticket_114_apple_style_drag_to_group_edge_reorder_and_dissolve() -> TestResul
         shell.left_rail().folders().is_empty(),
         "dragging the last session out of a folder must auto-dissolve the empty folder"
     );
-    assert!(shell
-        .left_rail()
-        .sessions()
-        .iter()
-        .all(|s| s.folder_id().is_none()));
+    assert!(
+        shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .all(|s| s.folder_id().is_none())
+    );
     Ok(())
 }
 
@@ -3054,8 +3097,8 @@ fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult 
 }
 
 #[test]
-fn ticket_117_cmd_down_highlights_all_8_keycap_borders_without_depressing_and_clears_on_release_or_blur(
-) -> TestResult {
+fn ticket_117_cmd_down_highlights_all_8_keycap_borders_without_depressing_and_clears_on_release_or_blur()
+-> TestResult {
     let clock = ManualClock::new(40_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     let _ = shell.select_biome("ancient-temple");
@@ -3299,8 +3342,8 @@ fn ticket_117_cmd_chord_and_click_depress_only_triggered_keycap_and_return_clean
 }
 
 #[test]
-fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_clear_on_expiry(
-) -> TestResult {
+fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_clear_on_expiry()
+-> TestResult {
     let mut now = 60_000u64;
     let mut shell = BoringShell::with_v16_demo_workspace();
     let _ = shell.select_biome("ancient-temple");
@@ -3458,21 +3501,18 @@ fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_c
 #[test]
 fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestResult {
     use owo_mux::shell::PtyShellAction;
-    use owo_mux::terminal_pane::TelemetryStripData;
+    use owo_mux::terminal_workspace::TelemetryStripData;
 
     let assert_last_row_visible = |shell: &mut BoringShell,
                                    w: u32,
                                    h: u32,
                                    marker: &str|
      -> Result<(), Box<dyn std::error::Error>> {
-        let cols = shell.terminal().screen().cols();
-        let rows = shell.terminal().screen().rows();
+        let cols = shell.terminal().with_vt(|vt| vt.cols());
+        let rows = shell.terminal().with_vt(|vt| vt.rows());
         let last_row = rows.saturating_sub(1);
         let clear_and_mark = format!("\x1b[2J\x1b[{rows};1H{marker}\x1b[{rows};{cols}H");
-        shell
-            .terminal_mut()
-            .screen_mut()
-            .feed_bytes(clear_and_mark.as_bytes());
+        shell.terminal_mut().feed_bytes(clear_and_mark.as_bytes());
 
         let (scene, rects) = shell.build_scene(w, h, 1.0, 5_000)?;
         let vp = rects
@@ -3539,10 +3579,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
         // Proving `rows` is the exact maximum: row index `rows` (the (rows+1)-th row) MUST clip.
         let _ = shell.resize_active_terminal(cols, rows + 1)?;
         let extra_row_cmd = format!("\x1b[2J\x1b[{};1HEXTRA_ROW", rows + 1);
-        shell
-            .terminal_mut()
-            .screen_mut()
-            .feed_bytes(extra_row_cmd.as_bytes());
+        shell.terminal_mut().feed_bytes(extra_row_cmd.as_bytes());
         let (scene, _) = shell.build_scene(w, h, 1.0, 5_100)?;
         assert!(
             !scene.texts.iter().any(|t| t.text.contains("EXTRA_ROW")),
@@ -3553,7 +3590,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
 
     // 2. Offline banner toggle at 1440x900 (35 -> 34 rows), idempotent, then restore (34 -> 35).
     let mut shell = BoringShell::with_v16_demo_workspace();
-    assert_eq!(shell.terminal().screen().rows(), 35);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.rows()), 35);
     let _ = shell.take_pty_actions();
 
     let mut tele = TelemetryStripData {
@@ -3567,7 +3604,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
         link_offline: true,
     };
     shell.set_telemetry(tele);
-    assert_eq!(shell.terminal().screen().rows(), 34);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.rows()), 34);
     let offline_resizes: Vec<_> = shell
         .take_pty_actions()
         .into_iter()
@@ -3590,7 +3627,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
     // Reconnect (link_offline = false -> 34 -> 35 rows).
     tele.link_offline = false;
     shell.set_telemetry(tele);
-    assert_eq!(shell.terminal().screen().rows(), 35);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.rows()), 35);
     let reconnect_resizes: Vec<_> = shell
         .take_pty_actions()
         .into_iter()
@@ -3607,12 +3644,12 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
     let mut shell_small = BoringShell::with_v16_demo_workspace();
     let (c1280, r1280) = terminal_grid_for_viewport(1_280, 800, true);
     let _ = shell_small.resize_active_terminal(c1280, r1280)?;
-    assert_eq!(shell_small.terminal().screen().rows(), 30);
+    assert_eq!(shell_small.terminal().with_vt(|vt| vt.rows()), 30);
     assert_last_row_visible(&mut shell_small, 1_280, 800, "SMALL_30")?;
 
     tele.link_offline = true;
     shell_small.set_telemetry(tele);
-    assert_eq!(shell_small.terminal().screen().rows(), 29);
+    assert_eq!(shell_small.terminal().with_vt(|vt| vt.rows()), 29);
     assert_last_row_visible(&mut shell_small, 1_280, 800, "SMALL_OFF_29")?;
 
     // 4. SessionLinkState::Disconnected via sync_live_sessions shrinks rows by the 28px banner
@@ -3621,7 +3658,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
     assert!(live_shell.sync_terminal_grid_for_viewport(1_440, 900));
     assert!(!live_shell.sync_terminal_grid_for_viewport(1_440, 900));
     let active_id = live_shell.left_rail().active_session_id().to_owned();
-    assert_eq!(live_shell.terminal().screen().rows(), 35);
+    assert_eq!(live_shell.terminal().with_vt(|vt| vt.rows()), 35);
     let _ = live_shell.take_pty_actions();
 
     live_shell.hydrate_live_pty_sessions(&[owo_mux::live_data::LivePtySessionMeta {
@@ -3639,7 +3676,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
         agent_profile: None,
         title_pinned: false,
     }]);
-    assert_eq!(live_shell.terminal().screen().rows(), 34);
+    assert_eq!(live_shell.terminal().with_vt(|vt| vt.rows()), 34);
     let disc_resizes: Vec<_> = live_shell
         .take_pty_actions()
         .into_iter()
@@ -3667,7 +3704,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
         agent_profile: None,
         title_pinned: false,
     }]);
-    assert_eq!(live_shell.terminal().screen().rows(), 35);
+    assert_eq!(live_shell.terminal().with_vt(|vt| vt.rows()), 35);
     let reconn_resizes: Vec<_> = live_shell
         .take_pty_actions()
         .into_iter()
@@ -4016,11 +4053,13 @@ fn ticket_124_esc_hold_delete_left_rail_gate_pty_forward_and_close_pointer_leave
     let res = shell.inject_batch(&batch(vec![InjectEvent::AdvanceMs { ms: 1_000 }]), &clock)?;
     assert!(!res.hold_delete_triggered);
     assert_eq!(shell.left_rail().sessions().len(), count_before_close);
-    assert!(shell
-        .left_rail()
-        .sessions()
-        .iter()
-        .any(|s| s.id == target_sid));
+    assert!(
+        shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == target_sid)
+    );
 
     // Window pointer exit (`clear_hover`) also cancels an active close-button hold cleanly.
     let _ = shell.inject_batch(
@@ -4091,12 +4130,9 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
     for i in 0..60 {
         bulk.push_str(&format!("\r\nscrollback-line-{i:02}"));
     }
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(bulk.as_bytes());
+    shell.terminal_mut().feed_bytes(bulk.as_bytes());
     shell.scroll_terminal(-100);
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     let layout = compute_v16_layout(1_440, 900, true);
     let left_pt = (
@@ -4142,11 +4178,13 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
     )?;
     assert_eq!(shell.left_rail().scroll_offset_px(), 0.0);
     assert_eq!(shell.right_panel().scroll_offset_px(), 0.0);
-    assert_eq!(shell.terminal().scroll_offset(), 0);
-    assert!(inactive_out
-        .dispatched
-        .iter()
-        .all(|d| d.action == "scroll:ignored_inactive_window"));
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
+    assert!(
+        inactive_out
+            .dispatched
+            .iter()
+            .all(|d| d.action == "scroll:ignored_inactive_window")
+    );
 
     // Explicit setter also gates cleanly and `on_window_focus()` re-enables scroll.
     assert!(shell.on_window_focus());
@@ -4161,7 +4199,7 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
         }]),
         &clock,
     )?;
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
     assert!(shell.set_window_active(true));
 
     // 2. Scroll over Left Rail scrolls ONLY Left Rail (never Right Panel or Terminal).
@@ -4177,7 +4215,7 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
     let left_after = shell.left_rail().scroll_offset_px();
     assert!(left_after > 0.0, "Left Rail should scroll when hovered");
     assert_eq!(shell.right_panel().scroll_offset_px(), 0.0);
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     // 3. Scroll over Right Panel scrolls ONLY Right Panel (never Left Rail or Terminal).
     let _ = shell.inject_batch(
@@ -4192,7 +4230,7 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
     let right_after = shell.right_panel().scroll_offset_px();
     assert!(right_after > 0.0, "Right Panel should scroll when hovered");
     assert_eq!(shell.left_rail().scroll_offset_px(), left_after);
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     // 4. Scroll over Terminal scrolls ONLY Terminal (never Left Rail or Right Panel).
     let _ = shell.inject_batch(
@@ -4204,7 +4242,7 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
         }]),
         &clock,
     )?;
-    let term_after = shell.terminal().scroll_offset();
+    let term_after = shell.terminal().with_vt(|vt| vt.scroll_offset());
     assert!(term_after > 0, "Terminal should scroll when hovered");
     assert_eq!(shell.left_rail().scroll_offset_px(), left_after);
     assert_eq!(shell.right_panel().scroll_offset_px(), right_after);
@@ -4221,7 +4259,10 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
     )?;
     assert_eq!(shell.left_rail().scroll_offset_px(), left_after);
     assert_eq!(shell.right_panel().scroll_offset_px(), right_after);
-    assert_eq!(shell.terminal().scroll_offset(), term_after);
+    assert_eq!(
+        shell.terminal().with_vt(|vt| vt.scroll_offset()),
+        term_after
+    );
 
     // 6. Verify clipped Left Rail + bounded Artifact preview + §3.4 Boring vs Fun layout parity.
     shell.right_panel_mut().set_tab(RightPanelTab::Files);
@@ -4270,10 +4311,12 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
         .find(|q| q.id == "right_artifact_preview")
         .ok_or("artifact preview must stay visible with 25 scrolled artifacts")?;
     assert!(preview.y + preview.height <= rp[1] + rp[3]);
-    assert!(fun_scene
-        .quads
-        .iter()
-        .any(|q| q.id == "right_artifact_preview"));
+    assert!(
+        fun_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "right_artifact_preview")
+    );
 
     // §3.4 Strict Layout Invariant holds across Boring and Fun while scrolled.
     assert_eq!(
@@ -4498,8 +4541,8 @@ fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_tab() -> TestResult {
 }
 
 #[test]
-fn ticket_133_type_to_focus_from_side_panels_routes_directly_to_pty_without_dropping_char(
-) -> TestResult {
+fn ticket_133_type_to_focus_from_side_panels_routes_directly_to_pty_without_dropping_char()
+-> TestResult {
     let clock = ManualClock::new(220_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
@@ -4571,8 +4614,8 @@ fn ticket_133_type_to_focus_from_side_panels_routes_directly_to_pty_without_drop
 }
 
 #[test]
-fn ticket_133_cmd_enter_and_shift_enter_insert_newline_in_helper_without_hijacking_pty() -> TestResult
-{
+fn ticket_133_cmd_enter_and_shift_enter_insert_newline_in_helper_without_hijacking_pty()
+-> TestResult {
     let clock = ManualClock::new(230_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
@@ -4618,8 +4661,8 @@ fn ticket_133_cmd_enter_and_shift_enter_insert_newline_in_helper_without_hijacki
 }
 
 #[test]
-fn ticket_133_cmd_digits_open_unified_settings_pre_filtered_without_switching_sessions(
-) -> TestResult {
+fn ticket_133_cmd_digits_open_unified_settings_pre_filtered_without_switching_sessions()
+-> TestResult {
     let clock = ManualClock::new(240_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
 
@@ -4677,14 +4720,15 @@ fn ticket_141_vt100_sgr_mouse_forwarding_and_scrollback_restore() -> TestResult 
     for i in 0..45 {
         shell
             .terminal_mut()
-            .screen_mut()
             .feed_bytes(format!("line-{i:02}\r\n").as_bytes());
     }
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[?1000h\x1b[?1006h");
-    assert!(shell.terminal().screen().mouse_reporting_enabled());
+    shell.terminal_mut().feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+    assert!(
+        shell
+            .terminal()
+            .with_vt(|vt| vt.modes())
+            .intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+    );
 
     let (_scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     let vp = rects
@@ -4744,14 +4788,19 @@ fn ticket_141_vt100_sgr_mouse_forwarding_and_scrollback_restore() -> TestResult 
         "expected SGR wheel up+down bytes, observed {wheel_bytes:?}"
     );
     assert_eq!(
-        shell.terminal().scroll_offset(),
+        shell.terminal().with_vt(|vt| vt.scroll_offset()),
         0,
         "local scrollback must remain untouched while ?1000h is enabled"
     );
 
     // 3. Disabling ?1000l restores local scrollback and stops forwarding mouse bytes to PTY.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?1000l");
-    assert!(!shell.terminal().screen().mouse_reporting_enabled());
+    shell.terminal_mut().feed_bytes(b"\x1b[?1000l");
+    assert!(
+        !shell
+            .terminal()
+            .with_vt(|vt| vt.modes())
+            .intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+    );
     let _ = shell.inject_batch(
         &batch(vec![InjectEvent::Scroll {
             x: click_x,
@@ -4766,7 +4815,7 @@ fn ticket_141_vt100_sgr_mouse_forwarding_and_scrollback_restore() -> TestResult 
         "scroll must not write mouse reports once ?1000l is received"
     );
     assert!(
-        shell.terminal().scroll_offset() > 0,
+        shell.terminal().with_vt(|vt| vt.scroll_offset()) > 0,
         "local scrollback must work again after ?1000l"
     );
     Ok(())
@@ -4776,7 +4825,7 @@ fn ticket_141_vt100_sgr_mouse_forwarding_and_scrollback_restore() -> TestResult 
 fn ticket_141_osc8_hyperlink_click_queues_safe_uri_and_rejects_unsafe_schemes() -> TestResult {
     let clock = ManualClock::new(260_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.terminal_mut().screen_mut().feed_bytes(
+    shell.terminal_mut().feed_bytes(
         b"\x1b[2J\x1b[1;1H\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07 \x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07",
     );
 
@@ -4875,10 +4924,7 @@ fn ticket_141_unified_text_editor_in_helper_and_ctx_agent() -> TestResult {
     // Cmd+A selection + copy_selection + cut_selection work in Helper.
     let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.copy_selection().as_deref(), Some("alpha beta\ngama"));
-    assert_eq!(
-        shell.cut_selection().as_deref(),
-        Some("alpha beta\ngama")
-    );
+    assert_eq!(shell.cut_selection().as_deref(), Some("alpha beta\ngama"));
     assert_eq!(shell.helper_draft(), "");
 
     // Native file drop into Helper formats paths safely via `format_dropped_file_paths`.
@@ -4904,7 +4950,7 @@ fn ticket_141_unified_text_editor_in_helper_and_ctx_agent() -> TestResult {
 
 #[test]
 fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() -> TestResult {
-    use owo_mux::palette::{PaletteDescriptor};
+    use owo_mux::palette::PaletteDescriptor;
 
     let mut shell = BoringShell::with_v16_demo_workspace();
     let clock = ManualClock::new(10_000);
@@ -4988,19 +5034,23 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
 
     // 4. `/status`, `/tickets`, `/artifacts`, `/speak`, `/help`, `/new <name>`, `/refresh`, `/settings`.
     let _ = submit_helper(&mut shell, "/status", &clock)?;
-    assert!(shell
-        .helper_lines()
-        .iter()
-        .any(|l| l.text.contains("biome nord-clean")));
+    assert!(
+        shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("biome nord-clean"))
+    );
 
     shell.right_panel_mut().is_open = false;
     let _ = submit_helper(&mut shell, "/tickets", &clock)?;
     assert!(shell.right_panel().is_open);
     assert_eq!(shell.right_panel().active_tab, RightPanelTab::Tickets);
-    assert!(shell
-        .helper_lines()
-        .iter()
-        .any(|l| l.text.contains("Tickets") && l.text.contains("in_progress")));
+    assert!(
+        shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("Tickets") && l.text.contains("in_progress"))
+    );
 
     let _ = submit_helper(&mut shell, "/artifacts", &clock)?;
     assert_eq!(shell.right_panel().active_tab, RightPanelTab::Files);
@@ -5035,10 +5085,12 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
     assert!(shell.take_refresh_request().is_some());
 
     let _ = submit_helper(&mut shell, "/help", &clock)?;
-    assert!(shell
-        .helper_lines()
-        .iter()
-        .any(|l| l.text.contains("/biome") && l.text.contains("/mode")));
+    assert!(
+        shell
+            .helper_lines()
+            .iter()
+            .any(|l| l.text.contains("/biome") && l.text.contains("/mode"))
+    );
 
     let settings_res = submit_helper(&mut shell, "open settings", &clock)?;
     assert!(settings_res.settings_open);
@@ -5259,7 +5311,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
         button: Some("right".into()),
         count: 1,
         target_id: Some(tid.to_owned()),
-                meta: false,
+        meta: false,
     };
 
     // 1. Right-click on Session tile in Fun mode opens Z_POPOVER context menu with Session actions.
@@ -5346,11 +5398,13 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
     let count_before_close = shell.left_rail().sessions().len();
     let _ = shell.inject_batch(&batch(vec![click_target("ctx_menu_close_session")]), &clock)?;
     assert_eq!(shell.left_rail().sessions().len(), count_before_close - 1);
-    assert!(!shell
-        .left_rail()
-        .sessions()
-        .iter()
-        .any(|s| s.id == first_sid));
+    assert!(
+        !shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == first_sid)
+    );
 
     // 2. Right-click on Folder header -> Collapse/Expand, New Session Here (uncollapses), Rename, Delete (safe ungroup).
     let _ = shell.select_biome("ancient-temple");
@@ -5359,12 +5413,16 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
         &clock,
     )?;
     let (_scene_f, rects_f) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(rects_f
-        .iter()
-        .any(|r| r.id == "ctx_menu_folder_new_session"));
-    assert!(rects_f
-        .iter()
-        .any(|r| r.id == "ctx_menu_folder_toggle_collapse"));
+    assert!(
+        rects_f
+            .iter()
+            .any(|r| r.id == "ctx_menu_folder_new_session")
+    );
+    assert!(
+        rects_f
+            .iter()
+            .any(|r| r.id == "ctx_menu_folder_toggle_collapse")
+    );
     assert!(rects_f.iter().any(|r| r.id == "ctx_menu_folder_rename"));
     assert!(rects_f.iter().any(|r| r.id == "ctx_menu_new_folder"));
     assert!(rects_f.iter().any(|r| r.id == "ctx_menu_folder_delete"));
@@ -5374,11 +5432,13 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
         &batch(vec![click_target("ctx_menu_folder_toggle_collapse")]),
         &clock,
     )?;
-    assert!(shell
-        .left_rail()
-        .folders()
-        .iter()
-        .any(|f| f.name == "Remote" && f.collapsed));
+    assert!(
+        shell
+            .left_rail()
+            .folders()
+            .iter()
+            .any(|f| f.name == "Remote" && f.collapsed)
+    );
 
     let remote_before = shell
         .left_rail()
@@ -5393,11 +5453,13 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
         ]),
         &clock,
     )?;
-    assert!(shell
-        .left_rail()
-        .folders()
-        .iter()
-        .any(|f| f.name == "Remote" && !f.collapsed));
+    assert!(
+        shell
+            .left_rail()
+            .folders()
+            .iter()
+            .any(|f| f.name == "Remote" && !f.collapsed)
+    );
     let remote_after = shell
         .left_rail()
         .sessions()
@@ -5432,11 +5494,13 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
         ]),
         &clock,
     )?;
-    assert!(!shell
-        .left_rail()
-        .folders()
-        .iter()
-        .any(|f| f.name == "Remote"));
+    assert!(
+        !shell
+            .left_rail()
+            .folders()
+            .iter()
+            .any(|f| f.name == "Remote")
+    );
     assert_eq!(
         shell.left_rail().sessions().len(),
         total_sessions_before_del,
@@ -5458,7 +5522,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
             button: Some("right".into()),
             count: 1,
             target_id: None,
-                meta: false,
+            meta: false,
         }]),
         &clock,
     )?;
@@ -5484,10 +5548,12 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
     let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
     assert!(!shell.left_rail_context_menu_open());
     let (scene_dismiss_click, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(!scene_dismiss_click
-        .quads
-        .iter()
-        .any(|q| q.id == "left_rail_context_menu"));
+    assert!(
+        !scene_dismiss_click
+            .quads
+            .iter()
+            .any(|q| q.id == "left_rail_context_menu")
+    );
 
     // Empty rail actions: New Agent spawns session, New Folder enters inline rename, Core studio opens session.
     let sessions_before_agent = shell.left_rail().sessions().len();
@@ -5568,18 +5634,22 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
     )?;
     assert!(!shell.left_rail_context_menu_open());
     let (scene_dismiss_esc, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(!scene_dismiss_esc
-        .quads
-        .iter()
-        .any(|q| q.id == "left_rail_context_menu"));
+    assert!(
+        !scene_dismiss_esc
+            .quads
+            .iter()
+            .any(|q| q.id == "left_rail_context_menu")
+    );
 
     // 4. Optional-folders live workspace: Session context menu offers Ungroup Session when in a folder.
     let mut live_shell =
         BoringShell::with_v16_live_workspace(Some(PathBuf::from("/tmp")), Some("mbp".into()));
     let live_sid = live_shell.left_rail().active_session_id().to_owned();
-    assert!(live_shell
-        .left_rail_mut()
-        .move_session_to_folder(&live_sid, "Work"));
+    assert!(
+        live_shell
+            .left_rail_mut()
+            .move_session_to_folder(&live_sid, "Work")
+    );
     let _ = live_shell.inject_batch(
         &batch(vec![right_click_target(&format!(
             "session_tile_{live_sid}"
@@ -5587,9 +5657,11 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
         &clock,
     )?;
     let (_live_scene, live_rects) = live_shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(live_rects
-        .iter()
-        .any(|r| r.id == "ctx_menu_ungroup_session"));
+    assert!(
+        live_rects
+            .iter()
+            .any(|r| r.id == "ctx_menu_ungroup_session")
+    );
     let _ = live_shell.inject_batch(
         &batch(vec![click_target("ctx_menu_ungroup_session")]),
         &clock,
@@ -5637,7 +5709,10 @@ fn ticket_149_per_biome_v16_frame_bevel_glows_and_border_width_all_10_biomes() -
     assert_ne!(temple.bevel_bottom_right, arcade.bevel_bottom_right);
     assert_ne!(temple.soft_shadow_color, arcade.soft_shadow_color);
     // Cyber Arcade must carry cyan top-left & magenta bottom-right neon bevels + magenta glow.
-    assert_eq!(arcade.bevel_top_left, Some(ColorRgba::rgba(34, 211, 238, 64)));
+    assert_eq!(
+        arcade.bevel_top_left,
+        Some(ColorRgba::rgba(34, 211, 238, 64))
+    );
     assert_eq!(
         arcade.bevel_bottom_right,
         Some(ColorRgba::rgba(232, 121, 249, 46))
@@ -5683,8 +5758,8 @@ fn ticket_149_per_biome_v16_frame_bevel_glows_and_border_width_all_10_biomes() -
 #[test]
 fn ticket_149_pixel_scrollbar_6px_proportional_and_omitted_when_content_fits() -> TestResult {
     use owo_mux::render_target::{
-        push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, Z_PANEL,
-        PIXEL_SCROLLBAR_WIDTH,
+        ColorRgba, PIXEL_SCROLLBAR_WIDTH, PixelScrollbarParams, Rect, RenderScene, Z_PANEL,
+        push_pixel_scrollbar,
     };
 
     let bg = ColorRgba::rgb(0x14, 0x10, 0x0d);
@@ -5775,7 +5850,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
     use std::collections::HashSet;
 
     use owo_mux::left_rail::{LeftRailRenderOptions, LeftRailState, SessionStatus};
-    use owo_mux::px_icon::{status_pip_sprite, StatusPipKind};
+    use owo_mux::px_icon::{StatusPipKind, status_pip_sprite};
     use owo_mux::render_target::{ColorRgba, Rect, RenderScene, Z_PANEL};
     use owo_mux::right_panel::{RightPanelState, RightPanelTab, TicketEntry};
 
@@ -5843,7 +5918,14 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
     assert!(rail.has_blinking_pip());
 
     let render_rail = |now_ms: u64, reduce: bool| {
-        let mut sc = RenderScene::new(320, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+        let mut sc = RenderScene::new(
+            320,
+            900,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.chrome_style,
+        );
         let mut hits = Vec::new();
         rail.append_v16_left_rail_scene(
             Rect::new(10.0, 10.0, 288.0, 880.0),
@@ -5923,8 +6005,23 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
         },
     ];
     assert!(panel.has_blinking_pip());
-    let mut rp_scene = RenderScene::new(340, 800, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
-    panel.append_right_panel_scene(0.0, 0.0, 316.0, 760.0, &theme, &mut rp_scene, &mut Vec::new());
+    let mut rp_scene = RenderScene::new(
+        340,
+        800,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
+    panel.append_right_panel_scene(
+        0.0,
+        0.0,
+        316.0,
+        760.0,
+        &theme,
+        &mut rp_scene,
+        &mut Vec::new(),
+    );
     for n in 1..=6 {
         assert!(
             rp_scene
@@ -5941,33 +6038,34 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
 fn ticket_149_all_seven_modals_render_8px_shadows_in_fun_and_clean_boring_shadows() -> TestResult {
     let clock = ManualClock::new(1_000);
 
-    let assert_modal_shadow = |shell: &mut BoringShell, modal_id: &str, expect_fun: bool| -> TestResult {
-        let (scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-        let modal = scene
-            .quads
-            .iter()
-            .find(|q| q.id == modal_id)
-            .ok_or_else(|| format!("missing modal quad '{modal_id}'"))?;
-        if expect_fun {
-            assert!(
-                (modal.shadow_dx - 8.0).abs() < f64::EPSILON
-                    && (modal.shadow_dy - 8.0).abs() < f64::EPSILON,
-                "Fun modal '{modal_id}' must have 8px shadow, got ({}, {})",
-                modal.shadow_dx,
-                modal.shadow_dy
-            );
-            assert!((modal.border_width - 3.0).abs() < f64::EPSILON);
-        } else {
-            assert!(
-                (modal.shadow_dx - 0.0).abs() < f64::EPSILON
-                    && (modal.shadow_dy - 4.0).abs() < f64::EPSILON,
-                "Boring modal '{modal_id}' must use clean elevated shadow, got ({}, {})",
-                modal.shadow_dx,
-                modal.shadow_dy
-            );
-        }
-        Ok(())
-    };
+    let assert_modal_shadow =
+        |shell: &mut BoringShell, modal_id: &str, expect_fun: bool| -> TestResult {
+            let (scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+            let modal = scene
+                .quads
+                .iter()
+                .find(|q| q.id == modal_id)
+                .ok_or_else(|| format!("missing modal quad '{modal_id}'"))?;
+            if expect_fun {
+                assert!(
+                    (modal.shadow_dx - 8.0).abs() < f64::EPSILON
+                        && (modal.shadow_dy - 8.0).abs() < f64::EPSILON,
+                    "Fun modal '{modal_id}' must have 8px shadow, got ({}, {})",
+                    modal.shadow_dx,
+                    modal.shadow_dy
+                );
+                assert!((modal.border_width - 3.0).abs() < f64::EPSILON);
+            } else {
+                assert!(
+                    (modal.shadow_dx - 0.0).abs() < f64::EPSILON
+                        && (modal.shadow_dy - 4.0).abs() < f64::EPSILON,
+                    "Boring modal '{modal_id}' must use clean elevated shadow, got ({}, {})",
+                    modal.shadow_dx,
+                    modal.shadow_dy
+                );
+            }
+            Ok(())
+        };
 
     let mut fun_shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut fun_shell);
@@ -6016,10 +6114,11 @@ fn ticket_149_all_seven_modals_render_8px_shadows_in_fun_and_clean_boring_shadow
 }
 
 #[test]
-fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_fit() -> TestResult {
-    use owo_mux::render_target::{Rect, RenderScene, PIXEL_SCROLLBAR_WIDTH};
+fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_fit() -> TestResult
+{
+    use owo_mux::render_target::{PIXEL_SCROLLBAR_WIDTH, Rect, RenderScene};
     use owo_mux::settings_view::SettingsViewState;
-    use owo_mux::terminal_pane::PtyStreamTerminal;
+    use owo_mux::terminal_workspace::TerminalSession;
 
     let reg = common::registry_with_shipped_biomes();
     let theme = reg.resolve("slate-dark");
@@ -6028,16 +6127,32 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     let mut settings = SettingsViewState::with_core_defaults();
     settings.is_open = true;
     settings.set_search_query("display.biome");
-    let mut fit_scene = RenderScene::new(1_200, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut fit_scene = RenderScene::new(
+        1_200,
+        900,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     settings.append_settings_modal_scene(1_200.0, 900.0, &theme, &mut fit_scene, &mut Vec::new());
     assert!(
-        !fit_scene.quads.iter().any(|q| q.id == "settings_scrollbar_track"),
+        !fit_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "settings_scrollbar_track"),
         "non-overflowing settings modal must omit scrollbar"
     );
 
     settings.set_search_query("");
-    let mut overflow_scene =
-        RenderScene::new(1_200, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut overflow_scene = RenderScene::new(
+        1_200,
+        900,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     settings.append_settings_modal_scene(
         1_200.0,
         900.0,
@@ -6059,14 +6174,24 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     assert!((s_thumb.width - PIXEL_SCROLLBAR_WIDTH).abs() < f64::EPSILON);
 
     // 2. Terminal Pane: empty scrollback omits scrollbar; > viewport rows emits 6px scrollbar.
-    let mut term = PtyStreamTerminal::new_empty("term-sb", 80, 12)?;
+    let mut term = TerminalSession::new_empty("term-sb", 80, 12)?;
     let pane_rect = Rect::new(300.0, 52.0, 760.0, 500.0);
-    let mut empty_term_scene =
-        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
-    term.append_terminal_scene_with_focus(
+    let mut empty_term_scene = RenderScene::new(
+        1_440,
+        900,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
+    term.append_terminal_scene_with_options(
         pane_rect,
         &theme,
-        true,
+        owo_mux::terminal_workspace::TerminalRenderOptions {
+            viewport_focused: true,
+            cursor_blink_visible: true,
+            empty_placeholder: None,
+        },
         &mut empty_term_scene,
         &mut Vec::new(),
     );
@@ -6082,13 +6207,23 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     for line in 0..80 {
         output.push_str(&format!("line {line}\r\n"));
     }
-    term.screen_mut().feed_bytes(output.as_bytes());
-    let mut full_term_scene =
-        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
-    term.append_terminal_scene_with_focus(
+    term.feed_bytes(output.as_bytes());
+    let mut full_term_scene = RenderScene::new(
+        1_440,
+        900,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
+    term.append_terminal_scene_with_options(
         pane_rect,
         &theme,
-        true,
+        owo_mux::terminal_workspace::TerminalRenderOptions {
+            viewport_focused: true,
+            cursor_blink_visible: true,
+            empty_placeholder: None,
+        },
         &mut full_term_scene,
         &mut Vec::new(),
     );
@@ -6106,13 +6241,23 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     assert!((t_thumb_bottom.width - PIXEL_SCROLLBAR_WIDTH).abs() < f64::EPSILON);
 
     // Scrolling up moves the thumb higher toward track top.
-    term.scroll_lines(40);
-    let mut scrolled_term_scene =
-        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
-    term.append_terminal_scene_with_focus(
+    term.with_vt_mut(|vt| vt.scroll_lines(40));
+    let mut scrolled_term_scene = RenderScene::new(
+        1_440,
+        900,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
+    term.append_terminal_scene_with_options(
         pane_rect,
         &theme,
-        true,
+        owo_mux::terminal_workspace::TerminalRenderOptions {
+            viewport_focused: true,
+            cursor_blink_visible: true,
+            empty_placeholder: None,
+        },
         &mut scrolled_term_scene,
         &mut Vec::new(),
     );
@@ -6189,7 +6334,14 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
     );
 
     // Alarmed shifts hat horizontally and mirrors sign when flip_x = true.
-    let mut alarm_l = RenderScene::new(120, 120, 1.0, ColorRgba::rgb(0, 0, 0), "pixel-biome", ChromeStyle::Pixel);
+    let mut alarm_l = RenderScene::new(
+        120,
+        120,
+        1.0,
+        ColorRgba::rgb(0, 0, 0),
+        "pixel-biome",
+        ChromeStyle::Pixel,
+    );
     catalog.push_buddy_composite(
         &mut alarm_l,
         "a",
@@ -6205,7 +6357,14 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             z_layer: Z_PANEL,
         },
     );
-    let mut alarm_r = RenderScene::new(120, 120, 1.0, ColorRgba::rgb(0, 0, 0), "pixel-biome", ChromeStyle::Pixel);
+    let mut alarm_r = RenderScene::new(
+        120,
+        120,
+        1.0,
+        ColorRgba::rgb(0, 0, 0),
+        "pixel-biome",
+        ChromeStyle::Pixel,
+    );
     catalog.push_buddy_composite(
         &mut alarm_r,
         "a",
@@ -6221,8 +6380,16 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             z_layer: Z_PANEL,
         },
     );
-    let hat_l = alarm_l.sprites.iter().find(|s| s.id == "a_hat").ok_or("missing a_hat L")?;
-    let hat_r = alarm_r.sprites.iter().find(|s| s.id == "a_hat").ok_or("missing a_hat R")?;
+    let hat_l = alarm_l
+        .sprites
+        .iter()
+        .find(|s| s.id == "a_hat")
+        .ok_or("missing a_hat L")?;
+    let hat_r = alarm_r
+        .sprites
+        .iter()
+        .find(|s| s.id == "a_hat")
+        .ok_or("missing a_hat R")?;
     assert!(hat_l.x < rect.x && hat_r.x > rect.x);
 
     // 2. Live shell integration: BOTH Habitat AND Buddy Picker hat bob cleanly across timestamps!
@@ -6252,8 +6419,16 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             .iter()
             .find(|s| s.id == "habitat_buddy_sprite_hat")
             .ok_or("missing habitat_buddy_sprite_hat")?;
-        assert!(sc.sprites.iter().any(|s| s.id == "habitat_buddy_sprite_shadow"));
-        assert!(sc.glows.iter().any(|g| g.id == "habitat_buddy_sprite_rim_glow"));
+        assert!(
+            sc.sprites
+                .iter()
+                .any(|s| s.id == "habitat_buddy_sprite_shadow")
+        );
+        assert!(
+            sc.glows
+                .iter()
+                .any(|g| g.id == "habitat_buddy_sprite_rim_glow")
+        );
         hab_hat_ys.push(hat.y);
     }
     let hab_min = hab_hat_ys.iter().copied().fold(f64::INFINITY, f64::min);
@@ -6273,8 +6448,10 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             &mut self,
             _now_ms: u64,
             habitat_active: bool,
-        ) -> Result<Option<owo_mux::render_target::SlotDescriptor>, owo_mux::render_target::RenderError>
-        {
+        ) -> Result<
+            Option<owo_mux::render_target::SlotDescriptor>,
+            owo_mux::render_target::RenderError,
+        > {
             if !habitat_active {
                 return Ok(None);
             }
@@ -6293,14 +6470,16 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
                 chrome_style: ChromeStyle::Pixel,
                 frame_seq: 1,
                 quads: Vec::new(),
-                sprites: vec![owo_mux::render_target::SceneSprite::new(
-                    "buddy_ambient_sprite",
-                    Rect::new(20.0, 60.0, 40.0, 40.0),
-                    1,
-                    1,
-                    std::sync::Arc::new(vec![255, 255, 255, 255]),
-                )
-                .with_z_layer(owo_mux::render_target::Z_CHROME_ORNAMENT)],
+                sprites: vec![
+                    owo_mux::render_target::SceneSprite::new(
+                        "buddy_ambient_sprite",
+                        Rect::new(20.0, 60.0, 40.0, 40.0),
+                        1,
+                        1,
+                        std::sync::Arc::new(vec![255, 255, 255, 255]),
+                    )
+                    .with_z_layer(owo_mux::render_target::Z_CHROME_ORNAMENT),
+                ],
             }))
         }
     }
@@ -6317,8 +6496,16 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             .find(|s| s.id == "habitat_buddy_sprite_hat")
             .ok_or("missing ambient habitat_buddy_sprite_hat")?;
         assert!(sc.sprites.iter().any(|s| s.id == "buddy_ambient_sprite"));
-        assert!(sc.sprites.iter().any(|s| s.id == "habitat_buddy_sprite_shadow"));
-        assert!(sc.glows.iter().any(|g| g.id == "habitat_buddy_sprite_rim_glow"));
+        assert!(
+            sc.sprites
+                .iter()
+                .any(|s| s.id == "habitat_buddy_sprite_shadow")
+        );
+        assert!(
+            sc.glows
+                .iter()
+                .any(|g| g.id == "habitat_buddy_sprite_rim_glow")
+        );
         amb_hat_ys.push(hat.y);
     }
     assert_eq!(
@@ -6344,19 +6531,24 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             .iter()
             .find(|s| s.id == "buddy_picker_spotlight_sprite_acc")
             .ok_or("missing buddy_picker_spotlight_sprite_acc")?;
-        assert!(sc
-            .sprites
-            .iter()
-            .any(|s| s.id == "buddy_picker_spotlight_sprite_shadow"));
-        assert!(sc
-            .glows
-            .iter()
-            .any(|g| g.id == "buddy_picker_spotlight_sprite_rim_glow"));
+        assert!(
+            sc.sprites
+                .iter()
+                .any(|s| s.id == "buddy_picker_spotlight_sprite_shadow")
+        );
+        assert!(
+            sc.glows
+                .iter()
+                .any(|g| g.id == "buddy_picker_spotlight_sprite_rim_glow")
+        );
         picker_hat_ys.push(hat.y);
         picker_acc_ys.push(acc.y);
     }
     let p_min = picker_hat_ys.iter().copied().fold(f64::INFINITY, f64::min);
-    let p_max = picker_hat_ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let p_max = picker_hat_ys
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
     assert!(
         (p_max - p_min) >= 4.0,
         "Buddy Picker spotlight hat must bob across Waving frames, got ys={picker_hat_ys:?}"
@@ -6538,8 +6730,8 @@ fn ticket_148_buddy_hat_none_gear_roaming_and_prop_fsm_end_to_end() -> TestResul
 }
 
 #[test]
-fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_click(
-) -> TestResult {
+fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_click() -> TestResult
+{
     let clock = ManualClock::new(320_000);
     let mut shell = BoringShell::with_v16_live_workspace(
         Some(PathBuf::from("/tmp/demo-ws")),
@@ -6571,7 +6763,10 @@ fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_
 
     // Move left 2 chars, verify caret moves left, insert mid-string, and backspace + forward delete.
     let _ = shell.inject_batch(
-        &batch(vec![key_tap("ArrowLeft", &[], 1), key_tap("ArrowLeft", &[], 1)]),
+        &batch(vec![
+            key_tap("ArrowLeft", &[], 1),
+            key_tap("ArrowLeft", &[], 1),
+        ]),
         &clock,
     )?;
     let (sc_mid, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
@@ -6641,14 +6836,8 @@ fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_
 
     // Cmd+A, cut, paste (with trailing newline stripped to single line).
     let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
-    assert_eq!(
-        shell.copy_selection().as_deref(),
-        Some("go-alpha beTa ok")
-    );
-    assert_eq!(
-        shell.cut_selection().as_deref(),
-        Some("go-alpha beTa ok")
-    );
+    assert_eq!(shell.copy_selection().as_deref(), Some("go-alpha beTa ok"));
+    assert_eq!(shell.cut_selection().as_deref(), Some("go-alpha beTa ok"));
     assert_eq!(shell.session_picker_name_draft(), "");
     let _ = shell.paste_clipboard("api-prod\n")?;
     assert_eq!(shell.session_picker_name_draft(), "api-prod");
@@ -6661,14 +6850,11 @@ fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_
             button: Some("left".into()),
             count: 1,
             target_id: None,
-                meta: false,
+            meta: false,
         }]),
         &clock,
     )?;
-    let _ = shell.inject_batch(
-        &batch(vec![InjectEvent::Text { text: "2".into() }]),
-        &clock,
-    )?;
+    let _ = shell.inject_batch(&batch(vec![InjectEvent::Text { text: "2".into() }]), &clock)?;
     assert_eq!(shell.session_picker_name_draft(), "api2-prod");
 
     // Tab and Down navigate tile slots without closing the picker.
@@ -6736,7 +6922,9 @@ fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_edito
     // Mid-string typing, backspace, and forward delete.
     let _ = shell.inject_batch(
         &batch(vec![
-            InjectEvent::Text { text: "core-".into() },
+            InjectEvent::Text {
+                text: "core-".into(),
+            },
             key_tap("Backspace", &[], 1),
             key_tap("Delete", &[], 1),
         ]),
@@ -6761,7 +6949,9 @@ fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_edito
         &batch(vec![
             InjectEvent::Text { text: "v2-".into() },
             key_tap("End", &[], 1),
-            InjectEvent::Text { text: " run".into() },
+            InjectEvent::Text {
+                text: " run".into(),
+            },
         ]),
         &clock,
     )?;
@@ -6792,10 +6982,7 @@ fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_edito
 
     // Cmd+A, cut, paste single-line, Enter commits rename.
     let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
-    assert_eq!(
-        shell.cut_selection().as_deref(),
-        Some("v2-owo-coreux run")
-    );
+    assert_eq!(shell.cut_selection().as_deref(), Some("v2-owo-coreux run"));
     let _ = shell.paste_clipboard("mux-prime\n")?;
     assert_eq!(shell.left_rail().inline_rename_draft(), Some("mux-prime"));
     let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
@@ -6821,7 +7008,9 @@ fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_edito
     let _ = shell.inject_batch(
         &batch(vec![
             key_tap("End", &[], 1),
-            InjectEvent::Text { text: " ops".into() },
+            InjectEvent::Text {
+                text: " ops".into(),
+            },
             key_tap("ArrowLeft", &["alt"], 1),
             key_tap("ArrowRight", &["shift"], 1),
             key_tap("ArrowRight", &["shift"], 1),
@@ -6843,18 +7032,20 @@ fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_edito
     );
     let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
     assert!(shell.left_rail().inline_rename_target().is_none());
-    assert!(shell
-        .left_rail()
-        .folders()
-        .iter()
-        .any(|f| f.name == folder_name));
+    assert!(
+        shell
+            .left_rail()
+            .folders()
+            .iter()
+            .any(|f| f.name == folder_name)
+    );
 
     Ok(())
 }
 
 #[test]
 fn ticket_213_helper_fuzzy_biome_matching_and_nl_fallthrough() -> TestResult {
-    use owo_mux::palette::{PaletteDescriptor};
+    use owo_mux::palette::PaletteDescriptor;
     use owo_mux::shell::{BuddyShellAction, HelperBrainSelection};
 
     let mut shell = BoringShell::with_v16_demo_workspace();
@@ -7053,8 +7244,8 @@ fn ticket_213_helper_log_word_wraps_long_lines_without_right_edge_clipping() -> 
             "long Helper log entries must wrap into multiple visible rows at {vp_w}x{vp_h}, got {}",
             log_texts.len()
         );
-        let max_allowed_chars = (((modal.width - 28.0).max(40.0) / (11.0 * 0.62)).floor() as usize)
-            .max(16);
+        let max_allowed_chars =
+            (((modal.width - 28.0).max(40.0) / (11.0 * 0.62)).floor() as usize).max(16);
         for row in &log_texts {
             assert!(
                 row.x >= modal.x && row.x + row.width <= modal.x + modal.width + 0.5,
@@ -7146,7 +7337,7 @@ fn ticket_213_session_picker_auto_focuses_name_input_without_click() -> TestResu
             button: Some("left".into()),
             count: 2,
             target_id: Some("keycap_n".into()),
-                meta: false,
+            meta: false,
         }]),
         &clock,
     )?;
@@ -7206,19 +7397,23 @@ fn ticket_230_tab_and_shift_tab_cycle_sessions_and_preserve_modal_slash_pty() ->
         shell.left_rail().scroll_offset_px() > 0.0,
         "wrapping to the bottom session via Shift+Tab must scroll it into view"
     );
-    assert!(prev_out
-        .dispatched
-        .iter()
-        .any(|d| d.action == "key_tap:shift+tab->session_prev"));
+    assert!(
+        prev_out
+            .dispatched
+            .iter()
+            .any(|d| d.action == "key_tap:shift+tab->session_prev")
+    );
 
     // Tab wraps back to start_id and scrolls back up; second Tab advances to start_idx + 1.
     let next_out = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
     assert_eq!(shell.left_rail().active_session_id(), start_id);
     assert_eq!(shell.terminal().session_id(), start_id);
-    assert!(next_out
-        .dispatched
-        .iter()
-        .any(|d| d.action == "key_tap:tab->session_next"));
+    assert!(
+        next_out
+            .dispatched
+            .iter()
+            .any(|d| d.action == "key_tap:tab->session_next")
+    );
 
     let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
     assert_eq!(
@@ -7287,7 +7482,6 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
     shell.attach_active_pty_stream(mux_stream)?;
     shell
         .terminal_mut()
-        .screen_mut()
         .feed_bytes(b"\x1b[2J\x1b[Hhttps://example.org/docs.");
     let (_, rects) = shell.build_scene(1440, 900, 1., clock.now_ms())?;
     let vp = rects
@@ -7307,11 +7501,14 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
         button: None,
         count: 1,
         target_id: None,
-                meta: false,
+        meta: false,
     };
     let up = InjectEvent::PointerUp { x, y, button: None };
     // Plain left-click does NOT open links (#321 / A7.4).
-    shell.inject_batch(&batch(vec![down.clone(), click.clone(), up.clone()]), &clock)?;
+    shell.inject_batch(
+        &batch(vec![down.clone(), click.clone(), up.clone()]),
+        &clock,
+    )?;
     assert_eq!(shell.take_pending_hyperlink_open(), None);
 
     // Cmd+Click activates only on release across all agent profiles.
@@ -7357,10 +7554,7 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
     shell.inject_batch(&batch(vec![up.clone()]), &clock)?;
     assert_eq!(shell.take_pending_hyperlink_open(), None);
     shell.set_cmd_held(false);
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+    shell.terminal_mut().feed_bytes(b"\x1b[?1000h\x1b[?1006h");
     shell.inject_batch(
         &batch(vec![down.clone(), click.clone(), up.clone()]),
         &clock,
@@ -7442,10 +7636,7 @@ fn ticket_321_active_overlay_mutex_pty_isolation_and_cmd_backspace() -> TestResu
     // 1. Mutual exclusion: opening a second popover/overlay closes the first (no stacked popovers).
     let res = shell.inject_batch(&batch(vec![click_target("top_bar_auth")]), &clock)?;
     assert!(res.auth_popover_open);
-    let res = shell.inject_batch(
-        &batch(vec![click_target("top_bar_palette_picker")]),
-        &clock,
-    )?;
+    let res = shell.inject_batch(&batch(vec![click_target("top_bar_palette_picker")]), &clock)?;
     assert!(!res.auth_popover_open);
     assert!(shell.top_bar().palette_popover_open);
     let res = shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
@@ -7460,7 +7651,6 @@ fn ticket_321_active_overlay_mutex_pty_isolation_and_cmd_backspace() -> TestResu
     for i in 0..40 {
         shell
             .terminal_mut()
-            .screen_mut()
             .feed_bytes(format!("line {i}\r\n").as_bytes());
     }
     let _ = drain_pty_nonblocking(&mut peer)?;
@@ -7477,7 +7667,7 @@ fn ticket_321_active_overlay_mutex_pty_isolation_and_cmd_backspace() -> TestResu
         drain_pty_nonblocking(&mut peer)?.is_empty(),
         "CommandPalette must not leak keys to PTY"
     );
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     let _ = shell.inject_batch(&batch(vec![key_tap("u", &["cmd"], 1)]), &clock)?;
     assert!(shell.top_bar().auth_popover_open);
@@ -7486,10 +7676,13 @@ fn ticket_321_active_overlay_mutex_pty_isolation_and_cmd_backspace() -> TestResu
         drain_pty_nonblocking(&mut peer)?.is_empty(),
         "AuthPopover must not leak keys to PTY"
     );
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     let _ = shell.inject_batch(&batch(vec![key_tap("m", &["cmd"], 1)]), &clock)?;
-    assert_eq!(shell.monitor_wire().mode(), owo_mux::MonitorOverlay::Monitor);
+    assert_eq!(
+        shell.monitor_wire().mode(),
+        owo_mux::MonitorOverlay::Monitor
+    );
     let _ = shell.inject_batch(&batch(leak_keys), &clock)?;
     assert!(
         drain_pty_nonblocking(&mut peer)?.is_empty(),
@@ -7502,7 +7695,10 @@ fn ticket_321_active_overlay_mutex_pty_isolation_and_cmd_backspace() -> TestResu
 
     // 3. Cmd+Backspace in active terminal emits \x15 (kill line to start).
     let res = shell.inject_batch(&batch(vec![key_tap("Backspace", &["cmd"], 1)]), &clock)?;
-    assert_eq!(res.dispatched[0].action, "chord:cmd+backspace->pty_kill_line");
+    assert_eq!(
+        res.dispatched[0].action,
+        "chord:cmd+backspace->pty_kill_line"
+    );
     assert_eq!(drain_pty_nonblocking(&mut peer)?, b"\x15");
     Ok(())
 }
@@ -7518,7 +7714,6 @@ fn ticket_321_trackpad_scroll_accum_alt_screen_arrows_and_cmd_click_jitter() -> 
     for i in 0..50 {
         shell
             .terminal_mut()
-            .screen_mut()
             .feed_bytes(format!("scrollback-row-{i:02}\r\n").as_bytes());
     }
     let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
@@ -7539,7 +7734,7 @@ fn ticket_321_trackpad_scroll_accum_alt_screen_arrows_and_cmd_click_jitter() -> 
         .collect();
     let _ = shell.inject_batch(&batch(small_ticks), &clock)?;
     assert_eq!(
-        shell.terminal().scroll_offset(),
+        shell.terminal().with_vt(|vt| vt.scroll_offset()),
         0,
         "99 ticks of 0.01 must accumulate without rounding each tick to 1 full line"
     );
@@ -7552,7 +7747,7 @@ fn ticket_321_trackpad_scroll_accum_alt_screen_arrows_and_cmd_click_jitter() -> 
         }]),
         &clock,
     )?;
-    assert_eq!(shell.terminal().scroll_offset(), 1);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 1);
     // Reverse scroll clears residual and scrolls back to 0.
     let _ = shell.inject_batch(
         &batch(vec![
@@ -7571,14 +7766,16 @@ fn ticket_321_trackpad_scroll_accum_alt_screen_arrows_and_cmd_click_jitter() -> 
         ]),
         &clock,
     )?;
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
 
     // 2. Alternate-screen wheel scroll translates to Up/Down arrows (normal + DECCKM app cursor).
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[?1049h\x1b[?1007h");
-    assert!(shell.terminal().alternate_scroll_enabled());
+    shell.terminal_mut().feed_bytes(b"\x1b[?1049h\x1b[?1007h");
+    assert!(shell.terminal().with_vt(|vt| {
+        let modes = vt.modes();
+        modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+            && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+            && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+    }));
     let _ = drain_pty_nonblocking(&mut peer)?;
     let _ = shell.inject_batch(
         &batch(vec![
@@ -7600,7 +7797,7 @@ fn ticket_321_trackpad_scroll_accum_alt_screen_arrows_and_cmd_click_jitter() -> 
     assert_eq!(drain_pty_nonblocking(&mut peer)?, b"\x1b[A\x1b[A\x1b[B");
 
     // Enable DECCKM application cursor keys -> \x1bOA / \x1bOB.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?1h");
+    shell.terminal_mut().feed_bytes(b"\x1b[?1h");
     let _ = shell.inject_batch(
         &batch(vec![
             InjectEvent::Scroll {
@@ -7619,15 +7816,11 @@ fn ticket_321_trackpad_scroll_accum_alt_screen_arrows_and_cmd_click_jitter() -> 
         &clock,
     )?;
     assert_eq!(drain_pty_nonblocking(&mut peer)?, b"\x1bOA\x1bOB");
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[?1l\x1b[?1049l");
+    shell.terminal_mut().feed_bytes(b"\x1b[?1l\x1b[?1049l");
 
-    // 3. Cmd+Click hyperlink jitter tolerance via Vt100Screen::same_link_target.
+    // 3. Cmd+Click hyperlink jitter tolerance via TerminalSession::same_link_target.
     shell
         .terminal_mut()
-        .screen_mut()
         .feed_bytes(b"\x1b[2J\x1b[Hhttps://example.org/one  https://example.org/two");
     let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     let y = vp.y + 12.0;
@@ -7860,7 +8053,11 @@ fn ticket_482_inline_micro_approval_card_keyboard_mouse_and_bidi_ansi_sanitizati
     assert!(find_rect(&hits_confirm, "helper_approval_allow").is_some());
     assert!(find_rect(&hits_confirm, "helper_approval_deny").is_some());
     for txt in &sc_confirm.texts {
-        assert!(!txt.text.contains('\x1b'), "ANSI leaked into scene: {:?}", txt.text);
+        assert!(
+            !txt.text.contains('\x1b'),
+            "ANSI leaked into scene: {:?}",
+            txt.text
+        );
         assert!(
             !txt.text.chars().any(|c| matches!(
                 c,

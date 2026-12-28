@@ -6,15 +6,15 @@ use owo_ctl::agent_profile::AgentActivitySignal;
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::clock::ManualClock;
 use owo_mux::left_rail::SessionLinkState;
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
-use owo_mux::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
+use owo_mux::palette::{DEFAULT_BIOME, PaletteRegistry};
+use owo_mux::pty_transport::{PTY_MAX_POLL_READ_BYTES, PtyTransport};
 use owo_mux::render_target::{Rect, RenderScene};
 use owo_mux::shell::{BoringShell, PtyShellAction};
 use owo_mux::terminal_input::{
-    encode_key_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
+    TerminalKey, TerminalKeyEventKind, TerminalModifiers, encode_key_event,
 };
-use owo_mux::terminal_pane::{PtyStreamTerminal, Rgb, TerminalColor, Vt100Screen};
 use owo_mux::terminal_vt::{UnderlineStyle, VtDamage};
+use owo_mux::terminal_workspace::{Rgb, TerminalColor, TerminalSession};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -47,15 +47,16 @@ fn terminal_query_replies_dsr_da1_da2_kitty_and_osc10_11_auto_flush() -> TestRes
 
     let (mux_stream, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
-    let mut term = PtyStreamTerminal::new_empty("query-test", 80, 24)?;
-    term.set_theme_colors(&theme);
-    term.attach_stream(mux_stream)?;
+    let mut term = TerminalSession::new_empty("query-test", 80, 24)?;
+    term.with_vt_mut(|vt| vt.set_palette(owo_mux::terminal_vt::vt_palette_from_theme(&theme)));
+    term.attach_stream_with_decoder(
+        mux_stream,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
 
     // Move cursor to 1-based row 5, col 10 then ask DSR (CSI 6 n), DSR status (CSI 5 n),
     // DA1 (CSI c), DA2 (CSI > c), Kitty keyboard query (CSI ? u), and OSC 10/11 color queries.
-    peer.write_all(
-        b"\x1b[5;10H\x1b[6n\x1b[5n\x1b[c\x1b[>c\x1b[?u\x1b]10;?\x07\x1b]11;?\x1b\\",
-    )?;
+    peer.write_all(b"\x1b[5;10H\x1b[6n\x1b[5n\x1b[c\x1b[>c\x1b[?u\x1b]10;?\x07\x1b]11;?\x1b\\")?;
     let read = term.poll_output()?;
     assert!(read > 0);
 
@@ -102,32 +103,48 @@ fn terminal_query_replies_dsr_da1_da2_kitty_and_osc10_11_auto_flush() -> TestRes
 
 #[test]
 fn synchronized_output_2026_buffers_atomically_and_has_timeout_safety() -> TestResult {
-    let mut screen = Vt100Screen::new(40, 6)?;
+    let mut screen = TerminalSession::new_empty("vt", 40, 6)?;
     screen.feed_bytes(b"BEFORE");
-    assert_eq!(screen.line_text(0).as_deref(), Some("BEFORE"));
+    assert_eq!(
+        screen.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("BEFORE")
+    );
 
     // Begin Synchronized Update (?2026h): partial frame must NOT mutate visible grid yet.
     screen.feed_bytes(b"\x1b[?2026h\x1b[2J\x1b[HPARTIAL");
-    assert!(screen.is_synchronized_update_active());
+    assert!(screen.with_vt(|vt| vt.is_synchronized_update_active()));
     assert_eq!(
-        screen.line_text(0).as_deref(),
+        screen.with_vt(|vt| vt.line_text(0)).as_deref(),
         Some("BEFORE"),
         "grid must hold pre-BSU atomic snapshot while ?2026h is active"
     );
 
     // End Synchronized Update (?2026l): entire update commits atomically.
     screen.feed_bytes(b"_DONE\x1b[?2026l");
-    assert!(!screen.is_synchronized_update_active());
-    assert_eq!(screen.line_text(0).as_deref(), Some("PARTIAL_DONE"));
+    assert!(!screen.with_vt(|vt| vt.is_synchronized_update_active()));
+    assert_eq!(
+        screen.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("PARTIAL_DONE")
+    );
 
     // Misbehaving app leaves ?2026h open: safety timeout unfreezes the grid.
     screen.feed_bytes(b"\x1b[?2026h\x1b[2J\x1b[HSTUCK");
-    assert!(screen.is_synchronized_update_active());
-    assert_eq!(screen.line_text(0).as_deref(), Some("PARTIAL_DONE"));
+    assert!(screen.with_vt(|vt| vt.is_synchronized_update_active()));
+    assert_eq!(
+        screen.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("PARTIAL_DONE")
+    );
     std::thread::sleep(Duration::from_millis(170));
-    assert!(screen.flush_expired_sync_update());
-    assert!(!screen.is_synchronized_update_active());
-    assert_eq!(screen.line_text(0).as_deref(), Some("STUCK"));
+    assert!(
+        screen
+            .surface_mut()
+            .flush_expired_sync_update(&mut Vec::new())
+    );
+    assert!(!screen.with_vt(|vt| vt.is_synchronized_update_active()));
+    assert_eq!(
+        screen.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("STUCK")
+    );
     Ok(())
 }
 
@@ -135,19 +152,18 @@ fn synchronized_output_2026_buffers_atomically_and_has_timeout_safety() -> TestR
 fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow() -> TestResult {
     let registry = PaletteRegistry::new();
     let theme = registry.resolve(DEFAULT_BIOME);
-    let mut term = PtyStreamTerminal::new_empty("vt-features", 40, 8)?;
+    let mut term = TerminalSession::new_empty("vt-features", 40, 8)?;
 
     // ESC ( B charset designation, DCS, and APC must NEVER leak literal text onto the grid.
-    term.screen_mut()
-        .feed_bytes(b"\x1b(Bhello\x1bP1+q544e\x1b\\\x1b_Gignored\x1b\\ world");
-    assert_eq!(term.screen().line_text(0).as_deref(), Some("hello world"));
+    term.feed_bytes(b"\x1b(Bhello\x1bP1+q544e\x1b\\\x1b_Gignored\x1b\\ world");
+    assert_eq!(
+        term.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("hello world")
+    );
 
     // BCE (Background Color Erase): red bg (41) + clear line (CSI K) fills erased cells with red bg.
-    term.screen_mut().feed_bytes(b"\r\n\x1b[41mA\x1b[K\x1b[0m");
-    let row1 = term
-        .screen()
-        .viewport_row_cells(1)
-        .ok_or("missing row 1")?;
+    term.feed_bytes(b"\r\n\x1b[41mA\x1b[K\x1b[0m");
+    let row1 = term.viewport_row_cells(1).ok_or("missing row 1")?;
     assert_eq!(row1[0].ch, 'A');
     assert_eq!(row1[0].bg, Some(TerminalColor::Indexed(1)));
     assert_eq!(
@@ -158,9 +174,8 @@ fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow(
 
     // Colon SGR truecolor (38:2::R:G:B), dim (SGR 2), italic (SGR 3), strikethrough (SGR 9),
     // and DECSCUSR beam cursor (CSI 6 SP q).
-    term.screen_mut()
-        .feed_bytes(b"\r\n\x1b[2;3;9;38:2::12:34:56mstyled\x1b[0m\x1b[6 q");
-    let row2 = term.screen().viewport_row_cells(2).ok_or("missing row 2")?;
+    term.feed_bytes(b"\r\n\x1b[2;3;9;38:2::12:34:56mstyled\x1b[0m\x1b[6 q");
+    let row2 = term.viewport_row_cells(2).ok_or("missing row 2")?;
     assert_eq!(row2[0].fg, Some(TerminalColor::Rgb(Rgb::new(12, 34, 56))));
     assert!(row2[0].dim);
     assert!(row2[0].italic);
@@ -175,10 +190,14 @@ fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow(
         theme.chrome_style,
     );
     let mut hits = Vec::new();
-    term.append_terminal_scene_with_focus(
+    term.append_terminal_scene_with_options(
         Rect::new(304.0, 68.0, 784.0, 820.0),
         &theme,
-        true,
+        owo_mux::terminal_workspace::TerminalRenderOptions {
+            viewport_focused: true,
+            cursor_blink_visible: true,
+            empty_placeholder: None,
+        },
         &mut scene,
         &mut hits,
     );
@@ -204,13 +223,19 @@ fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow(
     );
 
     // Resize reflow: 30-char line wrapped at 15 cols reflows back onto 1 line when widened to 40 cols.
-    let mut reflow = Vt100Screen::new(15, 6)?;
+    let mut reflow = TerminalSession::new_empty("vt", 15, 6)?;
     reflow.feed_bytes(b"0123456789abcdefghij0123456789");
-    assert_eq!(reflow.line_text(0).as_deref(), Some("0123456789abcde"));
-    assert_eq!(reflow.line_text(1).as_deref(), Some("fghij0123456789"));
+    assert_eq!(
+        reflow.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("0123456789abcde")
+    );
+    assert_eq!(
+        reflow.with_vt(|vt| vt.line_text(1)).as_deref(),
+        Some("fghij0123456789")
+    );
     reflow.resize(40, 6)?;
     assert_eq!(
-        reflow.line_text(0).as_deref(),
+        reflow.with_vt(|vt| vt.line_text(0)).as_deref(),
         Some("0123456789abcdefghij0123456789")
     );
     Ok(())
@@ -220,10 +245,16 @@ fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow(
 fn large_bracketed_paste_never_truncates_under_wouldblock() -> TestResult {
     let (mux_stream, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
-    let mut term = PtyStreamTerminal::new_empty("large-paste", 80, 24)?;
-    term.attach_stream(mux_stream)?;
-    term.screen_mut().feed_bytes(b"\x1b[?2004h");
-    assert!(term.bracketed_paste());
+    let mut term = TerminalSession::new_empty("large-paste", 80, 24)?;
+    term.attach_stream_with_decoder(
+        mux_stream,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
+    term.feed_bytes(b"\x1b[?2004h");
+    assert!(
+        term.with_vt(|vt| vt.modes())
+            .contains(owo_mux::terminal_vt::TermModes::BRACKETED_PASTE)
+    );
 
     // >256 KiB payload exceeds macOS AF_UNIX default socket buffer (~8-64 KiB), guaranteeing WouldBlock.
     let payload_body = "x".repeat(300 * 1024);
@@ -305,10 +336,7 @@ fn shell_keyboard_focus_mouse_osc52_and_background_resize_sync() -> TestResult {
     }
 
     // 2. DECCKM (?1h) switches arrows and Home/End to SS3; alt screen forwards PageUp/PageDown.
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[?1h\x1b[?1049h");
+    shell.terminal_mut().feed_bytes(b"\x1b[?1h\x1b[?1049h");
     for (key, expected) in [
         ("ArrowUp", b"\x1bOA".as_slice()),
         ("Home", b"\x1bOH".as_slice()),
@@ -328,7 +356,7 @@ fn shell_keyboard_focus_mouse_osc52_and_background_resize_sync() -> TestResult {
     }
 
     // 3. Kitty keyboard protocol (CSI > 1 u): Shift+Enter -> CSI 13;2u, Escape -> CSI 27u.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>1u");
+    shell.terminal_mut().feed_bytes(b"\x1b[>1u");
     shell.inject_batch(
         &batch(vec![InjectEvent::KeyTap {
             key: "Enter".into(),
@@ -349,17 +377,14 @@ fn shell_keyboard_focus_mouse_osc52_and_background_resize_sync() -> TestResult {
     assert_eq!(read_available(&mut peer)?, b"\x1b[27u");
 
     // 4. Focus reporting (?1004h): blur -> CSI O, focus -> CSI I.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?1004h");
+    shell.terminal_mut().feed_bytes(b"\x1b[?1004h");
     let _ = shell.on_window_blur();
     assert_eq!(read_available(&mut peer)?, b"\x1b[O");
     let _ = shell.on_window_focus();
     assert_eq!(read_available(&mut peer)?, b"\x1b[I");
 
     // 5. Mouse reporting (?1002h drag + ?1003h hover + ?1006h SGR + right/middle buttons + Ctrl mod).
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[?1003;1006h");
+    shell.terminal_mut().feed_bytes(b"\x1b[?1003;1006h");
     let (_, rects) = shell.build_scene(1440, 900, 1.0, 0)?;
     let vp = rects
         .iter()
@@ -453,7 +478,7 @@ fn keyup_preserves_held_modifiers_emits_kitty_release_and_modal_blocks_ctrl() ->
     shell.attach_active_pty_stream(mux_stream)?;
 
     // Enable Kitty DISAMBIGUATE_ESC_CODES (1) + REPORT_EVENT_TYPES (2) + REPORT_ALL_KEYS_AS_ESC (8) = flags 11.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>11u");
+    shell.terminal_mut().feed_bytes(b"\x1b[>11u");
 
     // Hold Shift, press + release 'a', verify Shift remains held after KeyUp('a'), then release Shift.
     shell.inject_batch(
@@ -515,13 +540,16 @@ fn keyup_preserves_held_modifiers_emits_kitty_release_and_modal_blocks_ctrl() ->
 fn synchronized_output_timeout_in_poll_output_marks_dirty() -> TestResult {
     let (mux_stream, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
-    let mut term = PtyStreamTerminal::new_empty("sync-timeout-test", 40, 6)?;
-    term.attach_stream(mux_stream)?;
+    let mut term = TerminalSession::new_empty("sync-timeout-test", 40, 6)?;
+    term.attach_stream_with_decoder(
+        mux_stream,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
 
     peer.write_all(b"\x1b[?2026h\x1b[2J\x1b[HAFTER_TIMEOUT")?;
     assert!(term.poll_output()? > 0);
-    assert!(term.screen().is_synchronized_update_active());
-    assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
+    assert!(term.with_vt(|vt| vt.is_synchronized_update_active()));
+    assert_eq!(term.with_vt(|vt| vt.line_text(0)).as_deref(), Some(""));
 
     // Wait past the 150ms safety timeout and poll with zero new socket bytes.
     std::thread::sleep(Duration::from_millis(170));
@@ -530,24 +558,30 @@ fn synchronized_output_timeout_in_poll_output_marks_dirty() -> TestResult {
         dirty_bytes > 0,
         "expired ?2026h safety flush in poll_output must return >0 so UI repaints"
     );
-    assert!(!term.screen().is_synchronized_update_active());
-    assert_eq!(term.screen().line_text(0).as_deref(), Some("AFTER_TIMEOUT"));
+    assert!(!term.with_vt(|vt| vt.is_synchronized_update_active()));
+    assert_eq!(
+        term.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("AFTER_TIMEOUT")
+    );
     Ok(())
 }
 
 #[test]
 fn passive_osc_hooks_title_cwd_agent_signal_and_osc8_past_1024_links() -> TestResult {
-    let mut screen = Vt100Screen::new(80, 12)?;
+    let mut screen = TerminalSession::new_empty("vt", 80, 12)?;
     screen.feed_bytes(
         b"\x1b]2;owo-pane-title\x07\x1b]7;file://localhost/tmp/owo-cwd\x07\x1b]21337;status=working\x07",
     );
-    assert_eq!(screen.title(), Some("owo-pane-title"));
-    assert_eq!(screen.cwd(), Some("/tmp/owo-cwd"));
-    assert_eq!(screen.osc_agent_signal(), Some(AgentActivitySignal::Busy));
+    assert_eq!(screen.surface().title(), Some("owo-pane-title"));
+    assert_eq!(screen.surface().cwd(), Some("/tmp/owo-cwd"));
+    assert_eq!(
+        screen.with_vt(|vt| vt.osc_agent_signal()),
+        Some(AgentActivitySignal::Busy)
+    );
 
     screen.feed_bytes(b"\x1b]7501;state=idle\x07");
     assert_eq!(
-        screen.osc_agent_signal(),
+        screen.with_vt(|vt| vt.osc_agent_signal()),
         Some(AgentActivitySignal::IdlePrompt)
     );
 
@@ -556,9 +590,21 @@ fn passive_osc_hooks_title_cwd_agent_signal_and_osc8_past_1024_links() -> TestRe
         let seq = format!("\x1b]8;;https://example.com/link-{i}\x07L{i}\x1b]8;;\x07\r\n");
         screen.feed_bytes(seq.as_bytes());
     }
-    let last_row = screen.cursor().0.saturating_sub(1);
+    let last_row = screen
+        .with_vt(|vt| {
+            let cur = vt.cursor();
+            (cur.row, cur.col)
+        })
+        .0
+        .saturating_sub(1);
     assert_eq!(
-        screen.cell_hyperlink(last_row, 0).as_deref(),
+        screen
+            .with_vt(|vt| {
+                let abs = vt.total_row_count().saturating_sub(usize::from(vt.rows()))
+                    + usize::from(last_row);
+                vt.hyperlink_at_abs(abs, 0).map(|h| h.uri)
+            })
+            .as_deref(),
         Some("https://example.com/link-1099"),
         "OSC-8 hyperlink resolution must not saturate after 1,024 historical links"
     );
@@ -569,13 +615,12 @@ fn passive_osc_hooks_title_cwd_agent_signal_and_osc8_past_1024_links() -> TestRe
 fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResult {
     let registry = PaletteRegistry::new();
     let theme = registry.resolve(DEFAULT_BIOME);
-    let mut term = PtyStreamTerminal::new_empty("wide-cursor", 40, 6)?;
+    let mut term = TerminalSession::new_empty("wide-cursor", 40, 6)?;
     // Row 0: wide '你' + 'a'; Row 1: hidden wide '你' + visible 'a'; Row 2: "界界x".
     // Put solid block cursor back on (0, 0) over '你'.
-    term.screen_mut()
-        .feed_bytes("你a\r\n\x1b[8m你\x1b[28ma\r\n界界x\x1b[1;1H".as_bytes());
+    term.feed_bytes("你a\r\n\x1b[8m你\x1b[28ma\r\n界界x\x1b[1;1H".as_bytes());
 
-    let visible = term.screen().visible_lines();
+    let visible = term.with_vt(|vt| vt.visible_lines());
     assert_eq!(
         visible.get(2).map(String::as_str),
         Some("界界x"),
@@ -591,10 +636,14 @@ fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResul
         theme.chrome_style,
     );
     let mut hits = Vec::new();
-    term.append_terminal_scene_with_focus(
+    term.append_terminal_scene_with_options(
         Rect::new(304.0, 68.0, 784.0, 820.0),
         &theme,
-        true,
+        owo_mux::terminal_workspace::TerminalRenderOptions {
+            viewport_focused: true,
+            cursor_blink_visible: true,
+            empty_placeholder: None,
+        },
         &mut scene,
         &mut hits,
     );
@@ -627,7 +676,10 @@ fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResul
         .ok_or("expected VT-authoritative CellGridSpans on wide glyph run")?
         .collect();
     assert_eq!(row0_wide_spans.len(), 1);
-    assert_eq!((row0_wide_spans[0].0.col, row0_wide_spans[0].0.width), (0, 2));
+    assert_eq!(
+        (row0_wide_spans[0].0.col, row0_wide_spans[0].0.width),
+        (0, 2)
+    );
 
     let row0_a = scene
         .texts
@@ -670,9 +722,12 @@ fn feed_replay_bytes_suppresses_queries_and_osc52_while_rendering_text() -> Test
     let (mux_stream, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
 
-    let mut term = PtyStreamTerminal::new_empty("replay-silent", 80, 10)?;
-    term.set_theme_colors(&theme);
-    term.attach_stream(mux_stream)?;
+    let mut term = TerminalSession::new_empty("replay-silent", 80, 10)?;
+    term.with_vt_mut(|vt| vt.set_palette(owo_mux::terminal_vt::vt_palette_from_theme(&theme)));
+    term.attach_stream_with_decoder(
+        mux_stream,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
 
     // Historical scrollback containing DSR (CSI 6 n / 5 n), DA1 (CSI c), DA2 (CSI > c),
     // Kitty mode query (CSI ? u), OSC 10/11/12/4 color queries, CSI 14/18 t size queries,
@@ -692,24 +747,29 @@ fn feed_replay_bytes_suppresses_queries_and_osc52_while_rendering_text() -> Test
     term.feed_replay_bytes(replay_payload.as_bytes());
 
     assert!(
-        !term.screen().has_pending_pty_writes(),
+        term.take_pending_pty_writes().is_empty(),
         "feed_replay_bytes must discard all DSR/DA/Kitty/OSC/size query replies"
     );
-    assert!(term.screen_mut().take_pending_pty_writes().is_empty());
     assert_eq!(
         term.take_pending_clipboard_store(),
         None,
         "feed_replay_bytes must discard stale OSC 52 clipboard writes"
     );
     assert!(
-        !term.screen().is_synchronized_update_active(),
+        !term.with_vt(|vt| vt.is_synchronized_update_active()),
         "truncated ?2026h in replay must be flushed so the screen is immediately visible"
     );
-    assert_eq!(term.screen().bell_count(), 0);
-    assert_eq!(term.screen().title(), Some("restored-title"));
-    assert_eq!(term.screen().cwd(), Some("/tmp/reattached"));
-    assert_eq!(term.screen().line_text(0).as_deref(), Some("REPLAY_LINE_1"));
-    assert_eq!(term.screen().line_text(1).as_deref(), Some("REPLAY_LINE_2"));
+    assert_eq!(term.with_vt(|vt| vt.bell_count()), 0);
+    assert_eq!(term.surface().title(), Some("restored-title"));
+    assert_eq!(term.surface().cwd(), Some("/tmp/reattached"));
+    assert_eq!(
+        term.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("REPLAY_LINE_1")
+    );
+    assert_eq!(
+        term.with_vt(|vt| vt.line_text(1)).as_deref(),
+        Some("REPLAY_LINE_2")
+    );
 
     // Polling the attached live PTY socket must NOT blast any stale replay replies into PTY stdin.
     let _ = term.poll_output()?;
@@ -721,27 +781,40 @@ fn feed_replay_bytes_suppresses_queries_and_osc52_while_rendering_text() -> Test
 
     // Clear scrollback resets saved history, DECSTBM + DECOM, visible grid, and cursor to (0, 0).
     for i in 0..15 {
-        term.screen_mut()
-            .feed_bytes(format!("hist-{i}\r\n").as_bytes());
+        term.feed_bytes(format!("hist-{i}\r\n").as_bytes());
     }
-    term.screen_mut().feed_bytes(b"\x1b[2;6r\x1b[?6h");
-    assert!(term.screen().scrollback_len() > 0);
+    term.feed_bytes(b"\x1b[2;6r\x1b[?6h");
+    assert!(term.with_vt(|vt| vt.scrollback_len()) > 0);
     // In alternate screen, clear_scrollback is a no-op that preserves alt-screen content and primary scrollback.
-    term.screen_mut().feed_bytes(b"\x1b[?1049hALT_TUI");
-    let alt_row = term.screen().cursor().0;
-    term.clear_scrollback();
-    assert_eq!(term.screen().line_text(alt_row).as_deref(), Some("ALT_TUI"));
-    term.screen_mut().feed_bytes(b"\x1b[?1049l");
-    assert!(term.screen().scrollback_len() > 0);
+    term.feed_bytes(b"\x1b[?1049hALT_TUI");
+    let alt_row = term
+        .with_vt(|vt| {
+            let cur = vt.cursor();
+            (cur.row, cur.col)
+        })
+        .0;
+    term.surface_mut().clear_scrollback();
+    assert_eq!(
+        term.with_vt(|vt| vt.line_text(alt_row)).as_deref(),
+        Some("ALT_TUI")
+    );
+    term.feed_bytes(b"\x1b[?1049l");
+    assert!(term.with_vt(|vt| vt.scrollback_len()) > 0);
 
-    term.clear_scrollback();
-    assert_eq!(term.screen().scrollback_len(), 0);
-    assert!(term.screen().scrollback().is_empty());
-    assert_eq!(term.screen().scrollback_bytes(), 0);
-    assert_eq!(term.screen().scroll_offset(), 0);
-    assert_eq!(term.screen().scroll_region(), (0, 9));
-    assert_eq!(term.screen().cursor(), (0, 0));
-    assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
+    term.surface_mut().clear_scrollback();
+    assert_eq!(term.with_vt(|vt| vt.scrollback_len()), 0);
+    assert_eq!(term.with_vt(|vt| vt.scrollback_len()), 0);
+    assert_eq!(term.with_vt(|vt| vt.scrollback_bytes()), 0);
+    assert_eq!(term.with_vt(|vt| vt.scroll_offset()), 0);
+    assert_eq!(term.with_vt(|vt| vt.scroll_region()), (0, 9));
+    assert_eq!(
+        term.with_vt(|vt| {
+            let cur = vt.cursor();
+            (cur.row, cur.col)
+        }),
+        (0, 0)
+    );
+    assert_eq!(term.with_vt(|vt| vt.line_text(0)).as_deref(), Some(""));
     Ok(())
 }
 
@@ -754,8 +827,8 @@ fn kitty_csi_3u_suppresses_plain_release_while_flag_8_enables_it() -> TestResult
     shell.attach_active_pty_stream(mux_stream)?;
 
     // CSI > 3 u enables DISAMBIGUATE_ESC_CODES | REPORT_EVENT_TYPES without REPORT_ALL_KEYS_AS_ESC.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>3u");
-    let csi_3u = shell.terminal().screen().term_mode();
+    shell.terminal_mut().feed_bytes(b"\x1b[>3u");
+    let csi_3u = shell.terminal().with_vt(|vt| vt.modes());
     let shift = TerminalModifiers {
         shift: true,
         ..Default::default()
@@ -789,12 +862,17 @@ fn kitty_csi_3u_suppresses_plain_release_while_flag_8_enables_it() -> TestResult
         "CSI > 3 u without REPORT_ALL_KEYS_AS_ESC must NOT emit :3 release for plain keys"
     );
     assert_eq!(
-        encode_key_event(TerminalKey::Tab, shift, TerminalKeyEventKind::Release, csi_3u),
+        encode_key_event(
+            TerminalKey::Tab,
+            shift,
+            TerminalKeyEventKind::Release,
+            csi_3u
+        ),
         Some(b"\x1b[9;2:3u".to_vec())
     );
 
     // Enabling REPORT_ALL_KEYS_AS_ESC (CSI > 11 u) DOES emit :3 release sequences end-to-end.
-    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>11u");
+    shell.terminal_mut().feed_bytes(b"\x1b[>11u");
     shell.inject_batch(
         &batch(vec![
             InjectEvent::KeyUp {
@@ -825,16 +903,31 @@ fn kitty_csi_3u_suppresses_plain_release_while_flag_8_enables_it() -> TestResult
 
 #[test]
 fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
-    let mut term = PtyStreamTerminal::new_empty("alt-scroll-links", 40, 6)?;
+    let mut term = TerminalSession::new_empty("alt-scroll-links", 40, 6)?;
     assert!(
-        !term.alternate_scroll_enabled(),
+        !term.with_vt(|vt| {
+            let modes = vt.modes();
+            modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+                && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+                && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+        }),
         "primary screen must not enable alternate scroll"
     );
 
     // Enter alt screen (less/man/git diff) without mouse reporting: alternate_scroll is enabled.
-    term.screen_mut().feed_bytes(b"\x1b[?1049h");
-    assert!(term.alternate_scroll_enabled());
-    assert!(term.screen().alternate_scroll_enabled());
+    term.feed_bytes(b"\x1b[?1049h");
+    assert!(term.with_vt(|vt| {
+        let modes = vt.modes();
+        modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+            && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+            && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+    }));
+    assert!(term.with_vt(|vt| {
+        let modes = vt.modes();
+        modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+            && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+            && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+    }));
 
     // Mouse reporting (?1000/?1002/?1003) disables alternate_scroll so mouse wheel goes to app.
     for (enable, disable) in [
@@ -842,24 +935,49 @@ fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
         (b"\x1b[?1002h".as_slice(), b"\x1b[?1002l".as_slice()),
         (b"\x1b[?1003h".as_slice(), b"\x1b[?1003l".as_slice()),
     ] {
-        term.screen_mut().feed_bytes(enable);
-        assert!(!term.alternate_scroll_enabled());
-        term.screen_mut().feed_bytes(disable);
-        assert!(term.alternate_scroll_enabled());
+        term.feed_bytes(enable);
+        assert!(!term.with_vt(|vt| {
+            let modes = vt.modes();
+            modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+                && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+                && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+        }));
+        term.feed_bytes(disable);
+        assert!(term.with_vt(|vt| {
+            let modes = vt.modes();
+            modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+                && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+                && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+        }));
     }
 
     // Explicit ?1007l disables ALTERNATE_SCROLL and ?1007h re-enables it.
-    term.screen_mut().feed_bytes(b"\x1b[?1007l");
-    assert!(!term.alternate_scroll_enabled());
-    term.screen_mut().feed_bytes(b"\x1b[?1007h");
-    assert!(term.alternate_scroll_enabled());
+    term.feed_bytes(b"\x1b[?1007l");
+    assert!(!term.with_vt(|vt| {
+        let modes = vt.modes();
+        modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+            && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+            && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+    }));
+    term.feed_bytes(b"\x1b[?1007h");
+    assert!(term.with_vt(|vt| {
+        let modes = vt.modes();
+        modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+            && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+            && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+    }));
 
     // Leaving alt screen returns alternate_scroll_enabled() to false.
-    term.screen_mut().feed_bytes(b"\x1b[?1049l");
-    assert!(!term.alternate_scroll_enabled());
+    term.feed_bytes(b"\x1b[?1049l");
+    assert!(!term.with_vt(|vt| {
+        let modes = vt.modes();
+        modes.contains(owo_mux::terminal_vt::TermModes::ALT_SCREEN)
+            && !modes.intersects(owo_mux::terminal_vt::TermModes::MOUSE_MODE)
+            && modes.contains(owo_mux::terminal_vt::TermModes::ALTERNATE_SCROLL)
+    }));
 
     // Tolerant Cmd+Click link identity checks:
-    let mut screen = Vt100Screen::new(20, 7)?;
+    let mut screen = TerminalSession::new_empty("vt", 20, 7)?;
     screen.feed_bytes(
         concat!(
             "https://a.org/1234567890\r\n",
@@ -894,7 +1012,7 @@ fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
 
 #[test]
 fn seam1_underline_styles_and_colors_preserved_in_cell_view_and_terminal_cell() -> TestResult {
-    let mut screen = Vt100Screen::new(60, 6)?;
+    let mut screen = TerminalSession::new_empty("vt", 60, 6)?;
     screen.feed_bytes(
         concat!(
             "\x1b[4:1mS\x1b[4:2mD\x1b[4:3mC\x1b[4:4mT\x1b[4:5mH\x1b[4:0mN",
@@ -910,7 +1028,7 @@ fn seam1_underline_styles_and_colors_preserved_in_cell_view_and_terminal_cell() 
     let mut styles = Vec::new();
     let mut widths = Vec::new();
     let mut colors = Vec::new();
-    screen.visit_visible_row(0, &mut |cell| {
+    screen.surface().slot().visit_visible_row(0, &mut |cell| {
         if cell.col < 12 {
             styles.push((cell.col, cell.ch, cell.attrs.underline));
             widths.push((cell.col, cell.width));
@@ -955,20 +1073,21 @@ fn seam1_underline_styles_and_colors_preserved_in_cell_view_and_terminal_cell() 
 #[test]
 fn seam1_burst_coalescing_single_generation_bump_damage_and_scrollback_tail() -> TestResult {
     let (mux_stream, mut peer) = UnixStream::pair()?;
-    let mut term = PtyStreamTerminal::new_empty("burst-coalesce", 80, 24)?;
-    term.attach_stream(mux_stream)?;
-    let _ = term.screen_mut().take_damage();
-    let gen_before = term.screen().generation();
+    let mut term = TerminalSession::new_empty("burst-coalesce", 80, 24)?;
+    term.attach_stream_with_decoder(
+        mux_stream,
+        owo_mux::terminal_workspace::ReplayFrameDecoder::Live,
+    )?;
+    let _ = term.with_vt_mut(|vt| vt.take_damage());
+    let gen_before = term.with_vt(|vt| vt.generation());
 
     // Write >256 KiB across a background writer thread so each poll_output drains many 4 KiB
     // chunks (up to 256 KiB) in one coalesced feed_bytes call -> generation bumps strictly once per poll.
     let mut payload = Vec::with_capacity(280 * 1024);
     for i in 0..4_200u32 {
         payload.extend_from_slice(
-            format!(
-                "BURST-LINE-{i:04}-0123456789abcdef0123456789abcdef0123456789abcdef\r\n"
-            )
-            .as_bytes(),
+            format!("BURST-LINE-{i:04}-0123456789abcdef0123456789abcdef0123456789abcdef\r\n")
+                .as_bytes(),
         );
     }
     let expected_total = payload.len();
@@ -995,14 +1114,12 @@ fn seam1_burst_coalescing_single_generation_bump_damage_and_scrollback_tail() ->
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    writer
-        .join()
-        .map_err(|_| "writer thread panicked")??;
+    writer.join().map_err(|_| "writer thread panicked")??;
     assert_eq!(total_read, expected_total);
 
     // Every poll_output() call that drained bytes (even 16..64 x 4 KiB chunks) MUST bump
     // generation() strictly ONCE — zero 64x per-chunk amplification.
-    let gen_delta = term.screen().generation() - gen_before;
+    let gen_delta = term.with_vt(|vt| vt.generation()) - gen_before;
     assert_eq!(
         gen_delta, poll_calls_with_data,
         "expected exactly 1 generation bump per coalesced poll_output (polls={poll_calls_with_data}, gen_delta={gen_delta})"
@@ -1013,21 +1130,24 @@ fn seam1_burst_coalescing_single_generation_bump_damage_and_scrollback_tail() ->
     );
 
     // Damage is non-empty after burst, then clears cleanly on the following take_damage().
-    let dmg = term.screen_mut().take_damage();
+    let dmg = term.with_vt_mut(|vt| vt.take_damage());
     assert!(
         !matches!(dmg, VtDamage::Partial(ref lines) if lines.is_empty()),
         "expected non-empty damage after burst, got {dmg:?}"
     );
-    assert_eq!(term.screen_mut().take_damage(), VtDamage::Partial(Vec::new()));
+    assert_eq!(
+        term.with_vt_mut(|vt| vt.take_damage()),
+        VtDamage::Partial(Vec::new())
+    );
 
     // On-demand scrollback tail returns the exact last 8 scrolled lines without maintaining a full mirror.
-    let tail = term.screen().recent_scrollback_tail(8);
+    let tail = term.with_vt(|vt| vt.recent_scrollback_tail(8));
     assert_eq!(tail.len(), 8);
     assert!(
         tail.last().is_some_and(|l| l.starts_with("BURST-LINE-")),
         "expected recent scrollback tail to carry burst lines, got {tail:?}"
     );
-    assert!(term.screen().scrollback_len() >= 1_000);
+    assert!(term.with_vt(|vt| vt.scrollback_len()) >= 1_000);
     Ok(())
 }
 
@@ -1075,42 +1195,45 @@ fn seam1_pty_transport_lossless_wouldblock_coalesced_drain_and_eof() -> TestResu
 
 #[test]
 fn seam1_selected_text_scrollback_clear_mid_sync_and_1col_resize_damage() -> TestResult {
-    use owo_mux::terminal_pane::TerminalSelection;
+    use owo_mux::terminal_workspace::TerminalSelection;
 
     // 1. Multi-row selection with start_col > end_col must never panic if scrollback clears
     // immediately before ?2026h enters in the same chunk.
-    let mut screen = Vt100Screen::new(20, 4)?;
+    let mut screen = TerminalSession::new_empty("vt", 20, 4)?;
     for i in 0..8 {
         screen.feed_bytes(format!("line-{i:02}-abcdefghij\r\n").as_bytes());
     }
-    assert!(screen.scrollback_len() >= 4);
-    screen.set_selection(TerminalSelection {
+    assert!(screen.with_vt(|vt| vt.scrollback_len()) >= 4);
+    screen.surface_mut().set_selection(TerminalSelection {
         anchor: (0, 12),
         focus: (6, 2),
     });
     screen.feed_bytes(b"\x1b[3J\x1b[?2026h");
-    assert_eq!(screen.selected_text(), None);
+    assert_eq!(screen.surface().selected_text(), None);
 
     // 2. Resizing between 1 and 2 columns forces VtDamage::Full even when underlying MIN_COLUMNS clamps.
-    let mut narrow = Vt100Screen::new(2, 4)?;
-    let _ = narrow.take_damage();
+    let mut narrow = TerminalSession::new_empty("vt", 2, 4)?;
+    let _ = narrow.with_vt_mut(|vt| vt.take_damage());
     narrow.resize(1, 4)?;
-    assert_eq!(narrow.take_damage(), VtDamage::Full);
-    assert_eq!(narrow.take_damage(), VtDamage::Partial(Vec::new()));
+    assert_eq!(narrow.with_vt_mut(|vt| vt.take_damage()), VtDamage::Full);
+    assert_eq!(
+        narrow.with_vt_mut(|vt| vt.take_damage()),
+        VtDamage::Partial(Vec::new())
+    );
     narrow.resize(2, 4)?;
-    assert_eq!(narrow.take_damage(), VtDamage::Full);
+    assert_eq!(narrow.with_vt_mut(|vt| vt.take_damage()), VtDamage::Full);
     Ok(())
 }
 
 #[test]
 fn seam2_owor_framed_replay_boundary_split_reads_and_invalid_header_fail_closed() -> TestResult {
-    use owo_mux::terminal_pane::{
-        ReplayFrameDecoder, PTY_REPLAY_HEADER_MAGIC, PTY_REPLAY_HEADER_VERSION,
+    use owo_mux::terminal_workspace::{
+        PTY_REPLAY_HEADER_MAGIC, PTY_REPLAY_HEADER_VERSION, ReplayFrameDecoder,
     };
 
     let (client, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
-    let mut term = PtyStreamTerminal::new_empty("framed-1", 40, 8)?;
+    let mut term = TerminalSession::new_empty("framed-1", 40, 8)?;
     term.attach_stream_with_decoder(client, ReplayFrameDecoder::new_framed())?;
 
     // Historical replay contains DA1, DSR, and stale OSC-52 clipboard write.
@@ -1129,7 +1252,10 @@ fn seam2_owor_framed_replay_boundary_split_reads_and_invalid_header_fail_closed(
     peer.write_all(&replay_payload[12..])?;
     let _ = term.poll_output()?;
 
-    assert_eq!(term.screen().line_text(0).as_deref(), Some("old-line"));
+    assert_eq!(
+        term.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("old-line")
+    );
     assert_eq!(term.take_pending_clipboard_store(), None);
     assert!(
         read_available(&mut peer)?.is_empty(),
@@ -1161,7 +1287,7 @@ fn seam2_owor_framed_replay_boundary_split_reads_and_invalid_header_fail_closed(
         ),
     ] {
         let (bad_client, mut bad_peer) = UnixStream::pair()?;
-        let mut bad_term = PtyStreamTerminal::new_empty(label, 40, 8)?;
+        let mut bad_term = TerminalSession::new_empty(label, 40, 8)?;
         bad_term.attach_stream_with_decoder(bad_client, ReplayFrameDecoder::new_framed())?;
         bad_peer.write_all(&hdr)?;
         assert!(
@@ -1173,7 +1299,7 @@ fn seam2_owor_framed_replay_boundary_split_reads_and_invalid_header_fail_closed(
 
     let (zero_client, mut zero_peer) = UnixStream::pair()?;
     zero_peer.set_nonblocking(true)?;
-    let mut zero_term = PtyStreamTerminal::new_empty("framed-zero", 40, 8)?;
+    let mut zero_term = TerminalSession::new_empty("framed-zero", 40, 8)?;
     zero_term.attach_stream_with_decoder(zero_client, ReplayFrameDecoder::new_framed())?;
     zero_peer.write_all(b"OWOR\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1b[6n")?;
     let _ = zero_term.poll_output()?;
@@ -1189,12 +1315,15 @@ fn seam2_owor_framed_replay_boundary_split_reads_and_invalid_header_fail_closed(
 fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
     use owo_ctl::Clock;
     use owo_mux::render_target::{ColorRgba, UnderlineStyle as RenderUnderlineStyle};
-    use owo_mux::terminal_pane::terminal_pixel_dims;
 
     // 1. ResizeRequest carries exact pixel dimensions for TIOCSWINSZ.
-    let mut term = PtyStreamTerminal::new_empty("px-1", 80, 24)?;
+    let mut term = TerminalSession::new_empty("px-1", 80, 24)?;
     let req = term.resize(100, 30)?;
-    let (want_x, want_y) = terminal_pixel_dims(100, 30);
+    let (want_x, want_y) = owo_mux::raster::terminal_pixel_dims_with_metrics(
+        100,
+        30,
+        owo_mux::raster::TerminalCellMetrics::default(),
+    );
     assert_eq!((req.xpixel, req.ypixel), (want_x, want_y));
     assert!(req.xpixel > 700 && req.ypixel > 600);
 
@@ -1204,7 +1333,7 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
     let mut shell = BoringShell::with_v16_demo_workspace();
     shell
         .terminal_mut()
-        .screen_mut()
+
         .feed_bytes(
             "\x1b[2J\x1b[H\x1b[4:3;58:2:220:60:90mwarn界\x1b[0m needle\r\nvisit https://owo.dev/mux\r\nneedle two"
                 .as_bytes(),
@@ -1301,10 +1430,12 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
 
     let (search_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     assert!(search_scene.quads.iter().any(|q| q.id == "term_search_bar"));
-    assert!(search_scene
-        .quads
-        .iter()
-        .any(|q| q.id.starts_with("term_search_active_")));
+    assert!(
+        search_scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("term_search_active_"))
+    );
 
     let _ = shell.inject_batch(
         &InjectBatchParams {
@@ -1393,10 +1524,12 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
     assert!(shell.cursor_viewport_rect().is_some());
     shell.set_ime_preedit(Some("にほん".into()));
     let (ime_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(ime_scene
-        .texts
-        .iter()
-        .any(|t| t.id == "term_ime_preedit_text" && t.text == "にほん"));
+    assert!(
+        ime_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "term_ime_preedit_text" && t.text == "にほん")
+    );
     shell.set_ime_preedit(None);
 
     // Cmd+A selects all retained terminal text; Cmd+Option+K clears primary scrollback.
@@ -1412,7 +1545,9 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
         },
         &clock,
     )?;
-    let all = shell.copy_selection().ok_or("Cmd+A must select terminal text")?;
+    let all = shell
+        .copy_selection()
+        .ok_or("Cmd+A must select terminal text")?;
     assert!(all.contains("warn界 needle") && all.contains("needle two"));
 
     let _ = shell.inject_batch(
@@ -1427,7 +1562,7 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
         },
         &clock,
     )?;
-    assert_eq!(shell.terminal().screen().scrollback_len(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scrollback_len()), 0);
     assert_eq!(shell.copy_selection(), None);
     Ok(())
 }
@@ -1436,10 +1571,9 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
 fn ghostty_vt_mode_2027_zwj_emoji_and_regional_flags_align_authoritatively() -> TestResult {
     let registry = PaletteRegistry::new();
     let theme = registry.resolve(DEFAULT_BIOME);
-    let mut term = PtyStreamTerminal::new_empty("mode-2027-graphemes", 40, 6)?;
+    let mut term = TerminalSession::new_empty("mode-2027-graphemes", 40, 6)?;
     assert!(
-        term.screen()
-            .term_mode()
+        term.with_vt(|vt| vt.modes())
             .contains(owo_mux::terminal_vt::TermModes::GRAPHEME_CLUSTER),
         "GhosttyVt must enable Mode 2027 grapheme clustering by default"
     );
@@ -1451,10 +1585,10 @@ fn ghostty_vt_mode_2027_zwj_emoji_and_regional_flags_align_authoritatively() -> 
     let us_flag = "\u{1F1FA}\u{1F1F8}";
     let jp_flag = "\u{1F1EF}\u{1F1F5}";
     let line = format!("{family}{tech}{us_flag}{jp_flag}e\u{0301}Z");
-    term.screen_mut().feed_bytes(line.as_bytes());
+    term.feed_bytes(line.as_bytes());
 
     let mut cells: Vec<(u16, u8, String)> = Vec::new();
-    term.screen().visit_visible_row(0, &mut |cell| {
+    term.surface().slot().visit_visible_row(0, &mut |cell| {
         if cell.col < 11 {
             let mut g = String::new();
             g.push(cell.ch);
@@ -1492,10 +1626,14 @@ fn ghostty_vt_mode_2027_zwj_emoji_and_regional_flags_align_authoritatively() -> 
         theme.chrome_style,
     );
     let mut hits = Vec::new();
-    term.append_terminal_scene_with_focus(
+    term.append_terminal_scene_with_options(
         Rect::new(304.0, 68.0, 784.0, 820.0),
         &theme,
-        true,
+        owo_mux::terminal_workspace::TerminalRenderOptions {
+            viewport_focused: true,
+            cursor_blink_visible: true,
+            empty_placeholder: None,
+        },
         &mut scene,
         &mut hits,
     );
@@ -1529,43 +1667,56 @@ fn ghostty_vt_dec2026_utf8_emoji_chunk_split_bsu_and_wrapped_word_selection() ->
 
     // 1. UTF-8 continuation bytes 0x90/0x98/0x9F inside emoji/symbols (`🚀←★”✘`) must NEVER
     //    spoof 8-bit C1 strings or wedge DEC 2026 frames.
-    let mut screen = Vt100Screen::new(40, 6)?;
+    let mut screen = TerminalSession::new_empty("vt", 40, 6)?;
     screen.feed_bytes("BEFORE".as_bytes());
-    let gen_before = screen.generation();
+    let gen_before = screen.with_vt(|vt| vt.generation());
     screen.feed_bytes("\x1b[?2026h\x1b[2J\x1b[H🚀←★”✘\x1b[?2026l".as_bytes());
     assert!(
-        !screen.is_synchronized_update_active(),
+        !screen.with_vt(|vt| vt.is_synchronized_update_active()),
         "DEC 2026 frame containing UTF-8 emoji/symbols must close cleanly on ESU"
     );
-    assert_eq!(screen.line_text(0).as_deref(), Some("🚀←★”✘"));
-    assert!(screen.generation() > gen_before);
+    assert_eq!(
+        screen.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("🚀←★”✘")
+    );
+    assert!(screen.with_vt(|vt| vt.generation()) > gen_before);
 
     // 2. Chunk-split BSU (`\x1b[?202` + `6h`) must keep pre-BSU snapshot frozen and not bump generation.
-    let gen_pre_split = screen.generation();
+    let gen_pre_split = screen.with_vt(|vt| vt.generation());
     screen.feed_bytes(b"\x1b[?202");
-    assert_eq!(screen.generation(), gen_pre_split);
+    assert_eq!(screen.with_vt(|vt| vt.generation()), gen_pre_split);
     screen.feed_bytes(b"6h\x1b[2J\x1b[HSPLIT_PART");
-    assert!(screen.is_synchronized_update_active());
-    assert_eq!(screen.line_text(0).as_deref(), Some("🚀←★”✘"));
-    assert_eq!(screen.generation(), gen_pre_split);
+    assert!(screen.with_vt(|vt| vt.is_synchronized_update_active()));
+    assert_eq!(
+        screen.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("🚀←★”✘")
+    );
+    assert_eq!(screen.with_vt(|vt| vt.generation()), gen_pre_split);
     screen.feed_bytes(b"_OK\x1b[?202");
-    assert!(screen.is_synchronized_update_active());
+    assert!(screen.with_vt(|vt| vt.is_synchronized_update_active()));
     screen.feed_bytes(b"6l");
-    assert!(!screen.is_synchronized_update_active());
-    assert_eq!(screen.line_text(0).as_deref(), Some("SPLIT_PART_OK"));
+    assert!(!screen.with_vt(|vt| vt.is_synchronized_update_active()));
+    assert_eq!(
+        screen.with_vt(|vt| vt.line_text(0)).as_deref(),
+        Some("SPLIT_PART_OK")
+    );
 
     // 3. Double-clicking the continuation row of a soft-wrapped word selects through end_col.
-    let mut wrapped = Vt100Screen::new(10, 4)?;
-    wrapped.surface_mut().set_grid_content_rect(Rect::new(0.0, 0.0, 200.0, 140.0));
+    let mut wrapped = TerminalSession::new_empty("vt", 10, 4)?;
+    wrapped
+        .surface_mut()
+        .set_grid_content_rect(Rect::new(0.0, 0.0, 200.0, 140.0));
     wrapped.feed_bytes(b"superlongword tail");
     // Row 0: "superlongw", Row 1: "ord tail" -> click row 1, col 1 ('r').
     let click_pt = (
         TERM_PAD_X + 1.5 * TERM_CELL_WIDTH,
         TERM_PAD_Y + 1.5 * TERM_LINE_HEIGHT,
     );
-    assert!(wrapped
-        .surface_mut()
-        .handle_click_count(click_pt, 2, TerminalModifiers::default()));
-    assert_eq!(wrapped.selected_text().as_deref(), Some("ord"));
+    assert!(
+        wrapped
+            .surface_mut()
+            .handle_click_count(click_pt, 2, TerminalModifiers::default())
+    );
+    assert_eq!(wrapped.surface().selected_text().as_deref(), Some("ord"));
     Ok(())
 }

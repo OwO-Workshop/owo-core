@@ -53,7 +53,12 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
         })?;
         let mut state = || -> Result<_> {
             let s = observer.dispatch_dynamic("mux", "status", Default::default(), None)?;
-            Ok(json!([s["biome"], s["chrome_style"], s["skin"], s["pty_attached"]]))
+            Ok(json!([
+                s["biome"],
+                s["chrome_style"],
+                s["skin"],
+                s["pty_attached"]
+            ]))
         };
         let before = state()?;
         let mut traces = Vec::new();
@@ -77,7 +82,6 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
                 let shell = rt.shell_mut();
                 shell
                     .terminal_mut()
-                    .screen_mut()
                     .feed_bytes(format!("\x1b[2J\x1b[H{text}").as_bytes());
                 let (_, rects) = shell.build_scene(1440, 900, 1., 0)?;
                 let vp = rects
@@ -107,7 +111,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
                             button: None,
                             count: 1,
                             target_id: None,
-                meta: false,
+                            meta: false,
                         },
                         InjectEvent::PointerUp { x, y, button: None },
                     ];
@@ -161,7 +165,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
                             button: None,
                             count: 1,
                             target_id: None,
-                meta: false,
+                            meta: false,
                         },
                         InjectEvent::PointerUp { x, y, button: None },
                         InjectEvent::KeyUp {

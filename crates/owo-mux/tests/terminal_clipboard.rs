@@ -2,7 +2,7 @@ use owo_ctl::{agent_profile::builtin_agent_profiles, InjectBatchParams, InjectEv
 use owo_mux::{
     clock::ManualClock,
     shell::BoringShell,
-    terminal_pane::{TerminalSelection, Vt100Screen},
+    terminal_workspace::{TerminalSelection, TerminalSession},
 };
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::UnixStream;
@@ -25,13 +25,16 @@ fn quiet(peer: &mut UnixStream) -> Result {
 
 #[test]
 fn selection_joins_soft_wraps_but_keeps_explicit_newlines() -> Result {
-    let mut screen = Vt100Screen::new(8, 4)?;
+    let mut screen = TerminalSession::new_empty("vt", 8, 4)?;
     screen.feed_bytes("abcdefghij\r\n漢字".as_bytes());
-    screen.set_selection(TerminalSelection {
+    screen.surface_mut().set_selection(TerminalSelection {
         anchor: (0, 0),
         focus: (2, 3),
     });
-    assert_eq!(screen.selected_text().as_deref(), Some("abcdefghij\n漢字"));
+    assert_eq!(
+        screen.surface().selected_text().as_deref(),
+        Some("abcdefghij\n漢字")
+    );
     Ok(())
 }
 
@@ -67,7 +70,6 @@ fn shift_drag_overrides_tui_mouse_and_cmd_paste_stays_single_across_profiles() -
         shell.attach_active_pty_stream(mux)?;
         shell
             .terminal_mut()
-            .screen_mut()
             .feed_bytes("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004hhello漢".as_bytes());
         let (scene, _) = shell.build_scene(1440, 900, 1., 0)?;
         let row = scene
@@ -144,7 +146,7 @@ fn shift_drag_overrides_tui_mouse_and_cmd_paste_stays_single_across_profiles() -
 fn thousand_reversed_and_forward_scrollback_selections_preserve_wraps() -> Result {
     for n in 0..1000 {
         let cols = 8 + n % 29;
-        let mut screen = Vt100Screen::new(cols, 3)?;
+        let mut screen = TerminalSession::new_empty("vt", cols, 3)?;
         let source = format!("{}界", "a".repeat(usize::from(cols) + 2));
         screen.feed_bytes(format!("{source}\r\nthird\r\nfourth").as_bytes());
         let offset = n % cols;
@@ -155,9 +157,11 @@ fn thousand_reversed_and_forward_scrollback_selections_preserve_wraps() -> Resul
         } else {
             (last, first)
         };
-        screen.set_selection(TerminalSelection { anchor, focus });
+        screen
+            .surface_mut()
+            .set_selection(TerminalSelection { anchor, focus });
         assert_eq!(
-            screen.selected_text().as_deref(),
+            screen.surface().selected_text().as_deref(),
             Some(&source[usize::from(offset)..])
         );
     }
@@ -166,13 +170,13 @@ fn thousand_reversed_and_forward_scrollback_selections_preserve_wraps() -> Resul
 
 #[test]
 fn selecting_trailing_half_of_wide_glyph_includes_whole_character() -> Result {
-    let mut screen = Vt100Screen::new(8, 3)?;
+    let mut screen = TerminalSession::new_empty("vt", 8, 3)?;
     screen.feed_bytes("字text".as_bytes());
-    screen.set_selection(TerminalSelection {
+    screen.surface_mut().set_selection(TerminalSelection {
         anchor: (0, 1),
         focus: (0, 3),
     });
-    assert_eq!(screen.selected_text().as_deref(), Some("字te"));
+    assert_eq!(screen.surface().selected_text().as_deref(), Some("字te"));
     Ok(())
 }
 
@@ -212,7 +216,7 @@ fn tile_command_paste_cannot_leak_into_attached_terminal() -> Result {
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.to_owned()),
-                meta: false,
+        meta: false,
     };
     let key = |key: &str, count| InjectEvent::KeyTap {
         key: key.into(),
@@ -242,9 +246,9 @@ fn tile_command_paste_cannot_leak_into_attached_terminal() -> Result {
 fn double_click_triple_click_shift_extend_option_block_and_edge_autoscroll() -> Result {
     let clock = ManualClock::new(800);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.terminal_mut().screen_mut().feed_bytes(
-        b"\x1b[2J\x1b[Halpha_1 beta gamma\r\n1234567 8901 23456\r\nzzzzzzz yyyy xxxxx",
-    );
+    shell
+        .terminal_mut()
+        .feed_bytes(b"\x1b[2J\x1b[Halpha_1 beta gamma\r\n1234567 8901 23456\r\nzzzzzzz yyyy xxxxx");
     let (scene, _) = shell.build_scene(1440, 900, 1.0, 0)?;
     let row0 = scene
         .texts
@@ -354,7 +358,10 @@ fn double_click_triple_click_shift_extend_option_block_and_edge_autoscroll() -> 
         ]),
         &clock,
     )?;
-    assert_eq!(shell.copy_selection().as_deref(), Some("1234567 8901 23456"));
+    assert_eq!(
+        shell.copy_selection().as_deref(),
+        Some("1234567 8901 23456")
+    );
 
     // 4. Option+Drag rectangular block selection over columns 8..=11 across rows 0..=2.
     let b_x0 = row0.x + 8.06 * 8.5;
@@ -392,10 +399,9 @@ fn double_click_triple_click_shift_extend_option_block_and_edge_autoscroll() -> 
     for i in 0..45 {
         shell
             .terminal_mut()
-            .screen_mut()
             .feed_bytes(format!("edge-row-{i:02}\r\n").as_bytes());
     }
-    assert_eq!(shell.terminal().scroll_offset(), 0);
+    assert_eq!(shell.terminal().with_vt(|vt| vt.scroll_offset()), 0);
     shell.inject_batch(
         &batch(vec![
             InjectEvent::PointerDown {
@@ -414,7 +420,7 @@ fn double_click_triple_click_shift_extend_option_block_and_edge_autoscroll() -> 
         &clock,
     )?;
     assert!(
-        shell.terminal().scroll_offset() > 0,
+        shell.terminal().with_vt(|vt| vt.scroll_offset()) > 0,
         "dragging past top viewport edge must auto-scroll scrollback in BoringShell"
     );
     Ok(())

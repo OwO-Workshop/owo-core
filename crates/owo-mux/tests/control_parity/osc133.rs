@@ -108,7 +108,7 @@ fn setup_runtime(
     ]});
     rt.apply_live_ptyd_sessions(list.as_object().ok_or("sessions")?);
     {
-        let screen = rt.shell_mut().terminal_mut().screen_mut();
+        let screen = rt.shell_mut().terminal_mut();
         screen.resize(cols, rows)?;
         screen.feed_bytes(feed);
     }
@@ -157,10 +157,7 @@ fn read_selection(observer: &mut RpcClient<UnixStream>) -> Result<Option<String>
         serde_json::from_value(json!({"session": "local-1"}))?,
         None,
     )?;
-    Ok(res
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::to_owned))
+    Ok(res.get("text").and_then(Value::as_str).map(str::to_owned))
 }
 
 fn exercise_prompt_jump(entry: Entry, root: &Path) -> Result<(Value, Option<Value>)> {
@@ -199,10 +196,10 @@ fn exercise_prompt_jump(entry: Entry, root: &Path) -> Result<(Value, Option<Valu
                 let key = if dir == "prev" { "up" } else { "down" };
                 let batch = key_tap(key, &["shift", "cmd"]);
                 let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                let local_before = rt.shell().terminal().screen().scroll_offset();
+                let local_before = rt.shell().terminal().with_vt(|vt| vt.scroll_offset());
                 rt.inject_window_input(&batch, 1440, 900, false)?;
                 assert_eq!(
-                    rt.shell().terminal().screen().scroll_offset(),
+                    rt.shell().terminal().with_vt(|vt| vt.scroll_offset()),
                     local_before,
                     "UI gesture must await owod owner, never mutate synchronously"
                 );
@@ -238,8 +235,8 @@ fn exercise_prompt_jump(entry: Entry, root: &Path) -> Result<(Value, Option<Valu
         // Resize narrow (28x6) to trigger reflow, scroll to bottom, then jump prev again.
         {
             let mut rt = mux.lock().map_err(|_| "mux lock")?;
-            let screen = rt.shell_mut().terminal_mut().screen_mut();
-            screen.scroll_to_bottom();
+            let screen = rt.shell_mut().terminal_mut();
+            screen.with_vt_mut(|vt| vt.scroll_to_bottom());
             screen.resize(28, 6)?;
         }
         assert_eq!(read_scroll(&mut observer)?, 0);
@@ -294,8 +291,8 @@ fn exercise_prompt_jump(entry: Entry, root: &Path) -> Result<(Value, Option<Valu
         // Plain non-OSC-133 screen must fail closed (jumped: false, zero scroll mutation).
         {
             let mut rt = mux.lock().map_err(|_| "mux lock")?;
-            let screen = rt.shell_mut().terminal_mut().screen_mut();
-            screen.clear_scrollback();
+            let screen = rt.shell_mut().terminal_mut();
+            screen.surface_mut().clear_scrollback();
             screen.feed_bytes(
                 b"plain-0\r\nplain-1\r\nplain-2\r\nplain-3\r\nplain-4\r\nplain-5\r\nplain-6\r\nplain-7\r\n",
             );
@@ -379,7 +376,8 @@ fn exercise_select_output(entry: Entry, root: &Path) -> Result<(Value, Option<Va
             );
             Some(reply)
         };
-        let latest_text = read_selection(&mut observer)?.ok_or("expected latest output selection")?;
+        let latest_text =
+            read_selection(&mut observer)?.ok_or("expected latest output selection")?;
         assert!(
             latest_text.contains("block-4-reflow-payload-abcdefghijklmnopqrstuvwxyz-0123456789")
                 && latest_text.contains("block-4-tail"),
@@ -392,8 +390,8 @@ fn exercise_select_output(entry: Entry, root: &Path) -> Result<(Value, Option<Va
         {
             let mut rt = mux.lock().map_err(|_| "mux lock")?;
             let shell = rt.shell_mut();
-            shell.terminal_mut().screen_mut().resize(28, 6)?;
-            shell.terminal_mut().clear_selection();
+            shell.terminal_mut().resize(28, 6)?;
+            shell.terminal_mut().surface_mut().clear_selection();
         }
         let jump_reply = observer.dispatch_dynamic(
             "mux",
@@ -444,10 +442,14 @@ fn exercise_select_output(entry: Entry, root: &Path) -> Result<(Value, Option<Va
             )?
             .ok_or("missing row select_output reply")?;
             assert_eq!(reply["selected"], true, "{reply}");
-            assert_eq!(reply["text"].as_str(), read_selection(&mut observer)?.as_deref());
+            assert_eq!(
+                reply["text"].as_str(),
+                read_selection(&mut observer)?.as_deref()
+            );
             Some(reply)
         };
-        let reflowed_row_text = read_selection(&mut observer)?.ok_or("expected reflowed row output")?;
+        let reflowed_row_text =
+            read_selection(&mut observer)?.ok_or("expected reflowed row output")?;
         assert!(
             reflowed_row_text.contains("-reflow-payload-abcdefghijklmnopqrstuvwxyz-0123456789")
                 && reflowed_row_text.contains("-tail"),
@@ -458,9 +460,12 @@ fn exercise_select_output(entry: Entry, root: &Path) -> Result<(Value, Option<Va
         //    across ALL three surfaces (UI Shift+Cmd+Click, CLI, MCP)!
         let r_prompt_row = if matches!(entry, Entry::Simulator) {
             let click_prompt = shift_cmd_click_batch(row0_pt.0, row0_pt.1);
-            mux.lock()
-                .map_err(|_| "mux lock")?
-                .inject_window_input(&click_prompt, 1440, 900, false)?;
+            mux.lock().map_err(|_| "mux lock")?.inject_window_input(
+                &click_prompt,
+                1440,
+                900,
+                false,
+            )?;
             thread::sleep(Duration::from_millis(80));
             assert_eq!(
                 read_selection(&mut observer)?.as_deref(),
@@ -493,6 +498,7 @@ fn exercise_select_output(entry: Entry, root: &Path) -> Result<(Value, Option<Va
                 .map_err(|_| "mux lock")?
                 .shell_mut()
                 .terminal_mut()
+                .surface_mut()
                 .clear_selection();
             let stall = mux.lock().map_err(|_| "mux lock")?;
             let mut timeout_client = RpcClient::connect(&socket, LIMIT)?;
@@ -549,9 +555,9 @@ fn exercise_select_output(entry: Entry, root: &Path) -> Result<(Value, Option<Va
             big.push_str("\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
             {
                 let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                let screen = rt.shell_mut().terminal_mut().screen_mut();
+                let screen = rt.shell_mut().terminal_mut();
                 screen.resize(80, 12)?;
-                screen.clear_scrollback();
+                screen.surface_mut().clear_scrollback();
                 screen.feed_bytes(big.as_bytes());
             }
             let reply = observer.dispatch_dynamic(
@@ -595,10 +601,8 @@ pub(super) fn prompt_jump() -> Result {
     let mut baseline = None;
     let mut rpc_replies = Vec::new();
     for entry in [Entry::Simulator, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir().join(format!(
-            "t5-osc133-jump-{}-{entry:?}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("t5-osc133-jump-{}-{entry:?}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let result = exercise_prompt_jump(entry, &root);
         fs::remove_dir_all(&root)?;
@@ -640,10 +644,8 @@ pub(super) fn select_output() -> Result {
     let mut baseline = None;
     let mut rpc_replies = Vec::new();
     for entry in [Entry::Simulator, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir().join(format!(
-            "t5-osc133-select-{}-{entry:?}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("t5-osc133-select-{}-{entry:?}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let result = exercise_select_output(entry, &root);
         fs::remove_dir_all(&root)?;

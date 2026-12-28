@@ -24,8 +24,7 @@ use owo_ctl::io_poll::{FdPoller, FdPollerWaker, PollEvent, PollInterest};
 use owo_ctl::qos::{set_current_thread_qos, ThreadQos};
 
 use crate::left_rail::SessionLinkState;
-use crate::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
-use crate::terminal_pane::ReplayFrameDecoder;
+use crate::pty_transport::{PtyTransport, ReplayFrameDecoder, PTY_MAX_POLL_READ_BYTES};
 use crate::terminal_vt::{CellAttrs, CellView, FeedMode, GhosttyVt, TerminalError, VtEvent};
 
 /// Upper bound on `QOS_CLASS_USER_INTERACTIVE` shard threads in [`PtyWorkerPool`].

@@ -9,7 +9,7 @@ use crate::palette::ResolvedTheme;
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL,
 };
-use crate::terminal_pane::{main_frame_rect, telemetry_frame_rect};
+use crate::terminal_surface::{main_frame_rect, telemetry_frame_rect};
 
 /// Maximum JSON payload size accepted for external-app `StateTable` deltas (`4 KiB`).
 pub const EXTERNAL_STATE_MAX_BYTES: usize = MAX_STATE_PAYLOAD_BYTES;

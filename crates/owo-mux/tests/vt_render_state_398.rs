@@ -5,7 +5,6 @@
 
 use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::render_target::{Rect, RenderScene, UnderlineStyle};
-use owo_mux::terminal_pane::TerminalSelection;
 use owo_mux::terminal_surface::{
     OwOMetalSurface, SelectionMode, TerminalRenderOptions, TERM_CELL_WIDTH, TERM_LINE_HEIGHT,
     TERM_PAD_X, TERM_PAD_Y,
@@ -13,6 +12,7 @@ use owo_mux::terminal_surface::{
 use owo_mux::terminal_vt::{
     CellAttrs, CursorShape, FeedMode, GhosttyVt, Rgb, TermModes, VtDamage, VtEvent,
 };
+use owo_mux::terminal_workspace::TerminalSelection;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -116,7 +116,11 @@ fn ghostty_vt_visit_visible_rows_matches_per_row_across_styles_scrollback_alt_an
 
     // 3. DEC 2026 synchronized output hold freezes render state until ESU.
     let pre_bsu = collect_via_single_pass(&vt);
-    vt.feed_bytes(b"\x1b[?2026h\x1b[1;1HOVERWRITE", FeedMode::Live, &mut events);
+    vt.feed_bytes(
+        b"\x1b[?2026h\x1b[1;1HOVERWRITE",
+        FeedMode::Live,
+        &mut events,
+    );
     assert!(vt.is_synchronized_update_active());
     assert_eq!(
         collect_via_single_pass(&vt),
@@ -135,7 +139,11 @@ fn ghostty_vt_visit_visible_rows_matches_per_row_across_styles_scrollback_alt_an
     assert!(row0_after.starts_with("OVERWRITE"));
 
     // 4. Alt screen enter & exit parity.
-    vt.feed_bytes(b"\x1b[?1049h\x1b[1;1HALT-SCREEN", FeedMode::Live, &mut events);
+    vt.feed_bytes(
+        b"\x1b[?1049h\x1b[1;1HALT-SCREEN",
+        FeedMode::Live,
+        &mut events,
+    );
     assert!(vt.modes().contains(TermModes::ALT_SCREEN));
     assert_eq!(collect_via_single_pass(&vt), collect_via_per_row(&vt));
     vt.feed_bytes(b"\x1b[?1049l", FeedMode::Live, &mut events);
@@ -171,7 +179,9 @@ fn ghostty_vt_take_damage_preserves_dirty_rows_across_consecutive_feeds_and_sync
             );
         }
         VtDamage::Full => {
-            return Err("expected VtDamage::Partial for consecutive cursor-addressed writes".into());
+            return Err(
+                "expected VtDamage::Partial for consecutive cursor-addressed writes".into(),
+            );
         }
     }
     assert_eq!(vt.take_damage(), VtDamage::Partial(Vec::new()));
@@ -217,8 +227,14 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
 
     // 1. Empty buffer emits welcome placeholder, cursor, and zero term_run/term_bg in a single pass.
     surface.with_vt(GhosttyVt::reset_visit_counters);
-    let mut empty_scene =
-        RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut empty_scene = RenderScene::new(
+        1400,
+        1200,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut empty_hits = Vec::new();
     surface.append_surface_scene_in_rect_with_options(
         rect,
@@ -234,9 +250,15 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
     let empty_counts = surface.with_vt(GhosttyVt::visit_counters);
     assert_eq!(empty_counts.visit_visible_rows, 1);
     assert_eq!(empty_counts.visible_row_to_abs, 1);
-    assert!(empty_scene.texts.iter().any(|t| t.id == "term_welcome_line"));
+    assert!(empty_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "term_welcome_line"));
     assert!(empty_scene.quads.iter().any(|q| q.id == "terminal_cursor"));
-    assert!(!empty_scene.texts.iter().any(|t| t.id.starts_with("term_run_")));
+    assert!(!empty_scene
+        .texts
+        .iter()
+        .any(|t| t.id.starts_with("term_run_")));
 
     // 2. Populated 160x50 grid with colors, hyperlinks, selection, search, hover, wide chars, ligature split.
     let mut events = Vec::new();
@@ -272,14 +294,20 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
     assert_eq!(surface.handle_hover(hover_pt), Some("https://owo.dev"));
 
     surface.with_vt(GhosttyVt::reset_visit_counters);
-    let mut scene = RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut scene = RenderScene::new(
+        1400,
+        1200,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut hits = Vec::new();
     surface.append_surface_scene(true, &theme, &mut scene, &mut hits);
 
     let counts = surface.with_vt(GhosttyVt::visit_counters);
     assert_eq!(
-        counts.visit_visible_rows,
-        1,
+        counts.visit_visible_rows, 1,
         "160x50 render must invoke visit_visible_rows strictly once"
     );
     assert!(
@@ -288,15 +316,13 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
         counts.visit_visible_row
     );
     assert_eq!(
-        counts.visible_row_to_abs,
-        1,
+        counts.visible_row_to_abs, 1,
         "160x50 render must resolve visible_row_to_abs once per frame instead of 50x"
     );
 
     // Verify full scene fidelity: hyperlink hit_rect + styled underline + selection + search + cursor + ligature split.
-    assert!(hits
-        .iter()
-        .any(|h| h.id == "term_link_48_0" && h.extra.get("uri").and_then(|v| v.as_str()) == Some("https://owo.dev")));
+    assert!(hits.iter().any(|h| h.id == "term_link_48_0"
+        && h.extra.get("uri").and_then(|v| v.as_str()) == Some("https://owo.dev")));
     let link_run = scene
         .texts
         .iter()
@@ -310,16 +336,20 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
     assert!(scene.quads.iter().any(|q| q.id == "terminal_sel_0"));
     assert!(scene.quads.iter().any(|q| q.id == "term_search_active_5_0"));
     assert!(scene.quads.iter().any(|q| q.id == "terminal_cursor"));
-    assert!(scene
-        .texts
-        .iter()
-        .any(|t| t.id.starts_with("term_run_48_") && t.cell_grid_style().is_some_and(|s| s.disable_ligatures)));
+    assert!(scene.texts.iter().any(|t| t.id.starts_with("term_run_48_")
+        && t.cell_grid_style().is_some_and(|s| s.disable_ligatures)));
 
     // 3. When cursor is hidden (?25l), visit_visible_row call count is strictly 0.
     surface.feed_bytes(b"\x1b[?25l", FeedMode::Live, &mut events);
     surface.with_vt(GhosttyVt::reset_visit_counters);
-    let mut hidden_scene =
-        RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut hidden_scene = RenderScene::new(
+        1400,
+        1200,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut hidden_hits = Vec::new();
     surface.append_surface_scene(true, &theme, &mut hidden_scene, &mut hidden_hits);
     let hidden_counts = surface.with_vt(GhosttyVt::visit_counters);
@@ -386,7 +416,14 @@ fn review_regressions_decscusr_overflow_inner_sync_hold_and_hidden_empty_buffer(
         SelectionMode::Normal,
     );
     let theme = PaletteRegistry::new().resolve(DEFAULT_BIOME);
-    let mut scene = RenderScene::new(320, 180, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
+    let mut scene = RenderScene::new(
+        320,
+        180,
+        1.0,
+        theme.tokens.bg,
+        &theme.skin,
+        theme.chrome_style,
+    );
     let mut hits = Vec::new();
     empty_surface.append_surface_scene(true, &theme, &mut scene, &mut hits);
     assert!(scene.texts.iter().any(|t| t.id == "term_welcome_line"));

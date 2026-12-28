@@ -36,10 +36,10 @@ use owo_mux::render_target::{
 };
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 use owo_mux::shell::{format_session_telemetry_tooltip_lines, BoringShell, SessionVtTelemetry};
-use owo_mux::terminal_pane::{
-    ProgramStatusKind, ProgramStatusState, ProgressState, Vt100Screen,
-};
 use owo_mux::terminal_vt::{FeedMode, GhosttyVt, VtEvent};
+use owo_mux::terminal_workspace::{
+    ProgramStatusKind, ProgramStatusState, ProgressState, TerminalSession,
+};
 use owo_mux::MonitorOverlay;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
@@ -109,7 +109,7 @@ fn capture_png<T: owo_mux::render_target::MuxRenderTarget, C: owo_ctl::Clock>(
 
 #[test]
 fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() -> TestResult {
-    // 1. Direct GhosttyVt & Vt100Screen verification: ProgramStatus, ProgressReport, SessionResume
+    // 1. Direct GhosttyVt & TerminalSession verification: ProgramStatus, ProgressReport, SessionResume
     //    are NOT discarded by GhosttyVt::feed_bytes and are exposed via last_*() accessors.
     let mut vt = GhosttyVt::new(80, 24)?;
     let mut events = Vec::new();
@@ -130,22 +130,32 @@ fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() ->
         .iter()
         .any(|e| matches!(e, VtEvent::ProgressReport(p) if p.state == ProgressState::Set && p.progress == Some(65))));
 
-    let mut screen = Vt100Screen::new(80, 24)?;
+    let mut screen = TerminalSession::new_empty("vt", 80, 24)?;
     screen.feed_bytes(
         b"\x1b]7501;state=blocked:kind=permission:progress=40:app=pi:msg=QXBwbHk/\x07\
           \x1b]7577;app=pi:resume=res_1\x07\
           \x1b]9;4;1;80\x07",
     );
     assert_eq!(
-        screen.last_program_status().map(|p| (p.state, p.kind, p.progress)),
-        Some((ProgramStatusState::Blocked, ProgramStatusKind::Permission, Some(40)))
+        screen
+            .surface()
+            .last_program_status()
+            .map(|p| (p.state, p.kind, p.progress)),
+        Some((
+            ProgramStatusState::Blocked,
+            ProgramStatusKind::Permission,
+            Some(40)
+        ))
     );
     assert_eq!(
-        screen.last_progress().and_then(|p| p.progress),
+        screen
+            .with_vt(|vt| vt.last_progress())
+            .and_then(|p| p.progress),
         Some(80)
     );
     assert_eq!(
         screen
+            .surface()
             .last_session_resume()
             .and_then(|r| r.resume.as_deref()),
         Some("res_1")
@@ -166,7 +176,9 @@ fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() ->
     rt.attach_live_pty(sid.clone(), host_stream)?;
 
     // Working + OSC 9;4 progress.
-    peer.write_all(b"\x1b]7501;state=working:progress=45:app=pi\x07\x1b]7577;app=pi:resume=res_live\x07")?;
+    peer.write_all(
+        b"\x1b]7501;state=working:progress=45:app=pi\x07\x1b]7577;app=pi:resume=res_live\x07",
+    )?;
     let _ = rt.poll_active_terminal()?;
     assert_eq!(status_of(&rt, &sid), Some(SessionStatus::Running));
     assert_eq!(
@@ -225,7 +237,10 @@ fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() ->
     peer.write_all(b"\x1b]7501;state=error:msg=QnVpbGQgZmFpbGVk\x07")?;
     let _ = rt.poll_active_terminal()?;
     assert_eq!(status_of(&rt, &sid), Some(SessionStatus::Error));
-    assert_eq!(link_of(&rt, &sid), Some((SessionLinkState::Connected, false)));
+    assert_eq!(
+        link_of(&rt, &sid),
+        Some((SessionLinkState::Connected, false))
+    );
     assert_eq!(
         rt.shell()
             .session_vt_telemetry(&sid)
@@ -257,7 +272,6 @@ fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() ->
     assert_eq!(status_of(&rt, &sid), Some(SessionStatus::NeedsAttention));
     rt.shell_mut()
         .terminal_mut()
-        .screen_mut()
         .feed_bytes(b"\x1b]7501;state=clear\x07\x1b]9;4;0\x07\x1b]7577;clear=1\x07");
     let _ = rt.poll_live_data();
     assert_ne!(
@@ -454,7 +468,11 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
         .iter()
         .find(|r| r.id == "session_tile_s-pi-local")
         .ok_or("missing session_tile_s-pi-local rect")?;
-    assert!((pi_tile.height - 62.0).abs() < 0.01, "expected 62px tile, got {}", pi_tile.height);
+    assert!(
+        (pi_tile.height - 62.0).abs() < 0.01,
+        "expected 62px tile, got {}",
+        pi_tile.height
+    );
 
     // Hovering `session_tile_s-pi-local` renders non-hit-blocking Z_POPOVER tooltip with
     // model, CTX, cost_usd, token breakdown, progress, and attention message.
@@ -517,7 +535,10 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
     assert!(tip_texts.contains("CTX 68%"), "{tip_texts}");
     assert!(tip_texts.contains("$0.14"), "{tip_texts}");
     assert!(tip_texts.contains("2k tok"), "{tip_texts}");
-    assert!(tip_texts.contains("[permission] Run cargo test?"), "{tip_texts}");
+    assert!(
+        tip_texts.contains("[permission] Run cargo test?"),
+        "{tip_texts}"
+    );
 
     // Open Monitor (`⌘M`) via real shortcut injection and prove headless `mux.capture` renders live explicit telemetry.
     let _ = rt.inject(&InjectBatchParams {
@@ -565,7 +586,10 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
     assert!(mon_texts.contains("$0.14"), "{mon_texts}");
     assert!(mon_texts.contains("2k tok"), "{mon_texts}");
     assert!(mon_texts.contains("progress 55%"), "{mon_texts}");
-    assert!(mon_texts.contains("[permission] Run cargo test?"), "{mon_texts}");
+    assert!(
+        mon_texts.contains("[permission] Run cargo test?"),
+        "{mon_texts}"
+    );
 
     // Send explicit clear (`ptyd.telemetry` empty + `ptyd.usage` `clear: true`) and prove
     // Monitor (`⌘M`) clears cleanly in headless `mux.capture`!
@@ -643,7 +667,10 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
     assert_eq!(sanitize_telemetry_display("abcde f", 5), "abcd…");
     assert_eq!(sanitize_telemetry_display("abcd ", 5), "abcd");
     assert_eq!(sanitize_telemetry_display("a b", 1).chars().count(), 1);
-    assert_eq!(sanitize_telemetry_display("Allow\nrm -rf /", 64), "Allow rm -rf /");
+    assert_eq!(
+        sanitize_telemetry_display("Allow\nrm -rf /", 64),
+        "Allow rm -rf /"
+    );
     assert_eq!(sanitize_telemetry_display("hi\u{202E}\x07ok", 64), "hiok");
     assert_eq!(format_cost_usd(-0.0), Some("$0.00".to_owned()));
     assert_eq!(format_cost_usd(f64::NAN), None);
@@ -716,8 +743,14 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
         "updated_unix_ms": 1000
     });
     rt.apply_state_delta(Some("ptyd"), "usage", false, usage1.as_object());
-    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(42));
-    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.cost_usd), Some(0.12));
+    assert_eq!(
+        rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct),
+        Some(42)
+    );
+    assert_eq!(
+        rt.shell().session_telemetry("s1").and_then(|t| t.cost_usd),
+        Some(0.12)
+    );
 
     // Negative trust-boundary payloads fail closed without mutating valid state.
     for bad in [
@@ -727,7 +760,10 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
     ] {
         rt.apply_state_delta(Some("ptyd"), "usage", false, bad.as_object());
     }
-    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(42));
+    assert_eq!(
+        rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct),
+        Some(42)
+    );
 
     // `ptyd.usage` `{ ctx_pct: null }` clears `ctx_pct` without stale tokens resurrecting it!
     let usage_null_ctx = json!({
@@ -763,8 +799,14 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
         }
     });
     rt.apply_state_delta(Some("ptyd"), "telemetry", false, tele_both.as_object());
-    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(55));
-    assert_eq!(rt.shell().session_telemetry("s2").and_then(|t| t.ctx_pct), Some(33));
+    assert_eq!(
+        rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct),
+        Some(55)
+    );
+    assert_eq!(
+        rt.shell().session_telemetry("s2").and_then(|t| t.ctx_pct),
+        Some(33)
+    );
 
     let tele_truncated = json!({
         "service_id": "ptyd",
@@ -775,8 +817,14 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
         }
     });
     rt.apply_state_delta(Some("ptyd"), "telemetry", false, tele_truncated.as_object());
-    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(56));
-    assert_eq!(rt.shell().session_telemetry("s2").and_then(|t| t.ctx_pct), Some(33));
+    assert_eq!(
+        rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct),
+        Some(56)
+    );
+    assert_eq!(
+        rt.shell().session_telemetry("s2").and_then(|t| t.ctx_pct),
+        Some(33)
+    );
 
     let tele_bad_entry = json!({
         "service_id": "ptyd",
@@ -794,8 +842,16 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
         "invalid telemetry entry must preserve prior valid telemetry"
     );
     let tele_missing_sessions = json!({ "service_id": "ptyd", "truncated": false });
-    rt.apply_state_delta(Some("ptyd"), "telemetry", false, tele_missing_sessions.as_object());
-    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(56));
+    rt.apply_state_delta(
+        Some("ptyd"),
+        "telemetry",
+        false,
+        tele_missing_sessions.as_object(),
+    );
+    assert_eq!(
+        rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct),
+        Some(56)
+    );
 
     // Session switch: s1 (explicit) -> s-plain (clears Monitor + plain-shell hover emits 0 tooltip) -> s2 (remote explicit).
     assert!(rt.shell_mut().left_rail_mut().select_session("s-plain"));
@@ -810,7 +866,8 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
     );
 
     // Multi-session `ptyd.usage { clear: true, session_id: null }` clears ALL explicit sessions.
-    let clear_all_usage = json!({ "service_id": "ptyd", "clear": true, "session_id": null, "ctx_pct": null });
+    let clear_all_usage =
+        json!({ "service_id": "ptyd", "clear": true, "session_id": null, "ctx_pct": null });
     rt.apply_state_delta(Some("ptyd"), "usage", false, clear_all_usage.as_object());
     assert!(!rt.shell().has_explicit_session_telemetry("s1"));
     assert!(!rt.shell().has_explicit_session_telemetry("s2"));
@@ -830,7 +887,9 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
     assert!(!non_live.has_explicit_session_telemetry(&sid0));
     assert!(non_live.has_explicit_session_telemetry("s-rekeyed"));
     assert_eq!(
-        non_live.session_vt_telemetry("s-rekeyed").and_then(|v| v.progress),
+        non_live
+            .session_vt_telemetry("s-rekeyed")
+            .and_then(|v| v.progress),
         Some(70)
     );
     assert!(non_live.clear_session_explicit_telemetry("s-rekeyed"));
@@ -895,10 +954,7 @@ fn invoke_ptyd_telemetry(entry: ParityEntry, socket: &Path, input: Value) -> Tes
 #[test]
 fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
     for (label, entry) in [("cli", ParityEntry::Cli), ("mcp", ParityEntry::Mcp)] {
-        let root = std::env::temp_dir().join(format!(
-            "owo-480-t5-{label}-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("owo-480-t5-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let socket = root.join("owod.sock");
@@ -1020,7 +1076,8 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                     .texts
                     .iter()
                     .filter(|t| {
-                        t.id.starts_with("monitor_pace_") || t.id.starts_with("monitor_tele_detail_")
+                        t.id.starts_with("monitor_pace_")
+                            || t.id.starts_with("monitor_tele_detail_")
                     })
                     .map(|t| t.text.as_str())
                     .collect::<Vec<_>>()
@@ -1029,7 +1086,10 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 assert!(texts.contains("claude-sonnet-4-6"), "{label}: {texts}");
                 assert!(texts.contains("$0.19"), "{label}: {texts}");
                 assert!(texts.contains("1.2k tok"), "{label}: {texts}");
-                assert!(texts.contains("[question] Deploy canary?"), "{label}: {texts}");
+                assert!(
+                    texts.contains("[question] Deploy canary?"),
+                    "{label}: {texts}"
+                );
                 let sess = guard
                     .shell()
                     .left_rail()
