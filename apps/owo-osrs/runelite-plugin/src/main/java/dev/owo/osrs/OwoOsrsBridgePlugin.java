@@ -48,7 +48,7 @@ public final class OwoOsrsBridgePlugin extends Plugin implements OsrsBridgeRunti
     @Override protected void shutDown() {
         Thread hook = shutdownHook;
         shutdownHook = null;
-        if (hook != null) { try { Runtime.getRuntime().removeShutdownHook(hook); } catch (IllegalStateException ignored) {} }
+        if (hook != null) { try { Runtime.getRuntime().removeShutdownHook(hook); } catch (IllegalStateException ignored) { /* JVM is already shutting down. */ } }
         OsrsBridgeRuntime rt = runtime;
         runtime = null;
         if (rt != null) rt.stop(OsrsBridgeRuntime.StopReason.PLUGIN_SHUTDOWN);
