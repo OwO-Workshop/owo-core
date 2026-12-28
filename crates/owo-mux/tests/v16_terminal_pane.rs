@@ -1,4 +1,4 @@
-//! Integration & pixel-rasterization tests for Variant #16 Center Terminal (`terminal_pane.rs`),
+//! Integration & pixel-rasterization tests for Variant #16 Center Terminal (`terminal_workspace.rs`),
 //! verifying flush `.v16-main.v16-frame` + 8px gap + `.v16-telemetry.v16-frame`, ANSI 16/256/24-bit
 //! truecolor SGR, scrollback navigation, offline link banner + Reconnect hit target, full-height
 //! native terminal viewport, 6-gauge agent vs 3-gauge shell telemetry bars, §3.4

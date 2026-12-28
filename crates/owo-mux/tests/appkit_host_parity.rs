@@ -296,7 +296,7 @@ fn deferred_background_tab_reflow_skips_inactive_tabs_during_live_resize() -> Te
     assert!(sessions.len() >= 2, "demo workspace needs >= 2 sessions");
     let first_id = sessions[0].clone();
 
-    // Activate second tab so first tab moves into `session_terminals` cache at initial dims.
+    // Activate second tab so first tab parks in TerminalWorkspace at initial dims.
     let _ = shell.cycle_session(1);
     let initial_bg_dims = {
         let bg = shell

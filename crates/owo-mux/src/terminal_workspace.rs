@@ -2855,7 +2855,8 @@ mod tests {
         ];
         for (file, deps) in allowed {
             let raw = std::fs::read_to_string(root.join(file)).unwrap_or_default();
-            let text = raw.split("#[cfg(test)]").next().unwrap_or("");
+            // Keep scanning past `#[cfg(test)]` helpers; stop only at the tests module.
+            let text = raw.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
             assert!(
                 !text.contains("Vt100Screen") && !text.contains("PtyStreamTerminal"),
                 "{file} still names a deleted wrapper"
@@ -2878,8 +2879,21 @@ mod tests {
                 "terminal_pane",
                 "shell",
             ] {
-                let edge = format!("crate::{module}");
-                if text.contains(&edge) && module != file.trim_end_matches(".rs") {
+                let imported = text.lines().any(|line| {
+                    let trimmed = line.trim_start();
+                    if !(trimmed.starts_with("use crate::") || trimmed.starts_with("pub use crate::"))
+                    {
+                        return false;
+                    }
+                    let needle = format!("crate::{module}");
+                    trimmed.match_indices(&needle).any(|(idx, _)| {
+                        trimmed[idx + needle.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+                    })
+                });
+                if imported && module != file.trim_end_matches(".rs") {
                     assert!(
                         deps.contains(&module),
                         "{file} imports {module}, which is outside the DAG"
