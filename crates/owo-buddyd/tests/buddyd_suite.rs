@@ -497,7 +497,7 @@ fn buddy_brains_enforce_wildcard_none_reaction_depth_zero_and_self_log_suppressi
     assert_eq!(cycle_err.error_code(), ErrorCode::CycleDetected);
     assert_eq!(rt.rejected_cycles(), 1);
 
-    // Switch to LocalLlm with a truncated/corrupt 4-byte GGUF -> MUST fail closed to CodeBrain!
+    // Switch to LocalLlm with a truncated/corrupt 4-byte GGUF -> MUST fail closed to the code brain!
     let tmp = TempDir::new("llm");
     let models_dir = tmp.path().join("models");
     fs::create_dir_all(&models_dir)?;
@@ -1563,7 +1563,7 @@ fn code_brain_uses_buddy_json_quips_pools_with_deterministic_rotation_and_40_cha
     let (idle_r, _) = svc.observe_log_event(&BrainEvent::new("owod", "state"))?;
     assert_eq!(idle_r, None);
 
-    // Switching active buddy to `byte` immediately switches CodeBrain quips to Byte's voice!
+    // Switching active buddy to `byte` immediately switches code-brain quips to Byte's voice!
     let mut sel = Map::new();
     sel.insert("buddy_id".into(), json!("byte"));
     let _ = svc.dispatch_action("buddy.select", &sel)?;
@@ -1871,7 +1871,7 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     wake.insert("action".into(), json!("wake"));
     let _ = svc.dispatch_action("buddy.care", &wake)?;
 
-    // 3. Hard ask timeout deadline falls back seamlessly to `CodeBrain` (`brain_used == "code"`).
+    // 3. Hard ask timeout deadline falls back seamlessly to the code brain (`brain_used == "code"`).
     stats.delay_ms.store(250, Ordering::SeqCst);
     let mut ask_args = Map::new();
     ask_args.insert("prompt".into(), json!("make it spooky"));
@@ -1997,7 +1997,7 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
     assert_eq!(bad_action, None);
     assert_eq!(sanitize_quip("   \n\t  "), None);
 
-    // 4. Drive `buddy.ask` on `BuddyService` across CodeBrain fuzzy fallback AND LocalLlm JSON!
+    // 4. Drive `buddy.ask` on `BuddyService` across code-brain fuzzy fallback AND LocalLlm JSON!
     let tmp = TempDir::new("buddy_ask_rpc");
     let buddy_root = tmp.path().join("buddy");
     let models_dir = buddy_root.join("models");
@@ -2025,7 +2025,7 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
     bad_ctx.insert("workspace_context".into(), json!("not-an-object"));
     assert!(svc.dispatch_action("buddy.ask", &bad_ctx).is_err());
 
-    // CodeBrain fuzzy/synonym matching for WorkspaceAction variants (minimal/pixel route to set_biome).
+    // Code-brain fuzzy/synonym matching for WorkspaceAction variants (minimal/pixel route to set_biome).
     let cases = [
         (
             "make it spoky please",
@@ -2200,7 +2200,7 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed(
         })
     );
 
-    // 2. CodeBrain creates tiles with `=` flags, quoted setup env assignments, `make` commands, icon, and default flag.
+    // 2. Code brain creates tiles with `=` flags, quoted setup env assignments, `make` commands, icon, and default flag.
     let create_tile = code_brain.ask(
         "create tile Build with script make release --env=staging setup 'export ENV=staging' icon hardware and set as default",
         Some(&ws_ctx),
@@ -2466,7 +2466,7 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
     assert!(svc.status().model_loaded);
     assert!(svc.habitat_active());
 
-    // 4. Parse failure falls back to CodeBrain AND records diagnostic `fallback_reason` instead
+    // 4. Parse failure falls back to the code brain AND records diagnostic `fallback_reason` instead
     //    of swallowing the error silently.
     let mut ask_args = Map::new();
     ask_args.insert("prompt".into(), json!("turn biome to spoky"));
