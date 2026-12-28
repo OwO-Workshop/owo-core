@@ -124,6 +124,7 @@ final class OsrsBridgeRuntimeTest {
 
     private static final class TestHost implements OsrsBridgeRuntime.Host {
         Supplier<FrameAdapter> frameSupplier = () -> null;
+        Consumer<Runnable> edtLater = Runnable::run;
         Consumer<Runnable> edtSync = Runnable::run;
         Runnable detach = () -> {};
         Consumer<Consumer<Image>> frameCapture = cb -> cb.accept(null);
@@ -139,6 +140,11 @@ final class OsrsBridgeRuntimeTest {
         @Override
         public FrameAdapter resolveFrameAdapter() {
             return frameSupplier.get();
+        }
+
+        @Override
+        public void runOnEdtLater(Runnable task) {
+            edtLater.accept(task);
         }
 
         @Override
@@ -742,6 +748,59 @@ final class OsrsBridgeRuntimeTest {
             assertEquals(0, exitCalls.get());
             assertEquals(0, connectionOpens.get());
             assertFalse(runtime.transport.isRunning());
+            assertTrue(runtime.dockController.isShutdown());
+            assertTrue(runtime.screenshotHandler.isShutdown());
+            assertTrue(runtime.alertForwarder.isShutdown());
+            assertTrue(scheduler.isShutdown());
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void stopDuringStartDoesNotLeaveTransportRunning(@TempDir Path tempDir) throws Exception {
+        CountDownLatch startPaused = new CountDownLatch(1);
+        CountDownLatch resumeStart = new CountDownLatch(1);
+        AtomicInteger connectionOpens = new AtomicInteger();
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try (PipeSession session = new PipeSession()) {
+            TestHost host = new TestHost();
+            host.edtLater = task -> {
+                startPaused.countDown();
+                try {
+                    if (!resumeStart.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("start was not resumed");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted while pausing start", e);
+                }
+                task.run();
+            };
+            host.connectionFactory = () -> {
+                connectionOpens.incrementAndGet();
+                return session.asClientConnection();
+            };
+            host.scheduler = scheduler;
+            host.capturesRoot = tempDir;
+
+            OsrsBridgeRuntime runtime = new OsrsBridgeRuntime(host);
+            Thread starter = new Thread(() -> runtime.start("LOGGED_IN", 301), "owo-625-start");
+            starter.start();
+            assertTrue(startPaused.await(5, TimeUnit.SECONDS), "start must reach EDT resolve");
+
+            runtime.stop(OsrsBridgeRuntime.StopReason.PLUGIN_SHUTDOWN);
+            resumeStart.countDown();
+            starter.join(5_000L);
+            assertFalse(starter.isAlive(), "start thread must finish");
+
+            assertEquals(OsrsBridgeRuntime.State.STOPPED, runtime.getState());
+            assertFalse(runtime.isRunning());
+            assertFalse(
+                runtime.transport.isRunning(),
+                "stop during start must not leave the transport reconnect loop running"
+            );
+            assertEquals(0, connectionOpens.get(), "stopped start must not open a bridge connection");
             assertTrue(runtime.dockController.isShutdown());
             assertTrue(runtime.screenshotHandler.isShutdown());
             assertTrue(runtime.alertForwarder.isShutdown());

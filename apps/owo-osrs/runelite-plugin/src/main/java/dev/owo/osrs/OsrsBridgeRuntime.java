@@ -129,9 +129,18 @@ public final class OsrsBridgeRuntime implements BridgeStdioTransport.Listener {
             }
             state = State.RUNNING_DISCONNECTED;
         }
-        host.runOnEdtLater(host::resolveFrameAdapter);
+        host.runOnEdtLater(() -> {
+            if (isRunning()) {
+                host.resolveFrameAdapter();
+            }
+        });
         alertForwarder.onGameStateChanged(initialGameState, initialWorld);
-        transport.start();
+        synchronized (lifecycleLock) {
+            if (terminated || !isRunningState(state)) {
+                return;
+            }
+            transport.start();
+        }
         log.info("OwO OSRS Bridge runtime started (pid={})", pid);
     }
 
@@ -238,8 +247,9 @@ public final class OsrsBridgeRuntime implements BridgeStdioTransport.Listener {
                 constsExpHook.restoreChimes();
                 return;
             }
+            // Publish under lifecycleLock so stop() cannot emit disconnect before this connected frame.
+            alertForwarder.onConnected();
         }
-        alertForwarder.onConnected();
     }
 
     @Override
@@ -249,10 +259,10 @@ public final class OsrsBridgeRuntime implements BridgeStdioTransport.Listener {
                 return;
             }
             state = State.RUNNING_DISCONNECTED;
+            constsExpHook.restoreChimes();
+            alertForwarder.onDisconnected();
+            dockController.onStageRemoved();
         }
-        constsExpHook.restoreChimes();
-        alertForwarder.onDisconnected();
-        dockController.onStageRemoved();
     }
 
     @Override
