@@ -48,6 +48,15 @@ pub(crate) fn is_forbidden_mcp_action(service_id: &str, action: &str) -> bool {
     service_id == "auth" && matches!(action, "key" | "exec")
 }
 
+/// Returns `true` when an MCP tool name corresponds to a CLI-only raw-secret command forbidden
+/// over `owo mcp` (`CHARTER.md` §10.6).
+pub(crate) fn is_forbidden_mcp_tool(tool_name: &str) -> bool {
+    tool_name
+        .strip_prefix("owo_")
+        .and_then(|rest| rest.split_once('_'))
+        .is_some_and(|(svc, act)| is_forbidden_mcp_action(svc, act))
+}
+
 /// Validates a canonical `owo-log` event kind (rejecting `pty_in` and unknown kinds).
 pub fn validate_log_kind(raw: &str) -> Result<String, RpcError> {
     if VALID_LOG_KINDS.contains(&raw) {
@@ -339,24 +348,29 @@ pub fn parse_config_set_map(
         });
     }
 
-    if let Some(ref token) = approval_token {
-        let _ = validate_cli_approval_token(token)?;
-    }
-    let check = ConfigSetParams {
-        entries: entries.clone(),
-        expected_rev,
-        dry_run,
-        approval_token: approval_token.clone(),
-        ..Default::default()
-    };
-    check.validate()?;
-
-    Ok(ConfigSetRequest {
+    let req = ConfigSetRequest {
         entries,
         expected_rev,
         dry_run,
         approval_token,
-    })
+    };
+    validate_config_set_request(&req)?;
+    Ok(req)
+}
+
+fn validate_config_set_request(req: &ConfigSetRequest) -> Result<(), RpcError> {
+    if let Some(ref token) = req.approval_token {
+        let _ = validate_cli_approval_token(token)?;
+    }
+    let check = ConfigSetParams {
+        entries: req.entries.clone(),
+        expected_rev: req.expected_rev,
+        dry_run: req.dry_run,
+        approval_token: req.approval_token.clone(),
+        ..Default::default()
+    };
+    check.validate()?;
+    Ok(())
 }
 
 /// Validated `service.list` operation request shared by CLI and MCP.
@@ -434,7 +448,7 @@ fn tool(action: &str, description: &str, input: Value, output: Value) -> McpTool
     }
 }
 
-pub(crate) fn discovery_tool() -> McpToolEntry {
+fn discovery_tool() -> McpToolEntry {
     tool(
         "discover",
         "List available services, their actions, argument and result schemas and declared state keys.",
@@ -452,7 +466,7 @@ pub(crate) fn discovery_tool() -> McpToolEntry {
     )
 }
 
-pub(crate) fn state_tool() -> McpToolEntry {
+fn state_tool() -> McpToolEntry {
     tool(
         "state",
         "Read a named service's published state, optionally for one key. An empty entry list means unknown.",
@@ -909,17 +923,7 @@ pub fn config_set<S: Read + Write>(
     session: &mut ControlSession<S>,
     req: &ConfigSetRequest,
 ) -> Result<Map<String, Value>, RpcError> {
-    if let Some(ref token) = req.approval_token {
-        let _ = validate_cli_approval_token(token)?;
-    }
-    let check = ConfigSetParams {
-        entries: req.entries.clone(),
-        expected_rev: req.expected_rev,
-        dry_run: req.dry_run,
-        approval_token: req.approval_token.clone(),
-        ..Default::default()
-    };
-    check.validate()?;
+    validate_config_set_request(req)?;
     session.execute(RetryPolicy::AtMostOnce, |rpc| config_set_rpc(rpc, req))
 }
 

@@ -1724,6 +1724,9 @@ impl<S: Read + Write> ControlSession<S> {
                     if matches!(err.code, ErrorCode::MethodNotFound | ErrorCode::InvalidParams) => {
                 }
                 Err(err) => {
+                    if let Some(drain_ms) = client.take_hub_draining_ms() {
+                        self.pending_hub_draining_ms = Some(drain_ms);
+                    }
                     if is_security_rpc_error(&err) {
                         self.security_halted = true;
                     }
