@@ -1,4 +1,3 @@
-import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -464,6 +463,15 @@ public final class TccPermissionCoordinator: @unchecked Sendable {
 }
 
 private func openTccSettingsURL(_ raw: String) -> Bool {
-    guard let url = URL(string: raw) else { return false }
-    return NSWorkspace.shared.open(url)
+    guard URL(string: raw) != nil else { return false }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    process.arguments = [raw]
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    } catch {
+        return false
+    }
 }
