@@ -161,7 +161,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
         let status = observer.dispatch_dynamic("buddy", "status", Map::new(), None)?;
         assert_eq!(status.get("hearts"), Some(&json!(3)));
 
-        let db = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;
+        let db = BuddyDb::open_readonly(&buddy_root.join(BUDDY_DB_FILENAME))?;
         let active_id = after["active_buddy_id"]
             .as_str()
             .ok_or("missing active_buddy_id")?;

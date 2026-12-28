@@ -9,14 +9,21 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::brain::BrainKind;
+use owo_ctl::{
+    wait_ready, ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, PollInterest,
+    ServiceInstanceLock, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+};
+
+use crate::brain::{BrainKind, BUDDY_SERVICE_ID};
 use crate::care::{CareAction, HEARTS_MAX};
 use crate::error::BuddyError;
 use crate::service::{run_owod_service_loop_with_wake, BuddyService, BuddyServiceConfig};
@@ -37,6 +44,7 @@ pub struct BuddyAppLaunchConfig {
     pub buddy_root: PathBuf,
     pub initial_brain: BrainKind,
     pub open_window_on_launch: bool,
+    pub embed_service: bool,
 }
 
 #[repr(C)]
@@ -100,11 +108,6 @@ unsafe extern "C" {
     fn sel_registerName(name: *const c_char) -> Option<NonNull<c_void>>;
     fn objc_msgSend();
     fn objc_msgSendSuper();
-}
-
-#[link(name = "Foundation", kind = "framework")]
-unsafe extern "C" {
-    static NSRunLoopCommonModes: Option<NonNull<c_void>>;
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -174,18 +177,19 @@ impl Drop for OwnedObjc {
 
 fn get_class(name: &CStr) -> Result<NonNull<c_void>, BuddyError> {
     // SAFETY: NUL-terminated C string.
-    unsafe { objc_getClass(name.as_ptr()) }.ok_or_else(|| {
-        BuddyError::Io {
-            context: format!("Objective-C class '{}' not found", name.to_string_lossy()),
-            source: std::io::Error::other("missing ObjC class"),
-        }
+    unsafe { objc_getClass(name.as_ptr()) }.ok_or_else(|| BuddyError::Io {
+        context: format!("Objective-C class '{}' not found", name.to_string_lossy()),
+        source: std::io::Error::other("missing ObjC class"),
     })
 }
 
 fn get_sel(name: &CStr) -> Result<NonNull<c_void>, BuddyError> {
     // SAFETY: NUL-terminated C string.
     unsafe { sel_registerName(name.as_ptr()) }.ok_or_else(|| BuddyError::Io {
-        context: format!("Objective-C selector '{}' not found", name.to_string_lossy()),
+        context: format!(
+            "Objective-C selector '{}' not found",
+            name.to_string_lossy()
+        ),
         source: std::io::Error::other("missing ObjC selector"),
     })
 }
@@ -194,10 +198,13 @@ fn ns_string(text: &str) -> Result<NonNull<c_void>, BuddyError> {
     let cls = get_class(c"NSString")?;
     let sel = get_sel(c"stringWithUTF8String:")?;
     let sanitized = text.replace('\0', " ");
-    let cstr = CString::new(sanitized).map_err(|_| BuddyError::InvalidParams("interior nul".into()))?;
+    let cstr =
+        CString::new(sanitized).map_err(|_| BuddyError::InvalidParams("interior nul".into()))?;
     // SAFETY: `cstr` is valid NUL-terminated UTF-8; returns autoreleased `NSString*`.
     unsafe { msg_send!(cls, sel, (cstr.as_ptr(), *const c_char) => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("NSString stringWithUTF8String: returned nil".into()))
+        .ok_or_else(|| {
+            BuddyError::InvalidParams("NSString stringWithUTF8String: returned nil".into())
+        })
 }
 
 fn ns_color_srgb(r: u8, g: u8, b: u8, a: f64) -> Result<NonNull<c_void>, BuddyError> {
@@ -283,7 +290,9 @@ fn build_rgba_ns_image(
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| BuddyError::InvalidParams("bitmap size overflow".into()))?;
     if rgba.len() != expected_len {
-        return Err(BuddyError::InvalidParams("bitmap RGBA buffer length mismatch".into()));
+        return Err(BuddyError::InvalidParams(
+            "bitmap RGBA buffer length mismatch".into(),
+        ));
     }
 
     let rep_cls = get_class(c"NSBitmapImageRep")?;
@@ -292,9 +301,8 @@ fn build_rgba_ns_image(
         c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
     )?;
     // SAFETY: Static AppKit `NSString*` constant.
-    let color_space_name = unsafe { NSDeviceRGBColorSpace }.ok_or_else(|| {
-        BuddyError::InvalidParams("NSDeviceRGBColorSpace symbol was null".into())
-    })?;
+    let color_space_name = unsafe { NSDeviceRGBColorSpace }
+        .ok_or_else(|| BuddyError::InvalidParams("NSDeviceRGBColorSpace symbol was null".into()))?;
 
     // SAFETY: Allocates +1 `NSBitmapImageRep*`.
     let rep_alloc = unsafe { msg_send!(rep_cls, sel_alloc => Option<NonNull<c_void>>) }
@@ -323,7 +331,9 @@ fn build_rgba_ns_image(
     // SAFETY: Returns pointer to `width * height * 4` bytes owned by `rep`.
     let dst: *mut u8 = unsafe { msg_send!(rep.as_non_null(), sel_bitmap_data => *mut u8) };
     if dst.is_null() {
-        return Err(BuddyError::InvalidParams("NSBitmapImageRep bitmapData null".into()));
+        return Err(BuddyError::InvalidParams(
+            "NSBitmapImageRep bitmapData null".into(),
+        ));
     }
     // SAFETY: `rgba.len() == width * height * 4` and `dst` is non-overlapping AppKit buffer.
     unsafe {
@@ -480,8 +490,9 @@ const NS_EVENT_TYPE_KEY_DOWN: usize = 10;
 const NS_EVENT_TYPE_APPLICATION_DEFINED: usize = 15;
 const NS_EVENT_MODIFIER_FLAG_COMMAND: usize = 1 << 20;
 const NS_EVENT_MODIFIER_MASK: usize = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
-const STUDIO_SYNC_INTERVAL: Duration = Duration::from_millis(1_500);
-const MAIN_UI_POLL_INTERVAL_SECS: f64 = 0.25;
+const STUDIO_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+const STUDIO_WATCH_IDLE: Duration = Duration::from_secs(3_600);
+static UI_HANDLER_PTR: AtomicUsize = AtomicUsize::new(0);
 
 struct SyncSharedState {
     revision: u64,
@@ -528,6 +539,7 @@ impl SyncCoordinator {
             guard.revision = guard.revision.saturating_add(1);
             guard.latest = Some(outcome);
         }
+        dispatch_ui_refresh();
     }
 
     fn take_update(&self, last_seen_rev: &mut u64) -> Option<StudioSyncOutcome> {
@@ -544,13 +556,44 @@ impl SyncCoordinator {
             return;
         };
         if !guard.force_poll && !self.shutdown.load(Ordering::Acquire) {
-            if let Ok((next_guard, _)) = self.wake.wait_timeout(guard, interval) {
+            if interval >= STUDIO_WATCH_IDLE {
+                if let Ok(next_guard) = self.wake.wait(guard) {
+                    guard = next_guard;
+                } else {
+                    return;
+                }
+            } else if let Ok((next_guard, _)) = self.wake.wait_timeout(guard, interval) {
                 guard = next_guard;
             } else {
                 return;
             }
         }
         guard.force_poll = false;
+    }
+}
+
+fn dispatch_ui_refresh() {
+    let handler = UI_HANDLER_PTR.load(Ordering::Acquire);
+    if handler == 0 {
+        return;
+    }
+    let Some(handler_ptr) = NonNull::new(handler as *mut c_void) else {
+        return;
+    };
+    let Ok(sel) = get_sel(c"performSelectorOnMainThread:withObject:waitUntilDone:") else {
+        return;
+    };
+    let Ok(sel_refresh) = get_sel(c"handlePollTimer:") else {
+        return;
+    };
+    unsafe {
+        msg_send!(
+            handler_ptr,
+            sel,
+            (sel_refresh, NonNull<c_void>),
+            (None, Option<NonNull<c_void>>),
+            (0_i8, i8) => ()
+        );
     }
 }
 
@@ -644,8 +687,9 @@ fn make_label(
     // SAFETY: Allocates autoreleased `NSTextField*`.
     let alloc = unsafe { msg_send!(cls, sel_alloc => Option<NonNull<c_void>>) }
         .ok_or_else(|| BuddyError::InvalidParams("NSTextField alloc nil".into()))?;
-    let label = unsafe { msg_send!(alloc, sel_init, (frame, NSRect) => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("NSTextField initWithFrame: nil".into()))?;
+    let label =
+        unsafe { msg_send!(alloc, sel_init, (frame, NSRect) => Option<NonNull<c_void>>) }
+            .ok_or_else(|| BuddyError::InvalidParams("NSTextField initWithFrame: nil".into()))?;
     let _ = unsafe { msg_send!(label, sel_autorelease => Option<NonNull<c_void>>) };
 
     let font_cls = get_class(c"NSFont")?;
@@ -654,8 +698,9 @@ fn make_label(
     } else {
         get_sel(c"systemFontOfSize:")?
     };
-    let font = unsafe { msg_send!(font_cls, sel_font, (font_size, f64) => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("NSFont systemFontOfSize: nil".into()))?;
+    let font =
+        unsafe { msg_send!(font_cls, sel_font, (font_size, f64) => Option<NonNull<c_void>>) }
+            .ok_or_else(|| BuddyError::InvalidParams("NSFont systemFontOfSize: nil".into()))?;
 
     let str_obj = ns_string(text)?;
     let color = ns_color_srgb(rgb.0, rgb.1, rgb.2, 1.0)?;
@@ -821,7 +866,13 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
     }
 
     // Apply live biome palette across root chrome containers & dock buttons.
-    set_layer_bg(state.root_view, pal.root_bg, 1.0, 10.0, Some((pal.border, 1.0)))?;
+    set_layer_bg(
+        state.root_view,
+        pal.root_bg,
+        1.0,
+        10.0,
+        Some((pal.border, 1.0)),
+    )?;
     set_layer_bg(state.left_rail, pal.rail_bg, 1.0, 0.0, None)?;
     set_layer_bg(state.top_header, pal.rail_bg, 1.0, 0.0, None)?;
     set_layer_bg(state.content_host, pal.root_bg, 1.0, 0.0, None)?;
@@ -894,7 +945,13 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
         (pal.button_bg, (pal.border, 1.0))
     };
     set_layer_bg(state.pin_button, pin_bg, 1.0, 6.0, Some(pin_border))?;
-    set_layer_bg(state.close_button, pal.button_bg, 1.0, 6.0, Some((pal.border, 1.0)))?;
+    set_layer_bg(
+        state.close_button,
+        pal.button_bg,
+        1.0,
+        6.0,
+        Some((pal.border, 1.0)),
+    )?;
     for dock_btn in state.dock_buttons {
         set_layer_bg(dock_btn, pal.button_bg, 1.0, 6.0, Some((pal.border, 1.0)))?;
     }
@@ -1328,7 +1385,9 @@ fn show_or_toggle_panel(state: &mut MainThreadUiState, force_open: bool) {
         state.vm.is_visible = false;
         // SAFETY: Hides floating Studio panel without releasing it.
         if let Ok(sel_out) = get_sel(c"orderOut:") {
-            unsafe { msg_send!(state.panel, sel_out, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+            unsafe {
+                msg_send!(state.panel, sel_out, (std::ptr::null::<c_void>(), *const c_void) => ())
+            };
         }
         return;
     }
@@ -1459,7 +1518,11 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
                     .equipped_gear
                     .get(&gear.slot)
                     .is_some_and(|cur| cur == &gear.id);
-                let target = if equipped { None } else { Some(gear.id.as_str()) };
+                let target = if equipped {
+                    None
+                } else {
+                    Some(gear.id.as_str())
+                };
                 let _ = state.vm.equip_gear(&state.transport, &gear.slot, target);
             }
         }
@@ -1520,9 +1583,7 @@ unsafe extern "C" fn imp_panel_perform_key_equivalent(
     if (mods & NS_EVENT_MODIFIER_MASK) != NS_EVENT_MODIFIER_FLAG_COMMAND {
         return forward_panel_perform_key_equivalent(this, cmd, event);
     }
-    let Some(chars_obj) =
-        (unsafe { msg_send!(ev, sel_chars => Option<NonNull<c_void>>) })
-    else {
+    let Some(chars_obj) = (unsafe { msg_send!(ev, sel_chars => Option<NonNull<c_void>>) }) else {
         return forward_panel_perform_key_equivalent(this, cmd, event);
     };
     let utf8_ptr: *const c_char = unsafe { msg_send!(chars_obj, sel_utf8 => *const c_char) };
@@ -1570,8 +1631,8 @@ unsafe extern "C" fn imp_handle_status_click(
     // Extract menu inputs and drop the `UI_STATE` borrow BEFORE calling
     // `popUpMenuPositioningItem:atLocation:inView:`, because AppKit runs a synchronous modal
     // menu tracking loop that invokes `imp_handle_action` before returning.
-    let rescue_menu_args: Option<(NonNull<c_void>, [&'static str; 4], NonNull<c_void>)> =
-        UI_STATE.with(|cell| {
+    let rescue_menu_args: Option<(NonNull<c_void>, [&'static str; 4], NonNull<c_void>)> = UI_STATE
+        .with(|cell| {
             let Ok(mut guard) = cell.try_borrow_mut() else {
                 return None;
             };
@@ -1734,9 +1795,8 @@ fn ensure_objc_classes() -> Result<RegisteredObjcClasses, BuddyError> {
         }
         let superclass = get_class(super_name)?;
         // SAFETY: Allocates unique runtime ObjC class pair.
-        let cls = unsafe { objc_allocateClassPair(superclass, name.as_ptr(), 0) }.ok_or_else(
-            || BuddyError::InvalidParams("objc_allocateClassPair failed".into()),
-        )?;
+        let cls = unsafe { objc_allocateClassPair(superclass, name.as_ptr(), 0) }
+            .ok_or_else(|| BuddyError::InvalidParams("objc_allocateClassPair failed".into()))?;
         for (sel_name, imp, types) in methods {
             let sel = get_sel(sel_name)?;
             let ok = unsafe { class_addMethod(cls, sel, *imp, types.as_ptr()) };
@@ -1752,8 +1812,16 @@ fn ensure_objc_classes() -> Result<RegisteredObjcClasses, BuddyError> {
         c"OwoBuddyStudioPanel",
         c"NSPanel",
         &[
-            (c"canBecomeKeyWindow", imp_always_yes as *const c_void, c"c@:"),
-            (c"canBecomeMainWindow", imp_always_yes as *const c_void, c"c@:"),
+            (
+                c"canBecomeKeyWindow",
+                imp_always_yes as *const c_void,
+                c"c@:",
+            ),
+            (
+                c"canBecomeMainWindow",
+                imp_always_yes as *const c_void,
+                c"c@:",
+            ),
             (
                 c"performKeyEquivalent:",
                 imp_panel_perform_key_equivalent as *const c_void,
@@ -1770,10 +1838,26 @@ fn ensure_objc_classes() -> Result<RegisteredObjcClasses, BuddyError> {
         c"OwoBuddyActionHandler",
         c"NSObject",
         &[
-            (c"handleAction:", imp_handle_action as *const c_void, c"v@:@"),
-            (c"handleStatusClick:", imp_handle_status_click as *const c_void, c"v@:@"),
-            (c"handlePollTimer:", imp_handle_poll_timer as *const c_void, c"v@:@"),
-            (c"windowWillClose:", imp_window_will_close as *const c_void, c"v@:@"),
+            (
+                c"handleAction:",
+                imp_handle_action as *const c_void,
+                c"v@:@",
+            ),
+            (
+                c"handleStatusClick:",
+                imp_handle_status_click as *const c_void,
+                c"v@:@",
+            ),
+            (
+                c"handlePollTimer:",
+                imp_handle_poll_timer as *const c_void,
+                c"v@:@",
+            ),
+            (
+                c"windowWillClose:",
+                imp_window_will_close as *const c_void,
+                c"v@:@",
+            ),
         ],
     )?;
     Ok(RegisteredObjcClasses {
@@ -1800,6 +1884,10 @@ fn ensure_embedded_service(
                 let _ = finished.join();
             }
         }
+    }
+
+    if !config.embed_service {
+        return transport.is_buddy_registered().unwrap_or(false);
     }
 
     if worker.is_none() {
@@ -1850,6 +1938,85 @@ impl Drop for SyncWorkerGuard {
     }
 }
 
+struct StudioWatch {
+    stream: std::os::unix::net::UnixStream,
+    max_frame_bytes: usize,
+}
+
+impl StudioWatch {
+    fn connect(socket_path: &std::path::Path) -> Result<Self, BuddyError> {
+        let mut client = CtlClient::connect_with_policy(
+            socket_path,
+            STUDIO_POLL_TIMEOUT,
+            &PeerAuthPolicy::default(),
+        )
+        .map_err(BuddyError::Ctl)?;
+        let pid = std::process::id().max(1);
+        client
+            .handshake(&HelloParams {
+                protocol: PROTOCOL_NAME.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: MIN_PROTOCOL_VERSION,
+                spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                role: PeerRole::Client,
+                client: ClientIdentity {
+                    service_id: None,
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    pid,
+                    instance_id: format!("owo-buddy-studio-watch-{pid}"),
+                },
+                capabilities: vec!["commands".into()],
+                features: vec![FEATURE_RPC_CANCEL.into()],
+                required_features: Vec::new(),
+            })
+            .map_err(BuddyError::Ctl)?;
+        let mut params = serde_json::Map::new();
+        client
+            .call("state.watch", params.clone())
+            .map_err(BuddyError::Ctl)?;
+        params.insert(
+            "topics".into(),
+            serde_json::Value::Array(vec![serde_json::Value::String("buddy.*".into())]),
+        );
+        let _ = client.call("events.subscribe", params);
+        let max_frame_bytes = client.max_frame_bytes();
+        let stream = client.into_inner();
+        Ok(Self {
+            stream,
+            max_frame_bytes,
+        })
+    }
+
+    fn wait_for_event_or_refresh(&mut self, coordinator: &SyncCoordinator) {
+        let fd = self.stream.as_raw_fd();
+        loop {
+            if coordinator.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(guard) = coordinator.shared.lock() {
+                if guard.force_poll {
+                    drop(guard);
+                    coordinator.wait_for_next_tick(Duration::from_millis(1));
+                    return;
+                }
+            }
+            match wait_ready(fd, PollInterest::Readable, STUDIO_WATCH_IDLE) {
+                Ok(ready) if ready.readable || ready.hangup => {
+                    let _ = owo_ctl::read_frame(&mut self.stream, self.max_frame_bytes);
+                    return;
+                }
+                Ok(_) => {
+                    if coordinator.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 fn spawn_studio_sync_worker(
     config: BuddyAppLaunchConfig,
     coordinator: Arc<SyncCoordinator>,
@@ -1860,6 +2027,7 @@ fn spawn_studio_sync_worker(
             OwodStudioClient::with_timeout(config.socket_path.clone(), STUDIO_POLL_TIMEOUT);
         let mut embedded_worker: Option<EmbeddedBuddyWorker> = None;
 
+        let mut watch = StudioWatch::connect(&config.socket_path).ok();
         while !worker_coord.shutdown.load(Ordering::Acquire) {
             let outcome = step_studio_sync(&poll_transport, || {
                 ensure_embedded_service(
@@ -1869,8 +2037,18 @@ fn spawn_studio_sync_worker(
                     &worker_coord.shutdown,
                 )
             });
+            let connected = matches!(outcome, StudioSyncOutcome::Connected(_));
             worker_coord.publish(outcome);
-            worker_coord.wait_for_next_tick(STUDIO_SYNC_INTERVAL);
+            if connected {
+                if let Some(watch_client) = watch.as_mut() {
+                    watch_client.wait_for_event_or_refresh(&worker_coord);
+                } else {
+                    watch = StudioWatch::connect(&config.socket_path).ok();
+                    worker_coord.wait_for_next_tick(STUDIO_WATCH_IDLE);
+                }
+            } else {
+                worker_coord.wait_for_next_tick(STUDIO_RECONNECT_BACKOFF);
+            }
         }
 
         if let Some((waker, handle)) = embedded_worker {
@@ -1890,7 +2068,11 @@ fn spawn_studio_sync_worker(
 ///
 /// Stays online across all biomes (including minimal clean themes) and routes 100% of Studio
 /// reads/mutations through `owod.sock`.
-pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
+pub fn run_buddy_app(mut config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
+    let instance_lock =
+        ServiceInstanceLock::try_acquire_for_socket(&config.socket_path, BUDDY_SERVICE_ID)?;
+    config.embed_service = instance_lock.is_some();
+    let _instance_lock = instance_lock;
     let coordinator = Arc::new(SyncCoordinator::new());
     let transport = OwodStudioClient::new(config.socket_path.clone());
 
@@ -1902,10 +2084,11 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     } = ensure_objc_classes()?;
 
     let app_cls = get_class(c"NSApplication")?;
-    let app = unsafe {
-        msg_send!(app_cls, get_sel(c"sharedApplication")? => Option<NonNull<c_void>>)
-    }
-    .ok_or_else(|| BuddyError::InvalidParams("NSApplication sharedApplication nil".into()))?;
+    let app =
+        unsafe { msg_send!(app_cls, get_sel(c"sharedApplication")? => Option<NonNull<c_void>>) }
+            .ok_or_else(|| {
+                BuddyError::InvalidParams("NSApplication sharedApplication nil".into())
+            })?;
 
     // Accessory policy (`1`) matches `LSUIElement = true` menu-bar apps (`OwO Speak`, `OwO Macros`).
     unsafe {
@@ -1922,10 +2105,12 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         );
     }
 
-    let handler_alloc = unsafe { msg_send!(handler_cls, get_sel(c"alloc")? => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("handler alloc nil".into()))?;
-    let handler_ptr = unsafe { msg_send!(handler_alloc, get_sel(c"init")? => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("handler init nil".into()))?;
+    let handler_alloc =
+        unsafe { msg_send!(handler_cls, get_sel(c"alloc")? => Option<NonNull<c_void>>) }
+            .ok_or_else(|| BuddyError::InvalidParams("handler alloc nil".into()))?;
+    let handler_ptr =
+        unsafe { msg_send!(handler_alloc, get_sel(c"init")? => Option<NonNull<c_void>>) }
+            .ok_or_else(|| BuddyError::InvalidParams("handler init nil".into()))?;
     let _owned_handler = OwnedObjc::from_owned(handler_ptr);
 
     // Install top menu-bar `NSStatusItem` with monochrome template pixel-head silhouette.
@@ -1957,8 +2142,9 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     // Build borderless dark-studio Variant C Pinnable `NSPanel` (`660x462`).
     let layout = BuddyStudioLayout::default();
     let content_rect = NSRect::new(0.0, 0.0, layout.width, layout.height);
-    let panel_alloc = unsafe { msg_send!(panel_cls, get_sel(c"alloc")? => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("panel alloc nil".into()))?;
+    let panel_alloc =
+        unsafe { msg_send!(panel_cls, get_sel(c"alloc")? => Option<NonNull<c_void>>) }
+            .ok_or_else(|| BuddyError::InvalidParams("panel alloc nil".into()))?;
     let panel_ptr = unsafe {
         msg_send!(
             panel_alloc,
@@ -2007,15 +2193,23 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     impl Drop for PanelDelegateCleanup {
         fn drop(&mut self) {
             if let Ok(sel_del) = get_sel(c"setDelegate:") {
-                unsafe { msg_send!(self.panel, sel_del, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+                unsafe {
+                    msg_send!(self.panel, sel_del, (std::ptr::null::<c_void>(), *const c_void) => ())
+                };
             }
             if let Ok(sel_out) = get_sel(c"orderOut:") {
-                unsafe { msg_send!(self.panel, sel_out, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+                unsafe {
+                    msg_send!(self.panel, sel_out, (std::ptr::null::<c_void>(), *const c_void) => ())
+                };
             }
             if let Ok(sel_btn) = get_sel(c"button") {
-                if let Some(btn) = unsafe { msg_send!(self.status_item, sel_btn => Option<NonNull<c_void>>) } {
+                if let Some(btn) =
+                    unsafe { msg_send!(self.status_item, sel_btn => Option<NonNull<c_void>>) }
+                {
                     if let Ok(sel_tgt) = get_sel(c"setTarget:") {
-                        unsafe { msg_send!(btn, sel_tgt, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+                        unsafe {
+                            msg_send!(btn, sel_tgt, (std::ptr::null::<c_void>(), *const c_void) => ())
+                        };
                     }
                 }
             }
@@ -2125,7 +2319,12 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     let close_rect = layout.close_button();
     let top_x = layout.top_header().x;
     let pin_button = make_button(
-        NSRect::new(pin_rect.x - top_x, pin_rect.y, pin_rect.width, pin_rect.height),
+        NSRect::new(
+            pin_rect.x - top_x,
+            pin_rect.y,
+            pin_rect.width,
+            pin_rect.height,
+        ),
         "Pin",
         TAG_PIN,
         handler_ptr,
@@ -2191,39 +2390,10 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         *cell.borrow_mut() = Some(state);
     });
 
-    // Attach 250ms repeating main-thread timer (lock-only, zero socket I/O) to apply background
-    // sync updates and keep menu-bar tooltips fresh while closed.
-    let timer_cls = get_class(c"NSTimer")?;
-    let sel_timer = get_sel(c"timerWithTimeInterval:target:selector:userInfo:repeats:")?;
-    let timer_ptr = unsafe {
-        msg_send!(
-            timer_cls,
-            sel_timer,
-            (MAIN_UI_POLL_INTERVAL_SECS, f64),
-            (handler_ptr, NonNull<c_void>),
-            (get_sel(c"handlePollTimer:")?, NonNull<c_void>),
-            (std::ptr::null::<c_void>(), *const c_void),
-            (1_i8, i8) => Option<NonNull<c_void>>
-        )
-    }
-    .ok_or_else(|| BuddyError::InvalidParams("NSTimer creation returned nil".into()))?;
-    let mode = unsafe { NSRunLoopCommonModes }.ok_or_else(|| {
-        BuddyError::InvalidParams("NSRunLoopCommonModes symbol was null".into())
-    })?;
-    let rl_cls = get_class(c"NSRunLoop")?;
-    let rl = unsafe { msg_send!(rl_cls, get_sel(c"mainRunLoop")? => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("NSRunLoop mainRunLoop returned nil".into()))?;
-    unsafe {
-        msg_send!(
-            rl,
-            get_sel(c"addTimer:forMode:")?,
-            (timer_ptr, NonNull<c_void>),
-            (mode, NonNull<c_void>) => ()
-        );
-    }
+    UI_HANDLER_PTR.store(handler_ptr.as_ptr() as usize, Ordering::Release);
 
-    // Spawn the background sync worker only after all fallible AppKit/timer setup succeeds,
-    // guarded by RAII shutdown + join.
+    // Spawn the background sync worker only after AppKit setup succeeds. UI refresh is
+    // dispatched from the worker when published state changes; idle Studio records 0 timer wakeups.
     let _sync_worker = spawn_studio_sync_worker(config, Arc::clone(&coordinator));
 
     // Enter AppKit run loop until Quit.
@@ -2231,9 +2401,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         msg_send!(app, get_sel(c"run")? => ());
     }
 
-    if let Ok(sel_inv) = get_sel(c"invalidate") {
-        unsafe { msg_send!(timer_ptr, sel_inv => ()) };
-    }
+    UI_HANDLER_PTR.store(0, Ordering::Release);
     UI_STATE.with(|cell| {
         *cell.borrow_mut() = None;
     });

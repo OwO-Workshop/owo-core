@@ -33,64 +33,65 @@ pub mod watcher;
 
 pub use audio::{AudioController, AudioStatus};
 pub use brain::{
-    BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyAskContext, BuddyAskResult, BuddyBrain,
-    BuddyReaction, MAX_VOICE_PROMPT_CHARS, ObservedReaction, WorkspaceAction,
     parse_and_validate_ask_json, pick_sanitized_quip, resolve_available_biomes,
-    validate_voice_prompt, validate_workspace_action,
+    validate_voice_prompt, validate_workspace_action, BrainEvent, BrainKind, BuddyAskContext,
+    BuddyAskResult, BuddyBrain, BuddyReaction, ObservedReaction, WorkspaceAction, BUDDY_SERVICE_ID,
+    MAX_VOICE_PROMPT_CHARS,
 };
 pub use care::{
-    happiness_for_hearts, hearts_from_happiness, CareAction, CareDelta, DECAY_INTERVAL_MS,
-    ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN, HEARTS_MAX, NAP_RECHARGE_INTERVAL_MS,
-    TamagotchiStats,
+    happiness_for_hearts, hearts_from_happiness, CareAction, CareDelta, TamagotchiStats,
+    DECAY_INTERVAL_MS, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN, HEARTS_MAX,
+    NAP_RECHARGE_INTERVAL_MS,
 };
 pub use db::{
-    BUDDY_DB_FILENAME, BUDDY_DB_SCHEMA_VERSION, BuddyDb, BuddyMigration, BuddyMigrationOutcome,
-    BuddyProfileRow, DB_VERSIONS_FILENAME, DbVersionRecord, LedgerEntry, NewLedgerEntry,
     buddy_db_migrations, pre_migration_backup_path, read_sqlite_header_user_version,
-    resolve_default_buddy_root,
+    recover_from_lkg, resolve_default_buddy_root, restore_pre_migration_backup, BuddyDb,
+    BuddyMigration, BuddyMigrationOutcome, BuddyProfileRow, DbVersionRecord, LedgerEntry,
+    NewLedgerEntry, BUDDY_DB_FILENAME, BUDDY_DB_SCHEMA_VERSION, DB_VERSIONS_FILENAME,
 };
 pub use error::BuddyError;
 pub use hash::{blake3_hash, blake3_hex, rgb8_to_rgb565};
 pub use hw_push::{
+    compute_hw_asset_blake3, HwDisplayPusher, HwIntent, HwPushStatus, HwReply,
     DEFAULT_HW_LEASE_TTL_MS, HW_LEASE_RENEW_AFTER_MS, HW_SERVICE_ID, HW_TIER_AMBIENT,
-    HW_TIER_INTERACTIVE, HwDisplayPusher, HwIntent, HwPushStatus, HwReply, compute_hw_asset_blake3,
+    HW_TIER_INTERACTIVE,
 };
 pub use llm_worker::{
-    AMBIENT_COOLDOWN_MS, AMBIENT_MAX_TOKENS, ASK_MAX_TOKENS, AmbientLlmRequest, AmbientLlmResult,
-    AskLlmRequest, AskLlmResponse, CandleQwenBackend, DEFAULT_AMBIENT_TIMEOUT_MS,
-    DEFAULT_ASK_TIMEOUT_MS, DEFAULT_MAX_MODEL_BYTES, DiscoveredModel, GGUF_MAGIC,
-    IDLE_UNLOAD_REASON, InferenceDevice, LAZY_UNLOADED_REASON, LOW_BATTERY_THRESHOLD_PCT,
-    LlmBackend, LlmStatusSnapshot, LlmWorker, MAX_AMBIENT_SUMMARY_CHARS, MAX_QUIP_CHARS,
-    MAX_REPLY_CHARS, MAX_TOKENIZER_BYTES, MEMORY_PRESSURE_UNLOAD_REASON, MODELS_SUBDIR,
-    MemoryPressureLevel, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, WORKER_QUEUE_CAPACITY,
     build_ambient_prompt, build_ask_prompt, detect_low_battery, discover_model_in_dir,
     evaluate_power_source_low_battery, parse_pmset_low_battery, redact_sensitive_text,
     sanitize_ambient_summary, sanitize_quip, sanitize_reply, sanitize_untrusted_text,
+    AmbientLlmRequest, AmbientLlmResult, AskLlmRequest, AskLlmResponse, CandleQwenBackend,
+    DiscoveredModel, InferenceDevice, LlmBackend, LlmStatusSnapshot, LlmWorker,
+    MemoryPressureLevel, AMBIENT_COOLDOWN_MS, AMBIENT_MAX_TOKENS, ASK_MAX_TOKENS,
+    DEFAULT_AMBIENT_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS, DEFAULT_MAX_MODEL_BYTES, GGUF_MAGIC,
+    IDLE_UNLOAD_REASON, LAZY_UNLOADED_REASON, LOW_BATTERY_THRESHOLD_PCT, MAX_AMBIENT_SUMMARY_CHARS,
+    MAX_QUIP_CHARS, MAX_REPLY_CHARS, MAX_TOKENIZER_BYTES, MEMORY_PRESSURE_UNLOAD_REASON,
+    MODELS_SUBDIR, UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, WORKER_QUEUE_CAPACITY,
 };
 pub use minigame::{
-    CRABBY_JUMP_ID, CrabbyJump, MiniGame, MiniGameFrame, MiniGameInput, MiniGameObstacle,
-    MiniGameStepOutcome, create_minigame,
+    create_minigame, CrabbyJump, MiniGame, MiniGameFrame, MiniGameInput, MiniGameObstacle,
+    MiniGameStepOutcome, CRABBY_JUMP_ID,
 };
-pub use props::{PropFsm, PropStateSnapshot, PropTransition, parse_prop_trigger_event};
+pub use props::{parse_prop_trigger_event, PropFsm, PropStateSnapshot, PropTransition};
 pub use service::{
-    AmbientBuddyState, BuddyActionOutcome, BuddyEffects, BuddyService, BuddyServiceConfig,
-    BuddyStatusResult, CONFIG_KEY_QUIP_MIN_DWELL_MS, DEFAULT_QUIP_MIN_DWELL_MS, DaemonExitReason,
-    EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED,
-    FALLBACK_BUDDY_ID, MAX_SHM_STREAMS, MiniGameStateProjection, PackIndexSummary,
-    STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX, build_ability_manifest,
-    run_owod_service_loop, run_owod_service_loop_with_stop, run_owod_service_loop_with_wake,
+    build_ability_manifest, run_owod_service_loop, run_owod_service_loop_with_stop,
+    run_owod_service_loop_with_wake, AmbientBuddyState, BuddyActionOutcome, BuddyEffects,
+    BuddyService, BuddyServiceConfig, BuddyStatusResult, DaemonExitReason, MiniGameStateProjection,
+    PackIndexSummary, CONFIG_KEY_QUIP_MIN_DWELL_MS, DEFAULT_QUIP_MIN_DWELL_MS,
+    EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED, FALLBACK_BUDDY_ID, MAX_SHM_STREAMS,
+    STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX,
 };
 pub use studio::{
-    BUDDY_APP_BUNDLE_NAME, BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout,
-    BuddyStudioPalette, BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel,
-    DEFAULT_STUDIO_BIOME, FleetHealthSummary, GearPackItem, OwodStudioClient,
-    STUDIO_POLL_TIMEOUT, StudioConnectionState, StudioControlTransport, StudioRect,
-    StudioSyncOutcome, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL, display_buddy_root,
-    filter_studio_biome_packs, render_pixel_head_template_rgba,
-    should_close_on_status_click, step_studio_sync, summarize_fleet_health,
+    display_buddy_root, filter_studio_biome_packs, render_pixel_head_template_rgba,
+    should_close_on_status_click, step_studio_sync, summarize_fleet_health, BuddyListItem,
+    BuddyStatusBarPresentation, BuddyStudioLayout, BuddyStudioPalette, BuddyStudioSnapshot,
+    BuddyStudioTab, BuddyStudioViewModel, FleetHealthSummary, GearPackItem, OwodStudioClient,
+    StudioConnectionState, StudioControlTransport, StudioRect, StudioSyncOutcome,
+    BUDDY_APP_BUNDLE_NAME, DEFAULT_STUDIO_BIOME, STUDIO_POLL_TIMEOUT, WINDOW_LEVEL_FLOATING,
+    WINDOW_LEVEL_NORMAL,
 };
 pub use watcher::{
-    AssetIndexEntry, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DEBOUNCE_TOTAL_MS, FsEventSource,
-    ManualFsEventSource, PackIndexSnapshot, PackValidationNotice, PackWatcher, TwoStageDebouncer,
     is_model_watch_path, is_pack_watch_path, validate_single_file_buddy_dir, verify_png_complete,
+    AssetIndexEntry, FsEventSource, ManualFsEventSource, PackIndexSnapshot, PackValidationNotice,
+    PackWatcher, TwoStageDebouncer, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DEBOUNCE_TOTAL_MS,
 };

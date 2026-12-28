@@ -6,11 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use owo_buddyd::{
-    BUDDY_SERVICE_ID, BrainKind, BuddyError, BuddyService, BuddyServiceConfig,
-    resolve_default_buddy_root, run_owod_service_loop_with_wake,
-    validate_single_file_buddy_dir,
+    resolve_default_buddy_root, run_owod_service_loop_with_wake, validate_single_file_buddy_dir,
+    BrainKind, BuddyError, BuddyService, BuddyServiceConfig, BUDDY_SERVICE_ID,
 };
-use owo_ctl::{ServiceInstanceLock, UptimeClock, WakePipe, resolve_socket_path, wake_raw_fd};
+use owo_ctl::{resolve_socket_path, wake_raw_fd, ServiceInstanceLock, UptimeClock, WakePipe};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static STOP_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -182,12 +181,15 @@ fn run() -> Result<(), BuddyError> {
     if cli.app_mode {
         #[cfg(target_os = "macos")]
         {
-            return owo_buddyd::macos_ui::run_buddy_app(owo_buddyd::macos_ui::BuddyAppLaunchConfig {
-                socket_path,
-                buddy_root: cfg.buddy_root,
-                initial_brain: cfg.initial_brain,
-                open_window_on_launch: cli.open_window,
-            });
+            return owo_buddyd::macos_ui::run_buddy_app(
+                owo_buddyd::macos_ui::BuddyAppLaunchConfig {
+                    socket_path,
+                    buddy_root: cfg.buddy_root,
+                    initial_brain: cfg.initial_brain,
+                    open_window_on_launch: cli.open_window,
+                    embed_service: true,
+                },
+            );
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -218,9 +220,9 @@ fn run() -> Result<(), BuddyError> {
         None => {
             let created = WakePipe::new()?;
             let _ = PROCESS_WAKE_PIPE.set(created);
-            PROCESS_WAKE_PIPE.get().ok_or_else(|| {
-                BuddyError::InvalidParams("process wake pipe unavailable".into())
-            })?
+            PROCESS_WAKE_PIPE
+                .get()
+                .ok_or_else(|| BuddyError::InvalidParams("process wake pipe unavailable".into()))?
         }
     };
     let _ = wake_pipe.drain();

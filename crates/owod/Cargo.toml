@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 libc.workspace = true
 owo-ctl.workspace = true
+owo-sqlite.workspace = true
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
 serde.workspace = true
 serde_json.workspace = true

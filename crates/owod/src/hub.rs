@@ -4593,7 +4593,7 @@ struct ReactorControl {
 /// reactor (`EVFILT_READ` + `EVFILT_USER` + on-demand `EVFILT_TIMER`) and a bounded 4-thread
 /// blocking worker pool (`owod-worker-0..3`) for `0.0%` idle CPU.
 pub struct HubServer {
-    hub: Arc<Mutex<MicrokernelHub>>,
+    hub: Option<Arc<Mutex<MicrokernelHub>>>,
     control: Arc<ReactorControl>,
     launchd_managed: bool,
     reactor_thread: Option<JoinHandle<()>>,
@@ -4602,9 +4602,11 @@ pub struct HubServer {
 impl HubServer {
     /// Returns a cloned handle to the underlying [`MicrokernelHub`] mutex (used by `owod`
     /// daemon housekeeping such as draining debug metrics into `owo-log.db`).
+    ///
+    /// Returns `None` after [`Self::stop`], which releases the hub and its SQLite writer flocks.
     #[must_use]
-    pub fn hub_handle(&self) -> Arc<Mutex<MicrokernelHub>> {
-        Arc::clone(&self.hub)
+    pub fn hub_handle(&self) -> Option<Arc<Mutex<MicrokernelHub>>> {
+        self.hub.as_ref().map(Arc::clone)
     }
 
     /// Returns the fixed size of the bounded blocking worker pool (`4`).
@@ -4720,7 +4722,7 @@ impl HubServer {
             .map_err(|err| CtlError::io("spawn owod-reactor thread", err))?;
 
         Ok(Self {
-            hub,
+            hub: Some(hub),
             control,
             launchd_managed,
             reactor_thread: Some(reactor_thread),
@@ -4751,7 +4753,8 @@ impl HubServer {
             HubHandoffMode::SelfBound
         };
         let params = {
-            let mut guard = self.hub.lock().map_err(|_| CtlError::LockPoisoned)?;
+            let hub = self.hub.as_ref().ok_or(CtlError::LockPoisoned)?;
+            let mut guard = hub.lock().map_err(|_| CtlError::LockPoisoned)?;
             guard.initiate_drain(
                 target_version,
                 reason,
@@ -4782,6 +4785,9 @@ impl HubServer {
     }
 
     /// Stops the reactor and joins the reactor and bounded 4-thread worker pool cleanly.
+    ///
+    /// A stopped server is no longer the `owo.db` / `owo-log.db` writer; dropping the hub
+    /// releases those flocks so an in-process restart can acquire them.
     pub fn stop(&mut self) {
         self.control.shutdown.store(true, Ordering::Release);
         if let Ok(mut cmds) = self.control.commands.lock() {
@@ -4791,6 +4797,7 @@ impl HubServer {
         if let Some(handle) = self.reactor_thread.take() {
             let _ = handle.join();
         }
+        self.hub = None;
     }
 }
 

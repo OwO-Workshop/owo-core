@@ -232,6 +232,7 @@ fn main() -> ExitCode {
 
         let ui_res = run_sim_window(Arc::clone(&bridge));
         shutdown.store(true, Ordering::Release);
+        bridge.request_shutdown();
         let _ = worker.join();
         return match ui_res {
             Ok(()) => ExitCode::SUCCESS,

@@ -3390,7 +3390,7 @@ fn buddyd_stays_online_in_minimal_biomes_and_clean_shutdown_sends_stop_without_c
     let hub = MicrokernelHub::open(hub_cfg)?
         .with_launcher(Arc::clone(&launcher) as Arc<dyn ComponentLauncher>);
     let mut hub_server = HubServer::bind(&sock_path, hub)?;
-    let hub_handle = hub_server.hub_handle();
+    let hub_handle = hub_server.hub_handle().ok_or("hub handle missing")?;
 
     let mut client = CtlClient::connect_with_policy(
         &sock_path,

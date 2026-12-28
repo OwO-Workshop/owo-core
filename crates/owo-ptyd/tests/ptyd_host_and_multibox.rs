@@ -1275,9 +1275,11 @@ fn pty_log_bounded_queue_never_blocks_when_owod_disconnected() -> TestResult {
         "ses-offline-q",
         b"printf '\\033]133;D;0\\007\\033]133;D;1\\007\\033]133;D;2\\007\\033]133;D;3\\007\\033]133;D;4\\007\\033]133;D;5\\007'; echo OSC_DONE\n",
     )?;
+    // The PTY echoes the input line, which already contains `OSC_DONE`. Wait for the
+    // command's own `echo OSC_DONE` output so OSC 133 events have been extracted.
     assert!(wait_until(Duration::from_secs(2), || {
         svc.read_scrollback("ses-offline-q", None)
-            .is_ok_and(|b| String::from_utf8_lossy(&b).contains("OSC_DONE"))
+            .is_ok_and(|b| String::from_utf8_lossy(&b).matches("OSC_DONE").count() >= 2)
     }));
     let drained = svc.drain_pty_logs(16);
     assert_eq!(

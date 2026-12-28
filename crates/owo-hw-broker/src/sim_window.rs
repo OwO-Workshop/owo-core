@@ -8,8 +8,9 @@
 //! with zero window popup or focus steal.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use owo_ctl::{DrawCmd, LayoutRect};
 use serde::{Deserialize, Serialize};
@@ -347,6 +348,9 @@ pub struct SimWindowBridge {
     pressed_mask: AtomicU8,
     available: AtomicBool,
     shutdown: AtomicBool,
+    frame_wake: Condvar,
+    frame_lock: Mutex<()>,
+    key_wake_fd: AtomicI32,
 }
 
 impl Default for SimWindowBridge {
@@ -369,6 +373,9 @@ impl SimWindowBridge {
             pressed_mask: AtomicU8::new(0),
             available: AtomicBool::new(true),
             shutdown: AtomicBool::new(false),
+            frame_wake: Condvar::new(),
+            frame_lock: Mutex::new(()),
+            key_wake_fd: AtomicI32::new(-1),
         }
     }
 
@@ -410,6 +417,20 @@ impl SimWindowBridge {
             guard.seq = next_seq;
             guard.rgba = rgba;
             self.frame_seq.store(next_seq, Ordering::Release);
+        }
+        self.frame_wake.notify_all();
+    }
+
+    /// Parks until `frame_seq` differs from `last_seq` or the bridge shuts down.
+    pub fn wait_for_frame_after(&self, last_seq: u64) {
+        let Ok(mut guard) = self.frame_lock.lock() else {
+            return;
+        };
+        while self.frame_seq() == last_seq && !self.is_shutdown() {
+            guard = match self.frame_wake.wait(guard) {
+                Ok(next) => next,
+                Err(_) => return,
+            };
         }
     }
 
@@ -465,6 +486,8 @@ impl SimWindowBridge {
             return false;
         }
         q.push_back(SimKeyAction { key, pressed });
+        self.frame_wake.notify_all();
+        self.wake_key_waiter();
         true
     }
 
@@ -478,8 +501,18 @@ impl SimWindowBridge {
                     key,
                     pressed: false,
                 });
+                self.wake_key_waiter();
             }
         }
+    }
+
+    /// Returns whether the simulator has queued pad edges waiting for the broker.
+    #[must_use]
+    pub fn has_pending_keys(&self) -> bool {
+        self.pending_keys
+            .lock()
+            .map(|q| !q.is_empty())
+            .unwrap_or(false)
     }
 
     /// Drains pending hardware key actions for emission over `owod` `events.emit("hw.input.key")`.
@@ -491,8 +524,19 @@ impl SimWindowBridge {
             .unwrap_or_default()
     }
 
+    /// Registers the `--sim-attach` wake-pipe write descriptor so key edges interrupt idle waits.
+    pub fn set_key_wake_fd(&self, fd: RawFd) {
+        self.key_wake_fd.store(fd, Ordering::Release);
+    }
+
+    fn wake_key_waiter(&self) {
+        owo_ctl::wake_raw_fd(self.key_wake_fd.load(Ordering::Acquire));
+    }
+
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.frame_wake.notify_all();
+        self.wake_key_waiter();
     }
 
     #[must_use]
@@ -523,6 +567,7 @@ mod macos_appkit {
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread;
 
     use super::{
         map_sim_key_char, SimChassisPalette, SimWindowBridge, SimWindowLayout, SIM_WINDOW_HEIGHT,
@@ -593,11 +638,6 @@ mod macos_appkit {
         ) -> i8;
         fn sel_registerName(name: *const c_char) -> Option<NonNull<c_void>>;
         fn objc_msgSend();
-    }
-
-    #[link(name = "Foundation", kind = "framework")]
-    unsafe extern "C" {
-        static NSRunLoopCommonModes: Option<NonNull<c_void>>;
     }
 
     #[link(name = "AppKit", kind = "framework")]
@@ -1804,46 +1844,39 @@ mod macos_appkit {
             bridge.frame_seq()
         };
 
-        // Schedule 60 Hz `NSTimer` in `NSRunLoopCommonModes` so redraws never freeze during
-        // mouse holds, drags, or window moves (`NSEventTrackingRunLoopMode`).
-        let ns_timer_cls = get_class(c"NSTimer")?;
-        let sel_timer = get_sel(c"timerWithTimeInterval:target:selector:userInfo:repeats:")?;
-        let sel_tick = get_sel(c"onRefreshTick:")?;
-        let ns_runloop_cls = get_class(c"NSRunLoop")?;
-        let sel_main_runloop = get_sel(c"mainRunLoop")?;
-        let sel_add_timer = get_sel(c"addTimer:forMode:")?;
-
-        // SAFETY: Creates repeating 60 Hz timer and adds it to `NSRunLoopCommonModes`.
-        let timer = unsafe {
-            msg_send!(
-                ns_timer_cls,
-                sel_timer,
-                (1.0 / 60.0, f64),
-                (target.as_non_null(), NonNull<c_void>),
-                (sel_tick, NonNull<c_void>),
-                (None, Option<NonNull<c_void>>),
-                (1i8, i8) => Option<NonNull<c_void>>
-            )
-        };
-        if let Some(t) = timer {
-            let mode = unsafe { NSRunLoopCommonModes }
-                .or_else(|| rust_to_nsstring("kCFRunLoopCommonModes").ok());
-            if let Some(common_mode) = mode {
-                // SAFETY: Registers timer on main runloop in CommonModes.
+        // Park until a new frame arrives, then dispatch `onRefreshTick:` onto the main thread.
+        let refresh_bridge = Arc::clone(&bridge);
+        let refresh_target = target.as_non_null().as_ptr() as usize;
+        let refresh_thread = thread::spawn(move || {
+            let mut last_seq = refresh_bridge.frame_seq();
+            while !refresh_bridge.is_shutdown() {
+                refresh_bridge.wait_for_frame_after(last_seq);
+                if refresh_bridge.is_shutdown() {
+                    break;
+                }
+                last_seq = refresh_bridge.frame_seq();
+                let Some(target_ptr) = NonNull::new(refresh_target as *mut c_void) else {
+                    break;
+                };
+                let Ok(sel) = get_sel(c"performSelectorOnMainThread:withObject:waitUntilDone:")
+                else {
+                    break;
+                };
+                let Ok(sel_tick) = get_sel(c"onRefreshTick:") else {
+                    break;
+                };
                 unsafe {
-                    if let Some(rl) =
-                        msg_send!(ns_runloop_cls, sel_main_runloop => Option<NonNull<c_void>>)
-                    {
-                        msg_send!(
-                            rl,
-                            sel_add_timer,
-                            (t, NonNull<c_void>),
-                            (common_mode, NonNull<c_void>) => ()
-                        );
-                    }
+                    msg_send!(
+                        target_ptr,
+                        sel,
+                        (sel_tick, NonNull<c_void>),
+                        (None, Option<NonNull<c_void>>),
+                        (0_i8, i8) => ()
+                    );
                 }
             }
-        }
+        });
+        let timer: Option<NonNull<c_void>> = None;
 
         let ui_slot = ACTIVE_UI.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = ui_slot.lock() {
@@ -1879,11 +1912,7 @@ mod macos_appkit {
                 sel_set_delegate,
                 (None, Option<NonNull<c_void>>) => ()
             );
-            if let Some(t) = timer {
-                if let Ok(sel_inv) = get_sel(c"invalidate") {
-                    msg_send!(t, sel_inv => ());
-                }
-            }
+            let _ = timer;
         }
 
         if let Ok(mut guard) = ui_slot.lock() {
@@ -1891,6 +1920,7 @@ mod macos_appkit {
         }
         drop(owned_keycaps);
         bridge.request_shutdown();
+        let _ = refresh_thread.join();
         Ok(())
     }
 }

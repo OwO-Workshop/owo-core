@@ -2,20 +2,18 @@
 //! pre-migration `VACUUM INTO .pre-v<N>.bak`, `db-versions.json`, and clean shutdown WAL checkpoint).
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use owo_sqlite::{DbLock, SqliteError};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::care::{
-    hearts_from_happiness, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN, TamagotchiStats,
+    hearts_from_happiness, TamagotchiStats, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN,
 };
 use crate::error::BuddyError;
 
@@ -30,13 +28,7 @@ pub const BUDDY_DB_SCHEMA_VERSION: u32 = 1;
 
 /// SQLite 3 file header magic bytes (`[0..16]`).
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
-const SQLITE_USER_VERSION_OFFSET: usize = 60;
 const SQLITE_HEADER_MIN_LEN: usize = 64;
-const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
-
-static UMASK_LOCK: Mutex<()> = Mutex::new(());
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Forward-only schema migration step for `buddy.db`.
 #[derive(Debug, Clone, Copy)]
@@ -167,79 +159,10 @@ pub fn pre_migration_backup_path(db_path: &Path, target_version: u32) -> PathBuf
     append_suffix(db_path, &format!(".pre-v{target_version}.bak"))
 }
 
-fn wal_path(db_path: &Path) -> PathBuf {
-    append_suffix(db_path, "-wal")
-}
-
-fn shm_path(db_path: &Path) -> PathBuf {
-    append_suffix(db_path, "-shm")
-}
-
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
-}
-
-fn unique_tmp_path(base: &Path, tag: &str) -> PathBuf {
-    let n = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    append_suffix(base, &format!(".{tag}.{}.{n}.tmp", std::process::id()))
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-struct UmaskGuard<'a> {
-    _lock: std::sync::MutexGuard<'a, ()>,
-    previous: libc::mode_t,
-}
-
-impl<'a> UmaskGuard<'a> {
-    fn restrict_077() -> Result<Self, BuddyError> {
-        let lock = UMASK_LOCK.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        // SAFETY: `libc::umask` is serialized under `UMASK_LOCK` and cannot fail.
-        let previous = unsafe { libc::umask(0o077) };
-        Ok(Self {
-            _lock: lock,
-            previous,
-        })
-    }
-}
-
-impl Drop for UmaskGuard<'_> {
-    fn drop(&mut self) {
-        // SAFETY: restores the prior process umask while `UMASK_LOCK` is held.
-        let _ = unsafe { libc::umask(self.previous) };
-    }
-}
-
-fn current_euid() -> u32 {
-    // SAFETY: `libc::geteuid` is an infallible POSIX getter.
-    unsafe { libc::geteuid() }
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
@@ -261,472 +184,68 @@ fn ensure_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, BuddyError> {
     }
 }
 
-fn ensure_hardened_parent_dir(db_path: &Path) -> Result<PathBuf, BuddyError> {
-    let parent = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            BuddyError::InvalidParams(format!(
-                "database path '{}' has no parent directory",
-                db_path.display()
-            ))
-        })?;
-
-    if ensure_not_symlink(parent)?.is_none() {
-        let _umask = UmaskGuard::restrict_077()?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|err| BuddyError::io(format!("mkdir 0700 '{}'", parent.display()), err))?;
-    }
-
-    let dir_fd = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(parent)
-    {
-        Ok(f) => f,
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(BuddyError::SymlinkRefused(parent.to_path_buf()));
-        }
-        Err(err) => {
-            return Err(BuddyError::io(
-                format!("open dir '{}'", parent.display()),
-                err,
-            ));
-        }
-    };
-    let meta = dir_fd
-        .metadata()
-        .map_err(|err| BuddyError::io(format!("fstat dir '{}'", parent.display()), err))?;
-    let expected_uid = current_euid();
-    if meta.uid() != expected_uid {
-        return Err(BuddyError::InsecurePermissions {
-            path: parent.to_path_buf(),
-            mode: meta.mode() & 0o777,
-            uid: meta.uid(),
-            expected_uid,
-            reason: "parent directory is not owned by current user".into(),
-        });
-    }
-    if (meta.mode() & 0o077) != 0 {
-        dir_fd
-            .set_permissions(fs::Permissions::from_mode(0o700))
-            .map_err(|err| BuddyError::io(format!("fchmod 0700 '{}'", parent.display()), err))?;
-    }
-    Ok(parent.to_path_buf())
-}
-
-fn harden_regular_file_0600(path: &Path) -> Result<(), BuddyError> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(BuddyError::SymlinkRefused(path.to_path_buf()));
-        }
-        Err(err) => return Err(BuddyError::io(format!("open '{}'", path.display()), err)),
-    };
-
-    let meta = file
-        .metadata()
-        .map_err(|err| BuddyError::io(format!("fstat '{}'", path.display()), err))?;
-    if !meta.is_file() {
-        return Err(BuddyError::InvalidParams(format!(
-            "'{}' is not a regular file",
-            path.display()
-        )));
-    }
-    let expected_uid = current_euid();
-    if meta.uid() != expected_uid {
-        return Err(BuddyError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode: meta.mode() & 0o777,
-            uid: meta.uid(),
-            expected_uid,
-            reason: "file is not owned by current user".into(),
-        });
-    }
-    if (meta.mode() & 0o777) != 0o600 {
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|err| BuddyError::io(format!("fchmod 0600 '{}'", path.display()), err))?;
-        let verified = file
-            .metadata()
-            .map_err(|err| BuddyError::io(format!("verify fstat '{}'", path.display()), err))?;
-        let mode = verified.mode() & 0o777;
-        if mode != 0o600 {
-            return Err(BuddyError::InsecurePermissions {
-                path: path.to_path_buf(),
-                mode,
-                uid: verified.uid(),
-                expected_uid,
-                reason: "file permissions must be 0600".into(),
-            });
-        }
-    }
-    Ok(())
-}
-
 fn harden_db_and_sidecars(db_path: &Path) -> Result<(), BuddyError> {
-    if db_path.as_os_str().is_empty() {
-        return Err(BuddyError::InvalidParams(
-            "database path must not be empty".into(),
-        ));
-    }
-    harden_regular_file_0600(db_path)?;
-    harden_regular_file_0600(&wal_path(db_path))?;
-    harden_regular_file_0600(&shm_path(db_path))?;
-    Ok(())
+    owo_sqlite::harden_db_and_sidecars(db_path).map_err(map_sqlite_error)
 }
 
 /// Reads `PRAGMA user_version` directly from SQLite file header bytes `[60..64]`.
 pub fn read_sqlite_header_user_version(db_path: &Path) -> Result<u32, BuddyError> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(db_path)
-    {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(BuddyError::InvalidSqliteHeader {
-                path: db_path.to_path_buf(),
-                reason: "file does not exist".into(),
-            });
-        }
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(BuddyError::SymlinkRefused(db_path.to_path_buf()));
-        }
-        Err(err) => {
-            return Err(BuddyError::io(
-                format!("open header '{}'", db_path.display()),
-                err,
-            ));
-        }
-    };
-
-    let meta = file
-        .metadata()
-        .map_err(|err| BuddyError::io(format!("fstat header '{}'", db_path.display()), err))?;
-    if !meta.is_file() {
-        return Err(BuddyError::InvalidSqliteHeader {
-            path: db_path.to_path_buf(),
-            reason: "not a regular file".into(),
-        });
-    }
-
-    let mut header = [0u8; SQLITE_HEADER_MIN_LEN];
-    file.read_exact(&mut header)
-        .map_err(|err| BuddyError::InvalidSqliteHeader {
-            path: db_path.to_path_buf(),
-            reason: format!("failed to read 64-byte SQLite header: {err}"),
-        })?;
-    if &header[..SQLITE_MAGIC.len()] != SQLITE_MAGIC {
-        return Err(BuddyError::InvalidSqliteHeader {
-            path: db_path.to_path_buf(),
-            reason: "SQLite format 3 magic mismatch".into(),
-        });
-    }
-
-    Ok(u32::from_be_bytes([
-        header[SQLITE_USER_VERSION_OFFSET],
-        header[SQLITE_USER_VERSION_OFFSET + 1],
-        header[SQLITE_USER_VERSION_OFFSET + 2],
-        header[SQLITE_USER_VERSION_OFFSET + 3],
-    ]))
-}
-
-fn read_pragma_user_version(conn: &Connection) -> Result<u32, BuddyError> {
-    let raw: i64 = conn
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|err| BuddyError::sqlite("query user_version", err))?;
-    u32::try_from(raw).map_err(|_| BuddyError::InvalidSqliteHeader {
-        path: PathBuf::from("<connection>"),
-        reason: format!("invalid user_version {raw}"),
-    })
-}
-
-fn verify_quick_check(conn: &Connection, db_path: &Path) -> Result<(), BuddyError> {
-    let mut stmt = conn
-        .prepare("PRAGMA quick_check;")
-        .map_err(|err| BuddyError::sqlite("prepare quick_check", err))?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|err| BuddyError::sqlite("query quick_check", err))?;
-
-    let mut saw_ok = false;
-    let mut issues = Vec::new();
-    for row in rows {
-        let line = row.map_err(|err| BuddyError::sqlite("read quick_check row", err))?;
-        if line == "ok" {
-            saw_ok = true;
-        } else {
-            issues.push(line);
-        }
-    }
-    if !issues.is_empty() {
-        return Err(BuddyError::IntegrityCheckFailed {
-            path: db_path.to_path_buf(),
-            details: issues.join("; "),
-        });
-    }
-    if !saw_ok {
-        return Err(BuddyError::IntegrityCheckFailed {
-            path: db_path.to_path_buf(),
-            details: "PRAGMA quick_check returned zero rows".into(),
-        });
-    }
-    Ok(())
+    owo_sqlite::read_sqlite_header_user_version(db_path).map_err(map_sqlite_error)
 }
 
 fn wal_checkpoint_truncate(conn: &Connection) -> Result<bool, BuddyError> {
-    let (busy, _log, _checkpointed): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .map_err(|err| BuddyError::sqlite("wal_checkpoint(TRUNCATE)", err))?;
-    Ok(busy == 0)
-}
-
-fn fsync_file(path: &Path) -> Result<(), BuddyError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|err| BuddyError::io(format!("open for fsync '{}'", path.display()), err))?;
-    file.sync_all()
-        .map_err(|err| BuddyError::io(format!("fsync '{}'", path.display()), err))
-}
-
-fn fsync_dir(dir: &Path) -> Result<(), BuddyError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(dir)
-        .map_err(|err| {
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                BuddyError::SymlinkRefused(dir.to_path_buf())
-            } else {
-                BuddyError::io(format!("open dir for fsync '{}'", dir.display()), err)
-            }
-        })?;
-    file.sync_all()
-        .map_err(|err| BuddyError::io(format!("fsync dir '{}'", dir.display()), err))
-}
-
-fn stage_0600_file<F>(dest_path: &Path, tag: &str, writer: F) -> Result<TempFileGuard, BuddyError>
-where
-    F: FnOnce(&mut File) -> Result<(), BuddyError>,
-{
-    let tmp = TempFileGuard::new(unique_tmp_path(dest_path, tag));
-    {
-        let _umask = UmaskGuard::restrict_077()?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(tmp.path())
-            .map_err(|err| BuddyError::io(format!("create '{}'", tmp.path().display()), err))?;
-        writer(&mut file)?;
-        file.sync_all()
-            .map_err(|err| BuddyError::io(format!("fsync '{}'", tmp.path().display()), err))?;
-    }
-    Ok(tmp)
-}
-
-fn open_readonly_connection(db_path: &Path) -> Result<Connection, BuddyError> {
-    harden_db_and_sidecars(db_path)?;
-    let _umask = UmaskGuard::restrict_077()?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(db_path, flags)
-        .map_err(|err| BuddyError::sqlite(format!("open read-only '{}'", db_path.display()), err))?;
-    conn.busy_timeout(Duration::from_millis(u64::from(DEFAULT_BUSY_TIMEOUT_MS)))
-        .map_err(|err| BuddyError::sqlite("set read-only busy_timeout", err))?;
-    conn.pragma_update(None, "query_only", "ON")
-        .map_err(|err| BuddyError::sqlite("set query_only=ON", err))?;
-    Ok(conn)
-}
-
-fn atomic_vacuum_into(
-    conn: &Connection,
-    dest_path: &Path,
-    expected_version: u32,
-) -> Result<(), BuddyError> {
-    let parent = ensure_hardened_parent_dir(dest_path)?;
-    let _ = ensure_not_symlink(dest_path)?;
-
-    let mut tmp = TempFileGuard::new(unique_tmp_path(dest_path, "vacuum"));
-    let tmp_str = tmp.path().to_str().ok_or_else(|| {
-        BuddyError::InvalidParams(format!(
-            "snapshot path '{}' is not valid UTF-8",
-            tmp.path().display()
-        ))
-    })?;
-
-    {
-        let _umask = UmaskGuard::restrict_077()?;
-        conn.execute("VACUUM INTO ?1", [tmp_str]).map_err(|err| {
-            BuddyError::sqlite(format!("VACUUM INTO '{}'", tmp.path().display()), err)
-        })?;
-    }
-
-    harden_regular_file_0600(tmp.path())?;
-
-    let snap_ver = read_sqlite_header_user_version(tmp.path())?;
-    if snap_ver != expected_version {
-        return Err(BuddyError::InvalidSqliteHeader {
-            path: tmp.path().to_path_buf(),
-            reason: format!(
-                "snapshot user_version {snap_ver} did not match expected {expected_version}"
-            ),
-        });
-    }
-    {
-        let check_conn = open_readonly_connection(tmp.path())?;
-        verify_quick_check(&check_conn, tmp.path())?;
-    }
-
-    fsync_file(tmp.path())?;
-    fs::rename(tmp.path(), dest_path).map_err(|err| {
-        BuddyError::io(
-            format!(
-                "rename '{}' -> '{}'",
-                tmp.path().display(),
-                dest_path.display()
-            ),
-            err,
-        )
-    })?;
-    tmp.disarm();
-    fsync_dir(&parent)?;
-    Ok(())
-}
-
-fn update_db_versions_json(
-    db_path: &Path,
-    user_version: u32,
-    pre_migration_backup: Option<&Path>,
-) -> Result<(), BuddyError> {
-    let parent = ensure_hardened_parent_dir(db_path)?;
-    let db_name = db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            BuddyError::InvalidParams(format!(
-                "database path '{}' has no valid UTF-8 filename",
-                db_path.display()
-            ))
-        })?
-        .to_owned();
-
-    let versions_path = parent.join(DB_VERSIONS_FILENAME);
-    let mut records: BTreeMap<String, DbVersionRecord> =
-        if ensure_not_symlink(&versions_path)?.is_some() {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&versions_path)
-                .map_err(|err| {
-                    if err.raw_os_error() == Some(libc::ELOOP) {
-                        BuddyError::SymlinkRefused(versions_path.clone())
-                    } else {
-                        BuddyError::io(format!("open '{}'", versions_path.display()), err)
-                    }
-                })?;
-            let mut content = String::new();
-            file.read_to_string(&mut content)
-                .map_err(|err| BuddyError::io(format!("read '{}'", versions_path.display()), err))?;
-            serde_json::from_str(&content)
-                .map_err(|err| BuddyError::json(format!("parse '{}'", versions_path.display()), err))?
-        } else {
-            BTreeMap::new()
-        };
-
-    let backup_name = pre_migration_backup
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map(ToOwned::to_owned);
-    let preserved_extra = records
-        .get(&db_name)
-        .map(|existing| existing.extra.clone())
-        .unwrap_or_default();
-
-    records.insert(
-        db_name,
-        DbVersionRecord {
-            user_version,
-            pre_migration_backup: backup_name,
-            updated_ts_ms: now_unix_ms(),
-            extra: preserved_extra,
-        },
-    );
-
-    let encoded = serde_json::to_vec_pretty(&records)
-        .map_err(|err| BuddyError::json("serialize db-versions.json", err))?;
-    let mut tmp = stage_0600_file(&versions_path, "versions", |f| {
-        f.write_all(&encoded)
-            .map_err(|err| BuddyError::io("write db-versions.json", err))
-    })?;
-    fs::rename(tmp.path(), &versions_path).map_err(|err| {
-        BuddyError::io(
-            format!(
-                "rename '{}' -> '{}'",
-                tmp.path().display(),
-                versions_path.display()
-            ),
-            err,
-        )
-    })?;
-    tmp.disarm();
-    fsync_dir(&parent)?;
-    Ok(())
+    owo_sqlite::wal_checkpoint_truncate(conn).map_err(map_sqlite_error)
 }
 
 fn open_hardened_connection(db_path: &Path) -> Result<Connection, BuddyError> {
-    ensure_hardened_parent_dir(db_path)?;
-    harden_db_and_sidecars(db_path)?;
+    owo_sqlite::open_hardened_connection(db_path, owo_sqlite::DbOpenOptions::primary_unlocked())
+        .map_err(map_sqlite_error)
+}
 
-    let conn = {
-        let _umask = UmaskGuard::restrict_077()?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(db_path, flags)
-            .map_err(|err| BuddyError::sqlite(format!("open '{}'", db_path.display()), err))?;
-
-        conn.busy_timeout(Duration::from_millis(u64::from(DEFAULT_BUSY_TIMEOUT_MS)))
-            .map_err(|err| BuddyError::sqlite("set busy_timeout", err))?;
-
-        let journal_mode: String = conn
-            .pragma_query_value(None, "journal_mode", |r| r.get(0))
-            .map_err(|err| BuddyError::sqlite("query journal_mode", err))?;
-        if !journal_mode.eq_ignore_ascii_case("wal") {
-            let updated: String = conn
-                .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
-                .map_err(|err| BuddyError::sqlite("set journal_mode=WAL", err))?;
-            if !updated.eq_ignore_ascii_case("wal") {
-                return Err(BuddyError::IntegrityCheckFailed {
-                    path: db_path.to_path_buf(),
-                    details: format!("failed to enter WAL mode (got '{updated}')"),
-                });
-            }
+fn map_sqlite_error(err: SqliteError) -> BuddyError {
+    match err {
+        SqliteError::InvalidPath(msg) => BuddyError::InvalidParams(msg),
+        SqliteError::SymlinkRefused(path) => BuddyError::SymlinkRefused(path),
+        SqliteError::InsecurePermissions {
+            path,
+            mode,
+            uid,
+            expected_uid,
+            reason,
+        } => BuddyError::InsecurePermissions {
+            path,
+            mode,
+            uid,
+            expected_uid,
+            reason,
+        },
+        SqliteError::InvalidSqliteHeader { path, reason } => {
+            BuddyError::InvalidSqliteHeader { path, reason }
         }
-
-        conn.pragma_update(None, "fullfsync", "ON")
-            .map_err(|err| BuddyError::sqlite("set fullfsync=ON", err))?;
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(|err| BuddyError::sqlite("set synchronous=FULL", err))?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(|err| BuddyError::sqlite("set foreign_keys=ON", err))?;
-        conn
-    };
-
-    harden_db_and_sidecars(db_path)?;
-    Ok(conn)
+        SqliteError::SchemaDowngrade {
+            db_path,
+            current_version,
+            supported_version,
+        } => BuddyError::SchemaDowngrade {
+            db_path,
+            current_version,
+            supported_version,
+        },
+        SqliteError::IntegrityCheckFailed { path, details } => {
+            BuddyError::IntegrityCheckFailed { path, details }
+        }
+        SqliteError::BackupMissing(path) => BuddyError::NotFound(format!(
+            "required SQLite backup missing at '{}'",
+            path.display()
+        )),
+        SqliteError::WriterLocked { path } => {
+            BuddyError::Conflict(format!("database writer lock held at '{}'", path.display()))
+        }
+        SqliteError::Io { context, source } => BuddyError::Io { context, source },
+        SqliteError::Sqlite { context, source } => BuddyError::Sqlite { context, source },
+        SqliteError::Json { context, source } => BuddyError::Json { context, source },
+        SqliteError::LockPoisoned => BuddyError::LockPoisoned,
+    }
 }
 
 fn apply_migrations(
@@ -734,118 +253,34 @@ fn apply_migrations(
     db_path: &Path,
     migrations: &[BuddyMigration],
 ) -> Result<BuddyMigrationOutcome, BuddyError> {
-    if migrations.is_empty() {
-        return Err(BuddyError::InvalidParams(
-            "migration list must not be empty".into(),
-        ));
-    }
-    let mut prev_v = 0u32;
-    for m in migrations {
-        if m.version == 0 || m.version <= prev_v {
-            return Err(BuddyError::InvalidParams(format!(
-                "migration '{}' version {} must be strictly ascending and > 0",
-                m.name, m.version
-            )));
-        }
-        prev_v = m.version;
-    }
-    let target_version = prev_v;
-    let current_version = read_pragma_user_version(conn)?;
-
-    if current_version > target_version {
-        return Err(BuddyError::SchemaDowngrade {
-            db_path: db_path.to_path_buf(),
-            current_version,
-            supported_version: target_version,
-        });
-    }
-
-    if current_version == target_version {
-        return Ok(BuddyMigrationOutcome {
-            previous_version: current_version,
-            current_version,
-            applied_versions: Vec::new(),
-            pre_migration_backup: None,
-        });
-    }
-
-    let pre_migration_backup = if current_version > 0 {
-        verify_quick_check(conn, db_path)?;
-        let bak_path = pre_migration_backup_path(db_path, target_version);
-        let existing_valid = match ensure_not_symlink(&bak_path)? {
-            Some(meta) if meta.is_file() => {
-                harden_regular_file_0600(&bak_path).is_ok()
-                    && read_sqlite_header_user_version(&bak_path)
-                        .is_ok_and(|v| v == current_version)
-                    && open_readonly_connection(&bak_path)
-                        .and_then(|c| verify_quick_check(&c, &bak_path))
-                        .is_ok()
-            }
-            Some(_) => {
-                return Err(BuddyError::InvalidParams(format!(
-                    "pre-migration backup path '{}' is not a regular file",
-                    bak_path.display()
-                )));
-            }
-            None => false,
-        };
-        if !existing_valid {
-            atomic_vacuum_into(conn, &bak_path, current_version)?;
-        }
-        Some(bak_path)
-    } else {
-        None
-    };
-
-    let mut applied_versions = Vec::new();
-    for migration in migrations.iter().filter(|m| m.version > current_version) {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| {
-                BuddyError::sqlite(format!("begin migration v{}", migration.version), err)
-            })?;
-        tx.execute_batch(migration.sql).map_err(|err| {
-            BuddyError::sqlite(
-                format!("execute migration v{} ({})", migration.version, migration.name),
-                err,
-            )
-        })?;
-        tx.pragma_update(None, "user_version", migration.version)
-            .map_err(|err| {
-                BuddyError::sqlite(format!("set user_version={}", migration.version), err)
-            })?;
-        tx.commit().map_err(|err| {
-            BuddyError::sqlite(format!("commit migration v{}", migration.version), err)
-        })?;
-        applied_versions.push(migration.version);
-    }
-
-    if !wal_checkpoint_truncate(conn)? {
-        return Err(BuddyError::IntegrityCheckFailed {
-            path: db_path.to_path_buf(),
-            details: "post-migration wal_checkpoint(TRUNCATE) was busy".into(),
-        });
-    }
-    harden_db_and_sidecars(db_path)?;
-
-    let header_ver = read_sqlite_header_user_version(db_path)?;
-    if header_ver != target_version {
-        return Err(BuddyError::InvalidSqliteHeader {
-            path: db_path.to_path_buf(),
-            reason: format!(
-                "post-migration header user_version {header_ver} != expected {target_version}"
-            ),
-        });
-    }
-
-    update_db_versions_json(db_path, target_version, pre_migration_backup.as_deref())?;
-
+    let mapped: Vec<owo_sqlite::Migration> = migrations
+        .iter()
+        .map(|m| owo_sqlite::Migration {
+            version: m.version,
+            name: m.name,
+            sql: m.sql,
+        })
+        .collect();
+    let outcome = owo_sqlite::apply_migrations(conn, db_path, &mapped).map_err(map_sqlite_error)?;
     Ok(BuddyMigrationOutcome {
-        previous_version: current_version,
-        current_version: target_version,
-        applied_versions,
-        pre_migration_backup,
+        previous_version: outcome.previous_version,
+        current_version: outcome.current_version,
+        applied_versions: outcome.applied_versions,
+        pre_migration_backup: outcome.pre_migration_backup,
     })
+}
+
+/// Quarantines a corrupt `buddy.db` and restores the verified `.lkg` snapshot.
+pub fn recover_from_lkg(db_path: &Path) -> Result<owo_sqlite::RecoveryReport, BuddyError> {
+    owo_sqlite::recover_from_lkg(db_path).map_err(map_sqlite_error)
+}
+
+/// Restores `.pre-v<target>.bak` and refreshes `.lkg` to the restored version.
+pub fn restore_pre_migration_backup(
+    db_path: &Path,
+    target_version: u32,
+) -> Result<owo_sqlite::RecoveryReport, BuddyError> {
+    owo_sqlite::restore_pre_migration_backup(db_path, target_version).map_err(map_sqlite_error)
 }
 
 /// Hardened single-writer handle for `~/.owo/buddy/buddy.db`.
@@ -853,6 +288,7 @@ pub struct BuddyDb {
     path: PathBuf,
     conn: Connection,
     migration_outcome: BuddyMigrationOutcome,
+    _writer_lock: Option<DbLock>,
 }
 
 impl BuddyDb {
@@ -883,12 +319,33 @@ impl BuddyDb {
                 }
             }
         }
+        let writer_lock = DbLock::acquire(db_path).map_err(map_sqlite_error)?;
         let mut conn = open_hardened_connection(db_path)?;
         let migration_outcome = apply_migrations(&mut conn, db_path, migrations)?;
         Ok(Self {
             path: db_path.to_path_buf(),
             conn,
             migration_outcome,
+            _writer_lock: Some(writer_lock),
+        })
+    }
+
+    /// Opens an existing `buddy.db` read-only without taking the exclusive writer flock.
+    pub fn open_readonly(db_path: &Path) -> Result<Self, BuddyError> {
+        let conn =
+            owo_sqlite::open_readonly_connection(db_path, owo_sqlite::DEFAULT_BUSY_TIMEOUT_MS)
+                .map_err(map_sqlite_error)?;
+        let current_version = read_sqlite_header_user_version(db_path)?;
+        Ok(Self {
+            path: db_path.to_path_buf(),
+            conn,
+            migration_outcome: BuddyMigrationOutcome {
+                previous_version: current_version,
+                current_version,
+                applied_versions: Vec::new(),
+                pre_migration_backup: None,
+            },
+            _writer_lock: None,
         })
     }
 
@@ -1054,9 +511,7 @@ impl BuddyDb {
     pub fn append_ledger(&self, entry: &NewLedgerEntry<'_>) -> Result<i64, BuddyError> {
         let meta_json = serde_json::to_string(&entry.metadata)
             .map_err(|err| BuddyError::json("serialize ledger metadata", err))?;
-        let score_sql = entry
-            .score
-            .map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let score_sql = entry.score.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
         self.conn
             .execute(
                 "INSERT INTO ledger (buddy_id, kind, delta_happiness, delta_energy, delta_xp, score, metadata_json, ts_ms)

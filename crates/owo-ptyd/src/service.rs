@@ -5234,6 +5234,9 @@ impl PtydDaemon {
                 }
             }
         }
+        // A stopped daemon is no longer the `ptyd.db` writer; release the flock so a
+        // subsequent in-process restart can acquire it.
+        self.service = None;
     }
 }
 
@@ -6394,8 +6397,12 @@ mod set_cwd_tests {
         let cd_a = format!("cd '{}'; echo CD_A_OK\n", dir_repo_a.display());
         let _ = svc.send_input("shell-453", cd_a.as_bytes())?;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !String::from_utf8_lossy(&svc.read_scrollback("shell-453", None)?)
-            .contains("CD_A_OK")
+        // The PTY echoes the input line, which already contains `CD_A_OK`. Wait for the
+        // command's own `echo CD_A_OK` output so `cd` has finished before probing cwd.
+        while String::from_utf8_lossy(&svc.read_scrollback("shell-453", None)?)
+            .matches("CD_A_OK")
+            .count()
+            < 2
         {
             assert!(Instant::now() < deadline, "shell did not complete cd repo-a");
             thread::sleep(Duration::from_millis(15));
@@ -6439,8 +6446,12 @@ mod set_cwd_tests {
             let cd_b = format!("cd '{}'; echo CD_B_OK\n", dir_repo_b.display());
             let _ = svc.send_input("shell-453", cd_b.as_bytes())?;
             let deadline_b = Instant::now() + Duration::from_secs(5);
-            while !String::from_utf8_lossy(&svc.read_scrollback("shell-453", None)?)
-                .contains("CD_B_OK")
+            // The PTY echoes the input line, which already contains `CD_B_OK`. Wait for the
+            // command's own `echo CD_B_OK` output so `cd` has finished before probing cwd.
+            while String::from_utf8_lossy(&svc.read_scrollback("shell-453", None)?)
+                .matches("CD_B_OK")
+                .count()
+                < 2
             {
                 assert!(Instant::now() < deadline_b, "shell did not complete cd repo-b");
                 thread::sleep(Duration::from_millis(15));

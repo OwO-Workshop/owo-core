@@ -353,7 +353,9 @@ fn run_serve(
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     install_signal_handlers(wake_write.as_raw_fd());
 
-    let hub_handle = server.hub_handle();
+    let hub_handle = server
+        .hub_handle()
+        .ok_or_else(|| "owod hub handle missing after bind".to_owned())?;
     while !STOP_REQUESTED.load(Ordering::Acquire) {
         if let Some(ref rx) = metrics_rx {
             let mut batch = Vec::new();

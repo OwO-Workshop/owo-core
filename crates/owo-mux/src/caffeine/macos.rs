@@ -1,6 +1,58 @@
 //! IOKit owns the assertion on behalf of this PID, including cleanup on process death.
 use std::ffi::{c_char, c_void, CStr};
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::ptr;
+use std::sync::Mutex;
+
+static KEEP_AWAKE_LEASE: Mutex<Option<File>> = Mutex::new(None);
+
+fn keep_awake_lock_path() -> PathBuf {
+    let home = std::env::var_os("OWO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".owo")))
+        .unwrap_or_else(|| PathBuf::from(".owo"));
+    home.join("host").join("keep-awake.lock")
+}
+
+fn acquire_keep_awake_lease() -> Result<(), String> {
+    let mut slot = KEEP_AWAKE_LEASE
+        .lock()
+        .map_err(|_| "keep-awake lease lock poisoned".to_string())?;
+    if slot.is_some() {
+        return Ok(());
+    }
+    let path = keep_awake_lock_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("keep-awake lease dir: {err}"))?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|err| format!("keep-awake lease open: {err}"))?;
+    // SAFETY: exclusive non-blocking flock on the host keep-awake lease file.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err("keep-awake lease held by another owner".into());
+    }
+    *slot = Some(file);
+    Ok(())
+}
+
+fn release_keep_awake_lease() {
+    if let Ok(mut slot) = KEEP_AWAKE_LEASE.lock() {
+        if let Some(file) = slot.take() {
+            // SAFETY: unlock the advisory flock held by this process.
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
 
 type CFRef = *const c_void;
 const UTF8: u32 = 0x0800_0100;
@@ -82,7 +134,14 @@ impl super::Power for MacPower {
         }
     }
     fn acquire(&self) -> Result<u32, String> {
-        acquire_named(c"PreventUserIdleSystemSleep", c"OwO Mux Caffeine")
+        acquire_keep_awake_lease()?;
+        match acquire_named(c"PreventUserIdleSystemSleep", c"OwO Mux Caffeine") {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                release_keep_awake_lease();
+                Err(err)
+            }
+        }
     }
     fn acquire_display(&self) -> Result<u32, String> {
         acquire_named(DISPLAY_SLEEP_ASSERTION_TYPE, DISPLAY_SLEEP_ASSERTION_NAME)
@@ -90,6 +149,7 @@ impl super::Power for MacPower {
     fn release(&self, id: u32) -> Result<(), String> {
         // SAFETY: id is a live assertion held by Caffeine.
         let status = unsafe { IOPMAssertionRelease(id) };
+        release_keep_awake_lease();
         if status == 0 {
             Ok(())
         } else {

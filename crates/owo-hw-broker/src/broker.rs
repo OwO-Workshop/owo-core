@@ -12,17 +12,18 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    drain_wake_fd, parse_hub_draining_reconnect_ms, wait_ready, write_frame, AbilityManifest,
-    BackoffConfig, CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient,
-    CtlError, DrawCmd, Envelope, ErrorCode, EventEmitParams, EventReactor, EventSpec,
+    drain_wake_fd, parse_hub_draining_reconnect_ms, write_frame, AbilityManifest, BackoffConfig,
+    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError,
+    DrawCmd, Envelope, ErrorCode, EventEmitParams, EventReactor, EventSpec, FdPoller,
     FdPollerWaker, HelloParams, InjectBatchParams, InjectEvent, PeerAuthPolicy, PeerRole,
     PollEvent, PollInterest, ProductDaemonRunner, RegisterParams, RiskTier, RunnerExit,
     ServiceCallParams, SessionExit, StatePublishParams, SummaryState, SurfaceSpec, UptimeClock,
-    FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR,
+    WakePipe, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1064,8 +1065,12 @@ impl HwBroker {
             });
         };
 
-        if self.sim_bridge.is_some() {
-            clamp_min(16);
+        if self
+            .sim_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_pending_keys())
+        {
+            clamp_min(1);
         }
         // Only physical connected Pad hardware needs periodic HID polling / heartbeat ticks;
         // if disconnected without OS HID hotplug notifications, fall back to bounded probe.
@@ -2127,7 +2132,10 @@ impl PublishedHwState {
         if self.reported_input_monitoring == Some(status) {
             return Ok(());
         }
-        if self.pending_perm_report.is_some_and(|(_, pending)| pending == status) {
+        if self
+            .pending_perm_report
+            .is_some_and(|(_, pending)| pending == status)
+        {
             return Ok(());
         }
         if self.perm_report_hold == Some(status) {
@@ -2574,6 +2582,7 @@ pub fn run_sim_attach_client_loop(
     impl Drop for Connection<'_> {
         fn drop(&mut self) {
             self.0.set_available(false);
+            self.0.set_key_wake_fd(-1);
         }
     }
     let _connection = Connection(&bridge);
@@ -2616,38 +2625,90 @@ pub fn run_sim_attach_client_loop(
 
     let mut last_synced_frame_seq: Option<u64> = None;
     let mut last_had_active_lease = false;
-    let mut last_poll = Instant::now()
-        .checked_sub(Duration::from_millis(50))
-        .unwrap_or_else(Instant::now);
 
+    let key_wake = WakePipe::new().map_err(HwError::Ctl)?;
+    bridge.set_key_wake_fd(key_wake.raw_write_fd());
+    // `AtomicBool` has no wait primitive. Sample `shutdown` off the reactor so idle
+    // sim-attach stays 0 Hz, then wake the key pipe within 50 ms of a stop flag.
+    let watch_done = Arc::new(AtomicBool::new(false));
+    let watch_handle = {
+        let shutdown = Arc::clone(&shutdown);
+        let watch_done = Arc::clone(&watch_done);
+        let wake_fd = key_wake.raw_write_fd();
+        thread::Builder::new()
+            .name("owo-hw-sim-stop".to_owned())
+            .spawn(move || {
+                while !watch_done.load(Ordering::Acquire) {
+                    if shutdown.load(Ordering::Acquire) {
+                        owo_ctl::wake_raw_fd(wake_fd);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .map_err(HwError::Io)?
+    };
+    struct StopWatch {
+        done: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for StopWatch {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    let _stop_watch = StopWatch {
+        done: watch_done,
+        handle: Some(watch_handle),
+    };
+    let mut poller = FdPoller::new().map_err(HwError::Ctl)?;
+    poller
+        .register(stream.as_raw_fd(), 1, PollInterest::Readable)
+        .map_err(HwError::Ctl)?;
+    poller
+        .register(key_wake.read_fd(), 2, PollInterest::Readable)
+        .map_err(HwError::Ctl)?;
+    let mut poll_events = Vec::new();
+
+    let mut pending_sync = true;
     while !shutdown.load(Ordering::Acquire) && !bridge.is_shutdown() {
-        // 1. Service inbound hub frames (`Ping` -> `Pong`, `hub.draining` -> clean exit).
-        match wait_ready(
-            stream.as_raw_fd(),
-            PollInterest::Readable,
-            Duration::from_millis(16),
-        ) {
-            Ok(ready) if ready.readable => {
-                match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
-                    Ok(Envelope::Ping { ts_ms }) => {
-                        write_frame(&mut stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+        // 1. Park on the hub socket and key wake pipe until a frame, hangup, or key edge arrives.
+        let mut woke = pending_sync || bridge.has_pending_keys();
+        if !woke {
+            poll_events.clear();
+            poller.wait(&mut poll_events, None).map_err(HwError::Ctl)?;
+            for event in &poll_events {
+                if event.hangup && event.token == 1 {
+                    return Ok(());
+                }
+                if event.readable && event.token == 1 {
+                    woke = true;
+                    match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
+                        Ok(Envelope::Ping { ts_ms }) => {
+                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+                        }
+                        Ok(Envelope::Notify { ref method, .. }) if method == "hub.draining" => {
+                            return Ok(());
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.is_peer_closed() => return Ok(()),
+                        Err(err) => return Err(HwError::Ctl(err)),
                     }
-                    Ok(Envelope::Notify { ref method, .. }) if method == "hub.draining" => {
-                        return Ok(());
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.is_peer_closed() => return Ok(()),
-                    Err(err) => return Err(HwError::Ctl(err)),
+                }
+                if event.readable && event.token == 2 {
+                    woke = true;
+                    drain_wake_fd(key_wake.read_fd());
                 }
             }
-            Ok(ready) if ready.hangup => return Ok(()),
-            Ok(_) => {}
-            Err(err) => return Err(HwError::Ctl(err)),
         }
 
         // 2. Forward pending K1/K2/K3 press/release edges without crashing on transient RPC errors.
         let actions = bridge.drain_key_actions();
         if !actions.is_empty() {
+            woke = true;
             let events: Vec<InjectEvent> = actions
                 .into_iter()
                 .map(|a| InjectEvent::HardwareKey {
@@ -2679,9 +2740,9 @@ pub fn run_sim_attach_client_loop(
             }
         }
 
-        // 3. Poll `hw.status` (~30 Hz) and sync `hw.capture` pixels whenever `frame_seq` advances.
-        if last_poll.elapsed() >= Duration::from_millis(33) {
-            last_poll = Instant::now();
+        // 3. Sync `hw.capture` after a hub event, local key edge, or the initial attach.
+        if woke {
+            pending_sync = false;
             let status_map = match sim_attach_hw_call(
                 &mut stream,
                 &mut next_req_id,

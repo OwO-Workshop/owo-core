@@ -109,7 +109,8 @@ impl SupervisorHandle {
 
     /// Idempotent `osrs.launch`.
     pub async fn launch(&self) -> Result<Map<String, Value>, OsrsError> {
-        self.call(|reply| SupervisorCommand::Launch { reply }).await?
+        self.call(|reply| SupervisorCommand::Launch { reply })
+            .await?
     }
 
     /// `osrs.close` with optional force escalation.
@@ -375,11 +376,10 @@ impl RuneLiteSupervisor {
             self.captures.cancel_all();
         }
 
-        self.state.apply_bridge_update(update.clone(), now_unix_ms());
+        self.state
+            .apply_bridge_update(update.clone(), now_unix_ms());
         let has_child = self.child.is_some();
-        if !has_child
-            && (update.bridge_connected == Some(false) || update.running == Some(false))
-        {
+        if !has_child && (update.bridge_connected == Some(false) || update.running == Some(false)) {
             self.state.on_stopped(now_unix_ms());
         } else if (self.state.bridge_connected || update.running == Some(true))
             && matches!(
@@ -704,5 +704,20 @@ mod tests {
         .await?;
         assert_eq!(esc, crate::launcher::StopEscalation::AlreadyExited);
         Ok(())
+    }
+
+    #[test]
+    fn idle_session_parks_on_wait_exit() {
+        let src = include_str!("supervisor.rs");
+        let run = src
+            .split("async fn run(")
+            .nth(1)
+            .and_then(|rest| rest.split("async fn handle_command").next())
+            .unwrap_or("");
+        assert!(run.contains("child.wait_exit().await"));
+        assert!(run.contains("std::future::pending().await"));
+        assert!(!run.contains("tokio::time::sleep"));
+        let service = include_str!("service.rs");
+        assert!(!service.contains("spawn_exit_monitor"));
     }
 }

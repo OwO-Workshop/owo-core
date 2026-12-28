@@ -658,7 +658,7 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
     );
 
     // Verify persistence in buddy.db kv_state!
-    let db = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;
+    let db = BuddyDb::open_readonly(&buddy_root.join(BUDDY_DB_FILENAME))?;
     assert_eq!(db.kv_get("display.biome")?, Some(json!("halloween")));
     assert_eq!(db.kv_get("buddy.active")?, Some(json!("koko")));
 
@@ -941,7 +941,7 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
         .any(|c| is_lease_acquire_tier(c, HW_TIER_AMBIENT)));
 
     // Sub-case: K3 exit during GAME OVER hold releases Tier 2, re-acquires Tier 1, without double-recording ledger.
-    let db = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;
+    let db = BuddyDb::open_readonly(&buddy_root.join(BUDDY_DB_FILENAME))?;
     let ledger_before = db.recent_ledger("pincer", 20)?.len();
     let _ = svc.dispatch_action("minigame_start", &start_args)?;
     let _ = confirm_hw_lease(&mut svc, HW_TIER_INTERACTIVE, "lease_t2_k3_exit")?;

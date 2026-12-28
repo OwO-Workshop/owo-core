@@ -8,15 +8,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::{FRAME_HEADER_LEN, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES};
 use crate::error::CtlError;
 use crate::model::is_valid_service_id;
 use crate::peer::{
     PeerAuthPolicy, VerifiedPeer, verify_client_peer_with_policy, verify_peer_with_policy,
 };
+use crate::{FRAME_HEADER_LEN, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES};
 
 /// Canonical `owod` socket filename.
 pub const DEFAULT_SOCKET_NAME: &str = "owod.sock";
@@ -35,8 +34,6 @@ const DEFAULT_RUN_DIR: &str = "run";
 
 /// Environment variable overriding the OwO root directory (`$OWO_HOME`).
 const ENV_OWO_HOME: &str = "OWO_HOME";
-
-static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Returns the current effective Unix user ID (`geteuid()`).
 #[must_use]
@@ -225,13 +222,9 @@ pub fn ensure_socket_dir(dir: &Path) -> Result<(), CtlError> {
         }
         Ok(_) => {}
         Err(ref err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let _guard = UMASK_LOCK.lock().map_err(|_| CtlError::LockPoisoned)?;
-            // SAFETY: `umask()` is serialized by `UMASK_LOCK` and restored immediately.
-            let prev = unsafe { libc::umask(0o077) };
-            let created = fs::create_dir_all(dir);
-            // SAFETY: restores the prior process umask under `UMASK_LOCK`.
-            unsafe { libc::umask(prev) };
-            created.map_err(|e| CtlError::io(format!("create_dir_all {}", dir.display()), e))?;
+            let _guard = crate::umask::UmaskGuard::restrict_077()?;
+            fs::create_dir_all(dir)
+                .map_err(|e| CtlError::io(format!("create_dir_all {}", dir.display()), e))?;
         }
         Err(err) => {
             return Err(CtlError::io(format!("lstat {}", dir.display()), err));
@@ -460,12 +453,11 @@ pub fn set_nosigpipe(fd: std::os::fd::RawFd) -> Result<(), CtlError> {
 }
 
 fn try_acquire_lock_file(lock_path: &Path) -> Result<Option<File>, CtlError> {
-    let c_path = CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| {
-        CtlError::InvalidPath {
+    let c_path =
+        CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
             path: lock_path.display().to_string(),
             reason: "lock path contains NUL byte".into(),
-        }
-    })?;
+        })?;
 
     // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW` refuses symlinks; mode is `0o600`.
     let raw_fd = unsafe {
@@ -885,13 +877,9 @@ impl CtlUnixListener {
         }
 
         let listener = {
-            let _guard = UMASK_LOCK.lock().map_err(|_| CtlError::LockPoisoned)?;
-            // SAFETY: `umask()` is serialized by `UMASK_LOCK` and restored immediately.
-            let prev = unsafe { libc::umask(0o077) };
-            let bound = UnixListener::bind(path);
-            // SAFETY: restores the prior process umask under `UMASK_LOCK`.
-            unsafe { libc::umask(prev) };
-            bound.map_err(|err| CtlError::io(format!("bind {}", path.display()), err))?
+            let _guard = crate::umask::UmaskGuard::restrict_077()?;
+            UnixListener::bind(path)
+                .map_err(|err| CtlError::io(format!("bind {}", path.display()), err))?
         };
 
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
@@ -974,7 +962,10 @@ impl CtlUnixListener {
         // On Darwin/BSD, accepted streams inherit O_NONBLOCK from a non-blocking
         // listener; reset to blocking so framing writes > 8 KiB never hit WouldBlock.
         stream.set_nonblocking(false).map_err(|err| {
-            CtlError::io(format!("set_nonblocking accepted {}", self.path.display()), err)
+            CtlError::io(
+                format!("set_nonblocking accepted {}", self.path.display()),
+                err,
+            )
         })?;
         set_nosigpipe(stream.as_raw_fd())?;
         let peer = verify_peer_with_policy(stream.as_raw_fd(), &self.policy)?;
@@ -1106,10 +1097,7 @@ pub(crate) mod tests {
             Some(Path::new("/home/alice")),
             Some(Path::new("/var/folders/ab/cd/T")),
         )?;
-        assert_eq!(
-            via_home,
-            Path::new("/home/alice/.owo/global/run/owod.sock")
-        );
+        assert_eq!(via_home, Path::new("/home/alice/.owo/global/run/owod.sock"));
 
         // Empty OWO_HOME falls through to $HOME/.owo/global/run/owod.sock.
         let empty_owo_home = resolve_socket_path_with_home(
@@ -1144,7 +1132,10 @@ pub(crate) mod tests {
             None,
             Some(Path::new("/var/folders/ab/cd/T")),
         )?;
-        assert_eq!(resolved_exact.as_os_str().as_bytes().len(), MAX_SUN_PATH_BYTES);
+        assert_eq!(
+            resolved_exact.as_os_str().as_bytes().len(),
+            MAX_SUN_PATH_BYTES
+        );
         assert_eq!(
             resolved_exact,
             Path::new(&exact_home)
@@ -1372,11 +1363,16 @@ pub(crate) mod tests {
         Ok(val)
     }
 
-    fn build_padded_json_frame(target_payload_bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    fn build_padded_json_frame(
+        target_payload_bytes: usize,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let probe = crate::model::Envelope::Req {
             id: 1,
             method: "mtu.probe".into(),
-            params: serde_json::Map::from_iter([("p".into(), serde_json::Value::String(String::new()))]),
+            params: serde_json::Map::from_iter([(
+                "p".into(),
+                serde_json::Value::String(String::new()),
+            )]),
         };
         let overhead = serde_json::to_vec(&probe)?.len();
         assert!(
@@ -1398,7 +1394,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn accept_and_connect_tune_af_unix_buffers_and_roundtrip_full_mtu_without_deadlock() -> TestResult {
+    fn accept_and_connect_tune_af_unix_buffers_and_roundtrip_full_mtu_without_deadlock()
+    -> TestResult {
         use std::io::Write;
 
         // Wire compatibility invariants MUST remain unchanged (#527).

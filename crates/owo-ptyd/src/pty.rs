@@ -4064,7 +4064,13 @@ mod teardown {
         session.write_input(cmd.as_bytes())?;
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !String::from_utf8_lossy(&session.scrollback_snapshot()?).contains("CD_READY") {
+        // The PTY echoes the input line, which already contains `CD_READY`. Wait for the
+        // command's own `echo CD_READY` output so `cd` has finished before probing cwd.
+        while String::from_utf8_lossy(&session.scrollback_snapshot()?)
+            .matches("CD_READY")
+            .count()
+            < 2
+        {
             assert!(Instant::now() < deadline, "shell did not complete cd");
             thread::sleep(Duration::from_millis(15));
         }
@@ -4098,7 +4104,13 @@ mod teardown {
         );
         fg_session.write_input(fg_cmd.as_bytes())?;
         let fg_deadline = Instant::now() + Duration::from_secs(5);
-        while !String::from_utf8_lossy(&fg_session.scrollback_snapshot()?).contains("FG_READY") {
+        // The PTY echoes the input line, which already contains `FG_READY`. Wait for the
+        // foreground child's own `echo FG_READY` output before probing cwd.
+        while String::from_utf8_lossy(&fg_session.scrollback_snapshot()?)
+            .matches("FG_READY")
+            .count()
+            < 2
+        {
             assert!(Instant::now() < fg_deadline, "foreground child did not start");
             thread::sleep(Duration::from_millis(15));
         }

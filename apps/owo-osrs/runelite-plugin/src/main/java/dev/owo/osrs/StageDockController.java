@@ -28,6 +28,8 @@ public final class StageDockController {
     // shortcut: 1080pt fallback when headless/AWT query fails and mux.stage omits primary_display_height, upgrade if headless config is needed.
     private static final int DEFAULT_PRIMARY_HEIGHT = 1080;
     private static final Logger log = LoggerFactory.getLogger(StageDockController.class);
+    static final String DOCK_OWNER_PROPERTY = "owo.osrs.dock_owner";
+    static final String DOCK_OWNER = "owo-osrs";
 
     private final Supplier<FrameAdapter> frameSupplier;
     private final Consumer<Runnable> edtDispatcher;
@@ -114,6 +116,9 @@ public final class StageDockController {
         synchronized (stateLock) {
             FrameAdapter frame = frameSupplier.get();
             if (frame == null) {
+                return;
+            }
+            if (!allowsDockMutation()) {
                 return;
             }
             nextDocked = this.docked;
@@ -291,5 +296,15 @@ public final class StageDockController {
             && Math.abs(a.y - b.y) <= JITTER_DEADBAND_PT
             && Math.abs(a.width - b.width) <= JITTER_DEADBAND_PT
             && Math.abs(a.height - b.height) <= JITTER_DEADBAND_PT;
+    }
+
+    /** First claimant owns {@code JFrame} geometry; a foreign owner yields. */
+    static boolean allowsDockMutation() {
+        String current = System.getProperty(DOCK_OWNER_PROPERTY);
+        if (current == null || current.isEmpty()) {
+            System.setProperty(DOCK_OWNER_PROPERTY, DOCK_OWNER);
+            return true;
+        }
+        return DOCK_OWNER.equals(current);
     }
 }

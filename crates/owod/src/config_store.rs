@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::db_migrations::{now_unix_ms, open_owo_db, write_lkg_checkpoint, DbError};
 use crate::log_store::contains_raw_secret_str;
+use owo_sqlite::DbLock;
 
 /// Maximum entries permitted in a single `config.set` / `import_batch` transaction.
 pub const MAX_BATCH_ENTRIES: usize = 4_096;
@@ -785,6 +786,7 @@ pub struct ConfigStore {
     conn: Connection,
     db_path: PathBuf,
     schema: ConfigSchemaRegistry,
+    _writer_lock: DbLock,
 }
 
 impl ConfigStore {
@@ -798,11 +800,15 @@ impl ConfigStore {
         db_path: &Path,
         schema: ConfigSchemaRegistry,
     ) -> Result<Self, ConfigStoreError> {
+        let writer_lock = DbLock::acquire(db_path).map_err(|err| {
+            ConfigStoreError::Db(DbError::InvalidPath(format!("database writer lock: {err}")))
+        })?;
         let (conn, _outcome) = open_owo_db(db_path)?;
         Ok(Self {
             conn,
             db_path: db_path.to_path_buf(),
             schema,
+            _writer_lock: writer_lock,
         })
     }
 
