@@ -43,9 +43,10 @@ pub use model_settings::{
 };
 pub use profiles::{
     CheckedPresets, DEFAULT_PROFILES_REL_PATH, EMBEDDED_H2C_FILAMENT_PRESET,
-    EMBEDDED_H2C_MACHINE_PRESET, EMBEDDED_H2C_PROCESS_PRESET, MAX_PRESET_BYTES, Preset, PresetKind,
-    SeededH2cPresets, check_presets, default_h2c_profiles_dir, flatten_presets_for_bundle,
-    load_preset, seed_default_h2c_presets, seed_h2c_presets,
+    EMBEDDED_H2C_MACHINE_PRESET, EMBEDDED_H2C_PROCESS_PRESET, MAX_PRESET_BYTES,
+    MAX_PRESET_SCAN_DEPTH, Preset, PresetKind, ScannedPresetFile, SeededH2cPresets, check_presets,
+    default_h2c_profiles_dir, flatten_presets_for_bundle, load_preset, scan_preset_json_files,
+    seed_default_h2c_presets, seed_h2c_presets,
 };
 pub use vortek::{
     FeedSide, FlowClass, FlowMode, H2C_MAX_HOTEND_TEMP_C, HotendSlot, LoadedTray, NozzleMaterial,

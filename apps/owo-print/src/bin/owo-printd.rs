@@ -50,7 +50,7 @@ use owo_printd::service::{PrintService, PrinterEntry};
 use owo_printd::shm_camera::ShmCameraWriter;
 use owo_printd::slicer::{
     CliSlicerBackend, SlicerError, SlicerKind, default_h2c_profiles_dir, discover_slicer,
-    load_preset, seed_default_h2c_presets,
+    load_preset, scan_preset_json_files, seed_default_h2c_presets,
 };
 use rustls::pki_types::ServerName;
 use serde::Serialize;
@@ -260,27 +260,6 @@ fn check_models_dir(models_dir: Option<&Path>) -> DoctorCheck {
     }
 }
 
-fn collect_preset_json_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() && depth == 0 {
-            collect_preset_json_files(&path, 1, out)?;
-        } else if meta.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn check_h2c_presets(
     custom_profiles_dir: Option<&Path>,
     default_profiles_dir: Option<&Path>,
@@ -301,15 +280,16 @@ fn check_h2c_presets(
         }
     };
     if is_custom {
-        let mut presets = Vec::new();
-        if let Err(err) = collect_preset_json_files(root, 0, &mut presets) {
-            return DoctorCheck {
-                id: "h2c_presets",
-                status: DoctorStatus::Fail,
-                detail: format!("failed to scan custom profiles dir {}: {err}", root.display()),
-            };
-        }
-        presets.sort();
+        let presets = match scan_preset_json_files(root) {
+            Ok(files) => files,
+            Err(err) => {
+                return DoctorCheck {
+                    id: "h2c_presets",
+                    status: DoctorStatus::Fail,
+                    detail: format!("failed to scan custom profiles dir {}: {err}", root.display()),
+                };
+            }
+        };
         if presets.is_empty() {
             return DoctorCheck {
                 id: "h2c_presets",
@@ -317,12 +297,12 @@ fn check_h2c_presets(
                 detail: format!("no .json presets found in custom profiles dir {}", root.display()),
             };
         }
-        for preset_path in &presets {
-            if let Err(err) = load_preset(preset_path) {
+        for preset in &presets {
+            if let Err(err) = load_preset(&preset.path) {
                 return DoctorCheck {
                     id: "h2c_presets",
                     status: DoctorStatus::Fail,
-                    detail: format!("preset {} invalid: {err}", preset_path.display()),
+                    detail: format!("preset {} invalid: {err}", preset.path.display()),
                 };
             }
         }
@@ -1805,6 +1785,49 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&shm_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn check_h2c_presets_accepts_depth2_custom_presets_skips_symlink_child_and_rejects_symlink_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("presets-depth2")?;
+        let real_profiles = root.join("custom_profiles");
+        let nested = real_profiles.join("h2c/machine");
+        fs::create_dir_all(&nested)?;
+        let custom_json = nested.join("custom.json");
+        fs::write(&custom_json, owo_printd::slicer::EMBEDDED_H2C_MACHINE_PRESET)?;
+        // Symlinked child .json (even if pointing to invalid content) must be skipped.
+        let bad_target = root.join("not_a_preset.json");
+        fs::write(&bad_target, b"not-valid-json")?;
+        symlink(&bad_target, real_profiles.join("linked.json"))?;
+
+        // Fixture (a): symlinked root must fail closed.
+        let symlink_root = root.join("symlink_profiles");
+        symlink(&real_profiles, &symlink_root)?;
+        let sym_check = check_h2c_presets(Some(&symlink_root), None);
+        assert_eq!(
+            sym_check.status,
+            DoctorStatus::Fail,
+            "symlinked profiles_dir root must fail doctor: {sym_check:?}"
+        );
+
+        // Fixture (b): depth-2 regular preset must be discovered and validated, matching list_profiles.
+        let real_check = check_h2c_presets(Some(&real_profiles), None);
+        assert_eq!(
+            real_check.status,
+            DoctorStatus::Pass,
+            "depth-2 custom preset should pass doctor: {real_check:?}"
+        );
+        assert!(
+            real_check.detail.contains("1 custom preset(s) validated"),
+            "unexpected detail: {}",
+            real_check.detail
+        );
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

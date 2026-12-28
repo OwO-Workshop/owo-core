@@ -9,7 +9,6 @@ pub mod credentials;
 pub mod domain;
 pub mod error;
 pub mod lan_guard;
-pub mod lan_ip;
 pub mod local_network;
 pub mod printer_id;
 pub mod safety;
@@ -18,7 +17,7 @@ pub use backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 pub use config::{
     CameraProtocol, DEFAULT_CONFIG_REL_PATH, DaemonConfig, FleetConfig, MAX_CONFIG_TOML_BYTES,
     PRINT_SCHEMA_VERSION, PrinterBackendKind, PrinterProfile, SafetyConfig, SlicerBackendKind,
-    SlicerConfig, default_config_path,
+    SlicerConfig, default_config_path, ensure_private_dir, resolve_owo_home,
 };
 #[cfg(target_os = "macos")]
 pub use credentials::MacOsKeychainStore;
@@ -38,7 +37,6 @@ pub use domain::{
 };
 pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};
-pub use lan_ip::{LanIpError, LanIpValidator, LanPrinterIp};
 pub use local_network::{
     DEFAULT_PREFLIGHT_TIMEOUT, DNS_SERVICE_ERR_POLICY_DENIED, LOCAL_NETWORK_PERMISSION_ID,
     LOCAL_NETWORK_SETTINGS_PATH, LOCAL_NETWORK_SETTINGS_URL, LocalNetworkPreflightReport,

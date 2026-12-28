@@ -453,6 +453,20 @@ pub struct HmsAlert {
     pub message: Option<String>,
 }
 
+impl HmsAlert {
+    /// Formats `(attr, code)` as canonical `XXXX-XXXX-XXXX-XXXX` uppercase hex.
+    #[must_use]
+    pub fn formatted_code(&self) -> String {
+        format!(
+            "{:04X}-{:04X}-{:04X}-{:04X}",
+            (self.attr >> 16) & 0xFFFF,
+            self.attr & 0xFFFF,
+            (self.code >> 16) & 0xFFFF,
+            self.code & 0xFFFF
+        )
+    }
+}
+
 /// Print speed profile matching Bambu numeric levels `1..=4`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -987,5 +1001,32 @@ mod tests {
         };
         assert!(!invalid_legacy.uses_ams());
         Ok(())
+    }
+
+    #[test]
+    fn hms_alert_formatted_code_formats_canonical_uppercase_quads() {
+        let runout = HmsAlert {
+            attr: 0x0700_2000,
+            code: 0x0002_0001,
+            severity: HmsSeverity::Common,
+            message: None,
+        };
+        assert_eq!(runout.formatted_code(), "0700-2000-0002-0001");
+
+        let padded = HmsAlert {
+            attr: 0x000A_00BC,
+            code: 0x0DEF_0001,
+            severity: HmsSeverity::Info,
+            message: None,
+        };
+        assert_eq!(padded.formatted_code(), "000A-00BC-0DEF-0001");
+
+        let masked = HmsAlert {
+            attr: 0xFFFF_0001_0002,
+            code: 0xFFFF_0003_0004,
+            severity: HmsSeverity::Fatal,
+            message: None,
+        };
+        assert_eq!(masked.formatted_code(), "0001-0002-0003-0004");
     }
 }

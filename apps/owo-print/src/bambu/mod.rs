@@ -30,9 +30,7 @@ pub use ftps::{
 };
 pub use mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};
 pub use mqtt::commands::{build_command_bytes, build_command_json, validate_ams_mapping_preflight};
-pub use mqtt::schema::{
-    MAX_REPORT_PAYLOAD_BYTES, ReportOutcome, apply_report_patch, format_hms_code,
-};
+pub use mqtt::schema::{MAX_REPORT_PAYLOAD_BYTES, ReportOutcome, apply_report_patch};
 pub use mqtt::{
     BAMBU_MQTT_PORT, BAMBU_MQTT_USERNAME, HMS_ACS_COMMAND_VERIFICATION_ATTR,
     HMS_ACS_COMMAND_VERIFICATION_CODE, INITIAL_RECONNECT_BACKOFF_MS, LIGHT_NODE_CHAMBER,

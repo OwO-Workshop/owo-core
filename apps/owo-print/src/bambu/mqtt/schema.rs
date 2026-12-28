@@ -58,17 +58,6 @@ pub fn is_ack_success(result: &str) -> bool {
     trimmed.eq_ignore_ascii_case("success") || trimmed.eq_ignore_ascii_case("ok")
 }
 
-#[must_use]
-pub fn format_hms_code(attr: u64, code: u64) -> String {
-    format!(
-        "{:04X}-{:04X}-{:04X}-{:04X}",
-        (attr >> 16) & 0xFFFF,
-        attr & 0xFFFF,
-        (code >> 16) & 0xFFFF,
-        code & 0xFFFF
-    )
-}
-
 pub fn apply_report_patch(
     prev: Option<&PrinterTelemetry>,
     payload: &[u8],

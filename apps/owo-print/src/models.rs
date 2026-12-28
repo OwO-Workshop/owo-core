@@ -6,13 +6,14 @@
 //! - Seeds a minimal valid starter `3DBenchy.stl` once if absent (never overwrites user files).
 //! - Case-insensitive token matching via `list_models(query: Option<&str>)`.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::config::{ensure_private_dir, resolve_owo_home};
 use crate::core::error::PrintError;
 
 /// Relative path under `$OWO_HOME` (or `~/.owo`) for the local model library.
@@ -43,12 +44,7 @@ pub struct ModelEntry {
 /// Resolves the default models directory (`$OWO_HOME/products/print/models` or `~/.owo/products/print/models`).
 #[must_use]
 pub fn default_models_dir() -> Option<PathBuf> {
-    if let Some(owo_home) = std::env::var_os("OWO_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(owo_home).join(DEFAULT_MODELS_REL_PATH));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".owo").join(DEFAULT_MODELS_REL_PATH))
+    resolve_owo_home().map(|root| root.join(DEFAULT_MODELS_REL_PATH))
 }
 
 /// Manages a local directory of printable 3D models.
@@ -61,7 +57,7 @@ impl ModelLibrary {
     /// Initializes the model library at `root`, creating it if missing (`0700`) and seeding
     /// `3DBenchy.stl` once if absent. Rejects symlinked roots.
     pub fn open(root: PathBuf) -> Result<Self, PrintError> {
-        ensure_root_dir(&root)?;
+        ensure_private_dir(&root)?;
         seed_starter_benchy(&root)?;
         Ok(Self { root })
     }
@@ -110,27 +106,6 @@ impl ModelLibrary {
                 tokens.iter().all(|tok| haystack.contains(tok))
             })
             .collect())
-    }
-}
-
-fn ensure_root_dir(root: &Path) -> Result<(), PrintError> {
-    match fs::symlink_metadata(root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(PrintError::ConfigError(format!(
-                    "models root '{}' must be a regular directory, not a symlink",
-                    root.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let mut builder = DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(root)?;
-            Ok(())
-        }
-        Err(err) => Err(PrintError::Io(err)),
     }
 }
 
@@ -293,6 +268,32 @@ mod tests {
         assert_eq!(step_hits.len(), 1);
         assert_eq!(step_hits[0].format, "step");
 
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn open_tightens_existing_0755_directory_to_0700_and_rejects_symlink_root()
+    -> Result<(), PrintError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_models_dir("tighten-0700");
+        fs::create_dir_all(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+
+        let _lib = ModelLibrary::open(root.clone())?;
+        let mode = fs::symlink_metadata(&root)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "existing models root must be tightened to 0700");
+
+        let link = temp_models_dir("symlink-root");
+        symlink(&root, &link)?;
+        let err = ModelLibrary::open(link.clone());
+        assert!(
+            matches!(err, Err(PrintError::ConfigError(_))),
+            "symlinked models root must be rejected, got {err:?}"
+        );
+
+        let _ = fs::remove_file(&link);
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
