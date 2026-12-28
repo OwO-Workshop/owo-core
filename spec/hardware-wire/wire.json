@@ -1,0 +1,66 @@
+{
+  "schema": "owo.hardware-wire.v1",
+  "draw_wire_version": 1,
+  "max_cobs_packet_bytes": 2048,
+  "blake3_out_len": 32,
+  "usb_settle_delay_ms": 250,
+  "max_settle_queue_packets": 64,
+  "min_frame_interval_ms": 16,
+  "display_width": 600,
+  "display_height": 450,
+  "burn_in_shift_period_ms": 60000,
+  "burn_in_offsets": [[0, 0], [1, 0], [2, 0], [2, 1], [0, 2], [-2, 1], [-2, 0], [-1, -1]],
+  "pad": {
+    "usb_vid": 4617,
+    "raw_hid_usage_page": 65376,
+    "raw_hid_report_len": 64,
+    "raw_hid_magic": [79, 87],
+    "heartbeat_interval_ms": 500,
+    "heartbeat_timeout_ms": 1500,
+    "led_count": 3,
+    "opcodes": {
+      "heartbeat": 1,
+      "led": 2,
+      "key_event": 16
+    }
+  },
+  "terminal": {
+    "usb_vid": 12346,
+    "opcodes": {
+      "clear": 1,
+      "fill_rect": 2,
+      "draw_rect": 3,
+      "blit_asset": 4,
+      "draw_text": 5,
+      "set_brightness": 6,
+      "present": 7,
+      "tone": 8,
+      "audio_play_tone": 16,
+      "audio_play_cue": 17,
+      "audio_stop": 18,
+      "audio_set_mute": 19,
+      "audio_set_volume": 20,
+      "asset_begin": 32,
+      "asset_chunk": 33,
+      "asset_commit": 34
+    },
+    "tone": {
+      "min_freq_hz": 20,
+      "max_freq_hz": 20000,
+      "min_duration_ms": 1,
+      "max_duration_ms": 10000,
+      "min_duty": 1,
+      "max_duty": 100,
+      "default_duty": 50,
+      "default_volume": 100,
+      "max_volume": 100
+    },
+    "asset_chunk_payload_max": 1536,
+    "audio_mute_payload": ["muted_u8", "tier3_u8"],
+    "asset_begin_payload": ["digest_32", "width_u16_le", "height_u16_le"],
+    "asset_chunk_payload": ["offset_u32_le", "len_u16_le", "bytes"],
+    "asset_commit_payload": ["digest_32"],
+    "hw_tone_opcode": 8,
+    "notes": "hw.tone stays on opcode 0x08. Firmware also accepts 0x10 as OP_AUDIO_PLAY_TONE. Mute/stop use 0x13/0x12."
+  }
+}

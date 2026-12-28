@@ -2,7 +2,7 @@
 //! and `OwO Terminal` (`VID 0x303A`, `250 ms` USB settle, BLAKE3 PSRAM, `< 2 KB` COBS
 //! `DrawCmd` @ 30–60 fps), with Adapter 1 (Real USB) and Virtual transports.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fmt;
 use std::fs;
@@ -19,10 +19,15 @@ use owo_ctl::{wait_ready, DrawCmd, FdPollerWaker, PollInterest};
 use serde::{Deserialize, Serialize};
 
 use crate::cobs::{
-    encode_draw_batch_cobs, encode_tone_packet_cobs, validate_terminal_packet_cobs, TonePacket,
-    MAX_COBS_PACKET_BYTES,
+    cobs_decode, compute_asset_blake3, decode_draw_packet_cobs, encode_draw_batch_cobs,
+    encode_tone_packet_cobs, terminal_packet_opcode, validate_terminal_packet_cobs, TonePacket,
+    BLAKE3_OUT_LEN, MAX_COBS_PACKET_BYTES, OP_ASSET_BEGIN, OP_ASSET_CHUNK, OP_ASSET_COMMIT,
+    OP_AUDIO_PLAY_CUE, OP_AUDIO_PLAY_TONE, OP_AUDIO_SET_MUTE, OP_AUDIO_SET_VOLUME, OP_AUDIO_STOP,
+    OP_BLIT_ASSET, OP_TONE,
 };
 use crate::error::HwError;
+use crate::framebuffer::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
+use crate::hash::bytes_to_lower_hex;
 
 /// Standalone `OwO Pad` RP2040 QMK/Vial USB Vendor ID (`CHARTER.md` §6).
 pub const USB_VID_OWO_PAD: u16 = 0x1209;
@@ -141,7 +146,11 @@ impl fmt::Display for HidOpenError {
                 write!(f, "macOS Input Monitoring permission not yet determined")
             }
             Self::OpenFailed { io_return } => {
-                write!(f, "IOHIDManagerOpen failed (IOReturn 0x{:08X})", *io_return as u32)
+                write!(
+                    f,
+                    "IOHIDManagerOpen failed (IOReturn 0x{:08X})",
+                    *io_return as u32
+                )
             }
             Self::CoreFoundationInitFailed => {
                 write!(f, "CoreFoundation IOHIDManager initialization failed")
@@ -336,6 +345,9 @@ pub struct PadKeyReport {
 }
 
 /// Canonical `hw.input.key` event emitted through `owod` `events.emit`.
+///
+/// Host-connected gesture classification belongs to OwO Macros `GestureEngine`.
+/// The broker emits raw edges only; `chord` stays `None` for payload compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PadKeyEvent {
     pub key_id: String,
@@ -885,13 +897,12 @@ impl PadTransport for VirtualPadTransport {
     }
 }
 
-/// Independent `OwO Pad` actor running Raw HID `0xFF60` heartbeat + standalone key/chord state.
+/// Independent `OwO Pad` actor running Raw HID `0xFF60` heartbeat + raw key-edge state.
 pub struct PadActor {
     transport: Box<dyn PadTransport>,
     heartbeat_seq: u32,
     last_heartbeat_sent_ms: Option<u64>,
     pressed_mask: u8,
-    key_down_ts: [Option<u64>; 3],
     firmware_fallback_expected: bool,
     events_emitted: u64,
     led_states: [LedSlotState; 3],
@@ -905,7 +916,6 @@ impl PadActor {
             heartbeat_seq: 0,
             last_heartbeat_sent_ms: None,
             pressed_mask: 0,
-            key_down_ts: [None; 3],
             firmware_fallback_expected: false,
             events_emitted: 0,
             led_states: [
@@ -1049,48 +1059,26 @@ impl PadActor {
     }
 
     /// Drains all pending Raw HID `0xFF60` key reports from the pad transport and converts them
-    /// into canonical [`PadKeyEvent`]s with `<= 60 ms` multi-key chord detection.
+    /// into canonical raw-edge [`PadKeyEvent`]s. Chord/tap/hold classification is owned by
+    /// OwO Macros `GestureEngine`.
     pub fn poll_events(&mut self, now_mono_ms: u64) -> Result<Vec<PadKeyEvent>, HwError> {
         let mut events = Vec::new();
         while let Some(report) = self.transport.read_report()? {
             let decoded = decode_pad_key_report(&report)?;
-            let idx = usize::from(decoded.key.index());
             if decoded.pressed {
                 self.pressed_mask |= decoded.key.bit();
-                self.key_down_ts[idx] = Some(now_mono_ms);
             } else {
                 self.pressed_mask &= !decoded.key.bit();
-                self.key_down_ts[idx] = None;
             }
             self.firmware_fallback_expected = decoded.firmware_fallback_active;
 
             let active_keys = mask_to_key_names(self.pressed_mask);
-            let chord = if decoded.pressed && active_keys.len() >= 2 {
-                let mut chord_members = Vec::new();
-                for (i, ts_opt) in self.key_down_ts.iter().enumerate() {
-                    if let Some(ts) = ts_opt {
-                        if now_mono_ms.saturating_sub(*ts) <= PAD_CHORD_WINDOW_MS {
-                            if let Some(k) = PadKey::from_index(i as u8) {
-                                chord_members.push(k.as_str().to_owned());
-                            }
-                        }
-                    }
-                }
-                if chord_members.len() >= 2 {
-                    Some(chord_members)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
             self.events_emitted = self.events_emitted.saturating_add(1);
             events.push(PadKeyEvent {
                 key_id: decoded.key.as_str().to_owned(),
                 pressed: decoded.pressed,
                 active_keys,
-                chord,
+                chord: None,
                 timestamp_ms: now_mono_ms,
                 source: self.transport.adapter_name().to_owned(),
             });
@@ -1127,6 +1115,27 @@ pub trait TerminalTransport: Send {
         false
     }
     fn write_cobs_packet(&mut self, packet: &[u8]) -> Result<(), HwError>;
+    /// Snapshot of a stateful virtual terminal, or `None` for real USB transports.
+    fn inspect_virtual(&self) -> Option<VirtualTerminalSnapshot> {
+        None
+    }
+    /// Test/sim hook to drop or restore a virtual terminal connection.
+    fn set_virtual_connected(&mut self, _connected: bool) {}
+}
+
+/// Observable state of [`VirtualTerminalTransport`] for tests and Control replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualTerminalSnapshot {
+    /// BLAKE3 hex digests currently resident in the virtual PSRAM cache.
+    pub psram_digests: Vec<String>,
+    /// `true` while a tone or cue is considered in-flight.
+    pub audio_active: bool,
+    /// `true` after `OP_AUDIO_SET_MUTE(muted=1)`.
+    pub audio_muted: bool,
+    /// Last opcode accepted by the virtual terminal.
+    pub last_opcode: Option<u8>,
+    /// RGB565 pixel at `(10, 12)` after the last successful blit, if any.
+    pub sample_pixel: Option<u16>,
 }
 
 /// Returns `true` when `errno` signals a USB CDC serial disconnect/hangup.
@@ -1447,19 +1456,196 @@ impl TerminalTransport for RealUsbTerminalTransport {
     }
 }
 
-/// Virtual `OwO Terminal` transport verifying every `< 2 KB` COBS packet round-trip.
+/// In-progress chunked PSRAM upload on the virtual terminal.
+#[derive(Debug)]
+struct VirtualAssetStaging {
+    digest: [u8; BLAKE3_OUT_LEN],
+    width: u16,
+    height: u16,
+    bytes: Vec<u8>,
+}
+
+/// Virtual `OwO Terminal` transport that tracks PSRAM residency, blit pixels, and audio mute.
 #[derive(Debug)]
 pub struct VirtualTerminalTransport {
     connected: bool,
     adapter_label: String,
+    assets: HashMap<String, (u16, u16, Vec<u16>)>,
+    staging: Option<VirtualAssetStaging>,
+    pixels: Vec<u16>,
+    audio_active: bool,
+    audio_muted: bool,
+    last_opcode: Option<u8>,
 }
 
 impl VirtualTerminalTransport {
     #[must_use]
     pub fn new(adapter_label: impl Into<String>) -> Self {
+        let pixel_count = (DISPLAY_WIDTH as usize).saturating_mul(DISPLAY_HEIGHT as usize);
         Self {
             connected: true,
             adapter_label: adapter_label.into(),
+            assets: HashMap::new(),
+            staging: None,
+            pixels: vec![0; pixel_count],
+            audio_active: false,
+            audio_muted: false,
+            last_opcode: None,
+        }
+    }
+
+    fn reset_session_state(&mut self) {
+        self.assets.clear();
+        self.staging = None;
+        self.pixels.fill(0);
+        self.audio_active = false;
+        self.audio_muted = false;
+        self.last_opcode = None;
+    }
+
+    fn pixel_index(x: i16, y: i16) -> Option<usize> {
+        if x < 0 || y < 0 {
+            return None;
+        }
+        let xu = u32::try_from(x).ok()?;
+        let yu = u32::try_from(y).ok()?;
+        if xu >= DISPLAY_WIDTH || yu >= DISPLAY_HEIGHT {
+            return None;
+        }
+        usize::try_from(yu.saturating_mul(DISPLAY_WIDTH).saturating_add(xu)).ok()
+    }
+
+    fn apply_draw_packet(&mut self, packet: &[u8]) -> Result<(), HwError> {
+        let cmds = decode_draw_packet_cobs(packet)?;
+        for cmd in cmds {
+            match cmd {
+                DrawCmd::Clear { color_rgb565 } => {
+                    self.pixels.fill(color_rgb565);
+                }
+                DrawCmd::BlitAsset {
+                    asset_blake3,
+                    x,
+                    y,
+                    src_x,
+                    src_y,
+                    width,
+                    height,
+                } => {
+                    let Some((aw, ah, asset_pixels)) = self.assets.get(&asset_blake3) else {
+                        return Err(HwError::NotFound(format!(
+                            "PSRAM asset '{asset_blake3}' is not cached; upload via hw.asset_upload first"
+                        )));
+                    };
+                    let sx = src_x.unwrap_or(0);
+                    let sy = src_y.unwrap_or(0);
+                    let req_w = width.unwrap_or(*aw);
+                    let req_h = height.unwrap_or(*ah);
+                    for row in 0..req_h {
+                        for col in 0..req_w {
+                            let src_x_px = sx.saturating_add(col);
+                            let src_y_px = sy.saturating_add(row);
+                            if src_x_px >= *aw || src_y_px >= *ah {
+                                continue;
+                            }
+                            let src_idx = usize::from(src_y_px)
+                                .saturating_mul(usize::from(*aw))
+                                .saturating_add(usize::from(src_x_px));
+                            let Some(&px) = asset_pixels.get(src_idx) else {
+                                continue;
+                            };
+                            let dx = x.saturating_add(i16::try_from(col).unwrap_or(i16::MAX));
+                            let dy = y.saturating_add(i16::try_from(row).unwrap_or(i16::MAX));
+                            if let Some(dst) = Self::pixel_index(dx, dy) {
+                                if let Some(slot) = self.pixels.get_mut(dst) {
+                                    *slot = px;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_asset_packet(&mut self, raw: &[u8]) -> Result<(), HwError> {
+        match raw[2] {
+            OP_ASSET_BEGIN => {
+                let mut digest = [0u8; BLAKE3_OUT_LEN];
+                digest.copy_from_slice(&raw[3..3 + BLAKE3_OUT_LEN]);
+                let width = u16::from_le_bytes([raw[35], raw[36]]);
+                let height = u16::from_le_bytes([raw[37], raw[38]]);
+                let digest_hex = bytes_to_lower_hex(&digest);
+                if self.assets.contains_key(&digest_hex) {
+                    self.staging = None;
+                    return Ok(());
+                }
+                let expected = usize::from(width)
+                    .checked_mul(usize::from(height))
+                    .and_then(|px| px.checked_mul(2))
+                    .ok_or_else(|| HwError::InvalidParams("asset begin size overflow".into()))?;
+                self.staging = Some(VirtualAssetStaging {
+                    digest,
+                    width,
+                    height,
+                    bytes: vec![0; expected],
+                });
+                Ok(())
+            }
+            OP_ASSET_CHUNK => {
+                let offset = usize::try_from(u32::from_le_bytes([raw[3], raw[4], raw[5], raw[6]]))
+                    .map_err(|_| HwError::InvalidParams("asset chunk offset overflow".into()))?;
+                let clen = usize::from(u16::from_le_bytes([raw[7], raw[8]]));
+                let payload = raw.get(9..9 + clen).ok_or_else(|| {
+                    HwError::InvalidParams("asset chunk payload truncated".into())
+                })?;
+                let staging = self.staging.as_mut().ok_or_else(|| {
+                    HwError::InvalidParams("asset chunk without OP_ASSET_BEGIN".into())
+                })?;
+                let end = offset
+                    .checked_add(clen)
+                    .ok_or_else(|| HwError::InvalidParams("asset chunk range overflow".into()))?;
+                let dest = staging.bytes.get_mut(offset..end).ok_or_else(|| {
+                    HwError::InvalidParams("asset chunk exceeds declared asset size".into())
+                })?;
+                dest.copy_from_slice(payload);
+                Ok(())
+            }
+            OP_ASSET_COMMIT => {
+                let mut digest = [0u8; BLAKE3_OUT_LEN];
+                digest.copy_from_slice(&raw[3..3 + BLAKE3_OUT_LEN]);
+                let staging = self.staging.take().ok_or_else(|| {
+                    HwError::InvalidParams("asset commit without OP_ASSET_BEGIN".into())
+                })?;
+                if staging.digest != digest {
+                    return Err(HwError::InvalidParams(
+                        "asset commit digest does not match begin digest".into(),
+                    ));
+                }
+                if staging.bytes.len() % 2 != 0 {
+                    return Err(HwError::InvalidParams(
+                        "asset payload length must be even RGB565 bytes".into(),
+                    ));
+                }
+                let mut pixels = Vec::with_capacity(staging.bytes.len() / 2);
+                for pair in staging.bytes.as_chunks::<2>().0 {
+                    pixels.push(u16::from_le_bytes(*pair));
+                }
+                let actual = compute_asset_blake3(staging.width, staging.height, &pixels);
+                let expected = bytes_to_lower_hex(&digest);
+                if actual != expected {
+                    return Err(HwError::InvalidParams(
+                        "asset commit BLAKE3 digest mismatch".into(),
+                    ));
+                }
+                self.assets
+                    .insert(expected, (staging.width, staging.height, pixels));
+                Ok(())
+            }
+            other => Err(HwError::InvalidParams(format!(
+                "unexpected asset opcode 0x{other:02X}"
+            ))),
         }
     }
 }
@@ -1473,14 +1659,62 @@ impl TerminalTransport for VirtualTerminalTransport {
         self.connected
     }
 
+    fn inspect_virtual(&self) -> Option<VirtualTerminalSnapshot> {
+        let mut psram_digests: Vec<String> = self.assets.keys().cloned().collect();
+        psram_digests.sort();
+        Some(VirtualTerminalSnapshot {
+            psram_digests,
+            audio_active: self.audio_active,
+            audio_muted: self.audio_muted,
+            last_opcode: self.last_opcode,
+            sample_pixel: Self::pixel_index(10, 12).and_then(|idx| self.pixels.get(idx).copied()),
+        })
+    }
+
+    fn set_virtual_connected(&mut self, connected: bool) {
+        if self.connected && !connected {
+            self.reset_session_state();
+        }
+        self.connected = connected;
+    }
+
     fn write_cobs_packet(&mut self, packet: &[u8]) -> Result<(), HwError> {
         if !self.connected {
             return Err(HwError::DeviceOffline(
                 "virtual OwO Terminal is disconnected".into(),
             ));
         }
-        // Validate exact COBS decode + `< 2 KB` ceiling on every virtual transmission.
         validate_terminal_packet_cobs(packet)?;
+        let opcode = terminal_packet_opcode(packet)?;
+        match opcode {
+            OP_TONE | OP_AUDIO_PLAY_TONE | OP_AUDIO_PLAY_CUE => {
+                if !self.audio_muted {
+                    self.audio_active = true;
+                }
+            }
+            OP_AUDIO_STOP => {
+                self.audio_active = false;
+            }
+            OP_AUDIO_SET_MUTE => {
+                let raw = cobs_decode(packet)?;
+                self.audio_muted = raw.get(3) == Some(&1);
+                if self.audio_muted {
+                    self.audio_active = false;
+                }
+            }
+            OP_AUDIO_SET_VOLUME => {}
+            OP_ASSET_BEGIN | OP_ASSET_CHUNK | OP_ASSET_COMMIT => {
+                let raw = cobs_decode(packet)?;
+                self.apply_asset_packet(&raw)?;
+            }
+            OP_BLIT_ASSET => {
+                self.apply_draw_packet(packet)?;
+            }
+            _ => {
+                self.apply_draw_packet(packet)?;
+            }
+        }
+        self.last_opcode = Some(opcode);
         Ok(())
     }
 }
@@ -1555,6 +1789,17 @@ impl TerminalActor {
         self.packets_sent
     }
 
+    /// Snapshot of a stateful virtual terminal, if the actor is using that adapter.
+    #[must_use]
+    pub fn virtual_snapshot(&self) -> Option<VirtualTerminalSnapshot> {
+        self.transport.inspect_virtual()
+    }
+
+    /// Drops or restores a virtual terminal connection for reconnect tests.
+    pub fn set_virtual_connected(&mut self, connected: bool) {
+        self.transport.set_virtual_connected(connected);
+    }
+
     /// Wires an [`FdPollerWaker`] into the underlying transport's OS hotplug notification port.
     pub fn set_hotplug_waker(&mut self, waker: Option<FdPollerWaker>) {
         self.transport.set_hotplug_waker(waker);
@@ -1570,6 +1815,72 @@ impl TerminalActor {
     #[must_use]
     pub fn has_pending_settle_packets(&self) -> bool {
         !self.pending_settle_packets.is_empty()
+    }
+
+    /// Drops deferred `OP_ASSET_*` packets from the settle queue.
+    ///
+    /// FIFO eviction can leave a truncated upload in that queue. After settle the host
+    /// re-streams complete assets from its BLAKE3 cache, so leftover chunks must not
+    /// race a later blit.
+    pub fn drop_pending_asset_packets(&mut self) -> usize {
+        let before = self.pending_settle_packets.len();
+        self.pending_settle_packets.retain(|packet| {
+            !matches!(
+                terminal_packet_opcode(packet),
+                Ok(OP_ASSET_BEGIN | OP_ASSET_CHUNK | OP_ASSET_COMMIT)
+            )
+        });
+        before.saturating_sub(self.pending_settle_packets.len())
+    }
+
+    /// Writes already-encoded packets immediately without flushing the settle queue.
+    ///
+    /// Used to resync PSRAM assets after settle and before deferred draw packets flush.
+    pub fn write_encoded_packets_now(
+        &mut self,
+        packets: Vec<Vec<u8>>,
+        now_mono_ms: u64,
+    ) -> Result<TerminalSubmitOutcome, HwError> {
+        let _ = self.sync_connection(now_mono_ms);
+        let packets_encoded = packets.len();
+        let bytes_encoded: usize = packets.iter().map(Vec::len).sum();
+        if !self.transport.is_connected() {
+            return Ok(TerminalSubmitOutcome {
+                packets_encoded,
+                packets_sent_now: 0,
+                packets_deferred_settling: 0,
+                bytes_encoded,
+                settled: false,
+                settle_remaining_ms: USB_SETTLE_DELAY_MS,
+                frame_paced: false,
+            });
+        }
+        if !self.is_settled(now_mono_ms) {
+            return Err(HwError::InvalidParams(
+                "write_encoded_packets_now requires a settled terminal".into(),
+            ));
+        }
+        let mut sent_now = 0usize;
+        for pkt in packets {
+            if let Err(err) = self.transport.write_cobs_packet(&pkt) {
+                let _ = self.sync_connection(now_mono_ms);
+                return Err(err);
+            }
+            self.packets_sent = self.packets_sent.saturating_add(1);
+            sent_now = sent_now.saturating_add(1);
+        }
+        if sent_now > 0 {
+            self.last_frame_tx_ms = Some(now_mono_ms);
+        }
+        Ok(TerminalSubmitOutcome {
+            packets_encoded,
+            packets_sent_now: sent_now,
+            packets_deferred_settling: 0,
+            bytes_encoded,
+            settled: true,
+            settle_remaining_ms: 0,
+            frame_paced: false,
+        })
     }
 
     /// Polls transport connection health / auto-open and re-arms the mandatory `250 ms`
@@ -2103,8 +2414,8 @@ mod macos_iokit {
     impl MacOsHidManager {
         pub(super) fn open(vid: u16, usage_page: u16) -> Result<Self, HidOpenError> {
             // Prepare CoreFoundation objects first so early `?` returns never leak `manager`.
-            let run_loop_mode =
-                cf_string(c"com.owo.hw-broker.hid").ok_or(HidOpenError::CoreFoundationInitFailed)?;
+            let run_loop_mode = cf_string(c"com.owo.hw-broker.hid")
+                .ok_or(HidOpenError::CoreFoundationInitFailed)?;
             let vid_key = cf_string(c"VendorID").ok_or(HidOpenError::CoreFoundationInitFailed)?;
             let vid_val =
                 cf_number_i32(i32::from(vid)).ok_or(HidOpenError::CoreFoundationInitFailed)?;
@@ -2464,10 +2775,8 @@ mod macos_iokit {
             // SAFETY: Associates `notify_port` with our dedicated serial GCD queue.
             unsafe { IONotificationPortSetDispatchQueue(notify_port.as_ptr(), queue.as_ptr()) };
 
-            let ctx_raw = std::sync::Arc::into_raw(std::sync::Arc::new(SerialNotifyCtx {
-                waker,
-                dirty,
-            }));
+            let ctx_raw =
+                std::sync::Arc::into_raw(std::sync::Arc::new(SerialNotifyCtx { waker, dirty }));
             // Construct `Self` immediately so every subsequent `?` early-return cleans up through
             // one audited `Drop` implementation (zero duplicated unsafe teardown).
             let mut watcher = Self {
@@ -2494,7 +2803,9 @@ mod macos_iokit {
                     &raw mut matched_raw,
                 )
             };
-            let matched_iter = (kr_match == 0).then(|| IoObject::new(matched_raw)).flatten()?;
+            let matched_iter = (kr_match == 0)
+                .then(|| IoObject::new(matched_raw))
+                .flatten()?;
             loop {
                 let next = unsafe { IOIteratorNext(matched_iter.0) };
                 if next == 0 {

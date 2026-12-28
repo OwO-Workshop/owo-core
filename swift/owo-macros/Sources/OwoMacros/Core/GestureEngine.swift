@@ -34,6 +34,7 @@ public struct GestureTimingConfig: Sendable, Equatable {
     public static let `default` = GestureTimingConfig()
 }
 
+/// Sole host-connected gesture classifier for OwO Pad, external HID keypads, and `CGEventTap`.
 /// Deterministic, clock-driven gesture state machine enforcing per-key capability masks:
 /// - `<= 60 ms` 3-key chord detection
 /// - `<= 280 ms` double-tap detection (requiring matching modifiers)

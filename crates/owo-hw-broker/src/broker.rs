@@ -4,6 +4,7 @@
 //! Enforces Infinite-Loop Guardrail #1 structurally: `hw.draw` is strictly one-way output and
 //! never emits `hw.input.*` events.
 
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::cobs::{
+    encode_asset_upload_packets, encode_audio_set_mute_cobs, encode_audio_stop_cobs,
     encode_draw_batch_cobs, AssetUploadOutcome, PsramAssetCache, TonePacket,
     DEFAULT_PSRAM_BUDGET_BYTES, DEFAULT_TONE_DUTY, DEFAULT_TONE_VOLUME,
 };
@@ -64,7 +66,7 @@ pub const PERMISSION_WATCH_TTL_MS: u64 = 120_000;
 /// Minimum monotonic interval (`1 s`) between TCC re-checks while watching.
 const PERMISSION_WATCH_POLL_INTERVAL_MS: u64 = 1_000;
 
-/// Event topic emitted on `owod` `EventBus` for hardware pad key presses/releases/chords.
+/// Event topic emitted on `owod` `EventBus` for hardware pad key press/release edges.
 pub const EVENT_TOPIC_INPUT_KEY: &str = "hw.input.key";
 
 /// Hardware adapter mode selected at startup.
@@ -549,7 +551,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             },
             cmd(
                 "inject",
-                "Inject deterministic in-process virtual hardware pad keys/chords and clock steps.",
+                "Inject deterministic in-process virtual hardware pad key edges and clock steps.",
                 RiskTier::Write,
                 false,
             ),
@@ -580,7 +582,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
         ],
         events: vec![EventSpec {
             topic: EVENT_TOPIC_INPUT_KEY.to_owned(),
-            description: "Hardware pad key press, release, and <=60ms chord event.".to_owned(),
+            description: "Hardware pad raw key press or release edge.".to_owned(),
             payload_schema: Some(empty_obj()),
             extra: Map::new(),
         }],
@@ -627,6 +629,11 @@ pub struct HwBroker {
     input_monitoring_checked_at_unix_ms: u64,
     permission_watch: Option<(u64, u64)>,
     last_session_wakeups: u64,
+    terminal_asset_digests: HashSet<String>,
+    pending_asset_sync: VecDeque<String>,
+    last_wire_audio_muted: bool,
+    pending_mute_sync: bool,
+    terminal_link_up: bool,
 }
 
 impl Drop for HwBroker {
@@ -702,12 +709,12 @@ impl HwBroker {
         live_os_proc_watch: bool,
         connected_at_ms: u64,
     ) -> Result<Self, HwError> {
-        let permissions_backend: Arc<dyn PermissionBackend> = if adapter_mode == AdapterMode::RealUsb
-        {
-            Arc::new(SystemPermissionBackend)
-        } else {
-            Arc::new(AlwaysGrantedPermissionBackend)
-        };
+        let permissions_backend: Arc<dyn PermissionBackend> =
+            if adapter_mode == AdapterMode::RealUsb {
+                Arc::new(SystemPermissionBackend)
+            } else {
+                Arc::new(AlwaysGrantedPermissionBackend)
+            };
         Self::with_transports_and_permissions(
             adapter_mode,
             clock,
@@ -735,8 +742,8 @@ impl HwBroker {
         connected_at_ms: u64,
     ) -> Result<Self, HwError> {
         let virtual_pad = adapter_mode != AdapterMode::RealUsb && pad_transport.is_connected();
-        let virtual_terminal =
-            adapter_mode != AdapterMode::RealUsb && term_transport.is_connected();
+        let terminal_connected_at_init = term_transport.is_connected();
+        let virtual_terminal = adapter_mode != AdapterMode::RealUsb && terminal_connected_at_init;
         let initial_awake = adapter_mode == AdapterMode::SimWindow
             || (adapter_mode == AdapterMode::RealUsb && term_transport.is_connected());
         let mut leases = SurfaceLeaseStack::new(live_os_proc_watch)?;
@@ -774,6 +781,11 @@ impl HwBroker {
             input_monitoring_checked_at_unix_ms: unix_now_ms(),
             permission_watch: None,
             last_session_wakeups: 0,
+            terminal_asset_digests: HashSet::new(),
+            pending_asset_sync: VecDeque::new(),
+            last_wire_audio_muted: false,
+            pending_mute_sync: false,
+            terminal_link_up: terminal_connected_at_init,
         })
     }
 
@@ -812,6 +824,11 @@ impl HwBroker {
     #[must_use]
     pub const fn terminal(&self) -> &TerminalActor {
         &self.terminal
+    }
+
+    /// Mutable terminal actor access for reconnect tests and sim adapters.
+    pub fn terminal_mut(&mut self) -> &mut TerminalActor {
+        &mut self.terminal
     }
 
     /// Builds the current `hw.display_active` state projection.
@@ -889,7 +906,10 @@ impl HwBroker {
                     PermissionActionTaken::AlreadyGranted
                 }
             }
-            (RequestPermissionMode::Prompt | RequestPermissionMode::Auto, PermissionStatus::Granted) => {
+            (
+                RequestPermissionMode::Prompt | RequestPermissionMode::Auto,
+                PermissionStatus::Granted,
+            ) => {
                 self.attempt_pad_reopen_after_grant();
                 PermissionActionTaken::AlreadyGranted
             }
@@ -984,8 +1004,7 @@ impl HwBroker {
             return false;
         };
         let expired = now_mono_ms >= deadline;
-        let probe_due =
-            now_mono_ms.saturating_sub(last_probe) >= PERMISSION_WATCH_POLL_INTERVAL_MS;
+        let probe_due = now_mono_ms.saturating_sub(last_probe) >= PERMISSION_WATCH_POLL_INTERVAL_MS;
         if !expired && !probe_due {
             return false;
         }
@@ -1150,6 +1169,9 @@ impl HwBroker {
                 self.leases.set_display_awake(true);
             }
         }
+        // Stream queued PSRAM assets before flushing deferred draw packets so a blit
+        // that waited out the settle window cannot race ahead of its upload.
+        self.sync_terminal_link_and_wire(now)?;
         if let Err(err) = self.terminal.flush_settled(now) {
             if matches!(err, HwError::DeviceOffline(_)) {
                 let _ = self.terminal.sync_connection(now);
@@ -1158,6 +1180,7 @@ impl HwBroker {
                 return Err(err);
             }
         }
+        self.sync_terminal_link_and_wire(now)?;
         let idle_ms = now.saturating_sub(self.last_draw_mono_ms);
         self.leases.update_active_burn_in_shift(idle_ms);
 
@@ -1228,13 +1251,18 @@ impl HwBroker {
         Ok(tr)
     }
 
-    /// Uploads an RGB565 asset into the BLAKE3 PSRAM cache.
+    /// Uploads an RGB565 asset into the host BLAKE3 PSRAM cache and streams
+    /// `OP_ASSET_BEGIN`/`CHUNK`/`COMMIT` to a connected terminal.
     pub fn asset_upload(
         &mut self,
         params: AssetUploadParams,
     ) -> Result<AssetUploadOutcome, HwError> {
-        self.psram
-            .upload_rgb565(params.width, params.height, params.pixels_rgb565)
+        let now = self.now_mono_ms();
+        let outcome =
+            self.psram
+                .upload_rgb565(params.width, params.height, params.pixels_rgb565)?;
+        self.sync_asset_to_terminal(&outcome.asset_blake3, now)?;
+        Ok(outcome)
     }
 
     /// Validates and dispatches a generic `hw.tone` buzzer packet over COBS, honoring Tier 3
@@ -1390,6 +1418,12 @@ impl HwBroker {
         // Pre-validate all commands (scale limits, cached BlitAsset digests) and `< 2 KB` COBS
         // packet framing BEFORE mutating any framebuffer so failures leave zero torn state.
         Rgb565Framebuffer::validate_cmds(&params.commands, &self.psram)?;
+        self.sync_terminal_link_and_wire(now)?;
+        for cmd in &params.commands {
+            if let DrawCmd::BlitAsset { asset_blake3, .. } = cmd {
+                self.sync_asset_to_terminal(asset_blake3, now)?;
+            }
+        }
         let encoded_packets = encode_draw_batch_cobs(&params.commands)?;
 
         let visible =
@@ -1481,7 +1515,11 @@ impl HwBroker {
                     let now = self.advance_ms(*ms);
                     advanced_ms = advanced_ms.saturating_add(*ms);
                     let _ = self.sweep_expired_and_apply(now)?;
+                    // Resync PSRAM before flushing deferred draw packets so a blit that
+                    // waited out the settle window cannot race ahead of its upload.
+                    self.sync_terminal_link_and_wire(now)?;
                     let _ = self.terminal.flush_settled(now)?;
+                    self.sync_terminal_link_and_wire(now)?;
                     let _ = self.poll_permission_watch(now);
                 }
                 other => {
@@ -1750,15 +1788,143 @@ impl HwBroker {
         now_mono_ms: u64,
     ) -> Result<bool, HwError> {
         if !tr.active_tier_changed && tr.released_lease_ids.is_empty() {
+            self.sync_audio_mute_wire(now_mono_ms)?;
             return Ok(false);
         }
         if !tr.resume_cmds.is_empty() {
+            self.sync_terminal_assets(now_mono_ms)?;
+            for cmd in &tr.resume_cmds {
+                if let DrawCmd::BlitAsset { asset_blake3, .. } = cmd {
+                    self.sync_asset_to_terminal(asset_blake3, now_mono_ms)?;
+                }
+            }
             let _ = self
                 .terminal
                 .submit_draw_cmds(&tr.resume_cmds, now_mono_ms)?;
         }
+        self.sync_audio_mute_wire(now_mono_ms)?;
         self.sync_sim_window_frame();
         Ok(true)
+    }
+
+    fn sync_terminal_link_and_wire(&mut self, now_mono_ms: u64) -> Result<(), HwError> {
+        let connected = self.terminal.is_connected();
+        if self.terminal_link_up && !connected {
+            self.terminal_asset_digests.clear();
+            self.pending_asset_sync.clear();
+            self.last_wire_audio_muted = false;
+            self.pending_mute_sync = self.leases.audio_muted();
+        }
+        if !self.terminal_link_up && connected {
+            self.terminal_asset_digests.clear();
+            self.pending_asset_sync = self.psram.digests().into();
+            self.pending_mute_sync = true;
+        }
+        self.terminal_link_up = connected;
+        if !connected {
+            return Ok(());
+        }
+        if !self.terminal.is_settled(now_mono_ms) {
+            return Ok(());
+        }
+        self.sync_terminal_assets(now_mono_ms)?;
+        if self.pending_mute_sync || self.leases.audio_muted() != self.last_wire_audio_muted {
+            self.sync_audio_mute_wire(now_mono_ms)?;
+        }
+        Ok(())
+    }
+
+    fn sync_terminal_assets(&mut self, now_mono_ms: u64) -> Result<(), HwError> {
+        if !self.terminal.is_connected() || !self.terminal.is_settled(now_mono_ms) {
+            return Ok(());
+        }
+        // Truncated settle-queue uploads cannot complete after FIFO eviction. Drop them
+        // and re-stream every host-cached digest before deferred blits flush.
+        let _ = self.terminal.drop_pending_asset_packets();
+        if self.pending_asset_sync.is_empty() && !self.psram.is_empty() {
+            self.pending_asset_sync = self.psram.digests().into();
+        }
+        while let Some(digest) = self.pending_asset_sync.pop_front() {
+            self.stream_asset_packets(&digest, now_mono_ms)?;
+        }
+        let _ = self.terminal.flush_settled(now_mono_ms)?;
+        Ok(())
+    }
+
+    fn sync_asset_to_terminal(&mut self, digest: &str, now_mono_ms: u64) -> Result<(), HwError> {
+        if !self.terminal.is_connected() {
+            return Ok(());
+        }
+        if self.terminal_asset_digests.contains(digest) {
+            return Ok(());
+        }
+        if !self.terminal.is_settled(now_mono_ms) {
+            if !self
+                .pending_asset_sync
+                .iter()
+                .any(|queued| queued == digest)
+            {
+                self.pending_asset_sync.push_back(digest.to_owned());
+            }
+            return Ok(());
+        }
+        self.stream_asset_packets(digest, now_mono_ms)
+    }
+
+    fn stream_asset_packets(&mut self, digest: &str, now_mono_ms: u64) -> Result<(), HwError> {
+        if self.terminal_asset_digests.contains(digest) {
+            return Ok(());
+        }
+        let Some(asset) = self.psram.get(digest) else {
+            return Ok(());
+        };
+        let packets =
+            encode_asset_upload_packets(digest, asset.width, asset.height, &asset.pixels_rgb565)?;
+        if self.terminal.is_settled(now_mono_ms) {
+            // Write immediately so a post-settle resync cannot flush deferred blits first.
+            let _ = self
+                .terminal
+                .write_encoded_packets_now(packets, now_mono_ms)?;
+            self.terminal_asset_digests.insert(digest.to_owned());
+        } else {
+            let _ = self.terminal.submit_encoded_packets(packets, now_mono_ms)?;
+            if !self
+                .pending_asset_sync
+                .iter()
+                .any(|queued| queued == digest)
+            {
+                self.pending_asset_sync.push_back(digest.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_audio_mute_wire(&mut self, now_mono_ms: u64) -> Result<(), HwError> {
+        let muted = self.leases.audio_muted();
+        if !self.terminal.is_connected() {
+            self.pending_mute_sync = muted;
+            self.last_wire_audio_muted = false;
+            return Ok(());
+        }
+        if !self.terminal.is_settled(now_mono_ms) {
+            self.pending_mute_sync = true;
+            return Ok(());
+        }
+        if muted && (!self.last_wire_audio_muted || self.pending_mute_sync) {
+            let stop = encode_audio_stop_cobs()?;
+            let mute = encode_audio_set_mute_cobs(true, true)?;
+            let _ = self
+                .terminal
+                .submit_encoded_packets(vec![stop, mute], now_mono_ms)?;
+        } else if !muted && self.last_wire_audio_muted {
+            let unmute = encode_audio_set_mute_cobs(false, true)?;
+            let _ = self
+                .terminal
+                .submit_encoded_packets(vec![unmute], now_mono_ms)?;
+        }
+        self.last_wire_audio_muted = muted;
+        self.pending_mute_sync = false;
+        Ok(())
     }
 
     fn sync_sim_window_frame(&self) {
@@ -1871,9 +2037,10 @@ pub fn run_owod_service_loop_with_wake(
     }
     if exit == RunnerExit::SecurityHalted {
         return Err(HwError::Ctl(CtlError::PeerAuth(
-            runner
-                .last_error()
-                .map_or_else(|| "hub peer security check failed".to_owned(), ToString::to_string),
+            runner.last_error().map_or_else(
+                || "hub peer security check failed".to_owned(),
+                ToString::to_string,
+            ),
         )));
     }
     Ok(())
@@ -2148,7 +2315,11 @@ fn serve_hw_session(
             Envelope::Ping { ts_ms } => {
                 write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
             }
-            Envelope::Notify { ref method, ref params, .. } if method == "hub.draining" => {
+            Envelope::Notify {
+                ref method,
+                ref params,
+                ..
+            } if method == "hub.draining" => {
                 return Ok(SessionExit::Draining {
                     reconnect_after_ms: parse_hub_draining_reconnect_ms(params),
                 });
@@ -2535,8 +2706,8 @@ fn status_obj_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Ma
 }
 
 fn decode_rgba_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), HwError> {
-    let decoded = owo_packs::decode_png_rgba(png)
-        .map_err(|err| HwError::PngEncoding(err.to_string()))?;
+    let decoded =
+        owo_packs::decode_png_rgba(png).map_err(|err| HwError::PngEncoding(err.to_string()))?;
     Ok((decoded.width, decoded.height, decoded.rgba))
 }
 
@@ -2827,8 +2998,8 @@ mod tests {
             1_000,
         )?;
         let state = broker.permissions_state();
-        let json = serde_json::to_value(&state)
-            .map_err(|err| HwError::InvalidParams(err.to_string()))?;
+        let json =
+            serde_json::to_value(&state).map_err(|err| HwError::InvalidParams(err.to_string()))?;
         assert_eq!(state.items.len(), 1);
         assert_eq!(state.permissions.len(), 1);
         assert_eq!(json["items"][0]["id"], json["permissions"][0]["id"]);

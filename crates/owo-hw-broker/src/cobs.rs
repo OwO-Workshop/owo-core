@@ -18,15 +18,42 @@ pub const DEFAULT_PSRAM_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 /// Binary wire protocol version for `OwO Terminal` `DrawCmd` COBS packets.
 pub const DRAW_WIRE_VERSION: u8 = 1;
 
-const OP_CLEAR: u8 = 0x01;
-const OP_FILL_RECT: u8 = 0x02;
-const OP_DRAW_RECT: u8 = 0x03;
-const OP_BLIT_ASSET: u8 = 0x04;
-const OP_DRAW_TEXT: u8 = 0x05;
-const OP_SET_BRIGHTNESS: u8 = 0x06;
-const OP_PRESENT: u8 = 0x07;
+/// `DrawCmd::Clear` opcode inside COBS wire version 1.
+pub const OP_CLEAR: u8 = 0x01;
+/// `DrawCmd::FillRect` opcode inside COBS wire version 1.
+pub const OP_FILL_RECT: u8 = 0x02;
+/// `DrawCmd::DrawRect` opcode inside COBS wire version 1.
+pub const OP_DRAW_RECT: u8 = 0x03;
+/// `DrawCmd::BlitAsset` opcode inside COBS wire version 1.
+pub const OP_BLIT_ASSET: u8 = 0x04;
+/// `DrawCmd::DrawText` opcode inside COBS wire version 1.
+pub const OP_DRAW_TEXT: u8 = 0x05;
+/// `DrawCmd::SetBrightness` opcode inside COBS wire version 1.
+pub const OP_SET_BRIGHTNESS: u8 = 0x06;
+/// `DrawCmd::Present` opcode inside COBS wire version 1.
+pub const OP_PRESENT: u8 = 0x07;
 /// Terminal buzzer/tone opcode (`hw.tone`) inside COBS wire version 1.
 pub const OP_TONE: u8 = 0x08;
+/// Firmware alias for tone playback using Q15 gain (`OP_AUDIO_PLAY_TONE`).
+pub const OP_AUDIO_PLAY_TONE: u8 = 0x10;
+/// Firmware named-cue playback opcode.
+pub const OP_AUDIO_PLAY_CUE: u8 = 0x11;
+/// Stop in-flight terminal audio immediately.
+pub const OP_AUDIO_STOP: u8 = 0x12;
+/// Set terminal mute (`muted`, `tier3`) as two `0/1` bytes.
+pub const OP_AUDIO_SET_MUTE: u8 = 0x13;
+/// Set terminal audio volume as Q15 gain.
+pub const OP_AUDIO_SET_VOLUME: u8 = 0x14;
+/// Begin a chunked PSRAM asset upload (`digest`, `width`, `height`).
+pub const OP_ASSET_BEGIN: u8 = 0x20;
+/// Continue a chunked PSRAM asset upload (`offset`, `len`, `bytes`).
+pub const OP_ASSET_CHUNK: u8 = 0x21;
+/// Commit a chunked PSRAM asset upload after BLAKE3 verification.
+pub const OP_ASSET_COMMIT: u8 = 0x22;
+/// Canonical BLAKE3 digest length in bytes.
+pub const BLAKE3_OUT_LEN: usize = 32;
+/// Maximum RGB565 payload bytes in one `OP_ASSET_CHUNK` packet so the COBS frame stays `< 2 KB`.
+pub const MAX_ASSET_CHUNK_PAYLOAD_BYTES: usize = 1_536;
 
 /// Minimum audible tone frequency in Hertz (`20 Hz`, matching `owo_ctl::AudioCmd::PlayTone`).
 pub const MIN_TONE_FREQ_HZ: u16 = 20;
@@ -591,7 +618,259 @@ pub fn decode_tone_packet_cobs(packet: &[u8]) -> Result<TonePacket, HwError> {
     Ok(tone)
 }
 
-/// Validates any `< 2 KB` COBS-framed `OwO Terminal` packet (`DrawCmd` batch or `TonePacket`).
+/// Encodes one count-1 terminal packet: `[version, 1, opcode, payload...]`.
+fn encode_counted_opcode_packet(opcode: u8, payload: &[u8]) -> Result<Vec<u8>, HwError> {
+    let mut raw = Vec::with_capacity(3 + payload.len());
+    raw.push(DRAW_WIRE_VERSION);
+    raw.push(1u8);
+    raw.push(opcode);
+    raw.extend_from_slice(payload);
+    let encoded = cobs_encode(&raw);
+    if encoded.len() >= MAX_COBS_PACKET_BYTES {
+        return Err(HwError::PacketTooLarge {
+            actual: encoded.len(),
+            limit: MAX_COBS_PACKET_BYTES - 1,
+        });
+    }
+    Ok(encoded)
+}
+
+/// Encodes `OP_AUDIO_STOP` (`0x12`) as a `< 2 KB` COBS packet.
+pub fn encode_audio_stop_cobs() -> Result<Vec<u8>, HwError> {
+    encode_counted_opcode_packet(OP_AUDIO_STOP, &[])
+}
+
+/// Encodes `OP_AUDIO_SET_MUTE` (`0x13`) with `muted`/`tier3` flags (`0` or `1`).
+pub fn encode_audio_set_mute_cobs(muted: bool, tier3: bool) -> Result<Vec<u8>, HwError> {
+    encode_counted_opcode_packet(OP_AUDIO_SET_MUTE, &[u8::from(muted), u8::from(tier3)])
+}
+
+/// Encodes `OP_ASSET_BEGIN` (`0x20`) for a BLAKE3 digest and RGB565 dimensions.
+pub fn encode_asset_begin_cobs(
+    digest: &[u8; 32],
+    width: u16,
+    height: u16,
+) -> Result<Vec<u8>, HwError> {
+    if width == 0 || height == 0 {
+        return Err(HwError::InvalidParams(
+            "asset begin dimensions must be >= 1x1".into(),
+        ));
+    }
+    let mut payload = Vec::with_capacity(BLAKE3_OUT_LEN + 4);
+    payload.extend_from_slice(digest);
+    payload.extend_from_slice(&width.to_le_bytes());
+    payload.extend_from_slice(&height.to_le_bytes());
+    encode_counted_opcode_packet(OP_ASSET_BEGIN, &payload)
+}
+
+/// Encodes one `OP_ASSET_CHUNK` (`0x21`) at `offset` with `1..=MAX_ASSET_CHUNK_PAYLOAD_BYTES`.
+pub fn encode_asset_chunk_cobs(offset: u32, bytes: &[u8]) -> Result<Vec<u8>, HwError> {
+    if bytes.is_empty() || bytes.len() > MAX_ASSET_CHUNK_PAYLOAD_BYTES {
+        return Err(HwError::InvalidParams(format!(
+            "asset chunk length {} outside 1..={MAX_ASSET_CHUNK_PAYLOAD_BYTES}",
+            bytes.len()
+        )));
+    }
+    let clen = u16::try_from(bytes.len())
+        .map_err(|_| HwError::InvalidParams("asset chunk length does not fit in u16".into()))?;
+    let mut payload = Vec::with_capacity(6 + bytes.len());
+    payload.extend_from_slice(&offset.to_le_bytes());
+    payload.extend_from_slice(&clen.to_le_bytes());
+    payload.extend_from_slice(bytes);
+    encode_counted_opcode_packet(OP_ASSET_CHUNK, &payload)
+}
+
+/// Encodes `OP_ASSET_COMMIT` (`0x22`) for a BLAKE3 digest.
+pub fn encode_asset_commit_cobs(digest: &[u8; 32]) -> Result<Vec<u8>, HwError> {
+    encode_counted_opcode_packet(OP_ASSET_COMMIT, digest)
+}
+
+/// Builds the ordered `< 2 KB` COBS packets that upload one RGB565 asset to terminal PSRAM.
+pub fn encode_asset_upload_packets(
+    digest_hex: &str,
+    width: u16,
+    height: u16,
+    pixels_rgb565: &[u16],
+) -> Result<Vec<Vec<u8>>, HwError> {
+    let digest = parse_blake3_hex(digest_hex)?;
+    let expected = usize::from(width)
+        .checked_mul(usize::from(height))
+        .ok_or_else(|| HwError::InvalidParams("PSRAM asset dimension overflow".into()))?;
+    if pixels_rgb565.len() != expected {
+        return Err(HwError::InvalidParams(format!(
+            "PSRAM asset pixel count {} does not match {width}x{height} ({expected})",
+            pixels_rgb565.len()
+        )));
+    }
+    let mut raw_pixels = Vec::with_capacity(expected.saturating_mul(2));
+    for &px in pixels_rgb565 {
+        raw_pixels.extend_from_slice(&px.to_le_bytes());
+    }
+    let mut packets = Vec::new();
+    packets.push(encode_asset_begin_cobs(&digest, width, height)?);
+    let mut offset = 0usize;
+    while offset < raw_pixels.len() {
+        let end = offset
+            .saturating_add(MAX_ASSET_CHUNK_PAYLOAD_BYTES)
+            .min(raw_pixels.len());
+        let chunk = raw_pixels
+            .get(offset..end)
+            .ok_or_else(|| HwError::InvalidParams("asset chunk slice out of range".into()))?;
+        let offset_u32 = u32::try_from(offset)
+            .map_err(|_| HwError::InvalidParams("asset chunk offset overflow".into()))?;
+        packets.push(encode_asset_chunk_cobs(offset_u32, chunk)?);
+        offset = end;
+    }
+    packets.push(encode_asset_commit_cobs(&digest)?);
+    Ok(packets)
+}
+
+fn decode_counted_packet(packet: &[u8]) -> Result<Vec<u8>, HwError> {
+    if packet.len() >= MAX_COBS_PACKET_BYTES {
+        return Err(HwError::PacketTooLarge {
+            actual: packet.len(),
+            limit: MAX_COBS_PACKET_BYTES - 1,
+        });
+    }
+    let raw = cobs_decode(packet)?;
+    if raw.len() < 3 {
+        return Err(HwError::InvalidParams(
+            "decoded terminal packet shorter than 3-byte header".into(),
+        ));
+    }
+    if raw[0] != DRAW_WIRE_VERSION {
+        return Err(HwError::InvalidParams(format!(
+            "unsupported terminal wire version {}",
+            raw[0]
+        )));
+    }
+    if raw[1] != 1 {
+        return Err(HwError::InvalidParams(format!(
+            "counted terminal packet command count {} must be 1",
+            raw[1]
+        )));
+    }
+    Ok(raw)
+}
+
+/// Decodes `OP_AUDIO_SET_MUTE` into `(muted, tier3)`.
+pub fn decode_audio_set_mute_cobs(packet: &[u8]) -> Result<(bool, bool), HwError> {
+    let raw = decode_counted_packet(packet)?;
+    if raw.len() != 5 || raw[2] != OP_AUDIO_SET_MUTE {
+        return Err(HwError::InvalidParams(
+            "audio mute packet must be opcode 0x13 plus two flag bytes".into(),
+        ));
+    }
+    if raw[3] > 1 || raw[4] > 1 {
+        return Err(HwError::InvalidParams(
+            "audio mute flags must be 0 or 1".into(),
+        ));
+    }
+    Ok((raw[3] == 1, raw[4] == 1))
+}
+
+/// Returns the first opcode of a decoded count-1 or draw-batch terminal packet.
+pub fn terminal_packet_opcode(packet: &[u8]) -> Result<u8, HwError> {
+    if packet.len() >= MAX_COBS_PACKET_BYTES {
+        return Err(HwError::PacketTooLarge {
+            actual: packet.len(),
+            limit: MAX_COBS_PACKET_BYTES - 1,
+        });
+    }
+    let raw = cobs_decode(packet)?;
+    raw.get(2)
+        .copied()
+        .ok_or_else(|| HwError::InvalidParams("decoded terminal packet missing opcode".into()))
+}
+
+fn validate_audio_or_asset_packet(raw: &[u8]) -> Result<(), HwError> {
+    let opcode = raw[2];
+    match opcode {
+        OP_AUDIO_STOP => {
+            if raw.len() != 3 {
+                return Err(HwError::InvalidParams(
+                    "OP_AUDIO_STOP packet must be 3 bytes".into(),
+                ));
+            }
+        }
+        OP_AUDIO_SET_MUTE => {
+            if raw.len() != 5 || raw[3] > 1 || raw[4] > 1 {
+                return Err(HwError::InvalidParams(
+                    "OP_AUDIO_SET_MUTE requires muted/tier3 flags of 0 or 1".into(),
+                ));
+            }
+        }
+        OP_AUDIO_SET_VOLUME => {
+            if raw.len() != 5 {
+                return Err(HwError::InvalidParams(
+                    "OP_AUDIO_SET_VOLUME requires a Q15 u16 payload".into(),
+                ));
+            }
+        }
+        OP_AUDIO_PLAY_TONE => {
+            if raw.len() != 9 {
+                return Err(HwError::InvalidParams(
+                    "OP_AUDIO_PLAY_TONE requires freq, duration, and Q15 gain".into(),
+                ));
+            }
+        }
+        OP_AUDIO_PLAY_CUE => {
+            if raw.len() < 6 {
+                return Err(HwError::InvalidParams(
+                    "OP_AUDIO_PLAY_CUE packet truncated".into(),
+                ));
+            }
+            let cue_len = usize::from(raw[3]);
+            if cue_len == 0 || cue_len > 64 || raw.len() != 4 + cue_len + 2 {
+                return Err(HwError::InvalidParams(
+                    "OP_AUDIO_PLAY_CUE length must be 1..=64 plus Q15 gain".into(),
+                ));
+            }
+        }
+        OP_ASSET_BEGIN => {
+            if raw.len() != 3 + BLAKE3_OUT_LEN + 4 {
+                return Err(HwError::InvalidParams(
+                    "OP_ASSET_BEGIN requires digest, width, and height".into(),
+                ));
+            }
+            let width = u16::from_le_bytes([raw[35], raw[36]]);
+            let height = u16::from_le_bytes([raw[37], raw[38]]);
+            if width == 0 || height == 0 {
+                return Err(HwError::InvalidParams(
+                    "OP_ASSET_BEGIN dimensions must be >= 1x1".into(),
+                ));
+            }
+        }
+        OP_ASSET_CHUNK => {
+            if raw.len() < 9 {
+                return Err(HwError::InvalidParams(
+                    "OP_ASSET_CHUNK packet truncated".into(),
+                ));
+            }
+            let clen = usize::from(u16::from_le_bytes([raw[7], raw[8]]));
+            if clen == 0 || raw.len() != 9 + clen {
+                return Err(HwError::InvalidParams(
+                    "OP_ASSET_CHUNK length must match payload bytes".into(),
+                ));
+            }
+        }
+        OP_ASSET_COMMIT => {
+            if raw.len() != 3 + BLAKE3_OUT_LEN {
+                return Err(HwError::InvalidParams(
+                    "OP_ASSET_COMMIT requires a 32-byte digest".into(),
+                ));
+            }
+        }
+        other => {
+            return Err(HwError::InvalidParams(format!(
+                "unknown terminal opcode 0x{other:02X}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates any `< 2 KB` COBS-framed `OwO Terminal` packet (draw, tone, audio, or PSRAM asset).
 pub fn validate_terminal_packet_cobs(packet: &[u8]) -> Result<(), HwError> {
     if packet.len() >= MAX_COBS_PACKET_BYTES {
         return Err(HwError::PacketTooLarge {
@@ -600,10 +879,24 @@ pub fn validate_terminal_packet_cobs(packet: &[u8]) -> Result<(), HwError> {
         });
     }
     let raw = cobs_decode(packet)?;
-    if raw.get(2) == Some(&OP_TONE) {
-        let _ = decode_tone_packet_cobs(packet)?;
-    } else {
-        let _ = decode_draw_packet_cobs(packet)?;
+    match raw.get(2).copied() {
+        Some(OP_TONE) => {
+            let _ = decode_tone_packet_cobs(packet)?;
+        }
+        Some(
+            OP_AUDIO_PLAY_TONE | OP_AUDIO_PLAY_CUE | OP_AUDIO_STOP | OP_AUDIO_SET_MUTE
+            | OP_AUDIO_SET_VOLUME | OP_ASSET_BEGIN | OP_ASSET_CHUNK | OP_ASSET_COMMIT,
+        ) => {
+            if raw.len() < 3 || raw[0] != DRAW_WIRE_VERSION || raw[1] != 1 {
+                return Err(HwError::InvalidParams(
+                    "audio/asset packets require wire version 1 and command count 1".into(),
+                ));
+            }
+            validate_audio_or_asset_packet(&raw)?;
+        }
+        _ => {
+            let _ = decode_draw_packet_cobs(packet)?;
+        }
     }
     Ok(())
 }
@@ -786,6 +1079,12 @@ impl PsramAssetCache {
     #[must_use]
     pub fn contains(&self, blake3: &str) -> bool {
         self.entries.contains_key(blake3)
+    }
+
+    /// Returns cached BLAKE3 digests in insertion/LRU order for terminal re-sync.
+    #[must_use]
+    pub fn digests(&self) -> Vec<String> {
+        self.lru_order.iter().cloned().collect()
     }
 
     /// Looks up an asset by BLAKE3 digest without mutating LRU order.

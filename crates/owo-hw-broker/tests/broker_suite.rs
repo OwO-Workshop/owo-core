@@ -15,16 +15,18 @@ use owo_ctl::{
     MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use owo_hw_broker::{
-    build_ability_manifest, compute_asset_blake3, decode_pad_key_report, encode_draw_batch_cobs,
-    encode_pad_heartbeat_report, encode_pad_key_report, rgb8_to_rgb565, run_headless_self_capture,
-    run_owod_service_loop, run_sim_attach_client_loop, sha256_hex, AdapterMode, AssetUploadParams,
-    AudioPolicy, DrawRequestParams, HwBroker, HwBrokerConfig, HwError, LeaseAcquireParams,
-    LeaseOwnerIdentity, LeaseReleaseParams, LeaseTier, PadActor, PadKey, PadTransport,
-    RealUsbPadTransport, RealUsbTerminalTransport, SimRequestParams, SimWindowBridge,
-    SimWindowLayout, TerminalActor, TerminalTransport, VirtualPadTransport,
-    VirtualTerminalTransport, DEFAULT_PSRAM_BUDGET_BYTES, DISPLAY_HEIGHT, DISPLAY_WIDTH,
-    EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID,
-    MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS, PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS,
+    build_ability_manifest, cobs_decode, cobs_encode, compute_asset_blake3, decode_pad_key_report,
+    encode_asset_upload_packets, encode_audio_set_mute_cobs, encode_audio_stop_cobs,
+    encode_draw_batch_cobs, encode_pad_heartbeat_report, encode_pad_key_report,
+    encode_tone_packet_cobs, rgb8_to_rgb565, run_headless_self_capture, run_owod_service_loop,
+    run_sim_attach_client_loop, sha256_hex, AdapterMode, AssetUploadParams, AudioPolicy,
+    DrawRequestParams, HwBroker, HwBrokerConfig, HwError, LeaseAcquireParams, LeaseOwnerIdentity,
+    LeaseReleaseParams, LeaseTier, PadActor, PadKey, PadTransport, RealUsbPadTransport,
+    RealUsbTerminalTransport, SimRequestParams, SimWindowBridge, SimWindowLayout, TerminalActor,
+    TerminalTransport, TonePacket, ToneRequestParams, VirtualPadTransport,
+    VirtualTerminalTransport, BURN_IN_OFFSETS, DEFAULT_PSRAM_BUDGET_BYTES, DISPLAY_HEIGHT,
+    DISPLAY_WIDTH, EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS,
+    OP_AUDIO_SET_MUTE, OP_AUDIO_STOP, OP_TONE, PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS,
     RAW_HID_REPORT_LEN, RAW_HID_USAGE_PAGE, STATE_KEY_DISPLAY_ACTIVE, USB_SETTLE_DELAY_MS,
     USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
@@ -237,14 +239,14 @@ fn standalone_pad_operates_with_zero_terminals_and_tracks_heartbeat_fallback() -
         extra: Map::new(),
     })?;
     assert_eq!(inject.events_emitted.len(), 3);
-    let chord_ev = inject
+    let third = inject
         .events_emitted
         .last()
         .ok_or("expected 3rd key event")?;
-    assert_eq!(
-        chord_ev.chord.as_deref(),
-        Some(&["k1".to_owned(), "k2".to_owned(), "k3".to_owned()][..])
-    );
+    assert_eq!(third.key_id, "k3");
+    assert!(third.pressed);
+    assert_eq!(third.active_keys, vec!["k1", "k2", "k3"]);
+    assert_eq!(third.chord, None, "broker must emit raw edges, not chords");
 
     // Verify firmware keyboard fallback detection when heartbeat stops for >= 1500 ms.
     let mut pad = PadActor::new(Box::new(VirtualPadTransport::new("pad-hb")));
@@ -1547,9 +1549,11 @@ fn sim_window_bridge_true_press_hold_chord_and_atomic_snapshot() -> TestResult {
     );
     let (_, chord_events) = broker.tick(Duration::ZERO)?;
     assert_eq!(chord_events.len(), 1);
+    assert_eq!(chord_events[0].key_id, "k3");
+    assert_eq!(chord_events[0].active_keys, vec!["k1", "k2", "k3"]);
     assert_eq!(
-        chord_events[0].chord.as_deref(),
-        Some(&["k1".to_owned(), "k2".to_owned(), "k3".to_owned()][..])
+        chord_events[0].chord, None,
+        "broker must emit raw edges, not chords"
     );
     Ok(())
 }
@@ -2965,5 +2969,676 @@ fn zero_wakeup_hw_broker_idles_at_zero_hz_and_wakes_on_evfilt_proc_and_hotplug()
     drop(wake_pipe);
     drop(client);
     server.stop();
+    Ok(())
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if !hex.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16).ok_or("bad hex")?;
+        let lo = (bytes[i + 1] as char).to_digit(16).ok_or("bad hex")?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn virtual_broker(now_ms: u64, budget: usize) -> Result<(HwBroker, Arc<ManualClock>), HwError> {
+    let clock = Arc::new(ManualClock::new(now_ms));
+    let broker = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: None,
+            socket_path: None,
+            psram_budget_bytes: budget,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    Ok((broker, clock))
+}
+
+#[test]
+fn canonical_wire_spec_matches_rust_constants_and_golden_vectors() -> TestResult {
+    let spec: Value = serde_json::from_str(include_str!("../../../spec/hardware-wire/wire.json"))?;
+    assert_eq!(spec["draw_wire_version"], 1);
+    assert_eq!(spec["max_cobs_packet_bytes"], MAX_COBS_PACKET_BYTES);
+    assert_eq!(spec["usb_settle_delay_ms"], USB_SETTLE_DELAY_MS);
+    assert_eq!(spec["display_width"], DISPLAY_WIDTH);
+    assert_eq!(spec["display_height"], DISPLAY_HEIGHT);
+    assert_eq!(spec["pad"]["usb_vid"], USB_VID_OWO_PAD);
+    assert_eq!(spec["terminal"]["usb_vid"], USB_VID_OWO_TERMINAL);
+    assert_eq!(spec["terminal"]["opcodes"]["tone"], OP_TONE);
+    assert_eq!(
+        spec["terminal"]["opcodes"]["audio_set_mute"],
+        OP_AUDIO_SET_MUTE
+    );
+    assert_eq!(spec["terminal"]["opcodes"]["audio_stop"], OP_AUDIO_STOP);
+    assert_eq!(spec["pad"]["raw_hid_usage_page"], RAW_HID_USAGE_PAGE);
+    let offsets = spec["burn_in_offsets"]
+        .as_array()
+        .ok_or("burn_in_offsets")?;
+    assert_eq!(offsets.len(), BURN_IN_OFFSETS.len());
+    for (idx, pair) in offsets.iter().enumerate() {
+        let xy = pair.as_array().ok_or("offset pair")?;
+        assert_eq!(xy[0].as_i64(), Some(i64::from(BURN_IN_OFFSETS[idx].0)));
+        assert_eq!(xy[1].as_i64(), Some(i64::from(BURN_IN_OFFSETS[idx].1)));
+    }
+
+    let golden: Value = serde_json::from_str(include_str!(
+        "../../../spec/hardware-wire/golden-vectors.json"
+    ))?;
+    let tone = encode_tone_packet_cobs(&TonePacket {
+        freq_hz: 1000,
+        duration_ms: 100,
+        duty: 50,
+        volume: 100,
+    })?;
+    assert_eq!(
+        tone,
+        hex_to_bytes(
+            golden["vectors"]["tone_1000hz_100ms"]["cobs_hex"]
+                .as_str()
+                .ok_or("tone")?
+        )?
+    );
+    assert_eq!(
+        encode_audio_stop_cobs()?,
+        hex_to_bytes(
+            golden["vectors"]["audio_stop"]["cobs_hex"]
+                .as_str()
+                .ok_or("stop")?
+        )?
+    );
+    assert_eq!(
+        encode_audio_set_mute_cobs(true, true)?,
+        hex_to_bytes(
+            golden["vectors"]["audio_set_mute_tier3"]["cobs_hex"]
+                .as_str()
+                .ok_or("mute")?
+        )?
+    );
+    assert_eq!(
+        encode_pad_heartbeat_report(1, 500).as_slice(),
+        hex_to_bytes(
+            golden["vectors"]["pad_heartbeat_seq1"]["report_hex"]
+                .as_str()
+                .ok_or("hb")?
+        )?
+        .as_slice()
+    );
+    let decoded = cobs_decode(&tone)?;
+    assert_eq!(decoded, hex_to_bytes("010108e80364003264")?);
+    let _ = cobs_encode(&decoded);
+    Ok(())
+}
+
+#[test]
+fn stateful_virtual_terminal_rejects_blit_without_psram_upload() -> TestResult {
+    let mut term = TerminalActor::new(Box::new(VirtualTerminalTransport::new("vt")), 0);
+    let digest = "11".repeat(32);
+    let packets = encode_draw_batch_cobs(&[DrawCmd::BlitAsset {
+        asset_blake3: digest,
+        x: 10,
+        y: 12,
+        src_x: None,
+        src_y: None,
+        width: None,
+        height: None,
+    }])?;
+    match term.submit_encoded_packets(packets, 300) {
+        Err(HwError::NotFound(_)) => {}
+        other => return Err(format!("expected NOT_FOUND, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn asset_upload_streams_psram_then_blit_renders_and_cache_hit_skips_chunks() -> TestResult {
+    let (mut broker, _) = virtual_broker(0, 64 * 1024)?;
+    let _ = broker.advance_ms(300);
+    let red = rgb8_to_rgb565(255, 0, 0);
+    let pixels = vec![red; 16];
+    let digest = compute_asset_blake3(4, 4, &pixels);
+    let up1 = broker.asset_upload(AssetUploadParams {
+        width: 4,
+        height: 4,
+        pixels_rgb565: pixels.clone(),
+    })?;
+    assert!(!up1.cache_hit);
+    let snap = broker
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("expected virtual terminal")?;
+    assert!(snap.psram_digests.contains(&digest));
+
+    let packets_after_upload = broker.terminal().packets_sent();
+    let up2 = broker.asset_upload(AssetUploadParams {
+        width: 4,
+        height: 4,
+        pixels_rgb565: pixels,
+    })?;
+    assert!(up2.cache_hit);
+    assert_eq!(
+        broker.terminal().packets_sent(),
+        packets_after_upload,
+        "terminal cache hit must skip redundant chunk spam"
+    );
+
+    let (lease, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 2,
+        owner_id: "blit-owner".into(),
+        owner_pid: 11,
+        pidversion: 1,
+        ttl_ms: 5_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    let draw = broker.draw(&DrawRequestParams {
+        lease_id: lease.lease_id,
+        commands: vec![
+            DrawCmd::Clear { color_rgb565: 0 },
+            DrawCmd::BlitAsset {
+                asset_blake3: digest,
+                x: 10,
+                y: 12,
+                src_x: None,
+                src_y: None,
+                width: None,
+                height: None,
+            },
+            DrawCmd::Present,
+        ],
+    })?;
+    assert!(draw.visible);
+    let snap = broker
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("expected virtual terminal")?;
+    assert_eq!(snap.sample_pixel, Some(red));
+    Ok(())
+}
+
+#[test]
+fn large_asset_upload_during_settle_survives_64_packet_queue() -> TestResult {
+    let (mut broker, _) = virtual_broker(0, 256 * 1024)?;
+    assert!(!broker.terminal().is_settled(0));
+    let pixels = vec![0xF800u16; 256 * 256];
+    let digest = compute_asset_blake3(256, 256, &pixels);
+    let upload_packets = encode_asset_upload_packets(&digest, 256, 256, &pixels)?;
+    assert!(
+        upload_packets.len() > 64,
+        "fixture must exceed MAX_SETTLE_QUEUE_PACKETS"
+    );
+    let _ = broker.asset_upload(AssetUploadParams {
+        width: 256,
+        height: 256,
+        pixels_rgb565: pixels,
+    })?;
+    let _ = broker.advance_ms(300);
+    let _ = broker.tick(Duration::ZERO)?;
+    let snap = broker
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("expected virtual terminal")?;
+    assert!(
+        snap.psram_digests.contains(&digest),
+        "post-settle asset sync must commit the >64-chunk sprite"
+    );
+    Ok(())
+}
+
+#[test]
+fn inject_advance_after_settle_resyncs_psram_before_deferred_blit() -> TestResult {
+    let (mut broker, _) = virtual_broker(0, 256 * 1024)?;
+    assert!(!broker.terminal().is_settled(0));
+    let red = rgb8_to_rgb565(255, 0, 0);
+    let pixels = vec![red; 256 * 256];
+    let digest = compute_asset_blake3(256, 256, &pixels);
+    let upload_packets = encode_asset_upload_packets(&digest, 256, 256, &pixels)?;
+    assert!(
+        upload_packets.len() > 64,
+        "fixture must exceed MAX_SETTLE_QUEUE_PACKETS"
+    );
+    let _ = broker.asset_upload(AssetUploadParams {
+        width: 256,
+        height: 256,
+        pixels_rgb565: pixels,
+    })?;
+    let (lease, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: 2,
+        owner_id: "settle-blit".into(),
+        owner_pid: 17,
+        pidversion: 1,
+        ttl_ms: 5_000,
+        audio_policy: AudioPolicy::Allow,
+    })?;
+    let _ = broker.draw(&DrawRequestParams {
+        lease_id: lease.lease_id,
+        commands: vec![
+            DrawCmd::Clear { color_rgb565: 0 },
+            DrawCmd::BlitAsset {
+                asset_blake3: digest.clone(),
+                x: 10,
+                y: 12,
+                src_x: None,
+                src_y: None,
+                width: None,
+                height: None,
+            },
+            DrawCmd::Present,
+        ],
+    })?;
+    let _ = broker.inject(&InjectBatchParams {
+        surface: Some("hw".into()),
+        events: vec![InjectEvent::AdvanceMs { ms: 300 }],
+        extra: Map::new(),
+    })?;
+    let snap = broker
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("expected virtual terminal")?;
+    assert!(
+        snap.psram_digests.contains(&digest),
+        "inject AdvanceMs must resync PSRAM before flushing deferred blit packets"
+    );
+    assert_eq!(snap.sample_pixel, Some(red));
+    Ok(())
+}
+
+#[test]
+fn tier3_mute_emits_stop_and_mute_wire_packets_and_release_unmutes() -> TestResult {
+    let (mut broker, _) = virtual_broker(0, 64 * 1024)?;
+    let _ = broker.advance_ms(300);
+    let tone = broker.tone(&ToneRequestParams {
+        freq_hz: 1000,
+        duration_ms: 100,
+        duty: Some(50),
+        volume: Some(100),
+    })?;
+    assert!(tone.dispatched);
+    let snap = broker
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("expected virtual terminal")?;
+    assert!(snap.audio_active);
+    assert!(!snap.audio_muted);
+
+    let (lease, _) = broker.lease_acquire(&LeaseAcquireParams {
+        tier: LeaseTier::Overlay.as_u8(),
+        owner_id: "speak".into(),
+        owner_pid: 42,
+        pidversion: 1,
+        ttl_ms: 5_000,
+        audio_policy: AudioPolicy::Mute,
+    })?;
+    let snap = broker
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("expected virtual terminal")?;
+    assert!(snap.audio_muted, "Tier 3 mute must reach the terminal wire");
+    assert!(
+        !snap.audio_active,
+        "in-flight virtual audio must silence on mute"
+    );
+    assert_eq!(snap.last_opcode, Some(OP_AUDIO_SET_MUTE));
+
+    let _ = broker.lease_release(&LeaseReleaseParams {
+        lease_id: lease.lease_id,
+        owner_id: "speak".into(),
+    })?;
+    let snap = broker
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("expected virtual terminal")?;
+    assert!(!snap.audio_muted);
+    assert!(
+        !snap.audio_active,
+        "release must not replay suppressed audio"
+    );
+    Ok(())
+}
+
+#[test]
+fn two_key_press_within_40ms_emits_raw_edges_without_broker_chord() -> TestResult {
+    let (mut broker, _) = virtual_broker(1_000, 64 * 1024)?;
+    let inject = broker.inject(&InjectBatchParams {
+        surface: Some("hw".into()),
+        events: vec![
+            InjectEvent::HardwareKey {
+                key_id: "k1".into(),
+                pressed: true,
+            },
+            InjectEvent::AdvanceMs { ms: 40 },
+            InjectEvent::HardwareKey {
+                key_id: "k2".into(),
+                pressed: true,
+            },
+        ],
+        extra: Map::new(),
+    })?;
+    assert_eq!(inject.events_emitted.len(), 2);
+    assert!(inject.events_emitted.iter().all(|ev| ev.chord.is_none()));
+    assert_eq!(inject.events_emitted[1].active_keys, vec!["k1", "k2"]);
+    Ok(())
+}
+
+#[test]
+fn terminal_reconnect_resyncs_cached_assets_before_blit() -> TestResult {
+    let (mut broker, _) = virtual_broker(0, 64 * 1024)?;
+    let _ = broker.advance_ms(300);
+    let pixels = vec![rgb8_to_rgb565(0, 255, 0); 4];
+    let digest = compute_asset_blake3(2, 2, &pixels);
+    let _ = broker.asset_upload(AssetUploadParams {
+        width: 2,
+        height: 2,
+        pixels_rgb565: pixels,
+    })?;
+    broker.terminal_mut().set_virtual_connected(false);
+    let _ = broker.tick(Duration::ZERO)?;
+    broker.terminal_mut().set_virtual_connected(true);
+    let _ = broker.tick(Duration::ZERO)?;
+    let _ = broker.advance_ms(300);
+    let _ = broker.tick(Duration::ZERO)?;
+    let snap = broker
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("expected virtual terminal")?;
+    assert!(snap.psram_digests.contains(&digest));
+    Ok(())
+}
+
+fn workspace_owo_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/owo")
+}
+
+fn handshake_hw_client(
+    sock_path: &Path,
+) -> Result<CtlClient<std::os::unix::net::UnixStream>, Box<dyn std::error::Error>> {
+    let mut client = CtlClient::connect(sock_path, Duration::from_secs(5))?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".to_owned(),
+            pid,
+            instance_id: format!("parity-{pid}"),
+        },
+        capabilities: vec!["commands".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    for _ in 0..40 {
+        let mut params = Map::new();
+        params.insert("service_id".into(), Value::String(HW_SERVICE_ID.to_owned()));
+        let res = client.call("service.discover", params)?;
+        if res
+            .get("products")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|p| {
+                    p.get("service_id").and_then(Value::as_str) == Some("hw")
+                        && p.get("online").and_then(Value::as_bool) == Some(true)
+                })
+            })
+        {
+            return Ok(client);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err("hw service must register online on owod".into())
+}
+
+fn call_hw_action(
+    cli: &mut CtlClient<std::os::unix::net::UnixStream>,
+    action: &str,
+    arguments: Map<String, Value>,
+) -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+    let sc = ServiceCallParams {
+        service_id: "hw".into(),
+        action: action.to_owned(),
+        arguments,
+        timeout_ms: Some(5_000),
+        call_stack: Vec::new(),
+        deadline_unix_ms: None,
+        idempotency_key: None,
+        target_host: None,
+        approval_token: None,
+    };
+    let map: Map<String, Value> = serde_json::from_value(serde_json::to_value(&sc)?)?;
+    Ok(cli.call("service.call", map)?)
+}
+
+#[test]
+fn tier5_isolated_hub_replays_upload_blit_mute_and_raw_inject() -> TestResult {
+    let tmp = unique_tmp_dir("t5wire")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let sock_path = tmp.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let mut broker_inner = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: true,
+            owo_home: Some(tmp.clone()),
+            socket_path: Some(sock_path.clone()),
+            psram_budget_bytes: 256 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    let _ = broker_inner.advance_ms(300);
+    let sim_bridge = Arc::new(SimWindowBridge::new());
+    broker_inner.attach_sim_bridge(Arc::clone(&sim_bridge));
+    let broker_arc = Arc::new(Mutex::new(broker_inner));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let svc_sock = sock_path.clone();
+    let svc_broker = Arc::clone(&broker_arc);
+    let svc_shutdown = Arc::clone(&shutdown);
+    let svc_thread = thread::spawn(move || {
+        let _ = run_owod_service_loop(&svc_sock, svc_broker, svc_shutdown);
+    });
+
+    let mut client = handshake_hw_client(&sock_path)?;
+    let pid = std::process::id().max(1);
+    let red = rgb8_to_rgb565(255, 0, 0);
+    let pixels = vec![red; 16];
+    let digest = compute_asset_blake3(4, 4, &pixels);
+
+    let mut upload_args = Map::new();
+    upload_args.insert("width".into(), json!(4));
+    upload_args.insert("height".into(), json!(4));
+    upload_args.insert("pixels_rgb565".into(), json!(pixels));
+    let upload = call_hw_action(&mut client, "asset_upload", upload_args)?;
+    assert_eq!(
+        upload.get("asset_blake3").and_then(Value::as_str),
+        Some(digest.as_str())
+    );
+    let packets_after_upload = broker_arc
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .terminal()
+        .packets_sent();
+    assert!(packets_after_upload > 0, "upload must stream PSRAM packets");
+
+    let mut acq = Map::new();
+    acq.insert("tier".into(), json!(2));
+    acq.insert("owner_id".into(), json!("t5-blit"));
+    acq.insert("owner_pid".into(), json!(pid));
+    acq.insert("pidversion".into(), json!(1));
+    acq.insert("ttl_ms".into(), json!(30_000));
+    let lease = call_hw_action(&mut client, "lease_acquire", acq)?;
+    let lease_id = lease
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .ok_or("lease_id")?
+        .to_owned();
+    let mut draw_args = Map::new();
+    draw_args.insert("lease_id".into(), json!(lease_id));
+    draw_args.insert(
+        "commands".into(),
+        json!([
+            { "op": "clear", "color_rgb565": 0 },
+            { "op": "blit_asset", "asset_blake3": digest, "x": 10, "y": 12 },
+            { "op": "present" }
+        ]),
+    );
+    let draw = call_hw_action(&mut client, "draw", draw_args)?;
+    assert_eq!(draw.get("visible").and_then(Value::as_bool), Some(true));
+    let snap = broker_arc
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("virtual terminal")?;
+    assert!(snap.psram_digests.contains(&digest));
+    assert_eq!(snap.sample_pixel, Some(red));
+
+    let mut tone_args = Map::new();
+    tone_args.insert("freq_hz".into(), json!(1000));
+    tone_args.insert("duration_ms".into(), json!(100));
+    let _ = call_hw_action(&mut client, "tone", tone_args)?;
+    let mut mute_acq = Map::new();
+    mute_acq.insert("tier".into(), json!(3));
+    mute_acq.insert("owner_id".into(), json!("speak"));
+    mute_acq.insert("owner_pid".into(), json!(pid));
+    mute_acq.insert("pidversion".into(), json!(1));
+    mute_acq.insert("ttl_ms".into(), json!(5_000));
+    mute_acq.insert("audio_policy".into(), json!("mute"));
+    let mute_lease = call_hw_action(&mut client, "lease_acquire", mute_acq)?;
+    let mute_id = mute_lease
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .ok_or("mute lease")?
+        .to_owned();
+    let snap = broker_arc
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .terminal()
+        .virtual_snapshot()
+        .ok_or("virtual terminal")?;
+    assert!(snap.audio_muted);
+    assert!(!snap.audio_active);
+    let mut rel = Map::new();
+    rel.insert("lease_id".into(), json!(mute_id));
+    rel.insert("owner_id".into(), json!("speak"));
+    let _ = call_hw_action(&mut client, "lease_release", rel)?;
+
+    let mut inj = Map::new();
+    inj.insert("surface".into(), json!("hw"));
+    inj.insert(
+        "events".into(),
+        json!([
+            { "kind": "hardware_key", "key_id": "k1", "pressed": true },
+            { "kind": "advance_ms", "ms": 40 },
+            { "kind": "hardware_key", "key_id": "k2", "pressed": true }
+        ]),
+    );
+    let inj_res = call_hw_action(&mut client, "inject", inj)?;
+    let events = inj_res
+        .get("events_emitted")
+        .and_then(Value::as_array)
+        .ok_or("events")?;
+    assert_eq!(events.len(), 2);
+    assert!(events
+        .iter()
+        .all(|ev| ev.get("chord").is_none() || ev.get("chord") == Some(&Value::Null)));
+
+    sim_bridge.push_key_click(PadKey::K3);
+    let mut saw_k3 = false;
+    for _ in 0..40 {
+        let count = broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .pad()
+            .events_emitted();
+        if count >= 1 {
+            saw_k3 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_k3, "simulator K3 click must reach the pad owner");
+
+    let owo_bin = workspace_owo_bin();
+    if owo_bin.exists() {
+        let inject_json = json!({
+            "surface": "hw",
+            "events": [
+                { "kind": "hardware_key", "key_id": "k1", "pressed": true },
+                { "kind": "advance_ms", "ms": 20 },
+                { "kind": "hardware_key", "key_id": "k2", "pressed": true }
+            ]
+        })
+        .to_string();
+        let cli = Command::new(&owo_bin)
+            .env("OWO_CTL_SOCK", &sock_path)
+            .env("OWO_HOME", &tmp)
+            .args(["hw", "inject", "--json", &inject_json])
+            .output()?;
+        assert!(
+            cli.status.success(),
+            "CLI hw inject failed: {}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let cli_json: Value = serde_json::from_slice(&cli.stdout)?;
+        let cli_events = cli_json
+            .get("events_emitted")
+            .and_then(Value::as_array)
+            .ok_or("CLI inject missing events_emitted")?;
+        assert_eq!(cli_events.len(), 2);
+        assert!(cli_events
+            .iter()
+            .all(|ev| ev.get("chord").is_none() || ev.get("chord") == Some(&Value::Null)));
+
+        let mut mcp = Command::new(&owo_bin)
+            .env("OWO_CTL_SOCK", &sock_path)
+            .env("OWO_HOME", &tmp)
+            .arg("mcp")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = mcp.stdin.take() {
+            use std::io::Write;
+            writeln!(
+                stdin,
+                "{}",
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_hw_inject","arguments":{
+                    "surface": "hw",
+                    "events": [
+                        { "kind": "hardware_key", "key_id": "k3", "pressed": true }
+                    ]
+                }}})
+            )?;
+        }
+        let mcp_out = mcp.wait_with_output()?;
+        let mcp_text = String::from_utf8_lossy(&mcp_out.stdout);
+        assert!(
+            mcp_text.contains("k3") && !mcp_text.contains("\"chord\":["),
+            "MCP hw inject must emit a raw k3 edge: {mcp_text} stderr={}",
+            String::from_utf8_lossy(&mcp_out.stderr)
+        );
+    }
+
+    shutdown.store(true, Ordering::Release);
+    drop(client);
+    server.stop();
+    let _ = svc_thread.join();
     Ok(())
 }

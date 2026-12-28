@@ -1055,32 +1055,41 @@ fn standalone_virtual_pad_operates_with_zero_terminals_over_owod() -> TestResult
         .and_then(Value::as_array)
         .ok_or("missing events_emitted")?;
     assert_eq!(emitted.len(), 3);
-    let last_chord = emitted[2]
-        .get("chord")
-        .and_then(Value::as_array)
-        .ok_or("3-key <= 60ms chord must emit on k3")?;
-    assert_eq!(last_chord.len(), 3);
+    let last = emitted[2]
+        .as_object()
+        .ok_or("3-key inject must emit a k3 edge")?;
+    assert_eq!(last.get("key_id").and_then(Value::as_str), Some("k3"));
+    assert_eq!(last.get("active_keys"), Some(&json!(["k1", "k2", "k3"])));
+    assert!(
+        last.get("chord").is_none() || last.get("chord") == Some(&Value::Null),
+        "broker must emit raw edges; GestureEngine classifies the 3-key chord"
+    );
 
     // Verify `hw.input.key` notifications flow over `owod.sock` even with zero Terminals.
     let mut stream = listener.into_inner();
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    let mut saw_chord_notify = false;
+    let mut saw_k3_notify = false;
     for _ in 0..8 {
         if let Ok(Envelope::Notify { method, params, .. }) = read_frame(&mut stream, MAX_FRAME_BYTES) {
             if method == "event.emit"
                 && params.get("topic").and_then(Value::as_str) == Some("hw.input.key")
                 && params
                     .get("payload")
-                    .and_then(|p| p.get("chord"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.len() == 3)
+                    .and_then(|p| p.get("key_id"))
+                    .and_then(Value::as_str)
+                    == Some("k3")
             {
-                saw_chord_notify = true;
+                let chord = params.get("payload").and_then(|p| p.get("chord"));
+                assert!(
+                    chord.is_none() || chord == Some(&Value::Null),
+                    "live hw.input.key notify must carry a raw k3 edge"
+                );
+                saw_k3_notify = true;
                 break;
             }
         }
     }
-    assert!(saw_chord_notify, "expected live 3-key chord hw.input.key notify");
+    assert!(saw_k3_notify, "expected live raw k3 hw.input.key notify");
 
     shutdown.store(true, Ordering::Release);
     drop(client);

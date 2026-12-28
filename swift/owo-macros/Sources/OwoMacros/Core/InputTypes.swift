@@ -135,6 +135,7 @@ public struct ResolvedGesture: Sendable, Equatable {
 /// Parser converting `owod` `event.emit` frames on topic `hw.input.key` into `UnifiedInputEvent`.
 /// Always stamps `timestampMs` from the local monotonic `MacroClock` (`nowMs`) so external
 /// Unix-epoch timestamps never corrupt monotonic TTL leases or hold timers.
+/// Ignores any broker `chord` field; `GestureEngine` classifies from raw `key_id` + `pressed`.
 public enum HwInputKeyParser {
     public static let topicName = "hw.input.key"
 
