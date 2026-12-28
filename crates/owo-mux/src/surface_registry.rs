@@ -3,7 +3,7 @@
 //! Owns `Terminal`, `ShmCamera`, and `DockedStage` lifecycles so a new surface
 //! registers here instead of branching across shell, rail, ledger, and runtime.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use owo_ctl::{LayoutRect, MAX_STATE_PAYLOAD_BYTES};
 use serde_json::{Map, Value};
@@ -301,50 +301,55 @@ impl SurfaceRegistry {
         SurfaceDeltaEffect::default()
     }
 
+    /// Tracking key used by snapshot reconcile for a surface-owned `StateTable` entry.
+    #[must_use]
+    pub fn snapshot_tracking_key(&self, service_id: Option<&str>, key: &str) -> Option<String> {
+        if is_print_state_key(service_id, key) {
+            return Some(format!("print:{}", key.trim()));
+        }
+        if is_external_session_state_key(service_id, key) {
+            return Some(format!(
+                "external:{}",
+                external_state_tracking_key(service_id, key)
+            ));
+        }
+        if self.registered_adapter_for_key(service_id, key).is_some() {
+            return Some(format!("registered:{}", key.trim()));
+        }
+        None
+    }
+
     /// Drops print/external/registered keys missing from a snapshot.
-    pub fn reconcile_snapshot_keys(
-        &mut self,
-        seen_print_keys: &std::collections::HashSet<String>,
-        seen_external_keys: &std::collections::HashSet<String>,
-    ) -> SurfaceDeltaEffect {
-        let mut effect = SurfaceDeltaEffect {
-            handled: true,
-            ..SurfaceDeltaEffect::default()
-        };
-        let stale_print: Vec<String> = self
-            .print_state_key_devices
-            .keys()
-            .filter(|k| !seen_print_keys.contains(k.as_str()))
-            .cloned()
+    pub fn reconcile_snapshot_keys(&mut self, seen_keys: &HashSet<String>) -> SurfaceDeltaEffect {
+        let seen_print: HashSet<String> = seen_keys
+            .iter()
+            .filter_map(|key| key.strip_prefix("print:").map(str::to_owned))
             .collect();
-        for key in stale_print {
-            let delta = self.apply_print_delta(&key, true, None);
-            effect
-                .remove_print_devices
-                .extend(delta.remove_print_devices);
-        }
-        let stale_external: Vec<(String, String)> = self
-            .external_state_key_sessions
-            .keys()
-            .filter(|k| !seen_external_keys.contains(k.as_str()))
-            .filter_map(|k| {
-                k.split_once(':')
-                    .map(|(svc, key)| (svc.to_owned(), key.to_owned()))
-            })
+        let seen_external: HashSet<String> = seen_keys
+            .iter()
+            .filter_map(|key| key.strip_prefix("external:").map(str::to_owned))
             .collect();
-        for (svc, key) in stale_external {
-            let delta = self.apply_external_delta(Some(svc.as_str()), &key, true, None);
-            effect
-                .remove_external_sessions
-                .extend(delta.remove_external_sessions);
-        }
+        let seen_registered: HashSet<String> = seen_keys
+            .iter()
+            .filter_map(|key| key.strip_prefix("registered:").map(str::to_owned))
+            .collect();
+        let mut effect = self.reconcile_print_snapshot_keys(&seen_print);
+        let external = self.reconcile_external_snapshot_keys(&seen_external);
+        effect
+            .remove_external_sessions
+            .extend(external.remove_external_sessions);
+        let registered = self.reconcile_registered_snapshot_keys(&seen_registered);
+        effect
+            .remove_registered_sessions
+            .extend(registered.remove_registered_sessions);
+        effect.handled = true;
         effect
     }
 
     /// Drops print keys missing from a snapshot.
     pub fn reconcile_print_snapshot_keys(
         &mut self,
-        seen_print_keys: &std::collections::HashSet<String>,
+        seen_print_keys: &HashSet<String>,
     ) -> SurfaceDeltaEffect {
         let mut effect = SurfaceDeltaEffect {
             handled: true,
@@ -368,7 +373,7 @@ impl SurfaceRegistry {
     /// Drops external-session keys missing from a snapshot.
     pub fn reconcile_external_snapshot_keys(
         &mut self,
-        seen_external_keys: &std::collections::HashSet<String>,
+        seen_external_keys: &HashSet<String>,
     ) -> SurfaceDeltaEffect {
         let mut effect = SurfaceDeltaEffect {
             handled: true,
@@ -388,6 +393,37 @@ impl SurfaceRegistry {
             effect
                 .remove_external_sessions
                 .extend(delta.remove_external_sessions);
+        }
+        effect
+    }
+
+    /// Drops registered-adapter keys missing from a snapshot.
+    pub fn reconcile_registered_snapshot_keys(
+        &mut self,
+        seen_registered_keys: &HashSet<String>,
+    ) -> SurfaceDeltaEffect {
+        let mut effect = SurfaceDeltaEffect {
+            handled: true,
+            ..SurfaceDeltaEffect::default()
+        };
+        let stale: Vec<(usize, String)> = self
+            .registered
+            .iter()
+            .enumerate()
+            .flat_map(|(index, slot)| {
+                slot.key_sessions
+                    .keys()
+                    .filter(|key| !seen_registered_keys.contains(key.as_str()))
+                    .cloned()
+                    .map(move |key| (index, key))
+            })
+            .collect();
+        for (index, key) in stale {
+            let adapter_id = self.registered[index].adapter.adapter_id.clone();
+            let delta = self.apply_registered_delta(Some(adapter_id.as_str()), &key, true, None);
+            effect
+                .remove_registered_sessions
+                .extend(delta.remove_registered_sessions);
         }
         effect
     }
@@ -1105,8 +1141,10 @@ pub const fn kind_is_registered_surface(kind: &SessionKind) -> bool {
 mod tests {
     use super::*;
     use crate::left_rail::LeftRailState;
+    use crate::live_data::LivePtySessionMeta;
     use crate::palette::PaletteRegistry;
     use crate::session_ledger::SessionLedger;
+    use crate::shell::BoringShell;
     use serde_json::json;
 
     fn print_payload(
@@ -1255,12 +1293,93 @@ mod tests {
         assert_eq!(pruned, 1);
         assert!(ledger.is_tracked("mock:demo"));
 
+        let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".to_owned()));
+        shell.surfaces_mut().register_adapter(MockSurfaceAdapter {
+            adapter_id: "mock".to_owned(),
+            key_prefix: "mock.".to_owned(),
+        });
+        let shell_effect = shell.surfaces_mut().apply_state_delta(
+            Some("mock"),
+            "mock.demo",
+            false,
+            Some(&payload),
+        );
+        for tile in &shell_effect.upsert_tiles {
+            assert!(shell.left_rail_mut().upsert_surface_tile(tile.clone()));
+        }
+        assert!(shell.select_session("mock:demo"));
+        assert_eq!(shell.send_terminal_input(b"ls\n")?, 0);
+        let (_scene, hits) = shell.build_scene(1440, 900, 1.0, 1_000)?;
+        assert!(hits.iter().any(|hit| hit.id == "registered_viewport"));
+        assert_eq!(
+            shell
+                .active_context_descriptor()
+                .as_ref()
+                .map(|d| d.title.as_str()),
+            Some("Mock Surface")
+        );
+        shell.hydrate_live_pty_sessions(&[LivePtySessionMeta {
+            session_id: "local-1".to_owned(),
+            title: "local-1".to_owned(),
+            folder_id: None,
+            host: "mbp".to_owned(),
+            workspace: "work".to_owned(),
+            cwd: None,
+            command: Some("/bin/zsh".to_owned()),
+            agent_profile: None,
+            child_pid: None,
+            live: true,
+            disconnected: false,
+            link_state: crate::left_rail::SessionLinkState::Connected,
+            title_pinned: false,
+        }]);
+        assert!(shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|session| session.id == "mock:demo"));
+        assert_eq!(shell.left_rail().active_session_id(), "mock:demo");
+        assert_eq!(
+            shell
+                .surfaces()
+                .snapshot_tracking_key(Some("mock"), "mock.demo")
+                .as_deref(),
+            Some("registered:mock.demo")
+        );
+        let stale = shell
+            .surfaces_mut()
+            .reconcile_snapshot_keys(&HashSet::new());
+        assert_eq!(
+            stale.remove_registered_sessions,
+            vec!["mock:demo".to_owned()]
+        );
+        for session_id in &stale.remove_registered_sessions {
+            let _ = shell.remove_registered_session(session_id);
+        }
+        assert!(!shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|session| session.id == "mock:demo"));
+
         let removal = registry.apply_state_delta(Some("mock"), "mock.demo", true, None);
         assert_eq!(
             removal.remove_registered_sessions,
             vec!["mock:demo".to_owned()]
         );
         assert!(registry.all_live_session_ids().is_empty());
+        let shell_removal =
+            shell
+                .surfaces_mut()
+                .apply_state_delta(Some("mock"), "mock.demo", true, None);
+        for session_id in &shell_removal.remove_registered_sessions {
+            let _ = shell.remove_registered_session(session_id);
+        }
+        assert!(!shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|session| session.id == "mock:demo"));
         Ok(())
     }
 

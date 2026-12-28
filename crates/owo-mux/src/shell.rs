@@ -14755,20 +14755,7 @@ impl BoringShell {
         for host in &self.live_remote_hosts {
             h.bytes(host.host_id.as_bytes());
         }
-        h.u64(self.surfaces.print_views().len() as u64);
-        for dev_id in self.surfaces.print_views().keys() {
-            h.bytes(dev_id.as_bytes());
-        }
-        h.u64(self.surfaces.external_views().len() as u64);
-        for (sid, ext) in self.surfaces.external_views() {
-            h.bytes(sid.as_bytes());
-            h.bytes(ext.state.as_bytes());
-            h.bytes(ext.subtitle.as_bytes());
-            h.u64(u64::from(ext.pid));
-            h.u64(u64::from(ext.docked));
-            h.u64(u64::from(ext.needs_attention));
-            h.u64(u64::from(ext.world.unwrap_or(0)));
-        }
+        h.bytes(&self.surfaces.fingerprint_bytes());
         h.u64(self.live_plugin_slots.len() as u64);
         for p in &self.live_plugin_slots {
             h.bytes(p.service_id.as_bytes());

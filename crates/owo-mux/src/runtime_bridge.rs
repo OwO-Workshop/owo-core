@@ -6659,19 +6659,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
-    fn reconcile_print_snapshot_keys(&mut self, seen_print_keys: &HashSet<String>) {
+    fn reconcile_surface_snapshot_keys(&mut self, seen_surface_keys: &HashSet<String>) {
         let effect = self
             .shell
             .surfaces_mut()
-            .reconcile_print_snapshot_keys(seen_print_keys);
-        self.apply_surface_delta_effect(effect);
-    }
-
-    fn reconcile_external_snapshot_keys(&mut self, seen_external_keys: &HashSet<String>) {
-        let effect = self
-            .shell
-            .surfaces_mut()
-            .reconcile_external_snapshot_keys(seen_external_keys);
+            .reconcile_snapshot_keys(seen_surface_keys);
         self.apply_surface_delta_effect(effect);
     }
 
@@ -7383,29 +7375,6 @@ fn read_bounded_component_manifest(path: &str) -> Option<Value> {
     }
     let bytes = std::fs::read(p).ok()?;
     serde_json::from_slice(&bytes).ok()
-}
-
-fn is_print_state_key(service_id: Option<&str>, key: &str) -> bool {
-    let trimmed = key.trim();
-    matches!(service_id, None | Some("print"))
-        && (trimmed == "print" || trimmed.starts_with("print."))
-}
-
-fn is_external_session_state_key(service_id: Option<&str>, key: &str) -> bool {
-    let trimmed = key.trim();
-    if trimmed == crate::external_view::OSRS_SESSION_STATE_KEY {
-        return matches!(service_id, None | Some("osrs"));
-    }
-    if let Some(svc) =
-        service_id.filter(|s| !s.is_empty() && !is_core_infra_service(s) && *s != "print")
-    {
-        return trimmed == format!("{svc}.session");
-    }
-    false
-}
-
-fn external_state_tracking_key(service_id: Option<&str>, key: &str) -> String {
-    format!("{}:{}", service_id.unwrap_or("osrs"), key.trim())
 }
 
 fn is_core_infra_service(service_id: &str) -> bool {
@@ -9506,8 +9475,7 @@ impl ConnectedSessionState {
             guard.catch_up_live_clock();
             guard.permissions_by_service.clear();
             guard.auth_permissions_local.clear();
-            let mut seen_print_keys = HashSet::new();
-            let mut seen_external_keys = HashSet::new();
+            let mut seen_surface_keys = HashSet::new();
             let mut seen_helper_approvals = false;
             guard.shell_mut().clear_helper_approval_submitting();
             for entry in entries {
@@ -9521,11 +9489,9 @@ impl ConnectedSessionState {
                             seen_helper_approvals = true;
                         }
                     }
-                    if is_print_state_key(svc_id, key) {
-                        seen_print_keys.insert(key.to_owned());
-                    }
-                    if is_external_session_state_key(svc_id, key) {
-                        seen_external_keys.insert(external_state_tracking_key(svc_id, key));
+                    if let Some(track) = guard.shell().surfaces().snapshot_tracking_key(svc_id, key)
+                    {
+                        seen_surface_keys.insert(track);
                     }
                     guard.apply_state_delta(svc_id, key, false, payload);
                 }
@@ -9533,8 +9499,7 @@ impl ConnectedSessionState {
             if !seen_helper_approvals {
                 guard.shell_mut().set_helper_pending_approval(None);
             }
-            guard.reconcile_print_snapshot_keys(&seen_print_keys);
-            guard.reconcile_external_snapshot_keys(&seen_external_keys);
+            guard.reconcile_surface_snapshot_keys(&seen_surface_keys);
         }
 
         let mut state = Self::new_with_writer(
@@ -12558,8 +12523,7 @@ impl ConnectedSessionState {
                     if let Ok(mut guard) = runtime.lock() {
                         guard.permissions_by_service.clear();
                         guard.auth_permissions_local.clear();
-                        let mut seen_print_keys = HashSet::new();
-                        let mut seen_external_keys = HashSet::new();
+                        let mut seen_surface_keys = HashSet::new();
                         let mut seen_helper_approvals = false;
                         guard.shell_mut().clear_helper_approval_submitting();
                         for entry in entries {
@@ -12586,12 +12550,10 @@ impl ConnectedSessionState {
                                     }
                                     self.print_online = true;
                                 }
-                                if is_print_state_key(svc_id, key) {
-                                    seen_print_keys.insert(key.to_owned());
-                                }
-                                if is_external_session_state_key(svc_id, key) {
-                                    seen_external_keys
-                                        .insert(external_state_tracking_key(svc_id, key));
+                                if let Some(track) =
+                                    guard.shell().surfaces().snapshot_tracking_key(svc_id, key)
+                                {
+                                    seen_surface_keys.insert(track);
                                 }
                                 guard.apply_state_delta(svc_id, key, false, payload);
                             }
@@ -12599,8 +12561,7 @@ impl ConnectedSessionState {
                         if !seen_helper_approvals {
                             guard.shell_mut().set_helper_pending_approval(None);
                         }
-                        guard.reconcile_print_snapshot_keys(&seen_print_keys);
-                        guard.reconcile_external_snapshot_keys(&seen_external_keys);
+                        guard.reconcile_surface_snapshot_keys(&seen_surface_keys);
                         guard.refresh_monitor_health_and_surfaces();
                         guard.notify_host_wake();
                     }
@@ -18198,11 +18159,11 @@ mod tests {
             .surfaces()
             .print_views()
             .contains_key("p1s-bench"));
-        let seen_snapshot: HashSet<String> = ["print.x1c-lab", "print.a1-mini"]
+        let seen_snapshot: HashSet<String> = ["print:print.x1c-lab", "print:print.a1-mini"]
             .into_iter()
             .map(str::to_owned)
             .collect();
-        runtime.reconcile_print_snapshot_keys(&seen_snapshot);
+        runtime.reconcile_surface_snapshot_keys(&seen_snapshot);
         assert!(!runtime
             .shell()
             .surfaces()
