@@ -221,9 +221,14 @@ impl PrintViewState {
         }
         if payload.get("print_error").is_some() {
             self.print_error = projection.print_error;
+        } else if payload.get("ams").is_some() {
+            // Full `print.status` snapshots omit `print_error` when the fault clears.
+            self.print_error = None;
         }
         if payload.get("hms_alerts").is_some() {
             self.hms_alerts = projection.hms_alerts;
+        } else if payload.get("ams").is_some() {
+            self.hms_alerts.clear();
         }
     }
 
@@ -718,13 +723,25 @@ mod tests {
             }]
         });
         let obj = payload.as_object().ok_or("payload must be a JSON object")?;
-        let view = PrintViewState::from_state_payload(obj).ok_or("valid print state")?;
+        let mut view = PrintViewState::from_state_payload(obj).ok_or("valid print state")?;
         assert_eq!(view.print_error.as_deref(), Some("05008051"));
         assert_eq!(view.hms_alerts.len(), 1);
         assert_eq!(view.hms_alerts[0].code, "0300-0100-0001-0007");
         let ctx = view.helper_context_json();
         assert_eq!(ctx["print_error"], json!("05008051"));
         assert_eq!(ctx["hms_alerts"][0]["code"], json!("0300-0100-0001-0007"));
+        let cleared = json!({
+            "device_id": "h2c-lab",
+            "device_name": "Bambu H2C",
+            "state": "printing",
+            "ams": []
+        });
+        let cleared_obj = cleared
+            .as_object()
+            .ok_or("cleared payload must be a JSON object")?;
+        view.apply_payload(cleared_obj);
+        assert_eq!(view.print_error, None);
+        assert!(view.hms_alerts.is_empty());
         Ok(())
     }
 
