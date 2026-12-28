@@ -8273,6 +8273,22 @@ impl ConfigWriterWorker {
         self.flush_inner(config_sync, now, hold_default_preset, true);
     }
 
+    /// Force-flush pending startup config and wait until the writer finishes or times out.
+    fn flush_pending_blocking(&mut self, config_sync: &mut ConfigSyncState, now: Instant) {
+        if config_sync.pending_entries.is_empty() {
+            return;
+        }
+        self.flush_now_async(config_sync, now, false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.in_flight && Instant::now() < deadline {
+            let _ = self.poll_completions(config_sync, Instant::now());
+            if self.in_flight {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let _ = self.poll_completions(config_sync, Instant::now());
+    }
+
     fn flush_inner(
         &mut self,
         config_sync: &mut ConfigSyncState,
@@ -9003,7 +9019,7 @@ impl ConnectedSessionState {
         }
 
         let mut config_sync = ConfigSyncState::new();
-        let config_writer =
+        let mut config_writer =
             ConfigWriterWorker::spawn(socket_path.to_owned(), config_sync.origin_client_id.clone())
                 .map_err(|e| RenderError::CommandExecution(format!("config writer spawn failed: {e}")))?;
         {
@@ -9039,6 +9055,11 @@ impl ConnectedSessionState {
             config_sync.arm_presets_baseline(guard.persisted_session_presets_state());
             config_sync.arm_settings_baseline(guard.persisted_settings_state());
         }
+
+        // Startup may seed `display.biome` when the hub has no stored value. Flush that
+        // seed before Mux registers so later Control writes, including an idempotent
+        // `mux.font_size` duplicate, are not racing the 120ms debounce.
+        config_writer.flush_pending_blocking(&mut config_sync, Instant::now());
 
         let reg = RegisterParams {
             service_id: MUX_SERVICE_ID.to_owned(),
