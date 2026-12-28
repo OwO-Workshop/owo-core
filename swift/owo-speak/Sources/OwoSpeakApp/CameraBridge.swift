@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 @preconcurrency import AVFoundation
 @preconcurrency import CoreMedia
 @preconcurrency import CoreMediaIO
@@ -614,7 +615,8 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
             case .accessibility:
                 NSApp.activate(ignoringOtherApps: true)
                 let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-                let trusted = AXIsProcessTrustedWithOptions(options)
+                _ = AXIsProcessTrustedWithOptions(options)
+                let trusted = AXIsProcessTrusted() && CGPreflightPostEventAccess()
                 if !trusted && mode != .prompt {
                     self.openSettings(urlString: target.settingsURL)
                 }

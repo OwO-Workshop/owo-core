@@ -494,7 +494,7 @@ public final class MacOSTranscriptDeliveryAdapter: TranscriptDeliveryAdapter, @u
 
     public init(
         writeClipboard: @escaping @Sendable (String) -> Bool = MacOSTranscriptDeliveryAdapter.defaultWriteClipboard,
-        isAccessibilityTrusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() },
+        isAccessibilityTrusted: @escaping @Sendable () -> Bool = { AXIsProcessTrusted() && CGPreflightPostEventAccess() },
         postCmdV: @escaping @Sendable () -> Bool = MacOSTranscriptDeliveryAdapter.defaultPostCmdV,
         onWarning: (@Sendable (String) -> Void)? = nil
     ) {

@@ -61,6 +61,7 @@ final class IntegrationAndSimulationTests: XCTestCase {
         defer { session.requestStop() }
 
         XCTAssertTrue(hub.waitForProductRegistration(timeoutSec: 3.0), "Product failed to register with mock owod hub")
+        XCTAssertTrue(hub.permReports.isEmpty, "Frame must skip auth.perm_report when discover shows auth offline")
         XCTAssertEqual(hub.registeredManifest?.commands.count, 15)
         XCTAssertEqual(hub.stateTable["status"]?.summaryState, .idle)
         XCTAssertEqual(hub.stateTable["permissions"]?.summaryState, .idle)
@@ -221,6 +222,42 @@ final class IntegrationAndSimulationTests: XCTestCase {
         XCTAssertLessThan(signRange.lowerBound, runtimeRange.lowerBound)
     }
 
+    func testDaemonSessionReportsAuthPermWhenDiscoverShowsAuthOnline() throws {
+        let hub = try MockOwodHub()
+        hub.setAuthServiceOnline(true)
+        hub.start()
+        defer { hub.stop() }
+
+        let permBackend = MockPermissionBackend(accessibilityTrusted: true, screenRecordingTrusted: true)
+        let windowBackend = MockWindowBackend()
+        let permissions = PermissionCoordinator(backend: permBackend, guiCapable: true)
+        let controller = FrameController(
+            windowBackend: windowBackend,
+            captureBackend: MockCaptureBackend(windowBackend: windowBackend),
+            inputBackend: MockInputBackend(),
+            permissions: permissions
+        )
+        let session = FrameDaemonSession(socketPath: hub.socketPath, controller: controller, standaloneFallback: false)
+        let daemonDone = expectation(description: "daemon exited cleanly")
+        let daemonThread = Thread {
+            _ = session.run(pollIntervalMs: 15)
+            daemonDone.fulfill()
+        }
+        daemonThread.start()
+        defer { session.requestStop() }
+
+        XCTAssertTrue(hub.waitForProductRegistration(timeoutSec: 3.0), "Product failed to register with mock owod hub")
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && hub.permReports.isEmpty {
+            usleep(10_000)
+        }
+        XCTAssertEqual(hub.permReports.count, 1, "Frame must report once when auth is online")
+        XCTAssertEqual(hub.permReports.first?["bundle_id"], .string("dev.owo.frame"))
+
+        session.requestStop()
+        wait(for: [daemonDone], timeout: 3.0)
+    }
+
     func testAccessibilityTrustWatcherStopsTimerOnceTrusted() {
         let permBackend = MockPermissionBackend(accessibilityTrusted: false)
         let center = NotificationCenter()
@@ -243,6 +280,29 @@ final class IntegrationAndSimulationTests: XCTestCase {
         wait(for: [flipped], timeout: 2.0)
 
         XCTAssertFalse(watcher.isPollingTimerActive, "Timer must cancel immediately once trusted for 0% idle CPU")
+        watcher.stop()
+    }
+
+    func testAccessibilityTrustWatcherStopsTimerAfterWatchTTL() {
+        let permBackend = MockPermissionBackend(accessibilityTrusted: false)
+        let center = NotificationCenter()
+        let watcher = AccessibilityTrustWatcher(
+            isTrustedProvider: { permBackend.isAccessibilityTrusted() },
+            onTrustChanged: { _ in },
+            pollIntervalSec: 0.05,
+            watchTTLMs: 80,
+            distributedCenter: center,
+            appCenter: center
+        )
+        watcher.start()
+        XCTAssertTrue(watcher.isPollingTimerActive, "Timer should run while untrusted and inside watch TTL")
+        let expired = expectation(description: "watch TTL elapsed")
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(150)) {
+            watcher.recheckNow()
+            expired.fulfill()
+        }
+        wait(for: [expired], timeout: 1.0)
+        XCTAssertFalse(watcher.isPollingTimerActive, "Timer must stop after watch TTL even if still untrusted")
         watcher.stop()
     }
 

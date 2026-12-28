@@ -3695,3 +3695,106 @@ fn tier5_isolated_hub_replays_upload_blit_mute_and_raw_inject() -> TestResult {
     let _ = svc_thread.join();
     Ok(())
 }
+
+#[test]
+fn issue_586_hw_broker_reports_input_monitoring_when_auth_is_online() -> TestResult {
+    let tmp = unique_tmp_dir("hw-auth-report")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let sock_path = tmp.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let db_path = tmp.join("authd").join("authd.db");
+    fs::create_dir_all(tmp.join("authd"))?;
+    let (store, _) = owo_authd::AuthStore::open(&db_path)?;
+    let auth_svc = owo_authd::AuthService::new(
+        store,
+        owo_authd::MemoryKeychainBackend::new(),
+        owo_authd::AuthConfig::default(),
+    );
+    let mut daemon = owo_authd::AuthDaemon::connect(&sock_path, Duration::from_secs(2), auth_svc)?;
+    let auth_stop = Arc::new(AtomicBool::new(false));
+    let auth_stop_bg = Arc::clone(&auth_stop);
+    let auth_thread = thread::spawn(move || daemon.run_until(&auth_stop_bg));
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let mut broker_inner = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            sim_window: false,
+            owo_home: Some(tmp.clone()),
+            socket_path: Some(sock_path.clone()),
+            psram_budget_bytes: 256 * 1024,
+            live_os_proc_watch: false,
+        },
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+    )?;
+    let _ = broker_inner.advance_ms(300);
+    let broker_arc = Arc::new(Mutex::new(broker_inner));
+    let hw_stop = Arc::new(AtomicBool::new(false));
+    let hw_stop_bg = Arc::clone(&hw_stop);
+    let hw_broker = Arc::clone(&broker_arc);
+    let hw_sock = sock_path.clone();
+    let hw_thread = thread::spawn(move || run_owod_service_loop(&hw_sock, hw_broker, hw_stop_bg));
+
+    let mut client = CtlClient::connect(&sock_path, Duration::from_secs(5))?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("hw-auth-report-{pid}"),
+        },
+        capabilities: vec!["commands".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+
+    let mut reported = false;
+    for _ in 0..80 {
+        let mut args = Map::new();
+        args.insert("host_id".into(), json!("local"));
+        args.insert("bundle_id".into(), json!("dev.owo.hw-broker"));
+        let mut call = Map::new();
+        call.insert("service_id".into(), json!("auth"));
+        call.insert("action".into(), json!("perm_list"));
+        call.insert("arguments".into(), Value::Object(args));
+        if let Ok(res) = client.call("service.call", call) {
+            if res
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("bundle_id").and_then(Value::as_str) == Some("dev.owo.hw-broker")
+                            && item.get("permission").and_then(Value::as_str)
+                                == Some("input_monitoring")
+                    })
+                })
+            {
+                reported = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    hw_stop.store(true, Ordering::Release);
+    auth_stop.store(true, Ordering::Release);
+    drop(client);
+    server.stop();
+    let _ = hw_thread.join();
+    let _ = auth_thread.join();
+    assert!(
+        reported,
+        "hw-broker must report input_monitoring to authd when auth is online"
+    );
+    Ok(())
+}

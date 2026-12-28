@@ -3747,6 +3747,12 @@ fn perm_audit_security_framework_detects_adhoc_tampered_and_team_dr(
         })?;
     }
     let pubs = svc.build_state_publications()?;
+    let fleet_health = pubs
+        .iter()
+        .find(|p| p.key == "fleet.health")
+        .ok_or("missing fleet.health publication")?;
+    fleet_health.validate()?;
+    assert!(fleet_health.payload.get("permissions_needing_action").is_some());
     let perm_pub = pubs
         .iter()
         .find(|p| p.key == STATE_KEY_PERMISSIONS_LOCAL)
@@ -4713,6 +4719,7 @@ fn review_ratchet_state_bounds_logout_probe_aliases_and_resolve_ref_ownership_47
     let pubs = svc.build_state_publications()?;
     assert!(pubs.iter().any(|p| p.key == "host.local"));
     assert!(pubs.iter().any(|p| p.key == "fleet"));
+    assert!(pubs.iter().any(|p| p.key == "fleet.health"));
     for p in &pubs {
         p.validate()?;
     }
@@ -4976,3 +4983,173 @@ fn zero_wakeup_event_reactor_idles_without_timer_wakeups_and_wakes_on_pipe(
     server.stop();
     Ok(())
 }
+
+#[test]
+fn issue_586_print_alias_camera_copy_and_fleet_health_projection(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use owo_authd::{PermGuideRequest, PermListRequest, PermReportRequest, TccStatus};
+
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("authd.db");
+    let (mut store, _) = AuthStore::open(&db_path)?;
+    store.upsert_host_permissions_batch(
+        "local",
+        "dev.owo.printd",
+        &[owo_authd::PermReportEntry {
+            permission: "camera".into(),
+            status: TccStatus::Denied,
+        }],
+    )?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    svc.perm_report(PermReportRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.printd".into(),
+        permission: Some("local_network".into()),
+        status: Some(TccStatus::Denied),
+        permissions: None,
+    })?;
+    svc.perm_report(PermReportRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.speak".into(),
+        permission: Some("camera".into()),
+        status: Some(TccStatus::Denied),
+        permissions: None,
+    })?;
+
+    let listed = svc.perm_list(&PermListRequest {
+        host_id: Some("local".into()),
+        bundle_id: Some("dev.owo.printd".into()),
+    })?;
+    assert!(listed.items.iter().any(|item| item.permission == "local_network"));
+    assert!(listed.items.iter().all(|item| item.bundle_id == "dev.owo.print"));
+
+    let guide = svc.perm_guide(&PermGuideRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.speak".into(),
+        permission: "camera".into(),
+    })?;
+    assert!(guide.why_copy.contains("OwO Speak"), "{}", guide.why_copy);
+    assert!(!guide.why_copy.contains("OwO Frame"), "{}", guide.why_copy);
+
+    let pubs = svc.build_state_publications()?;
+    let fleet = pubs
+        .iter()
+        .find(|p| p.key == "fleet.health")
+        .ok_or("missing fleet.health")?;
+    assert!(
+        fleet.payload["permissions_needing_action"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
+
+    let unpublished = svc.build_state_publications()?;
+    let unpublished_fleet = unpublished
+        .iter()
+        .find(|p| p.key == "fleet.health")
+        .ok_or("missing fleet.health")?;
+    assert_eq!(unpublished_fleet.payload["owod_ok"], serde_json::json!(false));
+
+    let listed_legacy = svc.perm_list(&PermListRequest {
+        host_id: Some("local".into()),
+        bundle_id: Some("dev.owo.print".into()),
+    })?;
+    assert!(
+        listed_legacy
+            .items
+            .iter()
+            .any(|item| item.bundle_id == "dev.owo.print" && item.permission == "camera"),
+        "legacy printd rows must list under canonical dev.owo.print"
+    );
+    svc.perm_report(PermReportRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.print".into(),
+        permission: Some("camera".into()),
+        status: Some(TccStatus::Granted),
+        permissions: None,
+    })?;
+    let listed_deduped = svc.perm_list(&PermListRequest {
+        host_id: Some("local".into()),
+        bundle_id: Some("dev.owo.print".into()),
+    })?;
+    assert_eq!(
+        listed_deduped
+            .items
+            .iter()
+            .filter(|item| item.permission == "camera")
+            .count(),
+        1,
+        "legacy printd and canonical print rows must collapse to one camera item"
+    );
+    Ok(())
+}
+
+#[test]
+fn issue_586_resolve_ref_keeps_host_local_stable() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let db_path = tmp.path().join("authd").join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let auth_thread = thread::spawn(move || daemon.run_until(&stop_bg));
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-586-resolve", None)?;
+    let api_secret = synthetic_api_fixture("ResolveStable");
+
+    // Repeat the login/observe/resolve_ref sequence so a delayed post-reply rewrite of
+    // auth:host.local cannot hide behind a single lucky snapshot.
+    for profile in ["work", "work-2", "work-3"] {
+        let _ = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": "auth",
+                "action": "login",
+                "arguments": {
+                    "host_id": "local",
+                    "provider": "anthropic",
+                    "profile": profile,
+                    "credential": api_secret,
+                    "set_active": false,
+                }
+            }))?,
+        )?;
+        let host_before = cli.call(
+            "state.get",
+            to_map(json!({ "service_id": AUTH_SERVICE_ID, "key": "host.local" }))?,
+        )?;
+        // resolve_ref is read-only and is handled only after the login follow-up finishes.
+        let _ = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": "auth",
+                "action": "resolve_ref",
+                "arguments": {
+                    "host_id": "local",
+                    "provider": "anthropic",
+                    "profile": profile
+                }
+            }))?,
+        )?;
+        let host_after = cli.call(
+            "state.get",
+            to_map(json!({ "service_id": AUTH_SERVICE_ID, "key": "host.local" }))?,
+        )?;
+        assert_eq!(
+            host_before, host_after,
+            "read-only auth.resolve_ref must not rewrite auth:host.local after login {profile}"
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    auth_thread.join().map_err(|_| "authd thread panicked")??;
+    server.stop();
+    Ok(())
+}
+

@@ -120,9 +120,13 @@ fn normalize_timestamps(val: &mut Value) {
 }
 
 fn read_permissions_state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
+    read_auth_state(observer, STATE_KEY_PERMISSIONS_LOCAL)
+}
+
+fn read_auth_state(observer: &mut RpcClient<UnixStream>, key: &str) -> Result<Value> {
     let params = serde_json::from_value(json!({
         "service_id": "auth",
-        "key": STATE_KEY_PERMISSIONS_LOCAL
+        "key": key
     }))?;
     let res = observer.call_raw("state.get", params)?;
     Ok(Value::Object(res)["entries"]
@@ -216,16 +220,34 @@ pub(super) fn perm_list() -> Result {
                 "perm_list",
                 json!({"host_id": "local", "bundle_id": "dev.owo.speak"}),
             )?;
+            let mut print_alias = invoke_perm(
+                entry,
+                socket,
+                "perm_list",
+                json!({"host_id": "local", "bundle_id": "dev.owo.printd"}),
+            )?;
             let after_state = read_permissions_state(observer)?;
+            until(|| Ok(!read_auth_state(observer, "fleet.health")?.is_null()))?;
+            let mut fleet = read_auth_state(observer, "fleet.health")?;
             assert_eq!(before_state, after_state, "perm_list must be read-only");
             assert_eq!(after_state["summary_state"], "alert");
             assert!(serde_json::to_vec(&after_state["payload"])?.len() <= 4_096);
+            assert!(
+                fleet["payload"]["permissions_needing_action"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    >= 1
+            );
 
             normalize_timestamps(&mut all);
             normalize_timestamps(&mut filtered);
+            normalize_timestamps(&mut print_alias);
+            normalize_timestamps(&mut fleet);
             Ok(json!({
                 "all": all,
                 "filtered": filtered,
+                "print_alias": print_alias,
+                "fleet_health": fleet["payload"],
                 "summary_state": after_state["summary_state"],
                 "rejection": rejection,
             }))
@@ -247,12 +269,28 @@ pub(super) fn perm_list() -> Result {
                     },
                 ]),
             })?;
+            owner.perm_report(owo_authd::PermReportRequest {
+                host_id: Some("local".into()),
+                bundle_id: "dev.owo.printd".into(),
+                permission: Some("local_network".into()),
+                status: Some(TccStatus::Denied),
+                permissions: None,
+            })?;
             Ok(())
         },
     )?;
 
-    assert_eq!(cli["all"]["missing_count"], 1);
-    assert_eq!(cli["all"]["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(cli["all"]["missing_count"], 2);
+    assert_eq!(cli["all"]["items"].as_array().map(Vec::len), Some(3));
+    assert!(cli["print_alias"]["items"]
+        .as_array()
+        .is_some_and(|items| {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| item["bundle_id"] == "dev.owo.print")
+                && items.iter().any(|item| item["permission"] == "local_network")
+        }));
     let mut divergent = cli.clone();
     divergent["all"]["missing_count"] = json!(0);
     assert_ne!(cli, divergent);
@@ -388,6 +426,17 @@ pub(super) fn perm_report() -> Result {
             until(|| Ok(read_permissions_state(observer)?["summary_state"] == "alert"))?;
             let mut alert_state = read_permissions_state(observer)?;
 
+            let mut print_alias = invoke_perm(
+                entry,
+                socket,
+                "perm_report",
+                json!({
+                    "host_id": "local",
+                    "bundle_id": "dev.owo.printd",
+                    "permission": "local_network",
+                    "status": "granted"
+                }),
+            )?;
             let mut granted = invoke_perm(
                 entry,
                 socket,
@@ -406,12 +455,14 @@ pub(super) fn perm_report() -> Result {
 
             assert!(serde_json::to_vec(&happy_state["payload"])?.len() <= 4_096);
             normalize_timestamps(&mut denied);
+            normalize_timestamps(&mut print_alias);
             normalize_timestamps(&mut granted);
             normalize_timestamps(&mut alert_state);
             normalize_timestamps(&mut happy_state);
             Ok(json!({
                 "rejections": rejections,
                 "denied": denied,
+                "print_alias": print_alias,
                 "granted": granted,
                 "alert_payload": alert_state["payload"],
                 "happy_payload": happy_state["payload"],
@@ -422,6 +473,7 @@ pub(super) fn perm_report() -> Result {
     )?;
 
     assert_eq!(cli["granted"]["reported_count"], 2);
+    assert_eq!(cli["print_alias"]["bundle_id"], "dev.owo.print");
     assert_eq!(cli["happy_summary"], "happy");
     let mut divergent = cli.clone();
     divergent["granted"]["reported_count"] = json!(3);
@@ -691,8 +743,17 @@ pub(super) fn perm_guide() -> Result {
                 "perm_guide",
                 json!({"bundle_id": "dev.owo.mux", "permission": "notifications"}),
             )?;
+            let camera = invoke_perm(
+                entry,
+                socket,
+                "perm_guide",
+                json!({"bundle_id": "dev.owo.speak", "permission": "camera"}),
+            )?;
             let after_state = read_permissions_state(observer)?;
             assert_eq!(before_state, after_state, "perm_guide must be read-only");
+            let why = camera["why_copy"].as_str().unwrap_or("");
+            assert!(why.contains("OwO Speak"), "{why}");
+            assert!(!why.contains("OwO Frame"), "{why}");
             assert_eq!(
                 screen["settings_url"],
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -709,6 +770,7 @@ pub(super) fn perm_guide() -> Result {
                 "rejection": rejection,
                 "screen": screen,
                 "notif": notif,
+                "camera": camera,
             }))
         },
         |root, owner| {

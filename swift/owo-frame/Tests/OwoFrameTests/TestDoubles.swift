@@ -699,6 +699,8 @@ final class MockOwodHub: @unchecked Sendable {
     private var _emittedLogs: [LogEmitParams] = []
     private var _rejectNextClientError: ErrorObject?
     private var _dropNextClientCallWithoutReply = false
+    private var _authServiceOnline = false
+    private var _permReports: [[String: JSONValue]] = []
 
     init() throws {
         let dirName = "owo-frame-\(UUID().uuidString.prefix(8))"
@@ -733,6 +735,14 @@ final class MockOwodHub: @unchecked Sendable {
 
     func setDropNextClientCallWithoutReply(_ drop: Bool) {
         lock.withLock { _dropNextClientCallWithoutReply = drop }
+    }
+
+    func setAuthServiceOnline(_ online: Bool) {
+        lock.withLock { _authServiceOnline = online }
+    }
+
+    var permReports: [[String: JSONValue]] {
+        lock.withLock { _permReports }
     }
 
     func start() {
@@ -861,6 +871,15 @@ final class MockOwodHub: @unchecked Sendable {
                 guard let env = try? readEnvelope(from: conn) else { break }
                 handleProductFrame(env, on: conn)
             }
+            // Reply to the follow-up service.discover / auth.perm_report that Frame sends
+            // before connectAndRegister returns, so the product socket is not left waiting.
+            var extra = 0
+            while extra < 8 {
+                guard (try? conn.pollReadable(timeoutMs: 200)) == true else { break }
+                guard let env = try? readEnvelope(from: conn) else { break }
+                handleProductFrame(env, on: conn)
+                extra += 1
+            }
         }
     }
 
@@ -882,6 +901,26 @@ final class MockOwodHub: @unchecked Sendable {
         case .notify("log.emit", _, _, let params):
             if let log = try? decodeFromJSONObject(LogEmitParams.self, from: params) {
                 lock.withLock { _emittedLogs.append(log) }
+            }
+        case .req(let id, "service.discover", _):
+            let online = lock.withLock { _authServiceOnline }
+            let products: [ProductAbilitiesRecord] = online
+                ? [ProductAbilitiesRecord(serviceId: "auth", version: "2.0.0", online: true, capabilities: ["commands"])]
+                : []
+            if let obj = try? encodeToJSONObject(ServiceDiscoverResult(products: products)) {
+                try? writeEnvelope(.resOk(id: id, result: obj), to: conn)
+            }
+        case .req(let id, "service.call", let params):
+            if let call = try? decodeFromJSONObject(ServiceCallParams.self, from: params),
+               call.serviceId == "auth",
+               call.action == "perm_report" {
+                lock.withLock { _permReports.append(call.arguments) }
+                try? writeEnvelope(.resOk(id: id, result: ["reported_count": .int(2)]), to: conn)
+            } else {
+                try? writeEnvelope(
+                    .resErr(id: id, error: ErrorObject(code: .unavailable, message: "service unavailable on mock hub")),
+                    to: conn
+                )
             }
         default:
             break

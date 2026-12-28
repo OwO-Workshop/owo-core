@@ -452,7 +452,7 @@ fn auth_perm_report_payload_matches_owo_authd_deny_unknown_fields_schema() {
     let obj = params.as_object();
     assert_eq!(obj.map(serde_json::Map::len), Some(4));
     assert_eq!(params["host_id"], json!("local"));
-    assert_eq!(params["bundle_id"], json!(PRINT_BUNDLE_ID));
+    assert_eq!(params["bundle_id"], json!("dev.owo.print"));
     assert_eq!(params["permission"], json!(LOCAL_NETWORK_PERMISSION_ID));
     assert_eq!(params["status"], json!("denied"));
 
@@ -524,12 +524,12 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
                 "ok": true,
                 "result": {
                     "host_id": "local",
-                    "bundle_id": PRINT_BUNDLE_ID,
+                    "bundle_id": "dev.owo.print",
                     "reported_count": 1,
                     "items": [
                         {
                             "host_id": "local",
-                            "bundle_id": PRINT_BUNDLE_ID,
+                            "bundle_id": "dev.owo.print",
                             "app_name": "OwO Print",
                             "id": LOCAL_NETWORK_PERMISSION_ID,
                             "permission": LOCAL_NETWORK_PERMISSION_ID,
@@ -563,7 +563,7 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
         captured_call["params"]["arguments"],
         json!({
             "host_id": "local",
-            "bundle_id": "dev.owo.printd",
+            "bundle_id": "dev.owo.print",
             "permission": "local_network",
             "status": "denied"
         })

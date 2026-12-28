@@ -250,7 +250,7 @@ fn app_display_name(bundle_id: &str) -> String {
         "dev.owo.speak" | "dev.owo-workshop.owo-speak" => "OwO Speak".to_owned(),
         "dev.owo.macros" | "dev.owo.macrosd" => "OwO Macros".to_owned(),
         "dev.owo.hardware" | "dev.owo.hw-broker" => "OwO Hardware".to_owned(),
-        "dev.owo.print" => "OwO Print".to_owned(),
+        "dev.owo.print" | "dev.owo.printd" => "OwO Print".to_owned(),
         "dev.owo.frame" => "OwO Frame".to_owned(),
         "dev.owo.buddy" => "OwO Buddy".to_owned(),
         "dev.owo.ptyd" => "OwO Pty".to_owned(),
@@ -536,6 +536,7 @@ impl PermReportRequest {
         self,
     ) -> Result<(Option<String>, String, Vec<PermReportEntry>), AuthError> {
         validate_bundle_id(&self.bundle_id)?;
+        let canonical_bundle = owo_ctl::tcc_gate::permissions::canonical_bundle_id(&self.bundle_id);
         let entries = match (self.permission, self.status, self.permissions) {
             (Some(permission), Some(status), None) => vec![PermReportEntry { permission, status }],
             (None, None, Some(batch)) => {
@@ -575,7 +576,7 @@ impl PermReportRequest {
                 )));
             }
         }
-        Ok((self.host_id, self.bundle_id, entries))
+        Ok((self.host_id, canonical_bundle, entries))
     }
 }
 
@@ -670,6 +671,9 @@ pub struct PermGuideResult {
     pub dr_stable: Option<bool>,
     pub requires_app_restart: bool,
     pub steps: Vec<String>,
+    /// Authoritative user-facing reason this permission is requested.
+    #[serde(default)]
+    pub why_copy: String,
 }
 
 /// Pure function evaluating macOS Designated Requirement (DR) stability from extracted
@@ -894,6 +898,11 @@ pub(crate) fn build_permission_guide(
         dr_stable,
         requires_app_restart: meta.requires_app_restart,
         steps,
+        why_copy: owo_ctl::tcc_gate::permissions::permission_why_copy_for_bundle(
+            meta.id,
+            Some(bundle_id),
+        )
+        .to_owned(),
     })
 }
 

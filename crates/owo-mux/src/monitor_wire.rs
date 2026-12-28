@@ -112,7 +112,7 @@ pub fn canonical_bundle_id_for_service(service_id: &str) -> String {
         "speak" => "dev.owo.speak".to_owned(),
         "macros" => "dev.owo.macros".to_owned(),
         "hw" | "hardware" => "dev.owo.hw-broker".to_owned(),
-        "print" => "dev.owo.print".to_owned(),
+        "print" | "printd" => "dev.owo.print".to_owned(),
         "frame" => "dev.owo.frame".to_owned(),
         "buddy" => "dev.owo.buddy".to_owned(),
         "ptyd" => "dev.owo.ptyd".to_owned(),
@@ -126,7 +126,8 @@ pub fn canonical_bundle_id_for_service(service_id: &str) -> String {
 /// Maps a reverse-DNS macOS bundle identifier to its OwO service ID.
 #[must_use]
 pub fn service_id_for_bundle(bundle_id: &str) -> String {
-    match bundle_id {
+    let bundle_id = owo_ctl::tcc_gate::permissions::canonical_bundle_id(bundle_id);
+    match bundle_id.as_str() {
         "dev.owo.mux" => "mux".to_owned(),
         "dev.owo.speak" | "dev.owo-workshop.owo-speak" => "speak".to_owned(),
         "dev.owo.macros" | "dev.owo.macrosd" => "macros".to_owned(),
@@ -154,7 +155,7 @@ pub fn app_display_name_for_bundle(bundle_id: &str) -> String {
         "dev.owo.speak" | "dev.owo-workshop.owo-speak" => "OwO Speak".to_owned(),
         "dev.owo.macros" | "dev.owo.macrosd" => "OwO Macros".to_owned(),
         "dev.owo.hardware" | "dev.owo.hw-broker" => "OwO Hardware".to_owned(),
-        "dev.owo.print" => "OwO Print".to_owned(),
+        "dev.owo.print" | "dev.owo.printd" => "OwO Print".to_owned(),
         "dev.owo.frame" => "OwO Frame".to_owned(),
         "dev.owo.buddy" => "OwO Buddy".to_owned(),
         "dev.owo.ptyd" => "owo-ptyd".to_owned(),
@@ -197,45 +198,7 @@ pub fn tcc_folder_display_name(permission_id: &str) -> Option<&'static str> {
 /// Plain-English "Why we need this" explanation for each canonical macOS TCC permission slug.
 #[must_use]
 pub fn permission_why_copy(permission_id: &str) -> &'static str {
-    match permission_id {
-        "accessibility" => {
-            "Lets OwO Speak paste dictated text and OwO Macros trigger global shortcuts."
-        }
-        "input_monitoring" => {
-            "Lets OwO Macros and OwO Hardware read global hotkeys and OwO Pad keys."
-        }
-        "microphone" => "Lets OwO Speak capture voice dictation locally on Apple Silicon.",
-        "speech_recognition" => {
-            "Lets OwO Speak transcribe dictation on-device with zero cloud uploads."
-        }
-        "screen_recording" => {
-            "Lets OwO capture window context only when explicitly requested by a tool."
-        }
-        "camera" => "Lets OwO Frame capture local camera feeds when you enable it.",
-        "automation" => "Lets OwO coordinate macOS app actions you explicitly trigger.",
-        "full_disk_access" => {
-            "Optional broad disk access for backups and protected system folders."
-        }
-        "local_network" => "Lets OwO discover local devices such as printers and LAN boxes.",
-        "bluetooth" => "Lets OwO connect to nearby Bluetooth peripherals when enabled.",
-        "notifications" => "Shows completion alerts for builds, updates, and long agent runs.",
-        "documents_folder" | "documents" => {
-            "Lets OwO read workspace git repos, artifacts, and dragged files in Documents."
-        }
-        "downloads_folder" | "downloads" => {
-            "Lets OwO read dragged files and workspace items inside Downloads."
-        }
-        "desktop_folder" | "desktop" => {
-            "Lets OwO read dragged files and workspace items on your Desktop."
-        }
-        "developer_tools" => {
-            "Lets OwO run local developer tooling without repeated Gatekeeper checks."
-        }
-        "code_signing" => {
-            "Stable Apple Team-ID signing keeps macOS privacy grants across updates."
-        }
-        _ => "Required by this OwO app to perform macOS system actions on your behalf.",
-    }
+    owo_ctl::tcc_gate::permissions::permission_why_copy(permission_id)
 }
 
 /// Maps a canonical permission slug to its human-readable label when omitted in compact payloads.

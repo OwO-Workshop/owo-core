@@ -109,10 +109,10 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> Result<(), B
     Ok(())
 }
 
-fn read_scrollback_until(
+fn read_scrollback_until_all(
     rpc: &mut RpcClient<std::os::unix::net::UnixStream>,
     session_id: &str,
-    marker: &str,
+    markers: &[&str],
     timeout: Duration,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + timeout;
@@ -125,7 +125,7 @@ fn read_scrollback_until(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        if text.contains(marker) {
+        if markers.iter().all(|marker| text.contains(marker)) {
             return Ok(text);
         }
         if Instant::now() >= deadline {
@@ -320,10 +320,17 @@ fn isolated_hub_multi_provider_keychain_injection_handoff_and_zero_leaks() -> Te
             );
         }
 
-        let scrollback = read_scrollback_until(
+        let anthropic_marker = format!("ANTHROPIC_API_KEY={anth_work}");
+        let openai_marker = format!("OPENAI_API_KEY={openai_work}");
+        let scrollback = read_scrollback_until_all(
             &mut rpc,
             "pi-env-1",
-            "AWS_REGION=us-west-2",
+            &[
+                anthropic_marker.as_str(),
+                openai_marker.as_str(),
+                "AWS_PROFILE=bedrock-prod",
+                "AWS_REGION=us-west-2",
+            ],
             Duration::from_secs(4),
         )?;
         assert!(

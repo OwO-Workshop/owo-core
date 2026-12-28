@@ -1393,6 +1393,7 @@ name = "owo-hw-broker"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "owo-authd",
  "owo-ctl",
  "owo-packs",
  "owod",

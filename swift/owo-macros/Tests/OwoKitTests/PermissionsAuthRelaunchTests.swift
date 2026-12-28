@@ -356,9 +356,16 @@ final class PermissionsAuthRelaunchTests: XCTestCase {
             "import Network",
             "CFStreamCreatePairWithSocketToHost",
         ]
+        // Ticket #586 puts TCC probing in OwoKit. The live adapter may prompt;
+        // every OwoKit file still stays free of AppKit focus APIs and network.
+        let tccPromptTokens: Set<String> = ["AXIsProcessTrustedWithOptions"]
         for file in files {
             let text = try String(contentsOf: file, encoding: .utf8)
             for token in forbiddenTokens {
+                if file.lastPathComponent == "TccPermissionCoordinator.swift",
+                   tccPromptTokens.contains(token) {
+                    continue
+                }
                 XCTAssertFalse(
                     text.contains(token),
                     "\(file.lastPathComponent) must not contain forbidden focus/TCC/network token '\(token)'"

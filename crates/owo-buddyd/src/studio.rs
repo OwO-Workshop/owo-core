@@ -348,8 +348,8 @@ pub struct GearPackItem {
 /// Default biome slug used before live `owod` config is fetched.
 pub const DEFAULT_STUDIO_BIOME: &str = "slate-dark";
 
-/// Compact fleet health badge projected from `owod` `service.health` + `state.get`
-/// (`updater:status`, `*:permissions`).
+/// Compact fleet health badge. Prefers `auth:fleet.health` when authd published it;
+/// otherwise falls back to `owod` `service.health` + `state.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FleetHealthSummary {
     pub owod_ok: bool,
@@ -476,13 +476,24 @@ where
         .collect()
 }
 
-/// Computes a compact [`FleetHealthSummary`] from raw `owod` `service.health` and `state.get`
-/// payloads without inventing values.
+/// Computes a compact [`FleetHealthSummary`]. Prefers the `auth:fleet.health` projection;
+/// otherwise aggregates raw `owod` `service.health` and `state.get` payloads.
 #[must_use]
 pub fn summarize_fleet_health(
     health: Option<&Map<String, Value>>,
     state_entries: &[Value],
 ) -> FleetHealthSummary {
+    if let Some(projected) =
+        owo_ctl::tcc_gate::permissions::fleet_health_from_state_entries(state_entries)
+    {
+        return FleetHealthSummary {
+            owod_ok: projected.owod_ok,
+            online_daemons: projected.online_daemons,
+            total_daemons: projected.total_daemons,
+            version_mismatch_count: projected.version_mismatch_count,
+            permissions_needing_action: projected.permissions_needing_action,
+        };
+    }
     let Some(health_map) = health else {
         return FleetHealthSummary::default();
     };

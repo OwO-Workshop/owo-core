@@ -158,6 +158,21 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         Ok(())
     }
 
+    /// Publishes only `auth:fleet.health` after nested hub reads so a completed mutation
+    /// cannot rewrite unrelated snapshots such as `auth:host.local`.
+    fn publish_fleet_health_snapshot(&mut self) -> Result<(), AuthError> {
+        let params = self.service.build_fleet_health_publication()?;
+        let map = to_json_map(&params)?;
+        let env = Envelope::Notify {
+            method: "state.publish".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: map,
+        };
+        write_frame(&mut self.stream, &env, self.max_frame_bytes)?;
+        Ok(())
+    }
+
     /// Consumes the live session and returns the owned [`AuthService`] (preserving the open
     /// `authd.db` handle across hub reconnects).
     #[must_use]
@@ -442,6 +457,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             pending_inbound: VecDeque::from(buffered),
             last_session_wakeups: 0,
         };
+        daemon.refresh_fleet_health_inputs();
         if let Err(err) = daemon.publish_state_snapshots() {
             return Err(Box::new((daemon.into_service(), err)));
         }
@@ -513,6 +529,45 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         let id = self.next_odd_id;
         self.next_odd_id = self.next_odd_id.saturating_add(2);
         id
+    }
+
+    fn refresh_fleet_health_inputs(&mut self) {
+        let health = self.rpc_map("service.health", Map::new()).ok();
+        let entries = self
+            .rpc_map("state.get", Map::new())
+            .ok()
+            .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        self.service.set_fleet_health_inputs(health, entries);
+    }
+
+    fn rpc_map(&mut self, method: &str, params: Map<String, Value>) -> Result<Map<String, Value>, AuthError> {
+        let id = self.alloc_odd_id();
+        write_frame(
+            &mut self.stream,
+            &Envelope::Req {
+                id,
+                method: method.to_owned(),
+                params,
+            },
+            self.max_frame_bytes,
+        )?;
+        loop {
+            match read_frame(&mut self.stream, self.max_frame_bytes)? {
+                Envelope::ResOk { id: rid, result } if rid == id => return Ok(result),
+                Envelope::ResErr { id: rid, error } if rid == id => {
+                    return Err(AuthError::Ctl(CtlError::Remote(error)));
+                }
+                Envelope::Ping { ts_ms } => {
+                    write_frame(
+                        &mut self.stream,
+                        &Envelope::Pong { ts_ms },
+                        self.max_frame_bytes,
+                    )?;
+                }
+                other => self.pending_inbound.push_back(other),
+            }
+        }
     }
 
     fn request_config_refresh(&mut self, target: ConfigSyncKey) -> Result<(), AuthError> {
@@ -654,6 +709,8 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                     };
                     if updated {
                         let _ = self.publish_state_snapshots();
+                        self.refresh_fleet_health_inputs();
+                        let _ = self.publish_fleet_health_snapshot();
                     }
                 }
             }
@@ -762,11 +819,18 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                     ),
                 };
 
-                // Always publish updated state best-effort without ever dropping the RPC reply.
+                // Publish cached snapshots before the reply so observers see consistent state.
+                // Nested service.health/state.get RPCs run after the reply so they cannot delay it.
+                // The follow-up publish writes only fleet.health; rewriting host.local after the
+                // reply would make a later read-only call look like a StateTable mutation.
                 if should_publish {
                     let _ = self.publish_state_snapshots();
                 }
                 write_frame(&mut self.stream, &reply, self.max_frame_bytes)?;
+                if should_publish {
+                    self.refresh_fleet_health_inputs();
+                    let _ = self.publish_fleet_health_snapshot();
+                }
                 if let Some(ref switch_res) = ptyd_handoff_payload {
                     self.dispatch_ptyd_auth_handoff(switch_res);
                 }

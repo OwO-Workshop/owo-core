@@ -13,6 +13,10 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Shared TCC wire helpers, bundle aliases, why-copy, and Fleet Health aggregation.
+#[path = "permissions.rs"]
+pub mod permissions;
+
 /// Canonical macOS TCC protected-folder scope classified purely from path structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

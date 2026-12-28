@@ -1109,3 +1109,31 @@ fn summarize_fleet_health_unifies_auth_permissions_local_without_double_counting
     // + 1 (top-level downloads_folder) + 1 (bare daemon dev.owo.ptyd DR) = 5.
     assert_eq!(summary.permissions_needing_action, 5);
 }
+
+#[test]
+fn summarize_fleet_health_prefers_authd_fleet_health_projection() {
+    use owo_buddyd::summarize_fleet_health;
+
+    let health_map = serde_json::json!({
+        "build_commit": "aaaa111",
+        "services": [
+            { "service_id": "auth", "online": true, "build_commit": "aaaa111" }
+        ]
+    });
+    let state_entries = vec![serde_json::json!({
+        "service_id": "auth",
+        "key": "fleet.health",
+        "payload": {
+            "owod_ok": true,
+            "online_daemons": 4,
+            "total_daemons": 5,
+            "version_mismatch_count": 1,
+            "permissions_needing_action": 2
+        }
+    })];
+    let summary = summarize_fleet_health(health_map.as_object(), &state_entries);
+    assert_eq!(summary.online_daemons, 4);
+    assert_eq!(summary.total_daemons, 5);
+    assert_eq!(summary.version_mismatch_count, 1);
+    assert_eq!(summary.permissions_needing_action, 2);
+}
