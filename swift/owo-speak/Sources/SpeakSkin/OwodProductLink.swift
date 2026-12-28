@@ -332,6 +332,7 @@ public final class OwodProductLink: @unchecked Sendable {
     private let shutdownGate = DaemonShutdownGate()
     private var host: OwoDaemonHost?
     private var uiHost: OwoDaemonHost?
+    private var configHost: OwoDaemonHost?
     private var helloResult: HelloResult?
     private var registerResult: RegisterResult?
     private var lastMuted: Bool?
@@ -400,16 +401,18 @@ public final class OwodProductLink: @unchecked Sendable {
         controller.detachAllRmsShmStreams()
         dynamicBroker.setLiveBroker(nil)
         rpcTransport.bind(nil)
-        let old = lock.withLock { () -> (OwoDaemonHost?, OwoDaemonHost?) in
-            let prev = (host, uiHost)
+        let old = lock.withLock { () -> (OwoDaemonHost?, OwoDaemonHost?, OwoDaemonHost?) in
+            let prev = (host, uiHost, configHost)
             host = nil
             uiHost = nil
+            configHost = nil
             helloResult = nil
             registerResult = nil
             return prev
         }
         old.0?.close()
         old.1?.close()
+        old.2?.close()
         dispatcher.resetStaleSkinHealGuard()
         dispatcher.resetAuthPermReportGuard()
     }
@@ -879,22 +882,45 @@ public final class OwodProductLink: @unchecked Sendable {
     }
 
     private func ensureUIClient(timeoutMs: UInt64) throws -> OwoDaemonHost {
-        if let existing = lock.withLock({ uiHost }), !existing.client.isPoisoned {
+        try ensureRoleClient(slot: .ui, timeoutMs: timeoutMs)
+    }
+
+    /// Global `display.*` writes use a second `role=client` host so an in-flight
+    /// `SpeakUIActions` call can wait on `uiHost` while the serve thread writes config.
+    private func ensureConfigClient(timeoutMs: UInt64) throws -> OwoDaemonHost {
+        try ensureRoleClient(slot: .config, timeoutMs: timeoutMs)
+    }
+
+    private enum RoleClientSlot {
+        case ui
+        case config
+    }
+
+    private func ensureRoleClient(slot: RoleClientSlot, timeoutMs: UInt64) throws -> OwoDaemonHost {
+        let existing = lock.withLock { slot == .ui ? uiHost : configHost }
+        if let existing, !existing.client.isPoisoned {
             return existing
         }
-        lock.withLock { uiHost }?.close()
+        existing?.close()
+        let prefix = slot == .ui ? "speak-ui" : "speak-cfg"
         let identity = ClientIdentity(
             serviceId: nil,
             version: OwoCtlConstants.runtimeVersion,
             pid: UInt32(ProcessInfo.processInfo.processIdentifier),
-            instanceId: "speak-ui-\(UUID().uuidString.prefix(8).lowercased())"
+            instanceId: "\(prefix)-\(UUID().uuidString.prefix(8).lowercased())"
         )
         let client = try OwoDaemonHost.connect(
             path: resolvedSocketPath,
             hello: HelloParams(role: .client, client: identity),
             timeoutMs: timeoutMs
         )
-        lock.withLock { uiHost = client }
+        lock.withLock {
+            if slot == .ui {
+                uiHost = client
+            } else {
+                configHost = client
+            }
+        }
         return client
     }
 
@@ -1029,7 +1055,7 @@ extension OwodProductLink: SpeakControlPlanePort {
         guard inboundSession != nil else {
             throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
         }
-        let client = try ensureUIClient(timeoutMs: 5_000)
+        let client = try ensureConfigClient(timeoutMs: 5_000)
         _ = try Self.setSpeakConfig(host: client, entries: entries)
     }
 

@@ -165,10 +165,10 @@ final class OwodProductLinkTests: XCTestCase {
         )
         defer { link.close() }
 
-        let finished = expectation(description: "run exited")
+        let finished = LockedUInt64()
         DispatchQueue.global().async {
             link.run(modeLabel: "headless")
-            finished.fulfill()
+            finished.set(1)
         }
         let idleDeadline = Date().addingTimeInterval(2.0)
         while link.inboundSession == nil && Date() < idleDeadline {
@@ -178,7 +178,11 @@ final class OwodProductLinkTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.05)
         let t0 = Date()
         link.signalStop()
-        wait(for: [finished], timeout: 1.0)
+        let stopDeadline = Date().addingTimeInterval(0.2)
+        while finished.get() == 0 && Date() < stopDeadline {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        XCTAssertEqual(finished.get(), 1)
         XCTAssertLessThan(Date().timeIntervalSince(t0), 0.100)
         wait(for: [serverDone], timeout: 3.0)
     }
@@ -678,6 +682,177 @@ final class OwodProductLinkTests: XCTestCase {
         link.signalStop()
     }
 
+    func testSpeakUIActionsSkinSetDoesNotDeadlockOnUIClient() throws {
+        let tmp = try makeTempDir("owo-ui-skin")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let productWrites = LockedStringList()
+        let clientWrites = LockedStringList()
+        let serverErr = LockedStringBox()
+        let handshakeDone = expectation(description: "product handshake complete")
+        let skinReplied = expectation(description: "SpeakUIActions skin_set replied")
+        let productLock = NSLock()
+        let skinReply = LockedStringBox()
+
+        DispatchQueue.global().async {
+            do {
+                let product = StreamBox(try server.acceptVerified(timeoutMs: 5_000))
+                defer { product.stream.close() }
+                try Self.completeSpeakHandshake(on: product.stream)
+                handshakeDone.fulfill()
+
+                DispatchQueue.global().async {
+                    do {
+                        while true {
+                            let client = StreamBox(try server.acceptVerified(timeoutMs: 8_000))
+                            DispatchQueue.global().async {
+                                defer { client.stream.close() }
+                                do {
+                                    guard case .req(let helloID, "hello", let hello) = try Self.readEnvelope(from: client.stream),
+                                          hello["role"]?.stringValue == "client"
+                                    else {
+                                        throw OwoCtlError.invalidFrame("expected role=client hello")
+                                    }
+                                    try Self.writeEnvelope(.resOk(id: helloID, result: Self.helloResultPayload()), to: client.stream)
+                                    while true {
+                                        let env = try Self.readEnvelope(from: client.stream)
+                                        switch env {
+                                        case .req(let id, "service.call", let params):
+                                            productLock.lock()
+                                            do {
+                                                try Self.writeEnvelope(.req(id: 20, method: "service.call", params: params), to: product.stream)
+                                                productLock.unlock()
+                                            } catch {
+                                                productLock.unlock()
+                                                throw error
+                                            }
+                                            let deadline = Date().addingTimeInterval(3.0)
+                                            while skinReply.get() == nil, Date() < deadline {
+                                                Thread.sleep(forTimeInterval: 0.01)
+                                            }
+                                            guard skinReply.get() != nil else {
+                                                throw OwoCtlError.invalidFrame("product did not reply to forwarded skin_set")
+                                            }
+                                            try Self.writeEnvelope(.resOk(id: id, result: [
+                                                "skin": .string("graphite"),
+                                                "display_biome": .string("graphite"),
+                                            ]), to: client.stream)
+                                        case .req(let id, "config.set", let params):
+                                            if case .array(let entries)? = params["entries"] {
+                                                for item in entries {
+                                                    if let key = item.objectValue?["key"]?.stringValue,
+                                                       let val = item.objectValue?["value"]?.stringValue {
+                                                        clientWrites.append("\(key)=\(val)")
+                                                    }
+                                                }
+                                            }
+                                            try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client.stream)
+                                        case .req(let id, _, _):
+                                            try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client.stream)
+                                        case .ping(let ts):
+                                            try Self.writeEnvelope(.pong(tsMs: ts), to: client.stream)
+                                        default:
+                                            break
+                                        }
+                                    }
+                                } catch {
+                                    serverErr.set("client: \(error)")
+                                }
+                            }
+                        }
+                    } catch {
+                        // Listener closed at test end.
+                    }
+                }
+
+                while true {
+                    let env = try Self.readEnvelope(from: product.stream)
+                    switch env {
+                    case .resOk(let id, let result) where id == 20:
+                        skinReply.set(result["display_biome"]?.stringValue ?? result["skin"]?.stringValue ?? "ok")
+                    case .req(let id, "config.set", let params):
+                        if case .array(let entries)? = params["entries"] {
+                            for item in entries {
+                                if let key = item.objectValue?["key"]?.stringValue {
+                                    productWrites.append(key)
+                                    if key == "display.biome" || key.hasPrefix("display.") {
+                                        productLock.lock()
+                                        defer { productLock.unlock() }
+                                        try Self.writeEnvelope(.resErr(
+                                            id: id,
+                                            error: ErrorObject(
+                                                code: .forbidden,
+                                                message: "role='product' is forbidden from writing protected key '\(key)'",
+                                                retryable: false
+                                            )
+                                        ), to: product.stream)
+                                        throw OwoCtlError.invalidFrame("product host wrote protected key \(key)")
+                                    }
+                                }
+                            }
+                        }
+                        productLock.lock()
+                        defer { productLock.unlock() }
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: product.stream)
+                    case .req(let id, _, _):
+                        productLock.lock()
+                        defer { productLock.unlock() }
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: product.stream)
+                    case .ping(let ts):
+                        productLock.lock()
+                        defer { productLock.unlock() }
+                        try Self.writeEnvelope(.pong(tsMs: ts), to: product.stream)
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                serverErr.set("product: \(error)")
+            }
+        }
+
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmp.appendingPathComponent("vault"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmp.path]
+        )
+        defer { link.close() }
+
+        wait(for: [handshakeDone], timeout: 5.0)
+        DispatchQueue.global().async {
+            try? link.serve()
+        }
+
+        let actions = SpeakUIActions(stack: link)
+        let uiErr = LockedStringBox()
+        DispatchQueue.global().async {
+            do {
+                let reply = try actions.call("skin_set", ["skin": .string("graphite")])
+                if reply["display_biome"]?.stringValue == "graphite" || reply["skin"]?.stringValue == "graphite" {
+                    skinReplied.fulfill()
+                } else {
+                    uiErr.set("unexpected skin_set reply: \(reply)")
+                    skinReplied.fulfill()
+                }
+            } catch {
+                uiErr.set(String(describing: error))
+                skinReplied.fulfill()
+            }
+        }
+        wait(for: [skinReplied], timeout: 4.0)
+        XCTAssertNil(uiErr.get(), uiErr.get() ?? "")
+        XCTAssertNil(serverErr.get(), serverErr.get() ?? "")
+        XCTAssertFalse(productWrites.items.contains("display.biome"))
+        XCTAssertTrue(clientWrites.items.contains("display.biome=graphite"))
+        link.signalStop()
+    }
+
     private func makeTempDir(_ prefix: String) throws -> URL {
         let url = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -768,4 +943,9 @@ private final class LockedStringBox: @unchecked Sendable {
     private var value: String?
     func set(_ next: String) { lock.withLock { value = next } }
     func get() -> String? { lock.withLock { value } }
+}
+
+private final class StreamBox: @unchecked Sendable {
+    let stream: UnixSocketStream
+    init(_ stream: UnixSocketStream) { self.stream = stream }
 }
