@@ -44,7 +44,7 @@ use crate::config_store::{
 };
 use crate::db_migrations::now_unix_ms;
 use crate::log_store::{
-    LogEmitInput, LogKind, LogQueryFilter, LogStore, LogStoreConfig, LogStoreError,
+    LogEmitInput, LogKind, LogQueryFilter, LogStore, LogStoreConfig, LogStoreError, LogStoreStats,
     LogSubscribeFilter, LogSubscription, LogSubscriptionItem,
 };
 use crate::reactor::{Reactor, ReactorEvent, ReactorWaker, TOKEN_PEER_BASE};
@@ -1757,7 +1757,15 @@ impl MicrokernelHub {
                 })
             })
             .unwrap_or_default();
-        let log_stats = self.log_store.stats().unwrap_or_default();
+        let log_stats = match self.log_store.stats() {
+            Ok(stats) => stats,
+            Err(err) => LogStoreStats {
+                writer_dead: true,
+                last_write_error: Some(err.to_string()),
+                failed_batches: 1,
+                ..LogStoreStats::default()
+            },
+        };
         Ok(HubHealthSnapshot {
             service: "owod".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
