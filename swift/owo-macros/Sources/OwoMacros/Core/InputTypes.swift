@@ -199,15 +199,23 @@ public struct GlobalShortcutMatch: Sendable, Equatable, Hashable {
 
 /// Injectable seam for macOS `CGEventTap` global hotkeys so headless tests require zero TCC permissions.
 public protocol GlobalHotkeySource: AnyObject {
-    func isAccessibilityTrusted() -> Bool
-    func isInputMonitoringTrusted() -> Bool
-    func requestAccessibilityAccess() -> Bool
     func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>)
     func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws
     func stop()
 }
 
 public extension GlobalHotkeySource {
+    func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>) {}
+}
+
+/// Optional TCC probe surface for sources that still expose injectable trust in tests.
+public protocol MacroAccessibilityProbe: AnyObject {
+    func isAccessibilityTrusted() -> Bool
+    func isInputMonitoringTrusted() -> Bool
+    func requestAccessibilityAccess() -> Bool
+}
+
+public extension MacroAccessibilityProbe {
     func isInputMonitoringTrusted() -> Bool {
         IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
     }
@@ -215,18 +223,14 @@ public extension GlobalHotkeySource {
     func requestAccessibilityAccess() -> Bool {
         isAccessibilityTrusted()
     }
-
-    func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>) {}
 }
 
 /// Production macOS `CGEventTap` listener supporting selective swallowing of explicitly bound global
-/// shortcuts (never blocking normal typing) with fail-closed Accessibility & Input Monitoring checks.
+/// shortcuts (never blocking normal typing) with fail-closed Accessibility checks.
 public final class CGEventTapHotkeySource: GlobalHotkeySource {
     public typealias TrustChecker = @Sendable () -> Bool
 
     private let trustChecker: TrustChecker
-    private let inputMonitoringChecker: TrustChecker
-    private let accessibilityPrompter: TrustChecker
     private let clock: MacroClock
     private let lock = NSLock()
     private var tapPort: CFMachPort?
@@ -274,51 +278,14 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
 
     public init(
         clock: MacroClock = UptimeClock(),
-        trustChecker: @escaping TrustChecker = { AXIsProcessTrusted() },
-        inputMonitoringChecker: @escaping TrustChecker = {
-            IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
-        },
-        accessibilityPrompter: @escaping TrustChecker = {
-            AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        }
+        trustChecker: @escaping TrustChecker = { AXIsProcessTrusted() }
     ) {
         self.clock = clock
         self.trustChecker = trustChecker
-        self.inputMonitoringChecker = inputMonitoringChecker
-        self.accessibilityPrompter = accessibilityPrompter
-    }
-
-    /// Mock-safe initializer: callers injecting a custom `trustChecker` default `accessibilityPrompter`
-    /// to `trustChecker` so headless tests can never trigger a live OS TCC prompt.
-    public convenience init(
-        clock: MacroClock = UptimeClock(),
-        trustChecker: @escaping TrustChecker,
-        inputMonitoringChecker: @escaping TrustChecker = {
-            IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
-        }
-    ) {
-        self.init(
-            clock: clock,
-            trustChecker: trustChecker,
-            inputMonitoringChecker: inputMonitoringChecker,
-            accessibilityPrompter: trustChecker
-        )
     }
 
     deinit {
         stop()
-    }
-
-    public func isAccessibilityTrusted() -> Bool {
-        trustChecker()
-    }
-
-    public func isInputMonitoringTrusted() -> Bool {
-        inputMonitoringChecker()
-    }
-
-    public func requestAccessibilityAccess() -> Bool {
-        accessibilityPrompter()
     }
 
     /// Updates the set of explicitly bound global shortcuts that `CGEventTap` may selectively swallow.
@@ -345,7 +312,7 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
         stop()
 
         // Fail closed when macOS Accessibility permissions are missing (AGENTS.md §2).
-        guard isAccessibilityTrusted() else {
+        guard trustChecker() else {
             throw GlobalHotkeyError.accessibilityPermissionDenied
         }
 

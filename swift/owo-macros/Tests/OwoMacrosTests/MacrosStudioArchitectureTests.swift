@@ -34,7 +34,7 @@ final class FakeMacrosStudioBackend: MacrosStudioBackend {
     var relaunchCalls = 0
     var settingCalls: [SettingCall] = []
     var copiedStrings: [String] = []
-    var openedSettingsPanes: [MacrosSystemSettingsPane] = []
+    var openedSettingsPermissions: [MacroPermissionId] = []
     var revealVaultCount = 0
 
     var upsertError: Error?
@@ -176,8 +176,8 @@ final class FakeMacrosStudioBackend: MacrosStudioBackend {
         return copyToClipboardResult
     }
 
-    func openSystemSettings(_ pane: MacrosSystemSettingsPane) {
-        openedSettingsPanes.append(pane)
+    func openSystemSettings(_ permission: MacroPermissionId) {
+        openedSettingsPermissions.append(permission)
     }
 
     func revealVault() {

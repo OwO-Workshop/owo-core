@@ -1443,26 +1443,8 @@ public final class MacroDispatcher: @unchecked Sendable {
             } else {
                 mode = .auto
             }
-            let result: MacroPermissionRequestResult
-            if let handled = try host.requestPermission(permission, mode: mode) {
-                result = handled
-            } else {
-                let trust = host.trustStatus()
-                let fallbackStatus: MacroPermissionStatus
-                switch permission {
-                case .accessibility: fallbackStatus = trust.accessibility ? .granted : .denied
-                case .inputMonitoring: fallbackStatus = trust.inputMonitoring ? .granted : .denied
-                case .automation: fallbackStatus = .notDetermined
-                }
-                let granted = fallbackStatus == .granted
-                result = MacroPermissionRequestResult(
-                    permission: permission.rawValue,
-                    status: fallbackStatus,
-                    actionTaken: granted ? "already_granted" : (mode == .recheck ? "rechecked" : "settings_url_returned"),
-                    watching: false,
-                    requiresRestart: false,
-                    settingsUrl: permission.settingsURL
-                )
+            guard let result = try host.requestPermission(permission, mode: mode) else {
+                throw OwoCtlError.invalidParams("macros.request_permission requires MacroPermissionRuntime")
             }
             if result.status == .granted {
                 retryPendingPermissionActionsIfTrusted()

@@ -247,7 +247,7 @@ final class GlobalDoubleTapPassThroughTests: XCTestCase {
     func testUnboundKeysAreNeverSwallowedOrReposted() throws {
         let executor = RepostSpyExecutor()
         let dispatcher = makeDispatcher(executor: executor)
-        let tap = CGEventTapHotkeySource(trustChecker: { false }, inputMonitoringChecker: { false })
+        let tap = CGEventTapHotkeySource(trustChecker: { false })
         tap.updateSwallowedShortcuts(dispatcher.globalSwallowedShortcuts())
 
         XCTAssertTrue(tap.shouldSwallow(key: "f16", modifiers: ["cmd"]))

@@ -267,41 +267,20 @@ public struct MacroPermissionRequestResult: Codable, Sendable, Equatable {
     }
 }
 
-/// Coordinates TCC status checks, `macros.request_permission`, action-time prompt debouncing,
-/// `requires_restart` detection for macOS 15 Input Monitoring caching, and `StateTable` snapshots.
-/// All OS side effects (`requestAccessibilityAccess`, `requestInputMonitoringAccess`, `openSettingsURL`,
-/// `activateAppBeforePrompt`) are injectable so headless tests never trigger real TCC popups.
+
+/// Compatibility facade over `MacroPermissionRuntime` for existing call sites and tests.
+/// New code should construct `MacroPermissionRuntime` directly.
 public final class MacroPermissionCoordinator: @unchecked Sendable {
-    public static let defaultWatchTTLMs: UInt64 = 120_000
-    public static let defaultActionPromptDebounceMs: UInt64 = 5_000
+    public static let defaultWatchTTLMs: UInt64 = MacroPermissionRuntime.defaultWatchTTLMs
+    public static let defaultActionPromptDebounceMs: UInt64 = MacroPermissionRuntime.defaultActionPromptDebounceMs
 
     public typealias OpenSettingsHandler = @Sendable (String) -> Bool
     public typealias ActivateAppHandler = @Sendable () -> Void
-    public typealias RearmHandler = @Sendable () -> Void
     public typealias SnapshotHandler = @Sendable (MacroPermissionsSnapshot) -> Void
     public typealias UnixTimeProvider = @Sendable () -> UInt64
     public typealias AppleEventsStatusChecker = @Sendable () -> MacroPermissionStatus
 
-    private let lock = NSLock()
-    private let hotkeySource: GlobalHotkeySource
-    private let hidSource: HidKeypadSource?
-    private let clock: MacroClock
-    private let guiCapable: Bool
-    private let watchTTLMs: UInt64
-    private let actionPromptDebounceMs: UInt64
-    private let appleEventsStatusChecker: AppleEventsStatusChecker
-    private let hasDeviceBindings: @Sendable () -> Bool
-    private let openSettingsURL: OpenSettingsHandler
-    private let activateAppBeforePrompt: ActivateAppHandler
-    private let unixTimeProvider: UnixTimeProvider
-
-    private var onRearmRequested: RearmHandler?
-    private var onSnapshotChanged: SnapshotHandler?
-    private var hidRequiresRestart: Bool = false
-    private var hasPromptedAccessibility: Bool = false
-    private var watchingUntilMs: [MacroPermissionId: UInt64] = [:]
-    private var lastActionPromptAtMs: [MacroPermissionId: UInt64] = [:]
-    private var lastNotifiedSnapshot: MacroPermissionsSnapshot?
+    private let runtime: MacroPermissionRuntime
 
     public init(
         hotkeySource: GlobalHotkeySource,
@@ -315,328 +294,58 @@ public final class MacroPermissionCoordinator: @unchecked Sendable {
         openSettingsURL: @escaping OpenSettingsHandler = { _ in false },
         activateAppBeforePrompt: @escaping ActivateAppHandler = {},
         unixTimeProvider: @escaping UnixTimeProvider = { UInt64(max(0, Date().timeIntervalSince1970 * 1_000)) },
-        onRearmRequested: RearmHandler? = nil,
         onSnapshotChanged: SnapshotHandler? = nil
     ) {
-        self.hotkeySource = hotkeySource
-        self.hidSource = hidSource
-        self.clock = clock
-        self.guiCapable = guiCapable
-        self.watchTTLMs = watchTTLMs
-        self.actionPromptDebounceMs = actionPromptDebounceMs
-        self.appleEventsStatusChecker = appleEventsStatusChecker
-        self.hasDeviceBindings = hasDeviceBindings
-        self.openSettingsURL = openSettingsURL
-        self.activateAppBeforePrompt = activateAppBeforePrompt
-        self.unixTimeProvider = unixTimeProvider
-        self.onRearmRequested = onRearmRequested
-        self.onSnapshotChanged = onSnapshotChanged
-    }
-
-    public func setRearmHandler(_ handler: RearmHandler?) {
-        lock.lock()
-        onRearmRequested = handler
-        lock.unlock()
-    }
-
-    public func inputMonitoringStatus() -> MacroPermissionStatus {
-        if let hidSource {
-            return hidSource.inputMonitoringAccessStatus()
-        }
-        return hotkeySource.isInputMonitoringTrusted() ? .granted : .denied
-    }
-
-    public func automationStatus() -> MacroPermissionStatus {
-        appleEventsStatusChecker()
-    }
-
-    public func currentSnapshot(nowMs: UInt64? = nil) -> MacroPermissionsSnapshot {
-        let monoNow = nowMs ?? clock.nowMs()
-        let axTrusted = hotkeySource.isAccessibilityTrusted()
-        let hidStatus = inputMonitoringStatus()
-        let autoStatus = automationStatus()
-        let deviceRequired = hasDeviceBindings()
-        let checkedAt = unixTimeProvider()
-
-        lock.lock()
-        if axTrusted {
-            watchingUntilMs.removeValue(forKey: .accessibility)
-            hasPromptedAccessibility = false
-        }
-        if hidStatus == .granted && !hidRequiresRestart {
-            watchingUntilMs.removeValue(forKey: .inputMonitoring)
-        }
-        if autoStatus == .granted {
-            watchingUntilMs.removeValue(forKey: .automation)
-        }
-        let axWatching = isWatchingLocked(.accessibility, nowMs: monoNow)
-        let hidWatching = isWatchingLocked(.inputMonitoring, nowMs: monoNow)
-        let autoWatching = isWatchingLocked(.automation, nowMs: monoNow)
-        let canPromptAx = !hasPromptedAccessibility
-        let restart = hidRequiresRestart
-        lock.unlock()
-
-        return MacroPermissionsSnapshot.make(
-            accessibilityTrusted: axTrusted,
-            inputMonitoringStatus: hidStatus,
-            automationStatus: autoStatus,
+        _ = unixTimeProvider
+        let adapter = SourceBackedSystemTCCAdapter(
+            hotkeySource: hotkeySource,
+            hidSource: hidSource,
+            appleEventsStatusChecker: appleEventsStatusChecker,
+            openSettingsURL: openSettingsURL,
+            activateApp: activateAppBeforePrompt
+        )
+        self.runtime = MacroPermissionRuntime(
+            adapter: adapter,
+            clock: clock,
             guiCapable: guiCapable,
-            inputMonitoringRequired: deviceRequired,
-            inputMonitoringRequiresRestart: restart,
-            canPromptAccessibility: canPromptAx,
-            watchingAccessibility: axWatching,
-            watchingInputMonitoring: hidWatching,
-            watchingAutomation: autoWatching,
-            checkedAtUnixMs: checkedAt
+            watchTTLMs: watchTTLMs,
+            actionPromptDebounceMs: actionPromptDebounceMs,
+            hasDeviceBindings: hasDeviceBindings,
+            hasHidSource: hidSource != nil,
+            onSnapshotChanged: onSnapshotChanged
         )
     }
 
+    public func inputMonitoringStatus() -> MacroPermissionStatus {
+        runtime.inputMonitoringStatus()
+    }
+
+    public func automationStatus() -> MacroPermissionStatus {
+        runtime.automationStatus()
+    }
+
+    public func currentSnapshot(nowMs: UInt64? = nil) -> MacroPermissionsSnapshot {
+        runtime.currentSnapshot(nowMs: nowMs)
+    }
+
     public func updateHidRequiresRestart(_ requiresRestart: Bool) {
-        lock.lock()
-        hidRequiresRestart = requiresRestart
-        lock.unlock()
-        refreshAndNotifyIfChanged()
+        runtime.setHidRequiresRestart(requiresRestart)
     }
 
     @discardableResult
     public func refreshAndNotifyIfChanged(force: Bool = false) -> MacroPermissionsSnapshot {
-        let snapshot = currentSnapshot()
-        lock.lock()
-        let changed = force || lastNotifiedSnapshot.map { !$0.isEquivalentIgnoringTimestamps(to: snapshot) } ?? true
-        if changed {
-            lastNotifiedSnapshot = snapshot
-        }
-        let cb = changed ? onSnapshotChanged : nil
-        lock.unlock()
-        cb?(snapshot)
-        return snapshot
+        runtime.refreshAndNotifyIfChanged(force: force)
     }
 
-    /// Non-focus-stealing action-time permission check triggered when `sendKeystroke`, `autoPaste`,
-    /// or `capture_start` encounters missing TCC permissions.
-    /// Never calls `activateAppBeforePrompt` or opens System Settings from background retries, and
-    /// latches `hasPromptedAccessibility` so denied retries never loop on a 5-second prompt cycle.
     @discardableResult
     public func handleActionTimeMissingPermission(_ permission: MacroPermissionId) -> MacroPermissionRequestResult? {
-        lock.lock()
-        let nowMs = clock.nowMs()
-        if let last = lastActionPromptAtMs[permission], nowMs <= last || (nowMs - last) < actionPromptDebounceMs {
-            lock.unlock()
-            return nil
-        }
-        lastActionPromptAtMs[permission] = nowMs
-        let alreadyPromptedAx = hasPromptedAccessibility
-        lock.unlock()
-
-        if (permission == .accessibility && alreadyPromptedAx) || permission == .automation {
-            return requestPermissionInternal(
-                permission: permission,
-                mode: .recheck,
-                allowAppActivation: false,
-                allowSettingsLaunch: false
-            )
-        }
-        return requestPermissionInternal(
-            permission: permission,
-            mode: .auto,
-            allowAppActivation: false,
-            allowSettingsLaunch: false
-        )
+        runtime.handleActionTimeMissingPermission(permission)
     }
 
     public func requestPermission(
         permission: MacroPermissionId,
         mode: MacroPermissionRequestMode = .auto
     ) -> MacroPermissionRequestResult {
-        requestPermissionInternal(
-            permission: permission,
-            mode: mode,
-            allowAppActivation: true,
-            allowSettingsLaunch: true
-        )
-    }
-
-    private func requestPermissionInternal(
-        permission: MacroPermissionId,
-        mode: MacroPermissionRequestMode,
-        allowAppActivation: Bool,
-        allowSettingsLaunch: Bool
-    ) -> MacroPermissionRequestResult {
-        let nowMs = clock.nowMs()
-        lock.lock()
-        let rearm = onRearmRequested
-        lock.unlock()
-
-        func currentStatus() -> MacroPermissionStatus {
-            switch permission {
-            case .accessibility:
-                return hotkeySource.isAccessibilityTrusted() ? .granted : .denied
-            case .inputMonitoring:
-                return inputMonitoringStatus()
-            case .automation:
-                return automationStatus()
-            }
-        }
-
-        let initialStatus = currentStatus()
-
-        if mode == .openSettings {
-            lock.lock()
-            let restart = (permission == .inputMonitoring) ? hidRequiresRestart : false
-            if initialStatus != .granted || restart {
-                let (until, overflow) = nowMs.addingReportingOverflow(watchTTLMs)
-                watchingUntilMs[permission] = overflow ? UInt64.max : until
-            }
-            lock.unlock()
-
-            let actionTaken = (guiCapable && allowSettingsLaunch && openSettingsURL(permission.settingsURL))
-                ? "opened_settings"
-                : "settings_url_returned"
-            let snap = refreshAndNotifyIfChanged()
-            let item = snap.item(for: permission)
-            return MacroPermissionRequestResult(
-                permission: permission.rawValue,
-                status: currentStatus(),
-                actionTaken: actionTaken,
-                watching: item?.watching ?? false,
-                requiresRestart: item?.requiresRestart ?? false,
-                settingsUrl: permission.settingsURL
-            )
-        }
-
-        if initialStatus == .granted {
-            rearm?()
-            lock.lock()
-            let restart = (permission == .inputMonitoring) ? hidRequiresRestart : false
-            if !restart {
-                watchingUntilMs.removeValue(forKey: permission)
-            }
-            if permission == .accessibility {
-                hasPromptedAccessibility = false
-            }
-            lock.unlock()
-            let snap = refreshAndNotifyIfChanged()
-            let item = snap.item(for: permission)
-            return MacroPermissionRequestResult(
-                permission: permission.rawValue,
-                status: .granted,
-                actionTaken: restart ? "rechecked" : "already_granted",
-                watching: item?.watching ?? false,
-                requiresRestart: restart,
-                settingsUrl: permission.settingsURL
-            )
-        }
-
-        if mode == .recheck {
-            rearm?()
-            let snap = refreshAndNotifyIfChanged()
-            let item = snap.item(for: permission)
-            return MacroPermissionRequestResult(
-                permission: permission.rawValue,
-                status: currentStatus(),
-                actionTaken: "rechecked",
-                watching: item?.watching ?? false,
-                requiresRestart: item?.requiresRestart ?? false,
-                settingsUrl: permission.settingsURL
-            )
-        }
-
-        lock.lock()
-        let (until, overflow) = nowMs.addingReportingOverflow(watchTTLMs)
-        watchingUntilMs[permission] = overflow ? UInt64.max : until
-        let shouldPromptAccessibility: Bool
-        if guiCapable && permission == .accessibility {
-            if mode == .auto && hasPromptedAccessibility {
-                shouldPromptAccessibility = false
-            } else {
-                hasPromptedAccessibility = true
-                shouldPromptAccessibility = true
-            }
-        } else {
-            shouldPromptAccessibility = false
-        }
-        lock.unlock()
-
-        var actionTaken: String
-        if !guiCapable {
-            // Headless daemons must never pop OS GUI TCC dialogs; return settings_url for the caller.
-            actionTaken = "settings_url_returned"
-        } else {
-            switch permission {
-            case .accessibility:
-                if !shouldPromptAccessibility {
-                    // Already prompted once: deep-link System Settings only for explicit user clicks.
-                    actionTaken = (allowSettingsLaunch && openSettingsURL(permission.settingsURL))
-                        ? "opened_settings"
-                        : "settings_url_returned"
-                } else {
-                    if allowAppActivation {
-                        activateAppBeforePrompt()
-                    }
-                    let grantedNow = hotkeySource.requestAccessibilityAccess()
-                    if grantedNow || hotkeySource.isAccessibilityTrusted() {
-                        lock.lock()
-                        watchingUntilMs.removeValue(forKey: .accessibility)
-                        hasPromptedAccessibility = false
-                        lock.unlock()
-                        actionTaken = "rearmed"
-                    } else {
-                        actionTaken = "prompted"
-                    }
-                }
-
-            case .inputMonitoring:
-                if initialStatus == .notDetermined {
-                    if allowAppActivation {
-                        activateAppBeforePrompt()
-                    }
-                    let grantedNow = hidSource?.requestInputMonitoringAccess() ?? false
-                    if grantedNow || inputMonitoringStatus() == .granted {
-                        lock.lock()
-                        if !hidRequiresRestart {
-                            watchingUntilMs.removeValue(forKey: .inputMonitoring)
-                        }
-                        lock.unlock()
-                        actionTaken = "rearmed"
-                    } else {
-                        actionTaken = "prompted"
-                    }
-                } else {
-                    // Once denied on macOS, IOHIDRequestAccess does not re-show a prompt; deep-link Settings.
-                    actionTaken = (allowSettingsLaunch && openSettingsURL(permission.settingsURL))
-                        ? "opened_settings"
-                        : "settings_url_returned"
-                }
-
-            case .automation:
-                actionTaken = (allowSettingsLaunch && openSettingsURL(permission.settingsURL))
-                    ? "opened_settings"
-                    : "settings_url_returned"
-            }
-        }
-
-        let finalStatus = currentStatus()
-        if finalStatus == .granted {
-            rearm?()
-        }
-        let snap = refreshAndNotifyIfChanged()
-        let item = snap.item(for: permission)
-        return MacroPermissionRequestResult(
-            permission: permission.rawValue,
-            status: finalStatus,
-            actionTaken: actionTaken,
-            watching: item?.watching ?? false,
-            requiresRestart: item?.requiresRestart ?? false,
-            settingsUrl: permission.settingsURL
-        )
-    }
-
-    private func isWatchingLocked(_ permission: MacroPermissionId, nowMs: UInt64) -> Bool {
-        guard let deadline = watchingUntilMs[permission] else { return false }
-        if nowMs >= deadline {
-            watchingUntilMs.removeValue(forKey: permission)
-            return false
-        }
-        return true
+        runtime.requestPermission(permission: permission, mode: mode)
     }
 }

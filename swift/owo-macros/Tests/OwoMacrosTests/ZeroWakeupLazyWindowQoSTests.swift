@@ -61,7 +61,7 @@ private final class FailingKeystrokeExecutor: MacroActionExecutor, @unchecked Se
     }
 }
 
-private final class QoSObservingHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+private final class QoSObservingHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var handler: (@Sendable (UnifiedInputEvent) -> Void)?
     private var capturedQoS: QualityOfService?
@@ -624,12 +624,13 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
         let loop = DaemonInputLoop(
             hotkeySource: hotkey,
             hidSource: nil,
-            distributedNotificationCenter: NotificationCenter(),
-            appNotificationCenter: NotificationCenter(),
             onEvent: { _ in },
             onDevicesChanged: { _ in },
             onError: { _, _, _ in }
         )
+        loop.setArmingPass {
+            try? hotkey.start(handler: { _ in })
+        }
         loop.start()
         defer { loop.stop() }
 

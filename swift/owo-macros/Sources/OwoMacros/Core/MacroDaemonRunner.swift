@@ -149,20 +149,11 @@ private func withMacrosControlClient<T: Sendable>(
     }.value
 }
 
-/// Runs `GlobalHotkeySource` and optional `HidKeypadSource` independently on a dedicated `Thread`
-/// with an active `CFRunLoop`. Stays alive even when permissions start denied and live auto-rearms
-/// via `rearmNow()`, `com.apple.accessibility.api`, `didBecomeActive`, and a `1 s` unarmed timer
-/// that invalidates itself for 0% idle CPU once armed.
-final class DaemonInputLoop: @unchecked Sendable {
+/// Dumb `USER_INTERACTIVE` `CFRunLoop` host. TCC policy lives in `MacroPermissionRuntime`.
+final class DaemonInputLoop: MacroInputArmingPort, @unchecked Sendable {
     typealias ErrorLogger = @Sendable (String, Error, [String: JSONValue]) -> Void
-    typealias ArmingStateHandler = @Sendable (_ hotkeyArmed: Bool, _ hidArmed: Bool, _ hidRequiresRestart: Bool) -> Void
-    static let accessibilityNotificationName = Notification.Name("com.apple.accessibility.api")
-
-    private final class DistributedNotificationTarget: NSObject, @unchecked Sendable {
-        let onFire: @Sendable () -> Void
-        init(onFire: @escaping @Sendable () -> Void) { self.onFire = onFire }
-        @objc func handleNotification(_ note: Notification) { onFire() }
-    }
+    typealias ArmingPass = @Sendable () -> Void
+    static let accessibilityNotificationName = MacroPermissionRuntime.accessibilityNotificationName
 
     private final class State: @unchecked Sendable {
         let lock = NSLock()
@@ -173,16 +164,14 @@ final class DaemonInputLoop: @unchecked Sendable {
         let rearmIntervalSec: TimeInterval
         let onEvent: @Sendable (UnifiedInputEvent) -> Void
         let onDevicesChanged: @Sendable ([HidDeviceInfo]) -> Void
-        let onArmingStateChanged: ArmingStateHandler?
-        let onArmingPassCompleted: (@Sendable () -> Void)?
         let onError: ErrorLogger
+        var armingPass: ArmingPass?
         var runLoop: CFRunLoop?
         var unarmedTimer: CFRunLoopTimer?
         var threadStarted = false
         var stopped = false
         var hotkeyArmed = false
         var hidArmed = false
-        var hidRequiresRestart = false
         var lastHotkeyErrorEvent: String?
         var lastHidErrorEvent: String?
 
@@ -192,8 +181,6 @@ final class DaemonInputLoop: @unchecked Sendable {
             rearmIntervalSec: TimeInterval,
             onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
             onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void,
-            onArmingStateChanged: ArmingStateHandler?,
-            onArmingPassCompleted: (@Sendable () -> Void)?,
             onError: @escaping ErrorLogger
         ) {
             self.hotkeySource = hotkeySource
@@ -201,30 +188,18 @@ final class DaemonInputLoop: @unchecked Sendable {
             self.rearmIntervalSec = rearmIntervalSec
             self.onEvent = onEvent
             self.onDevicesChanged = onDevicesChanged
-            self.onArmingStateChanged = onArmingStateChanged
-            self.onArmingPassCompleted = onArmingPassCompleted
             self.onError = onError
         }
     }
 
     private let state: State
-    private let distributedNotificationCenter: NotificationCenter?
-    private let appNotificationCenter: NotificationCenter?
-    private let observerLock = NSLock()
-    private var axObserverToken: NSObjectProtocol?
-    private var axDistributedTarget: DistributedNotificationTarget?
-    private var appActiveObserverToken: NSObjectProtocol?
 
     init(
         hotkeySource: GlobalHotkeySource,
         hidSource: HidKeypadSource?,
         rearmIntervalSec: TimeInterval = 1.0,
-        distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default(),
-        appNotificationCenter: NotificationCenter? = NotificationCenter.default,
         onEvent: @escaping @Sendable (UnifiedInputEvent) -> Void,
         onDevicesChanged: @escaping @Sendable ([HidDeviceInfo]) -> Void,
-        onArmingStateChanged: ArmingStateHandler? = nil,
-        onArmingPassCompleted: (@Sendable () -> Void)? = nil,
         onError: @escaping ErrorLogger
     ) {
         self.state = State(
@@ -233,17 +208,11 @@ final class DaemonInputLoop: @unchecked Sendable {
             rearmIntervalSec: max(0.01, rearmIntervalSec),
             onEvent: onEvent,
             onDevicesChanged: onDevicesChanged,
-            onArmingStateChanged: onArmingStateChanged,
-            onArmingPassCompleted: onArmingPassCompleted,
             onError: onError
         )
-        self.distributedNotificationCenter = distributedNotificationCenter
-        self.appNotificationCenter = appNotificationCenter
     }
 
-    deinit {
-        stop()
-    }
+    deinit { stop() }
 
     var isRunning: Bool {
         state.lock.lock()
@@ -257,10 +226,41 @@ final class DaemonInputLoop: @unchecked Sendable {
         return state.unarmedTimer != nil
     }
 
-    var armingState: (hotkeyArmed: Bool, hidArmed: Bool, hidRequiresRestart: Bool) {
+    var isHotkeyArmed: Bool {
         state.lock.lock()
         defer { state.lock.unlock() }
-        return (state.hotkeyArmed, state.hidArmed, state.hidRequiresRestart)
+        return state.hotkeyArmed
+    }
+
+    var isHidArmed: Bool {
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        return state.hidArmed
+    }
+
+    var armingState: (hotkeyArmed: Bool, hidArmed: Bool) {
+        (isHotkeyArmed, isHidArmed)
+    }
+
+    func setArmingPass(_ pass: ArmingPass?) {
+        state.lock.lock()
+        state.armingPass = pass
+        state.lock.unlock()
+    }
+
+    func scheduleArmingPass(_ pass: @escaping @Sendable () -> Void) {
+        state.lock.lock()
+        let rl = state.runLoop
+        let isStopped = state.stopped
+        state.lock.unlock()
+        guard let rl, !isStopped else {
+            pass()
+            return
+        }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+            pass()
+        }
+        CFRunLoopWakeUp(rl)
     }
 
     func start() {
@@ -272,8 +272,6 @@ final class DaemonInputLoop: @unchecked Sendable {
         state.threadStarted = true
         state.lock.unlock()
 
-        installObservers()
-
         let shared = state
         let thread = Thread {
             Self.runWorker(state: shared)
@@ -284,7 +282,6 @@ final class DaemonInputLoop: @unchecked Sendable {
         shared.startedSem.wait()
     }
 
-    /// Triggers an immediate zero-restart re-arm attempt on the `owo-macros.input-runloop` thread.
     func rearmNow() {
         state.lock.lock()
         let rl = state.runLoop
@@ -293,14 +290,12 @@ final class DaemonInputLoop: @unchecked Sendable {
         guard let rl, !isStopped else { return }
         let shared = state
         CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
-            Self.attemptArming(state: shared, on: rl)
+            shared.armingPass?()
         }
         CFRunLoopWakeUp(rl)
     }
 
     func stop() {
-        removeObservers()
-
         state.lock.lock()
         if state.stopped {
             state.lock.unlock()
@@ -323,188 +318,159 @@ final class DaemonInputLoop: @unchecked Sendable {
         }
     }
 
-    private func installObservers() {
-        observerLock.lock()
-        defer { observerLock.unlock() }
-        let handleAccessibilityChange: @Sendable () -> Void = { [weak self] in
-            self?.rearmNow()
-            // macOS posts com.apple.accessibility.api slightly before AXIsProcessTrusted() flips.
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
-                self?.rearmNow()
-            }
-        }
-        if let distCenter = distributedNotificationCenter as? DistributedNotificationCenter, axDistributedTarget == nil {
-            let target = DistributedNotificationTarget(onFire: handleAccessibilityChange)
-            distCenter.addObserver(
-                target,
-                selector: #selector(DistributedNotificationTarget.handleNotification(_:)),
-                name: Self.accessibilityNotificationName,
-                object: nil,
-                suspensionBehavior: .deliverImmediately
-            )
-            axDistributedTarget = target
-        } else if let distCenter = distributedNotificationCenter, axObserverToken == nil {
-            axObserverToken = distCenter.addObserver(
-                forName: Self.accessibilityNotificationName,
-                object: nil,
-                queue: nil
-            ) { _ in
-                handleAccessibilityChange()
-            }
-        }
-        if let appCenter = appNotificationCenter, appActiveObserverToken == nil {
-            appActiveObserverToken = appCenter.addObserver(
-                forName: NSApplication.didBecomeActiveNotification,
-                object: nil,
-                queue: nil
-            ) { [weak self] _ in
-                self?.rearmNow()
+    func armHotkey() throws {
+        try runOnLoopAndWait {
+            do {
+                try self.state.hotkeySource.start(handler: self.state.onEvent)
+                self.state.lock.lock()
+                self.state.hotkeyArmed = true
+                self.state.lastHotkeyErrorEvent = nil
+                self.state.lock.unlock()
+            } catch {
+                let event: String
+                if let hotkeyError = error as? GlobalHotkeyError,
+                    case .accessibilityPermissionDenied = hotkeyError
+                {
+                    event = "accessibility_denied"
+                } else {
+                    event = "event_tap_failed"
+                }
+                self.state.lock.lock()
+                let shouldLog = self.state.lastHotkeyErrorEvent != event
+                self.state.lastHotkeyErrorEvent = event
+                self.state.hotkeyArmed = false
+                self.state.lock.unlock()
+                if shouldLog {
+                    self.state.onError(event, error, [:])
+                }
+                throw error
             }
         }
     }
 
-    private func removeObservers() {
-        observerLock.lock()
-        let axTok = axObserverToken
-        let axTarget = axDistributedTarget
-        let appTok = appActiveObserverToken
-        axObserverToken = nil
-        axDistributedTarget = nil
-        appActiveObserverToken = nil
-        observerLock.unlock()
-        if let axTarget {
-            distributedNotificationCenter?.removeObserver(axTarget)
-        }
-        if let axTok {
-            distributedNotificationCenter?.removeObserver(axTok)
-        }
-        if let appTok {
-            appNotificationCenter?.removeObserver(appTok)
+    func disarmHotkey() {
+        runOnLoopAndWaitNoThrow {
+            self.state.hotkeySource.stop()
+            self.state.lock.lock()
+            self.state.hotkeyArmed = false
+            self.state.lock.unlock()
         }
     }
 
-    private static func attemptArming(state: State, on rl: CFRunLoop) {
-        state.lock.lock()
-        if state.stopped {
-            state.lock.unlock()
+    func armHid() throws {
+        guard let hidSource = state.hidSource else { return }
+        try runOnLoopAndWait {
+            do {
+                try hidSource.start(onEvent: self.state.onEvent, onDevicesChanged: self.state.onDevicesChanged)
+                self.state.lock.lock()
+                self.state.hidArmed = true
+                self.state.lastHidErrorEvent = nil
+                self.state.lock.unlock()
+            } catch {
+                let event: String
+                if let hidError = error as? HidKeypadError,
+                    case .inputMonitoringPermissionDenied = hidError
+                {
+                    event = "input_monitoring_denied"
+                } else {
+                    event = "hid_open_failed"
+                }
+                self.state.lock.lock()
+                let shouldLog = self.state.lastHidErrorEvent != event
+                self.state.lastHidErrorEvent = event
+                self.state.hidArmed = false
+                self.state.lock.unlock()
+                if shouldLog {
+                    self.state.onError(event, error, [:])
+                }
+                throw error
+            }
+        }
+    }
+
+    func disarmHid() {
+        runOnLoopAndWaitNoThrow {
+            self.state.hidSource?.stop()
+            self.state.lock.lock()
+            self.state.hidArmed = false
+            self.state.lock.unlock()
+        }
+    }
+
+    func setUnarmedTimerEnabled(_ enabled: Bool) {
+        runOnLoopAndWaitNoThrow {
+            self.state.lock.lock()
+            let rl = self.state.runLoop
+            if !enabled {
+                if let timer = self.state.unarmedTimer {
+                    CFRunLoopTimerInvalidate(timer)
+                    self.state.unarmedTimer = nil
+                }
+                self.state.lock.unlock()
+                return
+            }
+            if self.state.unarmedTimer == nil, let rl, !self.state.stopped {
+                let interval = self.state.rearmIntervalSec
+                let shared = self.state
+                let timer = CFRunLoopTimerCreateWithHandler(
+                    kCFAllocatorDefault,
+                    CFAbsoluteTimeGetCurrent() + interval,
+                    interval,
+                    0,
+                    0
+                ) { _ in
+                    shared.armingPass?()
+                }
+                if let timer {
+                    CFRunLoopAddTimer(rl, timer, .commonModes)
+                    self.state.unarmedTimer = timer
+                }
+            }
+            self.state.lock.unlock()
+        }
+    }
+
+    private func runOnLoopAndWait(_ body: @escaping () throws -> Void) throws {
+        if isOnInputLoop() {
+            try body()
             return
         }
-        var hotkeyArmed = state.hotkeyArmed
-        var hidArmed = state.hidArmed
-        var hidRequiresRestart = state.hidRequiresRestart
-        let prevHotkeyArmed = hotkeyArmed
-        let prevHidArmed = hidArmed
-        let prevHidRequiresRestart = hidRequiresRestart
-        var lastHotkeyErr = state.lastHotkeyErrorEvent
-        var lastHidErr = state.lastHidErrorEvent
-        state.lock.unlock()
-
-        // Detect live permission revocation so the loop tears down dead taps and resumes auto-rearming.
-        if hotkeyArmed && !state.hotkeySource.isAccessibilityTrusted() {
-            state.hotkeySource.stop()
-            hotkeyArmed = false
-            lastHotkeyErr = nil
-        }
-
-        if !hotkeyArmed {
-            do {
-                try state.hotkeySource.start(handler: state.onEvent)
-                hotkeyArmed = true
-                lastHotkeyErr = nil
-            } catch let err as GlobalHotkeyError {
-                let eventName: String
-                switch err {
-                case .accessibilityPermissionDenied:
-                    eventName = "accessibility_denied"
-                case .eventTapCreationFailed:
-                    eventName = "event_tap_failed"
-                }
-                if lastHotkeyErr != eventName {
-                    lastHotkeyErr = eventName
-                    state.onError(eventName, err, [:])
-                }
-            } catch {
-                if lastHotkeyErr != "hotkey_start_error" {
-                    lastHotkeyErr = "hotkey_start_error"
-                    state.onError("hotkey_start_error", error, [:])
-                }
-            }
-        }
-
-        if let hidSource = state.hidSource {
-            if hidArmed && hidSource.inputMonitoringAccessStatus() != .granted {
-                hidSource.stop()
-                hidArmed = false
-                hidRequiresRestart = false
-                lastHidErr = nil
-            }
-            if !hidArmed {
-                do {
-                    try hidSource.start(onEvent: state.onEvent, onDevicesChanged: state.onDevicesChanged)
-                    hidArmed = true
-                    hidRequiresRestart = false
-                    lastHidErr = nil
-                } catch let err as HidKeypadError {
-                    let eventName: String
-                    switch err {
-                    case .inputMonitoringPermissionDenied:
-                        eventName = "input_monitoring_denied"
-                        // macOS 15 can cache an earlier Input Monitoring denial even after TCC reports granted.
-                        if hidSource.inputMonitoringAccessStatus() == .granted {
-                            hidRequiresRestart = true
-                        }
-                    case .hidManagerOpenFailed:
-                        eventName = "hid_open_failed"
-                    }
-                    if lastHidErr != eventName {
-                        lastHidErr = eventName
-                        state.onError(eventName, err, [:])
-                    }
-                } catch {
-                    if lastHidErr != "hid_start_error" {
-                        lastHidErr = "hid_start_error"
-                        state.onError("hid_start_error", error, [:])
-                    }
-                }
-            }
-        }
-
-        let needsRearmTimer = !hotkeyArmed || (state.hidSource != nil && !hidArmed && !hidRequiresRestart)
-
         state.lock.lock()
-        state.hotkeyArmed = hotkeyArmed
-        state.hidArmed = hidArmed
-        state.hidRequiresRestart = hidRequiresRestart
-        state.lastHotkeyErrorEvent = lastHotkeyErr
-        state.lastHidErrorEvent = lastHidErr
-
-        if !needsRearmTimer {
-            if let timer = state.unarmedTimer {
-                CFRunLoopTimerInvalidate(timer)
-                state.unarmedTimer = nil
-            }
-        } else if state.unarmedTimer == nil && !state.stopped {
-            let interval = state.rearmIntervalSec
-            let timer = CFRunLoopTimerCreateWithHandler(
-                kCFAllocatorDefault,
-                CFAbsoluteTimeGetCurrent() + interval,
-                interval,
-                0,
-                0
-            ) { _ in
-                Self.attemptArming(state: state, on: rl)
-            }
-            if let timer {
-                CFRunLoopAddTimer(rl, timer, .commonModes)
-                state.unarmedTimer = timer
-            }
-        }
+        let rl = state.runLoop
+        let stopped = state.stopped
         state.lock.unlock()
-
-        if hotkeyArmed != prevHotkeyArmed || hidArmed != prevHidArmed || hidRequiresRestart != prevHidRequiresRestart {
-            state.onArmingStateChanged?(hotkeyArmed, hidArmed, hidRequiresRestart)
+        guard let rl, !stopped else {
+            try body()
+            return
         }
-        state.onArmingPassCompleted?()
+        final class Box: @unchecked Sendable {
+            var error: Error?
+        }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+            do { try body() } catch { box.error = error }
+            sem.signal()
+        }
+        CFRunLoopWakeUp(rl)
+        sem.wait()
+        if let error = box.error { throw error }
+    }
+
+    private func runOnLoopAndWaitNoThrow(_ body: @escaping () -> Void) {
+        do {
+            try runOnLoopAndWait { body() }
+        } catch {
+            state.onError("input_loop_command_error", error, [:])
+        }
+    }
+
+    private func isOnInputLoop() -> Bool {
+        state.lock.lock()
+        let rl = state.runLoop
+        state.lock.unlock()
+        guard let rl else { return false }
+        return CFRunLoopGetCurrent() == rl
     }
 
     private static func runWorker(state: State) {
@@ -577,7 +543,7 @@ final class DaemonInputLoop: @unchecked Sendable {
             return
         }
 
-        attemptArming(state: state, on: rl)
+        state.armingPass?()
 
         CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
             state.lock.lock()
@@ -633,15 +599,28 @@ public enum MacroDaemonRunner {
     public static func doctorReport(
         hotkeySource: GlobalHotkeySource = CGEventTapHotkeySource(),
         hidSource: HidKeypadSource = IOHIDManagerKeypadSource(),
-        appleEventsStatusChecker: MacroPermissionCoordinator.AppleEventsStatusChecker = { AppleEventsPreflight.checkStatus() },
+        appleEventsStatusChecker: @escaping @Sendable () -> MacroPermissionStatus = { AppleEventsPreflight.checkStatus() },
+        tccAdapter: (any SystemTCCAdapter)? = nil,
         socketPath: String? = try? resolveSocketPath(),
         verifySocket: (String) -> Bool = { (try? verifySocketFile($0)) != nil },
         redactPath: (String) -> String = { $0 }
     ) -> [String: JSONValue] {
-        let accessibilityTrusted = hotkeySource.isAccessibilityTrusted()
-        let inputMonitoringStatus = hidSource.inputMonitoringAccessStatus()
+        let adapter: any SystemTCCAdapter
+        if let tccAdapter {
+            adapter = tccAdapter
+        } else if hotkeySource is CGEventTapHotkeySource && hidSource is IOHIDManagerKeypadSource {
+            adapter = LiveSystemTCCAdapter()
+        } else {
+            adapter = SourceBackedSystemTCCAdapter(
+                hotkeySource: hotkeySource,
+                hidSource: hidSource,
+                appleEventsStatusChecker: appleEventsStatusChecker
+            )
+        }
+        let accessibilityTrusted = adapter.isAccessibilityTrusted()
+        let inputMonitoringStatus = adapter.inputMonitoringStatus()
         let inputMonitoringTrusted = inputMonitoringStatus == .granted
-        let automationStatus = appleEventsStatusChecker()
+        let automationStatus = adapter.automationStatus(targetBundleId: AppleEventsPreflight.systemEventsBundleId)
         var socketReady = false
         if let socketPath {
             socketReady = verifySocket(socketPath)
@@ -712,52 +691,64 @@ public enum MacroDaemonRunner {
         ))
     }
 
-    /// Publishes `permissions` to `owod` `StateTable` and, when `auth` is online, forwards live
-    /// TCC status to `owo-authd` via `auth.perm_report`.
-    private static func publishAndReportPermissions(
-        _ snapshot: MacroPermissionsSnapshot,
-        to client: OwoCtlClient<UnixSocketStream>,
-        authServiceOnline: Bool,
-        authPermLatch: AuthPermReportLatch,
-        logError: ErrorLogger
-    ) throws {
-        try publishPermissions(snapshot, to: client)
-        if authServiceOnline {
-            try reportPermissionsToAuthd(
-                snapshot,
-                to: client,
-                latch: authPermLatch,
-                logError: logError
+    /// Live StateTable / `auth.perm_report` sink. `MacroPermissionRuntime` owns the latch;
+    /// this type only binds the current `owod` client and sends.
+    fileprivate final class DaemonMacroPermissionOutboundSink: MacroPermissionOutboundSink, @unchecked Sendable {
+        private let lock = NSLock()
+        private var client: OwoCtlClient<UnixSocketStream>?
+        private let logError: ErrorLogger
+
+        init(logError: @escaping ErrorLogger) {
+            self.logError = logError
+        }
+
+        func bind(_ client: OwoCtlClient<UnixSocketStream>?) {
+            lock.withLock { self.client = client }
+        }
+
+        func publishPermissions(_ snapshot: MacroPermissionsSnapshot) throws {
+            guard let client = lock.withLock({ self.client }) else {
+                throw OwoCtlError.ioError(
+                    context: "permissions publish",
+                    code: EBADF,
+                    message: "macros daemon is not connected"
+                )
+            }
+            try MacroDaemonRunner.publishPermissions(snapshot, to: client)
+        }
+
+        func reportToAuthd(_ arguments: [String: JSONValue]) throws {
+            guard let client = lock.withLock({ self.client }) else {
+                throw OwoCtlError.ioError(
+                    context: "auth.perm_report",
+                    code: EBADF,
+                    message: "macros daemon is not connected"
+                )
+            }
+            let params = ServiceCallParams(
+                serviceId: AuthPermReport.serviceId,
+                action: AuthPermReport.action,
+                arguments: arguments,
+                callStack: [MacroDispatcher.canonicalServiceId]
             )
+            do {
+                _ = try client.callService(params)
+            } catch OwoCtlError.remoteError(let errObj) {
+                logError("auth_perm_report_error", OwoCtlError.remoteError(errObj), [:])
+                throw OwoCtlError.remoteError(errObj)
+            }
         }
     }
 
-    /// Reports live non-prompting TCC status to `owo-authd` via `auth.perm_report` using its
-    /// exact canonical `PermReportRequest` schema (`bundle_id` + `permissions[{permission, status}]`).
-    /// Fails soft on `OwoCtlError.remoteError` (e.g. `auth` restarting) while propagating transport errors.
-    private static func reportPermissionsToAuthd<Transport: OwoCtlTransport>(
-        _ snapshot: MacroPermissionsSnapshot,
-        to client: OwoCtlClient<Transport>,
-        latch: AuthPermReportLatch,
+    /// Drains runtime-owned StateTable / `auth.perm_report` work. Auth restart fails soft.
+    private static func drainRuntimeOutbound(
+        _ runtime: MacroPermissionRuntime,
         logError: ErrorLogger
     ) throws {
-        guard let prepared = latch.prepareIfChanged(
-            bundleId: MacroPermissionId.canonicalBundleId,
-            snapshot: snapshot
-        ) else {
-            return
-        }
-        let params = ServiceCallParams(
-            serviceId: AuthPermReport.serviceId,
-            action: AuthPermReport.action,
-            arguments: prepared.arguments,
-            callStack: [MacroDispatcher.canonicalServiceId]
-        )
         do {
-            _ = try client.callService(params)
-            latch.markReported(prepared.token)
+            try runtime.drainPendingOutbound()
         } catch OwoCtlError.remoteError(let errObj) {
-            logError("auth_perm_report_error", OwoCtlError.remoteError(errObj), [:])
+            logError("permissions_publish_error", OwoCtlError.remoteError(errObj), [:])
         }
     }
 
@@ -818,7 +809,8 @@ public enum MacroDaemonRunner {
         discoveredLayerIds: inout Set<String>,
         cachedState: inout [String: StateEntry],
         authServiceOnline: inout Bool,
-        authPermLatch: AuthPermReportLatch,
+        permissionRuntime: MacroPermissionRuntime,
+        outboundSink: DaemonMacroPermissionOutboundSink,
         initialLKG: MacroLKGConfig,
         syncConfig: Bool,
         daemonSession: MacroDaemonSession?,
@@ -829,6 +821,7 @@ public enum MacroDaemonRunner {
             dispatcher: dispatcher,
             permissionsSnapshot: permissionsSnapshot
         )
+        permissionRuntime.discardPendingSnapshot()
         do {
             let discoveredAuthOnline = try discoverAndSyncLayers(
                 client: session.client,
@@ -841,15 +834,10 @@ public enum MacroDaemonRunner {
                 logError: logError
             )
             authServiceOnline = discoveredAuthOnline
-            authPermLatch.reset()
-            if discoveredAuthOnline {
-                try reportPermissionsToAuthd(
-                    permissionsSnapshot,
-                    to: session.client,
-                    latch: authPermLatch,
-                    logError: logError
-                )
-            }
+            outboundSink.bind(session.client)
+            permissionRuntime.onSessionReset()
+            permissionRuntime.onAuthOnlineChanged(discoveredAuthOnline)
+            try drainRuntimeOutbound(permissionRuntime, logError: logError)
 
             for entry in session.watchSnapshot {
                 cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
@@ -881,6 +869,7 @@ public enum MacroDaemonRunner {
             }
             return session
         } catch {
+            outboundSink.bind(nil)
             session.client.close()
             throw error
         }
@@ -996,8 +985,8 @@ public enum MacroDaemonRunner {
     }
 
     /// Runs the live `owo-macrosd` session against `socketPath` with optional standalone LKG fallback,
-    /// `IOHIDManager` USB keypad ingestion, live auto-rearming `DaemonInputLoop`, background `ReconnectMachine`
-    /// with directory/wake acceleration, and live `config.changed` / `permissions` sync.
+    /// `IOHIDManager` USB keypad ingestion, dumb `DaemonInputLoop` hosting, `MacroPermissionRuntime` auto-rearm,
+    /// background `ReconnectMachine` with directory/wake acceleration, and live `config.changed` / `permissions` sync.
     public static func run(
         socketPath: String,
         once: Bool,
@@ -1005,15 +994,15 @@ public enum MacroDaemonRunner {
         hidSource: HidKeypadSource? = nil,
         baseBindings: [MacroBinding] = MacroDispatcher.defaultBaseBindings(),
         vault: MacroVault? = nil,
-        actionExecutor: MacroActionExecutor = SystemMacroActionExecutor(),
+        actionExecutor: MacroActionExecutor? = nil,
         standaloneFallback: Bool = false,
         reconnectOnDisconnect: Bool = false,
         syncConfigOnConnect: Bool = false,
         seedWootingDefaultsIfMissing: Bool = false,
         guiCapable: Bool = false,
-        appleEventsStatusChecker: @escaping MacroPermissionCoordinator.AppleEventsStatusChecker = { AppleEventsPreflight.checkStatus() },
-        openSettingsURL: @escaping MacroPermissionCoordinator.OpenSettingsHandler = { _ in false },
-        activateAppBeforePrompt: @escaping MacroPermissionCoordinator.ActivateAppHandler = {},
+        appleEventsStatusChecker: @escaping @Sendable () -> MacroPermissionStatus = { AppleEventsPreflight.checkStatus() },
+        openSettingsURL: @escaping @Sendable (String) -> Bool = { _ in false },
+        activateAppBeforePrompt: @escaping @Sendable () -> Void = {},
         rearmIntervalSec: TimeInterval = 1.0,
         distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default(),
         appNotificationCenter: NotificationCenter? = NotificationCenter.default,
@@ -1105,7 +1094,6 @@ public enum MacroDaemonRunner {
         var discoveredLayerIds = Set<String>()
         var cachedState: [String: StateEntry] = [:]
         var authServiceOnline = false
-        let authPermLatch = AuthPermReportLatch()
         var activeClient: OwoCtlClient<UnixSocketStream>? = nil
         var reconnectMachine = ReconnectMachine(
             seed: UInt64(Darwin.getpid()) ^ 0x4D41_4352_4F53
@@ -1132,20 +1120,39 @@ public enum MacroDaemonRunner {
             return adapter.relaunch()
         }
         hostPort.devicesHandler = { hidSource?.connectedDevices() ?? [] }
-        hostPort.trustStatusHandler = {
-            (
-                accessibility: hotkeyHandle.source.isAccessibilityTrusted(),
-                inputMonitoring: hidSource?.isInputMonitoringTrusted() ?? hotkeyHandle.source.isInputMonitoringTrusted()
+        let usingLiveSources = hotkeySource is CGEventTapHotkeySource
+            && (hidSource == nil || hidSource is IOHIDManagerKeypadSource)
+        let tccAdapter: any SystemTCCAdapter
+        if usingLiveSources {
+            tccAdapter = LiveSystemTCCAdapter(
+                openSettingsURL: openSettingsURL,
+                activateApp: activateAppBeforePrompt,
+                automationStatusChecker: { _ in appleEventsStatusChecker() }
+            )
+        } else {
+            tccAdapter = SourceBackedSystemTCCAdapter(
+                hotkeySource: hotkeySource,
+                hidSource: hidSource,
+                appleEventsStatusChecker: appleEventsStatusChecker,
+                openSettingsURL: openSettingsURL,
+                activateApp: activateAppBeforePrompt
             )
         }
-        let pendingPermissions = MacroPendingPermissionsPublish()
+        hostPort.trustStatusHandler = {
+            (
+                accessibility: tccAdapter.isAccessibilityTrusted(),
+                inputMonitoring: tccAdapter.inputMonitoringStatus() == .granted
+            )
+        }
+        let outboundSink = DaemonMacroPermissionOutboundSink(logError: logError)
+        let resolvedActionExecutor = actionExecutor ?? SystemMacroActionExecutor(tccAdapter: tccAdapter)
         let dispatcher = MacroDispatcher(
             clock: clock,
             gestureEngine: gestureEngine,
             layerManager: layerManager,
             baseBindings: initialBindings,
             sink: switchableSink,
-            actionExecutor: actionExecutor,
+            actionExecutor: resolvedActionExecutor,
             vault: vault,
             host: hostPort,
             onCaptured: { trigger in adapter.publishCaptured(trigger) },
@@ -1159,41 +1166,43 @@ public enum MacroDaemonRunner {
             hostAdapter: adapter,
             hostPort: hostPort,
             vault: vault,
-            actionExecutor: actionExecutor,
+            actionExecutor: resolvedActionExecutor,
             initialConfig: initialLKG
         )
         daemonSession.attachDeadlineWake { wakePipe.signal() }
         defer { daemonSession.setWakeHandler(nil) }
 
-        let permissionCoordinator = MacroPermissionCoordinator(
-            hotkeySource: hotkeySource,
-            hidSource: hidSource,
+        let permissionRuntime = MacroPermissionRuntime(
+            adapter: tccAdapter,
             clock: clock,
             guiCapable: guiCapable,
-            appleEventsStatusChecker: appleEventsStatusChecker,
             hasDeviceBindings: { [weak dispatcher] in
                 dispatcher?.currentBindings().contains(where: { $0.enabled && $0.trigger?.scope == .device }) ?? false
             },
-            openSettingsURL: openSettingsURL,
-            activateAppBeforePrompt: activateAppBeforePrompt,
+            hasHidSource: hidSource != nil,
+            outbound: outboundSink,
             onSnapshotChanged: { snapshot in
-                pendingPermissions.set(snapshot)
                 wakePipe.signal()
                 daemonSession.recordPermissionsFromDaemon(snapshot)
             }
         )
-        hostPort.permissionsSnapshotHandler = { permissionCoordinator.currentSnapshot() }
+        let permissionObservers = permissionRuntime.installObservers(
+            distributedNotificationCenter: distributedNotificationCenter,
+            appNotificationCenter: appNotificationCenter
+        )
+        defer { permissionObservers.remove() }
+        hostPort.permissionsSnapshotHandler = { permissionRuntime.currentSnapshot() }
         hostPort.requestPermissionHandler = { permission, mode in
-            permissionCoordinator.requestPermission(permission: permission, mode: mode)
+            permissionRuntime.requestPermission(permission: permission, mode: mode)
         }
         hostPort.permissionRequiredHandler = { permission in
-            _ = permissionCoordinator.handleActionTimeMissingPermission(permission)
+            _ = permissionRuntime.handleActionTimeMissingPermission(permission)
         }
         hostPort.bindingsChangedHandler = { [weak dispatcher, hotkeyHandle] updated in
             if let shortcuts = dispatcher?.globalSwallowedShortcuts() {
                 hotkeyHandle.source.updateSwallowedShortcuts(shortcuts)
             }
-            _ = permissionCoordinator.refreshAndNotifyIfChanged()
+            _ = permissionRuntime.refreshAndNotifyIfChanged()
             daemonSession.hostAdapter.publishBindings(updated)
         }
         hostPort.repostFailureHandler = { error, key in
@@ -1202,14 +1211,14 @@ public enum MacroDaemonRunner {
         hotkeySource.updateSwallowedShortcuts(dispatcher.globalSwallowedShortcuts())
         hidSource?.setSeizeWootingUwU(initialLKG.seizeWootingUwU)
         daemonSession.recordConfigFromDaemon(initialLKG)
-        let initialPermissions = permissionCoordinator.refreshAndNotifyIfChanged(force: true)
-        _ = pendingPermissions.take()
+        let initialPermissions = permissionRuntime.refreshAndNotifyIfChanged(force: true)
 
         func demoteToStandalone(closing client: OwoCtlClient<UnixSocketStream>, error: OwoCtlError? = nil) {
+            outboundSink.bind(nil)
             client.close()
             activeClient = nil
             authServiceOnline = false
-            authPermLatch.reset()
+            permissionRuntime.onSessionReset()
             switchableSink.replace(with: StandaloneControlPlaneSink())
             daemonSession.recordConnectionChanged(false)
             if let error {
@@ -1239,7 +1248,8 @@ public enum MacroDaemonRunner {
                 discoveredLayerIds: &discoveredLayerIds,
                 cachedState: &cachedState,
                 authServiceOnline: &authServiceOnline,
-                authPermLatch: authPermLatch,
+                permissionRuntime: permissionRuntime,
+                outboundSink: outboundSink,
                 initialLKG: initialLKG,
                 syncConfig: syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty,
                 daemonSession: daemonSession,
@@ -1294,8 +1304,6 @@ public enum MacroDaemonRunner {
             hotkeySource: hotkeySource,
             hidSource: hidSource,
             rearmIntervalSec: rearmIntervalSec,
-            distributedNotificationCenter: distributedNotificationCenter,
-            appNotificationCenter: appNotificationCenter,
             onEvent: { event in
                 inputQueue.push(event)
                 wakePipe.signal()
@@ -1303,21 +1311,15 @@ public enum MacroDaemonRunner {
             onDevicesChanged: { devices in
                 daemonSession.hostAdapter.publishDevices(devices)
             },
-            onArmingStateChanged: { [weak dispatcher] hotkeyArmed, _, hidRequiresRestart in
-                permissionCoordinator.updateHidRequiresRestart(hidRequiresRestart)
-                if hotkeyArmed {
-                    dispatcher?.retryPendingPermissionActionsIfTrusted()
-                }
-            },
-            onArmingPassCompleted: {
-                _ = permissionCoordinator.refreshAndNotifyIfChanged()
-            },
             onError: logError
         )
-        permissionCoordinator.setRearmHandler { [weak inputLoop] in
-            inputLoop?.rearmNow()
+        permissionRuntime.attachArming(inputLoop)
+        inputLoop.setArmingPass { [permissionRuntime, dispatcher, inputLoop] in
+            permissionRuntime.performArmingPass()
+            if inputLoop.isHotkeyArmed {
+                dispatcher.retryPendingPermissionActionsIfTrusted()
+            }
         }
-        defer { permissionCoordinator.setRearmHandler(nil) }
         inputLoop.start()
         defer { inputLoop.stop() }
         if let hidSource {
@@ -1401,20 +1403,11 @@ public enum MacroDaemonRunner {
                 }
             }
 
-            // Flush any updated `permissions` StateTable snapshot and report to `owo-authd` on the daemon loop thread.
-            if let client = activeClient, let updatedPermissions = pendingPermissions.take() {
+            // Flush runtime-owned `permissions` StateTable snapshot and `auth.perm_report` on the daemon loop thread.
+            if let client = activeClient {
                 do {
-                    try publishAndReportPermissions(
-                        updatedPermissions,
-                        to: client,
-                        authServiceOnline: authServiceOnline,
-                        authPermLatch: authPermLatch,
-                        logError: logError
-                    )
-                } catch OwoCtlError.remoteError(let errObj) {
-                    logError("permissions_publish_error", OwoCtlError.remoteError(errObj), [:])
+                    try drainRuntimeOutbound(permissionRuntime, logError: logError)
                 } catch {
-                    pendingPermissions.setIfEmpty(updatedPermissions)
                     logError("permissions_publish_error", error, [:])
                     if reconnectOnDisconnect || startedInStandalone {
                         demoteToStandalone(closing: client, error: error as? OwoCtlError)
@@ -1434,8 +1427,7 @@ public enum MacroDaemonRunner {
                 if !reconnectMachine.isSecurityHalted && clock.nowMs() >= nextReconnectAtMs {
                     reconnectMachine.onConnectStart()
                     do {
-                        let permSnapshot = permissionCoordinator.refreshAndNotifyIfChanged()
-                        _ = pendingPermissions.take()
+                        let permSnapshot = permissionRuntime.refreshAndNotifyIfChanged()
                         let connected = try establishConnectedSession(
                             socketPath: socketPath,
                             dispatcher: dispatcher,
@@ -1447,7 +1439,8 @@ public enum MacroDaemonRunner {
                             discoveredLayerIds: &discoveredLayerIds,
                             cachedState: &cachedState,
                             authServiceOnline: &authServiceOnline,
-                            authPermLatch: authPermLatch,
+                            permissionRuntime: permissionRuntime,
+                            outboundSink: outboundSink,
                             initialLKG: daemonSession.latestConfig,
                             syncConfig: true,
                             daemonSession: daemonSession,
@@ -1549,8 +1542,7 @@ public enum MacroDaemonRunner {
                         discoveredLayerIds: &discoveredLayerIds,
                         cachedState: cachedState,
                         authServiceOnline: &authServiceOnline,
-                        authPermLatch: authPermLatch,
-                        permissionCoordinator: permissionCoordinator,
+                        permissionRuntime: permissionRuntime,
                         session: daemonSession,
                         logError: logError
                     )
@@ -1572,7 +1564,7 @@ public enum MacroDaemonRunner {
                         cachedState.removeValue(forKey: cacheKey)
                         if delta.serviceId == "auth" && delta.key == "permissions.local" {
                             authServiceOnline = false
-                            authPermLatch.reset()
+                            permissionRuntime.onAuthOnlineChanged(false)
                         }
                     } else {
                         cachedState[cacheKey] = StateEntry(
@@ -1593,13 +1585,9 @@ public enum MacroDaemonRunner {
                     logError("state_delta_error", error, [:])
                 }
                 if authAppeared {
+                    permissionRuntime.onAuthOnlineChanged(true)
                     do {
-                        try reportPermissionsToAuthd(
-                            permissionCoordinator.currentSnapshot(),
-                            to: client,
-                            latch: authPermLatch,
-                            logError: logError
-                        )
+                        try drainRuntimeOutbound(permissionRuntime, logError: logError)
                     } catch {
                         logError("transport_closed", error, [:])
                         if reconnectOnDisconnect || startedInStandalone {
@@ -1632,15 +1620,7 @@ public enum MacroDaemonRunner {
                             daemonSession.hostAdapter.publishPause(paused)
                             try publishPause(paused, to: client)
                         } else if ok.action == "request_permission" {
-                            if let updatedPerms = pendingPermissions.take() {
-                                try publishAndReportPermissions(
-                                    updatedPerms,
-                                    to: client,
-                                    authServiceOnline: authServiceOnline,
-                                    authPermLatch: authPermLatch,
-                                    logError: logError
-                                )
-                            }
+                            try drainRuntimeOutbound(permissionRuntime, logError: logError)
                         }
                         try client.sendEnvelope(.resOk(id: id, result: ok.payload))
                     case .failure(let err):
@@ -1688,8 +1668,7 @@ public enum MacroDaemonRunner {
         discoveredLayerIds: inout Set<String>,
         cachedState: [String: StateEntry],
         authServiceOnline: inout Bool,
-        authPermLatch: AuthPermReportLatch,
-        permissionCoordinator: MacroPermissionCoordinator,
+        permissionRuntime: MacroPermissionRuntime,
         session: MacroDaemonSession,
         logError: ErrorLogger
     ) throws {
@@ -1747,8 +1726,7 @@ public enum MacroDaemonRunner {
                 discoveredLayerIds: &discoveredLayerIds,
                 cachedState: cachedState,
                 authServiceOnline: &authServiceOnline,
-                authPermLatch: authPermLatch,
-                permissionCoordinator: permissionCoordinator,
+                permissionRuntime: permissionRuntime,
                 session: session,
                 logError: logError
             )
@@ -1767,8 +1745,7 @@ public enum MacroDaemonRunner {
         discoveredLayerIds: inout Set<String>,
         cachedState: [String: StateEntry],
         authServiceOnline: inout Bool,
-        authPermLatch: AuthPermReportLatch,
-        permissionCoordinator: MacroPermissionCoordinator,
+        permissionRuntime: MacroPermissionRuntime,
         session: MacroDaemonSession?,
         logError: ErrorLogger
     ) throws {
@@ -1785,17 +1762,10 @@ public enum MacroDaemonRunner {
             errorEvent: "config_changed_discover_error",
             logError: logError
         )
-        let authBecameOnline = discoveredAuthOnline && (!authServiceOnline || authPermLatch.lastReportedPairs == nil)
         authServiceOnline = discoveredAuthOnline
-        if !discoveredAuthOnline {
-            authPermLatch.reset()
-        } else if authBecameOnline {
-            try reportPermissionsToAuthd(
-                permissionCoordinator.currentSnapshot(),
-                to: client,
-                latch: authPermLatch,
-                logError: logError
-            )
+        permissionRuntime.onAuthOnlineChanged(discoveredAuthOnline)
+        if discoveredAuthOnline {
+            try drainRuntimeOutbound(permissionRuntime, logError: logError)
         }
         let hasRelevantConfigChange = changedKeys.isEmpty || changedKeys.contains { key in
             key == MacroLKGConfig.chordWindowKey

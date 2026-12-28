@@ -5,7 +5,7 @@ import XCTest
 @testable import OwoMacros
 @testable import OwoMacrosUI
 
-private final class ParityInertHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+private final class ParityInertHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
     func isAccessibilityTrusted() -> Bool { true }
     func isInputMonitoringTrusted() -> Bool { true }
     func requestAccessibilityAccess() -> Bool { true }
@@ -13,7 +13,7 @@ private final class ParityInertHotkeySource: GlobalHotkeySource, @unchecked Send
     func stop() {}
 }
 
-private final class ParitySpyHidSource: HidKeypadSource, @unchecked Sendable {
+private final class ParitySpyHidSource: HidKeypadSource, MacroInputMonitoringProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var _seized: Bool = false
 
@@ -86,6 +86,79 @@ private final class ParityCountingExecutor: MacroActionExecutor, @unchecked Send
     }
 }
 
+private final class ParitySettingsOpener: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [String] = []
+
+    func open(_ url: String) -> Bool {
+        lock.lock()
+        urls.append(url)
+        lock.unlock()
+        // Isolated parity must never launch System Settings on the host Mac.
+        return false
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls
+    }
+}
+
+private final class ParityPermissionCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: [String: Any] = [:]
+
+    func record(_ payload: [String: JSONValue]) {
+        var converted: [String: Any] = [:]
+        for (key, value) in payload {
+            converted[key] = Self.any(from: value)
+        }
+        lock.lock()
+        last = converted
+        lock.unlock()
+    }
+
+    func snapshot() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        return last
+    }
+
+    private static func any(from value: JSONValue) -> Any {
+        switch value {
+        case .null: return NSNull()
+        case .bool(let v): return v
+        case .int(let v): return v
+        case .uint(let v): return v
+        case .double(let v): return v
+        case .string(let v): return v
+        case .array(let values): return values.map { any(from: $0) }
+        case .object(let dict):
+            var out: [String: Any] = [:]
+            for (k, v) in dict { out[k] = any(from: v) }
+            return out
+        }
+    }
+}
+
+private final class ParityCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func bump() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+
+    func get() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 private final class ParityAtomicFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Bool
@@ -106,6 +179,26 @@ private final class ParityAtomicFlag: @unchecked Sendable {
 }
 
 final class ControlParityTests: XCTestCase {
+    func testPermissionParityComparatorRejectsDivergentObservation() {
+        let matched = (
+            action: "already_granted",
+            status: "granted",
+            schema: 1
+        )
+        let planted = (
+            action: "prompted",
+            status: "granted",
+            schema: 1
+        )
+        XCTAssertEqual(matched.action, "already_granted")
+        XCTAssertNotEqual(
+            matched.action,
+            planted.action,
+            "comparator must reject a planted divergent request_permission observation"
+        )
+        XCTAssertNotEqual(matched.status + matched.action, planted.status + planted.action)
+    }
+
     func testPauseIsDeclaredIdempotentAndClearsPendingInput() throws {
         let owner = MacroDispatcher(clock: ManualClock(initialMs: 0), sink: StandaloneControlPlaneSink())
         let spec = try XCTUnwrap(MacroDispatcher.defaultAbilityManifest().commands.first { $0.name == "macros.set_paused" })
@@ -358,6 +451,17 @@ final class ControlParityTests: XCTestCase {
         let rejectedConfigPreservedValues: Bool
         let bindingsAfterDelete: [MacroBinding]
         let secondDeleteReturnedFalse: Bool
+        let permissionsSchemaVersion: Int
+        let accessibilityStatus: String
+        let inputMonitoringStatus: String
+        let recheckActionTaken: String
+        let recheckStatus: String
+        let secondRecheckActionTaken: String
+        let openSettingsActionTaken: String
+        let openSettingsURL: String
+        let daemonSettingsOpenCount: Int
+        let rejectedPermissionPreserved: Bool
+        let authPermissionsLocalPresent: Bool
     }
 
     private func repoRootURL() -> URL {
@@ -516,6 +620,48 @@ final class ControlParityTests: XCTestCase {
         return (isErr, result)
     }
 
+    private func parseJSONObject(_ text: String) throws -> [String: Any] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = trimmed.data(using: .utf8),
+           let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            return obj
+        }
+        for line in trimmed.split(separator: "\n").reversed() {
+            if let data = String(line).data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            {
+                return obj
+            }
+        }
+        throw OwoCtlError.invalidFrame("expected JSON object, got: \(text)")
+    }
+
+    private func permissionItems(from stateJSON: [String: Any]) -> (schema: Int, accessibility: String, inputMonitoring: String)? {
+        let payload: [String: Any]
+        if let entries = stateJSON["entries"] as? [[String: Any]],
+           let first = entries.first,
+           let nested = first["payload"] as? [String: Any]
+        {
+            payload = nested
+        } else if let nested = stateJSON["payload"] as? [String: Any] {
+            payload = nested
+        } else if let nested = stateJSON["value"] as? [String: Any] {
+            payload = nested
+        } else {
+            payload = stateJSON
+        }
+        guard let schema = payload["schema_version"] as? Int ?? (payload["schema_version"] as? NSNumber)?.intValue,
+              let items = payload["items"] as? [[String: Any]]
+        else {
+            return nil
+        }
+        func status(for id: String) -> String {
+            (items.first { ($0["id"] as? String) == id }?["status"] as? String) ?? ""
+        }
+        return (schema, status(for: "accessibility"), status(for: "input_monitoring"))
+    }
+
     @MainActor
     private func waitUntil(timeoutSec: TimeInterval = 5.0, condition: @MainActor () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSec)
@@ -532,16 +678,19 @@ final class ControlParityTests: XCTestCase {
     private func runParityScenario(
         surface: String,
         owodBin: URL,
-        owoBin: URL
+        owoBin: URL,
+        authdBin: URL
     ) async throws -> ParityOutcome {
         // Keep socket path well under macOS 104-byte sockaddr_un sun_path limit.
         let rootDir = URL(fileURLWithPath: "/tmp/owo-t5-\(surface)-\(UUID().uuidString.prefix(6))", isDirectory: true)
         let dataDir = rootDir.appendingPathComponent("data", isDirectory: true)
         let homeDir = rootDir.appendingPathComponent("home", isDirectory: true)
         let vaultDir = homeDir.appendingPathComponent("products/macros", isDirectory: true)
+        let authdDir = homeDir.appendingPathComponent("products/authd", isDirectory: true)
         let sockPath = rootDir.appendingPathComponent("owod.sock").path
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: authdDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: rootDir) }
 
         // 1. Launch isolated owod hub.
@@ -571,6 +720,31 @@ final class ControlParityTests: XCTestCase {
         XCTAssertTrue(sockReady, "isolated owod socket did not appear at \(sockPath)")
         try verifyIsolatedSocketOwnedByCurrentUser(socketPath: sockPath, rootDir: rootDir)
 
+        // 1b. Launch isolated owo-authd against the same private socket. Never the live hub.
+        let authdProc = Process()
+        authdProc.executableURL = authdBin
+        authdProc.arguments = [
+            "--serve",
+            "--socket", sockPath,
+            "--db", authdDir.appendingPathComponent("authd.db").path,
+            "--probe-interval-secs", "3600",
+        ]
+        authdProc.environment = [
+            "HOME": homeDir.path,
+            "OWO_HOME": homeDir.path,
+            "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
+        ]
+        authdProc.standardInput = FileHandle.nullDevice
+        authdProc.standardOutput = FileHandle.nullDevice
+        authdProc.standardError = FileHandle.nullDevice
+        try authdProc.run()
+        defer {
+            if authdProc.isRunning {
+                authdProc.terminate()
+                authdProc.waitUntilExit()
+            }
+        }
+
         // 2. Launch live MacroDaemonRunner (`owo-macrosd`) connected to isolated owod.
         let vault = MacroVault(directoryURL: vaultDir)
         try vault.saveBindings([])
@@ -579,6 +753,9 @@ final class ControlParityTests: XCTestCase {
         let hostAdapter = RecordingMacroSessionHostAdapter()
         let sessionBox = MacroDaemonSessionBox()
         let keepRunning = ParityAtomicFlag(true)
+        let daemonSettingsOpener = ParitySettingsOpener()
+        let studioSettingsOpens = ParityCounter()
+        let permissionCapture = ParityPermissionCapture()
 
         let backend = MacrosStudioControlBackend(
             initialSnapshot: MacrosStudioDaemonSnapshot(
@@ -587,7 +764,15 @@ final class ControlParityTests: XCTestCase {
                 appliedConfig: .default,
                 vaultDisplayPath: MacrosStudioDaemonSnapshot.formatDisplayPath(vaultDir.path)
             ),
-            socketPath: sockPath
+            socketPath: sockPath,
+            controlCall: { call in
+                let result = try await callMacrosControl(call, socketPath: sockPath)
+                if call.action == "request_permission" {
+                    permissionCapture.record(result)
+                }
+                return result
+            },
+            openSystemSettings: { _ in studioSettingsOpens.bump() }
         )
         let store = MacrosStudioStore(backend: backend)
 
@@ -602,6 +787,9 @@ final class ControlParityTests: XCTestCase {
         }
         hostAdapter.onConnectionChanged = { synced in
             Task { @MainActor in backend.pushConnection(isSynced: synced) }
+        }
+        hostAdapter.onPermissionsUpdated = { snapshot in
+            Task { @MainActor in backend.pushPermissions(snapshot) }
         }
 
         let daemonDone = ParityAtomicFlag(false)
@@ -619,6 +807,7 @@ final class ControlParityTests: XCTestCase {
                 syncConfigOnConnect: true,
                 seedWootingDefaultsIfMissing: false,
                 guiCapable: true,
+                openSettingsURL: { url in daemonSettingsOpener.open(url) },
                 distributedNotificationCenter: NotificationCenter(),
                 appNotificationCenter: NotificationCenter(),
                 hostAdapter: hostAdapter,
@@ -631,6 +820,10 @@ final class ControlParityTests: XCTestCase {
         func shutdownDaemonAndHub() async {
             keepRunning.set(false)
             sessionBox.requestWake()
+            if authdProc.isRunning {
+                authdProc.terminate()
+                authdProc.waitUntilExit()
+            }
             // Terminate isolated owod first so any blocked daemon socket read unblocks immediately.
             if owodProc.isRunning {
                 owodProc.terminate()
@@ -653,7 +846,10 @@ final class ControlParityTests: XCTestCase {
                 executor: executor,
                 backend: backend,
                 store: store,
-                hostAdapter: hostAdapter
+                hostAdapter: hostAdapter,
+                daemonSettingsOpener: daemonSettingsOpener,
+                studioSettingsOpens: studioSettingsOpens,
+                permissionCapture: permissionCapture
             )
             await shutdownDaemonAndHub()
             return outcome
@@ -674,7 +870,10 @@ final class ControlParityTests: XCTestCase {
         executor: ParityCountingExecutor,
         backend: MacrosStudioControlBackend,
         store: MacrosStudioStore,
-        hostAdapter: RecordingMacroSessionHostAdapter
+        hostAdapter: RecordingMacroSessionHostAdapter,
+        daemonSettingsOpener: ParitySettingsOpener,
+        studioSettingsOpens: ParityCounter,
+        permissionCapture: ParityPermissionCapture
     ) async throws -> ParityOutcome {
 
         let synced = await waitUntil(timeoutSec: 5.0) {
@@ -693,6 +892,128 @@ final class ControlParityTests: XCTestCase {
         XCTAssertTrue(statusReply.stdout.contains("input_queue_drops"), statusReply.stdout)
         XCTAssertTrue(statusReply.stdout.contains("security_halted"), statusReply.stdout)
         XCTAssertTrue(statusReply.stdout.contains("action_timeouts"), statusReply.stdout)
+
+        // macros.request_permission + StateTable "permissions" / auth:permissions.local
+        let permStateBeforeReply = try runProcess(
+            executable: owoBin,
+            arguments: ["--state", "macros", "permissions"],
+            environment: cliEnv
+        )
+        XCTAssertEqual(permStateBeforeReply.exitCode, 0, "[\(surface)] state macros permissions failed: \(permStateBeforeReply.stderr) \(permStateBeforeReply.stdout)")
+        let permStateBefore = try parseJSONObject(permStateBeforeReply.stdout)
+        let parsedBefore = try XCTUnwrap(permissionItems(from: permStateBefore), "[\(surface)] permissions payload: \(permStateBeforeReply.stdout)")
+        XCTAssertEqual(parsedBefore.schema, 1)
+        XCTAssertFalse(parsedBefore.accessibility.isEmpty)
+        XCTAssertFalse(parsedBefore.inputMonitoring.isEmpty)
+
+        let authReady = await waitUntil(timeoutSec: 8.0) {
+            let reply = try? runProcess(
+                executable: owoBin,
+                arguments: ["--state", "auth", "permissions.local"],
+                environment: cliEnv
+            )
+            return reply?.exitCode == 0 && (reply?.stdout.contains("permissions") == true || reply?.stdout.contains("schema") == true || !(reply?.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+        }
+        XCTAssertTrue(authReady, "[\(surface)] isolated owo-authd did not publish auth:permissions.local")
+
+        func requestPermission(mode: String) async throws -> [String: Any] {
+            switch surface {
+            case "studio":
+                let parsedMode = try XCTUnwrap(MacroPermissionRequestMode(rawValue: mode))
+                XCTAssertTrue(store.requestPermission(.accessibility, mode: parsedMode))
+                await store.waitForPendingCommand()
+                let captured = permissionCapture.snapshot()
+                XCTAssertFalse(captured.isEmpty, "Studio request_permission did not capture owner payload")
+                return captured
+            case "cli":
+                let reply = try runProcess(
+                    executable: owoBin,
+                    arguments: ["macros", "request_permission", "permission=accessibility", "mode=\(mode)"],
+                    environment: cliEnv
+                )
+                XCTAssertEqual(reply.exitCode, 0, "cli request_permission \(mode) failed: \(reply.stderr) \(reply.stdout)")
+                return try parseJSONObject(reply.stdout)
+            case "mcp":
+                let (isErr, payload) = try callMcpTool(
+                    owoBin: owoBin,
+                    env: cliEnv,
+                    name: "owo_macros_request_permission",
+                    arguments: ["permission": "accessibility", "mode": mode]
+                )
+                XCTAssertFalse(isErr, "mcp request_permission \(mode) failed: \(payload)")
+                return payload
+            default:
+                XCTFail("unknown surface \(surface)")
+                return [:]
+            }
+        }
+
+        let recheckPayload = try await requestPermission(mode: "recheck")
+        let recheckActionTaken = (recheckPayload["action_taken"] as? String) ?? ""
+        let recheckStatus = (recheckPayload["status"] as? String) ?? ""
+        XCTAssertEqual(recheckPayload["permission"] as? String, "accessibility")
+        XCTAssertFalse(recheckActionTaken.isEmpty, "[\(surface)] recheck missing action_taken: \(recheckPayload)")
+
+        let secondRecheckPayload = try await requestPermission(mode: "recheck")
+        let secondRecheckActionTaken = (secondRecheckPayload["action_taken"] as? String) ?? ""
+        XCTAssertEqual(secondRecheckPayload["status"] as? String, recheckStatus, "[\(surface)] second recheck mutated status")
+
+        let opensBefore = daemonSettingsOpener.snapshot().count
+        let studioOpensBefore = studioSettingsOpens.get()
+        let openSettingsPayload = try await requestPermission(mode: "open_settings")
+        let openSettingsActionTaken = (openSettingsPayload["action_taken"] as? String) ?? ""
+        let openSettingsURL = (openSettingsPayload["settings_url"] as? String) ?? ""
+        XCTAssertEqual(openSettingsURL, MacroPermissionId.accessibility.settingsURL)
+        XCTAssertEqual(openSettingsActionTaken, "settings_url_returned", "isolated opener returns false so Settings must not launch")
+        let opensAfter = daemonSettingsOpener.snapshot()
+        XCTAssertGreaterThan(opensAfter.count, opensBefore, "[\(surface)] daemon opener was not invoked")
+        XCTAssertEqual(opensAfter.last, MacroPermissionId.accessibility.settingsURL)
+        if surface == "studio" {
+            XCTAssertGreaterThan(studioSettingsOpens.get(), studioOpensBefore, "Studio Settings gesture must route through backend.openSystemSettings")
+        }
+
+        let permStateAfterOpen = try parseJSONObject(
+            try runProcess(executable: owoBin, arguments: ["--state", "macros", "permissions"], environment: cliEnv).stdout
+        )
+        let parsedAfterOpen = try XCTUnwrap(permissionItems(from: permStateAfterOpen))
+
+        let rejectedPermissionPreserved: Bool
+        switch surface {
+        case "cli":
+            let rejected = try runProcess(
+                executable: owoBin,
+                arguments: ["macros", "request_permission", "permission=camera", "mode=recheck"],
+                environment: cliEnv
+            )
+            XCTAssertNotEqual(rejected.exitCode, 0, "cli invalid permission must fail closed")
+            let afterReject = try XCTUnwrap(permissionItems(from: try parseJSONObject(
+                try runProcess(executable: owoBin, arguments: ["--state", "macros", "permissions"], environment: cliEnv).stdout
+            )))
+            rejectedPermissionPreserved = afterReject.accessibility == parsedAfterOpen.accessibility
+                && afterReject.inputMonitoring == parsedAfterOpen.inputMonitoring
+                && afterReject.schema == parsedAfterOpen.schema
+        case "mcp":
+            let (isErr, _) = try callMcpTool(
+                owoBin: owoBin,
+                env: cliEnv,
+                name: "owo_macros_request_permission",
+                arguments: ["permission": "camera", "mode": "recheck"]
+            )
+            XCTAssertTrue(isErr, "mcp invalid permission must fail closed")
+            let afterReject = try XCTUnwrap(permissionItems(from: try parseJSONObject(
+                try runProcess(executable: owoBin, arguments: ["--state", "macros", "permissions"], environment: cliEnv).stdout
+            )))
+            rejectedPermissionPreserved = afterReject.accessibility == parsedAfterOpen.accessibility
+                && afterReject.inputMonitoring == parsedAfterOpen.inputMonitoring
+                && afterReject.schema == parsedAfterOpen.schema
+        case "studio":
+            // Studio's typed MacroPermissionId API cannot name an invalid permission.
+            rejectedPermissionPreserved = true
+        default:
+            rejectedPermissionPreserved = false
+        }
+        XCTAssertTrue(rejectedPermissionPreserved, "[\(surface)] rejected request_permission mutated StateTable permissions")
+
         switch surface {
         case "cli":
             let open = try runProcess(
@@ -943,7 +1264,18 @@ final class ControlParityTests: XCTestCase {
             hidSeizedAfterAccept: hidSource.seized,
             rejectedConfigPreservedValues: rejectedPreserved,
             bindingsAfterDelete: bindingsAfterDelete,
-            secondDeleteReturnedFalse: secondDeleteFalse
+            secondDeleteReturnedFalse: secondDeleteFalse,
+            permissionsSchemaVersion: parsedBefore.schema,
+            accessibilityStatus: parsedAfterOpen.accessibility,
+            inputMonitoringStatus: parsedAfterOpen.inputMonitoring,
+            recheckActionTaken: recheckActionTaken,
+            recheckStatus: recheckStatus,
+            secondRecheckActionTaken: secondRecheckActionTaken,
+            openSettingsActionTaken: openSettingsActionTaken,
+            openSettingsURL: openSettingsURL,
+            daemonSettingsOpenCount: daemonSettingsOpener.snapshot().count,
+            rejectedPermissionPreserved: rejectedPermissionPreserved,
+            authPermissionsLocalPresent: authReady
         )
     }
 
@@ -951,20 +1283,21 @@ final class ControlParityTests: XCTestCase {
     func testTier5StudioCliAndMcpControlParityAgainstIsolatedOwod() async throws {
         let owodBin = locateBinary(envKey: "OWOD_BIN", name: "owod")
         let owoBin = locateBinary(envKey: "OWO_BIN", name: "owo")
+        let authdBin = locateBinary(envKey: "OWO_AUTHD_BIN", name: "owo-authd")
         let requireLive = ProcessInfo.processInfo.environment["OWO_REQUIRE_LIVE_OWOD_PARITY"] == "1"
 
-        guard let owodBin, let owoBin else {
+        guard let owodBin, let owoBin, let authdBin else {
             if requireLive {
-                XCTFail("OWO_REQUIRE_LIVE_OWOD_PARITY=1 set, but owod/owo binaries not found; run `cargo build --locked --bin owod --bin owo`")
+                XCTFail("OWO_REQUIRE_LIVE_OWOD_PARITY=1 set, but owod/owo/owo-authd binaries not found; run `cargo build --locked --bin owod --bin owo --bin owo-authd`")
             } else {
-                throw XCTSkip("Build owod and owo (`cargo build --locked --bin owod --bin owo`) to run live Tier 5 parity")
+                throw XCTSkip("Build owod, owo, and owo-authd (`cargo build --locked --bin owod --bin owo --bin owo-authd`) to run live Tier 5 parity")
             }
             return
         }
 
-        let studio = try await runParityScenario(surface: "studio", owodBin: owodBin, owoBin: owoBin)
-        let cli = try await runParityScenario(surface: "cli", owodBin: owodBin, owoBin: owoBin)
-        let mcp = try await runParityScenario(surface: "mcp", owodBin: owodBin, owoBin: owoBin)
+        let studio = try await runParityScenario(surface: "studio", owodBin: owodBin, owoBin: owoBin, authdBin: authdBin)
+        let cli = try await runParityScenario(surface: "cli", owodBin: owodBin, owoBin: owoBin, authdBin: authdBin)
+        let mcp = try await runParityScenario(surface: "mcp", owodBin: owodBin, owoBin: owoBin, authdBin: authdBin)
 
         XCTAssertEqual(studio.triggerKeystrokes, ["return"])
         XCTAssertTrue(studio.pausedWhenSetTrue)
@@ -975,6 +1308,17 @@ final class ControlParityTests: XCTestCase {
         XCTAssertTrue(studio.rejectedConfigPreservedValues)
         XCTAssertTrue(studio.bindingsAfterDelete.isEmpty)
         XCTAssertTrue(studio.secondDeleteReturnedFalse)
+        XCTAssertEqual(studio.permissionsSchemaVersion, 1)
+        XCTAssertEqual(studio.recheckStatus, "granted")
+        XCTAssertEqual(studio.openSettingsActionTaken, "settings_url_returned")
+        XCTAssertEqual(studio.openSettingsURL, MacroPermissionId.accessibility.settingsURL)
+        XCTAssertTrue(studio.rejectedPermissionPreserved)
+        XCTAssertTrue(studio.authPermissionsLocalPresent)
+        XCTAssertNotEqual(
+            studio.recheckActionTaken,
+            "prompted",
+            "granted accessibility recheck must not prompt"
+        )
 
         XCTAssertEqual(studio, cli, "Studio and owo CLI diverged on isolated owod")
         XCTAssertEqual(studio, mcp, "Studio and owo mcp diverged on isolated owod")

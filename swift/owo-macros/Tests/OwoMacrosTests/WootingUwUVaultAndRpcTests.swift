@@ -87,7 +87,7 @@ private final class SpyMacroActionExecutor: MacroActionExecutor, @unchecked Send
     }
 }
 
-private final class MockHidKeypadSource: HidKeypadSource, @unchecked Sendable {
+private final class MockHidKeypadSource: HidKeypadSource, MacroInputMonitoringProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var trusted: Bool
     private var devices: [HidDeviceInfo]
@@ -167,7 +167,7 @@ private final class MockHidKeypadSource: HidKeypadSource, @unchecked Sendable {
     }
 }
 
-private final class NoOpHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+private final class NoOpHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
     private let lock = NSLock()
     var lastSwallowed: Set<GlobalShortcutMatch> = []
     func isAccessibilityTrusted() -> Bool { true }
@@ -515,12 +515,7 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
     // MARK: - 4. Selective CGEventTap Swallowing & Fail-Closed TCC
 
     func testCGEventTapSelectiveSwallowingAndFailClosedInputMonitoring() {
-        let tap = CGEventTapHotkeySource(
-            trustChecker: { true },
-            inputMonitoringChecker: { false }
-        )
-        XCTAssertTrue(tap.isAccessibilityTrusted())
-        XCTAssertFalse(tap.isInputMonitoringTrusted())
+        let tap = CGEventTapHotkeySource(trustChecker: { true })
 
         // Empty swallow table never blocks anything.
         XCTAssertFalse(tap.shouldSwallow(key: "z", modifiers: []))
@@ -538,7 +533,6 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
 
         // IOHIDManagerKeypadSource fails closed when Input Monitoring TCC is denied.
         let deniedHid = IOHIDManagerKeypadSource(trustChecker: { false })
-        XCTAssertFalse(deniedHid.isInputMonitoringTrusted())
         XCTAssertThrowsError(try deniedHid.start(onEvent: { _ in }, onDevicesChanged: { _ in })) { err in
             XCTAssertEqual(err as? HidKeypadError, .inputMonitoringPermissionDenied)
         }

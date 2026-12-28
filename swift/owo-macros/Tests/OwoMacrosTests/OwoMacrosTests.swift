@@ -23,7 +23,7 @@ private final class SpyControlPlaneSink: ControlPlaneSink {
     }
 }
 
-private final class MockGlobalHotkeySource: GlobalHotkeySource {
+private final class MockGlobalHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe {
     var trusted: Bool
     private var handler: (@Sendable (UnifiedInputEvent) -> Void)?
 
@@ -226,7 +226,6 @@ final class OwoMacrosTests: XCTestCase {
 
     func testUnifiedInputConvergenceAndFailClosedCGEventTap() throws {
         let untrustedTap = CGEventTapHotkeySource(trustChecker: { false })
-        XCTAssertFalse(untrustedTap.isAccessibilityTrusted())
         XCTAssertThrowsError(try untrustedTap.start { _ in }) { err in
             XCTAssertEqual(err as? GlobalHotkeyError, .accessibilityPermissionDenied)
         }
@@ -1384,7 +1383,7 @@ final class OwoMacrosTests: XCTestCase {
     // MARK: - Live Daemon Runner: Dynamic service.discover, config.changed & CGEventTap CFRunLoop
 
     func testDaemonRunnerDiscoversDynamicMacroLayersAndRefreshesOnConfigChanged() throws {
-        final class NoOpHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+        final class NoOpHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
             func isAccessibilityTrusted() -> Bool { true }
             func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws {}
             func stop() {}
@@ -1674,7 +1673,7 @@ final class OwoMacrosTests: XCTestCase {
     }
 
     func testDaemonRunnerDispatchesGlobalHotkeysFromCFRunLoopAndFailsClosedOnTCCDenied() throws {
-        final class FakeCFRunLoopHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+        final class FakeCFRunLoopHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
             private let lock = NSLock()
             private var handler: (@Sendable (UnifiedInputEvent) -> Void)?
             private var runLoop: CFRunLoop?
@@ -1724,7 +1723,7 @@ final class OwoMacrosTests: XCTestCase {
             }
         }
 
-        final class DeniedHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+        final class DeniedHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
             func isAccessibilityTrusted() -> Bool { false }
             func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws {
                 throw GlobalHotkeyError.accessibilityPermissionDenied
