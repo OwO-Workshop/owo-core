@@ -7,151 +7,262 @@
 //! -> `service.register` -> `state.publish` -> concurrent `service.call` + reactive
 //! `events.emit` / `state.publish` / live `config.changed` loop.
 
+use std::future::Future;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::error::{CtlError, ErrorCode, ErrorObject};
-use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
-use owo_ctl::stream::{StreamFdKind, StreamTransport};
-use owo_ctl::{
-    MAX_INFLIGHT_REQUESTS, StreamOpenNotify, is_conflict_error,
-    is_launchd_socket_activation_peer,
+use owo_ctl::model::{
+    ClientIdentity, ConfigChangedParams, ConfigGetResult, Envelope, EventEmitParams,
+    EventSubscribeParams, HelloParams, HubDrainingParams, PeerRole, RegisterParams,
+    ServiceCallParams, StatePublishParams,
 };
-use serde_json::{Map, Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest};
+use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
+use owo_ctl::{
+    BackoffConfig, DEFAULT_DRAIN_RECONNECT_MS, MAX_INFLIGHT_REQUESTS, ReconnectMachine,
+    is_conflict_error, is_security_error, parse_hub_draining_reconnect_ms,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Semaphore, mpsc, watch};
 
-use crate::bridge_stdio::{RawFrameReader, write_raw_frame};
+use crate::ctl_transport::{
+    EnvelopeReader, MAX_FRAME_BYTES, OWO_CTL_PROTOCOL, connect_verified_async,
+    default_peer_auth_policy_async, drain_unexpected_stream_open, reverify_post_hello_peer_async,
+    write_envelope,
+};
 use crate::error::DaemonError;
 use crate::service::{OsrsService, OutgoingEvent, osrs_ability_manifest};
 use crate::state::{OSRS_SERVICE_ID, OSRS_SESSION_STATE_KEY, OsrsSessionState};
 
-/// `owo-ctl` v2 protocol identifier.
-pub const OWO_CTL_PROTOCOL: &str = owo_ctl::PROTOCOL_NAME;
+pub use crate::ctl_transport::{default_peer_auth_policy, resolve_socket_path};
 
-/// `owo-ctl` v2 wire protocol version.
-pub const OWO_CTL_VERSION: &str = owo_ctl::PROTOCOL_VERSION_STR;
-
-/// Maximum control-plane frame payload size (`256 KiB`).
-pub const MAX_FRAME_BYTES: usize = owo_ctl::MAX_FRAME_BYTES;
-
-/// Maximum JSON nesting depth enforced before invoking `serde_json` (`64`).
-pub const MAX_JSON_DEPTH: usize = owo_ctl::MAX_JSON_DEPTH;
+/// Backoff configuration alias backed directly by [`owo_ctl::BackoffConfig`].
+pub type ReconnectConfig = BackoffConfig;
 
 const OWO_CTL_CAPABILITIES: [&str; 3] = ["commands", "events.emit", "state.publish"];
 const MAX_ERROR_MESSAGE_BYTES: usize = 1_024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const STREAM_FD_RECV_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const OUTBOUND_QUEUE_CAP: usize = 64;
+const MIN_DRAIN_RECONNECT_MS: u64 = 10;
+const MAX_DRAIN_RECONNECT_MS: u64 = 10_000;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-// shortcut: unjittered exponential backoff without EVFILT_VNODE socket wake is sufficient for a
-// single on-demand local daemon; upgrade to `owo_ctl::ReconnectMachine` if fleet jitter is needed.
-/// Exponential-backoff configuration for `owod` socket reconnection.
+/// Session termination outcome returned by [`run_daemon_session_io`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReconnectConfig {
-    pub initial_backoff: Duration,
-    pub max_backoff: Duration,
+pub(crate) enum SessionOutcome {
+    Shutdown,
+    Draining { reconnect_after_ms: u64 },
+    Disconnected,
 }
 
-impl Default for ReconnectConfig {
-    fn default() -> Self {
-        Self {
-            initial_backoff: Duration::from_millis(250),
-            max_backoff: Duration::from_secs(10),
-        }
+/// Observable handshake and live config-sync diagnostics for a daemon session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionDiagnostics {
+    pub handshaken: bool,
+    pub config_synced: bool,
+    pub config_subscribed: bool,
+    pub applied_config_rev: Option<u64>,
+    pub config_reload_errors: u64,
+}
+
+/// Parsed inbound `service.call` envelope retaining typed [`ServiceCallParams`] metadata
+/// alongside `owod`'s optional forwarded `caller_pid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ForwardedServiceCall {
+    params: ServiceCallParams,
+    caller_pid: Option<i32>,
+}
+
+/// Typed `config.get` response snapshot supporting both `owo_ctl::ConfigGetResult` and
+/// `owod`'s live `{ config_rev, config }` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedConfigSnapshot {
+    config: Map<String, Value>,
+    config_rev: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveConfigGetResult {
+    config: Map<String, Value>,
+    #[serde(default)]
+    config_rev: Option<u64>,
+    #[serde(default)]
+    generation: Option<u64>,
+}
+
+fn to_params_map<T: Serialize>(params: &T) -> Result<Map<String, Value>, DaemonError> {
+    match serde_json::to_value(params)? {
+        Value::Object(map) => Ok(map),
+        _ => Err(DaemonError::Protocol(
+            "expected protocol params to serialize as a JSON object".to_owned(),
+        )),
     }
 }
 
-fn next_backoff(current: Duration, max_backoff: Duration) -> Duration {
-    let floor = if current.is_zero() {
-        Duration::from_millis(1)
-    } else {
-        current
+fn capabilities_vec() -> Vec<String> {
+    OWO_CTL_CAPABILITIES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn build_hello_params(pid: u32, version: &str, instance_id: &str) -> HelloParams {
+    HelloParams {
+        protocol: OWO_CTL_PROTOCOL.to_owned(),
+        protocol_version: owo_ctl::PROTOCOL_VERSION,
+        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        spec_version: None,
+        max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).unwrap_or(u32::MAX),
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some(OSRS_SERVICE_ID.to_owned()),
+            version: version.to_owned(),
+            pid,
+            instance_id: instance_id.to_owned(),
+        },
+        capabilities: capabilities_vec(),
+        features: Vec::new(),
+        required_features: Vec::new(),
+    }
+}
+
+fn build_register_params(pid: u32, version: &str) -> RegisterParams {
+    RegisterParams {
+        service_id: OSRS_SERVICE_ID.to_owned(),
+        version: version.to_owned(),
+        pid,
+        host_id: None,
+        capabilities: capabilities_vec(),
+        abilities: osrs_ability_manifest(),
+        extra: Map::new(),
+    }
+}
+
+fn build_state_publish_envelope(payload: Map<String, Value>) -> Result<Envelope, DaemonError> {
+    let params = StatePublishParams {
+        service_id: OSRS_SERVICE_ID.to_owned(),
+        key: OSRS_SESSION_STATE_KEY.to_owned(),
+        summary_state: None,
+        payload,
+        host_id: None,
     };
-    let cap = max_backoff.max(floor);
-    floor.saturating_mul(2).min(cap)
+    params.validate()?;
+    Ok(Envelope::Notify {
+        method: "state.publish".to_owned(),
+        seq: None,
+        ts_ms: None,
+        params: to_params_map(&params)?,
+    })
 }
 
-/// Resolves the `owod.sock` path via `owo_ctl::transport` (fail-closed, zero `/tmp` fallback).
-pub fn resolve_socket_path(cli_socket: Option<&Path>) -> Result<PathBuf, DaemonError> {
-    if let Some(p) = cli_socket {
-        owo_ctl::transport::validate_socket_path(p)?;
-        return Ok(p.to_path_buf());
+fn build_event_emit_envelope(evt: &OutgoingEvent) -> Result<Envelope, DaemonError> {
+    let params = EventEmitParams {
+        topic: evt.topic.clone(),
+        source_service: OSRS_SERVICE_ID.to_owned(),
+        payload: evt.payload.clone(),
+        hub_epoch: None,
+        seq: None,
+        origin_host: None,
+        hop_count: None,
+    };
+    params.validate()?;
+    Ok(Envelope::Notify {
+        method: "events.emit".to_owned(),
+        seq: None,
+        ts_ms: None,
+        params: to_params_map(&params)?,
+    })
+}
+
+fn build_event_subscribe_params(topics: Vec<String>) -> EventSubscribeParams {
+    EventSubscribeParams {
+        topics,
+        hub_epoch: None,
+        since_seq: None,
+        extra: Map::new(),
     }
-    Ok(owo_ctl::transport::resolve_socket_path()?)
 }
 
-/// Resolves the build-appropriate [`PeerAuthPolicy`] via `owo_ctl::resolve_current_build_peer_auth`.
-pub fn default_peer_auth_policy() -> Result<PeerAuthPolicy, DaemonError> {
-    Ok(owo_ctl::resolve_current_build_peer_auth()?.peer_policy)
+fn build_error_envelope(id: u64, code: ErrorCode, message: &str) -> Envelope {
+    Envelope::ResErr {
+        id,
+        error: ErrorObject::new(code, truncate_error_message(message)),
+    }
 }
 
-pub(crate) async fn default_peer_auth_policy_async() -> Result<PeerAuthPolicy, DaemonError> {
-    tokio::task::spawn_blocking(default_peer_auth_policy)
-        .await
-        .map_err(|err| DaemonError::Protocol(format!("peer-auth policy task join error: {err}")))?
-}
-
-fn build_hello_params(pid: u32, version: &str, instance_id: &str) -> Value {
-    json!({
-        "protocol": OWO_CTL_PROTOCOL,
-        "protocol_version": OWO_CTL_VERSION,
-        "min_protocol_version": OWO_CTL_VERSION,
-        "max_frame_bytes": MAX_FRAME_BYTES,
-        "role": "product",
-        "client": {
-            "service_id": OSRS_SERVICE_ID,
-            "version": version,
-            "pid": pid,
-            "instance_id": instance_id,
-        },
-        "features": [],
-        "capabilities": OWO_CTL_CAPABILITIES,
+fn parse_service_call_params(mut params: Map<String, Value>) -> Result<ForwardedServiceCall, CtlError> {
+    let caller_pid = match params.remove("caller_pid") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(
+            serde_json::from_value::<i32>(raw)
+                .map_err(|err| CtlError::InvalidParams(format!("invalid caller_pid: {err}")))?,
+        ),
+    };
+    let parsed: ServiceCallParams = serde_json::from_value(Value::Object(params))
+        .map_err(|err| CtlError::InvalidParams(format!("invalid service.call params: {err}")))?;
+    if parsed.service_id != OSRS_SERVICE_ID {
+        return Err(CtlError::InvalidParams(format!(
+            "unexpected service_id '{}' routed to '{OSRS_SERVICE_ID}'",
+            parsed.service_id
+        )));
+    }
+    Ok(ForwardedServiceCall {
+        params: parsed,
+        caller_pid,
     })
 }
 
-fn build_register_params(pid: u32, version: &str) -> Value {
-    json!({
-        "service_id": OSRS_SERVICE_ID,
-        "version": version,
-        "pid": pid,
-        "capabilities": OWO_CTL_CAPABILITIES,
-        "abilities": osrs_ability_manifest(),
+fn parse_config_get_result(result: &Map<String, Value>) -> Result<ParsedConfigSnapshot, CtlError> {
+    if result.contains_key("file") && result.contains_key("blake3") {
+        let canonical: ConfigGetResult =
+            serde_json::from_value(Value::Object(result.clone())).map_err(|err| {
+                CtlError::InvalidParams(format!("malformed config.get canonical payload: {err}"))
+            })?;
+        return Ok(ParsedConfigSnapshot {
+            config: canonical.config,
+            config_rev: Some(canonical.generation),
+        });
+    }
+    let live: LiveConfigGetResult =
+        serde_json::from_value(Value::Object(result.clone())).map_err(|err| {
+            CtlError::InvalidParams(format!("malformed config.get response payload: {err}"))
+        })?;
+    Ok(ParsedConfigSnapshot {
+        config: live.config,
+        config_rev: live.config_rev.or(live.generation),
     })
 }
 
-fn build_state_publish_notify(payload: &Map<String, Value>) -> Value {
-    json!({
-        "type": "notify",
-        "method": "state.publish",
-        "params": {
-            "service_id": OSRS_SERVICE_ID,
-            "key": OSRS_SESSION_STATE_KEY,
-            "payload": payload,
-        },
-    })
+fn parse_hub_draining_delay_ms(params: &Map<String, Value>) -> u64 {
+    if let Ok(typed) = serde_json::from_value::<HubDrainingParams>(Value::Object(params.clone())) {
+        return typed
+            .reconnect_after_ms
+            .clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS);
+    }
+    if params.contains_key("reconnect_after_ms") {
+        return parse_hub_draining_reconnect_ms(params);
+    }
+    if let Some(ms) = params.get("reconnect_ms").and_then(Value::as_u64) {
+        return ms.clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS);
+    }
+    DEFAULT_DRAIN_RECONNECT_MS
 }
 
-fn build_event_emit_notify(evt: &OutgoingEvent) -> Value {
-    json!({
-        "type": "notify",
-        "method": "events.emit",
-        "params": {
-            "topic": evt.topic,
-            "source_service": OSRS_SERVICE_ID,
-            "payload": evt.payload,
-        },
-    })
+fn compute_drain_wait(machine: &mut ReconnectMachine, reconnect_after_ms: u64) -> Duration {
+    let base = Duration::from_millis(
+        reconnect_after_ms.clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS),
+    );
+    let jitter = machine.next_wake_jitter().unwrap_or(Duration::ZERO);
+    base.saturating_add(jitter)
 }
 
 fn generate_instance_id(pid: u32) -> String {
@@ -161,6 +272,15 @@ fn generate_instance_id(pid: u32) -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     format!("{OSRS_SERVICE_ID}-{pid}-{ts_ms:x}-{seq}")
+}
+
+fn reconnect_seed() -> u64 {
+    let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos() & u128::from(u64::MAX)).unwrap_or(0))
+        .unwrap_or(0);
+    ts_ns ^ (u64::from(std::process::id()) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 fn truncate_error_message(msg: &str) -> &str {
@@ -177,326 +297,251 @@ fn truncate_error_message(msg: &str) -> &str {
     if end == 0 { "error" } else { &msg[..end] }
 }
 
-/// Writes a single `u32 BE` length-prefixed JSON frame via the shared raw codec.
-pub async fn write_json_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    value: &Value,
-) -> Result<(), DaemonError> {
-    let bytes = serde_json::to_vec(value)?;
-    write_raw_frame(writer, &bytes).await
-}
-
-struct FrameReader {
-    raw: RawFrameReader,
-}
-
-impl FrameReader {
-    fn new() -> Self {
-        Self {
-            raw: RawFrameReader::new(),
-        }
-    }
-
-    async fn next_frame<R: AsyncRead + Unpin>(
-        &mut self,
-        reader: &mut R,
-    ) -> Result<Option<Value>, DaemonError> {
-        let Some(bytes) = self.raw.next_frame(reader).await? else {
-            return Ok(None);
-        };
-        Ok(Some(serde_json::from_slice(&bytes)?))
-    }
-}
-
-async fn try_ctl_read_async<T>(
-    stream: &UnixStream,
-    mut op: impl FnMut(RawFd) -> Result<T, CtlError>,
-) -> Result<T, DaemonError> {
-    loop {
-        stream.readable().await?;
-        let mut ctl_err: Option<CtlError> = None;
-        let res = stream.try_io(Interest::READABLE, || match op(stream.as_raw_fd()) {
-            Ok(val) => Ok(val),
-            Err(CtlError::Timeout(_)) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            Err(err) => {
-                ctl_err = Some(err);
-                Err(io::Error::other("owo-ctl stream read failed"))
-            }
-        });
-        match res {
-            Ok(val) => return Ok(val),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => {
-                if let Some(ctl) = ctl_err {
-                    return Err(ctl.into());
-                }
-                return Err(DaemonError::Io(err));
-            }
-        }
-    }
-}
-
-fn resolve_stream_fd_kind(notify: &StreamOpenNotify) -> Option<StreamFdKind> {
-    if let Some(fd_kind) = notify.fd_kind {
-        return Some(fd_kind);
-    }
-    match notify.transport {
-        Some(StreamTransport::Shm) => Some(StreamFdKind::Shm),
-        Some(StreamTransport::Fd) => Some(StreamFdKind::Socket),
-        _ => None,
-    }
-}
-
-async fn drain_unexpected_stream_open(
-    stream: &UnixStream,
-    params: Map<String, Value>,
-) -> Result<(), DaemonError> {
-    let notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))
-        .map_err(|err| CtlError::InvalidParams(format!("malformed stream.open notify: {err}")))?;
-    notify.validate()?;
-    if let Some(expected_kind) = resolve_stream_fd_kind(&notify) {
-        let _ = tokio::time::timeout(
-            STREAM_FD_RECV_TIMEOUT,
-            try_ctl_read_async(stream, |fd| {
-                owo_ctl::stream::drain_stream_fd(fd, expected_kind)
-            }),
-        )
-        .await
-        .map_err(|_| {
-            DaemonError::Protocol("timed out draining unexpected stream.open SCM_RIGHTS FD".into())
-        })??;
-    }
-    Ok(())
-}
-
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|&v| v).await;
 }
 
-/// Re-verifies peer credentials after `hello` completes when the initial connect landed on a cold
-/// macOS `launchd` socket-activation stub (`uid == 0, pid == 1`).
-fn reverify_post_hello_peer(
-    initial_peer: &VerifiedPeer,
-    policy: &PeerAuthPolicy,
-    reverify: impl FnOnce(&PeerAuthPolicy) -> Result<VerifiedPeer, CtlError>,
-) -> Result<VerifiedPeer, DaemonError> {
-    if !is_launchd_socket_activation_peer(initial_peer.euid, initial_peer.pid) {
-        return Ok(initial_peer.clone());
-    }
-    let refreshed = reverify(policy)?;
-    if is_launchd_socket_activation_peer(refreshed.euid, refreshed.pid) {
-        return Err(CtlError::PeerAuth(
-            "cold launchd peer did not transition to user-UID daemon after hello handshake".into(),
-        )
-        .into());
-    }
-    if policy.verify_code_signing && refreshed.code_signing.is_none() {
-        return Err(CtlError::PeerAuth(
-            "post-handshake re-verification omitted required code-signing identity".into(),
-        )
-        .into());
-    }
-    Ok(refreshed)
+/// Transport-level hooks invoked on the underlying stream for post-`hello` peer re-verification
+/// and unexpected `stream.open` `SCM_RIGHTS` FD draining.
+pub(crate) trait SessionStreamHooks<S> {
+    fn on_post_hello(&self, stream: &S) -> impl Future<Output = Result<(), DaemonError>> + Send;
+
+    fn on_stream_open(
+        &self,
+        stream: &S,
+        params: Map<String, Value>,
+    ) -> impl Future<Output = Result<(), DaemonError>> + Send;
 }
 
-pub(crate) async fn reverify_post_hello_peer_async(
-    stream: &UnixStream,
-    initial_peer: &VerifiedPeer,
-    policy: &PeerAuthPolicy,
-) -> Result<VerifiedPeer, DaemonError> {
-    if !is_launchd_socket_activation_peer(initial_peer.euid, initial_peer.pid) {
-        return Ok(initial_peer.clone());
+impl<S: Sync> SessionStreamHooks<S> for () {
+    async fn on_post_hello(&self, _stream: &S) -> Result<(), DaemonError> {
+        Ok(())
     }
-    // SAFETY: `F_DUPFD_CLOEXEC` atomically duplicates a live socket descriptor with `FD_CLOEXEC`.
-    let dup_raw = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_raw < 0 {
-        return Err(DaemonError::Io(io::Error::last_os_error()));
+
+    async fn on_stream_open(
+        &self,
+        _stream: &S,
+        _params: Map<String, Value>,
+    ) -> Result<(), DaemonError> {
+        Ok(())
     }
-    // SAFETY: `dup_raw` is a fresh descriptor returned by `fcntl`.
-    let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
-    let peer_clone = initial_peer.clone();
-    let policy_clone = policy.clone();
-    tokio::task::spawn_blocking(move || {
-        reverify_post_hello_peer(&peer_clone, &policy_clone, |p| {
-            owo_ctl::verify_client_peer_with_policy(dup_fd.as_raw_fd(), p)
-        })
-    })
-    .await
-    .map_err(|err| DaemonError::Protocol(format!("peer re-verification task join error: {err}")))?
 }
 
-pub(crate) async fn connect_verified_async(
-    socket_path: &Path,
-    policy: &PeerAuthPolicy,
-) -> Result<(UnixStream, VerifiedPeer), DaemonError> {
-    let path = socket_path.to_path_buf();
-    let policy = policy.clone();
-    let (std_stream, peer) = tokio::task::spawn_blocking(move || {
-        let (stream, peer) =
-            owo_ctl::transport::connect_verified_with_policy(&path, CONNECT_TIMEOUT, &policy)?;
-        stream
-            .set_read_timeout(None)
-            .map_err(|err| CtlError::io("clear read timeout", err))?;
-        stream
-            .set_write_timeout(None)
-            .map_err(|err| CtlError::io("clear write timeout", err))?;
-        stream
-            .set_nonblocking(true)
-            .map_err(|err| CtlError::io("set_nonblocking", err))?;
-        Ok::<_, CtlError>((stream, peer))
-    })
-    .await
-    .map_err(|err| DaemonError::Protocol(format!("connect task join error: {err}")))??;
-
-    let stream = UnixStream::from_std(std_stream)?;
-    Ok((stream, peer))
+struct UnixSessionHooks {
+    peer_ctx: Option<(VerifiedPeer, PeerAuthPolicy)>,
 }
 
-async fn send_request_expect_ok(
-    frame_reader: &mut FrameReader,
-    stream: &mut UnixStream,
+impl SessionStreamHooks<UnixStream> for UnixSessionHooks {
+    async fn on_post_hello(&self, stream: &UnixStream) -> Result<(), DaemonError> {
+        if let Some((ref initial_peer, ref policy)) = self.peer_ctx {
+            let _ = reverify_post_hello_peer_async(stream, initial_peer, policy).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_stream_open(
+        &self,
+        stream: &UnixStream,
+        params: Map<String, Value>,
+    ) -> Result<(), DaemonError> {
+        drain_unexpected_stream_open(stream, params).await
+    }
+}
+
+async fn send_request_expect_ok<S, H>(
+    reader: &mut EnvelopeReader,
+    stream: &mut S,
     id: u64,
     method: &str,
-    params: Value,
-) -> Result<Value, DaemonError> {
-    let req = json!({
-        "type": "req",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-    write_json_frame(stream, &req).await?;
+    params: Map<String, Value>,
+    hooks: &H,
+) -> Result<Map<String, Value>, DaemonError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    H: SessionStreamHooks<S>,
+{
+    let req = Envelope::Req {
+        id,
+        method: method.to_owned(),
+        params,
+    };
+    write_envelope(stream, &req).await?;
     loop {
-        let resp = frame_reader
-            .next_frame(stream)
+        let env = reader
+            .next_envelope(stream)
             .await?
             .ok_or_else(|| DaemonError::Protocol(format!("EOF waiting for '{method}' response")))?;
-        match resp.get("type").and_then(Value::as_str) {
-            Some("ping") => {
-                let ts_ms = resp.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
-                write_json_frame(stream, &json!({ "type": "pong", "ts_ms": ts_ms })).await?;
+        match env {
+            Envelope::Ping { ts_ms } => {
+                write_envelope(stream, &Envelope::Pong { ts_ms }).await?;
             }
-            Some("notify") => {
-                if resp.get("method").and_then(Value::as_str) == Some("stream.open") {
-                    let params = resp
-                        .get("params")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    drain_unexpected_stream_open(stream, params).await?;
+            Envelope::Notify {
+                method: notify_method,
+                params: notify_params,
+                ..
+            } => {
+                if notify_method == "stream.open" {
+                    hooks.on_stream_open(stream, notify_params).await?;
                 }
             }
-            Some("res") if resp.get("id").and_then(Value::as_u64) == Some(id) => {
-                let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                if !ok {
-                    if let Some(err_val) = resp.get("error")
-                        && let Ok(err_obj) = serde_json::from_value::<ErrorObject>(err_val.clone())
-                    {
-                        return Err(CtlError::Remote(err_obj).into());
-                    }
-                    return Err(DaemonError::Protocol(format!(
-                        "'{method}' rejected by owod: {resp}"
-                    )));
-                }
-                return Ok(resp);
+            Envelope::ResOk {
+                id: resp_id,
+                result,
+            } if resp_id == id => {
+                return Ok(result);
             }
-            _ => {
+            Envelope::ResErr {
+                id: resp_id,
+                error,
+            } if resp_id == id => {
+                return Err(CtlError::Remote(error).into());
+            }
+            other => {
                 return Err(DaemonError::Protocol(format!(
-                    "unexpected frame waiting for '{method}' (id={id}): {resp}"
+                    "unexpected frame waiting for '{method}' (id={id}): {other:?}"
                 )));
             }
         }
     }
 }
 
-enum SessionOutcome {
-    Shutdown,
-    Disconnected,
-}
-
-async fn perform_handshake(
-    frame_reader: &mut FrameReader,
-    stream: &mut UnixStream,
+async fn perform_handshake<S, H>(
+    reader: &mut EnvelopeReader,
+    stream: &mut S,
     service: &Arc<OsrsService>,
-    peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
-) -> Result<(watch::Receiver<OsrsSessionState>, Map<String, Value>), DaemonError> {
+    diagnostics: &mut SessionDiagnostics,
+    hooks: &H,
+) -> Result<(watch::Receiver<OsrsSessionState>, Map<String, Value>), DaemonError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    H: SessionStreamHooks<S>,
+{
     let pid = std::process::id();
     let version = env!("CARGO_PKG_VERSION");
     let instance_id = generate_instance_id(pid);
 
+    let hello_params = build_hello_params(pid, version, &instance_id);
+    hello_params.validate()?;
+
     // Client request IDs must be strictly odd (1, 3, 5, 7, ...) per owo-ctl v2 parity rules.
-    send_request_expect_ok(
-        frame_reader,
+    let _ = send_request_expect_ok(
+        reader,
         stream,
         1,
         "hello",
-        build_hello_params(pid, version, &instance_id),
+        to_params_map(&hello_params)?,
+        hooks,
     )
     .await?;
 
-    if let Some((initial_peer, policy)) = peer_ctx {
-        let _verified = reverify_post_hello_peer_async(stream, initial_peer, policy).await?;
-    }
+    hooks.on_post_hello(stream).await?;
 
     // Fetch `osrs.*` config overrides and subscribe to `config.changed` BEFORE `service.register`
-    // so no inbound `service.call` can race ahead of handshake responses, and propagate any
-    // security or transport error fail-closed.
-    match send_request_expect_ok(frame_reader, stream, 3, "config.get", json!({})).await {
-        Ok(cfg_resp) => apply_config_get_response(service, &cfg_resp),
-        Err(err) if err.is_security_halted() || matches!(err, DaemonError::Io(_) | DaemonError::Protocol(_)) => {
-            return Err(err);
+    // so no inbound `service.call` can race ahead of handshake responses. Only non-security remote
+    // RPC rejections degrade cleanly; security, I/O, framing, JSON, and protocol errors fail closed.
+    match send_request_expect_ok(reader, stream, 3, "config.get", Map::new(), hooks).await {
+        Ok(result) => apply_config_get_result(service, &result, diagnostics, "initial"),
+        Err(DaemonError::Ctl(CtlError::Remote(remote_err))) => {
+            diagnostics.config_synced = false;
+            eprintln!(
+                "owo-osrsd: initial config.get degraded ({}: {}); retaining default config",
+                remote_err.code.as_str(),
+                remote_err.message
+            );
         }
-        Err(_) => {}
+        Err(err) => return Err(err),
     }
 
+    let subscribe_params = build_event_subscribe_params(vec!["config.changed".to_owned()]);
+    subscribe_params.validate()?;
     match send_request_expect_ok(
-        frame_reader,
+        reader,
         stream,
         5,
         "events.subscribe",
-        json!({ "topics": ["config.changed"] }),
+        to_params_map(&subscribe_params)?,
+        hooks,
     )
     .await
     {
-        Ok(_) => {}
-        Err(err) if err.is_security_halted() || matches!(err, DaemonError::Io(_) | DaemonError::Protocol(_)) => {
-            return Err(err);
+        Ok(_) => {
+            diagnostics.config_subscribed = true;
         }
-        Err(_) => {}
+        Err(DaemonError::Ctl(CtlError::Remote(remote_err))) => {
+            diagnostics.config_subscribed = false;
+            eprintln!(
+                "owo-osrsd: initial events.subscribe degraded ({}: {}); live config reloads unavailable",
+                remote_err.code.as_str(),
+                remote_err.message
+            );
+        }
+        Err(err) => return Err(err),
     }
 
-    send_request_expect_ok(
-        frame_reader,
+    let register_params = build_register_params(pid, version);
+    register_params.validate()?;
+    let _ = send_request_expect_ok(
+        reader,
         stream,
         7,
         "service.register",
-        build_register_params(pid, version),
+        to_params_map(&register_params)?,
+        hooks,
     )
     .await?;
 
     let mut state_rx = service.state_receiver();
     let _ = state_rx.borrow_and_update();
     let initial_payload = service.current_session_payload();
-    write_json_frame(stream, &build_state_publish_notify(&initial_payload)).await?;
+    write_envelope(stream, &build_state_publish_envelope(initial_payload.clone())?).await?;
 
     Ok((state_rx, initial_payload))
 }
 
-fn apply_config_get_response(service: &Arc<OsrsService>, resp: &Value) {
-    if let Some(cfg_map) = resp
-        .get("result")
-        .and_then(|r| r.get("config"))
-        .and_then(Value::as_object)
-    {
-        service.apply_owod_config(cfg_map);
+fn apply_config_get_result(
+    service: &Arc<OsrsService>,
+    result: &Map<String, Value>,
+    diagnostics: &mut SessionDiagnostics,
+    context: &str,
+) {
+    match parse_config_get_result(result) {
+        Ok(snapshot) => {
+            service.apply_owod_config(&snapshot.config);
+            diagnostics.config_synced = true;
+            if snapshot.config_rev.is_some() {
+                diagnostics.applied_config_rev = snapshot.config_rev;
+            }
+        }
+        Err(err) => {
+            diagnostics.config_reload_errors = diagnostics.config_reload_errors.saturating_add(1);
+            eprintln!("owo-osrsd: {context} config.get response malformed ({err}); retaining previous config");
+        }
     }
 }
 
-fn config_changed_touches_osrs(params: &Map<String, Value>) -> bool {
+fn config_changed_touches_osrs(method: &str, params: &Map<String, Value>) -> bool {
+    if method == "config.changed" {
+        if let Ok(changed) = serde_json::from_value::<ConfigChangedParams>(Value::Object(params.clone())) {
+            return changed.changed_keys.iter().any(|k| k.starts_with("osrs."));
+        }
+        return changed_keys_touch_osrs(params);
+    }
+
+    if let Ok(event) = serde_json::from_value::<EventEmitParams>(Value::Object(params.clone())) {
+        return event.topic == "config.changed" && changed_keys_touch_osrs(&event.payload);
+    }
+
+    if params.get("topic").and_then(Value::as_str) != Some("config.changed") {
+        return false;
+    }
     let payload = params
         .get("payload")
         .and_then(Value::as_object)
         .unwrap_or(params);
+    changed_keys_touch_osrs(payload)
+}
+
+fn changed_keys_touch_osrs(payload: &Map<String, Value>) -> bool {
     let Some(keys) = payload.get("changed_keys").and_then(Value::as_array) else {
         return true;
     };
@@ -507,9 +552,9 @@ fn config_changed_touches_osrs(params: &Map<String, Value>) -> bool {
 
 /// Runs `service.shutdown_child()` while reliably draining any queued `osrs.cmd.close` events
 /// onto `stream` (with bounded write timeouts) before closing the socket.
-async fn shutdown_session_and_drain(
+async fn shutdown_session_and_drain<S: AsyncWrite + Unpin>(
     service: &Arc<OsrsService>,
-    stream: &mut UnixStream,
+    stream: &mut S,
     evt_rx: &mut mpsc::Receiver<OutgoingEvent>,
 ) {
     let svc = Arc::clone(service);
@@ -522,11 +567,13 @@ async fn shutdown_session_and_drain(
         tokio::select! {
             biased;
             Some(evt) = evt_rx.recv() => {
-                let _ = tokio::time::timeout(
-                    SHUTDOWN_WRITE_TIMEOUT,
-                    write_json_frame(stream, &build_event_emit_notify(&evt)),
-                )
-                .await;
+                if let Ok(env) = build_event_emit_envelope(&evt) {
+                    let _ = tokio::time::timeout(
+                        SHUTDOWN_WRITE_TIMEOUT,
+                        write_envelope(stream, &env),
+                    )
+                    .await;
+                }
             }
             _ = &mut shutdown_task => break,
             _ = tokio::time::sleep_until(deadline) => {
@@ -539,28 +586,50 @@ async fn shutdown_session_and_drain(
     // Drain any final queued `osrs.cmd.close` / `osrs.session.changed` events emitted right before
     // `shutdown_task` completed.
     while let Ok(evt) = evt_rx.try_recv() {
-        let _ = tokio::time::timeout(
-            SHUTDOWN_WRITE_TIMEOUT,
-            write_json_frame(stream, &build_event_emit_notify(&evt)),
-        )
-        .await;
+        if let Ok(env) = build_event_emit_envelope(&evt) {
+            let _ = tokio::time::timeout(
+                SHUTDOWN_WRITE_TIMEOUT,
+                write_envelope(stream, &env),
+            )
+            .await;
+        }
     }
     let _ = stream.shutdown().await;
 }
 
-async fn run_daemon_session_inner(
-    mut stream: UnixStream,
+async fn send_config_get_request<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    next_client_req_id: &mut u64,
+    pending_config_get_id: &mut Option<u64>,
+) -> Result<(), DaemonError> {
+    let req_id = *next_client_req_id;
+    *next_client_req_id = next_client_req_id.saturating_add(2);
+    *pending_config_get_id = Some(req_id);
+    let req = Envelope::Req {
+        id: req_id,
+        method: "config.get".to_owned(),
+        params: Map::new(),
+    };
+    write_envelope(stream, &req).await
+}
+
+pub(crate) async fn run_daemon_session_io<S, H>(
+    mut stream: S,
     service: &Arc<OsrsService>,
-    peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
     shutdown: &mut watch::Receiver<bool>,
-    handshaken: &mut bool,
-) -> Result<SessionOutcome, DaemonError> {
+    diagnostics: &mut SessionDiagnostics,
+    hooks: &H,
+) -> Result<SessionOutcome, DaemonError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    H: SessionStreamHooks<S>,
+{
     if *shutdown.borrow() {
         service.shutdown_child().await;
         return Ok(SessionOutcome::Shutdown);
     }
 
-    let mut frame_reader = FrameReader::new();
+    let mut reader = EnvelopeReader::new();
     let (mut state_rx, mut last_published) = tokio::select! {
         biased;
         () = wait_shutdown(shutdown) => {
@@ -570,18 +639,19 @@ async fn run_daemon_session_inner(
         }
         res = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            perform_handshake(&mut frame_reader, &mut stream, service, peer_ctx),
+            perform_handshake(&mut reader, &mut stream, service, diagnostics, hooks),
         ) => {
             res.map_err(|_| DaemonError::Protocol("owod handshake timed out".to_owned()))??
         }
     };
-    *handshaken = true;
+    diagnostics.handshaken = true;
 
     let (evt_tx, mut evt_rx) = mpsc::channel::<OutgoingEvent>(OUTBOUND_QUEUE_CAP);
-    let (res_tx, mut res_rx) = mpsc::channel::<Value>(OUTBOUND_QUEUE_CAP);
+    let (res_tx, mut res_rx) = mpsc::channel::<Envelope>(OUTBOUND_QUEUE_CAP);
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
     let mut next_client_req_id: u64 = 9;
     let mut pending_config_get_id: Option<u64> = None;
+    let mut config_reload_dirty = false;
     service.attach_event_sink(evt_tx);
 
     let outcome = loop {
@@ -592,12 +662,19 @@ async fn run_daemon_session_inner(
                 break Ok(SessionOutcome::Shutdown);
             }
             Some(evt) = evt_rx.recv() => {
-                if let Err(err) = write_json_frame(&mut stream, &build_event_emit_notify(&evt)).await {
+                let env = match build_event_emit_envelope(&evt) {
+                    Ok(env) => env,
+                    Err(err) => {
+                        eprintln!("owo-osrsd: skipping invalid outbound event '{}': {err}", evt.topic);
+                        continue;
+                    }
+                };
+                if let Err(err) = write_envelope(&mut stream, &env).await {
                     break Err(err);
                 }
             }
-            Some(res_frame) = res_rx.recv() => {
-                if let Err(err) = write_json_frame(&mut stream, &res_frame).await {
+            Some(res_env) = res_rx.recv() => {
+                if let Err(err) = write_envelope(&mut stream, &res_env).await {
                     break Err(err);
                 }
             }
@@ -605,81 +682,100 @@ async fn run_daemon_session_inner(
                 if state_res.is_ok() {
                     let next_payload = service.current_session_payload();
                     if next_payload != last_published {
-                        if let Err(err) = write_json_frame(
-                            &mut stream,
-                            &build_state_publish_notify(&next_payload),
-                        )
-                        .await
-                        {
+                        let env = match build_state_publish_envelope(next_payload.clone()) {
+                            Ok(env) => env,
+                            Err(err) => break Err(err),
+                        };
+                        if let Err(err) = write_envelope(&mut stream, &env).await {
                             break Err(err);
                         }
                         last_published = next_payload;
                     }
                 }
             }
-            frame_res = frame_reader.next_frame(&mut stream) => {
-                let frame = match frame_res {
-                    Ok(Some(f)) => f,
+            env_res = reader.next_envelope(&mut stream) => {
+                let env = match env_res {
+                    Ok(Some(e)) => e,
                     Ok(None) => break Ok(SessionOutcome::Disconnected),
                     Err(err) => break Err(err),
                 };
-                let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
-                match frame_type {
-                    "ping" => {
-                        let ts_ms = frame.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
-                        if let Err(err) = write_json_frame(
-                            &mut stream,
-                            &json!({ "type": "pong", "ts_ms": ts_ms }),
-                        )
-                        .await
-                        {
+                match env {
+                    Envelope::Ping { ts_ms } => {
+                        if let Err(err) = write_envelope(&mut stream, &Envelope::Pong { ts_ms }).await {
                             break Err(err);
                         }
                     }
-                    "res" => {
-                        if let Some(id) = frame.get("id").and_then(Value::as_u64)
-                            && pending_config_get_id == Some(id)
-                        {
+                    Envelope::ResOk { id, result } => {
+                        if pending_config_get_id == Some(id) {
                             pending_config_get_id = None;
-                            if frame.get("ok").and_then(Value::as_bool) == Some(true) {
-                                apply_config_get_response(service, &frame);
-                            }
-                        }
-                    }
-                    "notify" => {
-                        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-                        let params = frame
-                            .get("params")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        match method {
-                            "stream.open" => {
-                                if let Err(err) = drain_unexpected_stream_open(&stream, params).await {
+                            apply_config_get_result(service, &result, diagnostics, "live");
+                            if config_reload_dirty {
+                                config_reload_dirty = false;
+                                if let Err(err) = send_config_get_request(
+                                    &mut stream,
+                                    &mut next_client_req_id,
+                                    &mut pending_config_get_id,
+                                )
+                                .await
+                                {
                                     break Err(err);
                                 }
                             }
-                            "event.emit" | "events.emit" => {
-                                if params.get("topic").and_then(Value::as_str) == Some("config.changed")
-                                    && config_changed_touches_osrs(&params)
-                                    && pending_config_get_id.is_none()
+                        }
+                    }
+                    Envelope::ResErr { id, error } => {
+                        if pending_config_get_id == Some(id) {
+                            pending_config_get_id = None;
+                            let ctl = CtlError::Remote(error);
+                            if is_security_error(&ctl) {
+                                break Err(DaemonError::SecurityHalted(ctl));
+                            }
+                            diagnostics.config_reload_errors =
+                                diagnostics.config_reload_errors.saturating_add(1);
+                            eprintln!(
+                                "owo-osrsd: live config.get failed ({ctl}); retaining previous config"
+                            );
+                            if config_reload_dirty {
+                                config_reload_dirty = false;
+                                if let Err(err) = send_config_get_request(
+                                    &mut stream,
+                                    &mut next_client_req_id,
+                                    &mut pending_config_get_id,
+                                )
+                                .await
                                 {
-                                    let req_id = next_client_req_id;
-                                    next_client_req_id = next_client_req_id.saturating_add(2);
-                                    pending_config_get_id = Some(req_id);
-                                    let req = json!({
-                                        "type": "req",
-                                        "id": req_id,
-                                        "method": "config.get",
-                                        "params": {},
-                                    });
-                                    if let Err(err) = write_json_frame(&mut stream, &req).await {
-                                        break Err(err);
+                                    break Err(err);
+                                }
+                            }
+                        }
+                    }
+                    Envelope::Notify { method, params, .. } => {
+                        match method.as_str() {
+                            "stream.open" => {
+                                if let Err(err) = hooks.on_stream_open(&stream, params).await {
+                                    break Err(err);
+                                }
+                            }
+                            "event.emit" | "events.emit" | "config.changed" => {
+                                if config_changed_touches_osrs(&method, &params) {
+                                    if pending_config_get_id.is_none() {
+                                        if let Err(err) = send_config_get_request(
+                                            &mut stream,
+                                            &mut next_client_req_id,
+                                            &mut pending_config_get_id,
+                                        )
+                                        .await
+                                        {
+                                            break Err(err);
+                                        }
+                                    } else {
+                                        config_reload_dirty = true;
                                     }
                                 }
                             }
                             "hub.draining" => {
-                                break Ok(SessionOutcome::Disconnected);
+                                let reconnect_after_ms = parse_hub_draining_delay_ms(&params);
+                                break Ok(SessionOutcome::Draining { reconnect_after_ms });
                             }
                             "lifecycle.quit" => {
                                 shutdown_session_and_drain(service, &mut stream, &mut evt_rx).await;
@@ -688,44 +784,27 @@ async fn run_daemon_session_inner(
                             _ => {}
                         }
                     }
-                    "req" => {
-                        let Some(id) = frame.get("id").and_then(Value::as_u64).filter(|&v| v >= 1) else {
-                            continue;
-                        };
-                        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-                        let params = frame
-                            .get("params")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-
+                    Envelope::Req { id, method, params } => {
                         if method == "service.call" {
-                            let action = params
-                                .get("action")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let arguments = params
-                                .get("arguments")
-                                .and_then(Value::as_object)
-                                .cloned()
-                                .unwrap_or_else(Map::new);
+                            let call = match parse_service_call_params(params) {
+                                Ok(call) => call,
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    let env = build_error_envelope(id, ErrorCode::InvalidParams, &msg);
+                                    if let Err(write_err) = write_envelope(&mut stream, &env).await {
+                                        break Err(write_err);
+                                    }
+                                    continue;
+                                }
+                            };
 
                             let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
-                                if let Err(err) = write_json_frame(
-                                    &mut stream,
-                                    &json!({
-                                        "type": "res",
-                                        "id": id,
-                                        "ok": false,
-                                        "error": {
-                                            "code": ErrorCode::TooManyInflight.as_str(),
-                                            "message": "too many concurrent in-flight service.call requests",
-                                        },
-                                    }),
-                                )
-                                .await
-                                {
+                                let env = build_error_envelope(
+                                    id,
+                                    ErrorCode::TooManyInflight,
+                                    "too many concurrent in-flight service.call requests",
+                                );
+                                if let Err(err) = write_envelope(&mut stream, &env).await {
                                     break Err(err);
                                 }
                                 continue;
@@ -735,49 +814,28 @@ async fn run_daemon_session_inner(
                             let tx = res_tx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let resp = match svc.handle_call(&action, &arguments).await {
-                                    Ok(result) => json!({
-                                        "type": "res",
-                                        "id": id,
-                                        "ok": true,
-                                        "result": result,
-                                    }),
+                                let _caller_pid = call.caller_pid;
+                                let resp = match svc
+                                    .handle_call(&call.params.action, &call.params.arguments)
+                                    .await
+                                {
+                                    Ok(result) => Envelope::ResOk { id, result },
                                     Err(err) => {
                                         let msg = err.to_string();
-                                        json!({
-                                            "type": "res",
-                                            "id": id,
-                                            "ok": false,
-                                            "error": {
-                                                "code": err.code().as_str(),
-                                                "message": truncate_error_message(&msg),
-                                            },
-                                        })
+                                        build_error_envelope(id, err.code(), &msg)
                                     }
                                 };
                                 let _ = tx.send(resp).await;
                             });
                         } else {
                             let msg = format!("unsupported inbound method '{method}'");
-                            if let Err(err) = write_json_frame(
-                                &mut stream,
-                                &json!({
-                                    "type": "res",
-                                    "id": id,
-                                    "ok": false,
-                                    "error": {
-                                        "code": ErrorCode::MethodNotFound.as_str(),
-                                        "message": truncate_error_message(&msg),
-                                    },
-                                }),
-                            )
-                            .await
-                            {
+                            let env = build_error_envelope(id, ErrorCode::MethodNotFound, &msg);
+                            if let Err(err) = write_envelope(&mut stream, &env).await {
                                 break Err(err);
                             }
                         }
                     }
-                    _ => {}
+                    Envelope::Pong { .. } | _ => {}
                 }
             }
         }
@@ -785,6 +843,19 @@ async fn run_daemon_session_inner(
 
     service.on_owod_disconnected();
     outcome
+}
+
+async fn run_daemon_session_unix(
+    stream: UnixStream,
+    service: &Arc<OsrsService>,
+    peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
+    shutdown: &mut watch::Receiver<bool>,
+    diagnostics: &mut SessionDiagnostics,
+) -> Result<SessionOutcome, DaemonError> {
+    let hooks = UnixSessionHooks {
+        peer_ctx: peer_ctx.map(|(peer, policy)| (peer.clone(), policy.clone())),
+    };
+    run_daemon_session_io(stream, service, shutdown, diagnostics, &hooks).await
 }
 
 async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
@@ -799,8 +870,8 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
 }
 
 /// Connects outbound-only to `socket_path` with verified `owo-ctl` transport + build peer auth
-/// and exponential-backoff reconnection until `shutdown` fires, `CONFLICT` exits cleanly,
-/// or a security violation halts without retry.
+/// and jittered `owo_ctl::ReconnectMachine` reconnection until `shutdown` fires, `CONFLICT`
+/// exits cleanly, or a security violation halts without retry.
 pub async fn connect_and_run_with_shutdown(
     socket_path: &Path,
     service: Arc<OsrsService>,
@@ -821,19 +892,24 @@ pub async fn connect_and_run_with_shutdown_and_policy(
 ) -> Result<(), DaemonError> {
     owo_ctl::transport::validate_socket_path(socket_path)?;
     service.set_socket_path(socket_path.to_path_buf());
-    let mut backoff = config.initial_backoff;
+    let mut machine = ReconnectMachine::new(config, reconnect_seed());
 
     let final_res = loop {
-        if *shutdown.borrow() {
+        if *shutdown.borrow() || machine.is_security_halted() {
             break Ok(());
         }
 
+        machine.on_connect_start();
         let (stream, peer) = tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => break Ok(()),
             res = connect_verified_async(socket_path, &policy) => match res {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    machine.on_transport_connected();
+                    pair
+                }
                 Err(err) if err.is_security_halted() => {
+                    machine.on_security_halt();
                     eprintln!(
                         "owo-osrsd: security halt connecting to {}: {err}",
                         socket_path.display()
@@ -841,32 +917,47 @@ pub async fn connect_and_run_with_shutdown_and_policy(
                     break Err(err);
                 }
                 Err(err) => {
+                    let delay = machine.on_failure();
                     eprintln!(
                         "owo-osrsd: connect to {} failed ({err}); retrying in {}ms",
                         socket_path.display(),
-                        backoff.as_millis()
+                        delay.as_millis()
                     );
-                    if sleep_or_shutdown(backoff, &mut shutdown).await {
+                    if sleep_or_shutdown(delay, &mut shutdown).await {
                         break Ok(());
                     }
-                    backoff = next_backoff(backoff, config.max_backoff);
                     continue;
                 }
             }
         };
 
-        let mut handshaken = false;
-        match run_daemon_session_inner(
+        let mut diagnostics = SessionDiagnostics::default();
+        match run_daemon_session_unix(
             stream,
             &service,
             Some((&peer, &policy)),
             &mut shutdown,
-            &mut handshaken,
+            &mut diagnostics,
         )
         .await
         {
             Ok(SessionOutcome::Shutdown) => break Ok(()),
+            Ok(SessionOutcome::Draining { reconnect_after_ms }) => {
+                if diagnostics.handshaken {
+                    machine.on_handshake_complete();
+                }
+                let wait = compute_drain_wait(&mut machine, reconnect_after_ms);
+                eprintln!(
+                    "owo-osrsd: hub draining on {}; reconnecting in {}ms",
+                    socket_path.display(),
+                    wait.as_millis()
+                );
+                if sleep_or_shutdown(wait, &mut shutdown).await {
+                    break Ok(());
+                }
+            }
             Err(err) if err.is_security_halted() => {
+                machine.on_security_halt();
                 eprintln!(
                     "owo-osrsd: security halt during owod session on {}: {err}",
                     socket_path.display()
@@ -881,19 +972,19 @@ pub async fn connect_and_run_with_shutdown_and_policy(
                 break Ok(());
             }
             outcome => {
-                if handshaken {
-                    backoff = config.initial_backoff;
+                if diagnostics.handshaken {
+                    machine.on_handshake_complete();
                 }
+                let delay = machine.on_failure();
                 if let Err(err) = outcome {
                     eprintln!(
                         "owo-osrsd: owod session ended ({err}); reconnecting in {}ms",
-                        backoff.as_millis()
+                        delay.as_millis()
                     );
                 }
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
+                if sleep_or_shutdown(delay, &mut shutdown).await {
                     break Ok(());
                 }
-                backoff = next_backoff(backoff, config.max_backoff);
             }
         }
     };
@@ -917,8 +1008,9 @@ fn spawn_shutdown_signal_watcher() -> io::Result<watch::Receiver<bool>> {
     Ok(shutdown_rx)
 }
 
-/// Connects outbound-only to `socket_path` over `AF_UNIX`, reconnects with exponential backoff,
-/// and exits cleanly on `SIGTERM` or `SIGINT` after stopping any managed RuneLite process group.
+/// Connects outbound-only to `socket_path` over `AF_UNIX`, reconnects with jittered exponential
+/// backoff via [`owo_ctl::ReconnectMachine`], and exits cleanly on `SIGTERM` or `SIGINT` after
+/// stopping any managed RuneLite process group.
 pub async fn connect_and_run(
     socket_path: &Path,
     service: Arc<OsrsService>,
@@ -932,76 +1024,107 @@ pub async fn connect_and_run(
 mod tests {
     use super::*;
     use crate::launcher::LauncherConfig;
-    use owo_ctl::peer::{CallerOrigin, PeerCodeSigningIdentity};
+    use owo_ctl::model::{HubDrainingReason, HubHandoffMode};
+    use owo_ctl::{WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS};
+    use serde_json::json;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use tokio::io::duplex;
 
-    #[test]
-    fn hello_and_register_params_conform_to_owod_v2_contract() {
-        let hello = build_hello_params(1234, "2.0.0", "osrs-1234-1");
-        assert_eq!(hello["protocol"], json!("owo-ctl"));
-        assert_eq!(hello["protocol_version"], json!("2.0.0"));
-        assert_eq!(hello["role"], json!("product"));
-        assert_eq!(hello["client"]["service_id"], json!("osrs"));
-        assert_eq!(hello["client"]["pid"], json!(1234));
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-        let reg = build_register_params(1234, "2.0.0");
-        assert_eq!(reg["service_id"], json!("osrs"));
-        assert_eq!(reg["abilities"]["surfaces"][0]["surface"], json!("osrs"));
-        assert_eq!(reg["abilities"]["surfaces"][0]["supports_capture"], json!(true));
+    async fn complete_mock_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+        reader: &mut EnvelopeReader,
+        hub: &mut S,
+        initial_config_rev: u64,
+    ) -> TestResult {
+        for (expected_id, expected_method) in [
+            (1u64, "hello"),
+            (3, "config.get"),
+            (5, "events.subscribe"),
+            (7, "service.register"),
+        ] {
+            let env = reader
+                .next_envelope(hub)
+                .await?
+                .ok_or("eof during mock handshake")?;
+            match env {
+                Envelope::Req { id, method, .. } => {
+                    assert_eq!(id, expected_id);
+                    assert_eq!(method, expected_method);
+                }
+                other => return Err(format!("expected Req {expected_method}, got {other:?}").into()),
+            }
+            let mut result = Map::new();
+            if expected_method == "config.get" {
+                result.insert("config_rev".to_owned(), Value::from(initial_config_rev));
+                result.insert("config".to_owned(), Value::Object(Map::new()));
+            }
+            write_envelope(
+                hub,
+                &Envelope::ResOk {
+                    id: expected_id,
+                    result,
+                },
+            )
+            .await?;
+        }
+        let state_pub = reader
+            .next_envelope(hub)
+            .await?
+            .ok_or("eof waiting for initial state.publish")?;
+        assert!(matches!(
+            state_pub,
+            Envelope::Notify { ref method, .. } if method == "state.publish"
+        ));
+        Ok(())
+    }
+
+    fn service_call_req(id: u64, action: &str, arguments: Map<String, Value>) -> Result<Envelope, DaemonError> {
+        let params = ServiceCallParams {
+            service_id: OSRS_SERVICE_ID.to_owned(),
+            action: action.to_owned(),
+            arguments,
+            timeout_ms: Some(5_000),
+            call_stack: vec!["cli".to_owned()],
+            deadline_unix_ms: None,
+            idempotency_key: None,
+            target_host: None,
+            approval_token: None,
+        };
+        Ok(Envelope::Req {
+            id,
+            method: "service.call".to_owned(),
+            params: to_params_map(&params)?,
+        })
     }
 
     #[test]
-    fn cold_launchd_post_hello_reverification_fails_closed() -> Result<(), DaemonError> {
-        let launchd_peer = VerifiedPeer {
-            euid: 0,
-            egid: 0,
-            pid: 1,
-            pidversion: 1,
-            audit_token: [0, 0, 0, 0, 0, 1, 0, 1],
-            code_signing: None,
-            origin: CallerOrigin::LocalCli,
-        };
-        let signed_user_peer = VerifiedPeer {
-            euid: 501,
-            egid: 20,
-            pid: 9999,
-            pidversion: 1,
-            audit_token: [0, 501, 20, 0, 0, 9999, 0, 1],
-            code_signing: Some(PeerCodeSigningIdentity {
-                signing_identifier: Some("dev.owo.owod".into()),
-                team_identifier: Some("TEAM123456".into()),
-                is_adhoc: false,
-                is_valid: true,
-            }),
-            origin: CallerOrigin::LocalCli,
-        };
-        let strict_policy = PeerAuthPolicy {
-            verify_code_signing: true,
-            required_team_id: Some("TEAM123456".into()),
-            ..PeerAuthPolicy::default()
-        };
+    fn hello_and_register_params_conform_to_owod_v2_contract() -> TestResult {
+        let hello = build_hello_params(1234, "2.0.0", "osrs-1234-1");
+        hello.validate()?;
+        let hello_val = serde_json::to_value(&hello)?;
+        assert_eq!(hello_val["protocol"], json!("owo-ctl"));
+        assert_eq!(hello_val["protocol_version"], json!("2.0.0"));
+        assert_eq!(hello_val["role"], json!("product"));
+        assert_eq!(hello_val["client"]["service_id"], json!("osrs"));
+        assert_eq!(hello_val["client"]["pid"], json!(1234));
 
-        assert!(matches!(
-            reverify_post_hello_peer(&launchd_peer, &strict_policy, |_| Ok(launchd_peer.clone())),
-            Err(DaemonError::SecurityHalted(_))
-        ));
-        assert!(matches!(
-            reverify_post_hello_peer(&launchd_peer, &strict_policy, |_| Err(CtlError::PeerAuth(
-                "team mismatch".into()
-            ))),
-            Err(DaemonError::SecurityHalted(_))
-        ));
-        let ok = reverify_post_hello_peer(&launchd_peer, &strict_policy, |_| {
-            Ok(signed_user_peer.clone())
-        })?;
-        assert_eq!(ok.pid, 9999);
+        let reg = build_register_params(1234, "2.0.0");
+        reg.validate()?;
+        let reg_val = serde_json::to_value(&reg)?;
+        assert_eq!(reg_val["service_id"], json!("osrs"));
+        assert_eq!(reg_val["abilities"]["surfaces"][0]["surface"], json!("osrs"));
+        assert_eq!(
+            reg_val["abilities"]["surfaces"][0]["supports_capture"],
+            json!(true)
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn security_halted_symlink_socket_halts_immediately_without_retry()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn security_halted_symlink_socket_halts_immediately_without_retry() -> TestResult {
         let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = PathBuf::from(format!("/tmp/owo-osrs-sec-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1016,8 +1139,9 @@ mod tests {
         let svc = Arc::new(OsrsService::new(LauncherConfig::default()));
         let (_tx, rx) = watch::channel(false);
         let cfg = ReconnectConfig {
-            initial_backoff: Duration::from_secs(30),
-            max_backoff: Duration::from_secs(60),
+            initial_ms: 30_000,
+            max_ms: 60_000,
+            jitter_pct: 25,
         };
         let res = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1036,6 +1160,601 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_config_changed_coalesces_without_dropping_reload() -> TestResult {
+        let (daemon_stream, mut hub_stream) = duplex(16_384);
+        let svc = Arc::new(OsrsService::new(LauncherConfig::default()));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let svc_clone = Arc::clone(&svc);
+        let session_task = tokio::spawn(async move {
+            let mut diag = SessionDiagnostics::default();
+            let outcome = run_daemon_session_io(
+                daemon_stream,
+                &svc_clone,
+                &mut shutdown_rx,
+                &mut diag,
+                &(),
+            )
+            .await;
+            (outcome, diag)
+        });
+
+        let mut hub_reader = EnvelopeReader::new();
+        complete_mock_handshake(&mut hub_reader, &mut hub_stream, 0).await?;
+
+        let mut changed_payload = Map::new();
+        changed_payload.insert("changed_keys".to_owned(), json!(["osrs.jre_path"]));
+        let cfg_changed = Envelope::Notify {
+            method: "events.emit".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: to_params_map(&EventEmitParams {
+                topic: "config.changed".to_owned(),
+                source_service: "owod".to_owned(),
+                payload: changed_payload,
+                hub_epoch: None,
+                seq: None,
+                origin_host: None,
+                hop_count: None,
+            })?,
+        };
+
+        // 1. Trigger config.changed #1 and observe config.get #1 in flight.
+        write_envelope(&mut hub_stream, &cfg_changed).await?;
+        let cg1_id = match hub_reader
+            .next_envelope(&mut hub_stream)
+            .await?
+            .ok_or("eof waiting for config.get #1")?
+        {
+            Envelope::Req { id, method, .. } => {
+                assert_eq!(method, "config.get");
+                id
+            }
+            other => return Err(format!("expected config.get #1, got {other:?}").into()),
+        };
+
+        // 2. While config.get #1 is in flight, send overlapping config.changed #2.
+        write_envelope(&mut hub_stream, &cfg_changed).await?;
+
+        // 3. Answer config.get #1 with v1 path.
+        let mut res1 = Map::new();
+        res1.insert("config_rev".to_owned(), Value::from(1u64));
+        res1.insert(
+            "config".to_owned(),
+            json!({ "osrs.jre_path": "/nonexistent/osrs-v1/java" }),
+        );
+        write_envelope(
+            &mut hub_stream,
+            &Envelope::ResOk {
+                id: cg1_id,
+                result: res1,
+            },
+        )
+        .await?;
+
+        // 4. Daemon MUST immediately issue follow-up config.get #2.
+        let cg2_id = match tokio::time::timeout(
+            Duration::from_millis(500),
+            hub_reader.next_envelope(&mut hub_stream),
+        )
+        .await
+        .map_err(|_| "timed out waiting for coalesced follow-up config.get #2")??
+        .ok_or("eof waiting for config.get #2")?
+        {
+            Envelope::Req { id, method, .. } => {
+                assert_eq!(method, "config.get");
+                assert_eq!(id, cg1_id + 2);
+                id
+            }
+            other => return Err(format!("expected config.get #2, got {other:?}").into()),
+        };
+
+        // 5. Answer config.get #2 with v2 path.
+        let mut res2 = Map::new();
+        res2.insert("config_rev".to_owned(), Value::from(2u64));
+        res2.insert(
+            "config".to_owned(),
+            json!({ "osrs.jre_path": "/nonexistent/osrs-v2/java" }),
+        );
+        write_envelope(
+            &mut hub_stream,
+            &Envelope::ResOk {
+                id: cg2_id,
+                result: res2,
+            },
+        )
+        .await?;
+
+        // 6. Prove OsrsService converged to /nonexistent/osrs-v2/java by invoking osrs.launch.
+        write_envelope(&mut hub_stream, &service_call_req(20, "osrs.launch", Map::new())?).await?;
+        let launch_reply = loop {
+            let env = hub_reader
+                .next_envelope(&mut hub_stream)
+                .await?
+                .ok_or("eof waiting for launch reply")?;
+            if let Envelope::ResErr { id: 20, error } = env {
+                break error;
+            }
+        };
+        assert!(
+            launch_reply.message.contains("/nonexistent/osrs-v2/java"),
+            "expected OsrsService to converge to v2 jre_path, got: {}",
+            launch_reply.message
+        );
+
+        let _ = shutdown_tx.send(true);
+        let (outcome, diag) = session_task.await?;
+        assert_eq!(outcome?, SessionOutcome::Shutdown);
+        assert!(diag.config_synced);
+        assert_eq!(diag.applied_config_rev, Some(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hub_draining_honors_reconnect_ms_and_canonical_params_without_backoff_escalation()
+    -> TestResult {
+        // Part A: In-process session handles `{"reconnect_ms": 125}` -> Draining { reconnect_after_ms: 125 }.
+        {
+            let (daemon_stream, mut hub_stream) = duplex(16_384);
+            let svc = Arc::new(OsrsService::new(LauncherConfig::default()));
+            let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+            let svc_clone = Arc::clone(&svc);
+            let session_task = tokio::spawn(async move {
+                let mut diag = SessionDiagnostics::default();
+                run_daemon_session_io(
+                    daemon_stream,
+                    &svc_clone,
+                    &mut shutdown_rx,
+                    &mut diag,
+                    &(),
+                )
+                .await
+            });
+
+            let mut hub_reader = EnvelopeReader::new();
+            complete_mock_handshake(&mut hub_reader, &mut hub_stream, 1).await?;
+
+            let mut drain_params = Map::new();
+            drain_params.insert("reconnect_ms".to_owned(), Value::from(125u64));
+            write_envelope(
+                &mut hub_stream,
+                &Envelope::Notify {
+                    method: "hub.draining".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: drain_params,
+                },
+            )
+            .await?;
+
+            let outcome = session_task.await??;
+            assert_eq!(
+                outcome,
+                SessionOutcome::Draining {
+                    reconnect_after_ms: 125
+                }
+            );
+        }
+
+        // Part B: Canonical `HubDrainingParams` (`reconnect_after_ms`) and default fallback.
+        let canonical = HubDrainingParams {
+            target_version: "2.0.1".to_owned(),
+            reason: HubDrainingReason::SelfUpdate,
+            deadline_ms: 5_000,
+            reconnect_after_ms: 250,
+            handoff_mode: HubHandoffMode::LaunchdFd,
+            hub_epoch: Some(2),
+            seq: Some(7),
+        };
+        assert_eq!(parse_hub_draining_delay_ms(&to_params_map(&canonical)?), 250);
+        assert_eq!(parse_hub_draining_delay_ms(&Map::new()), DEFAULT_DRAIN_RECONNECT_MS);
+
+        // Part C: ReconnectMachine drain wait adds wake jitter without escalating failure attempt counter.
+        let mut machine = ReconnectMachine::new(BackoffConfig::default(), 0x5150_6260);
+        machine.on_connect_start();
+        machine.on_handshake_complete();
+        let wait = compute_drain_wait(&mut machine, 125);
+        assert_eq!(machine.attempt(), 0, "hub.draining must not escalate backoff");
+        assert!(
+            wait >= Duration::from_millis(125 + WAKE_JITTER_MIN_MS)
+                && wait <= Duration::from_millis(125 + WAKE_JITTER_MAX_MS),
+            "expected drain wait in {}..={}ms, got {wait:?}",
+            125 + WAKE_JITTER_MIN_MS,
+            125 + WAKE_JITTER_MAX_MS
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_inflight_saturation_returns_immediate_too_many_inflight_without_stalling()
+    -> TestResult {
+        let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_home = PathBuf::from(format!("/tmp/owo-osrs-inflight-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_home);
+        fs::create_dir_all(&temp_home)?;
+
+        let (daemon_stream, mut hub_stream) = duplex(131_072);
+        let svc = Arc::new(
+            OsrsService::new(LauncherConfig {
+                owo_home: Some(temp_home.clone()),
+                ..LauncherConfig::default()
+            })
+            .with_capture_timeout(Duration::from_secs(10)),
+        );
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let svc_clone = Arc::clone(&svc);
+        let session_task = tokio::spawn(async move {
+            let mut diag = SessionDiagnostics::default();
+            run_daemon_session_io(
+                daemon_stream,
+                &svc_clone,
+                &mut shutdown_rx,
+                &mut diag,
+                &(),
+            )
+            .await
+        });
+
+        let mut hub_reader = EnvelopeReader::new();
+        complete_mock_handshake(&mut hub_reader, &mut hub_stream, 1).await?;
+
+        // Mark RuneLite bridge connected so `osrs.capture` awaits pending screenshot responses.
+        let mut bridge_args = Map::new();
+        bridge_args.insert("bridge_connected".to_owned(), Value::Bool(true));
+        write_envelope(&mut hub_stream, &service_call_req(2, "bridge_state", bridge_args)?).await?;
+        loop {
+            let env = hub_reader
+                .next_envelope(&mut hub_stream)
+                .await?
+                .ok_or("eof waiting for bridge_state reply")?;
+            if let Envelope::ResOk { id: 2, .. } = env {
+                break;
+            }
+        }
+
+        // Saturate all 32 MAX_INFLIGHT_REQUESTS slots with concurrent `osrs.capture` calls.
+        for i in 0..MAX_INFLIGHT_REQUESTS {
+            let req_id = 10 + (i as u64) * 2;
+            write_envelope(&mut hub_stream, &service_call_req(req_id, "osrs.capture", Map::new())?)
+                .await?;
+        }
+        // Drain all 32 `osrs.cmd.screenshot` notifications to prove every permit is held in-flight.
+        let mut screenshot_cmds = 0usize;
+        while screenshot_cmds < MAX_INFLIGHT_REQUESTS {
+            let env = tokio::time::timeout(
+                Duration::from_secs(2),
+                hub_reader.next_envelope(&mut hub_stream),
+            )
+            .await??
+            .ok_or("eof waiting for screenshot commands")?;
+            if let Envelope::Notify { method, params, .. } = env
+                && method == "events.emit"
+                && params.get("topic").and_then(Value::as_str) == Some("osrs.cmd.screenshot")
+            {
+                screenshot_cmds += 1;
+            }
+        }
+
+        // Request #33 MUST fail fast with typed `ErrorCode::TooManyInflight` without stalling.
+        let overflow_id = 1_000u64;
+        write_envelope(
+            &mut hub_stream,
+            &service_call_req(overflow_id, "osrs.status", Map::new())?,
+        )
+        .await?;
+        let overflow_err = loop {
+            let env = tokio::time::timeout(
+                Duration::from_millis(500),
+                hub_reader.next_envelope(&mut hub_stream),
+            )
+            .await
+            .map_err(|_| "request #33 stalled instead of returning immediate TooManyInflight")??
+            .ok_or("eof waiting for TooManyInflight response")?;
+            if let Envelope::ResErr { id, error } = env
+                && id == overflow_id
+            {
+                break error;
+            }
+        };
+        assert_eq!(overflow_err.code, ErrorCode::TooManyInflight);
+
+        let _ = shutdown_tx.send(true);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), session_task).await???;
+        assert_eq!(outcome, SessionOutcome::Shutdown);
+        let _ = fs::remove_dir_all(&temp_home);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_method_ping_pong_and_lifecycle_quit_drain_events() -> TestResult {
+        let (daemon_stream, mut hub_stream) = duplex(16_384);
+        let svc = Arc::new(OsrsService::new(LauncherConfig::default()));
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let svc_clone = Arc::clone(&svc);
+        let session_task = tokio::spawn(async move {
+            let mut diag = SessionDiagnostics::default();
+            run_daemon_session_io(
+                daemon_stream,
+                &svc_clone,
+                &mut shutdown_rx,
+                &mut diag,
+                &(),
+            )
+            .await
+        });
+
+        let mut hub_reader = EnvelopeReader::new();
+        complete_mock_handshake(&mut hub_reader, &mut hub_stream, 1).await?;
+
+        // 1. Unknown inbound `req` method -> typed `ErrorCode::MethodNotFound`.
+        write_envelope(
+            &mut hub_stream,
+            &Envelope::Req {
+                id: 100,
+                method: "bogus.unknown".to_owned(),
+                params: Map::new(),
+            },
+        )
+        .await?;
+        match hub_reader
+            .next_envelope(&mut hub_stream)
+            .await?
+            .ok_or("eof waiting for MethodNotFound")?
+        {
+            Envelope::ResErr { id: 100, error } => {
+                assert_eq!(error.code, ErrorCode::MethodNotFound);
+            }
+            other => return Err(format!("expected ResErr MethodNotFound, got {other:?}").into()),
+        }
+
+        // 2. `ping` -> matching `pong` with identical `ts_ms`.
+        write_envelope(&mut hub_stream, &Envelope::Ping { ts_ms: 424_242 }).await?;
+        assert_eq!(
+            hub_reader
+                .next_envelope(&mut hub_stream)
+                .await?
+                .ok_or("eof waiting for pong")?,
+            Envelope::Pong { ts_ms: 424_242 }
+        );
+
+        // 3. Mark bridge connected so `lifecycle.quit` emits `osrs.cmd.close` and drains it before EOF.
+        let mut bridge_args = Map::new();
+        bridge_args.insert("bridge_connected".to_owned(), Value::Bool(true));
+        write_envelope(&mut hub_stream, &service_call_req(102, "bridge_state", bridge_args)?).await?;
+        loop {
+            let env = hub_reader
+                .next_envelope(&mut hub_stream)
+                .await?
+                .ok_or("eof waiting for bridge_state reply")?;
+            if let Envelope::ResOk { id: 102, .. } = env {
+                break;
+            }
+        }
+
+        write_envelope(
+            &mut hub_stream,
+            &Envelope::Notify {
+                method: "lifecycle.quit".to_owned(),
+                seq: None,
+                ts_ms: None,
+                params: Map::new(),
+            },
+        )
+        .await?;
+
+        let mut saw_cmd_close = false;
+        while let Some(env) = hub_reader.next_envelope(&mut hub_stream).await? {
+            if let Envelope::Notify { method, params, .. } = env
+                && method == "events.emit"
+                && params.get("topic").and_then(Value::as_str) == Some("osrs.cmd.close")
+            {
+                saw_cmd_close = true;
+            }
+        }
+        assert!(
+            saw_cmd_close,
+            "lifecycle.quit must drain queued osrs.cmd.close event before closing stream"
+        );
+
+        let outcome = session_task.await??;
+        assert_eq!(outcome, SessionOutcome::Shutdown);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handshake_degraded_errors_and_service_call_metadata_are_preserved() -> TestResult {
+        // 1. Verify typed ServiceCallParams parsing retains idempotency_key, approval_token,
+        //    call_stack, and forwarded caller_pid without silent drops.
+        let mut raw_call = Map::new();
+        raw_call.insert("service_id".to_owned(), json!("osrs"));
+        raw_call.insert("action".to_owned(), json!("osrs.launch"));
+        raw_call.insert("arguments".to_owned(), json!({}));
+        raw_call.insert("idempotency_key".to_owned(), json!("idem-42"));
+        raw_call.insert("approval_token".to_owned(), json!("appr_0123456789abcdef"));
+        raw_call.insert("call_stack".to_owned(), json!(["mcp", "cli"]));
+        raw_call.insert("caller_pid".to_owned(), json!(4242));
+        let parsed = parse_service_call_params(raw_call)?;
+        assert_eq!(parsed.params.idempotency_key.as_deref(), Some("idem-42"));
+        assert_eq!(
+            parsed.params.approval_token.as_deref(),
+            Some("appr_0123456789abcdef")
+        );
+        assert_eq!(parsed.params.call_stack, vec!["mcp", "cli"]);
+        assert_eq!(parsed.caller_pid, Some(4242));
+
+        // Misrouted service_id fails closed with InvalidParams.
+        let mut wrong_svc = Map::new();
+        wrong_svc.insert("service_id".to_owned(), json!("other"));
+        wrong_svc.insert("action".to_owned(), json!("status"));
+        assert!(matches!(
+            parse_service_call_params(wrong_svc),
+            Err(CtlError::InvalidParams(_))
+        ));
+
+        // 1b. Malformed JSON frame during handshake config.get fails closed instead of degrading.
+        {
+            let (daemon_stream, mut hub_stream) = duplex(8_192);
+            let svc = Arc::new(OsrsService::new(LauncherConfig::default()));
+            let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let svc_clone = Arc::clone(&svc);
+            let session_task = tokio::spawn(async move {
+                let mut diag = SessionDiagnostics::default();
+                run_daemon_session_io(daemon_stream, &svc_clone, &mut shutdown_rx, &mut diag, &())
+                    .await
+            });
+            let mut hub_reader = EnvelopeReader::new();
+            let _hello = hub_reader
+                .next_envelope(&mut hub_stream)
+                .await?
+                .ok_or("eof waiting for hello")?;
+            write_envelope(
+                &mut hub_stream,
+                &Envelope::ResOk {
+                    id: 1,
+                    result: Map::new(),
+                },
+            )
+            .await?;
+            let _cfg_get = hub_reader
+                .next_envelope(&mut hub_stream)
+                .await?
+                .ok_or("eof waiting for config.get")?;
+            crate::ctl_transport::write_raw_frame(&mut hub_stream, b"not-json").await?;
+            let res = session_task.await?;
+            assert!(
+                matches!(res, Err(DaemonError::Json(_))),
+                "expected framing/JSON error during handshake config.get to fail closed, got {res:?}"
+            );
+        }
+
+        // 2. Verify non-fatal remote errors on initial config.get / events.subscribe surface
+        //    in SessionDiagnostics rather than silently claiming synced state.
+        let (daemon_stream, mut hub_stream) = duplex(16_384);
+        let svc = Arc::new(OsrsService::new(LauncherConfig::default()));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let svc_clone = Arc::clone(&svc);
+        let session_task = tokio::spawn(async move {
+            let mut diag = SessionDiagnostics::default();
+            let outcome = run_daemon_session_io(
+                daemon_stream,
+                &svc_clone,
+                &mut shutdown_rx,
+                &mut diag,
+                &(),
+            )
+            .await;
+            (outcome, diag)
+        });
+
+        let mut hub_reader = EnvelopeReader::new();
+        for (expected_id, expected_method) in [
+            (1u64, "hello"),
+            (3, "config.get"),
+            (5, "events.subscribe"),
+            (7, "service.register"),
+        ] {
+            let _ = hub_reader
+                .next_envelope(&mut hub_stream)
+                .await?
+                .ok_or("eof")?;
+            let reply = if expected_method == "config.get" || expected_method == "events.subscribe" {
+                build_error_envelope(expected_id, ErrorCode::Unavailable, "store warming up")
+            } else {
+                Envelope::ResOk {
+                    id: expected_id,
+                    result: Map::new(),
+                }
+            };
+            write_envelope(&mut hub_stream, &reply).await?;
+        }
+        let _initial_state = hub_reader.next_envelope(&mut hub_stream).await?;
+
+        // 3. Live config.get ResErr increments `config_reload_errors` and still flushes a
+        //    queued `config_reload_dirty` follow-up reload.
+        let mut changed_payload = Map::new();
+        changed_payload.insert("changed_keys".to_owned(), json!(["osrs.jre_path"]));
+        let cfg_changed = Envelope::Notify {
+            method: "events.emit".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: to_params_map(&EventEmitParams {
+                topic: "config.changed".to_owned(),
+                source_service: "owod".to_owned(),
+                payload: changed_payload,
+                hub_epoch: None,
+                seq: None,
+                origin_host: None,
+                hop_count: None,
+            })?,
+        };
+        write_envelope(&mut hub_stream, &cfg_changed).await?;
+        let cg1_id = match hub_reader
+            .next_envelope(&mut hub_stream)
+            .await?
+            .ok_or("eof waiting for live config.get #1")?
+        {
+            Envelope::Req { id, method, .. } => {
+                assert_eq!(method, "config.get");
+                id
+            }
+            other => return Err(format!("expected config.get, got {other:?}").into()),
+        };
+        write_envelope(&mut hub_stream, &cfg_changed).await?;
+        write_envelope(
+            &mut hub_stream,
+            &build_error_envelope(cg1_id, ErrorCode::Unavailable, "transient store busy"),
+        )
+        .await?;
+        let cg2_id = match tokio::time::timeout(
+            Duration::from_millis(500),
+            hub_reader.next_envelope(&mut hub_stream),
+        )
+        .await??
+        .ok_or("eof waiting for live config.get #2 after ResErr")?
+        {
+            Envelope::Req { id, method, .. } => {
+                assert_eq!(method, "config.get");
+                id
+            }
+            other => return Err(format!("expected follow-up config.get, got {other:?}").into()),
+        };
+        let mut ok_res = Map::new();
+        ok_res.insert("config_rev".to_owned(), Value::from(9u64));
+        ok_res.insert("config".to_owned(), Value::Object(Map::new()));
+        write_envelope(
+            &mut hub_stream,
+            &Envelope::ResOk {
+                id: cg2_id,
+                result: ok_res,
+            },
+        )
+        .await?;
+        // Synchronize with the session loop via ping/pong before signaling shutdown.
+        write_envelope(&mut hub_stream, &Envelope::Ping { ts_ms: 77 }).await?;
+        assert_eq!(
+            hub_reader
+                .next_envelope(&mut hub_stream)
+                .await?
+                .ok_or("eof waiting for sync pong")?,
+            Envelope::Pong { ts_ms: 77 }
+        );
+
+        let _ = shutdown_tx.send(true);
+        let (outcome, diag) = session_task.await?;
+        assert_eq!(outcome?, SessionOutcome::Shutdown);
+        assert!(diag.handshaken);
+        assert!(diag.config_synced);
+        assert!(!diag.config_subscribed);
+        assert_eq!(diag.applied_config_rev, Some(9));
+        assert_eq!(diag.config_reload_errors, 1);
         Ok(())
     }
 }

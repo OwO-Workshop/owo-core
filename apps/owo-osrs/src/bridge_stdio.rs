@@ -5,139 +5,61 @@
 //! `u32 BE` length-prefixed JSON frames 1:1 over anonymous `stdin`/`stdout` pipes
 //! (`MAX_FRAME_BYTES` and `MAX_JSON_DEPTH` enforced, zero side sockets, zero TCP).
 
-use std::io;
+use std::future::Future;
 use std::path::Path;
 
-use owo_ctl::error::CtlError;
 use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use crate::daemon::{
-    MAX_FRAME_BYTES, MAX_JSON_DEPTH, connect_verified_async, default_peer_auth_policy_async,
-    reverify_post_hello_peer_async,
+use crate::ctl_transport::{
+    RawFrameReader, connect_verified_async, default_peer_auth_policy_async,
+    reverify_post_hello_peer_async, write_raw_frame,
 };
 use crate::error::DaemonError;
 
-/// Cancel-safe exact-boundary `u32 BE` raw JSON frame reader preserving payload bytes 1:1.
-pub struct RawFrameReader {
-    header: [u8; 4],
-    header_pos: usize,
-    body: Vec<u8>,
-    body_pos: usize,
-}
-
-impl Default for RawFrameReader {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RawFrameReader {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            header: [0u8; 4],
-            header_pos: 0,
-            body: Vec::new(),
-            body_pos: 0,
-        }
-    }
-
-    /// Reads the next validated `u32 BE` JSON frame payload, returning `Ok(None)` on clean EOF.
-    pub async fn next_frame<R: AsyncRead + Unpin>(
+/// Hook invoked once before forwarding the first server reply frame (the `hello` response)
+/// from `owod` to `stdout`, enabling fail-closed cold-`launchd` peer re-verification and
+/// deterministic in-process tests.
+pub trait PostHelloVerifier<S> {
+    fn verify_post_hello(
         &mut self,
-        reader: &mut R,
-    ) -> Result<Option<Vec<u8>>, DaemonError> {
-        loop {
-            if self.header_pos < 4 {
-                let n = reader.read(&mut self.header[self.header_pos..]).await?;
-                if n == 0 {
-                    if self.header_pos == 0 {
-                        return Ok(None);
-                    }
-                    return Err(DaemonError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated u32 BE frame header at EOF",
-                    )));
-                }
-                self.header_pos += n;
-                if self.header_pos < 4 {
-                    continue;
-                }
-                let word = u32::from_be_bytes(self.header);
-                let len = match owo_ctl::codec::validate_frame_len(word, MAX_FRAME_BYTES) {
-                    Ok(len) => len,
-                    Err(err) => {
-                        self.header_pos = 0;
-                        return Err(err.into());
-                    }
-                };
-                self.body.resize(len, 0);
-                self.body_pos = 0;
-            }
+        stream: &S,
+    ) -> impl Future<Output = Result<(), DaemonError>> + Send;
+}
 
-            let n = reader.read(&mut self.body[self.body_pos..]).await?;
-            if n == 0 {
-                return Err(DaemonError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated JSON frame body at EOF",
-                )));
-            }
-            self.body_pos += n;
-            if self.body_pos == self.body.len() {
-                let payload = std::mem::take(&mut self.body);
-                self.header_pos = 0;
-                self.body_pos = 0;
-                validate_raw_json_payload(&payload)?;
-                return Ok(Some(payload));
-            }
-        }
+impl<S: Sync> PostHelloVerifier<S> for () {
+    async fn verify_post_hello(&mut self, _stream: &S) -> Result<(), DaemonError> {
+        Ok(())
     }
 }
 
-fn validate_raw_json_payload(payload: &[u8]) -> Result<(), DaemonError> {
-    if payload.is_empty() {
-        return Err(CtlError::InvalidFrame("zero-length payload is forbidden".into()).into());
-    }
-    if matches!(payload.last(), Some(b'\n' | b'\r')) {
-        return Err(
-            CtlError::InvalidFrame("trailing CR/LF is forbidden on wire frames".into()).into(),
-        );
-    }
-    let _ = std::str::from_utf8(payload)
-        .map_err(|err| CtlError::InvalidUtf8(format!("invalid UTF-8 payload: {err}")))?;
-    owo_ctl::codec::check_json_depth(payload, MAX_JSON_DEPTH)?;
-    Ok(())
+struct ConnectedPeerVerifier<'a> {
+    initial_peer: &'a VerifiedPeer,
+    policy: &'a PeerAuthPolicy,
 }
 
-/// Writes a validated `u32 BE` length-prefixed raw JSON frame and flushes immediately.
-pub async fn write_raw_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    payload: &[u8],
-) -> Result<(), DaemonError> {
-    let len = u32::try_from(payload.len()).map_err(|_| CtlError::FrameTooLarge {
-        len: payload.len(),
-        max: MAX_FRAME_BYTES,
-    })?;
-    let _ = owo_ctl::codec::validate_frame_len(len, MAX_FRAME_BYTES)?;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(payload).await?;
-    writer.flush().await?;
-    Ok(())
+impl PostHelloVerifier<UnixStream> for ConnectedPeerVerifier<'_> {
+    async fn verify_post_hello(&mut self, stream: &UnixStream) -> Result<(), DaemonError> {
+        reverify_post_hello_peer_async(stream, self.initial_peer, self.policy).await?;
+        Ok(())
+    }
 }
 
-/// Relays validated `u32 BE` length-prefixed JSON frames 1:1 between `stdin`/`stdout` and a
-/// connected `owod` Unix stream until either side closes cleanly or an error occurs.
-pub async fn relay_stdio_streams<R, W>(
+/// Relays validated `u32 BE` frames between generic stdio and socket streams.
+///
+/// The first server reply is held until [`PostHelloVerifier::verify_post_hello`] succeeds.
+pub async fn relay_stdio_io<R, W, S, V>(
     mut stdin: R,
     mut stdout: W,
-    mut sock: UnixStream,
-    peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
+    mut sock: S,
+    mut verifier: V,
 ) -> Result<(), DaemonError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+    V: PostHelloVerifier<S>,
 {
     let mut stdin_reader = RawFrameReader::new();
     let mut sock_reader = RawFrameReader::new();
@@ -158,17 +80,43 @@ where
                     let _ = stdout.flush().await;
                     return Ok(());
                 };
-                // On the first response frame from owod (the `hello` reply), complete cold-launchd
-                // peer re-verification before forwarding anything back to the Java bridge.
+                // Hold the first owod reply until post-hello peer re-verification succeeds.
                 if !reverified_post_hello {
-                    if let Some((initial_peer, policy)) = peer_ctx {
-                        let _ = reverify_post_hello_peer_async(&sock, initial_peer, policy).await?;
-                    }
+                    verifier.verify_post_hello(&sock).await?;
                     reverified_post_hello = true;
                 }
                 write_raw_frame(&mut stdout, &payload).await?;
             }
         }
+    }
+}
+
+/// Relays validated `u32 BE` length-prefixed JSON frames 1:1 between `stdin`/`stdout` and a
+/// connected `owod` Unix stream until either side closes cleanly or an error occurs.
+pub async fn relay_stdio_streams<R, W>(
+    stdin: R,
+    stdout: W,
+    sock: UnixStream,
+    peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
+) -> Result<(), DaemonError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    match peer_ctx {
+        Some((initial_peer, policy)) => {
+            relay_stdio_io(
+                stdin,
+                stdout,
+                sock,
+                ConnectedPeerVerifier {
+                    initial_peer,
+                    policy,
+                },
+            )
+            .await
+        }
+        None => relay_stdio_io(stdin, stdout, sock, ()).await,
     }
 }
 
@@ -198,7 +146,20 @@ pub async fn run_bridge_stdio_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::duplex;
+    use crate::ctl_transport::{MAX_JSON_DEPTH, RawFrameReader, write_raw_frame};
+    use owo_ctl::error::CtlError;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    struct FailingPeerAuthVerifier;
+
+    impl<S: Sync> PostHelloVerifier<S> for FailingPeerAuthVerifier {
+        async fn verify_post_hello(&mut self, _stream: &S) -> Result<(), DaemonError> {
+            Err(CtlError::PeerAuth(
+                "cold launchd peer failed post-hello Team ID re-verification".into(),
+            )
+            .into())
+        }
+    }
 
     #[tokio::test]
     async fn relay_forwards_u32_be_json_frames_bidirectionally_and_exits_on_eof()
@@ -240,23 +201,113 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_frame_reader_rejects_oversized_and_trailing_newline_frames()
+    async fn relay_post_hello_peer_auth_failure_halts_before_forwarding_to_stdout()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Oversized length header (> MAX_FRAME_BYTES)
-        let (mut tx, mut rx) = duplex(64);
-        let bad_len = u32::try_from(MAX_FRAME_BYTES + 1)?;
-        tx.write_all(&bad_len.to_be_bytes()).await?;
-        let mut reader = RawFrameReader::new();
-        assert!(reader.next_frame(&mut rx).await.is_err());
+        let (mut fake_stdin_tx, fake_stdin_rx) = duplex(8192);
+        let (fake_stdout_tx, mut fake_stdout_rx) = duplex(8192);
+        let (sock_bridge, mut sock_server) = duplex(8192);
 
-        // Trailing newline rejected
-        let (mut tx2, mut rx2) = duplex(64);
-        let payload = b"{}\n";
-        tx2.write_all(&u32::try_from(payload.len())?.to_be_bytes())
-            .await?;
-        tx2.write_all(payload).await?;
-        let mut reader2 = RawFrameReader::new();
-        assert!(reader2.next_frame(&mut rx2).await.is_err());
+        let relay = tokio::spawn(async move {
+            relay_stdio_io(
+                fake_stdin_rx,
+                fake_stdout_tx,
+                sock_bridge,
+                FailingPeerAuthVerifier,
+            )
+            .await
+        });
+
+        // Bridge sends hello request to owod.
+        let req_bytes = br#"{"type":"req","id":1,"method":"hello","params":{}}"#;
+        write_raw_frame(&mut fake_stdin_tx, req_bytes).await?;
+
+        let mut server_reader = RawFrameReader::new();
+        let received = server_reader
+            .next_frame(&mut sock_server)
+            .await?
+            .ok_or("expected hello frame on mock server")?;
+        assert_eq!(received, req_bytes);
+
+        // Mock server sends hello reply; post-hello hook fails closed with PeerAuth.
+        let resp_bytes = br#"{"type":"res","id":1,"ok":true,"result":{"protocol":"owo-ctl"}}"#;
+        write_raw_frame(&mut sock_server, resp_bytes).await?;
+
+        let err = relay.await?;
+        assert!(
+            matches!(err, Err(DaemonError::SecurityHalted(CtlError::PeerAuth(_)))),
+            "expected SecurityHalted(PeerAuth), got {err:?}"
+        );
+
+        // Crucial invariant: zero bytes were forwarded to stdout before the security halt.
+        let mut leaked = Vec::new();
+        let n = fake_stdout_rx.read_to_end(&mut leaked).await?;
+        assert_eq!(
+            n, 0,
+            "hello reply must not leak to stdout before post-hello re-verification"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_rejects_excessive_json_depth_and_invalid_utf8_without_forwarding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Case 1: JSON depth > MAX_JSON_DEPTH (64) must fail closed without forwarding bytes.
+        {
+            let (mut fake_stdin_tx, fake_stdin_rx) = duplex(8192);
+            let (fake_stdout_tx, _fake_stdout_rx) = duplex(8192);
+            let (sock_bridge, mut sock_server) = duplex(8192);
+
+            let relay = tokio::spawn(async move {
+                relay_stdio_io(fake_stdin_rx, fake_stdout_tx, sock_bridge, ()).await
+            });
+
+            let mut deep = Vec::with_capacity((MAX_JSON_DEPTH + 1) * 2);
+            deep.resize(MAX_JSON_DEPTH + 1, b'[');
+            deep.resize((MAX_JSON_DEPTH + 1) * 2, b']');
+            fake_stdin_tx
+                .write_all(&u32::try_from(deep.len())?.to_be_bytes())
+                .await?;
+            fake_stdin_tx.write_all(&deep).await?;
+            fake_stdin_tx.flush().await?;
+
+            let res = relay.await?;
+            assert!(
+                matches!(res, Err(DaemonError::Ctl(CtlError::JsonDepthExceeded { .. }))),
+                "expected JsonDepthExceeded, got {res:?}"
+            );
+
+            let mut forwarded = Vec::new();
+            let n = sock_server.read_to_end(&mut forwarded).await?;
+            assert_eq!(n, 0, "deep JSON frame must not be forwarded to owod");
+        }
+
+        // Case 2: Invalid UTF-8 payload must fail closed without forwarding bytes.
+        {
+            let (mut fake_stdin_tx, fake_stdin_rx) = duplex(8192);
+            let (fake_stdout_tx, _fake_stdout_rx) = duplex(8192);
+            let (sock_bridge, mut sock_server) = duplex(8192);
+
+            let relay = tokio::spawn(async move {
+                relay_stdio_io(fake_stdin_rx, fake_stdout_tx, sock_bridge, ()).await
+            });
+
+            let bad_utf8: &[u8] = &[0x7B, 0xFF, 0xFE, 0x7D];
+            fake_stdin_tx
+                .write_all(&u32::try_from(bad_utf8.len())?.to_be_bytes())
+                .await?;
+            fake_stdin_tx.write_all(bad_utf8).await?;
+            fake_stdin_tx.flush().await?;
+
+            let res = relay.await?;
+            assert!(
+                matches!(res, Err(DaemonError::Ctl(CtlError::InvalidUtf8(_)))),
+                "expected InvalidUtf8, got {res:?}"
+            );
+
+            let mut forwarded = Vec::new();
+            let n = sock_server.read_to_end(&mut forwarded).await?;
+            assert_eq!(n, 0, "invalid UTF-8 frame must not be forwarded to owod");
+        }
         Ok(())
     }
 }
