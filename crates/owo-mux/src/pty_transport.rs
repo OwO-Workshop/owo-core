@@ -34,7 +34,7 @@ impl Default for PtyTransport {
 
 impl PtyTransport {
     /// Creates a detached transport initialized to [`SessionLinkState::Connected`]
-    /// (preserving boot/demo pane defaults until a live stream attaches or disconnects).
+    /// (preserving boot/demo session defaults until a live stream attaches or disconnects).
     #[must_use]
     pub fn new() -> Self {
         Self {

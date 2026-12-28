@@ -243,6 +243,7 @@ struct RowCacheKey {
 }
 
 impl RowCacheKey {
+    // Why: row-cache identity compares cols, rows, rect, metrics, theme, scroll, alt-screen, selection, and hover together.
     #[allow(clippy::too_many_arguments)]
     fn matches(
         &self,
@@ -784,7 +785,7 @@ impl OwOMetalSurface {
         self.state.ime_preedit = None;
     }
 
-    /// Sets a selection explicitly (preserving backwards compatibility with `TerminalSession::set_selection`).
+    /// Sets a selection explicitly in [`SelectionMode::Normal`].
     pub fn set_selection(&mut self, selection: TerminalSelection) {
         self.set_selection_with_mode(selection, SelectionMode::Normal);
     }
@@ -2976,6 +2977,7 @@ fn append_vt_surface_grid(
     );
 }
 
+// Why: cached VT grid paint needs the VT, row cache, overlay, rect, focus, theme, scene, and hit rects together.
 #[allow(clippy::too_many_arguments)]
 fn append_vt_surface_grid_cached(
     vt: &mut GhosttyVt,
