@@ -476,7 +476,8 @@ pub fn discover_model_in_dir(
     for entry_res in
         fs::read_dir(models_dir).map_err(|err| format!("read models directory failed: {err}"))?
     {
-        let entry = entry_res.map_err(|err| format!("iterate models directory failed: {err}"))?;
+        let entry =
+            entry_res.map_err(|err| format!("iterate models directory failed: {err}"))?;
         let name = match entry.file_name().into_string() {
             Ok(s) => s,
             Err(_) => continue,
@@ -615,10 +616,7 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, St
         .read_to_end(&mut buf)
         .map_err(|err| format!("read '{}' failed: {err}", path.display()))?;
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(format!(
-            "'{}' grew past {max_bytes} byte cap",
-            path.display()
-        ));
+        return Err(format!("'{}' grew past {max_bytes} byte cap", path.display()));
     }
     Ok(buf)
 }
@@ -696,7 +694,7 @@ pub fn detect_low_battery(threshold_pct: u8) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_power_and_pressure {
-    use std::ffi::{c_char, c_void, CStr};
+    use std::ffi::{CStr, c_char, c_void};
     use std::ptr::{self, NonNull};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, SyncSender};
@@ -705,7 +703,9 @@ pub(crate) mod macos_power_and_pressure {
 
     use owo_ctl::FdPollerWaker;
 
-    use super::{evaluate_power_source_low_battery, WorkerCommand, MEMORY_PRESSURE_UNLOAD_REASON};
+    use super::{
+        MEMORY_PRESSURE_UNLOAD_REASON, WorkerCommand, evaluate_power_source_low_battery,
+    };
 
     const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const CF_NUMBER_SINT64_TYPE: isize = 4;
@@ -748,7 +748,11 @@ pub(crate) mod macos_power_and_pressure {
             buffer_size: isize,
             encoding: u32,
         ) -> u8;
-        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFNumberGetValue(
+            number: *const c_void,
+            the_type: isize,
+            value_ptr: *mut c_void,
+        ) -> u8;
         fn CFArrayGetCount(the_array: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
         fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
@@ -770,7 +774,10 @@ pub(crate) mod macos_power_and_pressure {
     unsafe extern "C" {
         fn IOPSCopyPowerSourcesInfo() -> *const c_void;
         fn IOPSCopyPowerSourcesList(blob: *const c_void) -> *const c_void;
-        fn IOPSGetPowerSourceDescription(blob: *const c_void, ps: *const c_void) -> *const c_void;
+        fn IOPSGetPowerSourceDescription(
+            blob: *const c_void,
+            ps: *const c_void,
+        ) -> *const c_void;
         fn IOPSNotificationCreateRunLoopSource(
             callback: unsafe extern "C" fn(*mut c_void),
             context: *mut c_void,
@@ -1004,8 +1011,7 @@ pub(crate) mod macos_power_and_pressure {
                         perform: Some(stop_runloop_perform),
                     };
                     // SAFETY: Creates a sticky version-0 `CFRunLoopSource` whose perform stops the loop.
-                    let stop_raw =
-                        unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &raw mut stop_ctx) };
+                    let stop_raw = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &raw mut stop_ctx) };
                     let Some(stop_nn) = NonNull::new(stop_raw) else {
                         let _ = ready_tx.send(None);
                         unsafe {
@@ -1028,8 +1034,16 @@ pub(crate) mod macos_power_and_pressure {
                     unsafe {
                         let _ = CFRetain(rl_nn.as_ptr().cast_const());
                         let _ = CFRetain(stop_nn.as_ptr().cast_const());
-                        CFRunLoopAddSource(rl_nn.as_ptr(), src_nn.as_ptr(), kCFRunLoopDefaultMode);
-                        CFRunLoopAddSource(rl_nn.as_ptr(), stop_nn.as_ptr(), kCFRunLoopDefaultMode);
+                        CFRunLoopAddSource(
+                            rl_nn.as_ptr(),
+                            src_nn.as_ptr(),
+                            kCFRunLoopDefaultMode,
+                        );
+                        CFRunLoopAddSource(
+                            rl_nn.as_ptr(),
+                            stop_nn.as_ptr(),
+                            kCFRunLoopDefaultMode,
+                        );
                     }
                     let _ = ready_tx.send(Some(SendPowerHandles {
                         run_loop: rl_nn,
@@ -1266,8 +1280,7 @@ fn env_key_looks_sensitive(key: &str) -> bool {
 }
 
 fn token_looks_opaque_secret(tok: &str) -> bool {
-    let trimmed =
-        tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
+    let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
     if trimmed.is_empty() || trimmed == owo_ctl::REDACTED {
         return false;
     }
@@ -1397,12 +1410,7 @@ pub fn build_ambient_prompt(req: &AmbientLlmRequest) -> String {
         .as_deref()
         .map(|vp| sanitize_untrusted_text(vp, 280))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "You are {}, a playful OwO coding companion.",
-                req.buddy_label
-            )
-        });
+        .unwrap_or_else(|| format!("You are {}, a playful OwO coding companion.", req.buddy_label));
     let safe_service = sanitize_untrusted_text(&req.service, 32);
     let safe_kind = sanitize_untrusted_text(&req.event_kind, 48);
     let safe_msg = sanitize_ambient_summary(&req.message, MAX_AMBIENT_SUMMARY_CHARS);
@@ -1430,15 +1438,11 @@ pub fn build_ask_prompt(req: &AskLlmRequest) -> String {
         .as_deref()
         .map(|vp| sanitize_untrusted_text(vp, 280))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "You are {}, a playful OwO coding companion.",
-                req.buddy_label
-            )
-        });
-    let biomes =
-        crate::brain::resolve_available_biomes(req.available_biomes.iter().map(String::as_str))
-            .join(", ");
+        .unwrap_or_else(|| format!("You are {}, a playful OwO coding companion.", req.buddy_label));
+    let biomes = crate::brain::resolve_available_biomes(
+        req.available_biomes.iter().map(String::as_str),
+    )
+    .join(", ");
     let buddies = req.available_buddies.join(", ");
     let safe_prompt = sanitize_untrusted_text(&req.prompt, 500);
     let safe_ctx = req
@@ -1718,7 +1722,10 @@ impl LlmWorker {
     /// Returns a lock-fast snapshot of current model load state, device, fallback reason, and latency.
     #[must_use]
     pub fn status(&self) -> LlmStatusSnapshot {
-        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     #[must_use]
@@ -2241,8 +2248,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn inference_device_prefers_available_metal() {
-        let available =
-            !candle_metal_kernels::metal::Device::all().is_empty() && Device::new_metal(0).is_ok();
+        let available = !candle_metal_kernels::metal::Device::all().is_empty()
+            && Device::new_metal(0).is_ok();
         let (device, kind) = select_inference_device();
         assert_eq!(device.is_metal(), available);
         let expected = if available {
@@ -2254,8 +2261,8 @@ mod tests {
     }
 
     #[test]
-    fn decode_token_tensor_is_2d_and_logits_extraction_handles_2d_and_3d(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn decode_token_tensor_is_2d_and_logits_extraction_handles_2d_and_3d()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tok = make_decode_token_tensor(42, &Device::Cpu)?;
         assert_eq!(tok.dims(), &[1, 1]);
 
@@ -2364,7 +2371,9 @@ mod tests {
             ask_req.workspace_context.as_ref(),
             "fallback",
         )?;
-        println!("PARSED: reply={reply:?} pose={pose:?} quip={quip:?} action={action:?}");
+        println!(
+            "PARSED: reply={reply:?} pose={pose:?} quip={quip:?} action={action:?}"
+        );
         assert!(!reply.is_empty());
         assert!(quip.chars().count() <= MAX_QUIP_CHARS);
         assert_eq!(
@@ -2411,8 +2420,8 @@ mod tests {
     }
 
     #[test]
-    fn idle_timeout_unloads_weights_and_ask_reloads_transparently(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn idle_timeout_unloads_weights_and_ask_reloads_transparently()
+    -> Result<(), Box<dyn std::error::Error>> {
         struct StubIdleBackend {
             loaded: bool,
         }
@@ -2453,8 +2462,10 @@ mod tests {
             }
         }
 
-        let tmp_dir =
-            std::env::temp_dir().join(format!("owo-buddyd-idle-llm-test-{}", std::process::id()));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "owo-buddyd-idle-llm-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir)?;
         std::fs::write(tmp_dir.join("tiny.gguf"), b"GGUF")?;
@@ -2512,8 +2523,8 @@ mod tests {
     }
 
     #[test]
-    fn lazy_load_defers_gguf_until_demand_and_memory_pressure_evicts_weights(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn lazy_load_defers_gguf_until_demand_and_memory_pressure_evicts_weights()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingBackend {
@@ -2603,11 +2614,7 @@ mod tests {
         //    and must preserve LAZY_UNLOADED_REASON.
         worker.set_enabled(true);
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(
-            loads.load(Ordering::SeqCst),
-            0,
-            "lazy worker must not eagerly load GGUF"
-        );
+        assert_eq!(loads.load(Ordering::SeqCst), 0, "lazy worker must not eagerly load GGUF");
         assert!(!worker.model_loaded());
         assert_eq!(
             worker.status().fallback_reason.as_deref(),
@@ -2673,10 +2680,7 @@ mod tests {
             wait_started.elapsed() < Duration::from_secs(1),
             "LlmWorker must wake attached EventReactor promptly on lazy reload completion"
         );
-        assert!(
-            worker.model_loaded(),
-            "ambient trigger must lazily reload GGUF"
-        );
+        assert!(worker.model_loaded(), "ambient trigger must lazily reload GGUF");
         assert_eq!(loads.load(Ordering::SeqCst), 2);
         assert!(worker.poll_ambient(1_100).is_none());
         assert!(!worker.has_pending_ambient());
@@ -2769,9 +2773,7 @@ mod tests {
         assert!(evaluate_power_source_low_battery(true, false, 15, 100, 20));
         assert!(!evaluate_power_source_low_battery(true, false, 20, 100, 20));
         assert!(!evaluate_power_source_low_battery(true, true, 10, 100, 20));
-        assert!(!evaluate_power_source_low_battery(
-            false, false, 10, 100, 20
-        ));
+        assert!(!evaluate_power_source_low_battery(false, false, 10, 100, 20));
         assert!(!evaluate_power_source_low_battery(true, false, 10, 0, 20));
         let src = include_str!("llm_worker.rs");
         assert!(
