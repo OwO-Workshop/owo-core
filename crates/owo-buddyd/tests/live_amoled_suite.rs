@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,20 +20,24 @@ use owo_buddyd::hw_push::{
     decode_png_rgba8, extract_pose_frame_rgb565, resolve_oled_biome_palette,
 };
 use owo_buddyd::{
-    compute_hw_asset_blake3, rgb8_to_rgb565, run_owod_service_loop, BuddyDb, BuddyService,
-    BuddyServiceConfig, BUDDY_DB_FILENAME, CRABBY_JUMP_ID, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE,
+    compute_hw_asset_blake3, rgb8_to_rgb565, run_owod_service_loop, BuddyDb, BuddyEffects,
+    BuddyService, BuddyServiceConfig, BuddyStudioViewModel, CareAction, HwDisplayStateDelta,
+    HwIntent, HwReply, OwodStudioClient, BUDDY_DB_FILENAME, CRABBY_JUMP_ID, HW_TIER_AMBIENT,
+    HW_TIER_INTERACTIVE,
 };
 use owo_ctl::{
     read_frame, wait_ready, write_frame, AbilityManifest, ClientIdentity, Clock, CtlClient,
-    DrawCmd, Envelope, HelloParams, PeerAuthPolicy, PeerRole, PollInterest, RegisterParams,
-    StatePublishParams, SummaryState, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    DrawCmd, Envelope, ErrorCode, ErrorObject, HelloParams, PeerAuthPolicy, PeerRole, PollInterest,
+    RegisterParams, ServiceCallParams, StatePublishParams, SummaryState, FEATURE_RPC_CANCEL,
+    FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-type RecordedHwActions = Arc<Mutex<Vec<(String, Map<String, Value>)>>>;
+type HwActionLog = Vec<(String, Map<String, Value>)>;
+type RecordedHwActions = Arc<Mutex<HwActionLog>>;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -136,8 +141,41 @@ fn seed_second_buddy(
     Ok(())
 }
 
-fn decode_draw_cmds(call: &owo_buddyd::OutboundHwCall) -> Result<Vec<DrawCmd>, serde_json::Error> {
-    serde_json::from_value(call.arguments["commands"].clone())
+fn decode_draw_cmds(call: &HwIntent) -> Result<Vec<DrawCmd>, String> {
+    call.draw_commands()
+        .map(|cmds| cmds.to_vec())
+        .ok_or_else(|| format!("expected hw.draw intent, got {}", call.action_name()))
+}
+
+fn confirm_hw_lease(
+    svc: &mut BuddyService,
+    tier: u8,
+    lease_id: &str,
+) -> Result<BuddyEffects, owo_buddyd::BuddyError> {
+    svc.handle_hw_reply(HwReply::LeaseAcquired {
+        requested_tier: tier,
+        resolved_tier: tier,
+        lease_id: lease_id.to_owned(),
+    })
+}
+
+fn enable_hw_display(svc: &mut BuddyService) -> BuddyEffects {
+    svc.apply_hw_display_state_delta(HwDisplayStateDelta {
+        active: true,
+        audio_muted: false,
+        broker_restarted: false,
+    })
+}
+
+fn drop_hw_lease(svc: &mut BuddyService) -> Result<(), owo_buddyd::BuddyError> {
+    if let Some(lease_id) = svc.hw_status().active_lease_id.clone() {
+        let _ = svc.handle_hw_reply(HwReply::DrawFailed { lease_id })?;
+    }
+    Ok(())
+}
+
+fn is_lease_acquire_tier(intent: &HwIntent, expected: u8) -> bool {
+    intent.lease_acquire_tier() == Some(expected)
 }
 
 #[test]
@@ -348,7 +386,7 @@ fn tier1_immediate_draw_on_lease_acquire_resok_and_terminal_connected_wake() -> 
     let _ = hw_thread.join();
     hub_server.stop();
 
-    // Unit-level re-acquisition guard check: `clear_hw_lease()` -> `tick()` acquires ONCE,
+    // Unit-level re-acquisition guard check: failed in-flight acquire -> `tick()` acquires ONCE,
     // second immediate `tick()` does NOT spam while in-flight!
     let clock2 = FakeClock::new(5_000);
     let (mut svc2, _) = BuddyService::new_manual(
@@ -363,8 +401,11 @@ fn tier1_immediate_draw_on_lease_acquire_resok_and_terminal_connected_wake() -> 
         json!({ "active": false, "terminal_connected": true, "audio_muted": false }),
     );
     let wake_eff = svc2.handle_notify("state.delta", &delta)?;
-    assert_eq!(wake_eff.hw_calls.len(), 1);
-    assert_eq!(wake_eff.hw_calls[0].action, "lease_acquire");
+    assert!(wake_eff
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "lease_acquire"));
+    assert!(wake_eff.hw_calls.iter().all(|c| c.action_name() != "draw"));
 
     // In-flight guard: immediate tick must NOT spam a duplicate lease_acquire!
     let inflight_tick = svc2.tick()?;
@@ -372,18 +413,21 @@ fn tier1_immediate_draw_on_lease_acquire_resok_and_terminal_connected_wake() -> 
         inflight_tick
             .hw_calls
             .iter()
-            .all(|c| c.action != "lease_acquire"),
+            .all(|c| c.action_name() != "lease_acquire"),
         "tick() must not spam lease_acquire while one is in-flight"
     );
 
-    // Clear lease -> tick() re-acquires Tier 1 cleanly!
-    svc2.clear_hw_lease();
+    // Fail the in-flight acquire, wait out backoff, then tick() re-acquires Tier 1 cleanly!
+    let _ = svc2.handle_hw_reply(HwReply::LeaseAcquireFailed {
+        requested_tier: HW_TIER_AMBIENT,
+    })?;
+    clock2.advance(500);
     let reacquire_tick = svc2.tick()?;
     assert!(
         reacquire_tick
             .hw_calls
             .iter()
-            .any(|c| c.action == "lease_acquire" && c.arguments["tier"] == json!(HW_TIER_AMBIENT)),
+            .any(|c| is_lease_acquire_tier(c, HW_TIER_AMBIENT)),
         "tick() must re-acquire Tier 1 when active_lease_id is None"
     );
     Ok(())
@@ -449,15 +493,15 @@ fn multi_frame_column_extraction_and_ambient_3hz_loop_with_bob() -> TestResult {
     assert_eq!(fallback_out.result["resolved"], json!("typing"));
 
     // Enable display + confirm Tier 1 lease + switch to "waving" (which has non-zero bob dy in pincer/buddy.json).
-    let _ = svc.set_hw_display_active(true, false);
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_anim".to_owned());
+    let _ = enable_hw_display(&mut svc);
+    let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_anim")?;
     let mut wave_args = Map::new();
     wave_args.insert("animation".into(), json!("waving"));
     let wave_out = svc.dispatch_action("animate", &wave_args)?;
     let mut seen_hashes = BTreeSet::new();
     let mut seen_blit_ys = BTreeSet::new();
     for call in &wave_out.effects.hw_calls {
-        if call.action == "draw" {
+        if call.action_name() == "draw" {
             for cmd in decode_draw_cmds(call)? {
                 if let DrawCmd::BlitAsset {
                     asset_blake3, y, ..
@@ -476,7 +520,7 @@ fn multi_frame_column_extraction_and_ambient_3hz_loop_with_bob() -> TestResult {
         clock.advance(330);
         let eff = svc.tick()?;
         for call in &eff.hw_calls {
-            if call.action == "draw" {
+            if call.action_name() == "draw" {
                 draw_count += 1;
                 for cmd in decode_draw_cmds(call)? {
                     if let DrawCmd::BlitAsset {
@@ -516,8 +560,8 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
     assert_eq!(svc.ambient_state().active_buddy_id, "pincer");
-    let _ = svc.set_hw_display_active(true, false);
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_biome".to_owned());
+    let _ = enable_hw_display(&mut svc);
+    let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_biome")?;
 
     // Verify the 4 minimal clean biomes also resolve distinct native palettes.
     for (minimal_id, expected_label) in [
@@ -562,7 +606,7 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
             .effects
             .hw_calls
             .iter()
-            .find(|c| c.action == "draw")
+            .find(|c| c.action_name() == "draw")
             .ok_or_else(|| format!("biome '{biome_id}' config_sync must emit immediate hw.draw"))?;
         let cmds = decode_draw_cmds(draw_call)?;
 
@@ -596,7 +640,11 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
     assert_eq!(svc.ambient_state().active_buddy_id, "koko");
     assert_eq!(svc.ambient_state().active_buddy_label, "Koko");
     assert!(
-        sp_out.effects.hw_calls.iter().any(|c| c.action == "draw"),
+        sp_out
+            .effects
+            .hw_calls
+            .iter()
+            .any(|c| c.action_name() == "draw"),
         "species switch must push updated AMOLED frame immediately"
     );
 
@@ -613,7 +661,7 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
         .effects
         .hw_calls
         .iter()
-        .any(|c| c.action == "lease_release"));
+        .any(|c| c.action_name() == "lease_release"));
 
     let mut enable = Map::new();
     enable.insert("buddy.enabled".into(), json!(true));
@@ -622,7 +670,7 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
         .effects
         .hw_calls
         .iter()
-        .any(|c| { c.action == "lease_acquire" && c.arguments["tier"] == json!(HW_TIER_AMBIENT) }));
+        .any(|c| is_lease_acquire_tier(c, HW_TIER_AMBIENT)));
     Ok(())
 }
 
@@ -637,8 +685,8 @@ fn distinct_care_and_animate_quips_poses_and_auto_revert() -> TestResult {
         active_habitat_config(buddy_root),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
-    let _ = svc.set_hw_display_active(true, false);
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_care".to_owned());
+    let _ = enable_hw_display(&mut svc);
+    let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_care")?;
 
     // Pet
     let mut pet = Map::new();
@@ -646,7 +694,11 @@ fn distinct_care_and_animate_quips_poses_and_auto_revert() -> TestResult {
     let pet_out = svc.dispatch_action("care", &pet)?;
     assert_eq!(svc.ambient_state().pose, "happy");
     assert_eq!(svc.ambient_state().quip.as_deref(), Some("*purr* thanks!"));
-    assert!(pet_out.effects.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(pet_out
+        .effects
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "draw"));
 
     // Before 2500 ms -> stays happy with quip.
     clock.advance(2_499);
@@ -660,21 +712,32 @@ fn distinct_care_and_animate_quips_poses_and_auto_revert() -> TestResult {
     assert_eq!(svc.ambient_state().pose, "cozy");
     assert_eq!(svc.ambient_state().animation, "typing");
     assert_eq!(svc.ambient_state().quip, None);
-    assert!(revert_eff.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(revert_eff
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "draw"));
 
     // Feed
     let mut feed = Map::new();
     feed.insert("action".into(), json!("feed"));
     let feed_out = svc.dispatch_action("care", &feed)?;
     assert_eq!(svc.ambient_state().quip.as_deref(), Some("fed +15 energy!"));
-    assert!(feed_out.effects.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(feed_out
+        .effects
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "draw"));
 
     // Play
     let mut play = Map::new();
     play.insert("action".into(), json!("play"));
     let play_out = svc.dispatch_action("care", &play)?;
     assert_eq!(svc.ambient_state().quip.as_deref(), Some("playtime +5 xp!"));
-    assert!(play_out.effects.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(play_out
+        .effects
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "draw"));
 
     // Nap (stays snoozing past 2500 ms!)
     let mut nap = Map::new();
@@ -682,7 +745,11 @@ fn distinct_care_and_animate_quips_poses_and_auto_revert() -> TestResult {
     let nap_out = svc.dispatch_action("care", &nap)?;
     assert_eq!(svc.ambient_state().pose, "snoozing");
     assert_eq!(svc.ambient_state().quip.as_deref(), Some("zzz..."));
-    assert!(nap_out.effects.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(nap_out
+        .effects
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "draw"));
     clock.advance(5_000);
     let _ = svc.tick()?;
     assert_eq!(svc.ambient_state().pose, "snoozing");
@@ -692,7 +759,11 @@ fn distinct_care_and_animate_quips_poses_and_auto_revert() -> TestResult {
     wake.insert("action".into(), json!("wake"));
     let wake_out = svc.dispatch_action("care", &wake)?;
     assert_eq!(svc.ambient_state().quip.as_deref(), Some("wide awake!"));
-    assert!(wake_out.effects.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(wake_out
+        .effects
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "draw"));
     clock.advance(2_500);
     let _ = svc.tick()?;
     assert_eq!(svc.ambient_state().pose, "cozy");
@@ -705,7 +776,11 @@ fn distinct_care_and_animate_quips_poses_and_auto_revert() -> TestResult {
     let anim_out = svc.dispatch_action("animate", &anim)?;
     assert_eq!(svc.ambient_state().pose, "alarmed");
     assert_eq!(svc.ambient_state().quip, None);
-    assert!(anim_out.effects.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(anim_out
+        .effects
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "draw"));
     Ok(())
 }
 
@@ -720,20 +795,21 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
         active_habitat_config(buddy_root.clone()),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
-    let _ = svc.set_hw_display_active(true, false);
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_init".to_owned());
+    let _ = enable_hw_display(&mut svc);
+    let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_init")?;
 
     // Start CrabbyJump -> Tier 2 lease acquire -> confirm -> immediate draw!
     let mut start_args = Map::new();
     start_args.insert("game_id".into(), json!(CRABBY_JUMP_ID));
     start_args.insert("seed".into(), json!(42));
     let start_out = svc.dispatch_action("minigame_start", &start_args)?;
-    assert!(start_out.effects.hw_calls.iter().any(|c| {
-        c.action == "lease_acquire" && c.arguments["tier"] == json!(HW_TIER_INTERACTIVE)
-    }));
-    svc.record_hw_lease_acquired(HW_TIER_INTERACTIVE, "lease_t2_game".to_owned());
-    let init_draw = svc.plan_active_minigame_hw_draw()?;
-    assert!(init_draw.hw_calls.iter().any(|c| c.action == "draw"));
+    assert!(start_out
+        .effects
+        .hw_calls
+        .iter()
+        .any(|c| { is_lease_acquire_tier(c, HW_TIER_INTERACTIVE) }));
+    let init_draw = confirm_hw_lease(&mut svc, HW_TIER_INTERACTIVE, "lease_t2_game")?;
+    assert!(init_draw.hw_calls.iter().any(|c| c.action_name() == "draw"));
 
     // Tick without jumping until collision occurs; verify runner animation & horizon-safe BlitAsset y <= 294!
     let mut runner_hashes = BTreeSet::new();
@@ -743,10 +819,10 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
         clock.advance(33);
         let eff = svc.tick()?;
         for call in &eff.hw_calls {
-            if call.action == "lease_release" {
+            if call.action_name() == "lease_release" {
                 gameover_released_early = true;
             }
-            if call.action == "draw" {
+            if call.action_name() == "draw" {
                 let cmds = decode_draw_cmds(call)?;
                 for cmd in &cmds {
                     if let DrawCmd::BlitAsset {
@@ -794,7 +870,7 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
         mid_hold
             .hw_calls
             .iter()
-            .all(|c| c.action != "lease_release"),
+            .all(|c| c.action_name() != "lease_release"),
         "Tier 2 lease must hold for full 3000 ms"
     );
 
@@ -804,12 +880,12 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
     let rel_idx = end_hold
         .hw_calls
         .iter()
-        .position(|c| c.action == "lease_release")
+        .position(|c| c.action_name() == "lease_release")
         .ok_or("expected Tier 2 lease_release after 3000 ms GAME OVER hold")?;
     let acq_idx = end_hold
         .hw_calls
         .iter()
-        .position(|c| c.action == "lease_acquire" && c.arguments["tier"] == json!(HW_TIER_AMBIENT))
+        .position(|c| is_lease_acquire_tier(c, HW_TIER_AMBIENT))
         .ok_or("expected immediate Tier 1 lease_acquire after Tier 2 release")?;
     assert!(
         rel_idx < acq_idx,
@@ -817,13 +893,12 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
     );
 
     // Confirming Tier 1 immediately plans ambient HUD draw!
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_resumed".to_owned());
-    let resumed = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
-    assert!(resumed.hw_calls.iter().any(|c| c.action == "draw"));
+    let resumed = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_resumed")?;
+    assert!(resumed.hw_calls.iter().any(|c| c.action_name() == "draw"));
 
     // Sub-case: Retry on GAME OVER via `minigame_input("k1")` restarts without releasing Tier 2!
     let _ = svc.dispatch_action("minigame_start", &start_args)?;
-    svc.record_hw_lease_acquired(HW_TIER_INTERACTIVE, "lease_t2_retry".to_owned());
+    let _ = confirm_hw_lease(&mut svc, HW_TIER_INTERACTIVE, "lease_t2_retry")?;
     for _ in 0..120 {
         clock.advance(33);
         let _ = svc.tick()?;
@@ -841,7 +916,7 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
         .effects
         .hw_calls
         .iter()
-        .any(|c| c.action == "draw"));
+        .any(|c| c.action_name() == "draw"));
 
     // Sub-case: `minigame_stop` releases Tier 2 and immediately re-acquires Tier 1!
     let stop_out = svc.dispatch_action("minigame_stop", &Map::new())?;
@@ -849,18 +924,18 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
         .effects
         .hw_calls
         .iter()
-        .any(|c| c.action == "lease_release"));
+        .any(|c| c.action_name() == "lease_release"));
     assert!(stop_out
         .effects
         .hw_calls
         .iter()
-        .any(|c| { c.action == "lease_acquire" && c.arguments["tier"] == json!(HW_TIER_AMBIENT) }));
+        .any(|c| is_lease_acquire_tier(c, HW_TIER_AMBIENT)));
 
     // Sub-case: K3 exit during GAME OVER hold releases Tier 2, re-acquires Tier 1, without double-recording ledger.
     let db = BuddyDb::open(&buddy_root.join(BUDDY_DB_FILENAME))?;
     let ledger_before = db.recent_ledger("pincer", 20)?.len();
     let _ = svc.dispatch_action("minigame_start", &start_args)?;
-    svc.record_hw_lease_acquired(HW_TIER_INTERACTIVE, "lease_t2_k3_exit".to_owned());
+    let _ = confirm_hw_lease(&mut svc, HW_TIER_INTERACTIVE, "lease_t2_k3_exit")?;
     for _ in 0..120 {
         clock.advance(33);
         let _ = svc.tick()?;
@@ -876,12 +951,12 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
         .effects
         .hw_calls
         .iter()
-        .any(|c| c.action == "lease_release"));
+        .any(|c| c.action_name() == "lease_release"));
     assert!(exit_out
         .effects
         .hw_calls
         .iter()
-        .any(|c| { c.action == "lease_acquire" && c.arguments["tier"] == json!(HW_TIER_AMBIENT) }));
+        .any(|c| is_lease_acquire_tier(c, HW_TIER_AMBIENT)));
     assert_eq!(
         db.recent_ledger("pincer", 20)?.len(),
         ledger_before + 1,
@@ -934,12 +1009,18 @@ fn idle_ambient_ticks_suppress_redundant_hw_draw_and_disconnected_terminal() -> 
     );
     let conn_eff = svc.handle_notify("state.delta", &connected)?;
     assert!(svc.hw_status().hw_display_active);
-    assert!(conn_eff.hw_calls.iter().any(|c| c.action == "lease_acquire"));
+    assert!(conn_eff
+        .hw_calls
+        .iter()
+        .any(|c| c.action_name() == "lease_acquire"));
 
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_idle".to_owned());
-    let first_eff = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
+    let first_eff = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_idle")?;
     assert_eq!(
-        first_eff.hw_calls.iter().filter(|c| c.action == "draw").count(),
+        first_eff
+            .hw_calls
+            .iter()
+            .filter(|c| c.action_name() == "draw")
+            .count(),
         1,
         "initial Tier 1 lease confirm must emit 1 hw.draw"
     );
@@ -950,17 +1031,16 @@ fn idle_ambient_ticks_suppress_redundant_hw_draw_and_disconnected_terminal() -> 
         clock.advance(330);
         let eff = svc.tick()?;
         assert!(
-            eff.hw_calls.iter().all(|c| c.action != "draw"),
+            eff.hw_calls.iter().all(|c| c.action_name() != "draw"),
             "idle tick with identical ambient frame must not emit redundant hw.draw"
         );
     }
     assert_eq!(svc.hw_status().draw_calls, 1);
 
     // 4. Routine TTL renewal of the same Tier 1 lease does not emit a duplicate hw.draw.
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_idle".to_owned());
-    let renew_eff = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
+    let renew_eff = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_idle")?;
     assert!(
-        renew_eff.hw_calls.iter().all(|c| c.action != "draw"),
+        renew_eff.hw_calls.iter().all(|c| c.action_name() != "draw"),
         "same-lease renewal with unchanged frame must not emit redundant hw.draw"
     );
     assert_eq!(svc.hw_status().draw_calls, 1);
@@ -970,7 +1050,12 @@ fn idle_ambient_ticks_suppress_redundant_hw_draw_and_disconnected_terminal() -> 
     pet.insert("action".into(), json!("pet"));
     let pet_out = svc.dispatch_action("care", &pet)?;
     assert_eq!(
-        pet_out.effects.hw_calls.iter().filter(|c| c.action == "draw").count(),
+        pet_out
+            .effects
+            .hw_calls
+            .iter()
+            .filter(|c| c.action_name() == "draw")
+            .count(),
         1,
         "visual state change must emit a new hw.draw"
     );
@@ -978,19 +1063,26 @@ fn idle_ambient_ticks_suppress_redundant_hw_draw_and_disconnected_terminal() -> 
     for _ in 0..4 {
         clock.advance(330);
         let eff = svc.tick()?;
-        assert!(eff.hw_calls.iter().all(|c| c.action != "draw"));
+        assert!(eff.hw_calls.iter().all(|c| c.action_name() != "draw"));
     }
     assert_eq!(svc.hw_status().draw_calls, 2);
 
     // 6. Lease clear + re-acquire with a new lease_id forces a fresh draw even for identical state.
-    svc.clear_hw_lease();
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_reacquired".to_owned());
-    let reacquire_eff = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
+    drop_hw_lease(&mut svc)?;
+    let reacquire_plan = svc.tick()?;
+    assert!(
+        reacquire_plan
+            .hw_calls
+            .iter()
+            .any(|c| c.action_name() == "lease_acquire"),
+        "cleared lease must plan a fresh Tier 1 acquire before confirm"
+    );
+    let reacquire_eff = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_reacquired")?;
     assert_eq!(
         reacquire_eff
             .hw_calls
             .iter()
-            .filter(|c| c.action == "draw")
+            .filter(|c| c.action_name() == "draw")
             .count(),
         1,
         "new lease_id after re-acquire must redraw immediately"
@@ -1008,16 +1100,18 @@ fn idle_ambient_ticks_suppress_redundant_hw_draw_and_disconnected_terminal() -> 
     );
     let restart_eff = svc.handle_notify("state.delta", &broker_restarted)?;
     assert!(
-        restart_eff.hw_calls.iter().any(|c| c.action == "lease_acquire"),
+        restart_eff
+            .hw_calls
+            .iter()
+            .any(|c| c.action_name() == "lease_acquire"),
         "hw restart with active_lease_id=null must trigger immediate lease re-acquire"
     );
-    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_reacquired".to_owned());
-    let restart_draw = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
+    let restart_draw = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_reacquired")?;
     assert_eq!(
         restart_draw
             .hw_calls
             .iter()
-            .filter(|c| c.action == "draw")
+            .filter(|c| c.action_name() == "draw")
             .count(),
         1,
         "hw restart must redraw even when the restarted broker reuses the prior lease_id"
@@ -1031,5 +1125,564 @@ fn idle_ambient_ticks_suppress_redundant_hw_draw_and_disconnected_terminal() -> 
     let after_disconnect = svc.tick()?;
     assert!(after_disconnect.hw_calls.is_empty());
 
+    Ok(())
+}
+
+fn call_buddy(
+    client: &mut CtlClient<UnixStream>,
+    action: &str,
+    arguments: Map<String, Value>,
+) -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+    let call = ServiceCallParams {
+        service_id: "buddy".to_owned(),
+        action: action.to_owned(),
+        arguments,
+        timeout_ms: Some(2_000),
+        call_stack: Vec::new(),
+        deadline_unix_ms: None,
+        idempotency_key: None,
+        target_host: None,
+        approval_token: None,
+    };
+    let map = match serde_json::to_value(&call)? {
+        Value::Object(m) => m,
+        _ => return Err("ServiceCallParams not object".into()),
+    };
+    Ok(client.call("service.call", map)?)
+}
+
+#[test]
+fn stale_tier2_draw_reserr_does_not_clobber_reacquired_tier1_lease() -> TestResult {
+    let tmp = TempDir::new("race")?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    seed_real_pincer(&buddy_root)?;
+
+    let sock_path = tmp.path().join("owod.sock");
+    assert!(
+        sock_path.starts_with(tmp.path()),
+        "race fixture must use an isolated hub socket"
+    );
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut hub_server = HubServer::bind(&sock_path, hub)?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let recorded_hw_actions: RecordedHwActions = Arc::new(Mutex::new(Vec::new()));
+    let mock_hw_ready = Arc::new(AtomicBool::new(false));
+    let hw_thread = {
+        let sock = sock_path.clone();
+        let stop = Arc::clone(&shutdown);
+        let log = Arc::clone(&recorded_hw_actions);
+        let ready_flag = Arc::clone(&mock_hw_ready);
+        thread::spawn(move || -> Result<(), String> {
+            let mut client = CtlClient::connect_with_policy(
+                &sock,
+                Duration::from_secs(5),
+                &PeerAuthPolicy::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            let pid = std::process::id().max(1);
+            let _ = client
+                .handshake(&HelloParams {
+                    protocol: PROTOCOL_NAME.to_owned(),
+                    protocol_version: PROTOCOL_VERSION,
+                    min_protocol_version: MIN_PROTOCOL_VERSION,
+                    spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+                    max_frame_bytes: MAX_FRAME_BYTES as u32,
+                    role: PeerRole::Product,
+                    client: ClientIdentity {
+                        service_id: Some("hw".to_owned()),
+                        version: "2.0.0".to_owned(),
+                        pid,
+                        instance_id: format!("mock-hw-race-{pid}"),
+                    },
+                    capabilities: vec!["commands".into(), "state".into()],
+                    features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
+                    required_features: Vec::new(),
+                })
+                .map_err(|e| e.to_string())?;
+            let reg = RegisterParams {
+                service_id: "hw".to_owned(),
+                version: "2.0.0".to_owned(),
+                abilities: AbilityManifest {
+                    commands: Vec::new(),
+                    events: Vec::new(),
+                    surfaces: Vec::new(),
+                    macro_layers: Vec::new(),
+                    extra: Map::new(),
+                },
+                capabilities: vec!["commands".into(), "state".into()],
+                pid,
+                host_id: None,
+                extra: Map::new(),
+            };
+            let reg_map = match serde_json::to_value(&reg).map_err(|e| e.to_string())? {
+                Value::Object(m) => m,
+                _ => return Err("reg not object".into()),
+            };
+            let _ = client
+                .call("service.register", reg_map)
+                .map_err(|e| e.to_string())?;
+
+            let mut stream = client.into_inner();
+            let mut payload = Map::new();
+            payload.insert("active".into(), json!(true));
+            payload.insert("terminal_connected".into(), json!(true));
+            payload.insert("audio_muted".into(), json!(false));
+            let pub_params = StatePublishParams {
+                service_id: "hw".to_owned(),
+                key: "hw.display_active".to_owned(),
+                summary_state: Some(SummaryState::Idle),
+                payload,
+                host_id: None,
+            };
+            let pub_map = match serde_json::to_value(&pub_params).map_err(|e| e.to_string())? {
+                Value::Object(m) => m,
+                _ => return Err("state publish not object".into()),
+            };
+            write_frame(
+                &mut stream,
+                &Envelope::Notify {
+                    method: "state.publish".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: pub_map,
+                },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+            ready_flag.store(true, Ordering::Release);
+
+            let mut lease_seq = 0u64;
+            let mut held_t2_draws: Vec<u64> = Vec::new();
+            let mut t2_lease: Option<String> = None;
+            let mut injected_stale_err = false;
+
+            while !stop.load(Ordering::Acquire) {
+                match wait_ready(
+                    stream.as_raw_fd(),
+                    PollInterest::Readable,
+                    Duration::from_millis(20),
+                ) {
+                    Ok(r) if r.readable => {}
+                    Ok(r) if r.hangup => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+                let Ok(env) = read_frame(&mut stream, MAX_FRAME_BYTES) else {
+                    break;
+                };
+                match env {
+                    Envelope::Ping { ts_ms } => {
+                        let _ =
+                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                    }
+                    Envelope::Req { id, method, params } if method == "service.call" => {
+                        let action = params
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let args = params
+                            .get("arguments")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Ok(mut guard) = log.lock() {
+                            guard.push((action.clone(), args.clone()));
+                        }
+                        if action == "draw" {
+                            let lease_id = args
+                                .get("lease_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if t2_lease.as_deref() == Some(lease_id) && !injected_stale_err {
+                                held_t2_draws.push(id);
+                                continue;
+                            }
+                        }
+                        let mut res = Map::new();
+                        if action == "lease_acquire" {
+                            lease_seq = lease_seq.saturating_add(1);
+                            let tier = args.get("tier").and_then(Value::as_u64).unwrap_or(1);
+                            let lease_id = format!("lease_t{tier}_{lease_seq}");
+                            if tier == 2 {
+                                t2_lease = Some(lease_id.clone());
+                            }
+                            res.insert("lease_id".into(), json!(lease_id));
+                            res.insert("tier".into(), json!(tier));
+                            let _ = write_frame(
+                                &mut stream,
+                                &Envelope::ResOk { id, result: res },
+                                MAX_FRAME_BYTES,
+                            );
+                            if tier == 1 && t2_lease.is_some() && !injected_stale_err {
+                                for held in held_t2_draws.drain(..) {
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Envelope::ResErr {
+                                            id: held,
+                                            error: ErrorObject::new(
+                                                ErrorCode::Unavailable,
+                                                "stale tier2 draw",
+                                            ),
+                                        },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                }
+                                injected_stale_err = true;
+                            }
+                        } else {
+                            res.insert("ok".into(), json!(true));
+                            let _ = write_frame(
+                                &mut stream,
+                                &Envelope::ResOk { id, result: res },
+                                MAX_FRAME_BYTES,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while !mock_hw_ready.load(Ordering::Acquire) && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        mock_hw_ready.load(Ordering::Acquire),
+        "mock hw failed to start"
+    );
+
+    let clock = FakeClock::new(1_000);
+    let (svc, _) = BuddyService::new_manual(
+        active_habitat_config(buddy_root),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+    let shared_svc = Arc::new(Mutex::new(svc));
+    let buddy_thread = {
+        let sock = sock_path.clone();
+        let svc_arc = Arc::clone(&shared_svc);
+        let stop = Arc::clone(&shutdown);
+        thread::spawn(move || run_owod_service_loop(&sock, svc_arc, stop))
+    };
+
+    let mut client = CtlClient::connect_with_policy(
+        &sock_path,
+        Duration::from_secs(5),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".to_owned(),
+            pid,
+            instance_id: format!("stale-draw-client-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into()],
+        features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
+        required_features: Vec::new(),
+    })?;
+
+    let wait_for = |pred: &dyn Fn(&HwActionLog) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok(guard) = recorded_hw_actions.lock() {
+                if pred(&guard) {
+                    return true;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+
+    assert!(
+        wait_for(&|log| {
+            log.iter().any(|(a, args)| {
+                a == "lease_acquire" && args.get("tier").and_then(Value::as_u64) == Some(1)
+            }) && log.iter().any(|(a, _)| a == "draw")
+        }),
+        "buddy must acquire Tier 1 and draw before the race"
+    );
+
+    let _ = call_buddy(&mut client, "minigame_start", Map::new())?;
+    assert!(
+        wait_for(&|log| {
+            log.iter().any(|(a, args)| {
+                a == "lease_acquire" && args.get("tier").and_then(Value::as_u64) == Some(2)
+            }) && log.iter().any(|(a, args)| {
+                a == "draw"
+                    && args
+                        .get("lease_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with("lease_t2_"))
+            })
+        }),
+        "minigame_start must acquire Tier 2 and emit a held hw.draw"
+    );
+
+    let _ = call_buddy(&mut client, "minigame_stop", Map::new())?;
+    assert!(
+        wait_for(&|log| {
+            let t1_acquires = log
+                .iter()
+                .filter(|(a, args)| {
+                    a == "lease_acquire" && args.get("tier").and_then(Value::as_u64) == Some(1)
+                })
+                .count();
+            t1_acquires >= 2 && log.iter().any(|(a, _)| a == "lease_release")
+        }),
+        "minigame_stop must release Tier 2 and re-acquire Tier 1"
+    );
+
+    thread::sleep(Duration::from_millis(150));
+    let status = call_buddy(&mut client, "status", Map::new())?;
+    let active_lease = status
+        .get("hw")
+        .and_then(Value::as_object)
+        .and_then(|hw| hw.get("active_lease_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        active_lease.starts_with("lease_t1_"),
+        "late Tier 2 draw ResErr must not clobber the re-acquired Tier 1 lease; got {active_lease:?} status={status:?}"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    let _ = buddy_thread.join();
+    let _ = hw_thread.join();
+    hub_server.stop();
+    Ok(())
+}
+
+#[test]
+fn studio_care_and_select_share_buddy_owner_on_isolated_hub() -> TestResult {
+    let tmp = TempDir::new("studio")?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    seed_real_pincer(&buddy_root)?;
+    seed_second_buddy(&buddy_root, "koko", "Koko")?;
+
+    let sock_path = tmp.path().join("owod.sock");
+    assert!(sock_path.starts_with(tmp.path()));
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut hub_server = HubServer::bind(&sock_path, hub)?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let recorded_hw_actions: RecordedHwActions = Arc::new(Mutex::new(Vec::new()));
+    let mock_hw_ready = Arc::new(AtomicBool::new(false));
+    let hw_thread = {
+        let sock = sock_path.clone();
+        let stop = Arc::clone(&shutdown);
+        let log = Arc::clone(&recorded_hw_actions);
+        let ready_flag = Arc::clone(&mock_hw_ready);
+        thread::spawn(move || -> Result<(), String> {
+            let mut client = CtlClient::connect_with_policy(
+                &sock,
+                Duration::from_secs(5),
+                &PeerAuthPolicy::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            let pid = std::process::id().max(1);
+            let _ = client
+                .handshake(&HelloParams {
+                    protocol: PROTOCOL_NAME.to_owned(),
+                    protocol_version: PROTOCOL_VERSION,
+                    min_protocol_version: MIN_PROTOCOL_VERSION,
+                    spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+                    max_frame_bytes: MAX_FRAME_BYTES as u32,
+                    role: PeerRole::Product,
+                    client: ClientIdentity {
+                        service_id: Some("hw".to_owned()),
+                        version: "2.0.0".to_owned(),
+                        pid,
+                        instance_id: format!("mock-hw-studio-{pid}"),
+                    },
+                    capabilities: vec!["commands".into(), "state".into()],
+                    features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
+                    required_features: Vec::new(),
+                })
+                .map_err(|e| e.to_string())?;
+            let reg = RegisterParams {
+                service_id: "hw".to_owned(),
+                version: "2.0.0".to_owned(),
+                abilities: AbilityManifest {
+                    commands: Vec::new(),
+                    events: Vec::new(),
+                    surfaces: Vec::new(),
+                    macro_layers: Vec::new(),
+                    extra: Map::new(),
+                },
+                capabilities: vec!["commands".into(), "state".into()],
+                pid,
+                host_id: None,
+                extra: Map::new(),
+            };
+            let reg_map = match serde_json::to_value(&reg).map_err(|e| e.to_string())? {
+                Value::Object(m) => m,
+                _ => return Err("reg not object".into()),
+            };
+            let _ = client
+                .call("service.register", reg_map)
+                .map_err(|e| e.to_string())?;
+            let mut stream = client.into_inner();
+            let mut payload = Map::new();
+            payload.insert("active".into(), json!(true));
+            payload.insert("terminal_connected".into(), json!(true));
+            payload.insert("audio_muted".into(), json!(false));
+            let pub_params = StatePublishParams {
+                service_id: "hw".to_owned(),
+                key: "hw.display_active".to_owned(),
+                summary_state: Some(SummaryState::Idle),
+                payload,
+                host_id: None,
+            };
+            let pub_map = match serde_json::to_value(&pub_params).map_err(|e| e.to_string())? {
+                Value::Object(m) => m,
+                _ => return Err("state publish not object".into()),
+            };
+            write_frame(
+                &mut stream,
+                &Envelope::Notify {
+                    method: "state.publish".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: pub_map,
+                },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+            ready_flag.store(true, Ordering::Release);
+            let mut lease_seq = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                match wait_ready(
+                    stream.as_raw_fd(),
+                    PollInterest::Readable,
+                    Duration::from_millis(20),
+                ) {
+                    Ok(r) if r.readable => {}
+                    Ok(r) if r.hangup => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+                let Ok(env) = read_frame(&mut stream, MAX_FRAME_BYTES) else {
+                    break;
+                };
+                match env {
+                    Envelope::Ping { ts_ms } => {
+                        let _ =
+                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                    }
+                    Envelope::Req { id, method, params } if method == "service.call" => {
+                        let action = params
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let args = params
+                            .get("arguments")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Ok(mut guard) = log.lock() {
+                            guard.push((action.clone(), args.clone()));
+                        }
+                        let mut res = Map::new();
+                        if action == "lease_acquire" {
+                            lease_seq = lease_seq.saturating_add(1);
+                            let tier = args.get("tier").and_then(Value::as_u64).unwrap_or(1);
+                            res.insert(
+                                "lease_id".into(),
+                                json!(format!("lease_t{tier}_{lease_seq}")),
+                            );
+                            res.insert("tier".into(), json!(tier));
+                        } else {
+                            res.insert("ok".into(), json!(true));
+                        }
+                        let _ = write_frame(
+                            &mut stream,
+                            &Envelope::ResOk { id, result: res },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while !mock_hw_ready.load(Ordering::Acquire) && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        mock_hw_ready.load(Ordering::Acquire),
+        "mock hw failed to start"
+    );
+
+    let clock = FakeClock::new(1_000);
+    let (svc, _) = BuddyService::new_manual(
+        active_habitat_config(buddy_root),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+    let shared_svc = Arc::new(Mutex::new(svc));
+    let buddy_thread = {
+        let sock = sock_path.clone();
+        let svc_arc = Arc::clone(&shared_svc);
+        let stop = Arc::clone(&shutdown);
+        thread::spawn(move || run_owod_service_loop(&sock, svc_arc, stop))
+    };
+
+    let registered_deadline = Instant::now() + Duration::from_secs(3);
+    let transport = OwodStudioClient::new(sock_path.clone());
+    let mut studio = BuddyStudioViewModel::new("studio-fixture".to_owned());
+    while Instant::now() < registered_deadline {
+        if studio.refresh(&transport).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    studio.care(&transport, CareAction::Pet)?;
+    assert_eq!(studio.snapshot.stats.hearts, 3);
+    studio.select_buddy(&transport, "koko")?;
+    assert_eq!(studio.snapshot.active_buddy_id, "koko");
+
+    let draw_deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_draw = false;
+    while Instant::now() < draw_deadline {
+        if recorded_hw_actions
+            .lock()
+            .map(|g| g.iter().any(|(a, _)| a == "draw"))
+            .unwrap_or(false)
+        {
+            saw_draw = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_draw,
+        "Studio care/select must still project hw.draw through the owning buddy service"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    let _ = buddy_thread.join();
+    let _ = hw_thread.join();
+    hub_server.stop();
     Ok(())
 }

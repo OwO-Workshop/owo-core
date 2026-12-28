@@ -5,6 +5,10 @@
 //! `0` hardware RPC calls (`0%` HW CPU).
 
 use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use owo_ctl::DrawCmd;
 use serde::{Deserialize, Serialize};
@@ -14,6 +18,7 @@ use crate::care::{TamagotchiStats, HEARTS_MAX, PIXEL_HEART_GRID};
 use crate::error::BuddyError;
 use crate::hash::{blake3_hex, rgb8_to_rgb565};
 use crate::minigame::MiniGameFrame;
+use crate::watcher::PackIndexSnapshot;
 
 const MAX_PNG_RAW_BYTES: usize = 20 * 1024 * 1024;
 
@@ -336,15 +341,206 @@ const HW_LEASE_INFLIGHT_TIMEOUT_MS: u64 = 2_000;
 /// Retry backoff after a failed `hw.lease_acquire` `ResErr` to avoid tight-loop broker spam.
 const HW_LEASE_ERR_BACKOFF_MS: u64 = 500;
 
-/// Outbound `service.call("hw", ...)` operation emitted by `owo-buddyd`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutboundHwCall {
-    pub service_id: String,
-    pub action: String,
-    pub arguments: Map<String, Value>,
-    /// Optional asset BLAKE3 digest correlated with `hw.asset_upload` for error rollback.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asset_digest: Option<String>,
+/// Live ambient animation cadence on the 600x450 AMOLED (`~3 Hz`).
+pub const AMBIENT_ANIM_STEP_MS: u64 = 330;
+
+/// Buddy owner id stamped on every hardware lease call.
+pub const HW_OWNER_ID: &str = "buddy";
+
+/// Typed outbound hardware intent. Serialized once at the `flush_effects` wire edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HwIntent {
+    LeaseAcquire {
+        tier: u8,
+        owner_id: String,
+        owner_pid: i32,
+        pidversion: i32,
+        ttl_ms: u64,
+        audio_policy: String,
+    },
+    LeaseRelease {
+        lease_id: String,
+        owner_id: String,
+    },
+    AssetUpload {
+        digest: String,
+        width: u16,
+        height: u16,
+        pixels_rgb565: Vec<u16>,
+    },
+    Draw {
+        lease_id: String,
+        commands: Vec<DrawCmd>,
+    },
+}
+
+impl HwIntent {
+    #[must_use]
+    pub fn action_name(&self) -> &'static str {
+        match self {
+            Self::LeaseAcquire { .. } => "lease_acquire",
+            Self::LeaseRelease { .. } => "lease_release",
+            Self::AssetUpload { .. } => "asset_upload",
+            Self::Draw { .. } => "draw",
+        }
+    }
+
+    #[must_use]
+    pub fn asset_digest(&self) -> Option<&str> {
+        match self {
+            Self::AssetUpload { digest, .. } => Some(digest.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Draw commands when this intent is `hw.draw`.
+    #[must_use]
+    pub fn draw_commands(&self) -> Option<&[DrawCmd]> {
+        match self {
+            Self::Draw { commands, .. } => Some(commands),
+            _ => None,
+        }
+    }
+
+    /// Requested lease tier when this intent is `hw.lease_acquire`.
+    #[must_use]
+    pub fn lease_acquire_tier(&self) -> Option<u8> {
+        match self {
+            Self::LeaseAcquire { tier, .. } => Some(*tier),
+            _ => None,
+        }
+    }
+
+    /// Serializes this intent into `service.call` arguments.
+    pub fn to_arguments(&self) -> Result<Map<String, Value>, BuddyError> {
+        let mut args = Map::new();
+        match self {
+            Self::LeaseAcquire {
+                tier,
+                owner_id,
+                owner_pid,
+                pidversion,
+                ttl_ms,
+                audio_policy,
+            } => {
+                args.insert("tier".into(), Value::from(*tier));
+                args.insert("owner_id".into(), Value::String(owner_id.clone()));
+                args.insert("owner_pid".into(), Value::from(*owner_pid));
+                args.insert("pidversion".into(), Value::from(*pidversion));
+                args.insert("ttl_ms".into(), Value::from(*ttl_ms));
+                args.insert("audio_policy".into(), Value::String(audio_policy.clone()));
+            }
+            Self::LeaseRelease { lease_id, owner_id } => {
+                args.insert("lease_id".into(), Value::String(lease_id.clone()));
+                args.insert("owner_id".into(), Value::String(owner_id.clone()));
+            }
+            Self::AssetUpload {
+                width,
+                height,
+                pixels_rgb565,
+                ..
+            } => {
+                args.insert("width".into(), Value::from(*width));
+                args.insert("height".into(), Value::from(*height));
+                args.insert(
+                    "pixels_rgb565".into(),
+                    Value::Array(pixels_rgb565.iter().copied().map(Value::from).collect()),
+                );
+            }
+            Self::Draw { lease_id, commands } => {
+                let encoded_commands = serde_json::to_value(commands)
+                    .map_err(|err| BuddyError::json("serialize hw.draw commands", err))?;
+                args.insert("lease_id".into(), Value::String(lease_id.clone()));
+                args.insert("commands".into(), encoded_commands);
+            }
+        }
+        Ok(args)
+    }
+}
+
+/// Typed inbound hardware reply correlated by lease id or requested tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HwReply {
+    LeaseAcquired {
+        requested_tier: u8,
+        resolved_tier: u8,
+        lease_id: String,
+    },
+    LeaseAcquireFailed {
+        requested_tier: u8,
+    },
+    AssetUploadFailed {
+        digest: String,
+    },
+    DrawFailed {
+        lease_id: String,
+    },
+}
+
+/// Borrowed Buddy snapshot consumed by [`HwDisplayPusher`] projection methods.
+#[derive(Clone, Copy)]
+pub struct BuddyHwView<'a> {
+    pub habitat_active: bool,
+    pub minigame_frame: Option<&'a MiniGameFrame>,
+    pub buddy_id: &'a str,
+    pub buddy_label: &'a str,
+    pub pose: &'a str,
+    pub animation: &'a str,
+    pub biome_id: &'a str,
+    pub quip: Option<&'a str>,
+    pub stats: TamagotchiStats,
+    pub buddy_root: &'a Path,
+    pub snapshot: &'a PackIndexSnapshot,
+    pub owner_pid: i32,
+    pub owner_pidversion: i32,
+    pub now_ms: u64,
+}
+
+/// Parsed `hw.display_active` StateTable payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwDisplayStateDelta {
+    pub active: bool,
+    pub audio_muted: bool,
+    pub broker_restarted: bool,
+}
+
+/// Parses `hw.display_active` payloads, preferring `terminal_connected` over `active`.
+#[must_use]
+pub fn parse_hw_display_state_delta(payload: Option<&Map<String, Value>>) -> HwDisplayStateDelta {
+    let active = match payload
+        .and_then(|p| p.get("terminal_connected"))
+        .and_then(Value::as_bool)
+    {
+        Some(connected) => connected,
+        None => payload
+            .and_then(|p| p.get("active"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let audio_muted = payload
+        .and_then(|p| p.get("audio_muted"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let broker_restarted = payload.and_then(|p| p.get("active_lease_id")) == Some(&Value::Null);
+    HwDisplayStateDelta {
+        active,
+        audio_muted,
+        broker_restarted,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedBuddySheet {
+    buddy_id: String,
+    sheet_blake3: String,
+    decoded: DecodedPng,
+}
+
+struct ExtractedSpriteFrame {
+    width: u16,
+    height: u16,
+    pixels: Vec<u16>,
+    bob: (i16, i16),
 }
 
 /// Telemetry summary of hardware push gating exposed in `buddy.status`.
@@ -381,11 +577,16 @@ pub struct HwDisplayPusher {
     lease_acquired_mono_ms: Option<u64>,
     lease_acquire_inflight: Option<(u8, u64)>,
     lease_retry_after_ms: u64,
+    lease_retry_tier: Option<u8>,
     uploaded_asset_hashes: BTreeSet<String>,
     last_drawn_frame: Option<(String, Vec<DrawCmd>)>,
     upload_calls: u64,
     draw_calls: u64,
     suppressed_when_inactive: u64,
+    cached_sheet: Option<CachedBuddySheet>,
+    ambient_frame_idx: u16,
+    last_ambient_draw_ms: u64,
+    ambient_frame_count: u16,
 }
 
 impl HwDisplayPusher {
@@ -416,6 +617,7 @@ impl HwDisplayPusher {
             self.lease_acquired_mono_ms = None;
             self.lease_acquire_inflight = None;
             self.lease_retry_after_ms = 0;
+            self.lease_retry_tier = None;
             self.last_drawn_frame = None;
         }
     }
@@ -432,6 +634,7 @@ impl HwDisplayPusher {
         self.lease_acquired_mono_ms = Some(now_mono_ms);
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = 0;
+        self.lease_retry_tier = None;
     }
 
     /// Clears the cached lease immediately so the next tick can re-acquire cleanly.
@@ -441,17 +644,26 @@ impl HwDisplayPusher {
         self.lease_acquired_mono_ms = None;
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = 0;
+        self.lease_retry_tier = None;
         self.last_drawn_frame = None;
     }
 
-    /// Clears the cached lease after a `ResErr` and arms a short retry backoff.
-    pub fn record_lease_error(&mut self, now_mono_ms: u64) {
-        self.active_tier = None;
-        self.active_lease_id = None;
-        self.lease_acquired_mono_ms = None;
+    fn record_lease_acquire_failed(&mut self, requested_tier: u8, now_mono_ms: u64) {
+        let inflight_matches = self
+            .lease_acquire_inflight
+            .is_some_and(|(tier, _)| tier == requested_tier);
+        if !inflight_matches {
+            return;
+        }
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = now_mono_ms.saturating_add(HW_LEASE_ERR_BACKOFF_MS);
-        self.last_drawn_frame = None;
+        self.lease_retry_tier = Some(requested_tier);
+        if self.active_tier == Some(requested_tier) {
+            self.active_tier = None;
+            self.active_lease_id = None;
+            self.lease_acquired_mono_ms = None;
+            self.last_drawn_frame = None;
+        }
     }
 
     /// Removes a failed `hw.asset_upload` digest from the dedup cache so it can be retried.
@@ -493,7 +705,7 @@ impl HwDisplayPusher {
         owner_pid: i32,
         pidversion: i32,
         now_mono_ms: u64,
-    ) -> Option<OutboundHwCall> {
+    ) -> Option<HwIntent> {
         if !self.hw_display_active {
             self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
             return None;
@@ -504,7 +716,11 @@ impl HwDisplayPusher {
         {
             return None;
         }
-        if now_mono_ms < self.lease_retry_after_ms {
+        if now_mono_ms < self.lease_retry_after_ms
+            && self
+                .lease_retry_tier
+                .is_none_or(|retry_tier| retry_tier == tier)
+        {
             return None;
         }
         if let Some((inflight_tier, sent_ms)) = self.lease_acquire_inflight {
@@ -515,37 +731,28 @@ impl HwDisplayPusher {
             }
         }
         self.lease_acquire_inflight = Some((tier, now_mono_ms));
-        let mut args = Map::new();
-        args.insert("tier".into(), Value::from(tier));
-        args.insert("owner_id".into(), Value::String("buddy".into()));
-        args.insert("owner_pid".into(), Value::from(owner_pid.max(1)));
-        args.insert("pidversion".into(), Value::from(pidversion));
-        args.insert("ttl_ms".into(), Value::from(DEFAULT_HW_LEASE_TTL_MS));
-        args.insert("audio_policy".into(), Value::String("allow".into()));
-        Some(OutboundHwCall {
-            service_id: HW_SERVICE_ID.to_owned(),
-            action: "lease_acquire".to_owned(),
-            arguments: args,
-            asset_digest: None,
+        Some(HwIntent::LeaseAcquire {
+            tier,
+            owner_id: HW_OWNER_ID.to_owned(),
+            owner_pid: owner_pid.max(1),
+            pidversion,
+            ttl_ms: DEFAULT_HW_LEASE_TTL_MS,
+            audio_policy: "allow".to_owned(),
         })
     }
 
     /// Plans a `hw.lease_release` call if a lease is currently held.
-    pub fn plan_lease_release(&mut self) -> Option<OutboundHwCall> {
+    pub fn plan_lease_release(&mut self) -> Option<HwIntent> {
         let lease_id = self.active_lease_id.take()?;
         self.active_tier = None;
         self.lease_acquired_mono_ms = None;
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = 0;
+        self.lease_retry_tier = None;
         self.last_drawn_frame = None;
-        let mut args = Map::new();
-        args.insert("lease_id".into(), Value::String(lease_id));
-        args.insert("owner_id".into(), Value::String("buddy".into()));
-        Some(OutboundHwCall {
-            service_id: HW_SERVICE_ID.to_owned(),
-            action: "lease_release".to_owned(),
-            arguments: args,
-            asset_digest: None,
+        Some(HwIntent::LeaseRelease {
+            lease_id,
+            owner_id: HW_OWNER_ID.to_owned(),
         })
     }
 
@@ -561,7 +768,7 @@ impl HwDisplayPusher {
         width: u16,
         height: u16,
         pixels_rgb565: &[u16],
-    ) -> Result<Option<(String, Option<OutboundHwCall>)>, BuddyError> {
+    ) -> Result<Option<(String, Option<HwIntent>)>, BuddyError> {
         if !self.hw_display_active {
             self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
             return Ok(None);
@@ -584,20 +791,13 @@ impl HwDisplayPusher {
         self.uploaded_asset_hashes.insert(digest.clone());
         self.upload_calls = self.upload_calls.saturating_add(1);
 
-        let mut args = Map::new();
-        args.insert("width".into(), Value::from(width));
-        args.insert("height".into(), Value::from(height));
-        args.insert(
-            "pixels_rgb565".into(),
-            Value::Array(pixels_rgb565.iter().copied().map(Value::from).collect()),
-        );
         Ok(Some((
             digest.clone(),
-            Some(OutboundHwCall {
-                service_id: HW_SERVICE_ID.to_owned(),
-                action: "asset_upload".to_owned(),
-                arguments: args,
-                asset_digest: Some(digest),
+            Some(HwIntent::AssetUpload {
+                digest,
+                width,
+                height,
+                pixels_rgb565: pixels_rgb565.to_vec(),
             }),
         )))
     }
@@ -612,7 +812,7 @@ impl HwDisplayPusher {
         quip: Option<&str>,
         stats: TamagotchiStats,
         badge: Option<(&str, (i16, i16))>,
-    ) -> Result<Option<OutboundHwCall>, BuddyError> {
+    ) -> Result<Option<HwIntent>, BuddyError> {
         if !self.hw_display_active {
             self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
             return Ok(None);
@@ -867,7 +1067,7 @@ impl HwDisplayPusher {
     pub fn plan_interactive_draw(
         &mut self,
         frame: &MiniGameFrame,
-    ) -> Result<Option<OutboundHwCall>, BuddyError> {
+    ) -> Result<Option<HwIntent>, BuddyError> {
         self.plan_interactive_draw_with_sprite(frame, None)
     }
 
@@ -876,7 +1076,7 @@ impl HwDisplayPusher {
         &mut self,
         frame: &MiniGameFrame,
         sprite_blake3: Option<&str>,
-    ) -> Result<Option<OutboundHwCall>, BuddyError> {
+    ) -> Result<Option<HwIntent>, BuddyError> {
         if !self.hw_display_active {
             self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
             return Ok(None);
@@ -895,7 +1095,7 @@ impl HwDisplayPusher {
         &mut self,
         lease_id: String,
         commands: &[DrawCmd],
-    ) -> Result<Option<OutboundHwCall>, BuddyError> {
+    ) -> Result<Option<HwIntent>, BuddyError> {
         // Suppress identical back-to-back frames on the same lease so idle ticks never spam `hw.draw`.
         if let Some((last_lease_id, last_cmds)) = &self.last_drawn_frame {
             if last_lease_id == &lease_id && last_cmds.as_slice() == commands {
@@ -905,20 +1105,450 @@ impl HwDisplayPusher {
         for cmd in commands {
             cmd.validate()?;
         }
-        let encoded_commands = serde_json::to_value(commands)
-            .map_err(|err| BuddyError::json("serialize hw.draw commands", err))?;
         self.draw_calls = self.draw_calls.saturating_add(1);
-        let mut args = Map::new();
-        args.insert("lease_id".into(), Value::String(lease_id.clone()));
-        args.insert("commands".into(), encoded_commands);
-        self.last_drawn_frame = Some((lease_id, commands.to_vec()));
-        Ok(Some(OutboundHwCall {
-            service_id: HW_SERVICE_ID.to_owned(),
-            action: "draw".to_owned(),
-            arguments: args,
-            asset_digest: None,
+        self.last_drawn_frame = Some((lease_id.clone(), commands.to_vec()));
+        Ok(Some(HwIntent::Draw {
+            lease_id,
+            commands: commands.to_vec(),
         }))
     }
+
+    fn projection_active(&self, view: &BuddyHwView<'_>) -> bool {
+        self.hw_display_active && view.habitat_active
+    }
+
+    fn desired_tier(view: &BuddyHwView<'_>) -> u8 {
+        if view.minigame_frame.is_some() {
+            HW_TIER_INTERACTIVE
+        } else {
+            HW_TIER_AMBIENT
+        }
+    }
+
+    /// Applies a parsed `hw.display_active` delta and returns the follow-up intents.
+    pub fn on_display_state_delta(
+        &mut self,
+        delta: HwDisplayStateDelta,
+        view: &BuddyHwView<'_>,
+    ) -> Result<Vec<HwIntent>, BuddyError> {
+        if delta.broker_restarted {
+            self.clear_lease();
+        }
+        self.set_display_active(delta.active);
+        self.sync(view, false)
+    }
+
+    /// Reconciles habitat, tier, lease, sprite cache, upload dedup, and immediate draw.
+    pub fn sync(
+        &mut self,
+        view: &BuddyHwView<'_>,
+        reset_anim: bool,
+    ) -> Result<Vec<HwIntent>, BuddyError> {
+        if reset_anim {
+            self.ambient_frame_idx = 0;
+            self.cached_sheet = None;
+            self.last_drawn_frame = None;
+        }
+        let mut intents = Vec::new();
+        if !self.projection_active(view) {
+            if self.hw_display_active {
+                self.suppressed_when_inactive = self.suppressed_when_inactive.saturating_add(1);
+            }
+            if let Some(release) = self.plan_lease_release() {
+                intents.push(release);
+            }
+            return Ok(intents);
+        }
+
+        let desired = Self::desired_tier(view);
+        if self.has_active_lease() && self.active_tier != Some(desired) {
+            if let Some(release) = self.plan_lease_release() {
+                intents.push(release);
+            }
+        }
+        if let Some(acquire) =
+            self.plan_lease_acquire(desired, view.owner_pid, view.owner_pidversion, view.now_ms)
+        {
+            intents.push(acquire);
+        }
+        if self.active_tier == Some(desired) && self.has_active_lease() {
+            self.push_current_frame(view, &mut intents)?;
+        } else if desired == HW_TIER_AMBIENT {
+            self.push_ambient_upload_only(view, &mut intents)?;
+        }
+        Ok(intents)
+    }
+
+    /// Advances lease renewal, 3 Hz ambient cadence, and lease-error backoff retry.
+    pub fn tick(&mut self, view: &BuddyHwView<'_>) -> Result<Vec<HwIntent>, BuddyError> {
+        let mut intents = Vec::new();
+        if !self.projection_active(view) {
+            return Ok(intents);
+        }
+        let desired = Self::desired_tier(view);
+        let needs_acquire = !self.has_active_lease()
+            || self.active_tier != Some(desired)
+            || self.needs_lease_renewal(view.now_ms);
+        if needs_acquire {
+            if self.has_active_lease() && self.active_tier != Some(desired) {
+                if let Some(release) = self.plan_lease_release() {
+                    intents.push(release);
+                }
+            }
+            if let Some(acquire) =
+                self.plan_lease_acquire(desired, view.owner_pid, view.owner_pidversion, view.now_ms)
+            {
+                intents.push(acquire);
+            }
+        }
+        if view.minigame_frame.is_some() {
+            if self.active_tier == Some(HW_TIER_INTERACTIVE) && self.has_active_lease() {
+                self.push_current_frame(view, &mut intents)?;
+            }
+            return Ok(intents);
+        }
+        if self.active_tier == Some(HW_TIER_AMBIENT) && self.has_active_lease() {
+            let anim_due = ambient_animation_frames(view) > 1
+                && view.now_ms.saturating_sub(self.last_ambient_draw_ms) >= AMBIENT_ANIM_STEP_MS;
+            if anim_due {
+                self.ambient_frame_idx = self.ambient_frame_idx.wrapping_add(1);
+                self.last_ambient_draw_ms = view.now_ms;
+                self.push_current_frame(view, &mut intents)?;
+            }
+        }
+        Ok(intents)
+    }
+
+    /// Applies a typed hardware reply, drawing immediately or releasing a stale grant.
+    pub fn on_reply(
+        &mut self,
+        reply: HwReply,
+        view: &BuddyHwView<'_>,
+    ) -> Result<Vec<HwIntent>, BuddyError> {
+        match reply {
+            HwReply::LeaseAcquired {
+                requested_tier,
+                resolved_tier,
+                lease_id,
+            } => {
+                let inflight_matches = self
+                    .lease_acquire_inflight
+                    .is_some_and(|(tier, _)| tier == requested_tier);
+                let held_same_lease = self.active_lease_id.as_deref() == Some(lease_id.as_str());
+                if !inflight_matches && !held_same_lease {
+                    return Ok(vec![HwIntent::LeaseRelease {
+                        lease_id,
+                        owner_id: HW_OWNER_ID.to_owned(),
+                    }]);
+                }
+                self.record_lease_acquired(resolved_tier, lease_id, view.now_ms);
+                let desired = Self::desired_tier(view);
+                let should_release = !self.projection_active(view)
+                    || (resolved_tier == HW_TIER_INTERACTIVE && view.minigame_frame.is_none())
+                    || (resolved_tier != desired
+                        && view.minigame_frame.is_none()
+                        && resolved_tier == HW_TIER_INTERACTIVE);
+                if should_release || !self.projection_active(view) {
+                    let mut intents = Vec::new();
+                    if let Some(release) = self.plan_lease_release() {
+                        intents.push(release);
+                    }
+                    return Ok(intents);
+                }
+                if resolved_tier != desired {
+                    return self.sync(view, false);
+                }
+                let mut intents = Vec::new();
+                if resolved_tier == HW_TIER_AMBIENT {
+                    self.last_ambient_draw_ms = view.now_ms;
+                }
+                self.push_current_frame(view, &mut intents)?;
+                Ok(intents)
+            }
+            HwReply::LeaseAcquireFailed { requested_tier } => {
+                self.record_lease_acquire_failed(requested_tier, view.now_ms);
+                Ok(Vec::new())
+            }
+            HwReply::AssetUploadFailed { digest } => {
+                self.rollback_asset_upload(&digest);
+                Ok(Vec::new())
+            }
+            HwReply::DrawFailed { lease_id } => {
+                if self.active_lease_id.as_deref() == Some(lease_id.as_str()) {
+                    self.clear_lease();
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Releases any held lease on daemon shutdown.
+    pub fn shutdown(&mut self) -> Vec<HwIntent> {
+        self.plan_lease_release().into_iter().collect()
+    }
+
+    /// Next hardware deadline in milliseconds from `view.now_ms`, or `None` when idle.
+    #[must_use]
+    pub fn next_deadline_ms(&self, view: &BuddyHwView<'_>) -> Option<u64> {
+        if !self.projection_active(view) {
+            return None;
+        }
+        let mut next: Option<u64> = None;
+        let mut consider = |remain: u64| {
+            let clamped = remain.max(1);
+            next = Some(match next {
+                Some(cur) => cur.min(clamped),
+                None => clamped,
+            });
+        };
+        if let Some(acquired_ms) = self.lease_acquired_mono_ms {
+            if self.active_lease_id.is_some() {
+                let elapsed = view.now_ms.saturating_sub(acquired_ms);
+                consider(HW_LEASE_RENEW_AFTER_MS.saturating_sub(elapsed));
+            }
+        }
+        if view.minigame_frame.is_none()
+            && self.active_tier == Some(HW_TIER_AMBIENT)
+            && ambient_animation_frames(view) > 1
+        {
+            let elapsed = view.now_ms.saturating_sub(self.last_ambient_draw_ms);
+            consider(AMBIENT_ANIM_STEP_MS.saturating_sub(elapsed));
+        }
+        if let Some((_, sent_ms)) = self.lease_acquire_inflight {
+            let elapsed = view.now_ms.saturating_sub(sent_ms);
+            consider(HW_LEASE_INFLIGHT_TIMEOUT_MS.saturating_sub(elapsed));
+        }
+        if view.now_ms < self.lease_retry_after_ms {
+            consider(self.lease_retry_after_ms.saturating_sub(view.now_ms));
+        }
+        next
+    }
+
+    fn push_current_frame(
+        &mut self,
+        view: &BuddyHwView<'_>,
+        intents: &mut Vec<HwIntent>,
+    ) -> Result<(), BuddyError> {
+        if let Some(frame) = view.minigame_frame {
+            let sprite_hash = self.plan_minigame_sprite_upload(view, frame, intents)?;
+            if let Some(draw) =
+                self.plan_interactive_draw_with_sprite(frame, sprite_hash.as_deref())?
+            {
+                intents.push(draw);
+            }
+            return Ok(());
+        }
+        self.push_ambient(view, intents)
+    }
+
+    fn push_ambient_upload_only(
+        &mut self,
+        view: &BuddyHwView<'_>,
+        intents: &mut Vec<HwIntent>,
+    ) -> Result<(), BuddyError> {
+        let _ = self.prepare_ambient_sprite(view, intents)?;
+        Ok(())
+    }
+
+    fn push_ambient(
+        &mut self,
+        view: &BuddyHwView<'_>,
+        intents: &mut Vec<HwIntent>,
+    ) -> Result<(), BuddyError> {
+        let sprite = self.prepare_ambient_sprite(view, intents)?;
+        if let Some(draw) = self.plan_ambient_draw(
+            view.buddy_label,
+            view.pose,
+            view.biome_id,
+            view.quip,
+            view.stats,
+            Some((sprite.digest.as_str(), sprite.bob)),
+        )? {
+            intents.push(draw);
+        }
+        Ok(())
+    }
+
+    fn prepare_ambient_sprite(
+        &mut self,
+        view: &BuddyHwView<'_>,
+        intents: &mut Vec<HwIntent>,
+    ) -> Result<PreparedSprite, BuddyError> {
+        let palette = resolve_oled_biome_palette(view.biome_id);
+        let sprite = self
+            .extract_active_buddy_frame(
+                view,
+                view.pose,
+                view.animation,
+                self.ambient_frame_idx,
+                palette.bg_rgb,
+            )
+            .unwrap_or_else(|| {
+                let accent = rgb8_to_rgb565(
+                    palette.accent_rgb.0,
+                    palette.accent_rgb.1,
+                    palette.accent_rgb.2,
+                );
+                ExtractedSpriteFrame {
+                    width: 16,
+                    height: 16,
+                    pixels: vec![accent; 16 * 16],
+                    bob: (0, 0),
+                }
+            });
+        let digest = if let Some((digest, upload_opt)) =
+            self.plan_asset_upload(sprite.width, sprite.height, &sprite.pixels)?
+        {
+            if let Some(upload) = upload_opt {
+                intents.push(upload);
+            }
+            digest
+        } else {
+            compute_hw_asset_blake3(sprite.width, sprite.height, &sprite.pixels)
+        };
+        Ok(PreparedSprite {
+            digest,
+            bob: sprite.bob,
+        })
+    }
+
+    fn plan_minigame_sprite_upload(
+        &mut self,
+        view: &BuddyHwView<'_>,
+        frame: &MiniGameFrame,
+        intents: &mut Vec<HwIntent>,
+    ) -> Result<Option<String>, BuddyError> {
+        if !self.projection_active(view) {
+            return Ok(None);
+        }
+        let (pose, anim) = if frame.jumping || frame.game_over {
+            ("alarmed", "alarmed")
+        } else {
+            ("working", "typing")
+        };
+        let frame_col = (frame.tick / 3) as u16;
+        let Some(sprite) =
+            self.extract_active_buddy_frame(view, pose, anim, frame_col, (16, 22, 34))
+        else {
+            return Ok(None);
+        };
+        let Some((digest, upload_opt)) =
+            self.plan_asset_upload(sprite.width, sprite.height, &sprite.pixels)?
+        else {
+            return Ok(None);
+        };
+        if let Some(upload) = upload_opt {
+            intents.push(upload);
+        }
+        Ok(Some(digest))
+    }
+
+    fn extract_active_buddy_frame(
+        &mut self,
+        view: &BuddyHwView<'_>,
+        pose: &str,
+        animation: &str,
+        frame_col: u16,
+        bg_rgb: (u8, u8, u8),
+    ) -> Option<ExtractedSpriteFrame> {
+        let buddy = view.snapshot.buddies.get(view.buddy_id)?;
+        let dir_rel = view
+            .snapshot
+            .dir_to_pack
+            .iter()
+            .find_map(|(rel, (kind, id))| {
+                (*kind == owo_packs::PackKind::Buddy && id == view.buddy_id).then_some(rel.as_str())
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("global/buddies/{}", view.buddy_id));
+        let rel_asset = format!("{dir_rel}/{}", buddy.sprite.sheet_path);
+        let digest = view
+            .snapshot
+            .assets
+            .get(&rel_asset)
+            .map(|e| e.blake3.clone())
+            .unwrap_or_default();
+        let anim_spec = buddy.sprite.animations.get(animation);
+        let row = anim_spec.and_then(|a| u16::try_from(a.row).ok());
+        let anim_frames = anim_spec
+            .and_then(|a| u16::try_from(a.frames).ok())
+            .unwrap_or(1)
+            .max(1);
+        self.ambient_frame_count = anim_frames;
+        let col = frame_col % anim_frames;
+        let bob_offset = anim_spec
+            .and_then(|a| a.bob.as_ref())
+            .filter(|b| !b.is_empty())
+            .and_then(|b| b.get(usize::from(col) % b.len()))
+            .map_or((0i16, 0i16), |offset| {
+                let dx = i16::try_from(offset.dx.clamp(-8, 8)).unwrap_or(0);
+                let dy = i16::try_from(offset.dy.clamp(-8, 8)).unwrap_or(0);
+                (dx, dy)
+            });
+        let fw = u16::try_from(buddy.sprite.frame_w).unwrap_or(64).max(1);
+        let fh = u16::try_from(buddy.sprite.frame_h).unwrap_or(64).max(1);
+        let sheet_path = view
+            .buddy_root
+            .join(&dir_rel)
+            .join(&buddy.sprite.sheet_path);
+        let cache_key = if digest.is_empty() { rel_asset } else { digest };
+        let cache_hit = self
+            .cached_sheet
+            .as_ref()
+            .is_some_and(|c| c.buddy_id == view.buddy_id && c.sheet_blake3 == cache_key);
+        if !cache_hit {
+            let bytes = read_regular_file_nofollow(&sheet_path, 16 * 1024 * 1024)?;
+            let decoded = decode_png_rgba8(&bytes).ok()?;
+            self.cached_sheet = Some(CachedBuddySheet {
+                buddy_id: view.buddy_id.to_owned(),
+                sheet_blake3: cache_key,
+                decoded,
+            });
+        }
+        let cached = self.cached_sheet.as_ref()?;
+        let (width, height, pixels) =
+            extract_pose_frame_rgb565(&cached.decoded, pose, animation, row, col, (fw, fh), bg_rgb)
+                .ok()?;
+        Some(ExtractedSpriteFrame {
+            width,
+            height,
+            pixels,
+            bob: bob_offset,
+        })
+    }
+}
+
+struct PreparedSprite {
+    digest: String,
+    bob: (i16, i16),
+}
+
+fn ambient_animation_frames(view: &BuddyHwView<'_>) -> u16 {
+    view.snapshot
+        .buddies
+        .get(view.buddy_id)
+        .and_then(|buddy| buddy.sprite.animations.get(view.animation))
+        .and_then(|anim| u16::try_from(anim.frames).ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > u64::try_from(max_bytes).ok()? {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let n = file
+        .take(u64::try_from(max_bytes).ok()?.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    (n <= max_bytes).then_some(buf)
 }
 
 fn sanitize_oled_text(input: &str, max_chars: usize) -> String {
@@ -949,7 +1579,11 @@ fn append_oled_pixel_heart(
     let color_at = |ch: u8| -> Option<u16> {
         match ch {
             b'.' => None,
-            b'O' => Some(if filled { outline_filled } else { outline_empty }),
+            b'O' => Some(if filled {
+                outline_filled
+            } else {
+                outline_empty
+            }),
             b'H' => Some(if filled { highlight } else { empty_fill }),
             b'F' => Some(if filled { fill_main } else { empty_fill }),
             b'S' => Some(if filled { fill_shade } else { empty_fill }),
@@ -1211,7 +1845,9 @@ mod tests {
                 Some((&digest, (0, 0))),
             )?
             .ok_or("expected outbound hw.draw")?;
-        let cmds: Vec<DrawCmd> = serde_json::from_value(call.arguments["commands"].clone())?;
+        let HwIntent::Draw { commands: cmds, .. } = call else {
+            return Err("expected HwIntent::Draw".into());
+        };
         assert!(cmds.iter().any(
             |c| matches!(c, DrawCmd::BlitAsset { asset_blake3, .. } if asset_blake3 == &digest)
         ));
@@ -1258,30 +1894,319 @@ mod tests {
                 Some((&digest, (2, -2))),
             )?
             .ok_or("expected full-hearts hw.draw")?;
-        let full_cmds: Vec<DrawCmd> = serde_json::from_value(full_call.arguments["commands"].clone())?;
+        let HwIntent::Draw {
+            commands: full_cmds,
+            ..
+        } = full_call
+        else {
+            return Err("expected full-hearts HwIntent::Draw".into());
+        };
         assert!(
             full_cmds.len() <= 255,
             "OLED ambient frame command count {} exceeds wire byte cap",
             full_cmds.len()
         );
         // Conservative COBS wire estimate: each FillRect=11B, DrawRect=12B, BlitAsset=37B, Clear=3B, Present=1B, DrawText=8+len.
-        let estimated_wire_bytes: usize = 2
-            + full_cmds
-                .iter()
-                .map(|c| match c {
-                    DrawCmd::Clear { .. } => 3,
-                    DrawCmd::FillRect { .. } => 11,
-                    DrawCmd::DrawRect { .. } => 12,
-                    DrawCmd::BlitAsset { .. } => 37,
-                    DrawCmd::DrawText { text, .. } => 8 + text.len(),
-                    DrawCmd::Present => 1,
-                    _ => 16,
-                })
-                .sum::<usize>();
+        let estimated_wire_bytes: usize = 2 + full_cmds
+            .iter()
+            .map(|c| match c {
+                DrawCmd::Clear { .. } => 3,
+                DrawCmd::FillRect { .. } => 11,
+                DrawCmd::DrawRect { .. } => 12,
+                DrawCmd::BlitAsset { .. } => 37,
+                DrawCmd::DrawText { text, .. } => 8 + text.len(),
+                DrawCmd::Present => 1,
+                _ => 16,
+            })
+            .sum::<usize>();
         assert!(
             estimated_wire_bytes < 2_000,
             "worst-case 3-heart OLED frame estimated {estimated_wire_bytes}B >= 2000B COBS packet budget"
         );
+        Ok(())
+    }
+
+    fn empty_snapshot() -> PackIndexSnapshot {
+        PackIndexSnapshot::default()
+    }
+
+    fn test_view<'a>(
+        snapshot: &'a PackIndexSnapshot,
+        habitat_active: bool,
+        now_ms: u64,
+        minigame_frame: Option<&'a MiniGameFrame>,
+    ) -> BuddyHwView<'a> {
+        BuddyHwView {
+            habitat_active,
+            minigame_frame,
+            buddy_id: "pincer",
+            buddy_label: "Pincer",
+            pose: "working",
+            animation: "typing",
+            biome_id: "ancient-temple",
+            quip: None,
+            stats: TamagotchiStats::default(),
+            buddy_root: Path::new("/tmp/owo-hw-push-test-root"),
+            snapshot,
+            owner_pid: 42,
+            owner_pidversion: 1,
+            now_ms,
+        }
+    }
+
+    #[test]
+    fn fsm_gates_uploads_and_draws_until_habitat_and_display_are_active(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        let view = test_view(&snapshot, false, 1_000, None);
+        let idle = pusher.sync(&view, false)?;
+        assert!(idle.is_empty());
+        assert_eq!(pusher.status().upload_calls, 0);
+        assert_eq!(pusher.status().draw_calls, 0);
+
+        pusher.set_display_active(true);
+        let display_only = pusher.sync(&view, false)?;
+        assert!(display_only.is_empty());
+
+        let habitat_view = test_view(&snapshot, true, 1_000, None);
+        let acquire = pusher.sync(&habitat_view, false)?;
+        assert!(
+            acquire
+                .iter()
+                .any(|intent| matches!(intent, HwIntent::LeaseAcquire { tier: 1, .. })),
+            "habitat+display must acquire Tier 1; got {acquire:?}"
+        );
+        assert!(
+            acquire
+                .iter()
+                .all(|intent| !matches!(intent, HwIntent::Draw { .. })),
+            "draws stay gated until the lease is confirmed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_draw_failed_does_not_clobber_newer_tier1_lease(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let view = test_view(&snapshot, true, 5_000, None);
+        pusher.record_lease_acquired(2, "lease_t2_old".to_owned(), 5_000);
+        pusher.record_lease_acquired(1, "lease_t1_new".to_owned(), 5_100);
+        let ignored = pusher.on_reply(
+            HwReply::DrawFailed {
+                lease_id: "lease_t2_old".to_owned(),
+            },
+            &view,
+        )?;
+        assert!(ignored.is_empty());
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_t1_new")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_or_rejected_lease_acquire_failed_keeps_unrelated_lease(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let view = test_view(&snapshot, true, 8_000, None);
+        pusher.record_lease_acquired(1, "lease_t1_active".to_owned(), 8_000);
+        let _ = pusher.plan_lease_acquire(2, 42, 1, 8_000);
+        let _ = pusher.on_reply(HwReply::LeaseAcquireFailed { requested_tier: 2 }, &view)?;
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_t1_active")
+        );
+
+        pusher.record_lease_acquired(2, "lease_t2_active".to_owned(), 8_100);
+        let _ = pusher.on_reply(
+            HwReply::LeaseAcquireFailed { requested_tier: 1 },
+            &test_view(&snapshot, true, 8_100, None),
+        )?;
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_t2_active")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lease_acquired_does_not_clobber_newer_tier1_lease(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let view = test_view(&snapshot, true, 6_000, None);
+        let _ = pusher.sync(&view, false)?;
+        pusher.record_lease_acquired(1, "lease_t1_new".to_owned(), 6_000);
+        let released = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 2,
+                resolved_tier: 2,
+                lease_id: "lease_t2_old".to_owned(),
+            },
+            &view,
+        )?;
+        assert!(matches!(
+            released.as_slice(),
+            [HwIntent::LeaseRelease { lease_id, .. }] if lease_id == "lease_t2_old"
+        ));
+        assert_eq!(
+            pusher.status().active_lease_id.as_deref(),
+            Some("lease_t1_new")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inflight_lease_acquired_after_habitat_off_releases_immediately(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = empty_snapshot();
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        let active = test_view(&snapshot, true, 9_000, None);
+        let _ = pusher.sync(&active, false)?;
+        let inactive = test_view(&snapshot, false, 9_050, None);
+        let released = pusher.on_reply(
+            HwReply::LeaseAcquired {
+                requested_tier: 1,
+                resolved_tier: 1,
+                lease_id: "lease_inflight_stale".to_owned(),
+            },
+            &inactive,
+        )?;
+        assert!(matches!(
+            released.as_slice(),
+            [HwIntent::LeaseRelease { lease_id, .. }] if lease_id == "lease_inflight_stale"
+        ));
+        assert!(pusher.status().active_lease_id.is_none());
+        Ok(())
+    }
+
+    fn pincer_snapshot() -> Result<PackIndexSnapshot, Box<dyn std::error::Error>> {
+        let spec = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("workspace root")?
+            .join("spec/buddies/pincer/buddy.json");
+        let buddy: owo_packs::BuddyPersonality =
+            serde_json::from_str(&std::fs::read_to_string(spec)?)?;
+        let mut snapshot = PackIndexSnapshot::default();
+        snapshot.buddies.insert("pincer".to_owned(), buddy);
+        snapshot.dir_to_pack.insert(
+            "global/buddies/pincer".to_owned(),
+            (owo_packs::PackKind::Buddy, "pincer".to_owned()),
+        );
+        Ok(snapshot)
+    }
+
+    #[test]
+    fn next_deadline_uses_ambient_cadence_and_lease_renewal(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = pincer_snapshot()?;
+        let mut pusher = HwDisplayPusher::default();
+        pusher.set_display_active(true);
+        pusher.record_lease_acquired(1, "lease_t1_deadline".to_owned(), 10_000);
+        pusher.last_ambient_draw_ms = 10_000;
+        let view_now = test_view(&snapshot, true, 10_000, None);
+        assert_eq!(pusher.next_deadline_ms(&view_now), Some(330));
+        let view_later = test_view(&snapshot, true, 10_200, None);
+        assert_eq!(pusher.next_deadline_ms(&view_later), Some(130));
+
+        let mut static_buddy = snapshot.buddies.get("pincer").cloned().ok_or("pincer")?;
+        if let Some(typing) = static_buddy.sprite.animations.get_mut("typing") {
+            typing.frames = 1;
+        }
+        let mut static_snapshot = snapshot.clone();
+        static_snapshot
+            .buddies
+            .insert("pincer".to_owned(), static_buddy);
+        let static_view = test_view(&static_snapshot, true, 10_000, None);
+        assert_eq!(pusher.next_deadline_ms(&static_view), Some(20_000));
+        Ok(())
+    }
+
+    #[test]
+    fn hw_intent_round_trips_to_service_call_arguments() -> Result<(), Box<dyn std::error::Error>> {
+        let acquire = HwIntent::LeaseAcquire {
+            tier: 2,
+            owner_id: HW_OWNER_ID.to_owned(),
+            owner_pid: 7,
+            pidversion: 1,
+            ttl_ms: DEFAULT_HW_LEASE_TTL_MS,
+            audio_policy: "allow".to_owned(),
+        };
+        let args = acquire.to_arguments()?;
+        assert_eq!(args.get("tier").and_then(Value::as_u64), Some(2));
+        let draw = HwIntent::Draw {
+            lease_id: "lease_draw".to_owned(),
+            commands: vec![DrawCmd::Present],
+        };
+        let draw_args = draw.to_arguments()?;
+        assert_eq!(
+            draw_args.get("lease_id").and_then(Value::as_str),
+            Some("lease_draw")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fsm_fuzz_stale_replies_never_clobber_newer_lease() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let snapshot = empty_snapshot();
+        let mut rng = 0xC0FFEE_u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            rng
+        };
+        for case in 0..128u64 {
+            let mut pusher = HwDisplayPusher::default();
+            pusher.set_display_active(true);
+            let mut now = 1_000 + case;
+            let view = test_view(&snapshot, true, now, None);
+            let _ = pusher.sync(&view, false)?;
+            pusher.record_lease_acquired(2, format!("lease_t2_{case}"), now);
+            now = now.saturating_add(10);
+            pusher.record_lease_acquired(1, format!("lease_t1_{case}"), now);
+            let held = format!("lease_t1_{case}");
+            for _ in 0..8 {
+                let view = test_view(&snapshot, true, now, None);
+                match next() % 5 {
+                    0 => {
+                        let _ = pusher.on_reply(
+                            HwReply::DrawFailed {
+                                lease_id: format!("lease_t2_{case}"),
+                            },
+                            &view,
+                        )?;
+                    }
+                    1 => {
+                        let _ = pusher
+                            .on_reply(HwReply::LeaseAcquireFailed { requested_tier: 2 }, &view)?;
+                    }
+                    2 => {
+                        let _ = pusher.tick(&view)?;
+                    }
+                    3 => {
+                        let _ = pusher.sync(&view, false)?;
+                    }
+                    _ => {
+                        now = now.saturating_add(next() % 400);
+                    }
+                }
+                assert_eq!(
+                    pusher.status().active_lease_id.as_deref(),
+                    Some(held.as_str()),
+                    "stale replies must keep the newer Tier 1 lease in case {case}"
+                );
+            }
+        }
         Ok(())
     }
 }

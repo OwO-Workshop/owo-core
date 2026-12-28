@@ -53,7 +53,8 @@ pub use error::BuddyError;
 pub use hash::{blake3_hash, blake3_hex, rgb8_to_rgb565};
 pub use hw_push::{
     DEFAULT_HW_LEASE_TTL_MS, HW_LEASE_RENEW_AFTER_MS, HW_SERVICE_ID, HW_TIER_AMBIENT,
-    HW_TIER_INTERACTIVE, HwDisplayPusher, HwPushStatus, OutboundHwCall, compute_hw_asset_blake3,
+    HW_TIER_INTERACTIVE, BuddyHwView, HwDisplayPusher, HwDisplayStateDelta, HwIntent, HwPushStatus,
+    HwReply, compute_hw_asset_blake3, parse_hw_display_state_delta,
 };
 pub use llm_worker::{
     AMBIENT_COOLDOWN_MS, AMBIENT_MAX_TOKENS, ASK_MAX_TOKENS, AmbientLlmRequest, AmbientLlmResult,
