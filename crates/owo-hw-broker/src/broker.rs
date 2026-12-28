@@ -2462,6 +2462,12 @@ fn serve_hw_session(
             }
             Envelope::Pong { .. } | Envelope::Notify { .. } => {}
             Envelope::Req { id, method, params } => {
+                if published.reported_input_monitoring.is_none()
+                    && published.pending_perm_report.is_none()
+                {
+                    // Auth may have come online after hw registered; retry on the next inbound RPC.
+                    published.auth_online = true;
+                }
                 published.clear_perm_report_hold();
                 if method == "service.call" {
                     let action = params

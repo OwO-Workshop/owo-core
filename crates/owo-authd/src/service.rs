@@ -2030,14 +2030,31 @@ impl<K: KeychainBackend> AuthService<K> {
             None
         };
         let rows = self.store.list_host_permissions(&host_id, None)?;
-        let rows: Vec<_> = rows
-            .into_iter()
-            .filter(|rec| {
-                canonical_filter.as_ref().is_none_or(|want| {
-                    owo_ctl::tcc_gate::permissions::canonical_bundle_id(&rec.bundle_id) == *want
-                })
-            })
-            .collect();
+        let mut deduped: BTreeMap<(String, String), HostPermissionRecord> = BTreeMap::new();
+        for rec in rows {
+            let canonical = owo_ctl::tcc_gate::permissions::canonical_bundle_id(&rec.bundle_id);
+            if canonical_filter
+                .as_ref()
+                .is_some_and(|want| canonical != *want)
+            {
+                continue;
+            }
+            let key = (canonical.clone(), rec.permission.clone());
+            let replace = match deduped.get(&key) {
+                None => true,
+                Some(existing) => {
+                    let existing_canonical = existing.bundle_id == canonical;
+                    let rec_canonical = rec.bundle_id == canonical;
+                    (rec_canonical && !existing_canonical)
+                        || (rec_canonical == existing_canonical
+                            && rec.updated_at_unix_ms >= existing.updated_at_unix_ms)
+                }
+            };
+            if replace {
+                deduped.insert(key, rec);
+            }
+        }
+        let rows: Vec<_> = deduped.into_values().collect();
         let (missing_count, unstable_dr_count) = count_permission_issues(&rows);
         let items = rows
             .into_iter()

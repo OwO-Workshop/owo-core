@@ -5062,5 +5062,25 @@ fn issue_586_print_alias_camera_copy_and_fleet_health_projection(
             .any(|item| item.bundle_id == "dev.owo.print" && item.permission == "camera"),
         "legacy printd rows must list under canonical dev.owo.print"
     );
+    svc.perm_report(PermReportRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.print".into(),
+        permission: Some("camera".into()),
+        status: Some(TccStatus::Granted),
+        permissions: None,
+    })?;
+    let listed_deduped = svc.perm_list(&PermListRequest {
+        host_id: Some("local".into()),
+        bundle_id: Some("dev.owo.print".into()),
+    })?;
+    assert_eq!(
+        listed_deduped
+            .items
+            .iter()
+            .filter(|item| item.permission == "camera")
+            .count(),
+        1,
+        "legacy printd and canonical print rows must collapse to one camera item"
+    );
     Ok(())
 }
