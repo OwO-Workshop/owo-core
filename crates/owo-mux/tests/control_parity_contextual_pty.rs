@@ -366,10 +366,14 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
             });
             let obj = payload.as_object().ok_or("print payload")?;
             let pv = PrintViewState::from_state_payload(obj).ok_or("print view")?;
-            g.shell_mut().print_views.insert("h2c".to_owned(), pv);
-            g.shell_mut()
-                .left_rail_mut()
-                .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+            g.shell_mut().surfaces_mut().insert_print_view(pv);
+            g.shell_mut().left_rail_mut().upsert_surface_tile(
+                owo_mux::surface_registry::print_tile_from_rail_args(
+                    "print:h2c",
+                    "Bambu H2C",
+                    "printing",
+                ),
+            );
             let _ = g.inject(&InjectBatchParams {
                 surface: Some("mux".into()),
                 events: vec![InjectEvent::PointerClick {

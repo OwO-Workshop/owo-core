@@ -37,10 +37,10 @@ use owo_ctl::{
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::clock::LiveClockCatchUp;
 use crate::atlas_cache::AtlasSpriteSheet;
 use crate::audio_queue::{AudioOutputBackend, MuxAudioEngine};
 use crate::caffeine::{Caffeine, Mode, Power, KEY as CAFFEINE};
+use crate::clock::LiveClockCatchUp;
 use crate::frame_pacing::FramePacer;
 use crate::headless::{
     HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
@@ -75,11 +75,10 @@ use crate::mux_control_protocol::{
     request_pty_session_move, request_pty_session_rename, request_pty_session_resize,
     request_pty_session_send, request_pty_session_set_cwd, request_pty_stream_open,
     request_pty_stream_open_with_framing, request_service_call, request_service_call_empty,
-    request_shm_stream,
-    send_auth_perm_call, send_config_get, send_config_get_with_reset, send_mux_perm_report,
-    send_pty_session_create_args, send_req, send_service_start, send_stream_close,
-    sweep_expired_pending_reqs, BridgePendingFlags, InFlightMuxReq, PendingMuxReq, PtyCreateSpec,
-    PtyFilePushSpec, ShmStreamSpec, PENDING_RPC_TIMEOUT_MS,
+    request_shm_stream, send_auth_perm_call, send_config_get, send_config_get_with_reset,
+    send_mux_perm_report, send_pty_session_create_args, send_req, send_service_start,
+    send_stream_close, sweep_expired_pending_reqs, BridgePendingFlags, InFlightMuxReq,
+    PendingMuxReq, PtyCreateSpec, PtyFilePushSpec, ShmStreamSpec, PENDING_RPC_TIMEOUT_MS,
 };
 pub use crate::mux_control_protocol::{
     encode_auth_shell_action, encode_buddy_shell_action, encode_mux_buddy_event,
@@ -1187,8 +1186,6 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     workspace_refresh: Option<(String, String)>,
     discovered_component_plugins: BTreeMap<String, LivePluginSlot>,
     discovered_service_plugins: BTreeMap<String, LivePluginSlot>,
-    print_state_key_devices: BTreeMap<String, String>,
-    external_state_key_sessions: BTreeMap<String, String>,
     window_stage: Option<crate::external_view::WindowStageTelemetry>,
     component_health_meta: BTreeMap<String, ComponentHealthMeta>,
     permissions_by_service: BTreeMap<String, Vec<PermissionHealthRow>>,
@@ -1607,8 +1604,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             workspace_refresh: None,
             discovered_component_plugins: BTreeMap::new(),
             discovered_service_plugins: BTreeMap::new(),
-            print_state_key_devices: BTreeMap::new(),
-            external_state_key_sessions: BTreeMap::new(),
             window_stage: None,
             component_health_meta: BTreeMap::new(),
             permissions_by_service: BTreeMap::new(),
@@ -2185,7 +2180,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     #[must_use]
     pub fn has_external_views(&self) -> bool {
-        !self.shell.external_views.is_empty()
+        self.shell.surfaces().has_docked_surfaces()
     }
 
     #[must_use]
@@ -3425,7 +3420,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let device_id = device_id.into();
         if let Some(prev_dev) = self.print_shm_device_id.as_deref() {
             if prev_dev != device_id {
-                if let Some(prev_view) = self.shell.print_views.get_mut(prev_dev) {
+                if let Some(prev_view) = self.shell.surfaces_mut().print_view_mut(prev_dev) {
                     prev_view.camera_frame = None;
                 }
             }
@@ -3443,7 +3438,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn detach_print_shm(&mut self) -> Option<u32> {
         self.print_shm_receiver.detach();
         if let Some(dev_id) = self.print_shm_device_id.take() {
-            if let Some(view) = self.shell.print_views.get_mut(&dev_id) {
+            if let Some(view) = self.shell.surfaces_mut().print_view_mut(&dev_id) {
                 if view.camera_frame.take().is_some() {
                     self.session_status_dirty = true;
                 }
@@ -3473,7 +3468,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let Some(dev_id) = self.print_shm_device_id.as_deref() else {
                     return false;
                 };
-                if let Some(view) = self.shell.print_views.get_mut(dev_id) {
+                if let Some(view) = self.shell.surfaces_mut().print_view_mut(dev_id) {
                     view.camera_frame = Some(frame);
                     self.session_status_dirty = true;
                     true
@@ -3484,8 +3479,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             crate::print_view::PrintShmPoll::Malformed => {
                 self.corrupt_print_shm_frames = self.corrupt_print_shm_frames.saturating_add(1);
                 if let Some(sid) = self.detach_print_shm() {
-                    self.print_shm_closes
-                        .push((sid, "malformed_owor_frame"));
+                    self.print_shm_closes.push((sid, "malformed_owor_frame"));
                 }
                 self.record_print_shm_failure(
                     "malformed OWOR camera frame; detaching print SHM with backoff".to_owned(),
@@ -3842,7 +3836,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
             }
         }
-        if !self.shell.is_active_session_non_pty() {
+        if self.shell.active_accepts_pty_input() {
             self.record_valid_pty_workspace_cwd(&active_cwd);
         }
         let tickets_cwd = self.effective_tickets_cwd();
@@ -4395,7 +4389,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     fn record_valid_pty_workspace_cwd(&mut self, cwd: &Path) {
-        if !self.shell.is_active_session_non_pty() && self.is_valid_workspace_cwd(cwd) {
+        if self.shell.active_accepts_pty_input() && self.is_valid_workspace_cwd(cwd) {
             self.last_valid_pty_workspace_cwd = Some(cwd.to_path_buf());
         }
     }
@@ -4404,7 +4398,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// For `SessionKind::ExternalApp` with no repo CWD, falls back to the last valid PTY workspace
     /// CWD if one exists, or returns `None` so the UI shows an actionable empty state.
     pub(crate) fn effective_tickets_cwd(&self) -> Option<PathBuf> {
-        if self.shell.is_active_session_external_app() {
+        if !self.shell.active_accepts_pty_input()
+            && self.shell.active_external_service_id().is_some()
+        {
             let active_sid = self.shell.left_rail().active_session_id();
             if let Some(own_cwd) = self.shell.session_cwd(active_sid) {
                 if self.is_valid_workspace_cwd(own_cwd) {
@@ -5083,14 +5079,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         let live_ids: std::collections::HashSet<&str> =
             sessions.iter().map(|s| s.session_id.as_str()).collect();
-        let non_pty_ids: Vec<String> = self
-            .shell
-            .left_rail()
-            .sessions()
-            .iter()
-            .filter(|s| s.kind.is_non_pty())
-            .map(|s| s.id.clone())
-            .collect();
         self.detached_pty_ids
             .retain(|id| !live_ids.contains(id.as_str()));
         self.pty_id_by_session
@@ -5100,9 +5088,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.probed_set_cwds
             .retain(|k, _| live_ids.contains(k.as_str()));
         // Prune dead sessions and mark live/non-PTY sessions tracked before per-session CWD writes.
+        let surface_ids = self.shell.live_surface_session_ids();
         let _ = self.shell.session_ledger_mut().retain_live(
-            live_ids.iter().copied(),
-            non_pty_ids.iter().map(String::as_str),
+            live_ids
+                .iter()
+                .copied()
+                .chain(surface_ids.iter().map(String::as_str)),
         );
         let prev_pids: HashMap<String, Option<u32>> = self
             .ptyd_session_targets
@@ -6519,144 +6510,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .set_speak_listening(status == crate::right_panel::SpeakStatus::Listening);
             self.shell.right_panel_mut().speak_status = status;
         }
-        if is_print_state_key(service_id, key) {
-            let mut active_changed = false;
-            if removed {
-                let mapped = self.print_state_key_devices.remove(key);
-                let payload_dev =
-                    payload.and_then(|p| crate::print_view::extract_print_device_id("", Some(p)));
-                if let Some(ref m) = mapped {
-                    if !self.print_state_key_devices.values().any(|v| v == m) {
-                        active_changed |= self.shell.remove_print_device(m);
-                    }
-                }
-                if let Some(ref pd) = payload_dev {
-                    if mapped.as_deref() != Some(pd.as_str()) {
-                        self.print_state_key_devices.retain(|_, v| v != pd);
-                        active_changed |= self.shell.remove_print_device(pd);
-                    }
-                } else if mapped.is_none() {
-                    if let Some(key_dev) = crate::print_view::extract_print_device_id(key, None) {
-                        if !self.print_state_key_devices.values().any(|v| v == &key_dev) {
-                            active_changed |= self.shell.remove_print_device(&key_dev);
-                        }
-                    } else if key.trim() == "print" {
-                        self.print_state_key_devices.clear();
-                        active_changed |= self.shell.clear_print_devices();
-                    }
-                }
-            } else if let Some(obj) = payload {
-                let within_budget = serde_json::to_vec(obj)
-                    .map(|b| b.len() <= crate::print_view::PRINT_STATE_MAX_BYTES)
-                    .unwrap_or(false);
-                if within_budget {
-                    let device_id = crate::print_view::extract_print_device_id(key, Some(obj))
-                        .unwrap_or_else(|| "default".to_owned());
-                    let can_insert = self.shell.print_views.contains_key(&device_id)
-                        || self.shell.print_views.len() < crate::print_view::MAX_PRINT_VIEWS;
-                    if can_insert {
-                        let view = self
-                            .shell
-                            .print_views
-                            .entry(device_id.clone())
-                            .or_insert_with(|| crate::print_view::PrintViewState {
-                                device_id: device_id.clone(),
-                                ..crate::print_view::PrintViewState::default()
-                            });
-                        view.apply_payload(obj);
-                        view.device_id = device_id.clone();
-                        let sid = view.session_id();
-                        let name = view.device_name.clone();
-                        let state = view.state.clone();
-                        if let Some(prev_id) = self
-                            .print_state_key_devices
-                            .insert(key.to_owned(), device_id)
-                        {
-                            if !self.print_state_key_devices.values().any(|v| v == &prev_id) {
-                                active_changed |= self.shell.remove_print_device(&prev_id);
-                            }
-                        }
-                        self.shell
-                            .left_rail_mut()
-                            .upsert_print_session(&sid, &name, &state);
-                    }
-                }
-            }
-            if active_changed {
-                let _ = self.sync_active_session_scope();
-            }
-        }
-        if is_external_session_state_key(service_id, key) {
-            let mut active_changed = false;
-            let state_key = external_state_tracking_key(service_id, key);
-            if removed {
-                if let Some(prev_sid) = self.external_state_key_sessions.remove(&state_key) {
-                    if !self
-                        .external_state_key_sessions
-                        .values()
-                        .any(|v| v == &prev_sid)
-                    {
-                        active_changed |= self.shell.remove_external_session(&prev_sid);
-                    }
-                } else if let Some(svc) = service_id.filter(|s| !s.is_empty()) {
-                    active_changed |= self.shell.clear_external_sessions_for_service(svc);
-                }
-            } else if let Some(obj) = payload {
-                let default_svc = service_id.unwrap_or("osrs");
-                if let Some(view) =
-                    crate::external_view::ExternalAppViewState::from_state_payload(default_svc, obj)
-                {
-                    let sid = view.session_id.clone();
-                    if view.is_live_tile() {
-                        let can_insert = self.shell.external_views.contains_key(&sid)
-                            || self.shell.external_views.len()
-                                < crate::external_view::MAX_EXTERNAL_VIEWS;
-                        if can_insert {
-                            let svc = view.service_id.clone();
-                            let title = view.title.clone();
-                            let subtitle = view.rail_subtitle();
-                            let rail_state = view.rail_state_tag().to_owned();
-                            self.shell.external_views.insert(sid.clone(), view);
-                            if let Some(prev_sid) = self
-                                .external_state_key_sessions
-                                .insert(state_key, sid.clone())
-                            {
-                                if prev_sid != sid
-                                    && !self
-                                        .external_state_key_sessions
-                                        .values()
-                                        .any(|v| v == &prev_sid)
-                                {
-                                    active_changed |= self.shell.remove_external_session(&prev_sid);
-                                }
-                            }
-                            self.shell.left_rail_mut().upsert_external_session(
-                                &sid,
-                                &svc,
-                                &title,
-                                &subtitle,
-                                &rail_state,
-                            );
-                        }
-                    } else {
-                        if let Some(prev_sid) = self.external_state_key_sessions.remove(&state_key)
-                        {
-                            if prev_sid != sid
-                                && !self
-                                    .external_state_key_sessions
-                                    .values()
-                                    .any(|v| v == &prev_sid)
-                            {
-                                active_changed |= self.shell.remove_external_session(&prev_sid);
-                            }
-                        }
-                        active_changed |= self.shell.remove_external_session(&sid);
-                    }
-                }
-            }
-            if active_changed {
-                let _ = self.sync_active_session_scope();
-            }
+        if self.shell.surfaces().matches_state_key(service_id, key) {
+            let effect = self
+                .shell
+                .surfaces_mut()
+                .apply_state_delta(service_id, key, removed, payload);
+            self.apply_surface_delta_effect(effect);
         }
         if service_id == Some("ptyd") && key == "helper.approvals" {
             if removed {
@@ -6778,31 +6637,42 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
-    fn reconcile_print_snapshot_keys(&mut self, seen_print_keys: &HashSet<String>) {
-        let stale_keys: Vec<String> = self
-            .print_state_key_devices
-            .keys()
-            .filter(|k| !seen_print_keys.contains(k.as_str()))
-            .cloned()
-            .collect();
-        for key in stale_keys {
-            self.apply_state_delta(Some("print"), &key, true, None);
+    fn apply_surface_delta_effect(&mut self, effect: crate::surface_registry::SurfaceDeltaEffect) {
+        if !effect.handled {
+            return;
+        }
+        let mut active_changed = false;
+        for device_id in &effect.remove_print_devices {
+            active_changed |= self.shell.remove_print_device(device_id);
+        }
+        for session_id in &effect.remove_external_sessions {
+            active_changed |= self.shell.remove_external_session(session_id);
+        }
+        for session_id in &effect.remove_registered_sessions {
+            active_changed |= self.shell.remove_registered_session(session_id);
+        }
+        for tile in effect.upsert_tiles {
+            let _ = self.shell.left_rail_mut().upsert_surface_tile(tile);
+        }
+        if active_changed {
+            let _ = self.sync_active_session_scope();
         }
     }
 
+    fn reconcile_print_snapshot_keys(&mut self, seen_print_keys: &HashSet<String>) {
+        let effect = self
+            .shell
+            .surfaces_mut()
+            .reconcile_print_snapshot_keys(seen_print_keys);
+        self.apply_surface_delta_effect(effect);
+    }
+
     fn reconcile_external_snapshot_keys(&mut self, seen_external_keys: &HashSet<String>) {
-        let stale_entries: Vec<(String, String)> = self
-            .external_state_key_sessions
-            .keys()
-            .filter(|k| !seen_external_keys.contains(k.as_str()))
-            .filter_map(|k| {
-                k.split_once(':')
-                    .map(|(svc, key)| (svc.to_owned(), key.to_owned()))
-            })
-            .collect();
-        for (svc, key) in stale_entries {
-            self.apply_state_delta((!svc.is_empty()).then_some(svc.as_str()), &key, true, None);
-        }
+        let effect = self
+            .shell
+            .surfaces_mut()
+            .reconcile_external_snapshot_keys(seen_external_keys);
+        self.apply_surface_delta_effect(effect);
     }
 
     /// Updates host window stage geometry/visibility telemetry supplied by AppKit (`main.rs`).
@@ -9391,7 +9261,11 @@ impl ConnectedSessionState {
         )
     }
 
-    fn handshake<T: MuxRenderTarget, C: LiveClockCatchUp + Send + Sync + 'static, B: AudioOutputBackend>(
+    fn handshake<
+        T: MuxRenderTarget,
+        C: LiveClockCatchUp + Send + Sync + 'static,
+        B: AudioOutputBackend,
+    >(
         socket_path: &Path,
         hub: ConnectedMuxHub,
         runtime: &Arc<Mutex<MuxRuntime<T, C, B>>>,
@@ -9720,7 +9594,7 @@ impl ConnectedSessionState {
         let shm_attached = guard.is_shm_attached();
         let buddy_enabled = guard.buddy_enabled();
         let pty_attached = guard.shell().terminal().is_attached();
-        let active_is_non_pty = guard.shell().is_active_session_non_pty();
+        let active_is_non_pty = !guard.shell().active_accepts_pty_input();
         let active_print_device = guard
             .shell()
             .active_print_device_id()
@@ -13131,7 +13005,7 @@ impl ConnectedSessionState {
                     let attach = if had_live
                         && can_attach
                         && !guard.shell().terminal().is_attached()
-                        && !guard.shell().is_active_session_non_pty()
+                        && guard.shell().active_accepts_pty_input()
                     {
                         Some(guard.shell().left_rail().active_session_id().to_owned())
                     } else {
@@ -13332,7 +13206,11 @@ impl ConnectedSessionState {
                                 .and_then(|s| s.get("context_effort"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("low");
-                            format!("{} · {}", agent.to_ascii_uppercase(), effort.to_ascii_uppercase())
+                            format!(
+                                "{} · {}",
+                                agent.to_ascii_uppercase(),
+                                effort.to_ascii_uppercase()
+                            )
                         });
                     if let Ok(mut guard) = runtime.lock() {
                         guard.shell_mut().bind_contextual_pty_session(
@@ -14391,10 +14269,7 @@ impl ConnectedSessionState {
         }
         let (pending_print_sids, active_print_sid) =
             runtime.lock().ok().map_or((Vec::new(), None), |mut guard| {
-                (
-                    guard.take_print_shm_closes(),
-                    guard.detach_print_shm(),
-                )
+                (guard.take_print_shm_closes(), guard.detach_print_shm())
             });
         for (sid, _) in &pending_print_sids {
             send_stream_close(stream, self.max_frame_bytes, *sid, "mux_shutdown");
@@ -17951,13 +17826,15 @@ mod tests {
             Some(root.clone()),
         )?
         .with_owo_home(root.clone());
-        runtime.shell_mut().left_rail_mut().upsert_print_session(
-            "print:x1c-lab",
-            "X1C Lab",
-            "printing",
+        runtime.shell_mut().left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args(
+                "print:x1c-lab",
+                "X1C Lab",
+                "printing",
+            ),
         );
         assert!(runtime.shell_mut().select_session("print:x1c-lab"));
-        assert!(runtime.shell().is_active_session_print());
+        assert!(runtime.shell().active_context_descriptor().is_some());
 
         let shared = Arc::new(Mutex::new(runtime));
         let stop = Arc::new(AtomicBool::new(false));
@@ -18027,7 +17904,7 @@ mod tests {
             {
                 let guard = shared.lock().map_err(|_| "runtime lock")?;
                 if guard.shell().left_rail().active_session_id() != "print:x1c-lab"
-                    || !guard.shell().is_active_session_print()
+                    || guard.shell().active_context_descriptor().is_none()
                 {
                     return Err(format!(
                         "expected print:x1c-lab focus retained, got '{}'",
@@ -18111,7 +17988,7 @@ mod tests {
                     .into());
                 }
                 if guard.shell().left_rail().active_session_id() != "print:x1c-lab"
-                    || !guard.shell().is_active_session_print()
+                    || guard.shell().active_context_descriptor().is_none()
                 {
                     return Err(format!(
                         "expected print:x1c-lab focus retained after refresh; got '{}'",
@@ -18192,10 +18069,15 @@ mod tests {
             print_tiles.contains(&"print:x1c-lab") && print_tiles.contains(&"print:a1-mini"),
             "expected both printer tiles in left rail, got {print_tiles:?}"
         );
-        assert_eq!(runtime.shell().print_views.len(), 2);
+        assert_eq!(runtime.shell().surfaces().print_views().len(), 2);
 
         // Attach a camera frame to x1c-lab and verify a sibling update + telemetry update preserve it.
-        if let Some(x1c_view) = runtime.shell_mut().print_views.get_mut("x1c-lab") {
+        if let Some(x1c_view) = runtime
+            .shell_mut()
+            .surfaces_mut()
+            .print_views_mut()
+            .get_mut("x1c-lab")
+        {
             x1c_view.camera_frame = Some(crate::print_view::PrintCameraFrame {
                 width: 4,
                 height: 2,
@@ -18215,7 +18097,11 @@ mod tests {
             oversized.as_object(),
         );
         assert!(
-            !runtime.shell().print_views.contains_key("huge-printer"),
+            !runtime
+                .shell()
+                .surfaces()
+                .print_views()
+                .contains_key("huge-printer"),
             "oversized print state delta must be rejected fail-closed"
         );
         let x1c_update = json!({
@@ -18233,7 +18119,8 @@ mod tests {
         assert!(
             runtime
                 .shell()
-                .print_views
+                .surfaces()
+                .print_views()
                 .get("x1c-lab")
                 .and_then(|v| v.camera_frame.as_ref())
                 .is_some(),
@@ -18242,7 +18129,8 @@ mod tests {
         assert!(
             runtime
                 .shell()
-                .print_views
+                .surfaces()
+                .print_views()
                 .get("a1-mini")
                 .and_then(|v| v.camera_frame.as_ref())
                 .is_none(),
@@ -18261,21 +18149,37 @@ mod tests {
             false,
             h2c_payload.as_object(),
         );
-        assert!(runtime.shell().print_views.contains_key("h2c-desk"));
+        assert!(runtime
+            .shell()
+            .surfaces()
+            .print_views()
+            .contains_key("h2c-desk"));
 
         // Retargeting `print.status` from `h2c-desk` to `x1c-lab` removes orphaned `h2c-desk`,
         // and removing `print.status` does NOT delete `x1c-lab` while `print.x1c-lab` still owns it.
         runtime.apply_state_delta(Some("print"), "print.status", false, x1c_update.as_object());
         assert!(
-            !runtime.shell().print_views.contains_key("h2c-desk"),
+            !runtime
+                .shell()
+                .surfaces()
+                .print_views()
+                .contains_key("h2c-desk"),
             "retargeting print.status away from h2c-desk must remove the orphaned printer"
         );
         runtime.apply_state_delta(Some("print"), "print.status", true, None);
         assert!(
-            runtime.shell().print_views.contains_key("x1c-lab"),
+            runtime
+                .shell()
+                .surfaces()
+                .print_views()
+                .contains_key("x1c-lab"),
             "removing alias print.status must keep x1c-lab while print.x1c-lab is still live"
         );
-        assert!(runtime.shell().print_views.contains_key("a1-mini"));
+        assert!(runtime
+            .shell()
+            .surfaces()
+            .print_views()
+            .contains_key("a1-mini"));
 
         // 1c. Snapshot resync reconciles vanished printers while preserving camera_frame on surviving ones.
         let p1s_payload = json!({
@@ -18289,17 +18193,26 @@ mod tests {
             false,
             p1s_payload.as_object(),
         );
-        assert!(runtime.shell().print_views.contains_key("p1s-bench"));
+        assert!(runtime
+            .shell()
+            .surfaces()
+            .print_views()
+            .contains_key("p1s-bench"));
         let seen_snapshot: HashSet<String> = ["print.x1c-lab", "print.a1-mini"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         runtime.reconcile_print_snapshot_keys(&seen_snapshot);
-        assert!(!runtime.shell().print_views.contains_key("p1s-bench"));
+        assert!(!runtime
+            .shell()
+            .surfaces()
+            .print_views()
+            .contains_key("p1s-bench"));
         assert!(
             runtime
                 .shell()
-                .print_views
+                .surfaces()
+                .print_views()
                 .get("x1c-lab")
                 .and_then(|v| v.camera_frame.as_ref())
                 .is_some(),
@@ -18399,7 +18312,7 @@ mod tests {
         // 4. Bare `"print"` removal clears all remaining printers cleanly; registering offline `print`
         //    component lets Cmd+P start `print` (`LaunchPlugin(print, None)` -> `service.start`).
         runtime.apply_state_delta(Some("print"), "print", true, None);
-        assert!(runtime.shell().print_views.is_empty());
+        assert!(runtime.shell().surfaces().print_views().is_empty());
         assert!(!runtime
             .shell()
             .left_rail()
@@ -18984,8 +18897,8 @@ mod tests {
             wait_until_458(Duration::from_secs(3), || {
                 shared.lock().is_ok_and(|g| {
                     g.is_session_control_connected()
-                        && g.shell().print_views.contains_key("x1c-lab")
-                        && g.shell().print_views.contains_key("a1-mini")
+                        && g.shell().surfaces().print_views().contains_key("x1c-lab")
+                        && g.shell().surfaces().print_views().contains_key("a1-mini")
                 })
             }),
             "mux failed to hydrate printers from state.watch snapshot"
@@ -19007,7 +18920,8 @@ mod tests {
                 g.is_print_shm_attached()
                     && g.print_shm_device_id() == Some("x1c-lab")
                     && g.shell()
-                        .print_views
+                        .surfaces()
+                        .print_views()
                         .get("x1c-lab")
                         .and_then(|v| v.camera_frame.as_ref())
                         .is_some()
@@ -19048,7 +18962,8 @@ mod tests {
                     g.is_print_shm_attached()
                         && g.print_shm_device_id() == Some("a1-mini")
                         && g.shell()
-                            .print_views
+                            .surfaces()
+                            .print_views()
                             .get("a1-mini")
                             .and_then(|v| v.camera_frame.as_ref())
                             .is_some()
@@ -19064,7 +18979,8 @@ mod tests {
             let mut g = shared.lock().map_err(|_| "lock")?;
             assert!(g
                 .shell()
-                .print_views
+                .surfaces()
+                .print_views()
                 .get("x1c-lab")
                 .and_then(|v| v.camera_frame.as_ref())
                 .is_none());
@@ -19101,7 +19017,8 @@ mod tests {
             let mut g = shared.lock().map_err(|_| "lock")?;
             assert!(g
                 .shell()
-                .print_views
+                .surfaces()
+                .print_views()
                 .get("a1-mini")
                 .and_then(|v| v.camera_frame.as_ref())
                 .is_none());
@@ -19181,7 +19098,8 @@ mod tests {
             assert!(!g.is_print_shm_attached());
             assert!(g
                 .shell()
-                .print_views
+                .surfaces()
+                .print_views()
                 .values()
                 .all(|v| v.camera_frame.is_none()));
         }
@@ -19540,7 +19458,7 @@ mod tests {
         assert!(wait_until_458(Duration::from_secs(3), || {
             shared
                 .lock()
-                .is_ok_and(|g| g.shell().print_views.contains_key("x1c-lab"))
+                .is_ok_and(|g| g.shell().surfaces().print_views().contains_key("x1c-lab"))
         }));
 
         // Case A: SCM_RIGHTS tag mismatch fails closed with stream.close + backoff + zero attach.
@@ -19629,7 +19547,8 @@ mod tests {
             shared.lock().is_ok_and(|g| {
                 g.is_print_shm_attached()
                     && g.shell()
-                        .print_views
+                        .surfaces()
+                        .print_views()
                         .get("x1c-lab")
                         .and_then(|v| v.camera_frame.as_ref())
                         .is_some()
@@ -20000,8 +19919,7 @@ mod tests {
         let _ = rt.shell_mut().resize_active_terminal(132, 43)?;
         assert_eq!(rt.shell().synced_pty_dims_for(&old_id), Some((132, 43)));
         rt.pty_id_by_session.insert(old_id.clone(), old_id.clone());
-        rt.replay_bytes
-            .insert(old_id.clone(), b"hello".to_vec());
+        rt.replay_bytes.insert(old_id.clone(), b"hello".to_vec());
         rt.probed_set_cwds
             .insert(old_id.clone(), "/tmp/probed".to_owned());
         rt.active_right_panel_session_id = old_id.clone();
@@ -21446,12 +21364,14 @@ mod tests {
 
         // 3. ExternalApp with no prior valid PTY workspace CWD shows "Select a repo shell to view tickets."
         //    and skips workspace polling.
-        rt.shell_mut().left_rail_mut().upsert_external_session(
-            "osrs:main",
-            "osrs",
-            "OSRS",
-            "RuneLite",
-            "running",
+        rt.shell_mut().left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::external_tile_from_rail_args(
+                "osrs:main",
+                "osrs",
+                "OSRS",
+                "RuneLite",
+                "running",
+            ),
         );
         assert!(rt.shell_mut().left_rail_mut().select_session("osrs:main"));
         assert!(rt.sync_active_session_scope());

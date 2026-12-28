@@ -187,6 +187,7 @@ pub enum SessionKind {
     Shell,
     Print,
     ExternalApp(String),
+    RegisteredSurface(String),
     Agent(String),
 }
 
@@ -214,6 +215,7 @@ impl Serialize for SessionKind {
     {
         match self {
             Self::ExternalApp(svc) => serializer.serialize_str(&format!("external:{svc}")),
+            Self::RegisteredSurface(id) => serializer.serialize_str(&format!("surface:{id}")),
             _ => serializer.serialize_str(self.as_slug()),
         }
     }
@@ -243,14 +245,18 @@ impl SessionKind {
             Self::Shell => "shell",
             Self::Print => "print",
             Self::ExternalApp(svc) => svc.as_str(),
+            Self::RegisteredSurface(id) => id.as_str(),
             Self::Agent(slug) => slug.as_str(),
         }
     }
 
-    /// Returns `true` when this session is backed by a non-PTY view (`Print` or `ExternalApp`).
+    /// Returns `true` when this session is backed by a non-PTY view.
     #[must_use]
     pub const fn is_non_pty(&self) -> bool {
-        matches!(self, Self::Print | Self::ExternalApp(_))
+        matches!(
+            self,
+            Self::Print | Self::ExternalApp(_) | Self::RegisteredSurface(_)
+        )
     }
 
     /// Returns the owning `service_id` when this kind is [`Self::ExternalApp`].
@@ -284,6 +290,16 @@ impl SessionKind {
             }
             return Self::Shell;
         }
+        if let Some(adapter) = lower.strip_prefix("surface:") {
+            let trimmed = adapter.trim();
+            if !trimmed.is_empty()
+                && !contains_raw_secret(trimmed)
+                && owo_ctl::is_valid_service_id(trimmed)
+            {
+                return Self::RegisteredSurface(trimmed.to_owned());
+            }
+            return Self::Shell;
+        }
         Self::from_agent_type(raw)
     }
 
@@ -294,6 +310,7 @@ impl SessionKind {
             Self::Shell => "SHE".to_owned(),
             Self::Print => "PRT".to_owned(),
             Self::ExternalApp(svc) => external_app_monogram(svc),
+            Self::RegisteredSurface(id) => external_app_monogram(id),
             Self::Agent(slug) => registry.monogram_for(slug),
         }
     }
@@ -848,6 +865,7 @@ impl SessionItem {
         match &self.kind {
             SessionKind::Print => "PRT".to_owned(),
             SessionKind::ExternalApp(svc) => external_app_monogram(svc),
+            SessionKind::RegisteredSurface(id) => external_app_monogram(id),
             SessionKind::Agent(slug) => registry.monogram_for(slug),
             SessionKind::Shell => {
                 let trimmed = self.agent_type.trim();
@@ -916,7 +934,9 @@ impl InlineEditState {
 }
 
 fn sanitize_inline_single_line(text: &str) -> String {
-    text.chars().filter(|&ch| ch != '\r' && ch != '\n').collect()
+    text.chars()
+        .filter(|&ch| ch != '\r' && ch != '\n')
+        .collect()
 }
 
 fn inline_char_col(text: &str, byte_offset: usize, uppercase: bool) -> usize {
@@ -978,8 +998,8 @@ fn append_inline_edit_caret(
     theme: &ResolvedTheme,
 ) {
     let col = inline_char_col(editor.text(), editor.cursor(), uppercase);
-    let caret_x = (text_rect.x + (col as f64) * cell_w)
-        .min((text_rect.right() - 2.0).max(text_rect.x));
+    let caret_x =
+        (text_rect.x + (col as f64) * cell_w).min((text_rect.right() - 2.0).max(text_rect.x));
     let caret_h = (text_rect.height - 2.0).max(8.0);
     scene.push_quad(
         SceneQuad::new(
@@ -2044,7 +2064,10 @@ impl LeftRailState {
             } else {
                 self.habitat.x = clamped_target;
                 self.habitat.hop_y = 0.0;
-                if roaming && !self.habitat.ambient.sleeping && now_ms >= self.habitat.next_wander_ms {
+                if roaming
+                    && !self.habitat.ambient.sleeping
+                    && now_ms >= self.habitat.next_wander_ms
+                {
                     const WAYPOINTS: [f64; 5] = [34.0, 194.0, 110.0, 64.0, 162.0];
                     let mut chosen =
                         WAYPOINTS[(self.habitat.wander_seq as usize) % WAYPOINTS.len()];
@@ -2179,9 +2202,8 @@ impl LeftRailState {
             .and_then(serde_json::Value::as_u64)
             .map(|v| v.min(u64::from(HABITAT_HEARTS_MAX)) as u8);
         if let (Some(h), Some(e), Some(xp)) = (happiness, energy, focus_xp) {
-            let hearts = explicit_hearts.unwrap_or_else(|| {
-                ((h.clamp(40, 100) - 40 + 10) / 20).min(HABITAT_HEARTS_MAX)
-            });
+            let hearts = explicit_hearts
+                .unwrap_or_else(|| ((h.clamp(40, 100) - 40 + 10) / 20).min(HABITAT_HEARTS_MAX));
             self.habitat.ambient.stats = Some(BuddyAmbientStats {
                 happiness: h,
                 energy: e,
@@ -2271,9 +2293,8 @@ impl LeftRailState {
             self.habitat.ambient.sleeping = sleeping;
         }
         if obj.contains_key("model_loaded") {
-            self.habitat.ambient.model_loaded = obj
-                .get("model_loaded")
-                .and_then(serde_json::Value::as_bool);
+            self.habitat.ambient.model_loaded =
+                obj.get("model_loaded").and_then(serde_json::Value::as_bool);
         }
         if obj.contains_key("inference_device") {
             self.habitat.ambient.inference_device = obj
@@ -2541,7 +2562,9 @@ impl LeftRailState {
         let trimmed = preferred_name.trim();
         let valid_preferred = !trimmed.is_empty()
             && trimmed.len() <= 128
-            && !trimmed.chars().any(|c| c.is_control() || c == '/' || c == '\\');
+            && !trimmed
+                .chars()
+                .any(|c| c.is_control() || c == '/' || c == '\\');
         if valid_preferred && !self.folders.iter().any(|f| f.id == trimmed) {
             return trimmed.to_owned();
         }
@@ -2573,7 +2596,10 @@ impl LeftRailState {
         if let Some(max_fseq) = self
             .folders
             .iter()
-            .filter_map(|f| f.id.strip_prefix("folder-").and_then(|s| s.parse::<u64>().ok()))
+            .filter_map(|f| {
+                f.id.strip_prefix("folder-")
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
             .max()
         {
             self.next_folder_seq = self.next_folder_seq.max(max_fseq.saturating_add(1));
@@ -2777,126 +2803,40 @@ impl LeftRailState {
         true
     }
 
-    /// Upserts a read-only `SessionKind::Print` tile in the left rail (selectable via existing
-    /// OwO Control `session_select` / `next` / `prev`).
-    pub fn upsert_print_session(&mut self, id: &str, name: &str, state: &str) {
-        let status = match state.trim().to_ascii_lowercase().as_str() {
-            "printing" | "running" | "heating" | "preparing" => SessionStatus::Running,
-            "paused" => SessionStatus::NeedsAttention,
-            "error" | "failed" => SessionStatus::Error,
-            _ => SessionStatus::Idle,
-        };
-        let disconnected = state.eq_ignore_ascii_case("offline");
-        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == id) {
-            existing.name = name.to_owned();
-            existing.workspace = state.to_owned();
-            existing.kind = SessionKind::Print;
-            existing.agent_type = "print".to_owned();
-            existing.status = status;
-            existing.disconnected = disconnected;
-            existing.link_state = if disconnected {
-                SessionLinkState::Disconnected
-            } else {
-                SessionLinkState::Connected
-            };
-            return;
-        }
-        self.sessions.push(SessionItem {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            folder: String::new(),
-            host: "print".to_owned(),
-            workspace: state.to_owned(),
-            agent_type: "print".to_owned(),
-            kind: SessionKind::Print,
-            status,
-            link_state: if disconnected {
-                SessionLinkState::Disconnected
-            } else {
-                SessionLinkState::Connected
-            },
-            disconnected,
-            ctx_pct: None,
-            buddy_id: String::new(),
-            hat: BuddyHat::None,
-            accessory: BuddyAccessory::None,
-            dynamic_title: None,
-            title_pinned: false,
-        });
-    }
-
-    /// Removes all `SessionKind::Print` tiles from the left rail, updating active selection if needed.
-    pub fn remove_print_sessions(&mut self) {
-        let print_ids: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|s| s.kind == SessionKind::Print)
-            .map(|s| s.id.clone())
-            .collect();
-        for id in print_ids {
-            let _ = self.delete_session(&id);
-        }
-    }
-
-    /// Upserts a docked `SessionKind::ExternalApp` tile in the left rail (selectable via existing
-    /// OwO Control `session_select` / `next` / `prev`). Maps `"attn"` / `"needs_attention"` to
-    /// [`SessionStatus::NeedsAttention`].
-    pub fn upsert_external_session(
+    /// Upserts a generic registered-surface tile. Fail-closed: never overwrite a live PTY tile
+    /// or a tile whose [`SessionKind`] does not match `tile.kind`.
+    pub fn upsert_surface_tile(
         &mut self,
-        id: &str,
-        service_id: &str,
-        name: &str,
-        subtitle: &str,
-        state: &str,
-    ) {
-        let svc = service_id.trim().to_ascii_lowercase();
-        let norm_state = state.trim().to_ascii_lowercase();
-        let status = match norm_state.as_str() {
-            "attn" | "needs_attention" | "paused" => SessionStatus::NeedsAttention,
-            "running" | "launching" | "stopping" | "active" => SessionStatus::Running,
-            "error" | "failed" => SessionStatus::Error,
-            _ => SessionStatus::Idle,
-        };
-        let disconnected = matches!(norm_state.as_str(), "offline" | "stopped");
-        let workspace = if subtitle.trim().is_empty() {
-            state.to_owned()
-        } else {
-            subtitle.trim().to_owned()
-        };
-        let kind = SessionKind::ExternalApp(svc.clone());
-        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == id) {
-            if existing.kind != kind {
-                // Fail closed: never let an external-app delta hijack an existing PTY/Print tile.
-                return;
-            }
-            existing.name = name.to_owned();
-            existing.host = svc.clone();
-            existing.workspace = workspace;
-            existing.agent_type = svc;
-            existing.status = status;
-            existing.disconnected = disconnected;
-            existing.link_state = if disconnected {
-                SessionLinkState::Disconnected
-            } else {
-                SessionLinkState::Connected
-            };
-            return;
+        tile: crate::surface_registry::SurfaceTileProjection,
+    ) -> bool {
+        if tile.id.trim().is_empty() || !tile.kind.is_non_pty() {
+            return false;
         }
+        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == tile.id) {
+            if existing.kind != tile.kind {
+                return false;
+            }
+            existing.name = tile.title;
+            existing.host = tile.host;
+            existing.workspace = tile.subtitle;
+            existing.agent_type = tile.agent_type;
+            existing.status = tile.status;
+            existing.disconnected = tile.disconnected;
+            existing.link_state = tile.link_state;
+            return true;
+        }
+        let id = tile.id.clone();
         self.sessions.push(SessionItem {
-            id: id.to_owned(),
-            name: name.to_owned(),
+            id: tile.id,
+            name: tile.title,
             folder: String::new(),
-            host: svc.clone(),
-            workspace,
-            agent_type: svc,
-            kind,
-            status,
-            link_state: if disconnected {
-                SessionLinkState::Disconnected
-            } else {
-                SessionLinkState::Connected
-            },
-            disconnected,
+            host: tile.host,
+            workspace: tile.subtitle,
+            agent_type: tile.agent_type,
+            kind: tile.kind,
+            status: tile.status,
+            link_state: tile.link_state,
+            disconnected: tile.disconnected,
             ctx_pct: None,
             buddy_id: String::new(),
             hat: BuddyHat::None,
@@ -2905,31 +2845,25 @@ impl LeftRailState {
             title_pinned: false,
         });
         if self.active_session_id.is_empty()
-            || !self
-                .sessions
-                .iter()
-                .any(|s| s.id == self.active_session_id)
+            || !self.sessions.iter().any(|s| s.id == self.active_session_id)
         {
-            self.active_session_id = id.to_owned();
+            self.active_session_id = id;
         }
+        true
     }
 
-    /// Removes `SessionKind::ExternalApp` tiles matching `service_id` (or all `ExternalApp` tiles
-    /// when `service_id` is empty), updating active selection if needed.
-    pub fn remove_external_sessions(&mut self, service_id: &str) {
-        let filter_svc = service_id.trim();
-        let ext_ids: Vec<String> = self
+    /// Removes registered-surface tiles matching `predicate`, updating active selection if needed.
+    pub fn remove_surface_tiles_matching<F>(&mut self, predicate: F)
+    where
+        F: Fn(&SessionItem) -> bool,
+    {
+        let ids: Vec<String> = self
             .sessions
             .iter()
-            .filter(|s| match &s.kind {
-                SessionKind::ExternalApp(svc) => {
-                    filter_svc.is_empty() || svc.eq_ignore_ascii_case(filter_svc)
-                }
-                _ => false,
-            })
+            .filter(|s| s.kind.is_non_pty() && predicate(s))
             .map(|s| s.id.clone())
             .collect();
-        for id in ext_ids {
+        for id in ids {
             let _ = self.delete_session(&id);
         }
     }
@@ -3176,11 +3110,7 @@ impl LeftRailState {
     /// Updates a session's passive dynamic OSC/activity title without mutating `sess.name` or
     /// overriding explicitly pinned sessions (zero allocations on steady-state no-ops).
     /// Returns `true` iff the effective displayed title changed.
-    pub fn set_session_dynamic_title(
-        &mut self,
-        session_id: &str,
-        title: Option<&str>,
-    ) -> bool {
+    pub fn set_session_dynamic_title(&mut self, session_id: &str, title: Option<&str>) -> bool {
         let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
             return false;
         };
@@ -4396,7 +4326,13 @@ impl LeftRailState {
             };
             if raw_line_y >= list_top - 4.0 && raw_line_y <= list_bottom {
                 let line_y = raw_line_y.clamp(list_top, (list_bottom - 4.0).max(list_top));
-                push_session_drop_line(scene, content_rect.x, line_y, content_rect.width, drop_cyan);
+                push_session_drop_line(
+                    scene,
+                    content_rect.x,
+                    line_y,
+                    content_rect.width,
+                    drop_cyan,
+                );
             }
         }
 
@@ -4487,10 +4423,8 @@ impl LeftRailState {
                     }) if id == &folder.id => Some(editor),
                     _ => None,
                 };
-                let title_text = folder_editor.map_or_else(
-                    || folder.name.to_uppercase(),
-                    |ed| ed.text().to_uppercase(),
-                );
+                let title_text = folder_editor
+                    .map_or_else(|| folder.name.to_uppercase(), |ed| ed.text().to_uppercase());
                 let right_reserve = if show_delete { 46.0 } else { 26.0 };
                 let title_rect = Rect::new(
                     content_rect.x + 33.0,
@@ -4736,7 +4670,14 @@ impl LeftRailState {
         }
 
         if scrollable {
-            append_v16_left_scrollbar(scene, list_rect, content_h, effective_scroll, theme, is_pixel);
+            append_v16_left_scrollbar(
+                scene,
+                list_rect,
+                content_h,
+                effective_scroll,
+                theme,
+                is_pixel,
+            );
         }
     }
 
@@ -4998,10 +4939,8 @@ impl LeftRailState {
             _ => None,
         };
         let editing_sess = sess_editor.is_some();
-        let sess_title = sess_editor.map_or_else(
-            || self.effective_session_title(sess),
-            TextEditor::text,
-        );
+        let sess_title =
+            sess_editor.map_or_else(|| self.effective_session_title(sess), TextEditor::text);
         let link_label = if sess.is_disconnected() {
             Some("DISCONNECTED")
         } else if sess.link_state == SessionLinkState::Reconnecting {
@@ -5109,11 +5048,7 @@ impl LeftRailState {
         let tag_x = card_x + 54.0;
         let tag_y = card_y + 34.0;
         let tag_h = 14.0;
-        let tag_bg_alpha = if is_light_theme(theme) {
-            22
-        } else {
-            30
-        };
+        let tag_bg_alpha = if is_light_theme(theme) { 22 } else { 30 };
         scene.push_quad(
             SceneQuad::new(
                 format!("session_status_badge_{}", sess.id),
@@ -5645,7 +5580,9 @@ fn parse_generated_session_seq(id: &str) -> Option<u64> {
 }
 
 fn max_generated_session_seq<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<u64> {
-    ids.into_iter().filter_map(parse_generated_session_seq).max()
+    ids.into_iter()
+        .filter_map(parse_generated_session_seq)
+        .max()
 }
 
 fn prop_state_is_active(state: &str, animation: &str) -> bool {
@@ -5693,25 +5630,58 @@ mod habitat_issue_148_tests {
     fn hat_none_and_buddy_gear_resolution() {
         let mut hab = HabitatState::default();
         assert_eq!(hab.hat, BuddyHat::Auto);
-        assert_eq!(hab.effective_hat_with_gear("christmas", true), BuddyHat::Santa);
-        assert_eq!(hab.effective_hat_with_gear("deep-ocean", true), BuddyHat::Scuba);
-        assert_eq!(hab.effective_hat_with_gear("halloween", true), BuddyHat::Witch);
-        assert_eq!(hab.effective_hat_with_gear("ancient-temple", true), BuddyHat::None);
+        assert_eq!(
+            hab.effective_hat_with_gear("christmas", true),
+            BuddyHat::Santa
+        );
+        assert_eq!(
+            hab.effective_hat_with_gear("deep-ocean", true),
+            BuddyHat::Scuba
+        );
+        assert_eq!(
+            hab.effective_hat_with_gear("halloween", true),
+            BuddyHat::Witch
+        );
+        assert_eq!(
+            hab.effective_hat_with_gear("ancient-temple", true),
+            BuddyHat::None
+        );
 
         // Disabling mux.buddy_gear suppresses BuddyHat::Auto biome hats without breaking explicit hats.
-        assert_eq!(hab.effective_hat_with_gear("christmas", false), BuddyHat::None);
-        assert_eq!(hab.effective_hat_with_gear("deep-ocean", false), BuddyHat::None);
-        assert_eq!(hab.effective_hat_with_gear("halloween", false), BuddyHat::None);
+        assert_eq!(
+            hab.effective_hat_with_gear("christmas", false),
+            BuddyHat::None
+        );
+        assert_eq!(
+            hab.effective_hat_with_gear("deep-ocean", false),
+            BuddyHat::None
+        );
+        assert_eq!(
+            hab.effective_hat_with_gear("halloween", false),
+            BuddyHat::None
+        );
 
         // Explicit BuddyHat::None is NEVER overridden to biome hats even when mux.buddy_gear is true.
         hab.hat = BuddyHat::None;
-        assert_eq!(hab.effective_hat_with_gear("christmas", true), BuddyHat::None);
-        assert_eq!(hab.effective_hat_with_gear("deep-ocean", true), BuddyHat::None);
-        assert_eq!(hab.effective_hat_with_gear("halloween", true), BuddyHat::None);
+        assert_eq!(
+            hab.effective_hat_with_gear("christmas", true),
+            BuddyHat::None
+        );
+        assert_eq!(
+            hab.effective_hat_with_gear("deep-ocean", true),
+            BuddyHat::None
+        );
+        assert_eq!(
+            hab.effective_hat_with_gear("halloween", true),
+            BuddyHat::None
+        );
 
         // Explicit custom hat stays equipped regardless of mux.buddy_gear.
         hab.hat = BuddyHat::Crown;
-        assert_eq!(hab.effective_hat_with_gear("christmas", false), BuddyHat::Crown);
+        assert_eq!(
+            hab.effective_hat_with_gear("christmas", false),
+            BuddyHat::Crown
+        );
     }
 
     #[test]
@@ -5869,23 +5839,59 @@ mod habitat_bubble_marquee_tests {
         let max_chars = 6;
         // overflow = 4, scroll_ms = 4 * 165 = 660, cycle_ms = 1400 + 660 + 1200 = 3260
         assert_eq!(marquee_visible_text(text, max_chars, 0, false), "012345");
-        assert_eq!(marquee_visible_text(text, max_chars, 1_300, false), "012345");
-        assert_eq!(marquee_visible_text(text, max_chars, 1_399, false), "012345");
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 1_300, false),
+            "012345"
+        );
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 1_399, false),
+            "012345"
+        );
 
-        assert_eq!(marquee_visible_text(text, max_chars, 1_400, false), "123456");
-        assert_eq!(marquee_visible_text(text, max_chars, 1_400 + 165, false), "234567");
-        assert_eq!(marquee_visible_text(text, max_chars, 1_400 + 2 * 165, false), "345678");
-        assert_eq!(marquee_visible_text(text, max_chars, 1_400 + 3 * 165, false), "456789");
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 1_400, false),
+            "123456"
+        );
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 1_400 + 165, false),
+            "234567"
+        );
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 1_400 + 2 * 165, false),
+            "345678"
+        );
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 1_400 + 3 * 165, false),
+            "456789"
+        );
 
         // End dwell holds the tail visible.
-        assert_eq!(marquee_visible_text(text, max_chars, 2_060, false), "456789");
-        assert_eq!(marquee_visible_text(text, max_chars, 2_600, false), "456789");
-        assert_eq!(marquee_visible_text(text, max_chars, 3_259, false), "456789");
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 2_060, false),
+            "456789"
+        );
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 2_600, false),
+            "456789"
+        );
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 3_259, false),
+            "456789"
+        );
 
         // Clean wrap back to start dwell on next cycle.
-        assert_eq!(marquee_visible_text(text, max_chars, 3_260, false), "012345");
-        assert_eq!(marquee_visible_text(text, max_chars, 3_260 + 1_300, false), "012345");
-        assert_eq!(marquee_visible_text(text, max_chars, 3_260 + 1_400, false), "123456");
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 3_260, false),
+            "012345"
+        );
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 3_260 + 1_300, false),
+            "012345"
+        );
+        assert_eq!(
+            marquee_visible_text(text, max_chars, 3_260 + 1_400, false),
+            "123456"
+        );
     }
 
     #[test]
@@ -5903,8 +5909,14 @@ mod habitat_bubble_marquee_tests {
         }
         assert_eq!(marquee_visible_text(text, 5, 0, false), "🦀✨日本語");
         assert_eq!(marquee_visible_text(text, 5, 1_400, false), "✨日本語テ");
-        assert_eq!(marquee_visible_text(text, 5, 1_400 + 4 * 165, false), "テスト🚀🌟");
-        assert_eq!(marquee_visible_text(text, 5, 1_400 + 6 * 165, false), "スト🚀🌟!");
+        assert_eq!(
+            marquee_visible_text(text, 5, 1_400 + 4 * 165, false),
+            "テスト🚀🌟"
+        );
+        assert_eq!(
+            marquee_visible_text(text, 5, 1_400 + 6 * 165, false),
+            "スト🚀🌟!"
+        );
         assert_eq!(marquee_visible_text(text, 5, 2_000, true), "🦀✨日本…");
     }
 
@@ -5996,8 +6008,8 @@ mod v16_session_card_layout_tests {
     use crate::ChromeStyle;
 
     #[test]
-    fn v16_session_card_places_status_badge_left_of_addr_without_close_overlap()
-    -> Result<(), &'static str> {
+    fn v16_session_card_places_status_badge_left_of_addr_without_close_overlap(
+    ) -> Result<(), &'static str> {
         let mut rail = LeftRailState::with_v16_demo_sessions();
         let mut sessions = rail.sessions().to_vec();
         // Exercise both an ungrouped session card and a foldered session card.
@@ -6147,7 +6159,8 @@ mod v16_session_card_layout_tests {
         let id9 = rail.create_live_shell_session(None, "gamma", "mbp", "gamma");
         assert_eq!(id9, "local-9");
 
-        rail.sessions.push(make_item("scratch-10", "preexisting-10"));
+        rail.sessions
+            .push(make_item("scratch-10", "preexisting-10"));
         let id11 = rail.create_quick_session(None);
         assert_eq!(id11, "scratch-11");
 
@@ -6157,10 +6170,13 @@ mod v16_session_card_layout_tests {
     }
 
     #[test]
-    fn ticket_455_replace_sessions_preserves_print_tiles_and_focus(
-    ) -> Result<(), &'static str> {
+    fn ticket_455_replace_sessions_preserves_print_tiles_and_focus() -> Result<(), &'static str> {
         let mut rail = LeftRailState::live_local("work", "mbp", "work");
-        rail.upsert_print_session("print:x1c-lab", "X1C Lab", "printing");
+        rail.upsert_surface_tile(crate::surface_registry::print_tile_from_rail_args(
+            "print:x1c-lab",
+            "X1C Lab",
+            "printing",
+        ));
         assert!(rail.select_session("print:x1c-lab"));
         assert_eq!(rail.active_session_id(), "print:x1c-lab");
 
@@ -6197,14 +6213,18 @@ mod v16_session_card_layout_tests {
         assert!(print_tile.folder.is_empty());
         assert_eq!(rail.active_session_id(), "print:x1c-lab");
 
-        // Explicit remove_print_sessions still removes the print tile cleanly.
-        rail.remove_print_sessions();
+        // Explicit registered-surface removal still removes the print tile cleanly.
+        rail.remove_surface_tiles_matching(|s| s.kind == SessionKind::Print);
         assert!(!rail.sessions().iter().any(|s| s.id == "print:x1c-lab"));
         assert_eq!(rail.active_session_id(), "local-1");
 
         // Non-optional-folders mode must keep ungrouped print tiles ungrouped (not forced into General).
         let mut demo_rail = LeftRailState::with_v16_demo_sessions();
-        demo_rail.upsert_print_session("print:demo-x1c", "Demo X1C", "idle");
+        demo_rail.upsert_surface_tile(crate::surface_registry::print_tile_from_rail_args(
+            "print:demo-x1c",
+            "Demo X1C",
+            "idle",
+        ));
         assert!(demo_rail.select_session("print:demo-x1c"));
         demo_rail.replace_sessions(Vec::new(), Vec::new(), None);
         let demo_print = demo_rail

@@ -4179,10 +4179,10 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
     });
     let obj = payload.as_object().ok_or("print payload object")?;
     let pv = PrintViewState::from_state_payload(obj).ok_or("valid print view")?;
-    shell.print_views.insert("h2c".to_owned(), pv);
-    shell
-        .left_rail_mut()
-        .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+    shell.surfaces_mut().insert_print_view(pv);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::print_tile_from_rail_args("print:h2c", "Bambu H2C", "printing"),
+    );
     let _ = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
@@ -4198,7 +4198,7 @@ fn ticket_577_print_session_shows_contextual_agent_and_terminal_keeps_tabs() -> 
         },
         &clock,
     )?;
-    assert!(shell.is_active_session_print());
+    assert!(shell.active_is_print_surface());
 
     let (print_scene, print_hits) = shell.build_scene(
         DEFAULT_CAPTURE_WIDTH,
@@ -4420,10 +4420,10 @@ fn ticket_577_step4_ratchet_regressions_isolation_focus_tab_drop_and_buddy() -> 
     });
     let obj = payload.as_object().ok_or("payload obj")?;
     let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
-    shell.print_views.insert("h2c".to_owned(), pv);
-    shell
-        .left_rail_mut()
-        .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+    shell.surfaces_mut().insert_print_view(pv);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::print_tile_from_rail_args("print:h2c", "Bambu H2C", "printing"),
+    );
     let _ = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
@@ -4494,7 +4494,7 @@ fn ticket_577_step4_ratchet_regressions_isolation_focus_tab_drop_and_buddy() -> 
     );
     assert_eq!(res.dispatched[4].action, "key_tap:tab->ctx_agent_terminal");
     assert!(
-        shell.is_active_session_print(),
+        shell.active_is_print_surface(),
         "Tab must not cycle away from print:*"
     );
     let outside_drop = shell.handle_dropped_files(
@@ -4641,10 +4641,10 @@ fn ticket_594_contextual_ensure_is_idempotent_and_settings_expose_agent_effort()
     });
     let obj = payload.as_object().ok_or("payload obj")?;
     let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
-    shell.print_views.insert("h2c".to_owned(), pv);
-    shell
-        .left_rail_mut()
-        .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+    shell.surfaces_mut().insert_print_view(pv);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::print_tile_from_rail_args("print:h2c", "Bambu H2C", "printing"),
+    );
     let _ = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
@@ -4739,10 +4739,14 @@ fn ticket_594_hidden_contextual_slot_stays_inactive_while_visible_slot_wakes() -
         });
         let obj = payload.as_object().ok_or("payload obj")?;
         let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
-        shell.print_views.insert(device.to_owned(), pv);
+        shell.surfaces_mut().insert_print_view(pv);
         shell
             .left_rail_mut()
-            .upsert_print_session(&format!("print:{device}"), device, "printing");
+            .upsert_surface_tile(owo_mux::surface_registry::print_tile_from_rail_args(
+                &format!("print:{device}"),
+                device,
+                "printing",
+            ));
     }
     let _ = shell.inject_batch(
         &InjectBatchParams {
@@ -4814,10 +4818,10 @@ fn ticket_594_contextual_terminal_capture_standard_and_narrow() -> TestResult {
     });
     let obj = payload.as_object().ok_or("payload obj")?;
     let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
-    shell.print_views.insert("h2c".to_owned(), pv);
-    shell
-        .left_rail_mut()
-        .upsert_print_session("print:h2c", "Bambu H2C", "printing");
+    shell.surfaces_mut().insert_print_view(pv);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::print_tile_from_rail_args("print:h2c", "Bambu H2C", "printing"),
+    );
     let _ = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),

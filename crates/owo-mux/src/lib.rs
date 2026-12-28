@@ -36,6 +36,7 @@ pub use owo_packs::ChromeStyle;
 pub mod settings_view;
 pub mod shell;
 pub mod slot_canvas;
+pub mod surface_registry;
 pub mod terminal_input;
 mod terminal_link;
 pub mod terminal_surface;
