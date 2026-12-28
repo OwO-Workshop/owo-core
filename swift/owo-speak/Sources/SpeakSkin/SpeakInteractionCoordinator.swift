@@ -1221,7 +1221,7 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
     private var _configProvider: @Sendable () -> SpeakRuntimeConfig = { .defaultConfig }
     private var _actionExecutor: @Sendable (SpeakCoordinatorCommand) throws -> Void
     private var _deliveryAdapter: any TranscriptDeliveryAdapter = MacOSTranscriptDeliveryAdapter()
-    private var _permissionGuard: SpeakActionPermissionGuard?
+    private var _permissions: SpeakPermissions?
     private var _onActionError: @Sendable (SpeakCoordinatorCommand, any Error) -> Void = { _, _ in }
     private var _onAutoPasteAccessibilityMissing: @Sendable (_ isInteractive: Bool) -> Void = { _ in }
     private var _onTickError: @Sendable (any Error) -> Void = { _ in }
@@ -1326,9 +1326,9 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         }
     }
 
-    public var permissionGuard: SpeakActionPermissionGuard? {
-        get { stateLock.withLock { _permissionGuard } }
-        set { stateLock.withLock { _permissionGuard = newValue } }
+    public var permissions: SpeakPermissions? {
+        get { stateLock.withLock { _permissions } }
+        set { stateLock.withLock { _permissions = newValue } }
     }
 
     public var isPendingFnDoubleTap: Bool { stateLock.withLock { hotkeyMachine.isPendingFnDoubleTap } }
@@ -1343,7 +1343,7 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
     @discardableResult
     public func handle(_ event: SpeakInteractionEvent) -> SpeakInteractionResult {
         let (configProvider, guardRef, isStopped) = stateLock.withLock {
-            (_configProvider, _permissionGuard, stopped)
+            (_configProvider, _permissions, stopped)
         }
         guard !isStopped else {
             return SpeakInteractionResult(command: nil, shouldConsume: false, enqueuedEpoch: nil)
@@ -1377,7 +1377,7 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         applyPendingFnTimerOp(stepResult.timerOp)
 
         if let guardRef, let pendingAction = stepResult.pendingPermission {
-            let allowed = guardRef.runOrRequestAudioPermissions(for: pendingAction)
+            let allowed = guardRef.runOrRequestAudio(for: pendingAction)
             if !allowed {
                 let snap = controller.currentLifecycleSnapshot
                 let cancelled: (any SpeakTimerHandle)? = stateLock.withLock {
@@ -1398,7 +1398,7 @@ public final class SpeakInteractionCoordinator: @unchecked Sendable {
         )
     }
 
-    /// Executes a `PendingUserAction` resumed by `SpeakActionPermissionGuard` through the single serialized action queue.
+    /// Executes a `PendingUserAction` resumed by `SpeakPermissions` through the single serialized action queue.
     @discardableResult
     public func executePendingUserAction(_ action: PendingUserAction) -> UInt64? {
         let command: SpeakCoordinatorCommand

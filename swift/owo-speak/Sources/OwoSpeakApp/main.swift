@@ -77,7 +77,7 @@ private func runDoctor(fix: Bool) {
     }
 
     let permStatus = SpeakSetupStatus(
-        permissions: SpeakPermissionsSnapshot.current(),
+        permissions: SpeakPermissionsSnapshot.from(adapter: LiveMacTccOsAdapter()),
         extensionStatus: CameraExtensionActivationGuard.evaluateCurrentBundle()
     )
     for line in SpeakDoctorReport.formatPermissionLines(status: permStatus) {
@@ -381,26 +381,22 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     }
 
     if !opts.useFixtureAudio {
-        let statusProvider: @Sendable () -> SpeakSetupStatus = {
-            SpeakSetupStatus(
-                permissions: SpeakPermissionsSnapshot.current(),
-                extensionStatus: CameraExtensionActivationGuard.evaluateCurrentBundle()
-            )
-        }
-        stack.dispatcher.permissionsStatusProvider = statusProvider
-        if opts.useLiveAudio {
-            let dispatcherRef = stack.dispatcher
-            stack.dispatcher.permissionGuard = SpeakActionPermissionGuard(
-                backend: LiveMacOSPermissionBackend(onWarning: logStderr),
-                clock: controller.clock,
-                onExecuteAction: { _ in },
-                onPermissionsChanged: { [weak dispatcherRef] in
-                    dispatcherRef?.publishPermissionsSnapshot(guiCapable: false, watchingTargets: [])
-                }
-            )
-        }
+        let dispatcherRef = stack.dispatcher
+        let speakPermissions = dispatcherRef.makePermissions(
+            adapter: LiveMacTccOsAdapter(),
+            cameraExtension: StaticCameraExtensionPort(
+                snapshot: CameraExtensionSnapshot(
+                    extensionStatus: CameraExtensionActivationGuard.evaluateCurrentBundle()
+                )
+            ),
+            guiCapable: false,
+            clock: controller.clock,
+            onPermissionsChanged: { [weak dispatcherRef] in
+                dispatcherRef?.publishPermissionsSnapshot(guiCapable: false, watchingTargets: [])
+            }
+        )
+        stack.dispatcher.permissions = speakPermissions
         stack.dispatcher.publishPermissionsSnapshot(
-            status: statusProvider(),
             guiCapable: false,
             watchingTargets: []
         )
@@ -462,18 +458,16 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         app.applicationIconImage = SpeakAppIcon.resolveApplicationIcon()
 
         let skinRegistry = stack.skinRegistry
+        let liveAdapter = LiveMacTccOsAdapter()
         let cameraBridge = HostCameraBridge(
             skinGuard: skinRegistry.skinGuard,
+            cameraAuthorized: { liveAdapter.cameraStatus() == .granted },
             onWarning: logStderr
         )
         if !opts.useFixtureAudio {
             if Bundle.main.bundleURL.pathExtension == "app" {
                 cameraBridge.startObserving()
             }
-            dispatcher.setup = SpeakSetupCoordinator(
-                status: cameraBridge.setupStatus,
-                performWithMode: cameraBridge.performSetup
-            )
         }
         let pushCameraOverlayState: @Sendable () -> Void = { [weak controller, weak dispatcher, weak cameraBridge] in
             guard let controller, let dispatcher, let cameraBridge else { return }
@@ -501,40 +495,48 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 }
             }
         }
-        let publishPermissions: @Sendable () -> Void = { [weak dispatcher, weak cameraBridge] in
-            guard let dispatcher else { return }
-            let st = cameraBridge?.setupStatus()
-            dispatcher.publishPermissionsSnapshot(status: st, guiCapable: true)
+        let publishPermissions: @Sendable () -> Void = { [weak dispatcher] in
+            dispatcher?.publishPermissionsSnapshot(guiCapable: true)
         }
 
-        let permissionGuard: SpeakActionPermissionGuard? = opts.useLiveAudio
-            ? SpeakActionPermissionGuard(
-                backend: LiveMacOSPermissionBackend(onWarning: logStderr),
-                clock: controller.clock,
-                onOpenSettingsTab: openSettingsTab,
-                onExecuteAction: { [weak coordinator] pendingAction in
-                    coordinator?.executePendingUserAction(pendingAction)
-                },
-                onPermissionError: { [weak controller, weak coordinator] msg in
-                    // Dispatch off MainActor / CGEventTap so acquiring `controller.lifecycleLock` never stalls event delivery.
-                    guard let queue = coordinator?.actionQueue, let controllerRef = controller else { return }
-                    SpeakDetachedDispatch.async(on: queue) {
-                        controllerRef.surfaceError(code: .permissionDenied, plainMessage: msg)
-                    }
-                },
-                onPermissionsChanged: publishPermissions
-            )
-            : nil
-        dispatcher.permissionGuard = permissionGuard
-        coordinator.permissionGuard = permissionGuard
-        coordinator.configureDelivery(
-            adapter: MacOSTranscriptDeliveryAdapter(onWarning: logStderr),
-            onAutoPasteAccessibilityMissing: { isInteractive in
-                if isInteractive {
-                    _ = permissionGuard?.handleAutoPasteAccessibilityMissing()
+        let speakPermissions: SpeakPermissions? = opts.useFixtureAudio ? nil : dispatcher.makePermissions(
+            adapter: liveAdapter,
+            cameraExtension: cameraBridge,
+            guiCapable: true,
+            clock: controller.clock,
+            activateAppForPrompt: {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { NSApp.activate(ignoringOtherApps: true) }
                 } else {
-                    publishPermissions()
+                    DispatchQueue.main.sync {
+                        MainActor.assumeIsolated { NSApp.activate(ignoringOtherApps: true) }
+                    }
                 }
+            },
+            onOpenSettingsTab: openSettingsTab,
+            onExecuteAction: { [weak coordinator] pendingAction in
+                coordinator?.executePendingUserAction(pendingAction)
+            },
+            onPermissionError: { [weak controller, weak coordinator] msg in
+                guard let queue = coordinator?.actionQueue, let controllerRef = controller else { return }
+                SpeakDetachedDispatch.async(on: queue) {
+                    controllerRef.surfaceError(code: .permissionDenied, plainMessage: msg)
+                }
+            },
+            onPermissionsChanged: publishPermissions
+        )
+        dispatcher.permissions = speakPermissions
+        coordinator.permissions = speakPermissions
+        coordinator.configureDelivery(
+            adapter: MacOSTranscriptDeliveryAdapter(
+                isAccessibilityTrusted: {
+                    speakPermissions?.snapshot().permissions.accessibilityTrusted
+                        ?? (liveAdapter.isAccessibilityTrusted() && liveAdapter.isPostEventAccessTrusted())
+                },
+                onWarning: logStderr
+            ),
+            onAutoPasteAccessibilityMissing: { isInteractive in
+                _ = speakPermissions?.checkAutoPasteAccessibility(isInteractive: isInteractive)
             }
         )
 
@@ -552,8 +554,12 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 skin: stack.skinRegistry.currentSkin,
                 config: dispatcher.latestConfig,
                 isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
+                permissionsProvider: {
+                    speakPermissions?.snapshot().permissions
+                        ?? SpeakPermissionsSnapshot.from(adapter: liveAdapter)
+                },
                 cameraExtensionStatusProvider: {
-                    cameraBridge.setupStatus().extensionStatus
+                    cameraBridge.status().extensionStatus
                 },
                 onUIEvent: { event in
                     coordinator.handle(event)
@@ -565,8 +571,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                     try dispatcher.applyGlobalDisplayBiome(biome)
                 },
                 onSetCameraOverlay: { enabled in
-                    if enabled, let permissionGuard, !SpeakPermissionsSnapshot.current().cameraGranted {
-                        _ = permissionGuard.ensureCameraAccessForOverlay(isExternalSubscriber: false) {
+                    if enabled, let speakPermissions, speakPermissions.snapshot().permissions.cameraGranted == false {
+                        _ = speakPermissions.ensureCameraAccessForOverlay(isExternalSubscriber: false) {
                             SpeakDetachedDispatch.async(on: coordinator.actionQueue) {
                                 do {
                                     _ = try actions.call("camera_overlay_set", ["enabled": .bool(true)])
@@ -585,13 +591,12 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             return created
         }
 
-        dispatcher.setup?.onStatusChanged = publishPermissions
         cameraBridge.onStatusChanged = { [weak studioHost] in
             studioHost?.refreshCameraExtensionStatus()
             publishPermissions()
         }
         cameraBridge.onCameraPermissionNeeded = { [weak cameraBridge] in
-            _ = permissionGuard?.ensureCameraAccessForOverlay(isExternalSubscriber: true) {
+            _ = speakPermissions?.ensureCameraAccessForOverlay(isExternalSubscriber: true) {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         cameraBridge?.recheckCameraAccess()
@@ -608,7 +613,12 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
         }
 
-        let hotkeyMonitor = LiveHotkeyMonitor()
+        let hotkeyMonitor = LiveHotkeyMonitor(
+            trustChecker: {
+                speakPermissions?.snapshot().permissions.accessibilityTrusted
+                    ?? (liveAdapter.isAccessibilityTrusted() && liveAdapter.isPostEventAccessTrusted())
+            }
+        )
 
         let upgradeHotkeysAndRecheck: @MainActor () -> Void = { [weak cameraBridge, weak studioHost] in
             if opts.useLiveAudio && !hotkeyMonitor.isUsingEventTap && hotkeyMonitor.upgradeToEventTapIfTrusted() {
@@ -616,9 +626,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
             cameraBridge?.recheckCameraAccess()
             studioHost?.refreshCameraExtensionStatus()
-            if let permissionGuard {
-                // `recheckAndResumeIfReady()` invokes `onPermissionsChanged` (`publishPermissions`) once.
-                _ = permissionGuard.recheckAndResumeIfReady()
+            if let speakPermissions {
+                speakPermissions.onAppActivatedOrAXChanged()
             } else {
                 publishPermissions()
             }
@@ -743,10 +752,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             dispatcher.onPanelOpen = nil
             dispatcher.onPanelClose = nil
             dispatcher.onCameraOverlayChanged = nil
-            dispatcher.permissionGuard = nil
-            coordinator.permissionGuard = nil
-            dispatcher.setup?.onStatusChanged = nil
-            dispatcher.setup = nil
+            dispatcher.permissions = nil
+            coordinator.permissions = nil
             NotificationCenter.default.removeObserver(recheck)
             DistributedNotificationCenter.default().removeObserver(axObserver)
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)

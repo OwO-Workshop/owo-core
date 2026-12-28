@@ -111,7 +111,7 @@ public final class SpeakStudioViewModel {
         skin: any SpeakSkin,
         config: SpeakRuntimeConfig,
         isNativeMinimalOnlyEnforced: Bool = false,
-        permissionsProvider: @escaping @MainActor () -> SpeakPermissionsSnapshot = SpeakPermissionsSnapshot.current,
+        permissionsProvider: @escaping @MainActor () -> SpeakPermissionsSnapshot = { SpeakPermissionsSnapshot.from(adapter: LiveMacTccOsAdapter()) },
         cameraExtensionStatusProvider: @escaping @MainActor () -> CameraExtensionStatus = { CameraExtensionActivationGuard.evaluateCurrentBundle() },
         copyToClipboard: @escaping @MainActor (String) -> Bool = SpeakStudioViewModel.defaultCopyToClipboard,
         onVaultMutated: @escaping @MainActor () -> Void = {},

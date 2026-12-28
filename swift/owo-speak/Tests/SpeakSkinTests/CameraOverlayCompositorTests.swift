@@ -4,6 +4,7 @@ import CoreVideo
 import CryptoKit
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoSpeakCore
 import SpeakSkin
 import XCTest
@@ -509,19 +510,27 @@ final class CameraOverlayCompositorTests: XCTestCase {
         )
 
         XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string("camera")]))
-        let effects = SetupEffects()
-        dispatcher.setup = SpeakSetupCoordinator(
-            status: { SpeakSetupStatus(permissions: effects.permissions, extensionStatus: .notInstalled) },
-            perform: effects.perform
+        let adapter = FakeTccOsAdapter(
+            microphone: .denied,
+            speech: .restricted,
+            camera: .notDetermined,
+            holdMediaPrompts: true
+        )
+        let cameraPort = StaticCameraExtensionPort(snapshot: CameraExtensionSnapshot(extensionStatus: .notInstalled))
+        dispatcher.permissions = SpeakPermissions(
+            adapter: adapter,
+            cameraExtension: cameraPort,
+            guiCapable: true,
+            clock: clock
         )
         XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string("invalid")]))
         XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string("camera_extension")]))
-        XCTAssertEqual(effects.requests, [])
+        XCTAssertEqual(adapter.cameraPromptCount, 0)
         let request = ["target": JSONValue.string("camera")]
         _ = try dispatcher.dispatchRequest(method: "speak.setup_request", params: request)
         XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: request))
-        XCTAssertEqual(effects.requests, [.camera])
-        effects.grantCamera()
+        XCTAssertEqual(adapter.cameraPromptCount, 1)
+        adapter.completeCameraPrompt(.granted)
         XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: request))
 
         // A reply can time out after the owner accepts the request. Do not retry
@@ -531,10 +540,17 @@ final class CameraOverlayCompositorTests: XCTestCase {
             capturesRoot: tmp.appendingPathComponent("captures"), lkgConfigURL: lkgURL,
             isStandaloneProvider: { false }, initialConfig: dispatcher.latestConfig
         )
-        let timedOut = SetupEffects()
-        connected.setup = SpeakSetupCoordinator(
-            status: { SpeakSetupStatus(permissions: timedOut.permissions, extensionStatus: .notInstalled) },
-            perform: timedOut.perform
+        let timedOutAdapter = FakeTccOsAdapter(
+            microphone: .denied,
+            speech: .restricted,
+            camera: .notDetermined,
+            holdMediaPrompts: true
+        )
+        connected.permissions = SpeakPermissions(
+            adapter: timedOutAdapter,
+            cameraExtension: StaticCameraExtensionPort(snapshot: CameraExtensionSnapshot(extensionStatus: .notInstalled)),
+            guiCapable: true,
+            clock: clock
         )
         let client = SpeakUIActions(dispatcher: connected) { call in
             _ = try connected.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(call))
@@ -543,11 +559,11 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertThrowsError(try client.call("setup_request", request)) { error in
             XCTAssertEqual(error as? OwoCtlError, .timeout("simulated lost setup response"))
         }
-        XCTAssertEqual(timedOut.requests, [.camera])
+        XCTAssertEqual(timedOutAdapter.cameraPromptCount, 1)
         for invalid in ["", "camera ", "Camera", "video", "system", "camera_extension.extra"] {
             XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string(invalid)]))
         }
-        XCTAssertEqual(effects.requests, [.camera])
+        XCTAssertEqual(adapter.cameraPromptCount, 1)
 
         // Initial RPC state (clamped to active minimal palette under NATIVE_MINIMAL_ONLY).
         let statusBefore = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
@@ -617,7 +633,8 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertEqual(vm.cameraExtensionStatusLabel, "Not Installed")
         XCTAssertEqual(vm.cameraExtensionActionTitle, "Enable")
         await vm.requestSetup(.cameraExtension)
-        XCTAssertEqual(effects.requests, [.camera, .cameraExtension])
+        XCTAssertEqual(adapter.cameraPromptCount, 1)
+        XCTAssertEqual(cameraPort.activateCount, 1)
 
         await vm.setOverlay(false)
         vm.apply(config: dispatcher.latestConfig, isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced)

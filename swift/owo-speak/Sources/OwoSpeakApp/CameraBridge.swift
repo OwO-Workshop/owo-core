@@ -1,6 +1,4 @@
 import AppKit
-import ApplicationServices
-import CoreGraphics
 @preconcurrency import AVFoundation
 @preconcurrency import CoreMedia
 @preconcurrency import CoreMediaIO
@@ -9,7 +7,6 @@ import Foundation
 import OwoSpeakCore
 import SpeakSkin
 @preconcurrency import SystemExtensions
-@preconcurrency import Speech
 
 // MARK: - Live Physical Camera Capture Backend (AVCaptureSession)
 
@@ -17,12 +14,18 @@ private final class LiveAVCaptureBackend: NSObject, CameraCaptureBackend, AVCapt
     private let sessionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.camera-capture")
     private var session: AVCaptureSession?
     private var onFrame: (@Sendable (CVPixelBuffer, UInt64) -> Void)?
+    private let cameraAuthorized: @Sendable () -> Bool
+
+    init(cameraAuthorized: @escaping @Sendable () -> Bool) {
+        self.cameraAuthorized = cameraAuthorized
+        super.init()
+    }
 
     func startCapture(
         excludingDeviceUID: String,
         onFrame: @escaping @Sendable (CVPixelBuffer, UInt64) -> Void
     ) throws {
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+        guard cameraAuthorized() else {
             throw CameraBridgeError.cameraPermissionDenied
         }
 
@@ -481,7 +484,7 @@ private final class LiveCMIOSinkBackend: CameraCMIOSinkBackend, @unchecked Senda
 
 // MARK: - Host Camera Bridge & OSSystemExtensionManager Coordinator
 
-final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unchecked Sendable {
+final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, CameraExtensionPort, @unchecked Sendable {
     private let stateLock = NSLock()
     private let extensionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.sysx-manager")
     private let activationGuard: CameraExtensionActivationGuard
@@ -489,6 +492,7 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
     private var sinkBackend: LiveCMIOSinkBackend?
     private var bridgeController: CameraBridgeController?
     private let onWarning: (@Sendable (String) -> Void)?
+    private let cameraAuthorized: @Sendable () -> Bool
 
     private var activation: CameraExtensionStatus = .notInstalled
     private var stopped = false
@@ -500,10 +504,12 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
     init(
         skinGuard: SpeakSkinGuard,
         activationGuard: CameraExtensionActivationGuard = CameraExtensionActivationGuard(),
+        cameraAuthorized: @escaping @Sendable () -> Bool,
         onWarning: (@Sendable (String) -> Void)? = nil
     ) {
         self.activationGuard = activationGuard
-        self.captureBackend = LiveAVCaptureBackend()
+        self.cameraAuthorized = cameraAuthorized
+        self.captureBackend = LiveAVCaptureBackend(cameraAuthorized: cameraAuthorized)
         self.onWarning = onWarning
         super.init()
 
@@ -517,7 +523,7 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
                     self.bridgeController?.updateSubscriberCount(count)
                     if count > 0,
                        self.bridgeController?.currentOverlayState.enabled == true,
-                       AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+                       !self.cameraAuthorized() {
                         let callback = self.stateLock.withLock { self._onCameraPermissionNeeded }
                         MainActor.assumeIsolated {
                             callback?()
@@ -556,95 +562,34 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
         set { stateLock.withLock { _onCameraPermissionNeeded = newValue } }
     }
 
-    func setupStatus() -> SpeakSetupStatus {
+    func status() -> CameraExtensionSnapshot {
         let present = sinkBackend?.isVirtualDevicePresent ?? false
         let eligible = activationGuard.evaluate(bundleURL: Bundle.main.bundleURL, isExtensionActive: present)
         let state = stateLock.withLock { activation }
         let status = eligible == .notInstalled && state != .active ? state : eligible
-        return SpeakSetupStatus(permissions: .current(), extensionStatus: status, devicePresent: present,
-                                capturing: bridgeController?.isCapturing ?? false,
-                                subscribers: bridgeController?.subscriberCount ?? 0)
+        return CameraExtensionSnapshot(
+            extensionStatus: status,
+            devicePresent: present,
+            capturing: bridgeController?.isCapturing ?? false,
+            subscribers: bridgeController?.subscriberCount ?? 0,
+            lastErrorMessage: bridgeController?.lastErrorMessage
+        )
+    }
+
+    func activate(completion: @escaping @Sendable () -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.stopped else { completion(); return }
+            self.requestActivation(completion: completion)
+        }
     }
 
     func updateOverlayState(_ state: CameraOverlayState) {
         bridgeController?.updateOverlayState(state)
     }
 
-    func performSetup(
-        _ target: SpeakSetupTarget,
-        mode: SpeakPermissionMode = .auto,
-        completion: @escaping @Sendable () -> Void
-    ) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.stopped else { completion(); return }
-            let finish: @Sendable () -> Void = { [weak self] in
-                completion()
-                DispatchQueue.main.async {
-                    guard let self, !self.stopped else { return }
-                    self.recheckCameraAccess()
-                    self.onStatusChanged?()
-                }
-            }
-            if mode == .recheck {
-                finish()
-                return
-            }
-            let state = self.setupStatus()
-            if mode == .openSettings {
-                self.openSettings(urlString: target.settingsURL)
-                finish()
-                return
-            }
-            switch target {
-            case .camera, .microphone:
-                let camera = target == .camera
-                let permission = camera ? state.permissions.camera : state.permissions.microphone
-                if permission == .notDetermined {
-                    NSApp.activate(ignoringOtherApps: true)
-                    AVCaptureDevice.requestAccess(for: camera ? .video : .audio) { _ in finish() }
-                    return
-                }
-                if permission == .denied { self.openSettings(urlString: target.settingsURL) }
-            case .speech:
-                if state.permissions.speech == .notDetermined {
-                    NSApp.activate(ignoringOtherApps: true)
-                    SFSpeechRecognizer.requestAuthorization { _ in finish() }
-                    return
-                }
-                if state.permissions.speech == .denied { self.openSettings(urlString: target.settingsURL) }
-            case .accessibility:
-                NSApp.activate(ignoringOtherApps: true)
-                let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(options)
-                let trusted = AXIsProcessTrusted() && CGPreflightPostEventAccess()
-                if !trusted && mode != .prompt {
-                    self.openSettings(urlString: target.settingsURL)
-                }
-            case .cameraExtension:
-                if state.extensionStatus == .needsApproval {
-                    self.openSettings(urlString: target.settingsURL)
-                } else if state.permissions.cameraGranted && CameraExtensionActivationGuard.canActivate(state.extensionStatus) {
-                    // Hold completion until OSSystemExtensionRequestDelegate finishes, fails, or requests approval.
-                    self.requestActivation(completion: finish)
-                    return
-                }
-            }
-            finish()
-        }
-    }
-
-    @MainActor
-    private func openSettings(urlString: String) {
-        guard let url = URL(string: urlString), NSWorkspace.shared.open(url) else {
-            onWarning?("Warning: could not open System Settings for \(urlString)")
-            return
-        }
-    }
-
-    @MainActor
     func recheckCameraAccess() {
         if !stopped, let bridgeController, bridgeController.subscriberCount > 0, !bridgeController.isCapturing,
-           AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
+           cameraAuthorized() {
             bridgeController.updateSubscriberCount(bridgeController.subscriberCount)
         }
     }
