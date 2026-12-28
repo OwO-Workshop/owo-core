@@ -236,7 +236,7 @@ public final class AccessibilityTrustWatcher: @unchecked Sendable {
 public final class AXWindowBackend: FrameWindowBackend, @unchecked Sendable {
     public static let axTimeoutSeconds: Float = 0.5
 
-    /// System processes whose windows must never be snapped.
+    /// System processes whose windows must never be snapped or focused.
     private static let ignoredBundleIDs: Set<String> = [
         "com.apple.dock",
         "com.apple.WindowManager",
