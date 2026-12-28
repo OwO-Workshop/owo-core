@@ -13,7 +13,7 @@ use owo_ctl::{
 };
 use serde_json::{Value, json};
 
-use crate::rpc_client::{RpcClient, RpcError, into_json_object};
+use crate::rpc_client::{into_json_object, ControlSession, RetryPolicy, RpcClient, RpcError};
 
 /// Discovered capturable surface exposed by an online OwO service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +224,54 @@ fn next_opt_value<'a>(
         .ok_or_else(|| RpcError::InvalidArgument(format!("{flag} requires {expected}")))
 }
 
+fn select_checked_capture_targets(
+    products: &[ProductAbilitiesRecord],
+    target: &str,
+    base_request: &CaptureRequest,
+) -> Result<Vec<CaptureTarget>, RpcError> {
+    let all_targets = discover_capture_targets(products);
+    let selected = select_capture_targets(&all_targets, target)?;
+    if selected.len() > 1 && base_request.out_path.is_some() {
+        return Err(RpcError::InvalidArgument(
+            "--out cannot be used when capturing multiple surfaces (each surface writes its own PNG under ~/.owo/global/captures/)"
+                .to_owned(),
+        ));
+    }
+    Ok(selected)
+}
+
+/// Discovers capturable surfaces over `owod.sock` and invokes capture uniformly via [`ControlSession`].
+pub fn execute_capture_session<S: Read + Write>(
+    session: &mut ControlSession<S>,
+    target: &str,
+    base_request: &CaptureRequest,
+) -> Result<CaptureBatchReport, RpcError> {
+    base_request.validate()?;
+    let discovered = session.execute(RetryPolicy::Idempotent, |rpc| {
+        rpc.service_discover(None, false)
+    })?;
+    let selected = select_checked_capture_targets(&discovered.products, target, base_request)?;
+
+    let mut outcomes = Vec::with_capacity(selected.len());
+    for surf in selected {
+        let mut req = base_request.clone();
+        req.surface = Some(surf.surface_id.clone());
+        let outcome_res = session.execute(RetryPolicy::AtMostOnce, |rpc| {
+            invoke_single_capture(rpc, &surf, &req)
+        });
+        outcomes.push(SurfaceCaptureOutcome {
+            service_id: surf.service_id,
+            surface_id: surf.surface_id,
+            result: outcome_res.map_err(|e| e.to_string()),
+        });
+    }
+
+    Ok(CaptureBatchReport {
+        target: target.to_owned(),
+        outcomes,
+    })
+}
+
 /// Discovers capturable surfaces over `owod.sock` and invokes capture uniformly.
 pub fn execute_capture<S: Read + Write>(
     rpc: &mut RpcClient<S>,
@@ -231,17 +279,8 @@ pub fn execute_capture<S: Read + Write>(
     base_request: &CaptureRequest,
 ) -> Result<CaptureBatchReport, RpcError> {
     base_request.validate()?;
-
     let discovered = rpc.service_discover(None, false)?;
-    let all_targets = discover_capture_targets(&discovered.products);
-    let selected = select_capture_targets(&all_targets, target)?;
-
-    if selected.len() > 1 && base_request.out_path.is_some() {
-        return Err(RpcError::InvalidArgument(
-            "--out cannot be used when capturing multiple surfaces (each surface writes its own PNG under ~/.owo/global/captures/)"
-                .to_owned(),
-        ));
-    }
+    let selected = select_checked_capture_targets(&discovered.products, target, base_request)?;
 
     let mut outcomes = Vec::with_capacity(selected.len());
     for surf in selected {

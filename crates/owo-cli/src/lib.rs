@@ -1,8 +1,10 @@
 //! Thin `owo` CLI library over `owod.sock` (zero `rusqlite` dependency).
 //!
 //! Modules:
-//! - [`rpc_client`]: thin `AF_UNIX` `owo-ctl` v2 wrapper (`service.discover`, `service.call`,
-//!   dynamic dispatch, and plugin opt-in config helpers).
+//! - [`rpc_client`]: single-connection `AF_UNIX` `owo-ctl` v2 transport ([`rpc_client::RpcClient`])
+//!   and unified [`rpc_client::ControlSession`] retry/reconnect/security-halt state machine.
+//! - [`control`]: shared CLI and MCP kernel operations (`discover`, `state`, `config`, `service`,
+//!   `log`) and unified dynamic `service.call` cold-start dispatch.
 //! - [`capture`]: capability-driven `owo capture <svc|all>` discovery & invocation.
 //! - [`mcp`]: sanitized stdio MCP server (`owo mcp`) with third-party plugin gating.
 //! - [`daemon_cmd`]: macOS LaunchAgent lifecycle (`owo daemon <install|start|stop|restart|status>`).
@@ -40,11 +42,16 @@ use owo_ctl::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::capture::{execute_capture, parse_capture_options};
+use crate::capture::{execute_capture_session, parse_capture_options};
+use crate::control::{
+    validate_log_emit_params, validate_log_kind, validate_log_level, validate_log_query_params,
+    CallerSurface, ConfigGetRequest, ConfigSetRequest, ServiceListRequest, ServiceStartRequest,
+    MAX_LOG_QUERY_LIMIT,
+};
 use crate::mcp::is_third_party_plugin;
 use crate::rpc_client::{
-    parse_scalar_or_json, parse_service_call_options, validate_cli_approval_token,
-    validate_plugin_id, ParsedServiceCall, RpcClient, RpcError,
+    parse_scalar_or_json, parse_service_call_options, try_consume_approval_token,
+    validate_plugin_id, ControlSession, ParsedServiceCall, RetryPolicy, RpcClient, RpcError,
 };
 
 /// Local bootstrap commands allowed before dialing `owod.sock` (safe even when `owod` is offline).
@@ -281,9 +288,12 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
         Route::Unknown(cmd) => Err(RpcError::InvalidArgument(format!(
             "unknown or incomplete command '{cmd}' (expected 'owo <service> <action>' or 'owo --help')"
         ))),
-        Route::ControlRead { action, args } => {
-            control::execute(&mut RpcClient::connect_default()?, &action, &args, &mut stdout)
-        }
+        Route::ControlRead { action, args } => control::execute_session(
+            &mut ControlSession::connect_default(),
+            &action,
+            &args,
+            &mut stdout,
+        ),
         Route::Service { action, args } => run_service_cmd(&action, &args, &mut stdout),
         Route::Config { action, args } => run_config_cmd(&action, &args, &mut stdout),
         Route::Capture { target, args } => run_capture_cmd(&target, &args, &mut stdout),
@@ -326,7 +336,7 @@ Usage:
   owo auth exec --providers p1,p2 [--host local] -- <cmd...>
                                         Exec command with Keychain + non-secret env vars injected directly (CLI-only, never MCP)
   owo config get [key]                  Read current config or a single key via owod.sock
-  owo config set [--approval-token <apr_id>] key=value [key=value ...]
+  owo config set [--expected-rev <rev>] [--dry-run] [--approval-token <apr_id>] key=value [key=value ...]
                                         Write one or more config keys via owod.sock
   owo capture <service|surface|all>     Capture one or all advertised *.capture surfaces
   owo log <query|search|tail|export|emit> [options]
@@ -357,33 +367,6 @@ pub enum LogExportFormat {
     Json,
 }
 
-// `pty_in` is absent: PTY input is never logged (#314).
-const VALID_LOG_KINDS: &[&str] = &["pty_out", "state", "rpc", "event", "error"];
-const VALID_LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error", "off"];
-
-fn validate_log_kind(raw: &str) -> Result<String, RpcError> {
-    if VALID_LOG_KINDS.contains(&raw) {
-        Ok(raw.to_owned())
-    } else {
-        Err(RpcError::InvalidArgument(format!(
-            "invalid log kind '{raw}' (expected one of: {})",
-            VALID_LOG_KINDS.join(", ")
-        )))
-    }
-}
-
-fn validate_log_level(raw: &str) -> Result<String, RpcError> {
-    let lower = raw.to_ascii_lowercase();
-    if VALID_LOG_LEVELS.contains(&lower.as_str()) {
-        Ok(lower)
-    } else {
-        Err(RpcError::InvalidArgument(format!(
-            "invalid log level '{raw}' (expected one of: {})",
-            VALID_LOG_LEVELS.join(", ")
-        )))
-    }
-}
-
 fn parse_u64_flag(flag: &str, val: &str) -> Result<u64, RpcError> {
     val.parse::<u64>().map_err(|_| {
         RpcError::InvalidArgument(format!(
@@ -398,9 +381,9 @@ fn parse_limit_flag(flag: &str, val: &str) -> Result<usize, RpcError> {
             "flag '{flag}' expects a positive integer, got '{val}'"
         ))
     })?;
-    if parsed == 0 || parsed > 1_000 {
+    if parsed == 0 || parsed > MAX_LOG_QUERY_LIMIT {
         return Err(RpcError::InvalidArgument(format!(
-            "flag '{flag}' must be in 1..=1000, got {parsed}"
+            "flag '{flag}' must be in 1..={MAX_LOG_QUERY_LIMIT}, got {parsed}"
         )));
     }
     Ok(parsed)
@@ -598,6 +581,7 @@ pub fn parse_log_query_options(action: &str, args: &[String]) -> Result<ParsedLo
         _ => {}
     }
 
+    let params = validate_log_query_params(&params)?;
     Ok(ParsedLogQuery {
         params,
         format,
@@ -701,7 +685,57 @@ pub fn parse_log_emit_options(args: &[String]) -> Result<Map<String, Value>, Rpc
         .entry("kind".to_owned())
         .or_insert_with(|| Value::String("event".to_owned()));
 
-    Ok(params)
+    validate_log_emit_params(&params)
+}
+
+fn render_log_export<W: Write>(
+    parsed: &ParsedLogQuery,
+    result: Map<String, Value>,
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let records = result
+        .get("records")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let rendered = match parsed.format {
+        LogExportFormat::Jsonl => {
+            let mut buf = String::new();
+            for rec in &records {
+                let line = serde_json::to_string(rec)
+                    .map_err(|err| RpcError::Protocol(format!("serialize log export line: {err}")))?;
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            buf
+        }
+        LogExportFormat::Json => {
+            let mut pretty = serde_json::to_string_pretty(&Value::Object(result))
+                .map_err(|err| RpcError::Protocol(format!("serialize log export JSON: {err}")))?;
+            pretty.push('\n');
+            pretty
+        }
+    };
+    if let Some(ref dest) = parsed.out_path {
+        write_export_file_atomic_0600(dest, rendered.as_bytes())?;
+        write_pretty_json(
+            stdout,
+            &json!({
+                "exported": records.len(),
+                "format": match parsed.format {
+                    LogExportFormat::Jsonl => "jsonl",
+                    LogExportFormat::Json => "json",
+                },
+                "out": dest.display().to_string(),
+            }),
+        )?;
+    } else {
+        stdout
+            .write_all(rendered.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|source| io_err("write log export output", source))?;
+    }
+    Ok(())
 }
 
 /// Executes `owo log <query|search|tail|export|emit>` against an already-connected `owod.sock`
@@ -715,65 +749,50 @@ pub fn execute_log_cmd<S: Read + Write, W: Write>(
     match action {
         "query" | "search" | "tail" => {
             let parsed = parse_log_query_options(action, args)?;
-            let result = rpc.log_query(parsed.params)?;
-            write_pretty_json(stdout, &Value::Object(result))?;
-            Ok(())
+            let result = control::log_query_rpc(rpc, &parsed.params)?;
+            write_pretty_json(stdout, &Value::Object(result))
         }
         "export" => {
             let parsed = parse_log_query_options(action, args)?;
-            let result = rpc.log_query(parsed.params)?;
-            let records = result
-                .get("records")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let rendered = match parsed.format {
-                LogExportFormat::Jsonl => {
-                    let mut buf = String::new();
-                    for rec in &records {
-                        let line = serde_json::to_string(rec).map_err(|err| {
-                            RpcError::Protocol(format!("serialize log export line: {err}"))
-                        })?;
-                        buf.push_str(&line);
-                        buf.push('\n');
-                    }
-                    buf
-                }
-                LogExportFormat::Json => {
-                    let mut pretty =
-                        serde_json::to_string_pretty(&Value::Object(result)).map_err(|err| {
-                            RpcError::Protocol(format!("serialize log export JSON: {err}"))
-                        })?;
-                    pretty.push('\n');
-                    pretty
-                }
-            };
-            if let Some(dest) = parsed.out_path {
-                write_export_file_atomic_0600(&dest, rendered.as_bytes())?;
-                write_pretty_json(
-                    stdout,
-                    &json!({
-                        "exported": records.len(),
-                        "format": match parsed.format {
-                            LogExportFormat::Jsonl => "jsonl",
-                            LogExportFormat::Json => "json",
-                        },
-                        "out": dest.display().to_string(),
-                    }),
-                )?;
-            } else {
-                stdout
-                    .write_all(rendered.as_bytes())
-                    .and_then(|()| stdout.flush())
-                    .map_err(|source| io_err("write log export output", source))?;
-            }
-            Ok(())
+            let result = control::log_query_rpc(rpc, &parsed.params)?;
+            render_log_export(&parsed, result, stdout)
         }
         "emit" => {
             let params = parse_log_emit_options(args)?;
-            let result = rpc.log_emit(params)?;
-            write_pretty_json(stdout, &Value::Object(result))?;
-            Ok(())
+            let result = control::log_emit_rpc(rpc, &params)?;
+            write_pretty_json(stdout, &Value::Object(result))
+        }
+        "" => Err(RpcError::InvalidArgument(
+            "usage: owo log <query|search|tail|export|emit> [options]".to_owned(),
+        )),
+        other => Err(RpcError::InvalidArgument(format!(
+            "unknown log subcommand '{other}' (expected query, search, tail, export, or emit)"
+        ))),
+    }
+}
+
+/// Executes `owo log <query|search|tail|export|emit>` via a unified [`ControlSession`].
+pub fn execute_log_cmd_session<S: Read + Write, W: Write>(
+    session: &mut ControlSession<S>,
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    match action {
+        "query" | "search" | "tail" => {
+            let parsed = parse_log_query_options(action, args)?;
+            let result = control::log_query(session, &parsed.params)?;
+            write_pretty_json(stdout, &Value::Object(result))
+        }
+        "export" => {
+            let parsed = parse_log_query_options(action, args)?;
+            let result = control::log_query(session, &parsed.params)?;
+            render_log_export(&parsed, result, stdout)
+        }
+        "emit" => {
+            let params = parse_log_emit_options(args)?;
+            let result = control::log_emit(session, &params)?;
+            write_pretty_json(stdout, &Value::Object(result))
         }
         "" => Err(RpcError::InvalidArgument(
             "usage: owo log <query|search|tail|export|emit> [options]".to_owned(),
@@ -785,27 +804,8 @@ pub fn execute_log_cmd<S: Read + Write, W: Write>(
 }
 
 fn run_log_cmd<W: Write>(action: &str, args: &[String], stdout: &mut W) -> Result<(), RpcError> {
-    // Validate CLI syntax before dialing `owod.sock` so bad flags fail fast offline.
-    match action {
-        "query" | "search" | "tail" | "export" => {
-            let _ = parse_log_query_options(action, args)?;
-        }
-        "emit" => {
-            let _ = parse_log_emit_options(args)?;
-        }
-        "" => {
-            return Err(RpcError::InvalidArgument(
-                "usage: owo log <query|search|tail|export|emit> [options]".to_owned(),
-            ));
-        }
-        other => {
-            return Err(RpcError::InvalidArgument(format!(
-                "unknown log subcommand '{other}' (expected query, search, tail, export, or emit)"
-            )));
-        }
-    }
-    let mut rpc = RpcClient::connect_default()?;
-    execute_log_cmd(&mut rpc, action, args, stdout)
+    let mut session = ControlSession::connect_default();
+    execute_log_cmd_session(&mut session, action, args, stdout)
 }
 
 fn write_export_file_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), RpcError> {
@@ -855,42 +855,82 @@ pub fn parse_config_get_key(args: &[String]) -> Result<Option<String>, RpcError>
     }
 }
 
-/// Parsed `owo config set [--approval-token <apr_id>] key=value ...` options.
+/// Parsed `owo config set [--expected-rev <rev>] [--dry-run] [--approval-token <apr_id>] key=value ...` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedConfigSet {
     pub entries: Vec<ConfigSetEntry>,
+    pub expected_rev: Option<u64>,
+    pub dry_run: bool,
     pub approval_token: Option<String>,
 }
 
-/// Parses `owo config set [--approval-token <apr_id>] key=value [key=value ...]` options
-/// offline, failing closed on malformed keys or approval tokens before dialing `owod.sock`.
+/// Parses `owo config set [--expected-rev <rev>] [--dry-run] [--approval-token <apr_id>] key=value [key=value ...]`
+/// options offline, failing closed on malformed keys, flags, or approval tokens before dialing `owod.sock`.
 pub fn parse_config_set_options(args: &[String]) -> Result<ParsedConfigSet, RpcError> {
     let mut approval_token: Option<String> = None;
+    let mut expected_rev: Option<u64> = None;
+    let mut dry_run = false;
+    let mut dry_run_seen = false;
     let mut remaining = Vec::with_capacity(args.len());
     let mut idx = 0usize;
 
     while let Some(arg) = args.get(idx) {
-        let raw_token = if arg == "--approval-token" {
+        if try_consume_approval_token(args, &mut idx, &mut approval_token)? {
+            continue;
+        }
+        if arg == "--expected-rev" {
             let Some(val) = args.get(idx + 1) else {
                 return Err(RpcError::InvalidArgument(
-                    "--approval-token requires an apr_<16..64 lowercase hex> value".to_owned(),
+                    "--expected-rev requires an unsigned integer revision".to_owned(),
                 ));
             };
-            idx += 2;
-            Some(val.as_str())
-        } else if let Some(val) = arg.strip_prefix("--approval-token=") {
-            idx += 1;
-            Some(val)
-        } else {
-            None
-        };
-        if let Some(tok) = raw_token {
-            if approval_token.is_some() {
+            if expected_rev.is_some() {
                 return Err(RpcError::InvalidArgument(
-                    "--approval-token may only be specified once".to_owned(),
+                    "--expected-rev may only be specified once".to_owned(),
                 ));
             }
-            approval_token = Some(validate_cli_approval_token(tok)?);
+            expected_rev = Some(parse_u64_flag("--expected-rev", val)?);
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--expected-rev=") {
+            if expected_rev.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--expected-rev may only be specified once".to_owned(),
+                ));
+            }
+            expected_rev = Some(parse_u64_flag("--expected-rev", val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--dry-run" {
+            if dry_run_seen {
+                return Err(RpcError::InvalidArgument(
+                    "--dry-run may only be specified once".to_owned(),
+                ));
+            }
+            dry_run = true;
+            dry_run_seen = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--dry-run=") {
+            if dry_run_seen {
+                return Err(RpcError::InvalidArgument(
+                    "--dry-run may only be specified once".to_owned(),
+                ));
+            }
+            dry_run = match val {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(RpcError::InvalidArgument(format!(
+                        "flag '--dry-run' expects 'true' or 'false', got '{other}'"
+                    )));
+                }
+            };
+            dry_run_seen = true;
+            idx += 1;
             continue;
         }
         remaining.push(arg.clone());
@@ -900,6 +940,8 @@ pub fn parse_config_set_options(args: &[String]) -> Result<ParsedConfigSet, RpcE
     let entries = parse_config_set_entries(&remaining)?;
     Ok(ParsedConfigSet {
         entries,
+        expected_rev,
+        dry_run,
         approval_token,
     })
 }
@@ -908,7 +950,7 @@ pub fn parse_config_set_options(args: &[String]) -> Result<ParsedConfigSet, RpcE
 pub fn parse_config_set_entries(args: &[String]) -> Result<Vec<ConfigSetEntry>, RpcError> {
     if args.is_empty() {
         return Err(RpcError::InvalidArgument(
-            "usage: owo config set [--approval-token <apr_id>] key=value [key=value ...]".to_owned(),
+            "usage: owo config set [--expected-rev <rev>] [--dry-run] [--approval-token <apr_id>] key=value [key=value ...]".to_owned(),
         ));
     }
     let mut entries = Vec::with_capacity(args.len());
@@ -933,36 +975,32 @@ pub fn parse_config_set_entries(args: &[String]) -> Result<Vec<ConfigSetEntry>, 
 }
 
 enum ParsedConfigCmd {
-    Get(Option<String>),
-    Set(ParsedConfigSet),
+    Get(ConfigGetRequest),
+    Set(ConfigSetRequest),
 }
 
 fn parse_config_cmd(action: &str, args: &[String]) -> Result<ParsedConfigCmd, RpcError> {
     match action {
-        "get" => Ok(ParsedConfigCmd::Get(parse_config_get_key(args)?)),
-        "set" => Ok(ParsedConfigCmd::Set(parse_config_set_options(args)?)),
+        "get" => Ok(ParsedConfigCmd::Get(ConfigGetRequest {
+            key: parse_config_get_key(args)?,
+        })),
+        "set" => {
+            let parsed = parse_config_set_options(args)?;
+            Ok(ParsedConfigCmd::Set(ConfigSetRequest {
+                entries: parsed.entries,
+                expected_rev: parsed.expected_rev,
+                dry_run: parsed.dry_run,
+                approval_token: parsed.approval_token,
+            }))
+        }
         "" => Err(RpcError::InvalidArgument(
-            "usage: owo config <get [key] | set [--approval-token <apr_id>] key=value [key=value ...]>"
+            "usage: owo config <get [key] | set [--expected-rev <rev>] [--dry-run] [--approval-token <apr_id>] key=value [key=value ...]>"
                 .to_owned(),
         )),
         other => Err(RpcError::InvalidArgument(format!(
             "unknown config subcommand '{other}' (expected get or set)"
         ))),
     }
-}
-
-fn execute_parsed_config_cmd<S: Read + Write, W: Write>(
-    rpc: &mut RpcClient<S>,
-    cmd: ParsedConfigCmd,
-    stdout: &mut W,
-) -> Result<(), RpcError> {
-    let result = match cmd {
-        ParsedConfigCmd::Get(key) => rpc.config_get(key.as_deref())?,
-        ParsedConfigCmd::Set(parsed) => {
-            rpc.config_set(parsed.entries, None, false, parsed.approval_token)?
-        }
-    };
-    write_pretty_json(stdout, &Value::Object(result))
 }
 
 /// Executes `owo config <get|set>` against an already-connected `owod.sock` [`RpcClient`].
@@ -972,31 +1010,46 @@ pub fn execute_config_cmd<S: Read + Write, W: Write>(
     args: &[String],
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    let cmd = parse_config_cmd(action, args)?;
-    execute_parsed_config_cmd(rpc, cmd, stdout)
+    let result = match parse_config_cmd(action, args)? {
+        ParsedConfigCmd::Get(req) => control::config_get_rpc(rpc, &req)?,
+        ParsedConfigCmd::Set(req) => control::config_set_rpc(rpc, &req)?,
+    };
+    write_pretty_json(stdout, &Value::Object(result))
+}
+
+/// Executes `owo config <get|set>` via a unified [`ControlSession`].
+pub fn execute_config_cmd_session<S: Read + Write, W: Write>(
+    session: &mut ControlSession<S>,
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let result = match parse_config_cmd(action, args)? {
+        ParsedConfigCmd::Get(req) => control::config_get(session, &req)?,
+        ParsedConfigCmd::Set(req) => control::config_set(session, &req)?,
+    };
+    write_pretty_json(stdout, &Value::Object(result))
 }
 
 fn run_config_cmd<W: Write>(action: &str, args: &[String], stdout: &mut W) -> Result<(), RpcError> {
-    // Parse and validate offline before dialing `owod.sock` so bad args fail fast.
-    let cmd = parse_config_cmd(action, args)?;
-    let mut rpc = RpcClient::connect_default()?;
-    execute_parsed_config_cmd(&mut rpc, cmd, stdout)
+    let mut session = ControlSession::connect_default();
+    execute_config_cmd_session(&mut session, action, args, stdout)
 }
 
 enum ParsedServiceCmd {
-    List { include_stopped: bool },
-    Start { service_id: String },
+    List(ServiceListRequest),
+    Start(ServiceStartRequest),
 }
 
 fn parse_service_cmd(action: &str, args: &[String]) -> Result<ParsedServiceCmd, RpcError> {
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     match (action, borrowed.as_slice()) {
-        ("list", []) => Ok(ParsedServiceCmd::List {
+        ("list", []) => Ok(ParsedServiceCmd::List(ServiceListRequest {
             include_stopped: true,
-        }),
-        ("list", ["--running-only"]) => Ok(ParsedServiceCmd::List {
+        })),
+        ("list", ["--running-only"]) => Ok(ParsedServiceCmd::List(ServiceListRequest {
             include_stopped: false,
-        }),
+        })),
         ("list", _) => Err(RpcError::InvalidArgument(
             "usage: owo service list [--running-only]".to_owned(),
         )),
@@ -1006,9 +1059,9 @@ fn parse_service_cmd(action: &str, args: &[String]) -> Result<ParsedServiceCmd, 
                     "invalid service_id '{service_id}' (expected lowercase letters, digits, or '-')"
                 )));
             }
-            Ok(ParsedServiceCmd::Start {
+            Ok(ParsedServiceCmd::Start(ServiceStartRequest {
                 service_id: (*service_id).to_owned(),
-            })
+            }))
         }
         ("start", _) => Err(RpcError::InvalidArgument(
             "usage: owo service start <service_id>".to_owned(),
@@ -1022,22 +1075,6 @@ fn parse_service_cmd(action: &str, args: &[String]) -> Result<ParsedServiceCmd, 
     }
 }
 
-fn execute_parsed_service_cmd<S: Read + Write, W: Write>(
-    rpc: &mut RpcClient<S>,
-    cmd: ParsedServiceCmd,
-    stdout: &mut W,
-) -> Result<(), RpcError> {
-    let val = match cmd {
-        ParsedServiceCmd::List { include_stopped } => {
-            let list = rpc.service_component_list(include_stopped)?;
-            serde_json::to_value(&list)
-                .map_err(|err| RpcError::Protocol(format!("serialize service list: {err}")))?
-        }
-        ParsedServiceCmd::Start { service_id } => Value::Object(rpc.service_start(&service_id)?),
-    };
-    write_pretty_json(stdout, &val)
-}
-
 /// Executes `owo service <list|start>` against an already-connected `owod.sock` [`RpcClient`].
 pub fn execute_service_cmd<S: Read + Write, W: Write>(
     rpc: &mut RpcClient<S>,
@@ -1045,8 +1082,25 @@ pub fn execute_service_cmd<S: Read + Write, W: Write>(
     args: &[String],
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    let cmd = parse_service_cmd(action, args)?;
-    execute_parsed_service_cmd(rpc, cmd, stdout)
+    let map = match parse_service_cmd(action, args)? {
+        ParsedServiceCmd::List(req) => control::service_list_rpc(rpc, &req, CallerSurface::Cli)?,
+        ParsedServiceCmd::Start(req) => control::service_start_rpc(rpc, &req, CallerSurface::Cli)?,
+    };
+    write_pretty_json(stdout, &Value::Object(map))
+}
+
+/// Executes `owo service <list|start>` via a unified [`ControlSession`].
+pub fn execute_service_cmd_session<S: Read + Write, W: Write>(
+    session: &mut ControlSession<S>,
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let map = match parse_service_cmd(action, args)? {
+        ParsedServiceCmd::List(req) => control::service_list(session, &req, CallerSurface::Cli)?,
+        ParsedServiceCmd::Start(req) => control::service_start(session, &req, CallerSurface::Cli)?,
+    };
+    write_pretty_json(stdout, &Value::Object(map))
 }
 
 fn run_service_cmd<W: Write>(
@@ -1054,9 +1108,8 @@ fn run_service_cmd<W: Write>(
     args: &[String],
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    let cmd = parse_service_cmd(action, args)?;
-    let mut rpc = RpcClient::connect_default()?;
-    execute_parsed_service_cmd(&mut rpc, cmd, stdout)
+    let mut session = ControlSession::connect_default();
+    execute_service_cmd_session(&mut session, action, args, stdout)
 }
 
 fn run_capture_cmd<W: Write>(
@@ -1071,8 +1124,8 @@ fn run_capture_cmd<W: Write>(
         ));
     }
     let req = parse_capture_options(args)?;
-    let mut rpc = RpcClient::connect_default()?;
-    let report = execute_capture(&mut rpc, target, &req)?;
+    let mut session = ControlSession::connect_default();
+    let report = execute_capture_session(&mut session, target, &req)?;
     write_pretty_json(stdout, &report.to_json_value())?;
     if !report.all_succeeded() {
         return Err(RpcError::Protocol(
@@ -1102,8 +1155,10 @@ fn run_plugin_cmd<W: Write>(
             };
             validate_plugin_id(id)?;
             let enabled = action == "enable";
-            let mut rpc = RpcClient::connect_default()?;
-            let _ = rpc.set_plugin_enabled(id, enabled)?;
+            let mut session = ControlSession::connect_default();
+            let _ = session.execute(RetryPolicy::AtMostOnce, |rpc| {
+                rpc.set_plugin_enabled(id, enabled)
+            })?;
             write_pretty_json(
                 stdout,
                 &json!({
@@ -1119,9 +1174,10 @@ fn run_plugin_cmd<W: Write>(
                     "usage: owo plugin list".to_owned(),
                 ));
             }
-            let mut rpc = RpcClient::connect_default()?;
-            let discovered = rpc.service_discover(None, true)?;
-            let enabled = rpc.get_enabled_plugins()?;
+            let mut session = ControlSession::connect_default();
+            let (discovered, enabled) = session.execute(RetryPolicy::Idempotent, |rpc| {
+                Ok((rpc.service_discover(None, true)?, rpc.get_enabled_plugins()?))
+            })?;
             let plugins: Vec<Value> = discovered
                 .products
                 .iter()
@@ -1509,13 +1565,11 @@ pub fn parse_auth_exec_options(args: &[String]) -> Result<ParsedAuthExecOptions,
     })
 }
 
-fn execute_auth_key_parsed<S: Read + Write, W: Write, K: KeychainBackend>(
-    rpc: &mut RpcClient<S>,
+fn write_resolved_auth_key<W: Write, K: KeychainBackend>(
     keychain: &K,
-    opts: &ParsedAuthKeyOptions,
+    resolved: &crate::rpc_client::ResolvedAuthRef,
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    let resolved = rpc.resolve_auth_ref(&opts.host_id, &opts.provider, opts.profile.as_deref())?;
     let Some(ref kref) = resolved.keychain_ref else {
         return Err(RpcError::InvalidArgument(format!(
             "provider '{}' profile '{}' on host '{}' has no Keychain credential",
@@ -1546,22 +1600,21 @@ pub fn execute_auth_key_cmd<S: Read + Write, W: Write, K: KeychainBackend>(
     stdout: &mut W,
 ) -> Result<(), RpcError> {
     let opts = parse_auth_key_options(args)?;
-    execute_auth_key_parsed(rpc, keychain, &opts, stdout)
+    let resolved = rpc.resolve_auth_ref(&opts.host_id, &opts.provider, opts.profile.as_deref())?;
+    write_resolved_auth_key(keychain, &resolved, stdout)
 }
 
-fn execute_auth_exec_parsed<S: Read + Write, K: KeychainBackend>(
-    rpc: &mut RpcClient<S>,
+fn spawn_auth_exec_with_refs<K: KeychainBackend>(
     keychain: &K,
     opts: &ParsedAuthExecOptions,
+    resolved_refs: &[crate::rpc_client::ResolvedAuthRef],
 ) -> Result<i32, RpcError> {
     use std::os::unix::process::ExitStatusExt;
 
     let mut non_secret_env: Vec<(String, String)> = Vec::new();
     let mut staged_creds: Vec<(String, CredentialBlob)> = Vec::new();
 
-    for spec in &opts.providers {
-        let resolved =
-            rpc.resolve_auth_ref(&opts.host_id, &spec.provider, spec.profile.as_deref())?;
+    for resolved in resolved_refs {
         for (env_name, env_val) in &resolved.non_secret_env {
             non_secret_env.retain(|(k, _)| k != env_name);
             non_secret_env.push((env_name.clone(), env_val.clone()));
@@ -1574,7 +1627,7 @@ fn execute_auth_exec_parsed<S: Read + Write, K: KeychainBackend>(
                 )));
             };
             staged_creds.retain(|(k, _)| k != &resolved.env_var);
-            staged_creds.push((resolved.env_var, cred_blob));
+            staged_creds.push((resolved.env_var.clone(), cred_blob));
         }
     }
 
@@ -1615,7 +1668,15 @@ pub fn execute_auth_exec_cmd<S: Read + Write, K: KeychainBackend>(
     args: &[String],
 ) -> Result<i32, RpcError> {
     let opts = parse_auth_exec_options(args)?;
-    execute_auth_exec_parsed(rpc, keychain, &opts)
+    let mut resolved_refs = Vec::with_capacity(opts.providers.len());
+    for spec in &opts.providers {
+        resolved_refs.push(rpc.resolve_auth_ref(
+            &opts.host_id,
+            &spec.provider,
+            spec.profile.as_deref(),
+        )?);
+    }
+    spawn_auth_exec_with_refs(keychain, &opts, &resolved_refs)
 }
 
 fn run_auth_local_cmd<W: Write>(
@@ -1626,15 +1687,25 @@ fn run_auth_local_cmd<W: Write>(
     match action {
         "key" => {
             let opts = parse_auth_key_options(args)?;
-            let mut rpc = RpcClient::connect_default()?;
+            let mut session = ControlSession::connect_default();
             let keychain = MacOsKeychainBackend::new();
-            execute_auth_key_parsed(&mut rpc, &keychain, &opts, stdout)
+            let resolved = session.execute(RetryPolicy::Idempotent, |rpc| {
+                rpc.resolve_auth_ref(&opts.host_id, &opts.provider, opts.profile.as_deref())
+            })?;
+            write_resolved_auth_key(&keychain, &resolved, stdout)
         }
         "exec" => {
             let opts = parse_auth_exec_options(args)?;
-            let mut rpc = RpcClient::connect_default()?;
+            let mut session = ControlSession::connect_default();
             let keychain = MacOsKeychainBackend::new();
-            let code = execute_auth_exec_parsed(&mut rpc, &keychain, &opts)?;
+            let mut resolved_refs = Vec::with_capacity(opts.providers.len());
+            for spec in &opts.providers {
+                let resolved = session.execute(RetryPolicy::Idempotent, |rpc| {
+                    rpc.resolve_auth_ref(&opts.host_id, &spec.provider, spec.profile.as_deref())
+                })?;
+                resolved_refs.push(resolved);
+            }
+            let code = spawn_auth_exec_with_refs(&keychain, &opts, &resolved_refs)?;
             if code == 0 {
                 Ok(())
             } else {
@@ -1660,23 +1731,6 @@ fn parse_dynamic_service_call(
     parse_service_call_options(service, action, args)
 }
 
-fn execute_parsed_service_call<S: Read + Write, W: Write>(
-    rpc: &mut RpcClient<S>,
-    service: &str,
-    action: &str,
-    parsed: ParsedServiceCall,
-    stdout: &mut W,
-) -> Result<(), RpcError> {
-    let result = rpc.dispatch_dynamic_with_approval_token(
-        service,
-        action,
-        parsed.arguments,
-        None,
-        parsed.approval_token,
-    )?;
-    write_pretty_json(stdout, &Value::Object(result))
-}
-
 /// Executes `owo <service> <action> [--approval-token <apr_id>] [args...]` against an
 /// already-connected `owod.sock` [`RpcClient`].
 pub fn execute_dynamic_service_call<S: Read + Write, W: Write>(
@@ -1687,7 +1741,36 @@ pub fn execute_dynamic_service_call<S: Read + Write, W: Write>(
     stdout: &mut W,
 ) -> Result<(), RpcError> {
     let parsed = parse_dynamic_service_call(service, action, args)?;
-    execute_parsed_service_call(rpc, service, action, parsed, stdout)
+    let result = rpc.dispatch_dynamic_with_approval_token(
+        service,
+        action,
+        parsed.arguments,
+        None,
+        parsed.approval_token,
+    )?;
+    write_pretty_json(stdout, &Value::Object(result))
+}
+
+/// Executes `owo <service> <action> [--approval-token <apr_id>] [args...]` via a unified
+/// [`ControlSession`] with `hub.draining` / restart recovery and `AtMostOnce` non-duplication.
+pub fn execute_dynamic_service_call_session<S: Read + Write, W: Write>(
+    session: &mut ControlSession<S>,
+    service: &str,
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let parsed = parse_dynamic_service_call(service, action, args)?;
+    let result = control::dispatch_dynamic(
+        session,
+        CallerSurface::Cli,
+        service,
+        action,
+        parsed.arguments,
+        None,
+        parsed.approval_token,
+    )?;
+    write_pretty_json(stdout, &Value::Object(result))
 }
 
 fn run_dynamic_service_call<W: Write>(
@@ -1696,10 +1779,8 @@ fn run_dynamic_service_call<W: Write>(
     args: &[String],
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    // Validate arguments and optional `--approval-token` offline before dialing `owod.sock`.
-    let parsed = parse_dynamic_service_call(service, action, args)?;
-    let mut rpc = RpcClient::connect_default()?;
-    execute_parsed_service_call(&mut rpc, service, action, parsed, stdout)
+    let mut session = ControlSession::connect_default();
+    execute_dynamic_service_call_session(&mut session, service, action, args, stdout)
 }
 
 pub(crate) fn write_pretty_json<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {
