@@ -535,15 +535,23 @@ fn wire_replay_journal_records_mutating_rpcs_with_redacted_secrets_and_checkpoin
         .ok_or("log.query response missing records array")?;
     assert_eq!(
         records.len(),
-        3,
-        "expected 3 RPC replay records (config.set, state.publish, service.call), got {records:?}"
+        4,
+        "expected 4 RPC replay records (config.set, state.publish, service.call, service.call.ok), got {records:?}"
     );
 
     let methods: Vec<&str> = records
         .iter()
         .filter_map(|r| r.get("message").and_then(Value::as_str))
         .collect();
-    assert_eq!(methods, vec!["config.set", "state.publish", "service.call"]);
+    assert_eq!(
+        methods,
+        vec![
+            "config.set",
+            "state.publish",
+            "service.call",
+            "service.call.ok"
+        ]
+    );
 
     for rec in records {
         assert_eq!(rec.get("kind"), Some(&Value::String("rpc".into())));
@@ -712,13 +720,7 @@ fn hw_draw_and_asset_upload_calls_do_not_flood_log_db_or_fts() -> TestResult {
     let mut server = HubServer::bind(&sock_path, hub)?;
 
     // Register a mock `hw` service that answers 71 forwarded `service.call` RPCs.
-    let mut hw_svc = connect_client(
-        &sock_path,
-        PeerRole::Product,
-        "svc-hw",
-        Some("hw"),
-        false,
-    )?;
+    let mut hw_svc = connect_client(&sock_path, PeerRole::Product, "svc-hw", Some("hw"), false)?;
     let _ = hw_svc.call(
         "service.register",
         to_map(serde_json::to_value(sample_register_params(
