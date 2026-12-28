@@ -25,8 +25,8 @@ use owo_cli::{
 };
 use owo_ctl::{
     AbilityManifest, CommandSpec, ComponentInfo, ComponentListResult, ComponentState,
-    ConfigSetParams, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode,
-    ErrorObject, HelloSnapshot, PeerAuthPolicy, ProductAbilitiesRecord, RiskTier, ServerConfig,
+    ConfigSetParams, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject,
+    HelloSnapshot, PeerAuthPolicy, ProductAbilitiesRecord, RiskTier, ServerConfig,
     ServiceCallParams, ThemePreset,
 };
 use serde_json::{json, Map, Value};
@@ -190,7 +190,10 @@ struct ParityHub {
 }
 
 impl ParityHub {
-    fn start(sock_path: PathBuf, initial: ParityHubState) -> Result<Self, Box<dyn std::error::Error>> {
+    fn start(
+        sock_path: PathBuf,
+        initial: ParityHubState,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let _ = fs::remove_file(&sock_path);
         let listener = CtlUnixListener::bind_with_policy(&sock_path, permissive_policy())?;
         listener.set_nonblocking(true)?;
@@ -360,8 +363,14 @@ impl ParityHub {
         })
     }
 
-    fn connect(&self) -> Result<RpcClient<std::os::unix::net::UnixStream>, owo_cli::rpc_client::RpcError> {
-        RpcClient::connect_with_policy(&self.sock_path, Duration::from_secs(2), &permissive_policy())
+    fn connect(
+        &self,
+    ) -> Result<RpcClient<std::os::unix::net::UnixStream>, owo_cli::rpc_client::RpcError> {
+        RpcClient::connect_with_policy(
+            &self.sock_path,
+            Duration::from_secs(2),
+            &permissive_policy(),
+        )
     }
 }
 
@@ -485,7 +494,10 @@ fn handle_parity_rpc(
                 if expected != guard.config_rev {
                     return Err(ErrorObject::new(
                         ErrorCode::Conflict,
-                        format!("expected_rev {expected} != current_rev {}", guard.config_rev),
+                        format!(
+                            "expected_rev {expected} != current_rev {}",
+                            guard.config_rev
+                        ),
                     ));
                 }
             }
@@ -805,6 +817,25 @@ fn cli_and_mcp_log_validation_and_schema_parity() -> TestResult {
     Ok(())
 }
 
+/// Counterexample: ParityHub's 50ms post-hello poll must treat `CtlError::Timeout` as idle, not
+/// drop the connection. Local-only validation can exceed 50ms before the first wire call.
+#[test]
+fn parity_hub_keeps_connection_across_idle_poll_timeout() -> TestResult {
+    let scratch = ScratchDir::new("idle-poll")?;
+    let sock = scratch.path().join("owod.sock");
+    let hub = ParityHub::start(sock, ParityHubState::new(vec![], vec![]))?;
+    let mut cli_rpc = hub.connect()?;
+    thread::sleep(Duration::from_millis(80));
+    let mut out = Vec::new();
+    execute_log_cmd(
+        &mut cli_rpc,
+        "emit",
+        &["--level".into(), "off".into(), "quiet".into()],
+        &mut out,
+    )?;
+    Ok(())
+}
+
 /// Counterexample for AC #3: MCP cold-starts offline first-party `cold_start_supported` components
 /// via the same shared dynamic dispatch as CLI, while blocking disabled third-party plugins and
 /// spoofed `auth.key`/`auth.exec`.
@@ -948,16 +979,13 @@ fn cli_control_session_draining_and_at_most_once_non_duplication() -> TestResult
 
     let sleeps = Arc::new(Mutex::new(Vec::new()));
     let sleeps_bg = Arc::clone(&sleeps);
-    let mut session = ControlSession::connect_with_policy(
-        sock1,
-        Duration::from_secs(2),
-        permissive_policy(),
-    )
-    .with_retry_schedule(vec![Duration::from_millis(500); 3], move |d| {
-        if let Ok(mut g) = sleeps_bg.lock() {
-            g.push(d);
-        }
-    });
+    let mut session =
+        ControlSession::connect_with_policy(sock1, Duration::from_secs(2), permissive_policy())
+            .with_retry_schedule(vec![Duration::from_millis(500); 3], move |d| {
+                if let Ok(mut g) = sleeps_bg.lock() {
+                    g.push(d);
+                }
+            });
 
     let mut out = Vec::new();
     control::execute_session(&mut session, "discover", &["mux".into()], &mut out)?;
@@ -984,12 +1012,9 @@ fn cli_control_session_draining_and_at_most_once_non_duplication() -> TestResult
     st2.stall_first_mutation = Some(Duration::from_millis(600));
     let hub2 = ParityHub::start(sock2.clone(), st2)?;
 
-    let mut mut_session = ControlSession::connect_with_policy(
-        sock2,
-        Duration::from_millis(250),
-        permissive_policy(),
-    )
-    .with_retry_schedule(vec![Duration::from_millis(10); 3], thread::sleep);
+    let mut mut_session =
+        ControlSession::connect_with_policy(sock2, Duration::from_millis(250), permissive_policy())
+            .with_retry_schedule(vec![Duration::from_millis(10); 3], thread::sleep);
 
     out.clear();
     let timed_out = execute_dynamic_service_call_session(
@@ -1004,7 +1029,10 @@ fn cli_control_session_draining_and_at_most_once_non_duplication() -> TestResult
         "expected stalled mutating CLI call to fail on timeout"
     );
     assert_eq!(
-        hub2.state.lock().map_err(|_| "lock poisoned")?.mutation_attempts,
+        hub2.state
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .mutation_attempts,
         1,
         "timed-out CLI mutating service.call MUST NOT be replayed"
     );
@@ -1026,7 +1054,10 @@ fn cli_control_session_draining_and_at_most_once_non_duplication() -> TestResult
     let second_res: Value = serde_json::from_slice(&out)?;
     assert_eq!(second_res["ok"], json!(true));
     assert_eq!(
-        hub2.state.lock().map_err(|_| "lock poisoned")?.mutation_attempts,
+        hub2.state
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .mutation_attempts,
         2
     );
 
@@ -1037,12 +1068,9 @@ fn cli_control_session_draining_and_at_most_once_non_duplication() -> TestResult
     st3.drop_after_first_mutation = true;
     let hub3 = ParityHub::start(sock3.clone(), st3)?;
 
-    let mut cfg_session = ControlSession::connect_with_policy(
-        sock3,
-        Duration::from_secs(2),
-        permissive_policy(),
-    )
-    .with_retry_schedule(vec![Duration::from_millis(10); 3], thread::sleep);
+    let mut cfg_session =
+        ControlSession::connect_with_policy(sock3, Duration::from_secs(2), permissive_policy())
+            .with_retry_schedule(vec![Duration::from_millis(10); 3], thread::sleep);
 
     out.clear();
     let eof_err = execute_config_cmd_session(
@@ -1056,7 +1084,10 @@ fn cli_control_session_draining_and_at_most_once_non_duplication() -> TestResult
         "expected mid-flight EOF on mutating config.set to fail without replay"
     );
     assert_eq!(
-        hub3.state.lock().map_err(|_| "lock poisoned")?.mutation_attempts,
+        hub3.state
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .mutation_attempts,
         1,
         "mid-flight EOF after send MUST NOT replay AtMostOnce config.set"
     );

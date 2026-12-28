@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
 use owo_ctl::{
-    is_valid_config_key, is_valid_service_id, is_valid_state_key, AbilitiesGetResult, ComponentInfo,
-    ComponentState, ConfigSetEntry, ConfigSetParams, CtlError, ErrorCode, KernelTrust,
-    ProductAbilitiesRecord, ServiceCallParams, StateGetParams, StateGetResult,
+    is_valid_config_key, is_valid_service_id, is_valid_state_key, AbilitiesGetResult,
+    ComponentInfo, ComponentState, ConfigSetEntry, ConfigSetParams, CtlError, ErrorCode,
+    KernelTrust, ProductAbilitiesRecord, ServiceCallParams, StateGetParams, StateGetResult,
 };
 use serde_json::{json, Map, Value};
 
@@ -336,7 +336,10 @@ pub fn parse_config_set_map(
                 "owo_config_set entry '{key}' requires 'value'"
             )));
         };
-        if let Some(extra_key) = obj.keys().find(|k| k.as_str() != "key" && k.as_str() != "value") {
+        if let Some(extra_key) = obj
+            .keys()
+            .find(|k| k.as_str() != "key" && k.as_str() != "value")
+        {
             return Err(RpcError::InvalidArgument(format!(
                 "unexpected field '{extra_key}' in owo_config_set entry '{key}'"
             )));
@@ -959,9 +962,8 @@ pub(crate) fn service_list_rpc<S: Read + Write>(
     if matches!(surface, CallerSurface::Mcp) {
         let enabled = visible_plugins_retryable(rpc)?;
         let trusted_ids = mcp_trusted_service_ids(rpc);
-        list.components.retain(|component| {
-            mcp_component_visible(component, &trusted_ids, &enabled)
-        });
+        list.components
+            .retain(|component| mcp_component_visible(component, &trusted_ids, &enabled));
     }
     match serde_json::to_value(&list) {
         Ok(Value::Object(map)) => Ok(map),

@@ -746,8 +746,9 @@ impl<S: Read + Write> McpServer<S> {
                 );
             }
             "owo_service_list" => {
-                let outcome = control::parse_service_list_map(&arguments)
-                    .and_then(|req| control::service_list(&mut self.session, &req, CallerSurface::Mcp));
+                let outcome = control::parse_service_list_map(&arguments).and_then(|req| {
+                    control::service_list(&mut self.session, &req, CallerSurface::Mcp)
+                });
                 return format_mcp_call_outcome(req_id, outcome);
             }
             "owo_service_start" => {
@@ -955,15 +956,13 @@ impl<S: Read + Write> McpServer<S> {
                 POLL_TIMEOUT_INFINITE_MS
             };
 
-            let ready =
-                fd_mux::poll_stdin_and_optional_sock(stdin_fd, sock_fd, timeout_ms).map_err(
-                    |source| {
-                        RpcError::Ctl(CtlError::Io {
-                            context: "poll MCP stdio and owod.sock".to_owned(),
-                            source,
-                        })
-                    },
-                )?;
+            let ready = fd_mux::poll_stdin_and_optional_sock(stdin_fd, sock_fd, timeout_ms)
+                .map_err(|source| {
+                    RpcError::Ctl(CtlError::Io {
+                        context: "poll MCP stdio and owod.sock".to_owned(),
+                        source,
+                    })
+                })?;
 
             if ready.stdin_ready {
                 match fd_mux::read_fd(stdin_fd, &mut read_chunk) {
@@ -1278,12 +1277,9 @@ fn format_mcp_call_outcome(req_id: Value, outcome: Result<Map<String, Value>, Rp
                     .filter(|id| is_valid_approval_id(id))
                     .map_or(Value::Null, |id| Value::String(id.to_owned()));
                 let retryable = remote.retryable && remote.code != ErrorCode::ApprovalRequired;
-                let data = remote
-                    .data
-                    .as_ref()
-                    .map_or(Value::Null, |m| {
-                        Value::Object(sanitize_error_data_map(m, MAX_MCP_SCHEMA_DEPTH))
-                    });
+                let data = remote.data.as_ref().map_or(Value::Null, |m| {
+                    Value::Object(sanitize_error_data_map(m, MAX_MCP_SCHEMA_DEPTH))
+                });
                 result["structuredContent"] = json!({
                     "error_code": remote.code.as_str(),
                     "approval_id": approval_id,
@@ -1322,8 +1318,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_mcp_call_outcome_emits_structured_content_for_remote_errors_and_sanitizes_approval_id()
-    {
+    fn format_mcp_call_outcome_emits_structured_content_for_remote_errors_and_sanitizes_approval_id(
+    ) {
         let mut data = Map::new();
         data.insert("reason".into(), Value::String("requires_confirm".into()));
         let remote = ErrorObject::new(ErrorCode::ApprovalRequired, "owner confirmation needed")
@@ -1363,15 +1359,14 @@ mod tests {
             "note\u{202E}".into(),
             Value::String("\u{1b}[31mline1\nline2\u{2066}\u{E0041}\u{1b}[0m".into()),
         );
-        smuggled_data.insert(
-            "nested".into(),
-            json!({ "inner\u{200B}": "ok\u{202E}" }),
-        );
+        smuggled_data.insert("nested".into(), json!({ "inner\u{200B}": "ok\u{202E}" }));
         let smuggled_err = ErrorObject::new(ErrorCode::ApprovalRequired, "check data")
             .with_approval_id("apr_0123456789abcdef")
             .with_data(smuggled_data);
-        let smuggled_resp =
-            format_mcp_call_outcome(json!(10), Err(RpcError::Ctl(CtlError::Remote(smuggled_err))));
+        let smuggled_resp = format_mcp_call_outcome(
+            json!(10),
+            Err(RpcError::Ctl(CtlError::Remote(smuggled_err))),
+        );
         let sc_data = &smuggled_resp["result"]["structuredContent"]["data"];
         assert_eq!(sc_data["note"], json!("line1\nline2"));
         assert_eq!(sc_data["nested"]["inner"], json!("ok"));
@@ -1487,14 +1482,14 @@ mod tests {
         assert!(!is_third_party_plugin(&trusted));
         trusted.kernel_trust = owo_ctl::KernelTrust::ThirdParty;
         assert!(is_third_party_plugin(&trusted));
-        trusted.abilities.extra.insert(
-            "first_party".into(),
-            serde_json::Value::Bool(true),
-        );
         trusted
             .abilities
             .extra
-            .insert("trust".into(), serde_json::Value::String("first_party".into()));
+            .insert("first_party".into(), serde_json::Value::Bool(true));
+        trusted.abilities.extra.insert(
+            "trust".into(),
+            serde_json::Value::String("first_party".into()),
+        );
         assert!(
             is_third_party_plugin(&trusted),
             "self-asserted first_party/trust flags never grant MCP trust"
