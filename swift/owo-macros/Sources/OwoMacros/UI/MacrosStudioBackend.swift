@@ -13,11 +13,11 @@ public enum MacrosSystemSettingsPane: String, Sendable, Equatable {
     public var urlString: String {
         switch self {
         case .accessibility:
-            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            return MacroPermissionId.accessibility.settingsURL
         case .inputMonitoring:
-            return "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            return MacroPermissionId.inputMonitoring.settingsURL
         case .automation:
-            return "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+            return MacroPermissionId.automation.settingsURL
         }
     }
 }

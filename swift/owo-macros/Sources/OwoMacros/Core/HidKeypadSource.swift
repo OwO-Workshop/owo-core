@@ -90,9 +90,6 @@ public enum HidKeypadError: Error, Sendable, Equatable, CustomStringConvertible 
 /// Injectable seam for external USB HID keypads (Wooting UwU + any USB HID keypad) so tests run
 /// deterministically without physical USB hardware or Input Monitoring TCC permissions.
 public protocol HidKeypadSource: AnyObject, Sendable {
-    func isInputMonitoringTrusted() -> Bool
-    func inputMonitoringAccessStatus() -> MacroPermissionStatus
-    func requestInputMonitoringAccess() -> Bool
     func connectedDevices() -> [HidDeviceInfo]
     func setSeizeWootingUwU(_ seize: Bool)
     func start(
@@ -102,7 +99,14 @@ public protocol HidKeypadSource: AnyObject, Sendable {
     func stop()
 }
 
-public extension HidKeypadSource {
+/// Optional TCC probe surface for HID sources that still expose injectable trust in tests.
+public protocol MacroInputMonitoringProbe: AnyObject {
+    func isInputMonitoringTrusted() -> Bool
+    func inputMonitoringAccessStatus() -> MacroPermissionStatus
+    func requestInputMonitoringAccess() -> Bool
+}
+
+public extension MacroInputMonitoringProbe {
     func inputMonitoringAccessStatus() -> MacroPermissionStatus {
         isInputMonitoringTrusted() ? .granted : .denied
     }
@@ -114,7 +118,7 @@ public extension HidKeypadSource {
 
 /// Production macOS `IOHIDManager` keypad listener with automatic Wooting UwU (`0x31E3`) recognition,
 /// hotplug tracking, optional exclusive seize (`kIOHIDOptionsTypeSeizeDevice`), and clean TCC fallback.
-public final class IOHIDManagerKeypadSource: HidKeypadSource, @unchecked Sendable {
+public final class IOHIDManagerKeypadSource: HidKeypadSource, MacroInputMonitoringProbe, @unchecked Sendable {
     public typealias TrustChecker = @Sendable () -> Bool
     public typealias AccessStatusChecker = @Sendable () -> MacroPermissionStatus
     public typealias AccessRequester = @Sendable () -> Bool
@@ -344,8 +348,9 @@ public final class IOHIDManagerKeypadSource: HidKeypadSource, @unchecked Sendabl
     ) throws {
         stop()
 
-        // Fail closed cleanly if macOS Input Monitoring TCC permission is not granted.
-        guard isInputMonitoringTrusted() else {
+        // Fail closed before opening the manager when Input Monitoring is not granted.
+        // macOS 15 can still report granted while IOHIDManagerOpen returns kIOReturnNotPermitted.
+        guard accessStatusChecker() == .granted else {
             throw HidKeypadError.inputMonitoringPermissionDenied
         }
 

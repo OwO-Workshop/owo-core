@@ -214,13 +214,28 @@ public final class SystemMacroActionExecutor: MacroActionExecutor, MacroActionEx
     }
 
     public init(
-        accessibilityChecker: @escaping AccessibilityChecker = { AXIsProcessTrusted() },
-        appleEventsChecker: @escaping AppleEventsChecker = { AppleEventsPreflight.checkStatus(targetBundleId: $0) },
+        accessibilityChecker: @escaping AccessibilityChecker = { LiveSystemTCCAdapter().isAccessibilityTrusted() },
+        appleEventsChecker: @escaping AppleEventsChecker = { LiveSystemTCCAdapter().automationStatus(targetBundleId: $0) },
         shellTimeoutMs: UInt64 = SystemMacroActionExecutor.defaultShellTimeoutMs
     ) {
         self.accessibilityChecker = accessibilityChecker
         self.appleEventsChecker = appleEventsChecker
         self.shellTimeoutMs = shellTimeoutMs
+    }
+
+    public convenience init(
+        tccAdapter: any SystemTCCAdapter,
+        shellTimeoutMs: UInt64 = SystemMacroActionExecutor.defaultShellTimeoutMs
+    ) {
+        self.init(
+            accessibilityChecker: { tccAdapter.isAccessibilityTrusted() },
+            appleEventsChecker: { tccAdapter.automationStatus(targetBundleId: $0) },
+            shellTimeoutMs: shellTimeoutMs
+        )
+    }
+
+    public func accessibilityTrustedForTests() -> Bool {
+        accessibilityChecker()
     }
 
     public func executeShellCommand(

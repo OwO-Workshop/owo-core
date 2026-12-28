@@ -87,7 +87,7 @@ private final class SpyMacroActionExecutor: MacroActionExecutor, @unchecked Send
     }
 }
 
-private final class MockHidKeypadSource: HidKeypadSource, @unchecked Sendable {
+private final class MockHidKeypadSource: HidKeypadSource, MacroInputMonitoringProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var trusted: Bool
     private var devices: [HidDeviceInfo]
@@ -167,7 +167,7 @@ private final class MockHidKeypadSource: HidKeypadSource, @unchecked Sendable {
     }
 }
 
-private final class NoOpHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+private final class NoOpHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
     private let lock = NSLock()
     var lastSwallowed: Set<GlobalShortcutMatch> = []
     func isAccessibilityTrusted() -> Bool { true }

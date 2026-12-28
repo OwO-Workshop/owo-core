@@ -5,7 +5,7 @@ import XCTest
 @testable import OwoMacros
 @testable import OwoMacrosUI
 
-private final class ParityInertHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+private final class ParityInertHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
     func isAccessibilityTrusted() -> Bool { true }
     func isInputMonitoringTrusted() -> Bool { true }
     func requestAccessibilityAccess() -> Bool { true }
@@ -13,7 +13,7 @@ private final class ParityInertHotkeySource: GlobalHotkeySource, @unchecked Send
     func stop() {}
 }
 
-private final class ParitySpyHidSource: HidKeypadSource, @unchecked Sendable {
+private final class ParitySpyHidSource: HidKeypadSource, MacroInputMonitoringProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var _seized: Bool = false
 

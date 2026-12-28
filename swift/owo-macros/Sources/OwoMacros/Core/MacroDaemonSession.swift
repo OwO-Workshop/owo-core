@@ -174,6 +174,7 @@ public final class MacroDaemonSession: @unchecked Sendable {
         hidSource: HidKeypadSource? = nil,
         hotkeySource: GlobalHotkeySource? = nil,
         permissionCoordinator: MacroPermissionCoordinator? = nil,
+        permissionRuntime: MacroPermissionRuntime? = nil,
         onCaptured: KeybindCaptureController.CaptureHandler? = nil,
         initialConfig: MacroLKGConfig = .default
     ) {
@@ -182,6 +183,7 @@ public final class MacroDaemonSession: @unchecked Sendable {
         self.vault = vault
         self.actionExecutor = actionExecutor
         self.latestConfigStorage = initialConfig
+        _ = hotkeySource
 
         let port = ClosureMacroDispatcherHostPort()
         port.openPanelHandler = { tab in hostAdapter.openPanel(tab: tab) }
@@ -189,22 +191,36 @@ public final class MacroDaemonSession: @unchecked Sendable {
         port.relaunchHandler = { hostAdapter.relaunch() }
         port.bindingsChangedHandler = { bindings in hostAdapter.publishBindings(bindings) }
         port.devicesHandler = { hidSource?.connectedDevices() ?? [] }
-        let hotkeyHandle = hotkeySource.map(HotkeySourceHandle.init)
-        port.trustStatusHandler = {
-            (
-                accessibility: hotkeyHandle?.source.isAccessibilityTrusted() ?? false,
-                inputMonitoring: hidSource?.isInputMonitoringTrusted()
-                    ?? hotkeyHandle?.source.isInputMonitoringTrusted()
-                    ?? false
-            )
-        }
-        if let permissionCoordinator {
-            port.permissionsSnapshotHandler = { permissionCoordinator.currentSnapshot() }
+        if let permissionRuntime {
+            port.trustStatusHandler = {
+                (
+                    accessibility: permissionRuntime.isAccessibilityTrusted(),
+                    inputMonitoring: permissionRuntime.inputMonitoringStatus() == .granted
+                )
+            }
+            port.permissionsSnapshotHandler = { permissionRuntime.currentSnapshot() }
             port.requestPermissionHandler = { permission, mode in
-                permissionCoordinator.requestPermission(permission: permission, mode: mode)
+                permissionRuntime.requestPermission(permission: permission, mode: mode)
             }
             port.permissionRequiredHandler = { permission in
-                _ = permissionCoordinator.handleActionTimeMissingPermission(permission)
+                _ = permissionRuntime.handleActionTimeMissingPermission(permission)
+            }
+        } else {
+            let fallbackAdapter = LiveSystemTCCAdapter()
+            port.trustStatusHandler = {
+                (
+                    accessibility: fallbackAdapter.isAccessibilityTrusted(),
+                    inputMonitoring: fallbackAdapter.inputMonitoringStatus() == .granted
+                )
+            }
+            if let permissionCoordinator {
+                port.permissionsSnapshotHandler = { permissionCoordinator.currentSnapshot() }
+                port.requestPermissionHandler = { permission, mode in
+                    permissionCoordinator.requestPermission(permission: permission, mode: mode)
+                }
+                port.permissionRequiredHandler = { permission in
+                    _ = permissionCoordinator.handleActionTimeMissingPermission(permission)
+                }
             }
         }
         port.repostFailureHandler = { error, key in
@@ -431,33 +447,6 @@ final class MacroInputEventQueue: @unchecked Sendable {
         let items = buffer
         buffer.removeAll(keepingCapacity: true)
         return items
-    }
-}
-
-final class MacroPendingPermissionsPublish: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pending: MacroPermissionsSnapshot?
-
-    func set(_ snapshot: MacroPermissionsSnapshot) {
-        lock.lock()
-        pending = snapshot
-        lock.unlock()
-    }
-
-    func setIfEmpty(_ snapshot: MacroPermissionsSnapshot) {
-        lock.lock()
-        if pending == nil {
-            pending = snapshot
-        }
-        lock.unlock()
-    }
-
-    func take() -> MacroPermissionsSnapshot? {
-        lock.lock()
-        defer { lock.unlock() }
-        let snap = pending
-        pending = nil
-        return snap
     }
 }
 

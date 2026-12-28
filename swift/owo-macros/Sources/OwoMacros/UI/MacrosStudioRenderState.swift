@@ -1151,34 +1151,8 @@ public final class MacrosStudioStore {
     }
 
     private func reconcilePermissionResultIfNeeded(_ result: MacrosPermissionActionResult) {
-        guard let status = result.status else { return }
-        let currentItem = snapshot.permissions.item(for: result.permission)
-        let alreadyMatches = currentItem?.status == status
-            && currentItem?.requiresRestart == result.requiresRestart
-            && currentItem?.watching == result.watching
-        guard !alreadyMatches else { return }
-
-        let axItem = snapshot.permissions.item(for: .accessibility)
-        let hidItem = snapshot.permissions.item(for: .inputMonitoring)
-        let autoItem = snapshot.permissions.item(for: .automation)
-
-        let axTrusted = (result.permission == .accessibility) ? (status == .granted) : (axItem?.status == .granted)
-        let hidStatus = (result.permission == .inputMonitoring) ? status : (hidItem?.status ?? .denied)
-        let autoStatus = (result.permission == .automation) ? status : (autoItem?.status ?? .notDetermined)
-        let hidRestart = (result.permission == .inputMonitoring) ? result.requiresRestart : (hidItem?.requiresRestart ?? false)
-
-        snapshot.permissions = MacroPermissionsSnapshot.make(
-            accessibilityTrusted: axTrusted,
-            inputMonitoringStatus: hidStatus,
-            automationStatus: autoStatus,
-            guiCapable: snapshot.permissions.guiCapable,
-            inputMonitoringRequired: hidItem?.required ?? true,
-            inputMonitoringRequiresRestart: hidRestart,
-            canPromptAccessibility: axItem?.canPrompt ?? true,
-            watchingAccessibility: (result.permission == .accessibility) ? result.watching : (axItem?.watching ?? false),
-            watchingInputMonitoring: (result.permission == .inputMonitoring) ? result.watching : (hidItem?.watching ?? false),
-            watchingAutomation: (result.permission == .automation) ? result.watching : (autoItem?.watching ?? false)
-        )
+        _ = result
+        // Studio must not reconstruct a divergent snapshot; the next daemon publish is authoritative.
     }
 
     // MARK: - Private Helpers

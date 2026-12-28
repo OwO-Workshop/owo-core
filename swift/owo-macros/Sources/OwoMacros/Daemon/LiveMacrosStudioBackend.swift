@@ -66,19 +66,7 @@ enum LiveMacrosStudioBackend {
         if let snap = dispatcher.permissionsSnapshot() {
             permissions = snap
         } else {
-            let trust = dispatcher.trustStatus()
-            let hasDevice = bindings.contains { $0.enabled && $0.trigger?.scope == .device }
-            let existingAuto = previous.permissions.item(for: .automation)
-            let existingAx = previous.permissions.item(for: .accessibility)
-            permissions = MacroPermissionsSnapshot.make(
-                accessibilityTrusted: trust.accessibility,
-                inputMonitoringStatus: trust.inputMonitoring ? .granted : .denied,
-                automationStatus: existingAuto?.status ?? .notDetermined,
-                guiCapable: true,
-                inputMonitoringRequired: hasDevice,
-                canPromptAccessibility: existingAx?.canPrompt ?? true,
-                watchingAutomation: existingAuto?.watching ?? false
-            )
+            permissions = previous.permissions
         }
         let captureStatus = dispatcher.captureController.status()
         return MacrosStudioDaemonSnapshot(

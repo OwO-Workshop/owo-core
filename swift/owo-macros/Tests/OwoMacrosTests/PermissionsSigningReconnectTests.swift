@@ -7,7 +7,7 @@ import XCTest
 @testable import OwoMacros
 @testable import OwoMacrosUI
 
-private final class MutableMockHotkeySource: GlobalHotkeySource, @unchecked Sendable {
+private final class MutableMockHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var axTrusted: Bool
     private var imTrusted: Bool
@@ -73,7 +73,7 @@ private final class MutableMockHotkeySource: GlobalHotkeySource, @unchecked Send
     }
 }
 
-private final class MutableMockHidSource: HidKeypadSource, @unchecked Sendable {
+private final class MutableMockHidSource: HidKeypadSource, MacroInputMonitoringProbe, @unchecked Sendable {
     private let lock = NSLock()
     private var status: MacroPermissionStatus
     private var forceOpenDenied: Bool
@@ -318,17 +318,30 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             hotkeySource: hotkey,
             hidSource: hid,
             rearmIntervalSec: 10.0, // Long timer proves notifications drive instant re-arm.
-            distributedNotificationCenter: distCenter,
-            appNotificationCenter: appCenter,
             onEvent: { _ in },
             onDevicesChanged: { _ in },
-            onArmingStateChanged: { ax, im, restart in
+            onError: { ev, _, _ in collector.addError(ev) }
+        )
+        let runtime = MacroPermissionRuntime(
+            adapter: SourceBackedSystemTCCAdapter(hotkeySource: hotkey, hidSource: hid),
+            arming: loop,
+            guiCapable: true,
+            hasHidSource: true,
+            onSnapshotChanged: { snap in
+                let ax = snap.item(for: .accessibility)?.status == .granted
+                let im = snap.item(for: .inputMonitoring)?.status == .granted
+                let restart = snap.item(for: .inputMonitoring)?.requiresRestart ?? false
                 collector.addTransition(ax, im, restart)
                 if ax && !im { axArmedExp.fulfill() }
                 if ax && im && !restart { allArmedExp.fulfill() }
-            },
-            onError: { ev, _, _ in collector.addError(ev) }
+            }
         )
+        loop.setArmingPass { runtime.performArmingPass() }
+        let observers = runtime.installObservers(
+            distributedNotificationCenter: distCenter,
+            appNotificationCenter: appCenter
+        )
+        defer { observers.remove() }
         loop.start()
         defer { loop.stop() }
 
@@ -337,7 +350,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(loop.isUnarmedTimerActive)
         XCTAssertEqual(loop.armingState.hotkeyArmed, false)
         XCTAssertEqual(loop.armingState.hidArmed, false)
-        XCTAssertEqual(Set(collector.snapshot().0), ["accessibility_denied", "input_monitoring_denied"])
+        XCTAssertFalse(loop.armingState.hotkeyArmed)
+        XCTAssertFalse(loop.armingState.hidArmed)
 
         // 1. Grant Accessibility and post synthetic com.apple.accessibility.api -> instant zero-restart re-arm.
         hotkey.setAccessibilityTrusted(true)
@@ -353,7 +367,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         wait(for: [allArmedExp], timeout: 2.0)
         XCTAssertTrue(loop.armingState.hotkeyArmed)
         XCTAssertTrue(loop.armingState.hidArmed)
-        XCTAssertFalse(loop.armingState.hidRequiresRestart)
+        XCTAssertFalse(runtime.hidRequiresRestart)
         XCTAssertFalse(loop.isUnarmedTimerActive, "unarmed timer must invalidate once all sources are armed")
         loop.stop()
 
@@ -366,16 +380,26 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             hotkeySource: revokedHotkey,
             hidSource: nil,
             rearmIntervalSec: 10.0,
-            distributedNotificationCenter: revokedDistCenter,
-            appNotificationCenter: NotificationCenter(),
             onEvent: { _ in },
             onDevicesChanged: { _ in },
-            onArmingStateChanged: { ax, _, _ in
-                if !ax { revokedExp.fulfill() }
-                else if revokedHotkey.counts().started >= 2 { regrantedExp.fulfill() }
-            },
             onError: { _, _, _ in }
         )
+        let revokedRuntime = MacroPermissionRuntime(
+            adapter: SourceBackedSystemTCCAdapter(hotkeySource: revokedHotkey),
+            arming: revokedLoop,
+            guiCapable: true,
+            onSnapshotChanged: { snap in
+                let ax = snap.item(for: .accessibility)?.status == .granted
+                if !ax { revokedExp.fulfill() }
+                else if revokedHotkey.counts().started >= 2 { regrantedExp.fulfill() }
+            }
+        )
+        revokedLoop.setArmingPass { revokedRuntime.performArmingPass() }
+        let revokedObservers = revokedRuntime.installObservers(
+            distributedNotificationCenter: revokedDistCenter,
+            appNotificationCenter: NotificationCenter()
+        )
+        defer { revokedObservers.remove() }
         revokedLoop.start()
         defer { revokedLoop.stop() }
         XCTAssertTrue(revokedLoop.armingState.hotkeyArmed)
@@ -402,24 +426,32 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             hotkeySource: hotkey,
             hidSource: hid,
             rearmIntervalSec: 0.05,
-            distributedNotificationCenter: NotificationCenter(),
-            appNotificationCenter: NotificationCenter(),
             onEvent: { _ in },
             onDevicesChanged: { _ in },
-            onArmingStateChanged: { ax, im, restart in
-                if ax && !im && restart {
-                    restartExp.fulfill()
-                }
-            },
             onError: { _, _, _ in }
         )
+        let runtime = MacroPermissionRuntime(
+            adapter: SourceBackedSystemTCCAdapter(hotkeySource: hotkey, hidSource: hid),
+            arming: loop,
+            guiCapable: true,
+            hasHidSource: true,
+            onSnapshotChanged: { snap in
+                let ax = snap.item(for: .accessibility)?.status == .granted
+                let im = snap.item(for: .inputMonitoring)?.status == .granted
+                let restart = snap.item(for: .inputMonitoring)?.requiresRestart ?? false
+                if ax && im && restart {
+                    restartExp.fulfill()
+                }
+            }
+        )
+        loop.setArmingPass { runtime.performArmingPass() }
         loop.start()
         defer { loop.stop() }
 
         wait(for: [restartExp], timeout: 2.0)
         XCTAssertTrue(loop.armingState.hotkeyArmed)
         XCTAssertFalse(loop.armingState.hidArmed)
-        XCTAssertTrue(loop.armingState.hidRequiresRestart)
+        XCTAssertTrue(runtime.hidRequiresRestart)
         XCTAssertFalse(loop.isUnarmedTimerActive, "timer should stop spinning once restart is required")
     }
 

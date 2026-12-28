@@ -199,15 +199,23 @@ public struct GlobalShortcutMatch: Sendable, Equatable, Hashable {
 
 /// Injectable seam for macOS `CGEventTap` global hotkeys so headless tests require zero TCC permissions.
 public protocol GlobalHotkeySource: AnyObject {
-    func isAccessibilityTrusted() -> Bool
-    func isInputMonitoringTrusted() -> Bool
-    func requestAccessibilityAccess() -> Bool
     func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>)
     func start(handler: @escaping @Sendable (UnifiedInputEvent) -> Void) throws
     func stop()
 }
 
 public extension GlobalHotkeySource {
+    func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>) {}
+}
+
+/// Optional TCC probe surface for sources that still expose injectable trust in tests.
+public protocol MacroAccessibilityProbe: AnyObject {
+    func isAccessibilityTrusted() -> Bool
+    func isInputMonitoringTrusted() -> Bool
+    func requestAccessibilityAccess() -> Bool
+}
+
+public extension MacroAccessibilityProbe {
     func isInputMonitoringTrusted() -> Bool {
         IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
     }
@@ -215,13 +223,11 @@ public extension GlobalHotkeySource {
     func requestAccessibilityAccess() -> Bool {
         isAccessibilityTrusted()
     }
-
-    func updateSwallowedShortcuts(_ shortcuts: Set<GlobalShortcutMatch>) {}
 }
 
 /// Production macOS `CGEventTap` listener supporting selective swallowing of explicitly bound global
 /// shortcuts (never blocking normal typing) with fail-closed Accessibility & Input Monitoring checks.
-public final class CGEventTapHotkeySource: GlobalHotkeySource {
+public final class CGEventTapHotkeySource: GlobalHotkeySource, MacroAccessibilityProbe {
     public typealias TrustChecker = @Sendable () -> Bool
 
     private let trustChecker: TrustChecker
@@ -345,7 +351,7 @@ public final class CGEventTapHotkeySource: GlobalHotkeySource {
         stop()
 
         // Fail closed when macOS Accessibility permissions are missing (AGENTS.md §2).
-        guard isAccessibilityTrusted() else {
+        guard trustChecker() else {
             throw GlobalHotkeyError.accessibilityPermissionDenied
         }
 
