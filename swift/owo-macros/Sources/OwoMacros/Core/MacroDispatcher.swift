@@ -251,7 +251,6 @@ public final class MacroDispatcher: @unchecked Sendable {
     /// Serializes vault-backed binding mutations (`upsert`/`delete`) without holding hot dispatch `lock` during disk I/O.
     private let mutationLock = NSLock()
 
-    private var _baseBindings: [MacroBinding]
     private var _isPaused: Bool = false
     private var _suppressedSelfLogCount: UInt64 = 0
     private var _observedExternalLogCount: UInt64 = 0
@@ -354,7 +353,6 @@ public final class MacroDispatcher: @unchecked Sendable {
             captureController: captureController,
             bindings: baseBindings
         )
-        self._baseBindings = baseBindings
         self.sink = sink
         self.actionExecutor = actionExecutor
         self.vault = vault
@@ -399,7 +397,6 @@ public final class MacroDispatcher: @unchecked Sendable {
     /// Replaces the active base bindings table safely under lock.
     public func replaceBaseBindings(_ bindings: [MacroBinding]) {
         lock.lock()
-        _baseBindings = bindings
         _ = pipeline.replaceBindings(bindings)
         lock.unlock()
         notifyBindingsObservers(bindings)
@@ -457,7 +454,6 @@ public final class MacroDispatcher: @unchecked Sendable {
         }
 
         lock.lock()
-        _baseBindings = updated
         _ = pipeline.replaceBindings(updated)
         lock.unlock()
         notifyBindingsObservers(updated)
@@ -488,7 +484,6 @@ public final class MacroDispatcher: @unchecked Sendable {
         }
 
         lock.lock()
-        _baseBindings = updated
         _ = pipeline.replaceBindings(updated)
         lock.unlock()
         notifyBindingsObservers(updated)
@@ -1610,17 +1605,23 @@ public final class MacroDispatcher: @unchecked Sendable {
     ) throws -> [DispatchOutcome] {
         var dispatchErrors: [(MacroBinding, Error)] = []
         var pendingAsyncActions: [PendingAsyncAction] = []
-        var captured: KeybindTrigger?
         defer {
             executeAsyncActions(pendingAsyncActions)
-            if let captured {
-                onCaptured?(captured)
-            }
             if let onDispatchError {
                 for (binding, err) in dispatchErrors {
                     onDispatchError(binding, err)
                 }
             }
+        }
+        if reactionDepth != 0 {
+            throw OwoCtlError.cycleDetected(
+                "reaction_depth \(reactionDepth) must be 0 to prevent recursive macro chains"
+            )
+        }
+        // Capture consumes the event before the dispatcher lock so the completion callback
+        // cannot re-enter processInput while that lock is held.
+        if captureController.intercept(event) {
+            return []
         }
         let transition: MacroPipelineTransition
         lock.lock()
@@ -1636,13 +1637,11 @@ public final class MacroDispatcher: @unchecked Sendable {
             lock.unlock()
             throw error
         }
-        let outcomes = interpretTransition(
+        return interpretTransition(
             transition,
             pendingAsyncActions: &pendingAsyncActions,
-            errors: &dispatchErrors,
-            captured: &captured
+            errors: &dispatchErrors
         )
-        return outcomes
     }
 
     /// Advances time-based gesture timers, capture timeouts, and lease expirations at `atMs`.
@@ -2000,7 +1999,6 @@ public final class MacroDispatcher: @unchecked Sendable {
         }
 
         lock.lock()
-        _baseBindings = updated
         _ = pipeline.replaceBindings(updated)
         lock.unlock()
         notifyBindingsObservers(updated)

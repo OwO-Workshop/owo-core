@@ -158,8 +158,10 @@ public final class KeybindCaptureController: @unchecked Sendable {
         active = false
         startedAtMs = nil
         deadlineMs = nil
+        let callback = onCaptured
         onCaptured = nil
         lock.unlock()
+        callback?(trigger)
         return true
     }
 }
