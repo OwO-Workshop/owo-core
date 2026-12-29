@@ -311,7 +311,7 @@ impl Workspace {
             let next = aggregate_scope_permission(aggregated.get(&folder).copied(), perm, false);
             aggregated.insert(folder, next);
         }
-        gate.apply_permission_snapshot_with_dr_state(dr_state, &aggregated);
+        gate.apply_permission_snapshot(dr_state, &aggregated);
     }
 
     fn build_reply(
@@ -689,7 +689,7 @@ mod tests {
         ws.tcc_gate
             .lock()
             .map_err(|_| "gate lock")?
-            .set_dr_stable(false);
+            .set_dr_state(TccDrState::Unstable);
         let r1_unstable = ws.query(
             Query {
                 cwd: docs_repo.clone(),
@@ -718,7 +718,7 @@ mod tests {
         ws.tcc_gate
             .lock()
             .map_err(|_| "gate lock")?
-            .set_dr_stable(true);
+            .set_dr_state(TccDrState::Stable);
         let r2 = ws.query(
             Query {
                 cwd: docs_repo.clone(),

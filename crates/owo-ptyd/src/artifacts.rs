@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn scan_session_artifacts_gated_blocks_unhealthy_dr_symlinks_and_latches_eperm_until_unlock()
     -> Result<(), Box<dyn std::error::Error>> {
-        use owo_ctl::TccScopePermission;
+        use owo_ctl::{TccDrState, TccScopePermission};
         use std::os::unix::fs::PermissionsExt;
 
         struct TempDirGuard {
@@ -711,7 +711,6 @@ mod tests {
         assert_eq!(r_sym.paused_folder, Some(TccProtectedFolder::Documents));
         assert!(!r_sym.files.iter().any(|f| f.title == "docs-report.md"));
 
-        // Direct scan_artifacts_dir_gated also pauses on DrUnaudited / DrUnstable / NotDetermined / Denied.
         let dir_unaudited = scan_artifacts_dir_gated(&ws_arts, 25, &mut gate);
         assert!(dir_unaudited.tcc_paused);
         assert_eq!(
@@ -719,12 +718,12 @@ mod tests {
             Some(TccGateBlockReason::DrUnaudited)
         );
 
-        gate.set_dr_stable(false);
+        gate.set_dr_state(TccDrState::Unstable);
         let dir_dr = scan_artifacts_dir_gated(&ws_arts, 25, &mut gate);
         assert!(dir_dr.tcc_paused);
         assert_eq!(dir_dr.paused_reason, Some(TccGateBlockReason::DrUnstable));
 
-        gate.set_dr_stable(true);
+        gate.set_dr_state(TccDrState::Stable);
         for (perm, expected_reason) in [
             (
                 TccScopePermission::NotDetermined,

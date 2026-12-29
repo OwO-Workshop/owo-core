@@ -5231,8 +5231,6 @@ fn startup_auto_audits_code_signing_for_stable_and_adhoc_counterexample()
         authd_bin.to_string_lossy().into_owned(),
     ];
 
-    // 1. Fresh DB with validly signed bundles auto-audits during AuthDaemon::connect and publishes
-    //    `code_signing` rows with `dr_stable == true` before any manual CLI call.
     {
         let sock_path = tmp.path().join("owod-stable.sock");
         let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub-stable")))?;
@@ -5292,8 +5290,6 @@ fn startup_auto_audits_code_signing_for_stable_and_adhoc_counterexample()
         server.stop();
     }
 
-    // 2. Counterexample: ad-hoc signed bundles stay strictly fail-closed (`dr_stable: false`,
-    //    Alert summary_state, bare_daemon_warnings includes dev.owo.authd, workspace returns dr_unstable).
     {
         let sock_path = tmp.path().join("owod-adhoc.sock");
         let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub-adhoc")))?;
@@ -5358,7 +5354,6 @@ fn startup_auto_audits_code_signing_for_stable_and_adhoc_counterexample()
         server.stop();
     }
 
-    // 3. Non-fatal startup audit error logs and continues fail-closed (`dr_unaudited`).
     {
         let sock_path = tmp.path().join("owod-err.sock");
         let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub-err")))?;

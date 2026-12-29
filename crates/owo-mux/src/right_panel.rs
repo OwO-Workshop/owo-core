@@ -1773,6 +1773,9 @@ impl RightPanelState {
         }
     }
 
+    /// Renders either a structured 3-part (`What` / `Cause` / `Fix`) TCC pause card with inline
+    /// recovery CTAs (`self.tcc_card.is_some()`) or a wrapped empty/error message card strictly
+    /// inside `bounds` without horizontal overflow, footer overlap, or short-height panics.
     fn append_empty_or_error_card(
         &self,
         card_prefix: &str,
@@ -1784,7 +1787,13 @@ impl RightPanelState {
         let list_top = bounds.y;
         let inner_w = bounds.width;
         let avail_h = bounds.height;
-        if avail_h < 36.0 || inner_w < 40.0 {
+        if !rx.is_finite()
+            || !list_top.is_finite()
+            || !avail_h.is_finite()
+            || !inner_w.is_finite()
+            || avail_h < 44.0
+            || inner_w < 40.0
+        {
             return;
         }
         let theme = sink.theme;
@@ -1896,7 +1905,7 @@ impl RightPanelState {
                 + (cause_lines.len() as f64) * body_lh
                 + 4.0
                 + (fix_lines.len() as f64) * body_lh;
-            let card_h = (pad_y * 2.0 + text_h + btns_h).min(avail_h).max(44.0);
+            let card_h = (pad_y * 2.0 + text_h + btns_h).clamp(44.0, avail_h);
 
             sink.scene.push_quad(
                 SceneQuad::new(
@@ -1990,7 +1999,7 @@ impl RightPanelState {
                 line_seq += 1;
             }
 
-            let mut by = btns_top;
+            let mut by = btns_top.max(cy + 6.0);
             for (btn_id, btn_label, primary) in buttons {
                 if by + btn_h > list_top + card_h - 4.0 {
                     break;
@@ -2114,8 +2123,8 @@ impl RightPanelState {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("No open issues");
-            let card_max_y = if max_y - list_top >= RIGHT_PANEL_TICKETS_FOOTER_H + 56.0 {
-                max_y - RIGHT_PANEL_TICKETS_FOOTER_H - 6.0
+            let card_max_y = if max_y - list_top >= RIGHT_PANEL_TICKETS_FOOTER_H + 12.0 {
+                max_y - RIGHT_PANEL_TICKETS_FOOTER_H - 4.0
             } else {
                 max_y
             };
@@ -3627,6 +3636,8 @@ pub(crate) fn truncate_single_line(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Splits `text` on newlines and word-wraps each paragraph into at most `max_lines` lines
+/// with at most `max_chars` characters per line.
 pub(crate) fn wrap_multiline_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
@@ -3647,6 +3658,8 @@ pub(crate) fn wrap_multiline_text(text: &str, max_chars: usize, max_lines: usize
     out
 }
 
+/// Word-wraps a single paragraph into at most `max_lines` lines of at most `max_chars` characters,
+/// truncating the final line with `"..."` when the text exceeds the line cap.
 pub(crate) fn wrap_text_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();

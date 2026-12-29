@@ -276,6 +276,19 @@ pub enum TccDrState {
     Unstable,
 }
 
+impl TccDrState {
+    /// Converts tri-state DR status into the wire `Option<bool>` representation
+    /// (`Stable => Some(true)`, `Unstable => Some(false)`, `Unaudited => None`).
+    #[must_use]
+    pub const fn as_option_bool(self) -> Option<bool> {
+        match self {
+            Self::Unaudited => None,
+            Self::Stable => Some(true),
+            Self::Unstable => Some(false),
+        }
+    }
+}
+
 /// Concrete reason why [`TccScopeGate`] blocked background access to a protected folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -433,16 +446,6 @@ impl TccScopeGate {
         }
     }
 
-    /// Updates the Designated Requirement (DR) health flag. Setting `false` marks DR [`TccDrState::Unstable`]
-    /// and immediately fails closed on all protected folders (clearing any ephemeral `user_unlocked` permits).
-    pub fn set_dr_stable(&mut self, stable: bool) {
-        self.set_dr_state(if stable {
-            TccDrState::Stable
-        } else {
-            TccDrState::Unstable
-        });
-    }
-
     /// Purely classifies `path` using this gate's home configuration (zero FS syscalls).
     #[must_use]
     pub fn classify_path(&self, path: &Path) -> TccProtectedFolder {
@@ -483,7 +486,7 @@ impl TccScopeGate {
     /// Applies an aggregated `permissions.local` snapshot (`dr_state` + per-folder
     /// `(permission, latched)`) without letting stale periodic snapshots clobber an active
     /// explicit `user_unlocked` permit or silently unlatch a live `EPERM`.
-    pub fn apply_permission_snapshot_with_dr_state(
+    pub fn apply_permission_snapshot(
         &mut self,
         dr_state: TccDrState,
         scopes: &BTreeMap<TccProtectedFolder, (TccScopePermission, bool)>,
@@ -509,23 +512,6 @@ impl TccScopeGate {
                 self.set_scope_permission(folder, perm);
             }
         }
-    }
-
-    /// Applies an aggregated `permissions.local` snapshot (`dr_stable` + per-folder
-    /// `(permission, latched)`), mapping `false` to [`TccDrState::Unstable`].
-    pub fn apply_permission_snapshot(
-        &mut self,
-        dr_stable: bool,
-        scopes: &BTreeMap<TccProtectedFolder, (TccScopePermission, bool)>,
-    ) {
-        self.apply_permission_snapshot_with_dr_state(
-            if dr_stable {
-                TccDrState::Stable
-            } else {
-                TccDrState::Unstable
-            },
-            scopes,
-        );
     }
 
     /// Pure check returning whether background access to `folder` is currently permitted.
@@ -911,7 +897,11 @@ mod tests {
         );
         assert!(!gate.unlock_scope(TccProtectedFolder::Documents));
 
-        gate.set_dr_stable(true);
+        assert_eq!(TccDrState::Unaudited.as_option_bool(), None);
+        assert_eq!(TccDrState::Stable.as_option_bool(), Some(true));
+        assert_eq!(TccDrState::Unstable.as_option_bool(), Some(false));
+
+        gate.set_dr_state(TccDrState::Stable);
         assert_eq!(
             gate.check_path(&docs_repo),
             TccGateDecision::Paused {
@@ -966,7 +956,7 @@ mod tests {
             TccProtectedFolder::Documents,
             (TccScopePermission::NotDetermined, true),
         );
-        gate.apply_permission_snapshot(true, &stale_snap);
+        gate.apply_permission_snapshot(TccDrState::Stable, &stale_snap);
         assert_eq!(gate.check_path(&docs_repo), TccGateDecision::Allowed);
 
         // Live EPERM immediately latches closed; stale Granted or observe_success cannot clear it.
@@ -991,7 +981,7 @@ mod tests {
         gate.observe_success(&docs_repo);
         assert!(gate.paused_scopes().is_empty());
 
-        gate.set_dr_stable(false);
+        gate.set_dr_state(TccDrState::Unstable);
         assert_eq!(
             gate.check_path(&docs_repo),
             TccGateDecision::Paused {

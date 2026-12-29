@@ -343,7 +343,7 @@ fn ptyd_artifact_list_gates_protected_cwd_syncs_permissions_local_and_preserves_
         paused.get("tcc_reason"),
         Some(&Value::String("dr_unaudited".into()))
     );
-    svc.tcc_gate_mut().set_dr_stable(false);
+    svc.tcc_gate_mut().set_dr_state(owo_ctl::TccDrState::Unstable);
     let paused_unstable = svc.dispatch_action(
         "artifact_list",
         serde_json::from_value(json!({"session_id": "tcc-sess-1"}))?,
@@ -361,7 +361,7 @@ fn ptyd_artifact_list_gates_protected_cwd_syncs_permissions_local_and_preserves_
     assert_eq!(titles, vec!["global.md"]);
 
     // Sync via production `permissions.local` payload (including EPERM latch -> explicit grant).
-    svc.tcc_gate_mut().set_dr_stable(true);
+    svc.tcc_gate_mut().set_dr_state(owo_ctl::TccDrState::Stable);
     svc.tcc_gate_mut().latch_eperm(TccProtectedFolder::Documents);
     let eperm_paused = svc.dispatch_action(
         "artifact_list",

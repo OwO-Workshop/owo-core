@@ -356,7 +356,7 @@ pub fn sync_tcc_gate_from_permissions(
         aggregated.insert(folder, next);
     }
 
-    gate.apply_permission_snapshot_with_dr_state(dr_state, &aggregated);
+    gate.apply_permission_snapshot(dr_state, &aggregated);
 }
 
 /// Returns the local machine's short hostname (stripping `.local`), falling back to `"localhost"`.
@@ -4533,13 +4533,6 @@ impl LiveDataPoller {
         }
     }
 
-    /// Updates DR stability on the poller's [`TccScopeGate`].
-    pub fn set_tcc_dr_stable(&self, dr_stable: bool) {
-        if let Ok(mut gate) = self.tcc_gate.lock() {
-            gate.set_dr_stable(dr_stable);
-        }
-    }
-
     /// Synchronizes the poller's [`TccScopeGate`] from merged `permissions.local` rows.
     pub fn sync_tcc_from_permissions(&self, rows: &[PermissionHealthRow]) {
         if let Ok(mut gate) = self.tcc_gate.lock() {
@@ -5782,13 +5775,13 @@ mod daemon_health_tests {
         assert_eq!(art_calls.load(Ordering::SeqCst), 0);
         assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
 
-        poller.set_tcc_dr_stable(false);
+        poller.set_tcc_dr_state(TccDrState::Unstable);
         poller.trigger_refresh();
         assert!(wait_for_pause(TccGateBlockReason::DrUnstable));
         assert_eq!(art_calls.load(Ordering::SeqCst), 0);
         assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
 
-        poller.set_tcc_dr_stable(true);
+        poller.set_tcc_dr_state(TccDrState::Stable);
         poller.trigger_refresh();
         assert!(wait_for_pause(TccGateBlockReason::PermissionUnapproved));
         assert_eq!(art_calls.load(Ordering::SeqCst), 0);
@@ -5881,7 +5874,7 @@ mod daemon_health_tests {
             Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
         );
 
-        gate.set_dr_stable(false);
+        gate.set_dr_state(TccDrState::Unstable);
         assert_eq!(
             fetch_workspace_tickets_gated(&docs_repo, &mut gate),
             Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))

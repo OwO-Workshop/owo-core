@@ -611,7 +611,9 @@ pub struct AuthService<K: KeychainBackend> {
     switch_executor: Option<Box<dyn SwitchExecutor>>,
     handoff_dispatcher: Option<Box<dyn HandoffDispatcher>>,
     bundle_auditor: Option<Box<dyn BundleAuditor>>,
+    /// Whether [`crate::AuthDaemon`] runs offline `perm_audit` during startup connection.
     startup_perm_audit: bool,
+    /// Optional explicit bundle paths audited on startup (defaults to host discovery when `None`).
     startup_audit_bundle_paths: Option<Vec<String>>,
     handoff_grace_timeout: Duration,
     handoff_scratch_dir: Option<PathBuf>,

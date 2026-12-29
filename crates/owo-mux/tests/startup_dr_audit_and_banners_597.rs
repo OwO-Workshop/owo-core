@@ -600,10 +600,13 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
     })();
 
     stop.store(true, Ordering::Release);
-    let _ = mux_h.join();
-    let _ = auth_h.join();
+    let mux_join = mux_h.join().map_err(|_| "mux loop thread panicked")?;
+    let auth_join = auth_h.join().map_err(|_| "authd thread panicked")?;
     server.stop();
-    res
+    res?;
+    mux_join?;
+    auth_join?;
+    Ok(())
 }
 
 #[test]
@@ -675,14 +678,16 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
         })();
 
         stop.store(true, Ordering::Release);
-        let _ = mux_h.join();
-        let _ = auth_h.join();
+        let mux_join = mux_h.join().map_err(|_| "mux loop thread panicked")?;
+        let auth_join = auth_h.join().map_err(|_| "authd thread panicked")?;
         server.stop();
         res?;
+        mux_join?;
+        auth_join?;
     }
 
-    // Part A2: Explicit Cmd+R (or "Audit & Unlock" CTA) while DrUnaudited triggers auth.perm_audit,
-    // verifies stable DR, chains into folder probe unlock, and loads tickets with 1 helper call!
+    // Part A2: Explicit Cmd+R while DrUnaudited triggers auth.perm_audit,
+    // verifies stable DR, chains into folder probe unlock, and loads tickets with 1 helper call.
     {
         let tmp = ScratchDir::new("cmdr-unaudited")?;
         let fake_home = tmp.path().join("home");
@@ -795,13 +800,15 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
         })();
 
         stop.store(true, Ordering::Release);
-        let _ = mux_h.join();
-        let _ = auth_h.join();
+        let mux_join = mux_h.join().map_err(|_| "mux loop thread panicked")?;
+        let auth_join = auth_h.join().map_err(|_| "authd thread panicked")?;
         server.stop();
         res?;
+        mux_join?;
+        auth_join?;
     }
 
-    // Part B: Counterexample — ad-hoc signed OwO Mux + bare owo-authd stays strictly fail-closed!
+    // Part B: Counterexample — ad-hoc signed OwO Mux + bare owo-authd stays strictly fail-closed.
     {
         let tmp = ScratchDir::new("adhoc-counterexample")?;
         let fake_home = tmp.path().join("home");
@@ -916,10 +923,274 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
         })();
 
         stop.store(true, Ordering::Release);
-        let _ = mux_h.join();
-        let _ = auth_h.join();
+        let mux_join = mux_h.join().map_err(|_| "mux loop thread panicked")?;
+        let auth_join = auth_h.join().map_err(|_| "authd thread panicked")?;
         server.stop();
         res?;
+        mux_join?;
+        auth_join?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn split_brain_remote_tcc_pause_preserves_card_with_zero_refresh_spin_and_partial_audit_merge_keeps_bare_daemon_warnings()
+-> TestResult {
+    let tmp = ScratchDir::new("split-brain-and-merge")?;
+    let fake_home = tmp.path().join("home");
+    let docs_repo = fake_home.join("Documents").join("workspace").join("repo");
+    fs::create_dir_all(docs_repo.join(".git"))?;
+
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(10_000),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        Some(docs_repo.clone()),
+    )?;
+    rt.set_tcc_home_override(Some(fake_home));
+    let sid = rt.shell().left_rail().active_session_id().to_owned();
+
+    // 1. Local gate is Stable + Granted (`Allowed`), while peer `owo-authd` replies `tcc_paused: true,
+    //    tcc_reason: "dr_unaudited"`. Mux must preserve `tcc_card` and NEVER queue a spin refresh.
+    let local_allowed = json!({
+        "schema_version": 1,
+        "host_id": "local",
+        "items": [
+            { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true, "dr_fingerprint": "team:OK" },
+            { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+        ]
+    });
+    rt.apply_auth_permissions_payload(local_allowed.as_object().ok_or("obj")?);
+    assert!(rt.tcc_gate().check_path(&docs_repo).is_allowed());
+    assert!(rt.shell().right_panel().tcc_card.is_none());
+
+    let remote_paused = json!({
+        "refreshing": false,
+        "failed": false,
+        "stale": true,
+        "tickets": null,
+        "tcc_paused": true,
+        "tcc_folder": "documents_folder",
+        "tcc_reason": "dr_unaudited"
+    });
+    rt.apply_workspace_status(
+        sid.clone(),
+        &docs_repo.to_string_lossy(),
+        remote_paused.as_object(),
+    );
+    assert_eq!(
+        rt.shell()
+            .right_panel()
+            .tcc_card
+            .as_ref()
+            .map(|c| c.reason),
+        Some(TccGateBlockReason::DrUnaudited),
+        "remote daemon pause must remain visible in Right Panel even when local mux gate is Allowed"
+    );
+    assert!(
+        !rt.take_live_refresh_request(),
+        "remote daemon pause must NOT trigger a workspace_refresh spin loop"
+    );
+
+    // Non-paused reply clears the remote pause cleanly.
+    let remote_ok = json!({
+        "refreshing": false,
+        "failed": false,
+        "stale": false,
+        "updated_unix_ms": 11_000,
+        "tickets": [{ "number": 597, "title": "Resolved" }]
+    });
+    rt.apply_workspace_status(
+        sid,
+        &docs_repo.to_string_lossy(),
+        remote_ok.as_object(),
+    );
+    assert!(rt.shell().right_panel().tcc_card.is_none());
+    assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+
+    // 2. Partial `auth.perm_audit` result containing ONLY stable `dev.owo.mux` must NOT erase an
+    //    existing unstable bare-daemon row (`dev.owo.authd`) already in `auth_permissions_local`.
+    let unstable_daemon = json!({
+        "schema_version": 1,
+        "host_id": "local",
+        "bare_daemon_warnings": ["dev.owo.authd"],
+        "items": [
+            { "bundle_id": "dev.owo.authd", "id": "code_signing", "status": "denied", "dr_stable": false, "dr_fingerprint": "cdhash:bad", "is_bare_daemon": true }
+        ]
+    });
+    rt.apply_auth_permissions_payload(unstable_daemon.as_object().ok_or("obj")?);
+    assert_eq!(rt.tcc_gate().dr_state(), TccDrState::Unstable);
+
+    let partial_mux_only = json!({
+        "items": [
+            { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true, "dr_fingerprint": "team:OK" }
+        ]
+    });
+    rt.merge_auth_permissions_items(partial_mux_only.as_object().ok_or("obj")?);
+    assert_eq!(
+        rt.tcc_gate().dr_state(),
+        TccDrState::Unstable,
+        "partial PermAuditResult merge must preserve existing unstable bare-daemon warnings"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn right_panel_and_monitor_narrow_and_short_layout_boundaries_never_panic_or_overlap() -> TestResult {
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve("slate-dark");
+
+    // Right Panel short/NaN heights must never panic or overlap footer / title / buttons.
+    for h in [0.0_f64, 36.0, 40.0, 44.0, 70.0, 95.0, 140.0, f64::NAN] {
+        let mut panel = RightPanelState::empty_live();
+        panel.tickets_empty_reason = Some("\n\n\n\n\n\n\n\n\n\n\n\n\n".into());
+        panel.tcc_card = Some(RightPanelTccCard {
+            folder: TccProtectedFolder::Documents,
+            reason: TccGateBlockReason::DrUnaudited,
+            unstable_bundles: Vec::new(),
+        });
+        let mut scene = RenderScene::new(
+            260,
+            240,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.chrome_style,
+        );
+        let mut hits = Vec::new();
+        panel.append_right_panel_scene(10.0, 10.0, 220.0, h, &theme, &mut scene, &mut hits);
+        if let (Some(title), Some(btn)) = (
+            scene.texts.iter().find(|t| t.id == "right_tickets_empty_txt"),
+            hits.iter().find(|r| r.id == "right_tickets_empty_cta"),
+        ) {
+            assert!(
+                btn.y >= title.y + title.height - 0.5,
+                "height={h}: CTA button y={} overlaps title y={}..{}",
+                btn.y,
+                title.y,
+                title.y + title.height
+            );
+        }
+        if let (Some(card), Some(footer_rule)) = (
+            scene.quads.iter().find(|q| q.id == "right_tickets_empty"),
+            scene.quads.iter().find(|q| q.id == "right_tickets_footer_rule"),
+        ) {
+            assert!(
+                card.y + card.height <= footer_rule.y + 0.5,
+                "height={h}: card bottom={} overlaps footer rule y={}",
+                card.y + card.height,
+                footer_rule.y
+            );
+        }
+    }
+
+    // ⌘M Health narrow viewports (300x480 and 640x420): zero banner text/button overlap and
+    // bottom permission row remains visible at max scroll after scrollbar width deduction.
+    for (vw, vh) in [(300.0_f64, 480.0_f64), (640.0, 420.0)] {
+        let mut mw = MonitorWireState::new_live();
+        mw.on_cmd_m(false);
+        mw.snapshot_mut().dr_state = TccDrState::Unstable;
+        mw.snapshot_mut().permissions = vec![
+            PermissionHealthRow {
+                service_id: "auth".into(),
+                bundle_id: "dev.owo.authd".into(),
+                app_name: "owo-authd".into(),
+                id: "code_signing".into(),
+                label: "Code Signing".into(),
+                required: true,
+                status: "denied".into(),
+                requires_restart: false,
+                dr_stable: Some(false),
+                dr_fingerprint: Some("cdhash:bad".into()),
+                settings_url: None,
+                is_bare_daemon: true,
+                latched: false,
+                from_service_permissions: false,
+                from_auth_registry: true,
+            },
+            PermissionHealthRow {
+                service_id: "mux".into(),
+                bundle_id: "dev.owo.mux".into(),
+                app_name: "OwO Mux".into(),
+                id: "documents_folder".into(),
+                label: "Documents Folder".into(),
+                required: true,
+                status: "paused".into(),
+                requires_restart: false,
+                dr_stable: Some(false),
+                dr_fingerprint: None,
+                settings_url: None,
+                is_bare_daemon: false,
+                latched: true,
+                from_service_permissions: false,
+                from_auth_registry: true,
+            },
+        ];
+        // First layout pass populates exact max_scroll, then scroll to bottom and re-render.
+        let mut scene1 = RenderScene::new(
+            vw as u32,
+            vh as u32,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.chrome_style,
+        );
+        let mut hits1 = Vec::new();
+        mw.append_modal_scene(vw, vh, &theme, &mut scene1, &mut hits1);
+        mw.scroll_monitor_by(10_000.0);
+
+        let mut scene = RenderScene::new(
+            vw as u32,
+            vh as u32,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.chrome_style,
+        );
+        let mut hits = Vec::new();
+        mw.append_modal_scene(vw, vh, &theme, &mut scene, &mut hits);
+        assert!(
+            scene
+                .quads
+                .iter()
+                .any(|q| q.id == "monitor_perm_row_dev.owo.mux:documents_folder"),
+            "({vw}x{vh}): bottom permission row must be visible at max_scroll"
+        );
+        if let Some(btn) = hits.iter().find(|r| r.id == "monitor_perm_audit_banner") {
+            for txt in scene
+                .texts
+                .iter()
+                .filter(|t| t.id.starts_with("monitor_perm_dr_banner"))
+            {
+                let h_overlap = txt.x < btn.x + btn.width && txt.x + txt.width > btn.x;
+                let v_overlap = txt.y < btn.y + btn.height && txt.y + txt.height > btn.y;
+                assert!(
+                    !(h_overlap && v_overlap),
+                    "({vw}x{vh}): DR banner text '{}' overlaps Re-Audit DR button",
+                    txt.text
+                );
+            }
+        }
+        if let Some(btn) = hits
+            .iter()
+            .find(|r| r.id.starts_with("monitor_perm_unlock_banner_"))
+        {
+            for txt in scene
+                .texts
+                .iter()
+                .filter(|t| t.id.starts_with("monitor_perm_latch_banner_txt"))
+            {
+                let h_overlap = txt.x < btn.x + btn.width && txt.x + txt.width > btn.x;
+                let v_overlap = txt.y < btn.y + btn.height && txt.y + txt.height > btn.y;
+                assert!(
+                    !(h_overlap && v_overlap),
+                    "({vw}x{vh}): latch banner text '{}' overlaps Unlock button",
+                    txt.text
+                );
+            }
+        }
     }
 
     Ok(())

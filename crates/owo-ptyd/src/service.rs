@@ -1702,8 +1702,7 @@ impl PtydService {
         } else {
             TccDrState::Unaudited
         };
-        self.tcc_gate
-            .apply_permission_snapshot_with_dr_state(dr_state, &scopes);
+        self.tcc_gate.apply_permission_snapshot(dr_state, &scopes);
         // When permissions.local reports an explicit Granted (not latched) under healthy DR,
         // release any prior local EPERM latch for that folder so artifact scans resume cleanly.
         if dr_state == TccDrState::Stable {
@@ -5687,7 +5686,7 @@ fn serve_control_loop(host: DaemonHost<UnixStream>, state: &mut ControlLoopState
                 {
                     if let Ok(mut guard) = state.service.lock() {
                         if params.get("removed") == Some(&Value::Bool(true)) {
-                            guard.tcc_gate_mut().set_dr_stable(false);
+                            guard.tcc_gate_mut().set_dr_state(TccDrState::Unaudited);
                         } else if let Some(payload) =
                             params.get("payload").and_then(Value::as_object)
                         {

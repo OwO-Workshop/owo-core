@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use owo_ctl::{
     recv_stream_fd, write_frame, ArtifactRef, CtlError, Envelope, EventEmitParams,
     ReconnectMachine, StreamCloseParams, StreamFdKind, StreamOpenParams, StreamTransport,
-    TccProtectedFolder, METHOD_STREAM_CLOSE,
+    METHOD_STREAM_CLOSE,
 };
 use serde_json::{json, Map, Value};
 
@@ -136,10 +136,10 @@ pub(crate) enum PendingMuxReq {
     AuthPermList,
     AuthPermReport,
     AuthPermAudit,
+    /// Explicit `⌘R` / Right Panel CTA DR audit that re-queues workspace refresh when verified stable.
     AuthPermAuditForCmdR {
         sid: String,
         cwd: String,
-        folder: TccProtectedFolder,
     },
     AuthPermAuditForUnlock {
         bundle_id: String,
@@ -187,6 +187,7 @@ pub(crate) struct BridgePendingFlags {
     pub(crate) agent_sync_pending: bool,
     pub(crate) agent_sync_retry_after: Option<u64>,
     pub(crate) buddy_start_in_flight: bool,
+    /// True while an explicit `⌘R` / CTA `auth.perm_audit` call is in flight.
     pub(crate) cmd_r_audit_pending: bool,
 }
 
