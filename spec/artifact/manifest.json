@@ -1,5 +1,5 @@
 {
-  "digest": "8094628ad2465f8e3f7cb428465342524caa13b67a1b2fe7f8d3c04e736e66b6",
+  "digest": "317670cd5bf399dea0d9eb236ea31762b841f0e670fdbf66bbe21f13611014cc",
   "files": [
     {
       "path": "spec/schemas/v2/agent-manifest.schema.json",
@@ -63,7 +63,7 @@
     },
     {
       "path": "crates/owo-ctl/src/lib.rs",
-      "sha256": "fbdfe54783e090b5b7d55d52b61b1192a4b61e4aa32836b2136626e5749b410e"
+      "sha256": "16ef2dda29a1c9e5512640964144652c8ec8ea93edefa38d52a08798fd218fc9"
     }
   ],
   "protocol_version": "2.0.0",
