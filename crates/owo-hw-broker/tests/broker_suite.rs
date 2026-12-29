@@ -70,7 +70,11 @@ fn unique_tmp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = PathBuf::from(format!("/tmp/owohw-{tag}-{}-{seq}", nanos % 100_000));
+    let dir = PathBuf::from(format!(
+        "/tmp/owohw-{tag}-{}-{}-{seq}",
+        std::process::id(),
+        nanos % 10_000
+    ));
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
@@ -3982,6 +3986,10 @@ fn display_frame_stream_shm_delivers_frames_standby_hud_and_zero_tmp_png_or_poll
         thread::sleep(Duration::from_millis(5));
     }
     assert!(sim_bridge.is_available());
+    assert!(
+        sim_bridge.frame_seq() >= 2,
+        "initial standby HUD frame must land over SHM on attach"
+    );
     assert_eq!(
         broker_arc
             .lock()
@@ -3999,8 +4007,10 @@ fn display_frame_stream_shm_delivers_frames_standby_hud_and_zero_tmp_png_or_poll
         Some(true)
     );
 
-    // Acquire Tier 0 lease + draw known RGB565 fill + DrawText + Present; verify <50 ms delivery.
+    // Acquire Tier 0 lease + wait for the asynchronous standby_hud: true -> false SHM frame
+    // to settle so its doorbell cannot satisfy the `hw.draw` frame_seq wait below.
     let pid = std::process::id().max(1);
+    let seq_before_lease = sim_bridge.frame_seq();
     let mut acq = Map::new();
     acq.insert("tier".into(), json!(0));
     acq.insert("owner_id".into(), json!("ac1-owner"));
@@ -4013,7 +4023,18 @@ fn display_frame_stream_shm_delivers_frames_standby_hud_and_zero_tmp_png_or_poll
         .and_then(Value::as_str)
         .ok_or("missing lease_id")?
         .to_owned();
+    let lease_settle_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while sim_bridge.frame_seq() == seq_before_lease
+        && std::time::Instant::now() < lease_settle_deadline
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        sim_bridge.frame_seq() > seq_before_lease,
+        "lease_acquire must publish the active framebuffer transition over SHM"
+    );
 
+    // Draw known RGB565 fill + DrawText + Present; verify <50 ms delivery.
     let coral = rgb8_to_rgb565(240, 96, 64);
     let expected_coral = owo_hw_broker::rgb565_to_rgba8(coral);
     let seq_before_draw = sim_bridge.frame_seq();
@@ -4033,6 +4054,10 @@ fn display_frame_stream_shm_delivers_frames_standby_hud_and_zero_tmp_png_or_poll
         thread::sleep(Duration::from_millis(1));
     }
     let draw_latency = t0.elapsed();
+    assert!(
+        sim_bridge.frame_seq() > seq_before_draw,
+        "hw.draw frame did not arrive over SHM within 500 ms"
+    );
     let coral_rgba = sim_bridge
         .snapshot_rgba()
         .ok_or("expected coral snapshot over SHM")?;
@@ -4058,6 +4083,10 @@ fn display_frame_stream_shm_delivers_frames_standby_hud_and_zero_tmp_png_or_poll
         thread::sleep(Duration::from_millis(1));
     }
     let release_latency = t_rel.elapsed();
+    assert!(
+        sim_bridge.frame_seq() > seq_before_rel,
+        "lease_release standby HUD did not arrive over SHM within 500 ms"
+    );
     let standby_rgba = sim_bridge
         .snapshot_rgba()
         .ok_or("expected standby HUD snapshot over SHM")?;
@@ -4178,8 +4207,23 @@ fn zero_hz_idle_broker_and_sim_attach_wake_strictly_on_draw_and_key() -> TestRes
         thread::sleep(Duration::from_millis(5));
     }
     assert!(sim_bridge.is_available());
-    // Let initial attach notifications settle cleanly before sampling the 2-second idle window.
-    thread::sleep(Duration::from_millis(80));
+    assert!(
+        sim_bridge.frame_seq() >= 2,
+        "initial active frame must land over SHM on attach"
+    );
+    // Wait until initial attach notifications finish draining before sampling the 2-second idle window.
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let b0 = broker_wakeups.load(Ordering::Acquire);
+        let s0 = sim_wakeups.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(80));
+        if (broker_wakeups.load(Ordering::Acquire) == b0
+            && sim_wakeups.load(Ordering::Acquire) == s0)
+            || std::time::Instant::now() >= settle_deadline
+        {
+            break;
+        }
+    }
 
     let broker_before = broker_wakeups.load(Ordering::Acquire);
     let sim_before = sim_wakeups.load(Ordering::Acquire);
@@ -4239,7 +4283,7 @@ fn zero_hz_idle_broker_and_sim_attach_wake_strictly_on_draw_and_key() -> TestRes
     let t_key = std::time::Instant::now();
     assert!(sim_bridge.push_key_event(PadKey::K2, true));
     assert!(sim_bridge.push_key_event(PadKey::K2, false));
-    let mut saw_k2 = false;
+    let mut key_latency = None;
     while t_key.elapsed() < Duration::from_millis(250) {
         let pad_now = broker_arc
             .lock()
@@ -4247,16 +4291,15 @@ fn zero_hz_idle_broker_and_sim_attach_wake_strictly_on_draw_and_key() -> TestRes
             .pad()
             .events_emitted();
         if pad_now >= pad_before + 2 {
-            saw_k2 = true;
+            key_latency = Some(t_key.elapsed());
             break;
         }
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(saw_k2, "K2 press/release must wake idle broker immediately");
+    let key_latency = key_latency.ok_or("K2 press/release must wake idle broker immediately")?;
     assert!(
-        t_key.elapsed() < Duration::from_millis(50),
-        "K2 key wakeup latency {:?} exceeded 50 ms budget",
-        t_key.elapsed()
+        key_latency < Duration::from_millis(50),
+        "K2 key wakeup latency {key_latency:?} exceeded 50 ms budget"
     );
 
     sim_stop.store(true, Ordering::Release);
@@ -4882,24 +4925,34 @@ fn sim_attach_tracks_hw_offline_online_lifecycle_and_enforces_viewer_cap_stream_
     let overflow_waker = overflow_wake.waker();
     let overflow_wake_fd = overflow_wake.read_fd();
     let overflow_stop = Arc::new(AtomicBool::new(false));
+    let overflow_wakeups = Arc::new(AtomicU64::new(u64::MAX));
     let overflow_bridge = Arc::new(SimWindowBridge::new_client());
     let overflow_thread = {
         let sock = sock_path.clone();
         let br = Arc::clone(&overflow_bridge);
         let st = Arc::clone(&overflow_stop);
+        let cnt = Arc::clone(&overflow_wakeups);
         thread::spawn(move || {
-            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(overflow_wake_fd), None)
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(overflow_wake_fd), Some(&cnt))
                 .map(|_| ())
         })
     };
     let cap_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    // Allow stream.open + broker rejection stream.close round-trip to settle.
-    thread::sleep(Duration::from_millis(100));
-    while overflow_bridge.is_available() && std::time::Instant::now() < cap_deadline {
+    // Wait until `overflow_thread` finishes `stream.open`, enters its reactor, and processes `stream.close`.
+    let mut overflow_settled = false;
+    while std::time::Instant::now() < cap_deadline {
+        let wakes = overflow_wakeups.load(Ordering::Acquire);
+        if wakes != u64::MAX && wakes >= 1 && !overflow_bridge.is_available() {
+            overflow_settled = true;
+            break;
+        }
+        if wakes == 0 {
+            overflow_waker.wake()?;
+        }
         thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        !overflow_bridge.is_available(),
+        overflow_settled && !overflow_bridge.is_available(),
         "9th viewer exceeding cap must receive stream.close and drop availability"
     );
     assert_eq!(
