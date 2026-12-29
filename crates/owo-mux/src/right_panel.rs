@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use owo_ctl::LayoutRect;
+use owo_ctl::{LayoutRect, TccGateBlockReason, TccProtectedFolder};
 
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
@@ -422,6 +422,18 @@ struct RightTabScrollLayout {
     preview_y: Option<f64>,
 }
 
+/// Structured macOS TCC pause state rendered as a wrapped 3-part card (`What` / `Cause` / `Fix`)
+/// with clickable recovery buttons in the Right Panel Tickets and Artifacts tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightPanelTccCard {
+    /// Protected macOS folder scope that is currently paused (`Documents`, `Downloads`, ...).
+    pub folder: TccProtectedFolder,
+    /// Concrete fail-closed reason explaining why background scanning is paused.
+    pub reason: TccGateBlockReason,
+    /// Offending bundle display names when `reason == TccGateBlockReason::DrUnstable`.
+    pub unstable_bundles: Vec<String>,
+}
+
 /// State for the `316px` Variant `#16` right panel.
 #[derive(Debug, Clone)]
 pub struct RightPanelState {
@@ -434,6 +446,8 @@ pub struct RightPanelState {
     pub speak_online: bool,
     /// Truthful empty-state message shown in Tickets tab when `tickets.is_empty()`.
     pub tickets_empty_reason: Option<String>,
+    /// Optional structured TCC pause card rendered in Tickets/Artifacts empty states with inline CTA.
+    pub tcc_card: Option<RightPanelTccCard>,
     /// Unix epoch milliseconds when live GitHub tickets were last refreshed (`None` if never polled).
     pub tickets_updated_unix_ms: Option<u64>,
     /// Active session/workspace label rendered in the Tickets footer in live mode.
@@ -499,6 +513,7 @@ impl RightPanelState {
             speak_meeting_active: false,
             speak_online: true,
             tickets_empty_reason: None,
+            tcc_card: None,
             tickets_updated_unix_ms: None,
             active_workspace_label: None,
             now_unix_ms_override: None,
@@ -616,6 +631,7 @@ impl RightPanelState {
             speak_meeting_active: false,
             speak_online: false,
             tickets_empty_reason: Some("No open issues".into()),
+            tcc_card: None,
             tickets_updated_unix_ms: None,
             active_workspace_label: None,
             now_unix_ms_override: None,
@@ -1757,6 +1773,330 @@ impl RightPanelState {
         }
     }
 
+    fn append_empty_or_error_card(
+        &self,
+        card_prefix: &str,
+        fallback_msg: &str,
+        bounds: Rect,
+        sink: &mut SceneSink<'_>,
+    ) {
+        let rx = bounds.x;
+        let list_top = bounds.y;
+        let inner_w = bounds.width;
+        let avail_h = bounds.height;
+        if avail_h < 36.0 || inner_w < 40.0 {
+            return;
+        }
+        let theme = sink.theme;
+        let t = &theme.tokens;
+        let pad_x = 10.0;
+        let pad_y = 10.0;
+        let text_w = (inner_w - pad_x * 2.0).max(24.0);
+        // Conservative character width for bundled 0xProto monospace so wrapped lines never clip.
+        let body_max_chars = (text_w / 6.3).floor().max(12.0) as usize;
+        let title_max_chars = (text_w / 6.7).floor().max(12.0) as usize;
+
+        if let Some(ref card) = self.tcc_card {
+            let label = card.folder.display_name().unwrap_or("Protected folder");
+            let is_err = matches!(
+                card.reason,
+                TccGateBlockReason::DrUnstable
+                    | TccGateBlockReason::PermissionDenied
+                    | TccGateBlockReason::PermissionRestricted
+            );
+            let accent_col = if is_err { t.err } else { t.warn };
+            let (headline, cause_text, fix_text) = match card.reason {
+                TccGateBlockReason::DrUnaudited => (
+                    format!("{label} access paused"),
+                    "Cause: Code signature has not been verified yet.".to_owned(),
+                    "Fix: Click Audit & Unlock (or press ⌘R) to verify signing and unlock."
+                        .to_owned(),
+                ),
+                TccGateBlockReason::DrUnstable => {
+                    let cause = if card.unstable_bundles.is_empty() {
+                        "Cause: Unstable or ad-hoc code signature detected.".to_owned()
+                    } else {
+                        format!(
+                            "Cause: Unstable/ad-hoc signature on {}.",
+                            card.unstable_bundles.join(", ")
+                        )
+                    };
+                    (
+                        format!("{label} blocked · unstable signature"),
+                        cause,
+                        "Fix: Re-sign with your Apple Team ID, then click Re-Audit DR or open ⌘M Health."
+                            .to_owned(),
+                    )
+                }
+                TccGateBlockReason::PermissionUnapproved => (
+                    format!("{label} access paused"),
+                    format!("Cause: {label} Folder access requires an explicit unlock."),
+                    "Fix: Click Unlock & Retry (or press ⌘R) to check access and load data."
+                        .to_owned(),
+                ),
+                TccGateBlockReason::EpermLatched => (
+                    format!("{label} access denied by macOS"),
+                    "Cause: macOS returned EPERM; background scans paused to prevent prompt storms."
+                        .to_owned(),
+                    format!("Fix: Open ⌘M Health to unlock {label} Access in System Settings."),
+                ),
+                TccGateBlockReason::PermissionDenied => (
+                    format!("{label} permission denied"),
+                    format!("Cause: {label} Folder access is disabled in macOS Privacy settings."),
+                    format!("Fix: Open ⌘M Health to open System Settings and grant {label} Access."),
+                ),
+                TccGateBlockReason::PermissionNotDetermined => (
+                    format!("{label} permission required"),
+                    format!("Cause: macOS has not yet granted {label} Folder access."),
+                    format!("Fix: Open ⌘M Health to approve {label} Access."),
+                ),
+                TccGateBlockReason::PermissionRestricted => (
+                    format!("{label} access restricted"),
+                    format!("Cause: macOS policy restricts {label} Folder access on this device."),
+                    "Fix: Open ⌘M Health to review host permission details.".to_owned(),
+                ),
+            };
+
+            let title_lines = wrap_multiline_text(&headline, title_max_chars, 3);
+            let cause_lines = wrap_multiline_text(&cause_text, body_max_chars, 5);
+            let fix_lines = wrap_multiline_text(&fix_text, body_max_chars, 5);
+
+            let buttons: Vec<(String, &'static str, bool)> = match card.reason {
+                TccGateBlockReason::DrUnaudited => vec![
+                    (format!("{card_prefix}_cta"), "Audit & Unlock", true),
+                    (format!("{card_prefix}_health"), "Open ⌘M Health", false),
+                ],
+                TccGateBlockReason::PermissionUnapproved => vec![
+                    (format!("{card_prefix}_cta"), "Unlock & Retry", true),
+                    (format!("{card_prefix}_health"), "Open ⌘M Health", false),
+                ],
+                TccGateBlockReason::DrUnstable => vec![
+                    (format!("{card_prefix}_audit"), "Re-Audit DR", true),
+                    (format!("{card_prefix}_health"), "Open ⌘M Health", false),
+                ],
+                TccGateBlockReason::EpermLatched
+                | TccGateBlockReason::PermissionDenied
+                | TccGateBlockReason::PermissionNotDetermined
+                | TccGateBlockReason::PermissionRestricted => {
+                    vec![(format!("{card_prefix}_health"), "Open ⌘M Health", true)]
+                }
+            };
+
+            let title_lh = 15.0;
+            let body_lh = 14.0;
+            let btn_h = 24.0;
+            let btn_gap = 6.0;
+            let btns_h = if buttons.is_empty() {
+                0.0
+            } else {
+                8.0 + (buttons.len() as f64) * btn_h + ((buttons.len() - 1) as f64) * btn_gap
+            };
+            let text_h = (title_lines.len().max(1) as f64) * title_lh
+                + 4.0
+                + (cause_lines.len() as f64) * body_lh
+                + 4.0
+                + (fix_lines.len() as f64) * body_lh;
+            let card_h = (pad_y * 2.0 + text_h + btns_h).min(avail_h).max(44.0);
+
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    card_prefix,
+                    "decoration",
+                    rx,
+                    list_top,
+                    inner_w,
+                    card_h,
+                    card_bg(theme),
+                )
+                .with_border(accent_col, 1.5)
+                .with_z_layer(Z_PANEL),
+            );
+
+            let card_bottom = list_top + card_h - pad_y;
+            let btns_top = (card_bottom - (btns_h - 8.0).max(0.0)).max(list_top + pad_y);
+            let text_limit_y = if buttons.is_empty() {
+                card_bottom
+            } else {
+                (btns_top - 6.0).max(list_top + pad_y)
+            };
+
+            let mut cy = list_top + pad_y;
+            let mut line_seq = 0usize;
+            for line in title_lines {
+                if cy + title_lh > text_limit_y && line_seq > 0 {
+                    break;
+                }
+                let id = if line_seq == 0 {
+                    format!("{card_prefix}_txt")
+                } else {
+                    format!("{card_prefix}_line_{line_seq}")
+                };
+                sink.scene.push_text(SceneText {
+                    id,
+                    x: rx + pad_x,
+                    y: cy,
+                    width: text_w,
+                    height: title_lh,
+                    text: line,
+                    font_size: 10.0,
+                    bold: true,
+                    color: accent_col,
+                    align: TextAlign::Left,
+                    z_layer: Z_PANEL,
+                });
+                cy += title_lh;
+                line_seq += 1;
+            }
+            cy += 4.0;
+            for line in cause_lines {
+                if cy + body_lh > text_limit_y {
+                    break;
+                }
+                sink.scene.push_text(SceneText {
+                    id: format!("{card_prefix}_line_{line_seq}"),
+                    x: rx + pad_x,
+                    y: cy,
+                    width: text_w,
+                    height: body_lh,
+                    text: line,
+                    font_size: 9.5,
+                    bold: false,
+                    color: t.text,
+                    align: TextAlign::Left,
+                    z_layer: Z_PANEL,
+                });
+                cy += body_lh;
+                line_seq += 1;
+            }
+            cy += 4.0;
+            for line in fix_lines {
+                if cy + body_lh > text_limit_y {
+                    break;
+                }
+                sink.scene.push_text(SceneText {
+                    id: format!("{card_prefix}_line_{line_seq}"),
+                    x: rx + pad_x,
+                    y: cy,
+                    width: text_w,
+                    height: body_lh,
+                    text: line,
+                    font_size: 9.5,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_PANEL,
+                });
+                cy += body_lh;
+                line_seq += 1;
+            }
+
+            let mut by = btns_top;
+            for (btn_id, btn_label, primary) in buttons {
+                if by + btn_h > list_top + card_h - 4.0 {
+                    break;
+                }
+                let is_hov = self.hovered_id.as_deref() == Some(btn_id.as_str());
+                let (bg, border, fg) = if primary {
+                    let bg_col = if is_hov { t.accent } else { accent_col };
+                    (bg_col, bg_col, contrast_on_accent(theme))
+                } else if is_hov {
+                    (t.panel_2, t.accent, t.text)
+                } else {
+                    (t.panel_2, t.border, t.text)
+                };
+                let btn_quad = SceneQuad::new(
+                    &btn_id,
+                    "panel_button",
+                    rx + pad_x,
+                    by,
+                    text_w,
+                    btn_h,
+                    bg,
+                )
+                .with_border(border, 1.0)
+                .with_z_layer(Z_PANEL);
+                sink.hit_rects.push(btn_quad.to_layout_rect());
+                sink.scene.push_quad(btn_quad);
+                sink.scene.push_text(SceneText {
+                    id: format!("{btn_id}_txt"),
+                    x: rx + pad_x + 8.0,
+                    y: by + 4.0,
+                    width: (text_w - 16.0).max(16.0),
+                    height: 16.0,
+                    text: btn_label.to_owned(),
+                    font_size: 9.5,
+                    bold: true,
+                    color: fg,
+                    align: TextAlign::Center,
+                    z_layer: Z_PANEL,
+                });
+                by += btn_h + btn_gap;
+            }
+            return;
+        }
+
+        let max_lines = (((avail_h - pad_y * 2.0) / 15.0).floor() as usize).clamp(1, 10);
+        let wrapped = wrap_multiline_text(fallback_msg, body_max_chars, max_lines);
+        let lines = if wrapped.is_empty() {
+            vec![fallback_msg.to_owned()]
+        } else {
+            wrapped
+        };
+        let is_single = lines.len() == 1 && lines[0].chars().count() <= body_max_chars;
+        let line_h = 15.0;
+        let card_h = if is_single {
+            44.0_f64.min(avail_h)
+        } else {
+            (pad_y * 2.0 + (lines.len() as f64) * line_h)
+                .clamp(44.0, avail_h)
+        };
+        sink.scene.push_quad(
+            SceneQuad::new(
+                card_prefix,
+                "decoration",
+                rx,
+                list_top,
+                inner_w,
+                card_h,
+                card_bg(theme),
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_PANEL),
+        );
+        let start_y = if is_single {
+            list_top + ((card_h - 18.0) * 0.5).max(4.0)
+        } else {
+            list_top + pad_y
+        };
+        for (li, line) in lines.into_iter().enumerate() {
+            let y = start_y + (li as f64) * line_h;
+            if y + line_h > list_top + card_h - 2.0 && li > 0 {
+                break;
+            }
+            sink.scene.push_text(SceneText {
+                id: if li == 0 {
+                    format!("{card_prefix}_txt")
+                } else {
+                    format!("{card_prefix}_line_{li}")
+                },
+                x: rx + pad_x,
+                y,
+                width: text_w,
+                height: if is_single { 18.0 } else { line_h },
+                text: line,
+                font_size: 10.0,
+                bold: false,
+                color: t.muted,
+                align: if is_single {
+                    TextAlign::Center
+                } else {
+                    TextAlign::Left
+                },
+                z_layer: Z_PANEL,
+            });
+        }
+    }
+
     fn append_tickets_tab(
         &self,
         rx: f64,
@@ -1774,34 +2114,17 @@ impl RightPanelState {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("No open issues");
-            if list_top + 44.0 <= max_y {
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        "right_tickets_empty",
-                        "decoration",
-                        rx,
-                        list_top,
-                        inner_w,
-                        44.0,
-                        card_bg(theme),
-                    )
-                    .with_border(t.border, 1.0)
-                    .with_z_layer(Z_PANEL),
-                );
-                sink.scene.push_text(SceneText {
-                    id: "right_tickets_empty_txt".into(),
-                    x: rx + 10.0,
-                    y: list_top + 14.0,
-                    width: (inner_w - 20.0).max(16.0),
-                    height: 18.0,
-                    text: msg.to_owned(),
-                    font_size: 10.0,
-                    bold: false,
-                    color: t.muted,
-                    align: TextAlign::Center,
-                    z_layer: Z_PANEL,
-                });
-            }
+            let card_max_y = if max_y - list_top >= RIGHT_PANEL_TICKETS_FOOTER_H + 56.0 {
+                max_y - RIGHT_PANEL_TICKETS_FOOTER_H - 6.0
+            } else {
+                max_y
+            };
+            self.append_empty_or_error_card(
+                "right_tickets_empty",
+                msg,
+                Rect::new(rx, list_top, inner_w, (card_max_y - list_top).max(0.0)),
+                sink,
+            );
             self.append_tickets_updated_footer(rx, list_top, inner_w, max_y, sink);
             return;
         }
@@ -2435,37 +2758,17 @@ impl RightPanelState {
         let theme = sink.theme;
         let t = &theme.tokens;
         if self.artifacts.is_empty() {
-            if list_top + 44.0 <= max_y {
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        "right_files_empty",
-                        "decoration",
-                        rx,
-                        list_top,
-                        inner_w,
-                        44.0,
-                        card_bg(theme),
-                    )
-                    .with_border(t.border, 1.0)
-                    .with_z_layer(Z_PANEL),
-                );
-                sink.scene.push_text(SceneText {
-                    id: "right_files_empty_txt".into(),
-                    x: rx + 10.0,
-                    y: list_top + 14.0,
-                    width: (inner_w - 20.0).max(16.0),
-                    height: 18.0,
-                    text: self
-                        .artifact_list_error
-                        .clone()
-                        .unwrap_or_else(|| "No artifacts yet".into()),
-                    font_size: 10.0,
-                    bold: false,
-                    color: t.muted,
-                    align: TextAlign::Center,
-                    z_layer: Z_PANEL,
-                });
-            }
+            let msg = self
+                .artifact_list_error
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("No artifacts yet");
+            self.append_empty_or_error_card(
+                "right_files_empty",
+                msg,
+                Rect::new(rx, list_top, inner_w, (max_y - list_top).max(0.0)),
+                sink,
+            );
             return;
         }
 
@@ -3324,7 +3627,7 @@ pub(crate) fn truncate_single_line(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn wrap_multiline_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+pub(crate) fn wrap_multiline_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
     }
@@ -3344,7 +3647,7 @@ fn wrap_multiline_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<St
     out
 }
 
-fn wrap_text_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+pub(crate) fn wrap_text_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
     }

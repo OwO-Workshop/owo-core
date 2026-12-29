@@ -3109,7 +3109,9 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
 
                         let mut pen_x = match item.align {
                             TextAlign::Left | TextAlign::CellGrid(_) => text_box.rx,
-                            TextAlign::Center => text_box.rx + (text_box.rw - total_width) * 0.5,
+                            TextAlign::Center => {
+                                (text_box.rx + (text_box.rw - total_width) * 0.5).max(text_box.rx)
+                            }
                             TextAlign::Right => text_box.rx + text_box.rw - total_width,
                         };
                         for tile_idx in 0..self.prepared.ui_glyph_scratch.len() {

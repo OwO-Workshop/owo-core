@@ -20361,6 +20361,24 @@ impl BoringShell {
                 self.right_panel.set_tab(RightPanelTab::Files);
                 "click:right_tab_files".to_owned()
             }
+            "right_tickets_empty_cta" | "right_files_empty_cta" => {
+                self.queue_refresh_request(RefreshRequest::LiveRefresh);
+                format!("click:{target_id}")
+            }
+            "right_tickets_empty_audit" | "right_files_empty_audit" => {
+                self.lock_outbox()
+                    .monitor_actions
+                    .push(MonitorAction::AuditPermissions);
+                format!("click:{target_id}")
+            }
+            "right_tickets_empty_health" | "right_files_empty_health" => {
+                if self.monitor_wire.mode() != MonitorOverlay::Monitor {
+                    self.monitor_wire.close();
+                    self.monitor_wire.on_cmd_m(false);
+                }
+                self.clear_keycap_flash();
+                format!("click:{target_id}")
+            }
             "monitor_close" => {
                 self.monitor_wire.close();
                 self.clear_keycap_flash();

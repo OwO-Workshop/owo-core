@@ -419,6 +419,9 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             pending_handoff_calls: HashSet::new(),
             last_session_wakeups: 0,
         };
+        if let Err(err) = daemon.service.run_startup_perm_audit() {
+            eprintln!("owo-authd: startup perm_audit failed (staying fail-closed): {err}");
+        }
         daemon.refresh_fleet_health_inputs();
         if let Err(err) = daemon.publish_state_snapshots() {
             let (svc, _, idem) = daemon.into_service_cursor_and_idempotency();

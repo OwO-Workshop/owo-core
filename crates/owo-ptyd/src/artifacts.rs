@@ -693,12 +693,12 @@ mod tests {
 
         let mut gate = TccScopeGate::with_home(Some(fake_home));
 
-        // 0o000 while paused under DrUnstable must stay DrUnstable (proving 0 syscalls).
+        // 0o000 while paused under DrUnaudited must stay DrUnaudited (proving 0 syscalls).
         fs::set_permissions(&ws_arts, fs::Permissions::from_mode(0o000))?;
         let r1 = scan_session_artifacts_gated("sess-1", &docs_ws, Some(&owo_home), 25, &mut gate);
         assert!(r1.tcc_paused);
         assert_eq!(r1.paused_folder, Some(TccProtectedFolder::Documents));
-        assert_eq!(r1.paused_reason, Some(TccGateBlockReason::DrUnstable));
+        assert_eq!(r1.paused_reason, Some(TccGateBlockReason::DrUnaudited));
         assert_eq!(
             r1.files.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),
             vec!["global-note.md"]
@@ -711,7 +711,15 @@ mod tests {
         assert_eq!(r_sym.paused_folder, Some(TccProtectedFolder::Documents));
         assert!(!r_sym.files.iter().any(|f| f.title == "docs-report.md"));
 
-        // Direct scan_artifacts_dir_gated also pauses on DrUnstable / NotDetermined / Denied.
+        // Direct scan_artifacts_dir_gated also pauses on DrUnaudited / DrUnstable / NotDetermined / Denied.
+        let dir_unaudited = scan_artifacts_dir_gated(&ws_arts, 25, &mut gate);
+        assert!(dir_unaudited.tcc_paused);
+        assert_eq!(
+            dir_unaudited.paused_reason,
+            Some(TccGateBlockReason::DrUnaudited)
+        );
+
+        gate.set_dr_stable(false);
         let dir_dr = scan_artifacts_dir_gated(&ws_arts, 25, &mut gate);
         assert!(dir_dr.tcc_paused);
         assert_eq!(dir_dr.paused_reason, Some(TccGateBlockReason::DrUnstable));

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use owo_ctl::{
     recv_stream_fd, write_frame, ArtifactRef, CtlError, Envelope, EventEmitParams,
     ReconnectMachine, StreamCloseParams, StreamFdKind, StreamOpenParams, StreamTransport,
-    METHOD_STREAM_CLOSE,
+    TccProtectedFolder, METHOD_STREAM_CLOSE,
 };
 use serde_json::{json, Map, Value};
 
@@ -136,6 +136,11 @@ pub(crate) enum PendingMuxReq {
     AuthPermList,
     AuthPermReport,
     AuthPermAudit,
+    AuthPermAuditForCmdR {
+        sid: String,
+        cwd: String,
+        folder: TccProtectedFolder,
+    },
     AuthPermAuditForUnlock {
         bundle_id: String,
         permission: String,
@@ -182,6 +187,7 @@ pub(crate) struct BridgePendingFlags {
     pub(crate) agent_sync_pending: bool,
     pub(crate) agent_sync_retry_after: Option<u64>,
     pub(crate) buddy_start_in_flight: bool,
+    pub(crate) cmd_r_audit_pending: bool,
 }
 
 pub(crate) struct ExpiredPendingSweep {
@@ -295,6 +301,9 @@ pub(crate) fn sweep_expired_pending_reqs(
                 flags.agent_sync_pending = false;
                 flags.agent_sync_retry_after = Some(now_ms.saturating_add(5_000));
             }
+            PendingMuxReq::AuthPermAuditForCmdR { .. } => {
+                flags.cmd_r_audit_pending = false;
+            }
             PendingMuxReq::ServiceStart { ref service_id } if service_id == "buddy" => {
                 flags.buddy_start_in_flight = false;
             }
@@ -407,6 +416,7 @@ pub(crate) fn pending_mux_req_kind_name(kind: &PendingMuxReq) -> &'static str {
         PendingMuxReq::AuthPermList => "AuthPermList",
         PendingMuxReq::AuthPermReport => "AuthPermReport",
         PendingMuxReq::AuthPermAudit => "AuthPermAudit",
+        PendingMuxReq::AuthPermAuditForCmdR { .. } => "AuthPermAuditForCmdR",
         PendingMuxReq::AuthPermAuditForUnlock { .. } => "AuthPermAuditForUnlock",
         PendingMuxReq::AuthPermGuide { .. } => "AuthPermGuide",
         PendingMuxReq::StateWatchResync => "StateWatchResync",

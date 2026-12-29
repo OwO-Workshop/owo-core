@@ -611,6 +611,8 @@ pub struct AuthService<K: KeychainBackend> {
     switch_executor: Option<Box<dyn SwitchExecutor>>,
     handoff_dispatcher: Option<Box<dyn HandoffDispatcher>>,
     bundle_auditor: Option<Box<dyn BundleAuditor>>,
+    startup_perm_audit: bool,
+    startup_audit_bundle_paths: Option<Vec<String>>,
     handoff_grace_timeout: Duration,
     handoff_scratch_dir: Option<PathBuf>,
     last_handoff_summary: Option<LastHandoffSummary>,
@@ -646,6 +648,8 @@ impl<K: KeychainBackend> AuthService<K> {
             switch_executor: None,
             handoff_dispatcher: None,
             bundle_auditor: None,
+            startup_perm_audit: true,
+            startup_audit_bundle_paths: None,
             handoff_grace_timeout: DEFAULT_HANDOFF_GRACE_TIMEOUT,
             handoff_scratch_dir: None,
             last_handoff_summary: None,
@@ -738,6 +742,33 @@ impl<K: KeychainBackend> AuthService<K> {
     /// local macOS `Security.framework` FFI [`MacOsSecurityAuditor`]).
     pub fn set_bundle_auditor(&mut self, auditor: Box<dyn BundleAuditor>) {
         self.bundle_auditor = Some(auditor);
+    }
+
+    /// Enables or disables automatic offline `Security.framework` DR auditing during
+    /// [`crate::AuthDaemon`] startup (enabled by default so signed installs publish `dr_stable`
+    /// without manual CLI intervention; hermetic tests can disable to isolate manual clicks).
+    pub fn set_startup_perm_audit(&mut self, enabled: bool) {
+        self.startup_perm_audit = enabled;
+    }
+
+    /// Overrides the bundle paths inspected by [`Self::run_startup_perm_audit`] (tests).
+    pub fn set_startup_audit_bundle_paths(&mut self, paths: Option<Vec<String>>) {
+        self.startup_audit_bundle_paths = paths;
+    }
+
+    /// Runs the offline `Security.framework` code-signing DR audit on daemon startup when enabled,
+    /// persisting `code_signing` rows and synchronizing the local workspace [`owo_ctl::TccScopeGate`]
+    /// before initial `auth:permissions.local` publication.
+    pub fn run_startup_perm_audit(&mut self) -> Result<Option<PermAuditResult>, AuthError> {
+        if !self.startup_perm_audit {
+            return Ok(None);
+        }
+        let res = self.perm_audit(&PermAuditRequest {
+            host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
+            bundle_paths: self.startup_audit_bundle_paths.clone(),
+            expected_team_id: None,
+        })?;
+        Ok(Some(res))
     }
 
     /// Installs a [`HandoffDispatcher`] invoked for Tier 2/3 `auth.switch` (auto-confirm) and

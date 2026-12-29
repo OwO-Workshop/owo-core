@@ -29,8 +29,9 @@ use owo_ctl::{
     FdPollerWaker, ForwardedServiceCall, HelloParams, HostEvent, HostRpcSlot, IdempotencyTable,
     PeerAuthPolicy, PendingStreamOpen, PollEvent, PollInterest, ProductDaemonRunner,
     RegisterParams, Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind,
-    StreamOpenNotify, StreamTransport, SummaryState, SyncCursor, SyncStep, TccProtectedFolder,
-    TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker, FEATURE_SCM_RIGHTS,
+    StreamOpenNotify, StreamTransport, SummaryState, SyncCursor, SyncStep, TccDrState,
+    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker,
+    FEATURE_SCM_RIGHTS,
     MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
@@ -1694,11 +1695,18 @@ impl PtydService {
             }
         }
 
-        let dr_ok = !any_unstable && own_verified_stable;
-        self.tcc_gate.apply_permission_snapshot(dr_ok, &scopes);
+        let dr_state = if any_unstable {
+            TccDrState::Unstable
+        } else if own_verified_stable {
+            TccDrState::Stable
+        } else {
+            TccDrState::Unaudited
+        };
+        self.tcc_gate
+            .apply_permission_snapshot_with_dr_state(dr_state, &scopes);
         // When permissions.local reports an explicit Granted (not latched) under healthy DR,
         // release any prior local EPERM latch for that folder so artifact scans resume cleanly.
-        if dr_ok {
+        if dr_state == TccDrState::Stable {
             for (&folder, &(perm, latched)) in &scopes {
                 if perm == TccScopePermission::Granted && !latched {
                     let _ = self.tcc_gate.unlock_scope(folder);
