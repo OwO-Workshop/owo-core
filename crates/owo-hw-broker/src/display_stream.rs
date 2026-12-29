@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use owo_ctl::{
     decode_owor_rgba8_frame, encode_owor_header, CtlError, ShmRegion, MAX_OWOR_FRAMEBUFFER_BYTES,
@@ -24,22 +26,29 @@ pub const DISPLAY_STREAM_PURPOSE: &str = "hw.display_frame";
 
 /// Lightweight `owod` EventBus push doorbell topic emitted strictly when at least one
 /// `DisplayFrameStream` viewer is attached and the visible frame changes.
-pub const EVENT_TOPIC_DISPLAY_FRAME: &str = "hw.display.frame";
+pub(crate) const EVENT_TOPIC_DISPLAY_FRAME: &str = "hw.display.frame";
 
 /// Exact byte length of one `600x450` RGBA8 hardware display frame (`1,080,000` B).
-pub const DISPLAY_FRAME_RGBA_BYTES: usize = (DISPLAY_WIDTH as usize) * (DISPLAY_HEIGHT as usize) * 4;
+pub(crate) const DISPLAY_FRAME_RGBA_BYTES: usize =
+    (DISPLAY_WIDTH as usize) * (DISPLAY_HEIGHT as usize) * 4;
 
 /// Exact byte length of one canonical `OWOR` display payload (`28` B header + `1,080,000` B RGBA8).
-pub const DISPLAY_FRAME_PAYLOAD_BYTES: usize = OWOR_HEADER_BYTES + DISPLAY_FRAME_RGBA_BYTES;
+pub(crate) const DISPLAY_FRAME_PAYLOAD_BYTES: usize = OWOR_HEADER_BYTES + DISPLAY_FRAME_RGBA_BYTES;
 
 /// `ShmSeqlockHeader::flags` bit indicating that the frame carries the standby HUD (no active lease).
-pub const DISPLAY_FRAME_FLAG_STANDBY_HUD: u32 = 1 << 0;
+pub(crate) const DISPLAY_FRAME_FLAG_STANDBY_HUD: u32 = 1 << 0;
 
 /// Hard upper bound on concurrently attached `DisplayFrameStream` simulator viewers.
-pub const MAX_DISPLAY_STREAM_VIEWERS: usize = 8;
+pub(crate) const MAX_DISPLAY_STREAM_VIEWERS: usize = 8;
 
-/// Seqlock retry budget when reading a frame from shared memory under 60 fps updates.
-const SEQLOCK_READ_RETRIES: usize = 64;
+/// Inner retry budget per `ShmRegion::read_slot` call before yielding to the scheduler.
+const SEQLOCK_SPIN_RETRIES: usize = 4;
+
+/// Outer retry budget allowing an in-flight 1.08 MB SHM write to complete cleanly under 60 fps
+/// contention (including unoptimized debug builds) while still failing closed on a stalled writer.
+const SEQLOCK_OUTER_ATTEMPTS: usize = 128;
+const SEQLOCK_YIELD_ATTEMPTS: usize = 8;
+const SEQLOCK_BACKOFF_SLEEP: Duration = Duration::from_millis(1);
 
 const _: () = assert!(DISPLAY_FRAME_RGBA_BYTES <= MAX_OWOR_FRAMEBUFFER_BYTES);
 const _: () = assert!(SHM_HEADER_BYTES + DISPLAY_FRAME_PAYLOAD_BYTES <= MAX_SHM_BYTES);
@@ -49,14 +58,17 @@ const _: () = assert!(SHM_HEADER_BYTES + DISPLAY_FRAME_PAYLOAD_BYTES <= MAX_SHM_
 pub struct DisplayFrame {
     pub frame_seq: u64,
     pub standby_hud: bool,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
 }
 
 /// Producer half of the `DisplayFrameStream` seam (implemented by SHM and in-memory adapters).
 pub trait DisplayFrameSink: Send + fmt::Debug {
-    fn write_frame(&mut self, frame_seq: u64, rgba: &[u8], standby_hud: bool) -> Result<(), HwError>;
+    fn write_frame(
+        &mut self,
+        frame_seq: u64,
+        rgba: &[u8],
+        standby_hud: bool,
+    ) -> Result<(), HwError>;
 }
 
 /// Consumer half of the `DisplayFrameStream` seam (implemented by SHM and in-memory adapters).
@@ -97,9 +109,7 @@ fn decode_display_owor_frame(bytes: &[u8], flags: u32) -> Result<DisplayFrame, H
     Ok(DisplayFrame {
         frame_seq: decoded.timestamp_ms,
         standby_hud: (flags & DISPLAY_FRAME_FLAG_STANDBY_HUD) != 0,
-        width: decoded.width,
-        height: decoded.height,
-        rgba: decoded.rgba.to_vec(),
+        rgba: Arc::from(decoded.rgba),
     })
 }
 
@@ -116,21 +126,16 @@ fn validate_shm_capacity(region: &ShmRegion) -> Result<(), HwError> {
 /// Production producer adapter publishing `OWOR` RGBA8 frames directly into an unlinked `0600`
 /// `ShmRegion` via zero-copy [`ShmRegion::write_slot_vectored`].
 #[derive(Debug)]
-pub struct ShmDisplayFrameSink {
+pub(crate) struct ShmDisplayFrameSink {
     region: ShmRegion,
 }
 
 impl ShmDisplayFrameSink {
-    /// Wraps an already-mapped writable [`ShmRegion`] after checking payload capacity.
-    pub fn from_region(region: ShmRegion) -> Result<Self, HwError> {
+    /// Maps an `SCM_RIGHTS`-received `Shm` descriptor read-write after `fstat(2)` and capacity checks.
+    pub(crate) fn from_fd(fd: &OwnedFd) -> Result<Self, HwError> {
+        let region = ShmRegion::map_from_fd(fd, true)?;
         validate_shm_capacity(&region)?;
         Ok(Self { region })
-    }
-
-    /// Maps an `SCM_RIGHTS`-received `Shm` descriptor read-write after `fstat(2)` and capacity checks.
-    pub fn from_fd(fd: &OwnedFd) -> Result<Self, HwError> {
-        let region = ShmRegion::map_from_fd(fd, true)?;
-        Self::from_region(region)
     }
 }
 
@@ -151,27 +156,22 @@ impl DisplayFrameSink for ShmDisplayFrameSink {
 
 /// Production consumer adapter reading `OWOR` RGBA8 frames from a read-only `ShmRegion` seqlock.
 #[derive(Debug)]
-pub struct ShmDisplayFrameSource {
+pub(crate) struct ShmDisplayFrameSource {
     region: ShmRegion,
     scratch: Vec<u8>,
     last_shm_seq: u64,
 }
 
 impl ShmDisplayFrameSource {
-    /// Wraps an already-mapped [`ShmRegion`] after checking payload capacity.
-    pub fn from_region(region: ShmRegion) -> Result<Self, HwError> {
+    /// Maps an `SCM_RIGHTS`-received `Shm` descriptor read-only after `fstat(2)` and capacity checks.
+    pub(crate) fn from_fd(fd: &OwnedFd) -> Result<Self, HwError> {
+        let region = ShmRegion::map_from_fd(fd, false)?;
         validate_shm_capacity(&region)?;
         Ok(Self {
             region,
             scratch: Vec::with_capacity(DISPLAY_FRAME_PAYLOAD_BYTES),
             last_shm_seq: 0,
         })
-    }
-
-    /// Maps an `SCM_RIGHTS`-received `Shm` descriptor read-only after `fstat(2)` and capacity checks.
-    pub fn from_fd(fd: &OwnedFd) -> Result<Self, HwError> {
-        let region = ShmRegion::map_from_fd(fd, false)?;
-        Self::from_region(region)
     }
 }
 
@@ -181,15 +181,43 @@ impl DisplayFrameSource for ShmDisplayFrameSource {
         if current == 0 || current == self.last_shm_seq {
             return Ok(None);
         }
-        let (seq, flags) = self
-            .region
-            .read_slot(&mut self.scratch, SEQLOCK_READ_RETRIES)?;
-        if seq == 0 || seq == self.last_shm_seq {
-            return Ok(None);
+        let mut last_err = None;
+        for attempt in 0..SEQLOCK_OUTER_ATTEMPTS {
+            // Avoid burning `read_slot` retries while the writer holds the odd seqlock phase.
+            if (self.region.seq() & 1) != 0 {
+                if attempt < SEQLOCK_YIELD_ATTEMPTS {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(SEQLOCK_BACKOFF_SLEEP);
+                }
+                continue;
+            }
+            match self
+                .region
+                .read_slot(&mut self.scratch, SEQLOCK_SPIN_RETRIES)
+            {
+                Ok((seq, flags)) => {
+                    if seq == 0 || seq == self.last_shm_seq {
+                        return Ok(None);
+                    }
+                    let frame = decode_display_owor_frame(&self.scratch, flags)?;
+                    self.last_shm_seq = seq;
+                    return Ok(Some(frame));
+                }
+                Err(CtlError::Timeout(msg)) => {
+                    last_err = Some(CtlError::Timeout(msg));
+                    if attempt < SEQLOCK_YIELD_ATTEMPTS {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(SEQLOCK_BACKOFF_SLEEP);
+                    }
+                }
+                Err(err) => return Err(HwError::Ctl(err)),
+            }
         }
-        let frame = decode_display_owor_frame(&self.scratch, flags)?;
-        self.last_shm_seq = seq;
-        Ok(Some(frame))
+        Err(HwError::Ctl(last_err.unwrap_or_else(|| {
+            CtlError::Timeout("display SHM seqlock read exceeded retry budget".into())
+        })))
     }
 }
 
@@ -230,7 +258,7 @@ impl DisplayFrameSink for InMemoryDisplayFrameSink {
 }
 
 /// Deterministic in-memory `DisplayFrameStream` adapter sharing the exact `OWOR` wire codec and
-/// standby-HUD flag path used by [`ShmDisplayFrameSink`] / [`ShmDisplayFrameSource`].
+/// standby-HUD flag path used by production shared-memory streams.
 #[derive(Debug)]
 pub struct InMemoryDisplayFrameStream {
     slot: Arc<Mutex<InMemoryDisplaySlot>>,
@@ -288,30 +316,31 @@ impl DisplayFrameSource for InMemoryDisplayFrameStream {
 
 /// Bounded fan-out registry of attached [`DisplayFrameSink`] viewers inside [`crate::HwBroker`].
 ///
-/// Tracks `(frame_seq, standby_hud)` to suppress duplicate RGBA conversions and duplicate SHM
-/// writes when the visible display frame has not changed.
+/// Tracks `(frame_seq, standby_hud)` to suppress duplicate RGBA conversions and reuses one
+/// scratch buffer across frames so 60 fps streaming performs zero steady-state heap allocations.
 #[derive(Debug, Default)]
-pub struct DisplayFrameStreamHub {
+pub(crate) struct DisplayFrameStreamHub {
     viewers: BTreeMap<u32, Box<dyn DisplayFrameSink>>,
     last_published: Option<(u64, bool)>,
+    scratch_rgba: Vec<u8>,
 }
 
 impl DisplayFrameStreamHub {
     /// Returns `true` when zero display viewers are currently attached.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.viewers.is_empty()
     }
 
     /// Returns the number of currently attached display viewers.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.viewers.len()
     }
 
     /// Attaches a new viewer under `stream_id` after enforcing the [`MAX_DISPLAY_STREAM_VIEWERS`]
     /// cap and writing the initial frame fail-closed before mutating hub state.
-    pub fn attach(
+    pub(crate) fn attach(
         &mut self,
         stream_id: u32,
         mut sink: Box<dyn DisplayFrameSink>,
@@ -341,7 +370,7 @@ impl DisplayFrameStreamHub {
     }
 
     /// Detaches one viewer by `stream_id`, returning `true` if it was present.
-    pub fn detach(&mut self, stream_id: u32) -> bool {
+    pub(crate) fn detach(&mut self, stream_id: u32) -> bool {
         let removed = self.viewers.remove(&stream_id).is_some();
         if self.viewers.is_empty() {
             self.last_published = None;
@@ -350,30 +379,39 @@ impl DisplayFrameStreamHub {
     }
 
     /// Clears all attached viewers (called on hub disconnect/restart so mappings are reclaimed).
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.viewers.clear();
         self.last_published = None;
     }
 
-    /// Publishes a new RGBA8 frame to all attached viewers strictly when `(frame_seq, standby_hud)`
-    /// changed since the last publish. Returns `true` if at least one viewer received the frame.
-    pub fn publish_if_changed<F: FnOnce() -> Vec<u8>>(
+    /// Publishes `rgba` to all attached viewers strictly when `(frame_seq, standby_hud)` changed.
+    /// `fill_rgba` populates the hub's reusable scratch buffer (or returns a pre-cached slice).
+    pub(crate) fn publish_if_changed<F>(
         &mut self,
         frame_seq: u64,
         standby_hud: bool,
-        build_rgba: F,
-    ) -> bool {
+        static_rgba: Option<&[u8]>,
+        fill_rgba: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut Vec<u8>),
+    {
         if self.viewers.is_empty() {
             return false;
         }
         if self.last_published == Some((frame_seq, standby_hud)) {
             return false;
         }
-        let rgba = build_rgba();
+        let rgba: &[u8] = if let Some(cached) = static_rgba {
+            cached
+        } else {
+            fill_rgba(&mut self.scratch_rgba);
+            self.scratch_rgba.as_slice()
+        };
         let mut failed_ids = Vec::new();
         let mut delivered = 0usize;
         for (&stream_id, sink) in &mut self.viewers {
-            if sink.write_frame(frame_seq, &rgba, standby_hud).is_ok() {
+            if sink.write_frame(frame_seq, rgba, standby_hud).is_ok() {
                 delivered += 1;
             } else {
                 failed_ids.push(stream_id);
@@ -401,7 +439,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     static SHM_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -448,8 +486,7 @@ mod tests {
             .ok_or_else(|| HwError::InvalidParams("expected frame".into()))?;
         assert_eq!(frame.frame_seq, 7);
         assert!(!frame.standby_hud);
-        assert_eq!(frame.width, DISPLAY_WIDTH);
-        assert_eq!(frame.height, DISPLAY_HEIGHT);
+        assert_eq!(frame.rgba.len(), DISPLAY_FRAME_RGBA_BYTES);
         assert_eq!(&frame.rgba[0..4], &[45, 212, 191, 255]);
 
         // Unchanged slot returns Ok(None) without redundant decode.
@@ -481,9 +518,9 @@ mod tests {
         let dir = TempShmDir::new("shm-rt")?;
 
         // Undersized SHM fails closed on both sink and source construction.
-        let (small_region, small_fd) = ShmRegion::create_unlinked(&dir.0, 256)?;
+        let (_small_region, small_fd) = ShmRegion::create_unlinked(&dir.0, 256)?;
         assert!(matches!(
-            ShmDisplayFrameSink::from_region(small_region),
+            ShmDisplayFrameSink::from_fd(&small_fd),
             Err(HwError::InvalidParams(_))
         ));
         assert!(matches!(
@@ -516,6 +553,58 @@ mod tests {
         assert_eq!(hud_frame.frame_seq, 43);
         assert!(hud_frame.standby_hud);
         assert_eq!(&hud_frame.rgba[0..4], &[18, 22, 32, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn shm_display_stream_concurrent_full_size_writes_never_timeout_or_tear()
+    -> Result<(), HwError> {
+        let dir = TempShmDir::new("shm-conc")?;
+        let (_writer_region, fd) =
+            ShmRegion::create_unlinked(&dir.0, DISPLAY_FRAME_PAYLOAD_BYTES)?;
+        let mut sink = ShmDisplayFrameSink::from_fd(&fd)?;
+        let mut source = ShmDisplayFrameSource::from_fd(&fd)?;
+
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer_done_bg = Arc::clone(&writer_done);
+        let writer = thread::spawn(move || -> Result<(), HwError> {
+            let mut buf = vec![0u8; DISPLAY_FRAME_RGBA_BYTES];
+            // 60 fps hardware cadence (16 ms between frames) with the reader polling concurrently
+            // across full 1.08 MB writes.
+            for seq in 1u64..=10 {
+                let v = (seq as u8).wrapping_mul(17).max(1);
+                buf.fill(v);
+                sink.write_frame(seq, &buf, false)?;
+                thread::sleep(Duration::from_millis(16));
+            }
+            writer_done_bg.store(true, Ordering::Release);
+            Ok(())
+        });
+
+        let mut frames_read = 0usize;
+        let mut last_seq = 0u64;
+        while !writer_done.load(Ordering::Acquire) {
+            if let Some(frame) = source.read_latest()? {
+                let first = frame.rgba[0];
+                let last = frame.rgba[frame.rgba.len() - 1];
+                assert_eq!(first, last, "concurrent 1.08 MB SHM read must never tear");
+                assert!(frame.frame_seq > last_seq);
+                last_seq = frame.frame_seq;
+                frames_read += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        writer
+            .join()
+            .map_err(|_| HwError::InvalidParams("writer thread panicked".into()))??;
+        if let Some(frame) = source.read_latest()? {
+            assert_eq!(frame.rgba[0], frame.rgba[frame.rgba.len() - 1]);
+            last_seq = frame.frame_seq;
+            frames_read += 1;
+        }
+        assert_eq!(last_seq, 10);
+        assert!(frames_read >= 1);
         Ok(())
     }
 
@@ -559,17 +648,17 @@ mod tests {
 
         // Duplicate (frame_seq, standby_hud) skips RGBA builder and emits 0 wakeups.
         let mut builder_calls = 0usize;
-        assert!(!hub.publish_if_changed(0, true, || {
+        assert!(!hub.publish_if_changed(0, true, None, |buf| {
             builder_calls += 1;
-            solid_rgba(1, 2, 3)
+            *buf = solid_rgba(1, 2, 3);
         }));
         assert_eq!(builder_calls, 0);
         assert_eq!(streams[0].wakeups(), 1);
 
         // Active frame publish fans out once to every attached viewer.
-        assert!(hub.publish_if_changed(1, false, || {
+        assert!(hub.publish_if_changed(1, false, None, |buf| {
             builder_calls += 1;
-            solid_rgba(99, 88, 77)
+            *buf = solid_rgba(99, 88, 77);
         }));
         assert_eq!(builder_calls, 1);
         for s in &mut streams {
@@ -588,9 +677,9 @@ mod tests {
         assert_eq!(hub.len(), MAX_DISPLAY_STREAM_VIEWERS - 1);
         hub.clear();
         assert!(hub.is_empty());
-        assert!(!hub.publish_if_changed(2, false, || {
+        assert!(!hub.publish_if_changed(2, false, None, |buf| {
             builder_calls += 1;
-            solid_rgba(0, 0, 0)
+            *buf = solid_rgba(0, 0, 0);
         }));
         assert_eq!(builder_calls, 1);
         Ok(())

@@ -11,8 +11,8 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use owo_ctl::{DrawCmd, FdPollerWaker, LayoutRect};
 use serde::{Deserialize, Serialize};
@@ -175,10 +175,20 @@ pub fn map_sim_key_char(chars: &str) -> Option<PadKey> {
     }
 }
 
+/// Cached static `600x450` RGBA8 standby/boot HUD buffer (computed once per process).
+pub(crate) fn standby_hud_rgba() -> Arc<[u8]> {
+    static STANDBY_HUD: OnceLock<Arc<[u8]>> = OnceLock::new();
+    Arc::clone(STANDBY_HUD.get_or_init(|| Arc::from(build_standby_hud_rgba())))
+}
+
 /// Renders a crisp dark standby/boot HUD onto a `600x450` RGBA8 buffer so the simulator bezel
 /// is never a dead black rectangle before a Tier 0..3 surface lease draws.
 #[must_use]
 pub fn render_standby_hud_rgba() -> Vec<u8> {
+    standby_hud_rgba().to_vec()
+}
+
+fn build_standby_hud_rgba() -> Vec<u8> {
     let mut fb = Rgb565Framebuffer::default();
     let mut empty_assets = PsramAssetCache::new(0);
 
@@ -338,7 +348,7 @@ pub struct SimKeyAction {
 #[derive(Debug)]
 struct FrameState {
     seq: u64,
-    rgba: Vec<u8>,
+    rgba: Arc<[u8]>,
 }
 
 type UiWaker = Arc<dyn Fn() + Send + Sync>;
@@ -381,7 +391,7 @@ impl SimWindowBridge {
             frame_seq: AtomicU64::new(1),
             frame_state: Mutex::new(FrameState {
                 seq: 1,
-                rgba: render_standby_hud_rgba(),
+                rgba: standby_hud_rgba(),
             }),
             pending_keys: Mutex::new(VecDeque::new()),
             pressed_mask: AtomicU8::new(0),
@@ -424,6 +434,11 @@ impl SimWindowBridge {
 
     /// Publishes a newly rasterized `600x450` RGBA8 frame for the simulator window to present.
     pub fn publish_rgba_frame(&self, rgba: Vec<u8>) {
+        self.publish_rgba_arc(Arc::from(rgba));
+    }
+
+    /// Zero-copy shared-buffer frame publication used by the SHM consumer hot path.
+    pub(crate) fn publish_rgba_arc(&self, rgba: Arc<[u8]>) {
         let expected = (DISPLAY_WIDTH as usize) * (DISPLAY_HEIGHT as usize) * 4;
         if rgba.len() != expected {
             return;
@@ -442,17 +457,24 @@ impl SimWindowBridge {
         self.frame_seq.load(Ordering::Acquire)
     }
 
-    /// Atomically clones the latest `(frame_seq, rgba8)` snapshot for AppKit presentation so
-    /// startup and reactive refreshes never drop an interleaved frame.
+    /// Atomically clones the latest `(frame_seq, Arc<[u8]>)` handle without copying `1.08 MB`
+    /// under `frame_state`.
     #[must_use]
-    pub fn snapshot_with_seq(&self) -> Option<(u64, Vec<u8>)> {
+    pub(crate) fn snapshot_arc_with_seq(&self) -> Option<(u64, Arc<[u8]>)> {
         self.frame_state
             .lock()
             .ok()
-            .map(|g| (g.seq, g.rgba.clone()))
+            .map(|g| (g.seq, Arc::clone(&g.rgba)))
     }
 
-    /// Clones the latest `600x450` RGBA8 framebuffer snapshot for AppKit presentation.
+    /// Atomically clones the latest `(frame_seq, rgba8)` snapshot for callers needing owned bytes.
+    #[must_use]
+    pub fn snapshot_with_seq(&self) -> Option<(u64, Vec<u8>)> {
+        self.snapshot_arc_with_seq()
+            .map(|(seq, rgba)| (seq, rgba.to_vec()))
+    }
+
+    /// Clones the latest `600x450` RGBA8 framebuffer snapshot.
     #[must_use]
     pub fn snapshot_rgba(&self) -> Option<Vec<u8>> {
         self.snapshot_with_seq().map(|(_, rgba)| rgba)
@@ -550,7 +572,7 @@ impl SimWindowBridge {
 
     /// Installs or clears the reactive UI wakeup callback triggered strictly when frame,
     /// availability, keycap, or shutdown state changes.
-    pub fn set_ui_waker(&self, waker: Option<UiWaker>) {
+    pub(crate) fn set_ui_waker(&self, waker: Option<UiWaker>) {
         if let Ok(mut slot) = self.ui_waker.lock() {
             *slot = waker;
         }
@@ -564,6 +586,9 @@ impl SimWindowBridge {
     }
 
     fn wake_ui(&self) {
+        // Pair with `UI_WAKE_PENDING.store(false, Ordering::SeqCst)` in `on_refresh_ui` so
+        // Apple Silicon Store-Load reordering cannot hide a newly published frame/state flip.
+        fence(Ordering::SeqCst);
         let waker = self.ui_waker.lock().ok().and_then(|g| g.clone());
         if let Some(w) = waker {
             w();
@@ -999,7 +1024,7 @@ mod macos_appkit {
         let Some(slot) = ACTIVE_UI.get() else {
             return;
         };
-        let visual_update = {
+        let pending = {
             let Ok(mut guard) = slot.lock() else {
                 return;
             };
@@ -1016,17 +1041,21 @@ mod macos_appkit {
             ui.keyboard_mask &= held;
             update(ui);
             let combined = ui.mouse_mask | ui.keyboard_mask;
-            for key in [PadKey::K1, PadKey::K2, PadKey::K3] {
-                let want_pressed = (combined & key.bit()) != 0;
-                let _ = ui.bridge.push_key_event(key, want_pressed);
-            }
-            if combined != ui.rendered_pressed_mask {
+            let visual_update = if combined != ui.rendered_pressed_mask {
                 ui.rendered_pressed_mask = combined;
                 Some((ui.content_view_ptr, ui.keycaps, combined))
             } else {
                 None
-            }
+            };
+            (Arc::clone(&ui.bridge), combined, visual_update)
         };
+        // Always invoke `SimWindowBridge` mutators AFTER dropping `ACTIVE_UI` so `wake_ui()`
+        // -> `schedule_main_thread_refresh()` never re-enters `ACTIVE_UI` on the main thread.
+        let (bridge, combined, visual_update) = pending;
+        for key in [PadKey::K1, PadKey::K2, PadKey::K3] {
+            let want_pressed = (combined & key.bit()) != 0;
+            let _ = bridge.push_key_event(key, want_pressed);
+        }
         if let Some((cv_ptr, keycaps, mask)) = visual_update {
             apply_keycap_visuals(cv_ptr, keycaps, mask);
         }
@@ -1081,19 +1110,15 @@ mod macos_appkit {
         size: usize,
     ) {
         if !data.is_null() && size > 0 {
-            // SAFETY: `data` was allocated via `Vec::into_boxed_slice` + `Box::into_raw` with exact `size`.
-            let slice_ptr = std::ptr::slice_from_raw_parts_mut(data.cast_mut().cast::<u8>(), size);
-            let _ = unsafe { Box::from_raw(slice_ptr) };
+            // SAFETY: `data` and `size` came from `Arc::into_raw` on an `Arc<[u8]>` slice.
+            let slice_ptr = std::ptr::slice_from_raw_parts(data.cast::<u8>(), size);
+            let _ = unsafe { Arc::from_raw(slice_ptr) };
         }
     }
 
-    fn update_image_view(image_view: NonNull<c_void>, rgba: Vec<u8>) {
+    fn update_image_view(image_view: NonNull<c_void>, rgba: Arc<[u8]>) {
         let len = rgba.len();
-        let boxed: Box<[u8]> = rgba.into_boxed_slice();
-        let raw_ptr = Box::into_raw(boxed)
-            .cast::<u8>()
-            .cast_const()
-            .cast::<c_void>();
+        let raw_ptr = Arc::into_raw(rgba).cast::<u8>().cast::<c_void>();
 
         // SAFETY: `release_rgba_buffer` reclaims the boxed slice when CoreGraphics releases the provider.
         let Some(provider) =
@@ -1313,34 +1338,36 @@ mod macos_appkit {
     /// Coalesced main-runloop wakeup invoked strictly when [`SimWindowBridge`] publishes a new
     /// frame, flips availability, updates keycap state, or requests shutdown (`0 Hz` idle).
     fn schedule_main_thread_refresh() {
-        if UI_WAKE_PENDING.swap(true, Ordering::AcqRel) {
+        if UI_WAKE_PENDING.swap(true, Ordering::SeqCst) {
             return;
         }
         let _pool = AutoreleasePool::push();
         let Some(slot) = ACTIVE_UI.get() else {
-            UI_WAKE_PENDING.store(false, Ordering::Release);
+            UI_WAKE_PENDING.store(false, Ordering::SeqCst);
             return;
         };
         let Ok(guard) = slot.lock() else {
-            UI_WAKE_PENDING.store(false, Ordering::Release);
+            UI_WAKE_PENDING.store(false, Ordering::SeqCst);
             return;
         };
         let Some(ref ui) = *guard else {
-            UI_WAKE_PENDING.store(false, Ordering::Release);
+            UI_WAKE_PENDING.store(false, Ordering::SeqCst);
             return;
         };
         let Some(target) = NonNull::new(ui.target_ptr as *mut c_void) else {
-            UI_WAKE_PENDING.store(false, Ordering::Release);
+            UI_WAKE_PENDING.store(false, Ordering::SeqCst);
             return;
         };
         let Ok(sel_refresh) = get_sel(c"onRefreshUI:") else {
-            UI_WAKE_PENDING.store(false, Ordering::Release);
+            UI_WAKE_PENDING.store(false, Ordering::SeqCst);
             return;
         };
 
         // Call `performSelectorOnMainThread:` while holding `ACTIVE_UI` so Objective-C retains
         // `target` before `run_live_window` teardown can release it (`waitUntilDone: NO` never
         // re-enters `onRefreshUI:` synchronously).
+        // SAFETY: `NSRunLoopCommonModes` is a constant Foundation `NSString*`; `NSArray` creates
+        // an autoreleased single-element array inside `_pool`.
         let modes = unsafe {
             NSRunLoopCommonModes.and_then(|common_mode| {
                 let arr_cls = get_class(c"NSArray").ok()?;
@@ -1381,7 +1408,7 @@ mod macos_appkit {
                 );
             }
         } else {
-            UI_WAKE_PENDING.store(false, Ordering::Release);
+            UI_WAKE_PENDING.store(false, Ordering::SeqCst);
         }
     }
 
@@ -1391,8 +1418,9 @@ mod macos_appkit {
         _sender: Option<NonNull<c_void>>,
     ) {
         let _pool = AutoreleasePool::push();
-        // Clear pending flag BEFORE inspecting bridge state so concurrent updates never lose a wake.
-        UI_WAKE_PENDING.store(false, Ordering::Release);
+        // Clear pending flag with `SeqCst` BEFORE inspecting bridge state so concurrent ARM64
+        // updates never lose a wakeup.
+        UI_WAKE_PENDING.store(false, Ordering::SeqCst);
         let Some(slot) = ACTIVE_UI.get() else {
             return;
         };
@@ -1415,7 +1443,7 @@ mod macos_appkit {
                     title_update = Some((ui.window_ptr, available));
                 }
                 let frame_update = if ui.bridge.frame_seq() != ui.last_seq.load(Ordering::Acquire) {
-                    ui.bridge.snapshot_with_seq().and_then(|(seq, rgba)| {
+                    ui.bridge.snapshot_arc_with_seq().and_then(|(seq, rgba)| {
                         ui.last_seq.store(seq, Ordering::Release);
                         NonNull::new(ui.image_view_ptr as *mut c_void).map(|iv| (iv, rgba))
                     })
@@ -1472,14 +1500,17 @@ mod macos_appkit {
     ) {
         let _pool = AutoreleasePool::push();
         release_all_held_keys();
-        let stop_app = ACTIVE_UI.get().and_then(|slot| {
+        let close_info = ACTIVE_UI.get().and_then(|slot| {
             let guard = slot.lock().ok()?;
             let ui = guard.as_ref()?;
-            ui.bridge.request_shutdown();
-            NonNull::new(ui.app_ptr as *mut c_void)
+            Some((Arc::clone(&ui.bridge), NonNull::new(ui.app_ptr as *mut c_void)))
         });
-        if let Some(app) = stop_app {
-            stop_app_runloop(app);
+        // Drop `ACTIVE_UI` before `bridge.request_shutdown()` so `wake_ui()` never self-deadlocks.
+        if let Some((bridge, maybe_app)) = close_info {
+            bridge.request_shutdown();
+            if let Some(app) = maybe_app {
+                stop_app_runloop(app);
+            }
         }
     }
 
@@ -1939,15 +1970,15 @@ mod macos_appkit {
             owned_keycaps.push(cap);
         }
 
-        // Snapshot `(seq, rgba)` atomically before initializing `last_seq` so no boot frame drops.
-        let initial_seq = if let Some((seq, initial_rgba)) = bridge.snapshot_with_seq() {
+        // Snapshot `(seq, Arc<[u8]>)` atomically before initializing `last_seq` so no boot frame drops.
+        let initial_seq = if let Some((seq, initial_rgba)) = bridge.snapshot_arc_with_seq() {
             update_image_view(image_view.as_non_null(), initial_rgba);
             seq
         } else {
             bridge.frame_seq()
         };
 
-        UI_WAKE_PENDING.store(false, Ordering::Release);
+        UI_WAKE_PENDING.store(false, Ordering::SeqCst);
         let ui_slot = ACTIVE_UI.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = ui_slot.lock() {
             *guard = Some(ActiveSimUi {
@@ -1996,7 +2027,7 @@ mod macos_appkit {
         if let Ok(mut guard) = ui_slot.lock() {
             *guard = None;
         }
-        UI_WAKE_PENDING.store(false, Ordering::Release);
+        UI_WAKE_PENDING.store(false, Ordering::SeqCst);
         drop(owned_keycaps);
         bridge.request_shutdown();
         Ok(())
@@ -2071,6 +2102,46 @@ mod tests {
         let n_shut = reactor.wait(&mut events, Some(Duration::from_millis(50)))?;
         assert!(n_shut >= 1);
         assert!(events.iter().any(|ev| ev.wake));
+        Ok(())
+    }
+
+    #[test]
+    fn ui_waker_locking_ui_mutex_never_deadlocks_on_key_or_shutdown_transitions()
+    -> Result<(), HwError> {
+        // Ratchet for the ACTIVE_UI re-entrancy rule: bridge mutations must run AFTER dropping
+        // the UI mutex so a `ui_waker` acquiring that same non-reentrant mutex never deadlocks.
+        let ui_mutex = Arc::new(Mutex::new(0u64));
+        let bridge = Arc::new(SimWindowBridge::new());
+        let waker_mutex = Arc::clone(&ui_mutex);
+        bridge.set_ui_waker(Some(Arc::new(move || {
+            if let Ok(mut count) = waker_mutex.lock() {
+                *count += 1;
+            }
+        })));
+
+        // Mirror `sync_input_masks_and_redraw`: compute under mutex, drop guard, then push keys.
+        let cloned_bridge = {
+            let _guard = ui_mutex
+                .lock()
+                .map_err(|_| HwError::SimWindow("lock poisoned".into()))?;
+            Arc::clone(&bridge)
+        };
+        assert!(cloned_bridge.push_key_event(PadKey::K1, true));
+        assert!(cloned_bridge.push_key_event(PadKey::K1, false));
+
+        // Mirror `on_window_will_close`: clone bridge under mutex, drop guard, then shutdown.
+        let close_bridge = {
+            let _guard = ui_mutex
+                .lock()
+                .map_err(|_| HwError::SimWindow("lock poisoned".into()))?;
+            Arc::clone(&bridge)
+        };
+        close_bridge.request_shutdown();
+
+        let wakes = *ui_mutex
+            .lock()
+            .map_err(|_| HwError::SimWindow("lock poisoned".into()))?;
+        assert_eq!(wakes, 3);
         Ok(())
     }
 }

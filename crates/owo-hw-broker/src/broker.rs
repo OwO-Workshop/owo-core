@@ -14,16 +14,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    drain_wake_fd, recv_stream_fd, write_frame, AbilityManifest, BackoffConfig, CaptureRequest,
-    CaptureResult, ClientIdentity, Clock, CommandSpec, CtlError, DaemonHost, DrawCmd, Envelope,
-    ErrorCode, EventEmitParams, EventReactor, EventSpec, EventSubscribeParams, FdPollerWaker,
-    HelloParams, HostEvent, InjectBatchParams, InjectEvent, PeerAuthPolicy, PeerRole,
-    PendingStreamOpen, PollEvent, ProductDaemonRunner, RegisterParams, RiskTier, RunnerExit,
-    ServiceCallParams, SessionExit, StatePublishParams, StateWatchParams, StreamCloseParams,
-    StreamFdKind, StreamOpenNotify, StreamOpenParams, StreamOpenResult, StreamTransport,
-    SummaryState, SurfaceSpec, SyncCursor, UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
-    MAX_FRAME_BYTES, METHOD_STREAM_CLOSE, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR,
+    drain_stream_fd, drain_wake_fd, recv_stream_fd, write_frame, AbilityManifest, BackoffConfig,
+    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlError, DaemonHost,
+    DrawCmd, Envelope, ErrorCode, EventEmitParams, EventReactor, EventSpec, EventSubscribeParams,
+    FdPollerWaker, HelloParams, HostEvent, HostStep, InjectBatchParams, InjectEvent,
+    PeerAuthPolicy, PeerRole, PendingStreamOpen, PollEvent, ProductDaemonRunner, RegisterParams,
+    RiskTier, RunnerExit, ServiceCallParams, SessionExit, StatePublishParams, StateWatchParams,
+    StepAction, StreamCloseParams, StreamFdKind, StreamOpenNotify, StreamOpenParams,
+    StreamOpenResult, StreamTransport, SummaryState, SurfaceSpec, SyncCursor, UptimeClock,
+    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -44,7 +44,7 @@ use crate::lease::{
     DisplayActiveState, LeaseAcquireParams, LeaseOwnerIdentity, LeaseTransition, SurfaceLease,
     SurfaceLeaseStack,
 };
-use crate::sim_window::{render_standby_hud_rgba, SimWindowBridge, SimWindowLayout};
+use crate::sim_window::{standby_hud_rgba, SimWindowBridge, SimWindowLayout};
 use crate::usb::{
     AlwaysGrantedPermissionBackend, HidOpenError, LedCommand, LedMode, LedSlotState, PadActor,
     PadKey, PadKeyEvent, PadTransport, PermissionBackend, PermissionStatus, RealUsbPadTransport,
@@ -792,9 +792,15 @@ impl HwBroker {
         sink: Box<dyn DisplayFrameSink>,
     ) -> Result<(), HwError> {
         let (frame_seq, standby_hud) = self.current_display_frame_meta();
-        let initial_rgba = self.render_current_display_rgba(standby_hud);
-        self.display_streams
-            .attach(stream_id, sink, frame_seq, &initial_rgba, standby_hud)?;
+        if standby_hud {
+            let hud = standby_hud_rgba();
+            self.display_streams
+                .attach(stream_id, sink, frame_seq, &hud, true)?;
+        } else {
+            let live = self.leases.live_framebuffer().to_rgba8();
+            self.display_streams
+                .attach(stream_id, sink, frame_seq, &live, false)?;
+        }
         self.pending_frame_doorbell = Some((frame_seq, standby_hud));
         Ok(())
     }
@@ -805,7 +811,7 @@ impl HwBroker {
     }
 
     /// Clears all attached `DisplayFrameStream` viewers (called when the hub session closes).
-    pub fn clear_display_streams(&mut self) {
+    pub(crate) fn clear_display_streams(&mut self) {
         self.display_streams.clear();
         self.pending_frame_doorbell = None;
     }
@@ -1262,7 +1268,6 @@ impl HwBroker {
         let _ = self.sweep_expired_and_apply(now)?;
         let (lease, tr) = self.leases.acquire(params, now)?;
         let _ = self.apply_lease_transition(&tr, now)?;
-        self.sync_display_streams();
         Ok((lease, tr))
     }
 
@@ -1460,8 +1465,8 @@ impl HwBroker {
         self.last_draw_mono_ms = now;
 
         let terminal_outcome = if visible {
-            let outcome = self.terminal.submit_encoded_packets(encoded_packets, now)?;
             self.sync_display_streams();
+            let outcome = self.terminal.submit_encoded_packets(encoded_packets, now)?;
             Some(outcome)
         } else {
             None
@@ -1823,6 +1828,7 @@ impl HwBroker {
             self.sync_audio_mute_wire(now_mono_ms)?;
             return Ok(false);
         }
+        self.sync_display_streams();
         if !tr.resume_cmds.is_empty() {
             self.sync_terminal_assets(now_mono_ms)?;
             for cmd in &tr.resume_cmds {
@@ -1835,7 +1841,6 @@ impl HwBroker {
                 .submit_draw_cmds(&tr.resume_cmds, now_mono_ms)?;
         }
         self.sync_audio_mute_wire(now_mono_ms)?;
-        self.sync_display_streams();
         Ok(true)
     }
 
@@ -1963,29 +1968,19 @@ impl HwBroker {
         (self.leases.frame_seq(), self.leases.active_tier().is_none())
     }
 
-    fn render_current_display_rgba(&self, standby_hud: bool) -> Vec<u8> {
-        if standby_hud {
-            render_standby_hud_rgba()
-        } else {
-            self.leases.live_framebuffer().to_rgba8()
-        }
-    }
-
     fn sync_display_streams(&mut self) {
         if self.display_streams.is_empty() {
             return;
         }
         let (frame_seq, standby_hud) = self.current_display_frame_meta();
+        let hud = standby_hud.then(standby_hud_rgba);
         let leases = &self.leases;
         let published = self.display_streams.publish_if_changed(
             frame_seq,
             standby_hud,
-            || {
-                if standby_hud {
-                    render_standby_hud_rgba()
-                } else {
-                    leases.live_framebuffer().to_rgba8()
-                }
+            hud.as_deref(),
+            |buf| {
+                leases.live_framebuffer().write_rgba8_into(buf);
             },
         );
         if published {
@@ -2423,15 +2418,13 @@ fn serve_hw_session(
         };
 
         let max_frame_bytes = host.max_frame_bytes();
-        published.publish_if_changed(
-            host.stream_mut(),
+        flush_hw_state_and_doorbell(
+            host,
+            published,
             &current_display,
             &current_perms,
-            max_frame_bytes,
+            frame_doorbell,
         )?;
-        if let Some((frame_seq, standby_hud)) = frame_doorbell {
-            emit_display_frame_notify(host.stream_mut(), frame_seq, standby_hud, max_frame_bytes)?;
-        }
         for ev in pad_events {
             emit_pad_key_notify(host.stream_mut(), &ev, max_frame_bytes)?;
         }
@@ -2568,20 +2561,13 @@ fn serve_hw_session(
                     };
 
                     // Always publish state deltas — even if an action errored after sweeping an expired lease!
-                    published.publish_if_changed(
-                        host.stream_mut(),
+                    flush_hw_state_and_doorbell(
+                        host,
+                        published,
                         &post_display,
                         &post_perms,
-                        max_frame_bytes,
+                        frame_doorbell,
                     )?;
-                    if let Some((frame_seq, standby_hud)) = frame_doorbell {
-                        emit_display_frame_notify(
-                            host.stream_mut(),
-                            frame_seq,
-                            standby_hud,
-                            max_frame_bytes,
-                        )?;
-                    }
 
                     match dispatch_res {
                         Ok(outcome) => {
@@ -2608,6 +2594,21 @@ fn serve_hw_session(
     }
 }
 
+fn flush_hw_state_and_doorbell(
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
+    published: &mut PublishedHwState,
+    display: &DisplayActiveState,
+    permissions: &PermissionsState,
+    frame_doorbell: Option<(u64, bool)>,
+) -> Result<(), HwError> {
+    let max_frame_bytes = host.max_frame_bytes();
+    published.publish_if_changed(host.stream_mut(), display, permissions, max_frame_bytes)?;
+    if let Some((frame_seq, standby_hud)) = frame_doorbell {
+        emit_display_frame_notify(host, frame_seq, standby_hud)?;
+    }
+    Ok(())
+}
+
 fn attach_received_display_stream(
     host: &mut DaemonHost<std::os::unix::net::UnixStream>,
     published: &mut PublishedHwState,
@@ -2615,19 +2616,18 @@ fn attach_received_display_stream(
     notify: &StreamOpenNotify,
     fd: OwnedFd,
 ) -> Result<(), HwError> {
-    let max_frame_bytes = host.max_frame_bytes();
-    let kind_ok = notify.fd_kind == Some(StreamFdKind::Shm)
-        && notify
-            .transport
-            .as_ref()
-            .is_none_or(|t| matches!(t, StreamTransport::Shm | StreamTransport::Fd));
-    if !kind_ok || notify.purpose != DISPLAY_STREAM_PURPOSE {
+    let is_shm_kind = notify.fd_kind == Some(StreamFdKind::Shm)
+        || (notify.fd_kind.is_none() && notify.transport == Some(StreamTransport::Shm));
+    let transport_ok = notify
+        .transport
+        .as_ref()
+        .is_none_or(|t| matches!(t, StreamTransport::Shm | StreamTransport::Fd));
+    if !is_shm_kind || !transport_ok || notify.purpose != DISPLAY_STREAM_PURPOSE {
         drop(fd);
         send_stream_close(
-            host.stream_mut(),
+            host,
             notify.stream_id,
             "unsupported display stream kind or purpose",
-            max_frame_bytes,
         )?;
         return Ok(());
     }
@@ -2635,12 +2635,7 @@ fn attach_received_display_stream(
         Ok(s) => s,
         Err(_) => {
             drop(fd);
-            send_stream_close(
-                host.stream_mut(),
-                notify.stream_id,
-                "invalid or undersized display shm",
-                max_frame_bytes,
-            )?;
+            send_stream_close(host, notify.stream_id, "invalid or undersized display shm")?;
             return Ok(());
         }
     };
@@ -2651,32 +2646,27 @@ fn attach_received_display_stream(
             .lock()
             .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
         let res = guard.attach_display_stream(notify.stream_id, Box::new(sink));
+        let doorbell = if res.is_ok() {
+            guard.take_frame_doorbell()
+        } else {
+            None
+        };
         (
             res,
-            guard.take_frame_doorbell(),
+            doorbell,
             guard.display_active_state(),
             guard.permissions_state(),
         )
     };
-    if attach_res.is_err() {
-        send_stream_close(
-            host.stream_mut(),
-            notify.stream_id,
-            "display viewer limit reached",
-            max_frame_bytes,
-        )?;
+    if let Err(err) = attach_res {
+        let reason = match err {
+            HwError::Conflict(_) => "display viewer limit or stream_id conflict",
+            _ => "display stream attach rejected",
+        };
+        send_stream_close(host, notify.stream_id, reason)?;
         return Ok(());
     }
-    published.publish_if_changed(
-        host.stream_mut(),
-        &post_display,
-        &post_perms,
-        max_frame_bytes,
-    )?;
-    if let Some((frame_seq, standby_hud)) = frame_doorbell {
-        emit_display_frame_notify(host.stream_mut(), frame_seq, standby_hud, max_frame_bytes)?;
-    }
-    Ok(())
+    flush_hw_state_and_doorbell(host, published, &post_display, &post_perms, frame_doorbell)
 }
 
 fn handle_incoming_stream_open(
@@ -2685,7 +2675,6 @@ fn handle_incoming_stream_open(
     params: &Map<String, Value>,
     broker: &Arc<Mutex<HwBroker>>,
 ) -> Result<(), HwError> {
-    let max_frame_bytes = host.max_frame_bytes();
     let raw_stream_id = params
         .get("stream_id")
         .and_then(Value::as_u64)
@@ -2696,12 +2685,7 @@ fn handle_incoming_stream_open(
 
     if transport_str == Some("inband") && fd_kind_str.is_none() {
         if raw_stream_id >= 1 {
-            send_stream_close(
-                host.stream_mut(),
-                raw_stream_id,
-                "inband display stream not supported",
-                max_frame_bytes,
-            )?;
+            send_stream_close(host, raw_stream_id, "inband display stream not supported")?;
         }
         return Ok(());
     }
@@ -2714,62 +2698,74 @@ fn handle_incoming_stream_open(
         None if transport_str == Some("fd") => StreamFdKind::Socket,
         _ => {
             if raw_stream_id >= 1 {
-                send_stream_close(
-                    host.stream_mut(),
-                    raw_stream_id,
-                    "malformed stream.open notify",
-                    max_frame_bytes,
-                )?;
+                send_stream_close(host, raw_stream_id, "malformed stream.open notify")?;
             }
             return Ok(());
         }
     };
 
-    // Always drain the 4-byte stream_id tag + 1 SCM_RIGHTS FD BEFORE rejecting purpose,
-    // kind, size, or viewer cap so subsequent `read_frame()` boundaries never desync.
     let stream_fd = host.stream().as_raw_fd();
+    // Non-SHM handoffs (`socket` / `blob`): drain via `owo_ctl::drain_stream_fd` so any framing
+    // desync (`InvalidFrame` / short tag / bad FD kind) fails closed and triggers reconnect.
+    if expected_kind != StreamFdKind::Shm {
+        let drained_sid = drain_stream_fd(stream_fd, expected_kind)?;
+        if raw_stream_id >= 1 && drained_sid != raw_stream_id {
+            let _ = send_stream_close(host, raw_stream_id, "stream.open tag mismatch");
+            return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+                "non-shm stream.open tag {drained_sid} does not match stream_id {raw_stream_id}"
+            ))));
+        }
+        if drained_sid >= 1 {
+            send_stream_close(host, drained_sid, "unsupported display stream kind")?;
+        }
+        return Ok(());
+    }
+
+    // Drain the 4-byte stream_id tag + 1 SCM_RIGHTS FD fail-closed before inspecting params.
     let mut tag = [0u8; 4];
-    let (n, fd) = match recv_stream_fd(stream_fd, &mut tag, expected_kind) {
+    let (n, fd) = match recv_stream_fd(stream_fd, &mut tag, StreamFdKind::Shm) {
         Ok(pair) => pair,
-        Err(err) if err.is_peer_closed() => return Err(HwError::Ctl(err)),
-        Err(_) => {
-            if raw_stream_id >= 1 {
-                send_stream_close(
-                    host.stream_mut(),
-                    raw_stream_id,
-                    "invalid scm_rights handoff",
-                    max_frame_bytes,
-                )?;
+        Err(err) => {
+            if !err.is_peer_closed() && raw_stream_id >= 1 {
+                let _ = send_stream_close(host, raw_stream_id, "invalid scm_rights handoff");
             }
-            return Ok(());
+            return Err(HwError::Ctl(err));
         }
     };
+    if n != 4 {
+        drop(fd);
+        if raw_stream_id >= 1 {
+            let _ = send_stream_close(host, raw_stream_id, "truncated stream.open tag");
+        }
+        return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+            "truncated stream.open SCM_RIGHTS tag ({n} B; expected 4 B)"
+        ))));
+    }
+    let received_tag = u32::from_be_bytes(tag);
 
     let notify: StreamOpenNotify =
         match serde_json::from_value::<StreamOpenNotify>(Value::Object(params.clone())) {
-        Ok(parsed) if parsed.validate().is_ok() => parsed,
-        _ => {
-            drop(fd);
-            if raw_stream_id >= 1 {
-                send_stream_close(
-                    host.stream_mut(),
-                    raw_stream_id,
-                    "invalid stream.open params",
-                    max_frame_bytes,
-                )?;
+            Ok(parsed) if parsed.validate().is_ok() => parsed,
+            _ => {
+                drop(fd);
+                let close_id = if raw_stream_id >= 1 {
+                    raw_stream_id
+                } else {
+                    received_tag
+                };
+                if close_id >= 1 {
+                    send_stream_close(host, close_id, "invalid stream.open params")?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-    };
-    if n != 4 || u32::from_be_bytes(tag) != notify.stream_id {
+        };
+    if received_tag != notify.stream_id {
         drop(fd);
-        send_stream_close(
-            host.stream_mut(),
-            notify.stream_id,
-            "stream.open tag mismatch",
-            max_frame_bytes,
-        )?;
-        return Ok(());
+        let _ = send_stream_close(host, notify.stream_id, "stream.open tag mismatch");
+        return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+            "stream.open SCM_RIGHTS tag {received_tag} does not match stream_id {}",
+            notify.stream_id
+        ))));
     }
 
     attach_received_display_stream(host, published, broker, &notify, fd)
@@ -2777,14 +2773,15 @@ fn handle_incoming_stream_open(
 
 /// Runs a client-attached simulator worker (`--sim-attach`) against an already-running `hw`
 /// service over `owod.sock` using the zero-copy `DisplayFrameStream` (`stream.open` `shm` +
-/// `OWOR`) and reactive `EventReactor` wakeups (`0` `/tmp/*.png` files, `0` `hw.status`/
-/// `hw.capture` polls).
+/// `OWOR`) and reactive `DaemonHost::run_reactor` wakeups (`0` `/tmp/*.png` files, `0`
+/// `hw.status`/`hw.capture` polls).
 pub fn run_sim_attach_client_loop(
     socket_path: &Path,
     bridge: Arc<SimWindowBridge>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), HwError> {
-    run_sim_attach_client_loop_with_wake(socket_path, bridge, &shutdown, None, None)
+    let _ = run_sim_attach_client_loop_with_wake(socket_path, bridge, &shutdown, None, None)?;
+    Ok(())
 }
 
 /// Same as [`run_sim_attach_client_loop`], accepting an optional async-signal-safe [`owo_ctl::WakePipe`]
@@ -2796,10 +2793,7 @@ pub fn run_sim_attach_client_loop_with_wake(
     shutdown: &AtomicBool,
     wake_fd: Option<RawFd>,
     wakeup_counter: Option<&AtomicU64>,
-) -> Result<(), HwError> {
-    const TOK_STREAM: usize = 1;
-    const TOK_WAKE: usize = 2;
-
+) -> Result<SessionExit, HwError> {
     // Drop queued input, clear held keys, and detach worker waker on every exit path.
     struct ConnectionGuard<'a>(&'a SimWindowBridge);
     impl Drop for ConnectionGuard<'_> {
@@ -2845,10 +2839,11 @@ pub fn run_sim_attach_client_loop_with_wake(
         since_seq: None,
         extra: Map::new(),
     };
-    match host.call("events.subscribe", to_json_map(&sub_params)?) {
-        Ok(_) => {}
-        Err(err) if err.is_peer_closed() => return Ok(()),
-        Err(err) => return Err(HwError::Ctl(err)),
+    if let Err(err) = host.call("events.subscribe", to_json_map(&sub_params)?) {
+        if let Some(exit) = session_exit_from_ctl_err(&err, &bridge) {
+            return Ok(exit);
+        }
+        return Err(HwError::Ctl(err));
     }
 
     let watch_params = StateWatchParams {
@@ -2858,27 +2853,13 @@ pub fn run_sim_attach_client_loop_with_wake(
         hub_epoch: None,
         since_seq: None,
     };
-    match host.call("state.watch", to_json_map(&watch_params)?) {
-        Ok(_) => {}
-        Err(err) if err.is_peer_closed() => return Ok(()),
-        Err(err) => return Err(HwError::Ctl(err)),
+    if let Err(err) = host.call("state.watch", to_json_map(&watch_params)?) {
+        if let Some(exit) = session_exit_from_ctl_err(&err, &bridge) {
+            return Ok(exit);
+        }
+        return Err(HwError::Ctl(err));
     }
 
-    let stream_fd = host
-        .raw_fd()
-        .ok_or_else(|| HwError::Ctl(CtlError::InvalidFrame("missing sim-attach socket fd".into())))?;
-    let mut reactor = EventReactor::new().map_err(HwError::Ctl)?;
-    reactor
-        .register_read(stream_fd, TOK_STREAM)
-        .map_err(HwError::Ctl)?;
-    let mut active_wake_fd = wake_fd;
-    if let Some(wfd) = active_wake_fd {
-        if let Err(err) = reactor.register_read(wfd, TOK_WAKE) {
-            let _ = reactor.deregister(stream_fd);
-            return Err(HwError::Ctl(err));
-        }
-    }
-    bridge.set_worker_waker(Some(reactor.waker()));
     if let Some(counter) = wakeup_counter {
         counter.store(0, Ordering::Release);
     }
@@ -2890,228 +2871,236 @@ pub fn run_sim_attach_client_loop_with_wake(
                 bridge.set_available(false);
                 None
             }
-            StreamAttachOutcome::Disconnect => {
-                let _ = reactor.deregister(stream_fd);
-                if let Some(wfd) = active_wake_fd {
-                    let _ = reactor.deregister(wfd);
-                }
-                return Ok(());
-            }
+            StreamAttachOutcome::Exit(exit) => return Ok(exit),
         };
 
     let mut inflight_inject_id: Option<u64> = None;
-    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
-    let max_frame_bytes = host.max_frame_bytes();
-
-    let loop_res: Result<(), HwError> = loop {
-        if shutdown.load(Ordering::Acquire) || bridge.is_shutdown() {
-            break Ok(());
-        }
-
-        // Dispatch pending K1/K2/K3 press/release edges via single-flight async `hw.inject`
-        // so live SHM frame doorbells are never head-of-line blocked.
-        if active_stream.is_some() && inflight_inject_id.is_none() {
-            let actions = bridge.drain_key_actions();
-            if !actions.is_empty() {
-                let inject_events: Vec<InjectEvent> = actions
-                    .into_iter()
-                    .map(|a| InjectEvent::HardwareKey {
-                        key_id: a.key.as_str().to_owned(),
-                        pressed: a.pressed,
-                    })
-                    .collect();
-                let batch = InjectBatchParams {
-                    surface: Some(HW_SERVICE_ID.to_owned()),
-                    events: inject_events,
-                    extra: Map::new(),
-                };
-                let call = ServiceCallParams {
-                    service_id: HW_SERVICE_ID.to_owned(),
-                    action: "inject".to_owned(),
-                    arguments: to_json_map(&batch)?,
-                    timeout_ms: Some(2_000),
-                    call_stack: Vec::new(),
-                    deadline_unix_ms: None,
-                    idempotency_key: None,
-                    target_host: None,
-                    approval_token: None,
-                };
-                match host.send_request("service.call", to_json_map(&call)?) {
-                    Ok(req_id) => inflight_inject_id = Some(req_id),
-                    Err(err) if err.is_peer_closed() => break Ok(()),
-                    Err(err) => break Err(HwError::Ctl(err)),
-                }
-            }
-        }
-
-        if !host.has_pending() {
-            // Indefinite wait when a live wake FD is wired (`0 Hz` idle); bounded fallback only
-            // for legacy `&AtomicBool`-only test harnesses without a WakePipe.
-            let wait_timeout = if active_wake_fd.is_some() {
-                None
-            } else {
-                Some(Duration::from_millis(25))
-            };
-            if let Err(err) = reactor.wait(&mut events, wait_timeout) {
-                break Err(HwError::Ctl(err));
-            }
-            if let Some(counter) = wakeup_counter {
-                counter.store(reactor.wakeups(), Ordering::Release);
-            }
-
-            let mut stream_readable = false;
-            let mut stream_hangup = false;
-            for ev in &events {
-                if ev.token == TOK_WAKE {
-                    if let Some(wfd) = active_wake_fd {
-                        let _ = drain_wake_fd(wfd);
-                        if ev.hangup {
-                            let _ = reactor.deregister(wfd);
-                            active_wake_fd = None;
-                        }
-                    }
-                } else if ev.token == TOK_STREAM {
-                    if ev.readable {
-                        stream_readable = true;
-                    }
-                    if ev.hangup {
-                        stream_hangup = true;
-                    }
-                }
-            }
-            if shutdown.load(Ordering::Acquire) || bridge.is_shutdown() {
-                break Ok(());
-            }
-            if !stream_readable {
-                if stream_hangup {
-                    break Ok(());
-                }
-                continue;
-            }
-        }
-
-        let host_ev = match host.next_event() {
-            Ok(ev) => ev,
-            Err(err) if err.is_peer_closed() => break Ok(()),
-            Err(err) => break Err(HwError::Ctl(err)),
-        };
-
-        match host_ev {
-            HostEvent::Exit(_) => break Ok(()),
-            HostEvent::StreamOpen(PendingStreamOpen { fd, .. }) => {
-                drop(fd);
-            }
-            HostEvent::Request { id, method, .. } => {
-                let _ = host.reply_err(
-                    id,
-                    owo_ctl::ErrorObject::new(
-                        ErrorCode::MethodNotFound,
-                        format!("sim-attach client does not serve '{method}'"),
-                    ),
-                );
-            }
-            HostEvent::Response(Envelope::ResOk { id, .. }) => {
-                if inflight_inject_id == Some(id) {
-                    inflight_inject_id = None;
-                }
-            }
-            HostEvent::Response(Envelope::ResErr { id, error }) => {
-                if inflight_inject_id == Some(id) {
-                    inflight_inject_id = None;
-                    eprintln!(
-                        "owo-hw-broker sim-attach hw.inject transient error ({:?}): {}",
-                        error.code, error.message
-                    );
-                    if error.code == ErrorCode::Unavailable {
-                        if let Some((sid, _)) = active_stream.take() {
-                            let _ = send_stream_close(
-                                host.stream_mut(),
-                                sid,
-                                "hw_unavailable",
-                                max_frame_bytes,
-                            );
-                        }
-                        bridge.set_available(false);
-                    }
-                }
-            }
-            HostEvent::Response(_) => {}
-            HostEvent::Notify { method, params, .. } => {
-                if (method == "event.emit" || method == "events.emit")
-                    && params.get("topic").and_then(Value::as_str)
-                        == Some(EVENT_TOPIC_DISPLAY_FRAME)
-                {
-                    if let Some((_, ref mut source)) = active_stream {
-                        match source.read_latest() {
-                            Ok(Some(frame)) => bridge.publish_rgba_frame(frame.rgba),
-                            Ok(None) => {}
-                            Err(err) => {
-                                eprintln!("owo-hw-broker sim-attach SHM read error: {err}");
-                            }
-                        }
-                    }
-                } else if method == "state.delta"
-                    && params.get("service_id").and_then(Value::as_str) == Some(HW_SERVICE_ID)
-                    && params.get("key").and_then(Value::as_str) == Some(STATE_KEY_DISPLAY_ACTIVE)
-                {
-                    let removed = params
-                        .get("removed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if removed {
-                        if let Some((sid, _)) = active_stream.take() {
-                            let _ = send_stream_close(
-                                host.stream_mut(),
-                                sid,
-                                "hw_offline",
-                                max_frame_bytes,
-                            );
-                        }
-                        inflight_inject_id = None;
-                        bridge.set_available(false);
-                    } else if active_stream.is_none() {
-                        match try_open_display_stream(&mut host, &bridge) {
-                            Ok(StreamAttachOutcome::Attached(pair)) => {
-                                active_stream = Some(pair);
-                            }
-                            Ok(StreamAttachOutcome::Offline) => {
-                                bridge.set_available(false);
-                            }
-                            Ok(StreamAttachOutcome::Disconnect) => break Ok(()),
-                            Err(err) => break Err(err),
-                        }
-                    }
-                } else if method == METHOD_STREAM_CLOSE {
-                    let closed_id = params
-                        .get("stream_id")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok());
-                    if closed_id.is_some()
-                        && active_stream.as_ref().is_some_and(|(sid, _)| Some(*sid) == closed_id)
-                    {
-                        active_stream = None;
-                        inflight_inject_id = None;
-                        bridge.set_available(false);
-                    }
-                }
-            }
-        }
+    let mut parked_for_wait = false;
+    let wait_timeout = if wake_fd.is_some() {
+        None
+    } else {
+        Some(Duration::from_millis(25))
     };
 
+    let reactor_res = host.run_reactor::<HwError, _, _>(
+        shutdown,
+        wake_fd,
+        |waker| bridge.set_worker_waker(Some(waker)),
+        |host, step| match step {
+            HostStep::Tick => {
+                if parked_for_wait {
+                    parked_for_wait = false;
+                    if let Some(counter) = wakeup_counter {
+                        counter.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                if bridge.is_shutdown() {
+                    return Ok(StepAction::Exit(SessionExit::Shutdown));
+                }
+                if active_stream.is_some() && inflight_inject_id.is_none() {
+                    let actions = bridge.drain_key_actions();
+                    if !actions.is_empty() {
+                        let inject_events: Vec<InjectEvent> = actions
+                            .into_iter()
+                            .map(|a| InjectEvent::HardwareKey {
+                                key_id: a.key.as_str().to_owned(),
+                                pressed: a.pressed,
+                            })
+                            .collect();
+                        let batch = InjectBatchParams {
+                            surface: Some(HW_SERVICE_ID.to_owned()),
+                            events: inject_events,
+                            extra: Map::new(),
+                        };
+                        let call = ServiceCallParams {
+                            service_id: HW_SERVICE_ID.to_owned(),
+                            action: "inject".to_owned(),
+                            arguments: to_json_map(&batch)?,
+                            timeout_ms: Some(2_000),
+                            call_stack: Vec::new(),
+                            deadline_unix_ms: None,
+                            idempotency_key: None,
+                            target_host: None,
+                            approval_token: None,
+                        };
+                        match host.send_request("service.call", to_json_map(&call)?) {
+                            Ok(req_id) => inflight_inject_id = Some(req_id),
+                            Err(err) if err.is_peer_closed() => {
+                                return Ok(StepAction::Exit(SessionExit::Disconnected));
+                            }
+                            Err(err) => return Err(HwError::Ctl(err)),
+                        }
+                    }
+                }
+                if !host.has_pending() {
+                    parked_for_wait = true;
+                }
+                Ok(StepAction::Wait(wait_timeout))
+            }
+            HostStep::Event(ev) => match ev {
+                HostEvent::Exit(exit) => {
+                    if matches!(exit, SessionExit::Shutdown) {
+                        bridge.request_shutdown();
+                    }
+                    Ok(StepAction::Exit(exit))
+                }
+                HostEvent::StreamOpen(PendingStreamOpen { fd, .. }) => {
+                    drop(fd);
+                    Ok(StepAction::Continue)
+                }
+                HostEvent::Request { id, method, .. } => {
+                    match host.reply_err(
+                        id,
+                        owo_ctl::ErrorObject::new(
+                            ErrorCode::MethodNotFound,
+                            format!("sim-attach client does not serve '{method}'"),
+                        ),
+                    ) {
+                        Ok(()) => Ok(StepAction::Continue),
+                        Err(err) if err.is_peer_closed() => {
+                            Ok(StepAction::Exit(SessionExit::Disconnected))
+                        }
+                        Err(err) => Err(HwError::Ctl(err)),
+                    }
+                }
+                HostEvent::Response(Envelope::ResOk { id, .. }) => {
+                    if inflight_inject_id == Some(id) {
+                        inflight_inject_id = None;
+                    }
+                    Ok(StepAction::Continue)
+                }
+                HostEvent::Response(Envelope::ResErr { id, error }) => {
+                    if inflight_inject_id == Some(id) {
+                        inflight_inject_id = None;
+                        eprintln!(
+                            "owo-hw-broker sim-attach hw.inject transient error ({:?}): {}",
+                            error.code, error.message
+                        );
+                        if error.code == ErrorCode::Unavailable {
+                            if let Some((sid, _)) = active_stream.take() {
+                                if let Err(err) = send_stream_close(host, sid, "hw_unavailable") {
+                                    if matches!(&err, HwError::Ctl(c) if c.is_peer_closed()) {
+                                        return Ok(StepAction::Exit(SessionExit::Disconnected));
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                            bridge.set_available(false);
+                        }
+                    }
+                    Ok(StepAction::Continue)
+                }
+                HostEvent::Response(_) => Ok(StepAction::Continue),
+                HostEvent::Notify { method, params, .. } => {
+                    let is_frame_wake = method == "event.lagged"
+                        || ((method == "event.emit" || method == "events.emit")
+                            && params.get("topic").and_then(Value::as_str)
+                                == Some(EVENT_TOPIC_DISPLAY_FRAME));
+                    if is_frame_wake {
+                        if let Some((_, ref mut source)) = active_stream {
+                            match source.read_latest() {
+                                Ok(Some(frame)) => bridge.publish_rgba_arc(frame.rgba),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    eprintln!("owo-hw-broker sim-attach SHM read error: {err}");
+                                }
+                            }
+                        }
+                    } else if method == "state.delta"
+                        && params.get("service_id").and_then(Value::as_str) == Some(HW_SERVICE_ID)
+                        && params.get("key").and_then(Value::as_str)
+                            == Some(STATE_KEY_DISPLAY_ACTIVE)
+                    {
+                        let removed = params
+                            .get("removed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if removed {
+                            if let Some((sid, _)) = active_stream.take() {
+                                if let Err(err) = send_stream_close(host, sid, "hw_offline") {
+                                    if matches!(&err, HwError::Ctl(c) if c.is_peer_closed()) {
+                                        return Ok(StepAction::Exit(SessionExit::Disconnected));
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                            inflight_inject_id = None;
+                            bridge.set_available(false);
+                        } else if active_stream.is_none() {
+                            match try_open_display_stream(host, &bridge)? {
+                                StreamAttachOutcome::Attached(pair) => {
+                                    active_stream = Some(pair);
+                                }
+                                StreamAttachOutcome::Offline => {
+                                    bridge.set_available(false);
+                                }
+                                StreamAttachOutcome::Exit(exit) => {
+                                    return Ok(StepAction::Exit(exit));
+                                }
+                            }
+                        }
+                    } else if method == METHOD_STREAM_CLOSE {
+                        let closed_id = params
+                            .get("stream_id")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok());
+                        if closed_id.is_some()
+                            && active_stream
+                                .as_ref()
+                                .is_some_and(|(sid, _)| Some(*sid) == closed_id)
+                        {
+                            active_stream = None;
+                            inflight_inject_id = None;
+                            bridge.set_available(false);
+                        }
+                    }
+                    Ok(StepAction::Continue)
+                }
+            },
+        },
+    );
+
     if let Some((sid, _)) = active_stream.take() {
-        let _ = send_stream_close(host.stream_mut(), sid, "sim_attach_exit", max_frame_bytes);
+        let _ = send_stream_close(&mut host, sid, "sim_attach_exit");
     }
-    let _ = reactor.deregister(stream_fd);
-    if let Some(wfd) = active_wake_fd {
-        let _ = reactor.deregister(wfd);
+    match reactor_res {
+        Ok(outcome) => {
+            if matches!(outcome.exit, SessionExit::Shutdown) {
+                bridge.request_shutdown();
+            }
+            Ok(outcome.exit)
+        }
+        Err(HwError::Ctl(err)) if err.is_peer_closed() => Ok(SessionExit::Disconnected),
+        Err(err) => Err(err),
     }
-    loop_res
 }
 
 enum StreamAttachOutcome {
     Attached((u32, ShmDisplayFrameSource)),
     Offline,
-    Disconnect,
+    Exit(SessionExit),
+}
+
+fn session_exit_from_ctl_err(err: &CtlError, bridge: &SimWindowBridge) -> Option<SessionExit> {
+    if err.is_peer_closed() {
+        return Some(SessionExit::Disconnected);
+    }
+    if let CtlError::Stream {
+        code: ErrorCode::Unavailable,
+        message,
+    } = err
+    {
+        if message.contains("lifecycle.quit") {
+            bridge.request_shutdown();
+            return Some(SessionExit::Shutdown);
+        }
+        if message.contains("draining") {
+            return Some(SessionExit::Draining {
+                reconnect_after_ms: 250,
+            });
+        }
+    }
+    None
 }
 
 fn try_open_display_stream(
@@ -3137,15 +3126,25 @@ fn try_open_display_stream(
         {
             return Ok(StreamAttachOutcome::Offline);
         }
-        Err(err) if err.is_peer_closed() || host.has_pending() => {
-            return Ok(StreamAttachOutcome::Disconnect);
+        Err(err) => {
+            if let Some(exit) = session_exit_from_ctl_err(&err, bridge) {
+                return Ok(StreamAttachOutcome::Exit(exit));
+            }
+            return Err(HwError::Ctl(err));
         }
-        Err(err) => return Err(HwError::Ctl(err)),
     };
 
-    let max_frame_bytes = host.max_frame_bytes();
     let res: StreamOpenResult = from_json_map(&res_map, "stream.open result")?;
     res.validate()?;
+    let shm_negotiated = res.transport == StreamTransport::Shm
+        || (res.transport == StreamTransport::Fd && res.fd_kind == Some(StreamFdKind::Shm));
+    if !shm_negotiated {
+        let _ = send_stream_close(host, res.stream_id, "unexpected_non_shm_transport");
+        return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+            "sim-attach stream.open expected shm transport, got {:?}",
+            res.transport
+        ))));
+    }
     let stream_fd = host
         .raw_fd()
         .ok_or_else(|| HwError::Ctl(CtlError::InvalidFrame("missing sim-attach fd".into())))?;
@@ -3153,12 +3152,7 @@ fn try_open_display_stream(
     let (n, fd) = recv_stream_fd(stream_fd, &mut tag, StreamFdKind::Shm)?;
     if n != 4 || u32::from_be_bytes(tag) != res.stream_id {
         drop(fd);
-        let _ = send_stream_close(
-            host.stream_mut(),
-            res.stream_id,
-            "stream_tag_mismatch",
-            max_frame_bytes,
-        );
+        let _ = send_stream_close(host, res.stream_id, "stream_tag_mismatch");
         return Err(HwError::Ctl(CtlError::InvalidFrame(
             "sim-attach stream.open SCM_RIGHTS tag mismatch".into(),
         )));
@@ -3167,12 +3161,7 @@ fn try_open_display_stream(
         Ok(src) => src,
         Err(err) => {
             drop(fd);
-            let _ = send_stream_close(
-                host.stream_mut(),
-                res.stream_id,
-                "invalid_display_shm",
-                max_frame_bytes,
-            );
+            let _ = send_stream_close(host, res.stream_id, "invalid_display_shm");
             return Err(err);
         }
     };
@@ -3180,16 +3169,15 @@ fn try_open_display_stream(
 
     bridge.set_available(true);
     if let Ok(Some(frame)) = source.read_latest() {
-        bridge.publish_rgba_frame(frame.rgba);
+        bridge.publish_rgba_arc(frame.rgba);
     }
     Ok(StreamAttachOutcome::Attached((res.stream_id, source)))
 }
 
-fn send_stream_close<W: io::Write>(
-    stream: &mut W,
+fn send_stream_close<S: io::Read + io::Write>(
+    host: &mut DaemonHost<S>,
     stream_id: u32,
     reason: &str,
-    max_frame_bytes: usize,
 ) -> Result<(), HwError> {
     if stream_id == 0 {
         return Ok(());
@@ -3200,21 +3188,14 @@ fn send_stream_close<W: io::Write>(
         origin_host: None,
         hop_count: None,
     };
-    let notify = Envelope::Notify {
-        method: METHOD_STREAM_CLOSE.to_owned(),
-        seq: None,
-        ts_ms: None,
-        params: params.to_json_map()?,
-    };
-    write_frame(stream, &notify, max_frame_bytes)?;
+    host.send_notify(METHOD_STREAM_CLOSE, params.to_json_map()?)?;
     Ok(())
 }
 
-fn emit_display_frame_notify<W: io::Write>(
-    stream: &mut W,
+fn emit_display_frame_notify<S: io::Read + io::Write>(
+    host: &mut DaemonHost<S>,
     frame_seq: u64,
     standby_hud: bool,
-    max_frame_bytes: usize,
 ) -> Result<(), HwError> {
     let mut payload = Map::new();
     payload.insert("frame_seq".into(), Value::from(frame_seq));
@@ -3228,13 +3209,7 @@ fn emit_display_frame_notify<W: io::Write>(
         origin_host: None,
         hop_count: None,
     };
-    let notify = Envelope::Notify {
-        method: "events.emit".to_owned(),
-        seq: None,
-        ts_ms: None,
-        params: to_json_map(&emit)?,
-    };
-    write_frame(stream, &notify, max_frame_bytes)?;
+    host.send_notify("events.emit", to_json_map(&emit)?)?;
     Ok(())
 }
 
@@ -3522,6 +3497,103 @@ mod tests {
             json["permissions"][0]["requires_restart"]
         );
         assert!(json["permissions"][0].get("checked_at_unix_ms").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_display_stream_tracks_lease_draw_release_expiry_and_dedup() -> Result<(), HwError>
+    {
+        use crate::display_stream::{DisplayFrameSource, InMemoryDisplayFrameStream};
+
+        let clock = Arc::new(UptimeClock);
+        let mut broker = HwBroker::with_transports(
+            AdapterMode::HeadlessVirtual,
+            clock,
+            Box::new(VirtualPadTransport::new("mem-pad")),
+            Box::new(VirtualTerminalTransport::new("mem-term")),
+            None,
+            DEFAULT_PSRAM_BUDGET_BYTES,
+            false,
+            1_000,
+        )?;
+        let _ = broker.advance_ms(USB_SETTLE_DELAY_MS + 10);
+
+        let mut stream = InMemoryDisplayFrameStream::new();
+        broker.attach_display_stream(1, stream.sink())?;
+        let init_frame = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected initial standby frame".into()))?;
+        assert!(init_frame.standby_hud);
+        assert_eq!(stream.wakeups(), 1);
+
+        // Idle ticks publish 0 duplicate frames.
+        let _ = broker.tick(Duration::ZERO)?;
+        assert_eq!(stream.wakeups(), 1);
+        assert_eq!(stream.read_latest()?, None);
+
+        // 1. Lease acquire -> draw -> verify exact RGBA8 pixel -> lease release returns standby HUD.
+        let (l1, _) = broker.lease_acquire(&LeaseAcquireParams {
+            tier: 0,
+            owner_id: "mem-owner".into(),
+            owner_pid: 4242,
+            pidversion: 1,
+            ttl_ms: 10_000,
+            audio_policy: crate::lease::AudioPolicy::Allow,
+        })?;
+        let cyan = crate::hash::rgb8_to_rgb565(0, 200, 220);
+        let _ = broker.draw(&DrawRequestParams {
+            lease_id: l1.lease_id.clone(),
+            commands: vec![DrawCmd::Clear { color_rgb565: cyan }, DrawCmd::Present],
+        })?;
+        let drawn = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected drawn frame".into()))?;
+        assert!(!drawn.standby_hud);
+        assert_eq!(&drawn.rgba[0..4], &crate::hash::rgb565_to_rgba8(cyan));
+
+        let _ = broker.lease_release(&LeaseReleaseParams {
+            lease_id: l1.lease_id,
+            owner_id: "mem-owner".into(),
+        })?;
+        let released = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected standby frame on release".into()))?;
+        assert!(released.standby_hud);
+        assert_eq!(released.rgba.as_ref(), standby_hud_rgba().as_ref());
+
+        // 2. Short-TTL lease expires via `tick()` -> standby HUD returns automatically.
+        let (l2, _) = broker.lease_acquire(&LeaseAcquireParams {
+            tier: 1,
+            owner_id: "exp-owner".into(),
+            owner_pid: 4243,
+            pidversion: 1,
+            ttl_ms: 500,
+            audio_policy: crate::lease::AudioPolicy::Allow,
+        })?;
+        let magenta = crate::hash::rgb8_to_rgb565(220, 40, 180);
+        let _ = broker.draw(&DrawRequestParams {
+            lease_id: l2.lease_id,
+            commands: vec![DrawCmd::Clear { color_rgb565: magenta }, DrawCmd::Present],
+        })?;
+        let drawn2 = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected drawn2 frame".into()))?;
+        assert!(!drawn2.standby_hud);
+        assert_eq!(&drawn2.rgba[0..4], &crate::hash::rgb565_to_rgba8(magenta));
+
+        let _ = broker.advance_ms(600);
+        let (dirty, _) = broker.tick(Duration::ZERO)?;
+        assert!(dirty);
+        let expired = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected standby frame on TTL expiry".into()))?;
+        assert!(expired.standby_hud);
+        assert_eq!(expired.rgba.as_ref(), standby_hud_rgba().as_ref());
+
+        // Subsequent idle ticks emit zero duplicate writes.
+        let wakes_after_expiry = stream.wakeups();
+        let _ = broker.tick(Duration::ZERO)?;
+        assert_eq!(stream.wakeups(), wakes_after_expiry);
         Ok(())
     }
 }

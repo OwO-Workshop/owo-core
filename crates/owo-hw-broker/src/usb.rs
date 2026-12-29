@@ -832,7 +832,7 @@ impl PadTransport for RealUsbPadTransport {
     }
 }
 
-/// Virtual `OwO Pad` transport shared by Adapter 2 (Headless) and Adapter 3 (`owo hw sim`).
+/// Virtual `OwO Pad` transport used by `--virtual-pad` and `hw.inject` / live simulator tests.
 #[derive(Debug)]
 pub struct VirtualPadTransport {
     connected: bool,

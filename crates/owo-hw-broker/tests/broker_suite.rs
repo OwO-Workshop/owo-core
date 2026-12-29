@@ -156,6 +156,7 @@ fn component_manifest_and_ability_manifest_satisfy_v2_contracts() -> TestResult 
             "commands".into(),
             "events.emit".into(),
             "state.publish".into(),
+            "streams".into(),
         ],
         abilities,
         extra: Map::new(),
@@ -906,9 +907,8 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     let attach_sock = sock_path.clone();
     let attach_b = Arc::clone(&attach_bridge);
     let attach_s = Arc::clone(&attach_shutdown);
-    let attach_thread = thread::spawn(move || {
-        let _ = run_sim_attach_client_loop(&attach_sock, attach_b, attach_s);
-    });
+    let attach_thread =
+        thread::spawn(move || run_sim_attach_client_loop(&attach_sock, attach_b, attach_s));
     for _ in 0..80 {
         let count = broker_arc
             .lock()
@@ -1185,7 +1185,9 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     }
     attach_shutdown.store(true, Ordering::Release);
     attach_bridge.request_shutdown();
-    attach_thread.join().map_err(|_| "attach worker failed")?;
+    attach_thread
+        .join()
+        .map_err(|_| "attach worker failed")??;
     assert!(!attach_bridge.is_available());
     assert!(!attach_bridge.push_key_event(PadKey::K3, true));
     assert_eq!(
@@ -3964,6 +3966,7 @@ fn display_frame_stream_shm_delivers_frames_standby_hud_and_zero_tmp_png_or_poll
         let st = Arc::clone(&sim_stop);
         thread::spawn(move || {
             run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd), None)
+                .map(|_| ())
         })
     };
 
@@ -4163,6 +4166,7 @@ fn zero_hz_idle_broker_and_sim_attach_wake_strictly_on_draw_and_key() -> TestRes
         let cnt = Arc::clone(&sim_wakeups);
         thread::spawn(move || {
             run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd), Some(&cnt))
+                .map(|_| ())
         })
     };
 
@@ -4315,6 +4319,7 @@ fn malformed_and_non_shm_stream_open_drains_fds_and_disconnect_reconnect_resets_
         let st = Arc::clone(&sim_stop);
         thread::spawn(move || {
             run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd), None)
+                .map(|_| ())
         })
     };
     let attach_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -4510,6 +4515,7 @@ fn malformed_and_non_shm_stream_open_drains_fds_and_disconnect_reconnect_resets_
         let st = Arc::clone(&sim_stop2);
         thread::spawn(move || {
             run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd2), None)
+                .map(|_| ())
         })
     };
     let reconn_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -4612,6 +4618,7 @@ fn soak_60fps_draw_burst_concurrent_viewers_and_owod_restart_reconnect() -> Test
         let st = Arc::clone(&v1_stop);
         thread::spawn(move || {
             run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(v1_wake_fd), None)
+                .map(|_| ())
         })
     };
     let v1_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -4643,6 +4650,7 @@ fn soak_60fps_draw_burst_concurrent_viewers_and_owod_restart_reconnect() -> Test
             let s2_bg = Arc::clone(&s2);
             let h2 = thread::spawn(move || {
                 run_sim_attach_client_loop_with_wake(&sock, b2_bg, &s2_bg, Some(w2_fd), None)
+                    .map(|_| ())
             });
             v2_handle = Some(SoakViewer {
                 stop: s2,
@@ -4744,10 +4752,18 @@ fn soak_60fps_draw_burst_concurrent_viewers_and_owod_restart_reconnect() -> Test
         let st = Arc::clone(&v1_stop2);
         thread::spawn(move || {
             run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(v1_wake_fd2), None)
+                .map(|_| ())
         })
     };
     let reconn_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !v1_bridge.is_available() && std::time::Instant::now() < reconn_deadline {
+    while std::time::Instant::now() < reconn_deadline {
+        let viewers = broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count();
+        if v1_bridge.is_available() && viewers == 1 {
+            break;
+        }
         thread::sleep(Duration::from_millis(10));
     }
     assert!(v1_bridge.is_available());
@@ -4770,5 +4786,154 @@ fn soak_60fps_draw_burst_concurrent_viewers_and_owod_restart_reconnect() -> Test
         .join()
         .map_err(|_| "broker thread panicked")??;
     server2.stop();
+    Ok(())
+}
+
+#[test]
+fn sim_attach_tracks_hw_offline_online_lifecycle_and_enforces_viewer_cap_stream_close()
+-> TestResult {
+    let tmp = unique_tmp_dir("shm-lifecycle")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let sock_path = tmp.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    // 1. Start `--sim-attach` BEFORE `hw` registers -> must stay unavailable at 0 Hz.
+    let sim_wake = WakePipe::new()?;
+    let sim_waker = sim_wake.waker();
+    let sim_wake_fd = sim_wake.read_fd();
+    let sim_stop = Arc::new(AtomicBool::new(false));
+    let sim_bridge = Arc::new(SimWindowBridge::new_client());
+    let sim_thread = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&sim_bridge);
+        let st = Arc::clone(&sim_stop);
+        thread::spawn(move || {
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd), None)
+                .map(|_| ())
+        })
+    };
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        !sim_bridge.is_available(),
+        "sim-attach started before hw must remain unavailable"
+    );
+
+    // 2. Start `hw` under the same `owod` -> `state.delta` must auto-attach sim-attach!
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let mut broker_inner = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            owo_home: Some(tmp.clone()),
+            socket_path: Some(sock_path.clone()),
+            psram_budget_bytes: 256 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+    let _ = broker_inner.advance_ms(USB_SETTLE_DELAY_MS + 10);
+    // Fill 7 of the 8 viewer slots with in-memory viewers so the live viewer occupies slot 8,
+    // and a 9th live viewer immediately hits the viewer cap and receives `stream.close`.
+    let mut mem_streams = Vec::new();
+    for sid in 1001..1008u32 {
+        let ms = InMemoryDisplayFrameStream::new();
+        broker_inner.attach_display_stream(sid, ms.sink())?;
+        mem_streams.push(ms);
+    }
+    let broker_arc = Arc::new(Mutex::new(broker_inner));
+
+    let broker_wake = WakePipe::new()?;
+    let broker_waker = broker_wake.waker();
+    let broker_wake_fd = broker_wake.read_fd();
+    let broker_stop = Arc::new(AtomicBool::new(false));
+    let broker_thread = {
+        let sock = sock_path.clone();
+        let brk = Arc::clone(&broker_arc);
+        let st = Arc::clone(&broker_stop);
+        thread::spawn(move || run_owod_service_loop_with_wake(&sock, brk, &st, Some(broker_wake_fd)))
+    };
+
+    let auto_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < auto_deadline {
+        let count = broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count();
+        if sim_bridge.is_available() && count == 8 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        sim_bridge.is_available(),
+        "state.delta must auto-attach waiting sim-attach when hw comes online"
+    );
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count(),
+        8
+    );
+
+    // 3. A 9th viewer exceeds MAX_DISPLAY_STREAM_VIEWERS -> receives `stream.close` and becomes unavailable.
+    let overflow_wake = WakePipe::new()?;
+    let overflow_waker = overflow_wake.waker();
+    let overflow_wake_fd = overflow_wake.read_fd();
+    let overflow_stop = Arc::new(AtomicBool::new(false));
+    let overflow_bridge = Arc::new(SimWindowBridge::new_client());
+    let overflow_thread = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&overflow_bridge);
+        let st = Arc::clone(&overflow_stop);
+        thread::spawn(move || {
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(overflow_wake_fd), None)
+                .map(|_| ())
+        })
+    };
+    let cap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    // Allow stream.open + broker rejection stream.close round-trip to settle.
+    thread::sleep(Duration::from_millis(100));
+    while overflow_bridge.is_available() && std::time::Instant::now() < cap_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !overflow_bridge.is_available(),
+        "9th viewer exceeding cap must receive stream.close and drop availability"
+    );
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count(),
+        8
+    );
+    overflow_stop.store(true, Ordering::Release);
+    overflow_waker.wake()?;
+    overflow_thread
+        .join()
+        .map_err(|_| "overflow thread panicked")??;
+
+    // 4. Stop `hw` while `owod` stays running -> `state.delta { removed: true }` marks sim-attach unavailable!
+    broker_stop.store(true, Ordering::Release);
+    broker_waker.wake()?;
+    broker_thread
+        .join()
+        .map_err(|_| "broker thread panicked")??;
+    let offline_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while sim_bridge.is_available() && std::time::Instant::now() < offline_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !sim_bridge.is_available(),
+        "stopping hw must mark attached sim-attach unavailable via state.delta removed=true"
+    );
+
+    sim_stop.store(true, Ordering::Release);
+    sim_waker.wake()?;
+    sim_thread.join().map_err(|_| "sim thread panicked")??;
+    drop(mem_streams);
+    server.stop();
     Ok(())
 }

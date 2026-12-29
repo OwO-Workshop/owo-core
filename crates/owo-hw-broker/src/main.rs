@@ -171,7 +171,6 @@ fn main() -> ExitCode {
                     || Ok(()),
                     |()| {
                         if worker_bridge.is_shutdown() || stop_flag.load(Ordering::Acquire) {
-                            worker_bridge.request_shutdown();
                             return SessionExit::Shutdown;
                         }
                         match run_sim_attach_client_loop_with_wake(
@@ -181,13 +180,12 @@ fn main() -> ExitCode {
                             Some(signal_wake_fd),
                             None,
                         ) {
-                            Ok(()) => {
+                            Ok(exit) => {
                                 if worker_bridge.is_shutdown() || stop_flag.load(Ordering::Acquire)
                                 {
-                                    worker_bridge.request_shutdown();
                                     SessionExit::Shutdown
                                 } else {
-                                    SessionExit::Disconnected
+                                    exit
                                 }
                             }
                             Err(HwError::Ctl(err)) => {
@@ -205,6 +203,9 @@ fn main() -> ExitCode {
                         }
                     },
                 );
+                // Always wake and stop `[NSApp run]` on the main thread when the worker exits
+                // (e.g., SIGTERM/SIGINT during reconnect backoff or SecurityHalted).
+                worker_bridge.request_shutdown();
             }) {
             Ok(h) => h,
             Err(err) => {
