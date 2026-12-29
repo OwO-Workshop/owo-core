@@ -28,10 +28,10 @@ const MAX_PNG_RAW_BYTES: usize = 20 * 1024 * 1024;
 /// Dark AMOLED background `(18, 22, 32)` used for default ambient sprite alpha-compositing.
 pub const AMBIENT_BG_RGB: (u8, u8, u8) = (18, 22, 32);
 
-/// Biome-tinted RGB8 color tokens for the 600x450 AMOLED HUD, matching Variant `#16` biomes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Biome-tinted RGB8 color tokens for the 600x450 AMOLED HUD, derived from `owo-packs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OledBiomePalette {
-    pub label: &'static str,
+    pub label: String,
     pub bg_rgb: (u8, u8, u8),
     pub panel_rgb: (u8, u8, u8),
     pub track_rgb: (u8, u8, u8),
@@ -43,191 +43,56 @@ pub struct OledBiomePalette {
     pub dim_rgb: (u8, u8, u8),
 }
 
-/// Resolves the 600x450 AMOLED / Studio palette for any shipped minimal or pixel biome.
+impl OledBiomePalette {
+    /// Derives the 600x450 AMOLED HUD palette directly from a canonical or custom
+    /// [`owo_packs::BiomeDescriptor`].
+    #[must_use]
+    pub fn from_descriptor(desc: &owo_packs::BiomeDescriptor) -> Self {
+        let p = &desc.palette;
+        let clean = sanitize_oled_text(&desc.name, 20).to_ascii_uppercase();
+        let label = if clean.is_empty() {
+            "STUDIO".to_owned()
+        } else {
+            clean
+        };
+        Self {
+            label,
+            bg_rgb: p.bg.to_rgb8(),
+            panel_rgb: p.panel.to_rgb8(),
+            track_rgb: p.panel2.to_rgb8(),
+            border_rgb: p.border.to_rgb8(),
+            accent_rgb: p.accent.to_rgb8(),
+            accent2_rgb: p.accent2.to_rgb8(),
+            amber_rgb: p.warn.to_rgb8(),
+            text_rgb: p.text.to_rgb8(),
+            dim_rgb: p.muted.to_rgb8(),
+        }
+    }
+}
+
+/// Resolves the 600x450 AMOLED palette for any canonical biome ID via `owo-packs`
+/// (prefer [`resolve_oled_biome_palette_with_pack`] when a runtime [`owo_packs::BiomePack`]
+/// is loaded so custom user packs resolve with full fidelity).
 #[must_use]
 pub fn resolve_oled_biome_palette(biome_id: &str) -> OledBiomePalette {
-    match biome_id {
-        "slate-dark" => OledBiomePalette {
-            label: "SLATE DARK",
-            bg_rgb: (0x0f, 0x11, 0x17),
-            panel_rgb: (0x12, 0x15, 0x1d),
-            track_rgb: (0x1e, 0x22, 0x2e),
-            border_rgb: (0x2b, 0x32, 0x42),
-            accent_rgb: (0x5b, 0x8d, 0xef),
-            accent2_rgb: (0x38, 0xbd, 0xf8),
-            amber_rgb: (0xf5, 0x9e, 0x0b),
-            text_rgb: (0xe6, 0xea, 0xf2),
-            dim_rgb: (0x8b, 0x95, 0xa8),
-        },
-        "graphite" => OledBiomePalette {
-            label: "GRAPHITE",
-            bg_rgb: (0x14, 0x14, 0x16),
-            panel_rgb: (0x17, 0x17, 0x1b),
-            track_rgb: (0x25, 0x25, 0x2b),
-            border_rgb: (0x32, 0x32, 0x3a),
-            accent_rgb: (0xa1, 0xa1, 0xaa),
-            accent2_rgb: (0x71, 0x71, 0x7a),
-            amber_rgb: (0xfb, 0xbf, 0x24),
-            text_rgb: (0xec, 0xec, 0xef),
-            dim_rgb: (0x93, 0x93, 0x9f),
-        },
-        "paper-light" => OledBiomePalette {
-            label: "PAPER LIGHT",
-            bg_rgb: (0xf3, 0xf4, 0xf6),
-            panel_rgb: (0xf8, 0xf9, 0xfb),
-            track_rgb: (0xee, 0xf0, 0xf4),
-            border_rgb: (0xd0, 0xd5, 0xdd),
-            accent_rgb: (0x25, 0x63, 0xeb),
-            accent2_rgb: (0x02, 0x84, 0xc7),
-            amber_rgb: (0xb4, 0x53, 0x09),
-            text_rgb: (0x10, 0x18, 0x28),
-            dim_rgb: (0x47, 0x54, 0x67),
-        },
-        "nord-clean" => OledBiomePalette {
-            label: "NORD CLEAN",
-            bg_rgb: (0x24, 0x29, 0x33),
-            panel_rgb: (0x27, 0x2c, 0x36),
-            track_rgb: (0x3b, 0x42, 0x52),
-            border_rgb: (0x43, 0x4c, 0x5e),
-            accent_rgb: (0x88, 0xc0, 0xd0),
-            accent2_rgb: (0x81, 0xa1, 0xc1),
-            amber_rgb: (0xeb, 0xcb, 0x8b),
-            text_rgb: (0xec, 0xef, 0xf4),
-            dim_rgb: (0x9a, 0xa7, 0xbd),
-        },
-        "ancient-temple" => OledBiomePalette {
-            label: "ANCIENT TEMPLE",
-            bg_rgb: (0x14, 0x10, 0x0d),
-            panel_rgb: (0x1f, 0x19, 0x15),
-            track_rgb: (0x2a, 0x21, 0x1b),
-            border_rgb: (0x63, 0x4d, 0x39),
-            accent_rgb: (0xff, 0x9f, 0x1c),
-            accent2_rgb: (0x84, 0xcc, 0x16),
-            amber_rgb: (0xff, 0x9f, 0x1c),
-            text_rgb: (0xf6, 0xee, 0xdc),
-            dim_rgb: (0xb8, 0xa3, 0x8b),
-        },
-        "space" => OledBiomePalette {
-            label: "SPACE",
-            bg_rgb: (0x07, 0x0b, 0x14),
-            panel_rgb: (0x0e, 0x17, 0x26),
-            track_rgb: (0x16, 0x22, 0x38),
-            border_rgb: (0x2a, 0x43, 0x65),
-            accent_rgb: (0x38, 0xbd, 0xf8),
-            accent2_rgb: (0x22, 0xd3, 0xee),
-            amber_rgb: (0xf5, 0x9e, 0x0b),
-            text_rgb: (0xe2, 0xf1, 0xff),
-            dim_rgb: (0x84, 0xa5, 0xc7),
-        },
-        "christmas" => OledBiomePalette {
-            label: "CHRISTMAS",
-            bg_rgb: (0x12, 0x17, 0x14),
-            panel_rgb: (0x24, 0x19, 0x14),
-            track_rgb: (0x31, 0x21, 0x19),
-            border_rgb: (0x6b, 0x44, 0x2e),
-            accent_rgb: (0xf8, 0x71, 0x71),
-            accent2_rgb: (0x4a, 0xde, 0x80),
-            amber_rgb: (0xfb, 0xbf, 0x24),
-            text_rgb: (0xfd, 0xf6, 0xec),
-            dim_rgb: (0xc8, 0xad, 0x98),
-        },
-        "cozy-studio" => OledBiomePalette {
-            label: "COZY STUDIO",
-            bg_rgb: (0x17, 0x14, 0x12),
-            panel_rgb: (0x23, 0x1f, 0x1c),
-            track_rgb: (0x2d, 0x28, 0x24),
-            border_rgb: (0x57, 0x4e, 0x46),
-            accent_rgb: (0xf5, 0x9e, 0x0b),
-            accent2_rgb: (0xfb, 0xbf, 0x24),
-            amber_rgb: (0xd9, 0xa0, 0x5b),
-            text_rgb: (0xf7, 0xf0, 0xe6),
-            dim_rgb: (0xb5, 0xa7, 0x98),
-        },
-        "deep-ocean" => OledBiomePalette {
-            label: "DEEP OCEAN",
-            bg_rgb: (0x04, 0x13, 0x1a),
-            panel_rgb: (0x08, 0x20, 0x2c),
-            track_rgb: (0x0d, 0x2c, 0x3b),
-            border_rgb: (0x15, 0x5e, 0x75),
-            accent_rgb: (0x2d, 0xd4, 0xbf),
-            accent2_rgb: (0x38, 0xbd, 0xf8),
-            amber_rgb: (0xfb, 0x71, 0x85),
-            text_rgb: (0xe6, 0xff, 0xfd),
-            dim_rgb: (0x7d, 0xd3, 0xcf),
-        },
-        "sakura-shrine" => OledBiomePalette {
-            label: "SAKURA SHRINE",
-            bg_rgb: (0x17, 0x0d, 0x12),
-            panel_rgb: (0x24, 0x14, 0x1b),
-            track_rgb: (0x31, 0x1a, 0x24),
-            border_rgb: (0x7f, 0x29, 0x43),
-            accent_rgb: (0xf4, 0x72, 0xb6),
-            accent2_rgb: (0xfb, 0x71, 0x85),
-            amber_rgb: (0xfb, 0xbf, 0x24),
-            text_rgb: (0xff, 0xf1, 0xf5),
-            dim_rgb: (0xd6, 0xa4, 0xb4),
-        },
-        "cyber-arcade" => OledBiomePalette {
-            label: "CYBER ARCADE",
-            bg_rgb: (0x0b, 0x06, 0x14),
-            panel_rgb: (0x15, 0x0c, 0x26),
-            track_rgb: (0x20, 0x12, 0x38),
-            border_rgb: (0x6d, 0x28, 0xd9),
-            accent_rgb: (0xe8, 0x79, 0xf9),
-            accent2_rgb: (0x22, 0xd3, 0xee),
-            amber_rgb: (0xfd, 0xe0, 0x47),
-            text_rgb: (0xf5, 0xf3, 0xff),
-            dim_rgb: (0xb7, 0x9c, 0xed),
-        },
-        "enchanted-forest" => OledBiomePalette {
-            label: "ENCHANTED FOREST",
-            bg_rgb: (0x0b, 0x13, 0x0e),
-            panel_rgb: (0x15, 0x21, 0x18),
-            track_rgb: (0x1d, 0x2e, 0x22),
-            border_rgb: (0x4d, 0x6b, 0x3c),
-            accent_rgb: (0xa3, 0xe6, 0x35),
-            accent2_rgb: (0x4a, 0xde, 0x80),
-            amber_rgb: (0xfd, 0xe0, 0x47),
-            text_rgb: (0xef, 0xfa, 0xe9),
-            dim_rgb: (0x9e, 0xb8, 0x96),
-        },
-        "fourth-of-july" => OledBiomePalette {
-            label: "4TH OF JULY",
-            bg_rgb: (0x0b, 0x11, 0x24),
-            panel_rgb: (0x13, 0x1c, 0x38),
-            track_rgb: (0x1b, 0x27, 0x4d),
-            border_rgb: (0x33, 0x4e, 0x8c),
-            accent_rgb: (0xf4, 0x3f, 0x5e),
-            accent2_rgb: (0x60, 0xa5, 0xfa),
-            amber_rgb: (0xfb, 0xbf, 0x24),
-            text_rgb: (0xf1, 0xf5, 0xff),
-            dim_rgb: (0x9d, 0xb4, 0xe0),
-        },
-        "halloween" => OledBiomePalette {
-            label: "HALLOWEEN",
-            bg_rgb: (0x12, 0x0c, 0x1a),
-            panel_rgb: (0x1d, 0x13, 0x2b),
-            track_rgb: (0x28, 0x1a, 0x3b),
-            border_rgb: (0x5b, 0x2d, 0x7a),
-            accent_rgb: (0xfb, 0x92, 0x3c),
-            accent2_rgb: (0xa3, 0xe6, 0x35),
-            amber_rgb: (0xfb, 0x92, 0x3c),
-            text_rgb: (0xfb, 0xf4, 0xff),
-            dim_rgb: (0xbb, 0xa0, 0xcf),
-        },
-        _ => OledBiomePalette {
-            label: "",
-            bg_rgb: AMBIENT_BG_RGB,
-            panel_rgb: (26, 32, 48),
-            track_rgb: (36, 44, 64),
-            border_rgb: (64, 78, 108),
-            accent_rgb: (255, 106, 92),
-            accent2_rgb: (94, 234, 212),
-            amber_rgb: (251, 191, 36),
-            text_rgb: (241, 245, 249),
-            dim_rgb: (148, 163, 184),
-        },
-    }
+    resolve_oled_biome_palette_with_pack(biome_id, None)
+}
+
+/// Resolves the 600x450 AMOLED palette from an optional runtime-loaded [`owo_packs::BiomePack`],
+/// falling back to `owo-packs` canonical built-in descriptors (`spec/packs/biomes/*/biome.json`).
+#[must_use]
+pub fn resolve_oled_biome_palette_with_pack(
+    biome_id: &str,
+    loaded_pack: Option<&owo_packs::BiomePack>,
+) -> OledBiomePalette {
+    OledBiomePalette::from_descriptor(&owo_packs::resolve_biome_palette(biome_id, loaded_pack))
+}
+
+/// Cached default `slate-dark` OLED palette for non-drawing deadline queries (zero per-tick alloc).
+#[must_use]
+pub(crate) fn default_oled_palette() -> &'static OledBiomePalette {
+    static DEFAULT: std::sync::OnceLock<OledBiomePalette> = std::sync::OnceLock::new();
+    DEFAULT.get_or_init(|| OledBiomePalette::from_descriptor(&owo_packs::default_biome_descriptor()))
 }
 
 /// Decoded RGBA8 PNG image produced by [`decode_png_rgba8`].
@@ -497,6 +362,7 @@ pub struct BuddyHwView<'a> {
     pub pose: &'a str,
     pub animation: &'a str,
     pub biome_id: &'a str,
+    pub biome_palette: &'a OledBiomePalette,
     pub quip: Option<&'a str>,
     pub stats: TamagotchiStats,
     pub buddy_root: &'a Path,
@@ -907,11 +773,14 @@ impl HwDisplayPusher {
 
     /// Plans a Tier 1 `ambient` `hw.draw` call strictly gated on `hw.display_active == true`
     /// and an active confirmed Tier 1 lease (never fabricates placeholder lease IDs).
+    ///
+    /// Receives a pre-resolved [`OledBiomePalette`] derived once from `PackIndexSnapshot.biomes` /
+    /// `owo-packs` so custom user biome packs render with full fidelity and zero double resolution.
     pub fn plan_ambient_draw(
         &mut self,
         buddy_label: &str,
         pose: &str,
-        biome_id: &str,
+        palette: &OledBiomePalette,
         quip: Option<&str>,
         stats: TamagotchiStats,
         badge: Option<(&str, (i16, i16))>,
@@ -927,7 +796,6 @@ impl HwDisplayPusher {
             return Ok(None);
         };
 
-        let palette = resolve_oled_biome_palette(biome_id);
         let bg = rgb8_to_rgb565(palette.bg_rgb.0, palette.bg_rgb.1, palette.bg_rgb.2);
         let panel = rgb8_to_rgb565(
             palette.panel_rgb.0,
@@ -970,14 +838,9 @@ impl HwDisplayPusher {
             clean_pose
         };
         let biome_label = if !palette.label.is_empty() {
-            palette.label.to_owned()
+            palette.label.as_str()
         } else {
-            let clean = sanitize_oled_text(biome_id, 20).to_ascii_uppercase();
-            if clean.is_empty() {
-                "STUDIO".to_owned()
-            } else {
-                clean
-            }
+            "STUDIO"
         };
 
         let mut commands = Vec::with_capacity(120);
@@ -1472,7 +1335,7 @@ impl HwDisplayPusher {
         if let Some(draw) = self.plan_ambient_draw(
             view.buddy_label,
             view.pose,
-            view.biome_id,
+            view.biome_palette,
             view.quip,
             view.stats,
             Some((sprite.digest.as_str(), sprite.bob)),
@@ -1487,7 +1350,7 @@ impl HwDisplayPusher {
         view: &BuddyHwView<'_>,
         intents: &mut Vec<HwIntent>,
     ) -> Result<PreparedSprite, BuddyError> {
-        let palette = resolve_oled_biome_palette(view.biome_id);
+        let palette = view.biome_palette;
         let sprite = self
             .extract_active_buddy_frame(
                 view,
@@ -1944,11 +1807,12 @@ mod tests {
         pusher.set_display_active(true);
         pusher.record_lease_acquired(1, "lease_t1_hud".to_owned(), 100);
         let digest = compute_hw_asset_blake3(64, 64, &[rgb8_to_rgb565(18, 22, 32); 64 * 64]);
+        let cozy_pal = resolve_oled_biome_palette("cozy-studio");
         let call = pusher
             .plan_ambient_draw(
                 "Pincer",
                 "reacting",
-                "cozy-studio",
+                &cozy_pal,
                 Some("all checks green!"),
                 TamagotchiStats {
                     happiness: 80,
@@ -1993,11 +1857,12 @@ mod tests {
         assert!(matches!(cmds.last(), Some(DrawCmd::Present)));
 
         // Worst-case 3/3 filled hearts must stay well under the 255-cmd / 2048-byte COBS frame budget.
+        let arcade_pal = resolve_oled_biome_palette("cyber-arcade");
         let full_call = pusher
             .plan_ambient_draw(
                 "Pincer",
                 "excited",
-                "cyber-arcade",
+                &arcade_pal,
                 Some("all 3 hearts filled and sparkling"),
                 TamagotchiStats {
                     happiness: 100,
@@ -2050,6 +1915,9 @@ mod tests {
         now_ms: u64,
         minigame_frame: Option<&'a MiniGameFrame>,
     ) -> BuddyHwView<'a> {
+        static TEST_PALETTE: std::sync::OnceLock<OledBiomePalette> = std::sync::OnceLock::new();
+        let biome_palette =
+            TEST_PALETTE.get_or_init(|| resolve_oled_biome_palette("ancient-temple"));
         BuddyHwView {
             habitat_active,
             minigame_frame,
@@ -2058,6 +1926,7 @@ mod tests {
             pose: "working",
             animation: "typing",
             biome_id: "ancient-temple",
+            biome_palette,
             quip: None,
             stats: TamagotchiStats::default(),
             buddy_root: Path::new("/tmp/owo-hw-push-test-root"),

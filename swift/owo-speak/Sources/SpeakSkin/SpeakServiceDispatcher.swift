@@ -415,7 +415,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
     /// Updates global `display.biome` across all 14 canonical `BiomePack`s via `role=client` `config.set`
     /// (and resets stale `speak.skin` to `"auto"`), or persists locally in LKG when standalone.
-    /// Under `NATIVE_MINIMAL_ONLY`, allows switching among the 4 clean minimal packs while refusing pixel biomes.
+    /// Under `NATIVE_MINIMAL_ONLY`, allows switching among the 5 canonical minimal packs while refusing pixel biomes.
     @discardableResult
     public func applyGlobalDisplayBiome(_ rawBiome: String) throws -> SpeakRuntimeConfig {
         let (persisted, callbacks) = try configMutationLock.withLock {
@@ -778,7 +778,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
             let normalized = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let targetBiome: String?
-            if SpeakRuntimeConfig.supportedBiomes.contains(normalized) {
+            if SpeakRuntimeConfig.isSupportedBiome(normalized) {
                 targetBiome = normalized
             } else {
                 switch normalized {
@@ -793,7 +793,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                     targetBiome = nil
                 default:
                     throw OwoCtlError.invalidParams(
-                        "unsupported speak.skin_set value '\(requested)' (expected one of the 14 BiomePack slugs, 'native-minimal', 'pixel-biome', or 'auto')"
+                        "unsupported speak.skin_set value '\(requested)' (expected a canonical or installed BiomePack slug, 'native-minimal', 'pixel-biome', or 'auto')"
                     )
                 }
             }

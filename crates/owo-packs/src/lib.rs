@@ -10,6 +10,7 @@
 //! - `owo.skin-pack.v1`
 
 mod audio;
+mod catalog;
 mod color;
 mod error;
 mod fs_safe;
@@ -20,7 +21,12 @@ mod validate;
 
 use std::path::PathBuf;
 
-pub use color::wcag_contrast_ratio;
+pub use catalog::{
+    builtin_all_biomes, builtin_biome_by_id, builtin_minimal_biomes, default_biome_descriptor,
+    is_builtin_minimal_biome, resolve_biome_descriptor, resolve_biome_palette, BiomeDescriptor,
+    ResolvedBiomePalette, Rgba8, DEFAULT_BIOME_ID,
+};
+pub use color::{parse_color, wcag_contrast_ratio, Rgba};
 pub use error::PackError;
 pub use fs_safe::install_pack;
 pub use model::*;

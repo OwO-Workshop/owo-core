@@ -416,11 +416,12 @@ fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_mot
 
     for biome_id in common::SHIPPED_BIOME_IDS {
         let theme = reg.resolve(biome_id);
+        let art = theme.biome_art();
         let t = theme.tokens;
 
         let build = |now_ms: u64, reduce_motion: bool| {
             let mut s = RenderScene::new(720, 500, 1.0, t.bg, "pixel-biome", ChromeStyle::Pixel);
-            append_biome_backdrop(&mut s, biome_id, 720.0, 500.0, now_ms, reduce_motion);
+            append_biome_backdrop(&mut s, art, 720.0, 500.0, now_ms, reduce_motion);
             s.push_quad(SceneQuad::v16_frame(
                 "top", top_bar, t.panel, t.border, true,
             ));
@@ -437,17 +438,17 @@ fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_mot
                 t.border,
                 true,
             ));
-            append_habitat_room_scene(&mut s, biome_id, stage_rect, now_ms, reduce_motion);
+            append_habitat_room_scene(&mut s, art, stage_rect, now_ms, reduce_motion);
             append_primary_frame_ornaments(
                 &mut s,
-                biome_id,
+                art,
                 PrimaryFrameRects::new(top_bar, left_rail, main_term, Some(right_panel)),
                 now_ms,
                 reduce_motion,
             );
-            append_modal_ornaments(&mut s, biome_id, modal_rect, now_ms, reduce_motion);
-            append_helper_hallway_scene(&mut s, biome_id, hallway_rect, now_ms, reduce_motion);
-            append_dressing_room_scene(&mut s, biome_id, dressing_rect, Z_MODAL);
+            append_modal_ornaments(&mut s, art, modal_rect, now_ms, reduce_motion);
+            append_helper_hallway_scene(&mut s, art, hallway_rect, now_ms, reduce_motion);
+            append_dressing_room_scene(&mut s, art, dressing_rect, Z_MODAL);
             s
         };
 
@@ -707,7 +708,7 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
 #[test]
 fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_textures(
 ) -> Result<(), Box<dyn Error>> {
-    let _reg = common::registry_with_shipped_biomes();
+    let reg = common::registry_with_shipped_biomes();
     let mut target = SceneRasterTarget::new()?;
 
     // 1. Helper hallway sconce glows sit ABOVE the hallway backdrop sprite (not occluded!).
@@ -720,7 +721,13 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
         ChromeStyle::Pixel,
     );
     let hallway_rect = Rect::new(10.0, 10.0, 300.0, 44.0);
-    append_helper_hallway_scene(&mut hallway_scene, "ancient-temple", hallway_rect, 0, true);
+    append_helper_hallway_scene(
+        &mut hallway_scene,
+        reg.biome_art("ancient-temple"),
+        hallway_rect,
+        0,
+        true,
+    );
     let rendered = target.render_frame(&hallway_scene)?;
     // Pixel right next to sconce #0 at x=10+45=55, y=10+11=21 should be brightened by the glow
     // vs unlit far-left wall at x=10+10=20, y=10+11=21.
@@ -763,16 +770,16 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
     // 3. Non-finite dimensions must safely early-return instead of looping forever.
     append_biome_backdrop(
         &mut extreme,
-        "ancient-temple",
+        reg.biome_art("ancient-temple"),
         f64::INFINITY,
         500.0,
         0,
         false,
     );
-    append_biome_backdrop(&mut extreme, "space", f64::NAN, 500.0, 0, false);
+    append_biome_backdrop(&mut extreme, reg.biome_art("space"), f64::NAN, 500.0, 0, false);
     append_biome_frame_texture(
         &mut extreme,
-        "cozy-studio",
+        reg.biome_art("cozy-studio"),
         Rect::new(0.0, 0.0, f64::INFINITY, 100.0),
         Z_PANEL,
     );
@@ -792,7 +799,12 @@ fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_t
             "pixel-biome",
             ChromeStyle::Pixel,
         );
-        append_biome_frame_texture(&mut s, biome_id, Rect::new(0.0, 0.0, 100.0, 100.0), Z_PANEL);
+        append_biome_frame_texture(
+            &mut s,
+            reg.biome_art(biome_id),
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Z_PANEL,
+        );
         assert!(
             !s.quads.is_empty(),
             "expected interior frame texture quads for biome '{biome_id}'"

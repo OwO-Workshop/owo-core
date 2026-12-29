@@ -133,3 +133,80 @@ fn pack_validate_route_and_offline_execution_cover_all_seven_pack_kinds() -> Tes
     assert!(bad_res.is_err());
     Ok(())
 }
+
+#[test]
+fn pack_validate_rejects_all_four_buddy_isolation_violations_matching_pack_watcher() -> TestResult {
+    let root = repo_root();
+    let pincer_src = root.join("spec/buddies/pincer");
+    let pincer_json = fs::read_to_string(pincer_src.join("buddy.json"))?;
+    let pincer_png = fs::read(pincer_src.join("sheet.png"))?;
+
+    let stage_buddy = |parent: &Path, dir_name: &str, json: &str| -> Result<PathBuf, std::io::Error> {
+        let dir = parent.join(dir_name);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("buddy.json"), json)?;
+        fs::write(dir.join("sheet.png"), &pincer_png)?;
+        Ok(dir)
+    };
+
+    let run_validate = |dir: &Path| {
+        let mut out = Vec::new();
+        run_cli_with_io(
+            &[
+                "pack".to_owned(),
+                "validate".to_owned(),
+                dir.display().to_string(),
+                "--strict".to_owned(),
+            ],
+            Cursor::new(Vec::<u8>::new()),
+            &mut out,
+        )
+    };
+
+    // Baseline valid 1-file buddy pack passes.
+    let valid_tmp = TempDir::new("buddy_valid")?;
+    let valid_dir = stage_buddy(valid_tmp.path(), "pincer", &pincer_json)?;
+    run_validate(&valid_dir)?;
+
+    // (a) Extra .json file alongside buddy.json.
+    let extra_json_tmp = TempDir::new("buddy_extra_json")?;
+    let extra_json_dir = stage_buddy(extra_json_tmp.path(), "pincer", &pincer_json)?;
+    fs::write(extra_json_dir.join("extra.JSON"), "{}")?;
+    assert!(
+        run_validate(&extra_json_dir).is_err(),
+        "extra .json file alongside buddy.json must fail validation"
+    );
+
+    // (b) Nested overlay subdirectory.
+    let subdir_tmp = TempDir::new("buddy_subdir")?;
+    let subdir_dir = stage_buddy(subdir_tmp.path(), "pincer", &pincer_json)?;
+    fs::create_dir_all(subdir_dir.join("overlay"))?;
+    assert!(
+        run_validate(&subdir_dir).is_err(),
+        "nested overlay/ subdirectory in buddy pack must fail validation"
+    );
+
+    // (c) buddy.id mismatching directory name.
+    let mismatch_tmp = TempDir::new("buddy_mismatch")?;
+    let mismatch_dir = stage_buddy(mismatch_tmp.path(), "wrong_name", &pincer_json)?;
+    assert!(
+        run_validate(&mismatch_dir).is_err(),
+        "buddy.id mismatching directory name must fail validation"
+    );
+
+    // (d) sprite.sheet_path containing a subdirectory slash.
+    let subsheet_tmp = TempDir::new("buddy_subsheet")?;
+    let subsheet_dir = subsheet_tmp.path().join("pincer");
+    fs::create_dir_all(subsheet_dir.join("sub"))?;
+    fs::write(
+        subsheet_dir.join("buddy.json"),
+        pincer_json.replace("\"sheet.png\"", "\"sub/sheet.png\""),
+    )?;
+    fs::write(subsheet_dir.join("sub/sheet.png"), &pincer_png)?;
+    assert!(
+        run_validate(&subsheet_dir).is_err(),
+        "sprite.sheet_path containing subdirectory slash must fail validation"
+    );
+
+    Ok(())
+}

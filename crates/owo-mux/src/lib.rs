@@ -6,6 +6,7 @@ pub mod audio_queue;
 pub mod biome_art;
 pub mod caffeine;
 pub mod clock;
+pub mod display_pack_store;
 pub mod drop_stage;
 pub mod external_view;
 pub mod fps_overlay;

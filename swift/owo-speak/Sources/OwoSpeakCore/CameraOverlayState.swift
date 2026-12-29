@@ -125,10 +125,10 @@ public struct CameraOverlayState: Sendable, Equatable, Hashable, Codable {
         guard supportedSkins.contains(skin) else {
             throw OwoCtlError.invalidParams("unsupported camera overlay skin '\(skin)'")
         }
-        guard supportedBiomes.contains(biome) else {
+        guard SpeakRuntimeConfig.isSupportedBiome(biome) else {
             throw OwoCtlError.invalidParams("unsupported camera overlay biome '\(biome)'")
         }
-        guard supportedPalettes.contains(palette) else {
+        guard SpeakRuntimeConfig.isMinimalBiome(palette) else {
             throw OwoCtlError.invalidParams("unsupported camera overlay palette '\(palette)'")
         }
     }
@@ -202,8 +202,8 @@ public struct CameraOverlayState: Sendable, Equatable, Hashable, Codable {
             elapsedSec = 0
         }
         let safeSkin = supportedSkins.contains(skin) ? skin : "native-minimal"
-        let safeBiome = supportedBiomes.contains(biome) ? biome : SpeakRuntimeConfig.defaultDisplayBiome
-        let safePalette = supportedPalettes.contains(palette) ? palette : SpeakRuntimeConfig.defaultDisplayPalette
+        let safeBiome = SpeakRuntimeConfig.isSupportedBiome(biome) ? biome : SpeakRuntimeConfig.defaultDisplayBiome
+        let safePalette = SpeakRuntimeConfig.isMinimalBiome(palette) ? palette : SpeakRuntimeConfig.defaultDisplayPalette
         return CameraOverlayState(
             enabled: enabled,
             recording: recording,

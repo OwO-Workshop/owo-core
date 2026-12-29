@@ -10,6 +10,7 @@
   "palette": {
     "bg": "#242933",
     "surface": "#272c36",
+    "panel": "#2e3440",
     "chrome": "#343b49",
     "panel2": "#3b4252",
     "term_bg": "#20252e",

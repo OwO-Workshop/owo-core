@@ -42,6 +42,9 @@ pub const Z_MODAL_SCRIM: u8 = 40;
 pub const Z_MODAL: u8 = 50;
 pub const Z_MODAL_ORNAMENT: u8 = 60;
 
+/// Reserved quad kind tag emitted for decorative `z-index: 25` passthrough ornaments.
+pub const ORNAMENT_PASSTHROUGH_KIND: &str = "ornament_z25_passthrough";
+
 /// Canonical Variant `#16` square pixel scrollbar width in logical points (`6px`).
 pub const PIXEL_SCROLLBAR_WIDTH: f64 = 6.0;
 

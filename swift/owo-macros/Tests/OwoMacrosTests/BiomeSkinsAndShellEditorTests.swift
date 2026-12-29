@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import OwoKit
 import XCTest
 @testable import OwoCtlSwift
 @testable import OwoMacros
@@ -261,38 +262,47 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         let emptyParsed = MacroLKGConfig.parse(fromConfigResult: ["config": .object([:])])
         XCTAssertEqual(emptyParsed.displayBiome, "slate-dark")
 
-        // Verify owo.theme.changed event payload application: biome is authoritative, nested display beats appearance,
-        // legacy palette fallback works, and mode-only is ignored.
-        let updatedByBiome = MacroDaemonRunner.applyThemeChangedPayload(
-            ["mode": .string("boring"), "biome": .string("enchanted-forest"), "palette": .string("paper-light")],
-            baseConfig: parsed
-        )
-        XCTAssertEqual(updatedByBiome.displayBiome, "enchanted-forest")
-
-        let updatedByNestedDisplay = MacroDaemonRunner.applyThemeChangedPayload(
-            ["display": .object(["biome": .string("space")]), "appearance.biome": .string("halloween")],
-            baseConfig: parsed
-        )
-        XCTAssertEqual(updatedByNestedDisplay.displayBiome, "space")
-
-        let updatedByLegacyPalette = MacroDaemonRunner.applyThemeChangedPayload(
-            ["mode": .string("boring"), "palette": .string("paper-light")],
-            baseConfig: parsed
-        )
-        XCTAssertEqual(updatedByLegacyPalette.displayBiome, "paper-light")
-
-        let unchangedModeOnly = MacroDaemonRunner.applyThemeChangedPayload(
-            ["mode": .string("boring")],
-            baseConfig: parsed
-        )
-        XCTAssertEqual(unchangedModeOnly, parsed)
-
         // Verify HelloSnapshot themePreset hint helper routes both minimal and pixel packs onto display.biome.
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("cozy-studio", to: .default).displayBiome, "cozy-studio")
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("paper-light", to: .default).displayBiome, "paper-light")
+        XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("high-contrast", to: .default).displayBiome, "high-contrast")
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("owo_brass", to: .default), .default)
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("owo-brass", to: .default), .default)
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("default", to: .default), .default)
+
+        // Verify custom user biome pack installed in $OWO_HOME/packs/biomes/ resolves cleanly without fallback.
+        let customHome = try makeTempDir(prefix: "owo-macros-custom-biome")
+        defer { try? FileManager.default.removeItem(at: customHome) }
+        let packDir = customHome.appendingPathComponent("packs/biomes/custom-sunset", isDirectory: true)
+        try FileManager.default.createDirectory(at: packDir, withIntermediateDirectories: true)
+        try """
+        {
+          "schema": "owo.biome-pack.v2",
+          "id": "custom-sunset",
+          "name": "Custom Sunset",
+          "mode": "pixel",
+          "chrome_style": "pixel",
+          "show_habitat": true,
+          "palette": {
+            "bg": "rgb(28, 16, 36)",
+            "surface": "rgb(42, 24, 54)",
+            "chrome": "rgb(56, 32, 72)",
+            "border": "#a855f7",
+            "accent": "#fb7185",
+            "glow": "rgba(251, 113, 133, 0.5)",
+            "text": "#fff1f2",
+            "muted": "#f9a8d4"
+          }
+        }
+        """.write(to: packDir.appendingPathComponent("biome.json"), atomically: true, encoding: .utf8)
+        let customCatalog = BiomeCatalog.load(owoHome: customHome)
+        let customResolved = MacrosBiomePalette.resolve(biome: "custom-sunset", catalog: customCatalog)
+        XCTAssertEqual(customResolved.id, "custom-sunset")
+        XCTAssertEqual(customResolved.label, "Custom Sunset")
+        XCTAssertTrue(customResolved.usesPixelChrome)
+        XCTAssertEqual(customResolved.bg, MacrosRGBA8(r: 28, g: 16, b: 36))
+        XCTAssertEqual(customResolved.panel, MacrosRGBA8(r: 42, g: 24, b: 54))
+        XCTAssertEqual(customResolved.accent, MacrosRGBA8(r: 0xFB, g: 0x71, b: 0x85))
     }
 
     // MARK: - Ticket #19: Shell Script Macros, UI Edit Flow & Live `owo control` Sync

@@ -359,7 +359,7 @@ final class ZeroWakeupLazyWindowQoSTests: XCTestCase {
                 guard case .req(let p2, "state.publish", _) = try recv() else { throw OwoCtlError.invalidFrame("pub2") }
                 try send(.resOk(id: p2, result: [:]))
                 guard case .req(let sId, "events.subscribe", _) = try recv() else { throw OwoCtlError.invalidFrame("sub") }
-                try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed", "owo.theme.changed"], hubEpoch: 1, seq: 1))))
+                try send(.resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1))))
                 guard case .req(let wId, "state.watch", _) = try recv() else { throw OwoCtlError.invalidFrame("watch") }
                 try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
                 guard case .req(let dId, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("disc") }

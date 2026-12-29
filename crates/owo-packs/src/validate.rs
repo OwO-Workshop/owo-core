@@ -4,8 +4,8 @@ use crate::audio::{
 use crate::color::{check_palette_wcag_aa, parse_color, validate_shadow};
 use crate::error::PackError;
 use crate::fs_safe::{
-    audit_pack_tree_nofollow, open_dir_nofollow, read_rel_file_nofollow, root_entry_is_regular,
-    validate_safe_rel_path,
+    audit_pack_tree_nofollow, fstatat_nofollow, open_dir_nofollow, read_dir_entries_fd,
+    read_rel_file_nofollow, root_entry_is_regular, validate_safe_rel_path,
 };
 use crate::model::{
     AudioPack, AudioRef, BackdropCreatureSpec, BackdropLayersSpec, BackdropParticlesSpec,
@@ -121,6 +121,14 @@ pub fn load_pack(dir: &Path) -> Result<ValidatedPack, PackError> {
 
 /// Validates a pack directory fail-closed (`strict = true` additionally rejects unknown keys).
 pub fn validate_pack(dir: &Path, strict: bool) -> Result<ValidatedPack, PackError> {
+    validate_pack_internal(dir, strict, true)
+}
+
+pub(crate) fn validate_pack_internal(
+    dir: &Path,
+    strict: bool,
+    check_buddy_dir_name: bool,
+) -> Result<ValidatedPack, PackError> {
     let root_fd = open_dir_nofollow(dir)?;
     audit_pack_tree_nofollow(root_fd.as_raw_fd(), dir)?;
 
@@ -128,6 +136,15 @@ pub fn validate_pack(dir: &Path, strict: bool) -> Result<ValidatedPack, PackErro
     let raw_str = read_utf8_rel_file(root_fd.as_raw_fd(), &manifest_file, MAX_MANIFEST_BYTES)?;
 
     let manifest = parse_manifest_named(&manifest_file, &raw_str, strict)?;
+    if let PackManifest::Buddy(buddy) = &manifest {
+        validate_single_file_buddy_dir_fd(
+            root_fd.as_raw_fd(),
+            dir,
+            &manifest_file,
+            buddy,
+            check_buddy_dir_name,
+        )?;
+    }
     let validated_assets = validate_pack_assets(root_fd.as_raw_fd(), &manifest, strict)?;
 
     Ok(ValidatedPack {
@@ -136,6 +153,101 @@ pub fn validate_pack(dir: &Path, strict: bool) -> Result<ValidatedPack, PackErro
         manifest,
         validated_assets,
     })
+}
+
+/// Enforces `CHARTER.md` §5 single-file buddy directory isolation on the pinned `O_NOFOLLOW` fd:
+/// 1. Flat directory (zero overlay subdirectories)
+/// 2. Strictly one `.json` file (case-insensitive on APFS), named `buddy.json`
+/// 3. `buddy.id == dir_name` (when validating an installed/named pack directory)
+/// 4. Local single-directory `buddy.sprite.sheet_path` (no `/` or `..`)
+fn validate_single_file_buddy_dir_fd(
+    root_fd: RawFd,
+    dir: &Path,
+    manifest_file: &str,
+    buddy: &BuddyPersonality,
+    check_dir_name: bool,
+) -> Result<(), PackError> {
+    if manifest_file != "buddy.json" {
+        return Err(PackError::SchemaViolation {
+            field: "buddy.manifest".to_owned(),
+            reason: format!(
+                "buddy directory '{}' must use manifest filename 'buddy.json' (found '{manifest_file}')",
+                dir.display()
+            ),
+        });
+    }
+
+    let entries = read_dir_entries_fd(root_fd, "")?;
+    let mut json_files = Vec::new();
+    for name in entries {
+        let stat = fstatat_nofollow(root_fd, &name, &name)?;
+        let ftype = stat.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFDIR {
+            return Err(PackError::SchemaViolation {
+                field: "buddy.dir".to_owned(),
+                reason: format!(
+                    "buddy directory '{}' must be flat with zero overlay subdirectories (found '{name}')",
+                    dir.display()
+                ),
+            });
+        }
+        if Path::new(&name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            json_files.push(name);
+        }
+    }
+
+    if json_files != ["buddy.json"] {
+        return Err(PackError::SchemaViolation {
+            field: "buddy.dir".to_owned(),
+            reason: format!(
+                "buddy directory '{}' must contain strictly one manifest 'buddy.json' (found {:?})",
+                dir.display(),
+                json_files
+            ),
+        });
+    }
+
+    if check_dir_name {
+        // Resolve `.` / `..` relative paths via canonicalize only when `file_name()` is absent.
+        let resolved_dir;
+        let name_source = if dir.file_name().is_some() {
+            dir
+        } else {
+            resolved_dir = std::fs::canonicalize(dir).map_err(|_| PackError::SchemaViolation {
+                field: "buddy.dir".to_owned(),
+                reason: format!(
+                    "buddy directory '{}' has no resolvable directory name",
+                    dir.display()
+                ),
+            })?;
+            resolved_dir.as_path()
+        };
+        let dir_name = name_source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| PackError::SchemaViolation {
+                field: "buddy.dir".to_owned(),
+                reason: format!(
+                    "buddy directory '{}' has non-UTF-8 or missing directory name",
+                    dir.display()
+                ),
+            })?;
+        if buddy.id != dir_name {
+            return Err(PackError::SchemaViolation {
+                field: "buddy.id".to_owned(),
+                reason: format!(
+                    "buddy id '{}' must match directory name '{dir_name}'",
+                    buddy.id
+                ),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 fn detect_manifest_file(root_fd: RawFd, dir: &Path) -> Result<String, PackError> {
@@ -746,6 +858,7 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
         ("palette.border_hi", &p.border_hi),
         ("palette.term_bg", &p.term_bg),
         ("palette.accent2", &p.accent2),
+        ("palette.panel", &p.panel),
         ("palette.panel2", &p.panel2),
         ("palette.ok", &p.ok),
         ("palette.warn", &p.warn),
@@ -766,7 +879,7 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
             parse_color("palette.scrollbar_track", track)?;
         }
     }
-    check_palette_wcag_aa(&p.text, &p.bg, &p.surface, &p.chrome)?;
+    check_palette_wcag_aa(&p.text, &p.bg, &p.surface, &p.chrome, p.panel.as_deref())?;
 
     if let Some(fs_cfg) = &biome.frame_style {
         check_no_extra("biome.frame_style", &fs_cfg.extra, strict)?;

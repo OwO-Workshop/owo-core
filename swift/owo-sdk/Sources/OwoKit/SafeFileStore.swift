@@ -149,7 +149,7 @@ public enum SafeFileStore {
         }
         defer { _ = Darwin.close(dirFD) }
 
-        let fd = Darwin.openat(dirFD, leafName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.openat(dirFD, leafName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             let code = errno
             if code == ENOENT {

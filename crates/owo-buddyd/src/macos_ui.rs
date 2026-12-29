@@ -28,7 +28,7 @@ use crate::care::{CareAction, HEARTS_MAX};
 use crate::error::BuddyError;
 use crate::service::{run_owod_service_loop_with_wake, BuddyService, BuddyServiceConfig};
 use crate::studio::{
-    display_buddy_root, render_pixel_head_template_rgba, render_studio_heart_rgba,
+    display_buddy_root, render_pixel_head_template_rgba, render_studio_heart_rgba_for_palette,
     should_close_on_status_click, step_studio_sync, BuddyStudioLayout, BuddyStudioPalette,
     BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient, StudioConnectionState,
     StudioControlTransport, StudioRect, StudioSyncOutcome, STUDIO_POLL_TIMEOUT,
@@ -380,8 +380,11 @@ fn build_pixel_head_status_image() -> Result<OwnedObjc, BuddyError> {
 }
 
 /// Builds a crisp 2× Retina (`54×48` px -> `27×24` pt) biome-styled Minecraft pixel heart `NSImage`.
-fn build_biome_heart_image(biome_id: &str, filled: bool) -> Result<OwnedObjc, BuddyError> {
-    let (width, height, rgba) = render_studio_heart_rgba(biome_id, filled, 6);
+fn build_biome_heart_image(
+    pal: &BuddyStudioPalette,
+    filled: bool,
+) -> Result<OwnedObjc, BuddyError> {
+    let (width, height, rgba) = render_studio_heart_rgba_for_palette(pal, filled, 6);
     build_rgba_ns_image(
         width,
         height,
@@ -396,7 +399,6 @@ fn build_biome_heart_image(biome_id: &str, filled: bool) -> Result<OwnedObjc, Bu
 
 fn make_heart_button(
     frame: NSRect,
-    biome_id: &str,
     filled: bool,
     tag: isize,
     target: NonNull<c_void>,
@@ -411,7 +413,7 @@ fn make_heart_button(
     let btn = unsafe { msg_send!(alloc, sel_init, (frame, NSRect) => Option<NonNull<c_void>>) }
         .ok_or_else(|| BuddyError::InvalidParams("NSButton initWithFrame: nil".into()))?;
     let _ = unsafe { msg_send!(btn, sel_autorelease => Option<NonNull<c_void>>) };
-    let img = build_biome_heart_image(biome_id, filled)?;
+    let img = build_biome_heart_image(pal, filled)?;
     let empty_title = ns_string("")?;
     let sel_action = get_sel(c"handleAction:")?;
     unsafe {
@@ -835,7 +837,7 @@ fn update_status_bar_tooltip(state: &MainThreadUiState) -> Result<(), BuddyError
 
 fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
     let _pool = AutoreleasePool::push();
-    let pal = BuddyStudioPalette::for_biome(&state.vm.snapshot.display_biome);
+    let pal = BuddyStudioPalette::for_snapshot(&state.vm.snapshot);
 
     // Update panel window level (`NSNormalWindowLevel` = 0 vs `NSFloatingWindowLevel` = 3) and
     // match NSAppearance to light vs. dark biome surfaces so button titles stay legible on `paper-light`.
@@ -1103,7 +1105,6 @@ fn render_buddy_tab(
             state.content_host,
             make_heart_button(
                 NSRect::new(hx, row_y, heart_btn_w, heart_btn_h),
-                &snap.display_biome,
                 filled,
                 TAG_CARE_PET,
                 state.handler,

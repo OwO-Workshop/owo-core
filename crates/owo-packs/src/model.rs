@@ -326,6 +326,8 @@ pub struct Palette {
     #[serde(default)]
     pub accent2: Option<String>,
     #[serde(default)]
+    pub panel: Option<String>,
+    #[serde(default)]
     pub panel2: Option<String>,
     #[serde(default)]
     pub ok: Option<String>,

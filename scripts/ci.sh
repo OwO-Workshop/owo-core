@@ -73,8 +73,9 @@ cargo test --locked --all-features -p owo-mux --test control_parity -- --show-ou
 echo "==> [2/8] cargo clippy --workspace --locked --all-targets --all-features -- -D warnings"
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
-echo "==> [3/8] Schema & workspace component manifest validation"
+echo "==> [3/8] Schema, BiomeCatalog codegen & workspace component manifest validation"
 python3 scripts/validate-schemas.py
+python3 -B scripts/gen_biome_catalog.py --check
 
 echo "==> [4/8] Micro-benchmark smoke gate (buddy_sprites_bench --test)"
 cargo test -p owo-mux --locked --all-features --bench buddy_sprites_bench -- --test
@@ -100,7 +101,7 @@ if [ "$WITH_JAVA" -eq 1 ]; then
 fi
 python3 -B scripts/test_owo_packaging.py
 python3 -B scripts/test_codesign_owo.py
-# #297 / #537: embedded-fun-assets must stay deleted and all 14 built-in biome packs must validate strictly.
+# #297 / #537 / #589: embedded-fun-assets must stay deleted and all 15 built-in biome packs must validate strictly.
 for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watch.sh scripts/cutting_edge.py; do
   if grep -Fq 'embedded-fun-assets' "$check_file"; then
     echo "ERROR: $check_file must not reference deleted embedded-fun-assets feature (#297)" >&2
@@ -112,6 +113,7 @@ SHIPPED_BIOMES=(
   graphite
   paper-light
   nord-clean
+  high-contrast
   ancient-temple
   space
   christmas

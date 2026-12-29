@@ -785,21 +785,11 @@ fn studio_poll_timeout_is_bounded_on_hung_socket() -> Result<(), Box<dyn std::er
 fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use owo_buddyd::{
-        BuddyStudioPalette, FleetHealthSummary, filter_studio_biome_packs,
+        BuddyStudioPalette, FleetHealthSummary, PublishedBiomePalette,
         should_close_on_status_click, summarize_fleet_health,
     };
 
-    // 1. Non-pack entries `clean-studio` / `pixel-biome` are never prepended or kept.
-    let packs = filter_studio_biome_packs([
-        "clean-studio",
-        "Clean-Studio",
-        "pixel-biome",
-        "PIXEL-BIOME",
-        "Space",
-        "ancient-temple",
-        "space",
-    ]);
-    assert_eq!(packs, vec!["ancient-temple".to_owned(), "space".to_owned()]);
+    // 1. Default snapshot starts with an empty biome list (no fabricated non-pack entries).
     assert!(
         owo_buddyd::BuddyStudioSnapshot::default()
             .available_biomes
@@ -807,7 +797,7 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
         "default snapshot must not fabricate clean-studio/pixel-biome entries"
     );
 
-    // 2. Live biome palette varies dynamically across pixel AND minimal clean biomes.
+    // 2. Live biome palette varies dynamically across pixel AND minimal clean biomes (incl. high-contrast).
     let temple = BuddyStudioPalette::for_biome("ancient-temple");
     let space = BuddyStudioPalette::for_biome("space");
     let sakura = BuddyStudioPalette::for_biome("sakura-shrine");
@@ -815,6 +805,7 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
     let graphite = BuddyStudioPalette::for_biome("graphite");
     let paper = BuddyStudioPalette::for_biome("paper-light");
     let nord = BuddyStudioPalette::for_biome("nord-clean");
+    let hc = BuddyStudioPalette::for_biome("high-contrast");
     assert_ne!(temple.accent, space.accent);
     assert_ne!(space.accent, sakura.accent);
     assert_ne!(temple.root_bg, space.root_bg);
@@ -822,13 +813,62 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
     assert_eq!(graphite.biome_label, "GRAPHITE");
     assert_eq!(paper.biome_label, "PAPER LIGHT");
     assert_eq!(nord.biome_label, "NORD CLEAN");
+    assert_eq!(hc.biome_label, "HIGH CONTRAST");
+    assert_eq!(hc.root_bg, (0, 0, 0));
+    assert_eq!(hc.text, (255, 255, 255));
+    assert_eq!(hc.accent, (0xFF, 0xD6, 0x0A));
     assert!(paper.is_light(), "paper-light must trigger light AppKit appearance");
     assert!(!slate.is_light());
     assert!(!graphite.is_light());
     assert!(!nord.is_light());
+    assert!(!hc.is_light());
     assert!(!temple.is_light());
     assert_ne!(slate.root_bg, paper.root_bg);
     assert_ne!(slate.accent, nord.accent);
+
+    // 2b. P3.3 counterexample: custom minimal biome pack (`mode: "boring"`, `show_habitat: false`,
+    // `buddy.enabled: true`) renders "Habitat: Inactive (custom-minimal)" from published
+    // `habitat_active == false` and themes chrome with `custom-minimal` tokens.
+    let custom_minimal_pal = PublishedBiomePalette {
+        id: "custom-minimal".to_owned(),
+        label: "CUSTOM MINIMAL".to_owned(),
+        bg_rgb: [0x11, 0x18, 0x27],
+        panel_rgb: [0x1F, 0x29, 0x37],
+        track_rgb: [0x37, 0x41, 0x51],
+        border_rgb: [0x4B, 0x55, 0x63],
+        accent_rgb: [0x10, 0xB9, 0x81],
+        accent2_rgb: [0x38, 0xBD, 0xF8],
+        warn_rgb: [0xF5, 0x9E, 0x0B],
+        err_rgb: [0xEF, 0x44, 0x44],
+        text_rgb: [0xF9, 0xFA, 0xFB],
+        dim_rgb: [0x9C, 0xA3, 0xAF],
+    };
+    let custom_snap = owo_buddyd::BuddyStudioSnapshot {
+        connected: true,
+        display_biome: "custom-minimal".to_owned(),
+        buddy_enabled: true,
+        habitat_active: false,
+        active_biome_palette: Some(custom_minimal_pal),
+        ..owo_buddyd::BuddyStudioSnapshot::default()
+    };
+    let mut vm = owo_buddyd::BuddyStudioViewModel::new("studio-fixture".to_owned());
+    vm.snapshot = custom_snap;
+    vm.connection_state = owo_buddyd::StudioConnectionState::Connected;
+    assert!(
+        vm.habitat_status_label()
+            .starts_with("Habitat: Inactive (custom-minimal)"),
+        "expected Inactive habitat status for custom minimal pack, got: {}",
+        vm.habitat_status_label()
+    );
+    assert!(
+        vm.display_biome_badge_text()
+            .contains("CUSTOM MINIMAL (custom-minimal)"),
+        "expected custom biome label in Studio badge, got: {}",
+        vm.display_biome_badge_text()
+    );
+    let resolved_studio_pal = BuddyStudioPalette::for_snapshot(&vm.snapshot);
+    assert_eq!(resolved_studio_pal.root_bg, (0x11, 0x18, 0x27));
+    assert_eq!(resolved_studio_pal.accent, (0x10, 0xB9, 0x81));
 
     // 3. 1-click menu-bar toggle predicate: unfocused panel opens/activates on click 1 instead of closing.
     assert!(!should_close_on_status_click(false, false, false, false));
@@ -1136,4 +1176,151 @@ fn summarize_fleet_health_prefers_authd_fleet_health_projection() {
     assert_eq!(summary.total_daemons, 5);
     assert_eq!(summary.version_mismatch_count, 1);
     assert_eq!(summary.permissions_needing_action, 2);
+}
+
+#[test]
+fn studio_palette_and_oled_use_canonical_panel_token_and_mixed_version_habitat_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    // Verify `panel_rgb` on both OledBiomePalette and PublishedBiomePalette matches `p.panel`
+    // (NOT `p.surface`) across all 5 canonical minimal biomes including Variant #16 elevated panels.
+    for desc in owo_packs::builtin_minimal_biomes() {
+        let oled = owo_buddyd::hw_push::OledBiomePalette::from_descriptor(desc);
+        let published = owo_buddyd::PublishedBiomePalette::from_descriptor(desc);
+        let expected_panel = desc.palette.panel.to_rgb8();
+        assert_eq!(oled.panel_rgb, expected_panel, "OLED panel_rgb mismatch for {}", desc.id);
+        assert_eq!(
+            published.panel_rgb,
+            [expected_panel.0, expected_panel.1, expected_panel.2],
+            "PublishedBiomePalette panel_rgb mismatch for {}",
+            desc.id
+        );
+    }
+
+    // Mixed-version backward compat: an older `owo-buddyd` omitting `habitat_active` from
+    // `buddy.status` and `buddy.ambient` must still report Habitat Active for pixel biomes
+    // rather than coercing `#[serde(default)]` `false` as authoritative.
+    let tmp = TempDir::new("mixed-ver-habitat")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let socket_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server = HubServer::bind(&socket_path, hub)?;
+
+    {
+        let mut admin = connect_inspector(&socket_path)?;
+        let mut set_map = Map::new();
+        set_map.insert(
+            "entries".into(),
+            json!([
+                { "key": "display.biome", "value": "ancient-temple" },
+                { "key": "buddy.enabled", "value": true }
+            ]),
+        );
+        let _ = admin.call("config.set", set_map)?;
+    }
+
+    // Publish an older-schema `buddy.ambient` payload that omits `habitat_active` entirely.
+    let old_ambient = json!({
+        "pack_rev": 1,
+        "index_blake3": "0".repeat(64),
+        "display_biome": "ancient-temple",
+        "buddy_enabled": true,
+        "active_buddy_id": "pincer",
+        "active_buddy_label": "Pincer",
+        "pose": "cozy",
+        "animation": "idle",
+        "sleeping": false,
+        "stats": { "happiness": 80, "energy": 80, "focus_xp": 0, "hearts": 3 },
+        "hearts": 3
+    });
+    let mut mock_buddy = CtlClient::connect_with_policy(
+        &socket_path,
+        Duration::from_secs(2),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = mock_buddy.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("buddy".to_owned()),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("legacy-buddy-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into()],
+        features: vec![FEATURE_RPC_CANCEL.into()],
+        required_features: Vec::new(),
+    })?;
+    let reg = owo_ctl::RegisterParams {
+        service_id: BUDDY_SERVICE_ID.to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        abilities: owo_buddyd::build_ability_manifest(),
+        capabilities: vec!["commands".into(), "state".into()],
+        pid,
+        host_id: None,
+        extra: Map::new(),
+    };
+    if let Value::Object(reg_map) = serde_json::to_value(&reg)? {
+        let _ = mock_buddy.call("service.register", reg_map)?;
+    }
+    let mut sp = Map::new();
+    sp.insert("service_id".into(), json!(BUDDY_SERVICE_ID));
+    sp.insert("key".into(), json!("buddy.ambient"));
+    sp.insert("payload".into(), old_ambient);
+    let _ = mock_buddy.call("state.publish", sp)?;
+    let mut mock_stream = mock_buddy.into_inner();
+    mock_stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let responder = thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            if let Ok(owo_ctl::Envelope::Req { id, method, params }) =
+                owo_ctl::read_frame(&mut mock_stream, MAX_FRAME_BYTES)
+            {
+                if method == "service.call" {
+                    let cmd = params
+                        .get("action")
+                        .or_else(|| params.get("command"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let payload = match cmd {
+                        "status" | "buddy.status" => json!({
+                            "display_biome": "ancient-temple",
+                            "buddy_enabled": true,
+                            "active_buddy_id": "pincer"
+                        }),
+                        "list" | "buddy.list" => json!({ "buddies": [] }),
+                        "gear_list" | "buddy.gear_list" => json!({ "gear": [] }),
+                        _ => json!({}),
+                    };
+                    if let Value::Object(result) = payload {
+                        let _ = owo_ctl::write_frame(
+                            &mut mock_stream,
+                            &owo_ctl::Envelope::ResOk { id, result },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    let client = OwodStudioClient::with_timeout(socket_path.clone(), Duration::from_secs(2));
+    let snap = client.fetch_snapshot()?;
+    stop.store(true, Ordering::Release);
+    let _ = responder.join();
+    server.stop();
+
+    assert_eq!(snap.display_biome, "ancient-temple");
+    assert!(
+        snap.habitat_active,
+        "older daemon omitting habitat_active must fall back to true for pixel biome 'ancient-temple'"
+    );
+    Ok(())
 }

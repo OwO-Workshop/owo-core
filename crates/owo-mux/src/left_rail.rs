@@ -12,7 +12,7 @@ use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle, ALL_BUDDIES};
 use crate::biome_art::{
     append_biome_frame_texture, append_habitat_hearts, append_habitat_room_scene_with_props,
-    build_delete_fx_overlay, HabitatPropRenderState, HABITAT_HEARTS_MAX,
+    build_delete_fx_overlay, BiomeArtHandle, HabitatPropRenderState, HABITAT_HEARTS_MAX,
 };
 use crate::headless::{SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
 use crate::palette::ResolvedTheme;
@@ -378,10 +378,22 @@ pub struct HabitatPropFsmView {
 /// - Any explicit hat variant is returned unchanged.
 #[must_use]
 pub fn resolve_habitat_hat(hat: BuddyHat, biome_id: &str, buddy_gear_enabled: bool) -> BuddyHat {
+    resolve_habitat_hat_with_art(hat, biome_id, None, buddy_gear_enabled)
+}
+
+/// Resolves a buddy hat for `biome_id`, honoring an optional instance-local [`BiomeArtHandle`]'s
+/// declared `biome_auto_hat` before canonical defaults.
+#[must_use]
+pub fn resolve_habitat_hat_with_art(
+    hat: BuddyHat,
+    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
+    buddy_gear_enabled: bool,
+) -> BuddyHat {
     match hat {
         BuddyHat::Auto if buddy_gear_enabled => {
-            if let Some(slug) = crate::biome_art::biome_auto_hat_slug(biome_id) {
-                return BuddyHat::from_id(&slug);
+            if let Some(slug) = crate::biome_art::biome_auto_hat_slug(art) {
+                return BuddyHat::from_id(slug);
             }
             match biome_id {
                 "christmas" => BuddyHat::Santa,
@@ -555,6 +567,17 @@ impl HabitatState {
     #[must_use]
     pub fn effective_hat_with_gear(&self, biome_id: &str, buddy_gear_enabled: bool) -> BuddyHat {
         resolve_habitat_hat(self.hat, biome_id, buddy_gear_enabled)
+    }
+
+    /// Resolves effective hat for `biome_id` using an optional instance-local [`BiomeArtHandle`].
+    #[must_use]
+    pub fn effective_hat_with_gear_and_art(
+        &self,
+        biome_id: &str,
+        art: Option<&BiomeArtHandle>,
+        buddy_gear_enabled: bool,
+    ) -> BuddyHat {
+        resolve_habitat_hat_with_art(self.hat, biome_id, art, buddy_gear_enabled)
     }
 
     /// Projected prop FSM render state passed into [`append_habitat_room_scene_with_props`].
@@ -3752,7 +3775,7 @@ impl LeftRailState {
             .with_z_layer(Z_PANEL),
         );
         if is_pixel {
-            append_biome_frame_texture(scene, &theme.palette_id, bounds, Z_PANEL);
+            append_biome_frame_texture(scene, theme.biome_art(), bounds, Z_PANEL);
         }
 
         let pad = 10.0;
@@ -3810,7 +3833,7 @@ impl LeftRailState {
         );
         append_habitat_room_scene_with_props(
             scene,
-            &theme.palette_id,
+            theme.biome_art(),
             inner_stage,
             opts.now_ms,
             opts.reduce_motion,
@@ -3878,9 +3901,11 @@ impl LeftRailState {
         let (pose, frame_col) =
             self.habitat_buddy_pose_and_col(opts.now_ms, scene.anim_seed, opts.reduce_motion);
         let badge = self.habitat_buddy_badge();
-        let effective_hat = self
-            .habitat
-            .effective_hat_with_gear(&theme.palette_id, opts.buddy_gear_enabled);
+        let effective_hat = self.habitat.effective_hat_with_gear_and_art(
+            &theme.palette_id,
+            theme.biome_art(),
+            opts.buddy_gear_enabled,
+        );
         let buddy_rect = Rect::new(buddy_x, buddy_y, 40.0, 40.0);
 
         let catalog: &BuddyCatalog = match opts.buddy_catalog {
@@ -3998,7 +4023,7 @@ impl LeftRailState {
 
         let hearts_rect = append_habitat_hearts(
             scene,
-            &theme.palette_id,
+            theme.biome_art(),
             "habitat_heart",
             inner_stage,
             self.habitat.hearts(),
@@ -4713,7 +4738,7 @@ impl LeftRailState {
                 );
                 Some(build_delete_fx_overlay(
                     &sess.id,
-                    &theme.palette_id,
+                    theme.biome_art(),
                     theme.chrome_style,
                     opts.reduce_motion,
                     elapsed_ms,
@@ -5605,8 +5630,8 @@ fn resolve_prop_side_for_biome(biome_id: &str, prop_id: &str) -> HabitatPropSide
     if prop_id == cur_r.prop_id {
         return HabitatPropSide::Right;
     }
-    for id in crate::biome_art::loaded_biome_ids() {
-        let (l, r) = HabitatState::biome_props(&id);
+    for desc in owo_packs::builtin_all_biomes() {
+        let (l, r) = HabitatState::biome_props(&desc.id);
         if prop_id == l.prop_id {
             return HabitatPropSide::Left;
         }

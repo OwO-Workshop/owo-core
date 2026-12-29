@@ -1,4 +1,5 @@
 import Foundation
+import OwoKit
 import OwoSpeakCore
 
 /// Supported built-in `SpeakSkin` identifiers.
@@ -48,12 +49,13 @@ public enum SpeakBiomeID: String, Sendable, Equatable, Codable, CaseIterable {
     }
 }
 
-/// Canonical Boring palette slugs matching `owo-core/crates/owo-mux/src/palette.rs`.
+/// Canonical minimal palette slugs mirrored from `OwoKit.BiomeCatalog`.
 public enum SpeakBoringPaletteID: String, Sendable, Equatable, Codable, CaseIterable {
     case slateDark = "slate-dark"
     case graphite = "graphite"
     case paperLight = "paper-light"
     case nordClean = "nord-clean"
+    case highContrast = "high-contrast"
 
     public static func resolve(_ raw: String?) -> SpeakBoringPaletteID {
         guard let raw else { return .slateDark }
@@ -61,7 +63,7 @@ public enum SpeakBoringPaletteID: String, Sendable, Equatable, Codable, CaseIter
     }
 }
 
-/// Exact RGB token mirror of `owo-mux/src/palette.rs` for all 10 Fun biomes and 4 Boring palettes.
+/// Thin Speak color adapter over `OwoKit.BiomeCatalog` (canonical + custom user biome packs).
 public struct SpeakThemeTokens: Sendable, Equatable {
     public let bg: RGBA8Color
     public let panel: RGBA8Color
@@ -80,281 +82,45 @@ public struct SpeakThemeTokens: Sendable, Equatable {
     public let borderPx: Double
     public let isLight: Bool
 
-    public static func boring(_ palette: SpeakBoringPaletteID) -> SpeakThemeTokens {
-        switch palette {
-        case .slateDark:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x0F, g: 0x11, b: 0x17),
-                panel: RGBA8Color(r: 0x16, g: 0x19, b: 0x22),
-                panel2: RGBA8Color(r: 0x1E, g: 0x22, b: 0x2E),
-                border: RGBA8Color(r: 0x2B, g: 0x32, b: 0x42),
-                borderHi: RGBA8Color(r: 0x42, g: 0x4D, b: 0x66),
-                text: RGBA8Color(r: 0xE6, g: 0xEA, b: 0xF2),
-                muted: RGBA8Color(r: 0x8B, g: 0x95, b: 0xA8),
-                accent: RGBA8Color(r: 0x5B, g: 0x8D, b: 0xEF),
-                accent2: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8),
-                ok: RGBA8Color(r: 0x34, g: 0xD3, b: 0x99),
-                warn: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B),
-                err: RGBA8Color(r: 0xF8, g: 0x71, b: 0x71),
-                idle: RGBA8Color(r: 0x6B, g: 0x72, b: 0x80),
-                glow: RGBA8Color(r: 0x5B, g: 0x8D, b: 0xEF, a: 46),
-                borderPx: 1.0,
-                isLight: false
-            )
-        case .graphite:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x14, g: 0x14, b: 0x16),
-                panel: RGBA8Color(r: 0x1C, g: 0x1C, b: 0x20),
-                panel2: RGBA8Color(r: 0x25, g: 0x25, b: 0x2B),
-                border: RGBA8Color(r: 0x32, g: 0x32, b: 0x3A),
-                borderHi: RGBA8Color(r: 0x52, g: 0x52, b: 0x5E),
-                text: RGBA8Color(r: 0xEC, g: 0xEC, b: 0xEF),
-                muted: RGBA8Color(r: 0x93, g: 0x93, b: 0x9F),
-                accent: RGBA8Color(r: 0xA1, g: 0xA1, b: 0xAA),
-                accent2: RGBA8Color(r: 0x71, g: 0x71, b: 0x7A),
-                ok: RGBA8Color(r: 0x4A, g: 0xDE, b: 0x80),
-                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
-                err: RGBA8Color(r: 0xF8, g: 0x71, b: 0x71),
-                idle: RGBA8Color(r: 0x71, g: 0x71, b: 0x7A),
-                glow: RGBA8Color(r: 0xA1, g: 0xA1, b: 0xAA, a: 36),
-                borderPx: 1.0,
-                isLight: false
-            )
-        case .paperLight:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0xF3, g: 0xF4, b: 0xF6),
-                panel: RGBA8Color(r: 0xFF, g: 0xFF, b: 0xFF),
-                panel2: RGBA8Color(r: 0xEE, g: 0xF0, b: 0xF4),
-                border: RGBA8Color(r: 0xD0, g: 0xD5, b: 0xDD),
-                borderHi: RGBA8Color(r: 0x98, g: 0xA2, b: 0xB3),
-                text: RGBA8Color(r: 0x10, g: 0x18, b: 0x28),
-                muted: RGBA8Color(r: 0x47, g: 0x54, b: 0x67),
-                accent: RGBA8Color(r: 0x25, g: 0x63, b: 0xEB),
-                accent2: RGBA8Color(r: 0x02, g: 0x84, b: 0xC7),
-                ok: RGBA8Color(r: 0x15, g: 0x80, b: 0x3D),
-                warn: RGBA8Color(r: 0xB4, g: 0x53, b: 0x09),
-                err: RGBA8Color(r: 0xB9, g: 0x1C, b: 0x1C),
-                idle: RGBA8Color(r: 0x66, g: 0x70, b: 0x85),
-                glow: RGBA8Color(r: 0x25, g: 0x63, b: 0xEB, a: 36),
-                borderPx: 1.0,
-                isLight: true
-            )
-        case .nordClean:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x24, g: 0x29, b: 0x33),
-                panel: RGBA8Color(r: 0x2E, g: 0x34, b: 0x40),
-                panel2: RGBA8Color(r: 0x3B, g: 0x42, b: 0x52),
-                border: RGBA8Color(r: 0x43, g: 0x4C, b: 0x5E),
-                borderHi: RGBA8Color(r: 0x61, g: 0x6E, b: 0x88),
-                text: RGBA8Color(r: 0xEC, g: 0xEF, b: 0xF4),
-                muted: RGBA8Color(r: 0x9A, g: 0xA7, b: 0xBD),
-                accent: RGBA8Color(r: 0x88, g: 0xC0, b: 0xD0),
-                accent2: RGBA8Color(r: 0x81, g: 0xA1, b: 0xC1),
-                ok: RGBA8Color(r: 0xA3, g: 0xBE, b: 0x8C),
-                warn: RGBA8Color(r: 0xEB, g: 0xCB, b: 0x8B),
-                err: RGBA8Color(r: 0xBF, g: 0x61, b: 0x6A),
-                idle: RGBA8Color(r: 0x7B, g: 0x88, b: 0xA1),
-                glow: RGBA8Color(r: 0x88, g: 0xC0, b: 0xD0, a: 46),
-                borderPx: 1.0,
-                isLight: false
-            )
+    public init(from descriptor: BiomeDescriptor) {
+        let p = descriptor.palette
+        self.bg = RGBA8Color(p.bg)
+        self.panel = RGBA8Color(p.panel)
+        self.panel2 = RGBA8Color(p.panel2)
+        self.border = RGBA8Color(p.border)
+        self.borderHi = RGBA8Color(p.borderHi)
+        self.text = RGBA8Color(p.text)
+        self.muted = RGBA8Color(p.muted)
+        self.accent = RGBA8Color(p.accent)
+        self.accent2 = RGBA8Color(p.accent2)
+        self.ok = RGBA8Color(p.ok)
+        self.warn = RGBA8Color(p.warn)
+        self.err = RGBA8Color(p.err)
+        self.idle = RGBA8Color(p.idle)
+        self.glow = RGBA8Color(p.glow)
+        self.borderPx = p.borderPx
+        self.isLight = p.isLight
+    }
+
+    public static func resolve(
+        biome rawID: String?,
+        catalog: BiomeCatalog? = nil
+    ) -> SpeakThemeTokens {
+        if let catalog {
+            return SpeakThemeTokens(from: catalog.resolve(rawID))
         }
+        if let canonical = BiomeCatalog.canonicalDescriptor(for: rawID) {
+            return SpeakThemeTokens(from: canonical)
+        }
+        return SpeakThemeTokens(from: BiomeCatalog.load().resolve(rawID))
+    }
+
+    public static func boring(_ palette: SpeakBoringPaletteID) -> SpeakThemeTokens {
+        SpeakThemeTokens(from: BiomeCatalog.shared.resolve(palette.rawValue))
     }
 
     public static func fun(_ biome: SpeakBiomeID) -> SpeakThemeTokens {
-        let errCol = RGBA8Color(r: 0xF8, g: 0x71, b: 0x71)
-        switch biome {
-        case .ancientTemple:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x14, g: 0x10, b: 0x0D),
-                panel: RGBA8Color(r: 0x1F, g: 0x19, b: 0x15),
-                panel2: RGBA8Color(r: 0x2A, g: 0x21, b: 0x1B),
-                border: RGBA8Color(r: 0x63, g: 0x4D, b: 0x39),
-                borderHi: RGBA8Color(r: 0xA3, g: 0x7F, b: 0x59),
-                text: RGBA8Color(r: 0xF6, g: 0xEE, b: 0xDC),
-                muted: RGBA8Color(r: 0xB8, g: 0xA3, b: 0x8B),
-                accent: RGBA8Color(r: 0xFF, g: 0x9F, b: 0x1C),
-                accent2: RGBA8Color(r: 0x84, g: 0xCC, b: 0x16),
-                ok: RGBA8Color(r: 0x84, g: 0xCC, b: 0x16),
-                warn: RGBA8Color(r: 0xFF, g: 0x9F, b: 0x1C),
-                err: errCol,
-                idle: RGBA8Color(r: 0x9C, g: 0x8F, b: 0x80),
-                glow: RGBA8Color(r: 0xFF, g: 0x9F, b: 0x1C, a: 122),
-                borderPx: 2.0,
-                isLight: false
-            )
-        case .space:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x07, g: 0x0B, b: 0x14),
-                panel: RGBA8Color(r: 0x0E, g: 0x17, b: 0x26),
-                panel2: RGBA8Color(r: 0x16, g: 0x22, b: 0x38),
-                border: RGBA8Color(r: 0x2A, g: 0x43, b: 0x65),
-                borderHi: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8),
-                text: RGBA8Color(r: 0xE2, g: 0xF1, b: 0xFF),
-                muted: RGBA8Color(r: 0x84, g: 0xA5, b: 0xC7),
-                accent: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8),
-                accent2: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B),
-                ok: RGBA8Color(r: 0x22, g: 0xD3, b: 0xEE),
-                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
-                err: errCol,
-                idle: RGBA8Color(r: 0x64, g: 0x74, b: 0x8B),
-                glow: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8, a: 133),
-                borderPx: 2.0,
-                isLight: false
-            )
-        case .christmas:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x12, g: 0x17, b: 0x14),
-                panel: RGBA8Color(r: 0x24, g: 0x19, b: 0x14),
-                panel2: RGBA8Color(r: 0x31, g: 0x21, b: 0x19),
-                border: RGBA8Color(r: 0x6B, g: 0x44, b: 0x2E),
-                borderHi: RGBA8Color(r: 0xA1, g: 0x66, b: 0x43),
-                text: RGBA8Color(r: 0xFD, g: 0xF6, b: 0xEC),
-                muted: RGBA8Color(r: 0xC8, g: 0xAD, b: 0x98),
-                accent: RGBA8Color(r: 0xF8, g: 0x71, b: 0x71),
-                accent2: RGBA8Color(r: 0x4A, g: 0xDE, b: 0x80),
-                ok: RGBA8Color(r: 0x4A, g: 0xDE, b: 0x80),
-                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
-                err: errCol,
-                idle: RGBA8Color(r: 0x94, g: 0xA3, b: 0xB8),
-                glow: RGBA8Color(r: 0xF8, g: 0x71, b: 0x71, a: 122),
-                borderPx: 2.0,
-                isLight: false
-            )
-        case .cozyStudio:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x17, g: 0x14, b: 0x12),
-                panel: RGBA8Color(r: 0x23, g: 0x1F, b: 0x1C),
-                panel2: RGBA8Color(r: 0x2D, g: 0x28, b: 0x24),
-                border: RGBA8Color(r: 0x57, g: 0x4E, b: 0x46),
-                borderHi: RGBA8Color(r: 0xD9, g: 0xA0, b: 0x5B),
-                text: RGBA8Color(r: 0xF7, g: 0xF0, b: 0xE6),
-                muted: RGBA8Color(r: 0xB5, g: 0xA7, b: 0x98),
-                accent: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B),
-                accent2: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
-                ok: RGBA8Color(r: 0x86, g: 0xEF, b: 0xAC),
-                warn: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B),
-                err: errCol,
-                idle: RGBA8Color(r: 0xA8, g: 0xA2, b: 0x9E),
-                glow: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B, a: 115),
-                borderPx: 2.0,
-                isLight: false
-            )
-        case .deepOcean:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x04, g: 0x13, b: 0x1A),
-                panel: RGBA8Color(r: 0x08, g: 0x20, b: 0x2C),
-                panel2: RGBA8Color(r: 0x0D, g: 0x2C, b: 0x3B),
-                border: RGBA8Color(r: 0x15, g: 0x5E, b: 0x75),
-                borderHi: RGBA8Color(r: 0x2D, g: 0xD4, b: 0xBF),
-                text: RGBA8Color(r: 0xE6, g: 0xFF, b: 0xFD),
-                muted: RGBA8Color(r: 0x7D, g: 0xD3, b: 0xCF),
-                accent: RGBA8Color(r: 0x2D, g: 0xD4, b: 0xBF),
-                accent2: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8),
-                ok: RGBA8Color(r: 0x2D, g: 0xD4, b: 0xBF),
-                warn: RGBA8Color(r: 0xFB, g: 0x71, b: 0x85),
-                err: errCol,
-                idle: RGBA8Color(r: 0x64, g: 0x87, b: 0x94),
-                glow: RGBA8Color(r: 0x2D, g: 0xD4, b: 0xBF, a: 133),
-                borderPx: 2.0,
-                isLight: false
-            )
-        case .sakuraShrine:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x17, g: 0x0D, b: 0x12),
-                panel: RGBA8Color(r: 0x24, g: 0x14, b: 0x1B),
-                panel2: RGBA8Color(r: 0x31, g: 0x1A, b: 0x24),
-                border: RGBA8Color(r: 0x7F, g: 0x29, b: 0x43),
-                borderHi: RGBA8Color(r: 0xF4, g: 0x72, b: 0xB6),
-                text: RGBA8Color(r: 0xFF, g: 0xF1, b: 0xF5),
-                muted: RGBA8Color(r: 0xD6, g: 0xA4, b: 0xB4),
-                accent: RGBA8Color(r: 0xF4, g: 0x72, b: 0xB6),
-                accent2: RGBA8Color(r: 0xFB, g: 0x71, b: 0x85),
-                ok: RGBA8Color(r: 0xF9, g: 0xA8, b: 0xD4),
-                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
-                err: errCol,
-                idle: RGBA8Color(r: 0x9E, g: 0x76, b: 0x84),
-                glow: RGBA8Color(r: 0xF4, g: 0x72, b: 0xB6, a: 133),
-                borderPx: 2.0,
-                isLight: false
-            )
-        case .cyberArcade:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x0B, g: 0x06, b: 0x14),
-                panel: RGBA8Color(r: 0x15, g: 0x0C, b: 0x26),
-                panel2: RGBA8Color(r: 0x20, g: 0x12, b: 0x38),
-                border: RGBA8Color(r: 0x6D, g: 0x28, b: 0xD9),
-                borderHi: RGBA8Color(r: 0xE8, g: 0x79, b: 0xF9),
-                text: RGBA8Color(r: 0xF5, g: 0xF3, b: 0xFF),
-                muted: RGBA8Color(r: 0xB7, g: 0x9C, b: 0xED),
-                accent: RGBA8Color(r: 0xE8, g: 0x79, b: 0xF9),
-                accent2: RGBA8Color(r: 0x22, g: 0xD3, b: 0xEE),
-                ok: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
-                warn: RGBA8Color(r: 0xFD, g: 0xE0, b: 0x47),
-                err: errCol,
-                idle: RGBA8Color(r: 0x7C, g: 0x6C, b: 0xA6),
-                glow: RGBA8Color(r: 0xE8, g: 0x79, b: 0xF9, a: 140),
-                borderPx: 3.0,
-                isLight: false
-            )
-        case .enchantedForest:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x0B, g: 0x13, b: 0x0E),
-                panel: RGBA8Color(r: 0x15, g: 0x21, b: 0x18),
-                panel2: RGBA8Color(r: 0x1D, g: 0x2E, b: 0x22),
-                border: RGBA8Color(r: 0x4D, g: 0x6B, b: 0x3C),
-                borderHi: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
-                text: RGBA8Color(r: 0xEF, g: 0xFA, b: 0xE9),
-                muted: RGBA8Color(r: 0x9E, g: 0xB8, b: 0x96),
-                accent: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
-                accent2: RGBA8Color(r: 0xC0, g: 0x84, b: 0xFC),
-                ok: RGBA8Color(r: 0x4A, g: 0xDE, b: 0x80),
-                warn: RGBA8Color(r: 0xFD, g: 0xE0, b: 0x47),
-                err: errCol,
-                idle: RGBA8Color(r: 0x76, g: 0x8C, b: 0x72),
-                glow: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35, a: 128),
-                borderPx: 2.0,
-                isLight: false
-            )
-        case .fourthOfJuly:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x0B, g: 0x11, b: 0x24),
-                panel: RGBA8Color(r: 0x13, g: 0x1C, b: 0x38),
-                panel2: RGBA8Color(r: 0x1B, g: 0x27, b: 0x4D),
-                border: RGBA8Color(r: 0x33, g: 0x4E, b: 0x8C),
-                borderHi: RGBA8Color(r: 0x60, g: 0xA5, b: 0xFA),
-                text: RGBA8Color(r: 0xF1, g: 0xF5, b: 0xFF),
-                muted: RGBA8Color(r: 0x9D, g: 0xB4, b: 0xE0),
-                accent: RGBA8Color(r: 0xF4, g: 0x3F, b: 0x5E),
-                accent2: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
-                ok: RGBA8Color(r: 0x60, g: 0xA5, b: 0xFA),
-                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
-                err: errCol,
-                idle: RGBA8Color(r: 0x6B, g: 0x7F, b: 0xA8),
-                glow: RGBA8Color(r: 0xF4, g: 0x3F, b: 0x5E, a: 133),
-                borderPx: 2.0,
-                isLight: false
-            )
-        case .halloween:
-            return SpeakThemeTokens(
-                bg: RGBA8Color(r: 0x12, g: 0x0C, b: 0x1A),
-                panel: RGBA8Color(r: 0x1D, g: 0x13, b: 0x2B),
-                panel2: RGBA8Color(r: 0x28, g: 0x1A, b: 0x3B),
-                border: RGBA8Color(r: 0x5B, g: 0x2D, b: 0x7A),
-                borderHi: RGBA8Color(r: 0xFB, g: 0x92, b: 0x3C),
-                text: RGBA8Color(r: 0xFB, g: 0xF4, b: 0xFF),
-                muted: RGBA8Color(r: 0xBB, g: 0xA0, b: 0xCF),
-                accent: RGBA8Color(r: 0xFB, g: 0x92, b: 0x3C),
-                accent2: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
-                ok: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
-                warn: RGBA8Color(r: 0xFB, g: 0x92, b: 0x3C),
-                err: errCol,
-                idle: RGBA8Color(r: 0x87, g: 0x6F, b: 0x9E),
-                glow: RGBA8Color(r: 0xFB, g: 0x92, b: 0x3C, a: 138),
-                borderPx: 2.0,
-                isLight: false
-            )
-        }
+        SpeakThemeTokens(from: BiomeCatalog.shared.resolve(biome.rawValue))
     }
 }
 
@@ -384,7 +150,7 @@ public struct SpeakSkinGuard: Sendable, Equatable {
     }
 
     /// Resolves a requested skin or `BiomePack` slug subject to `NATIVE_MINIMAL_ONLY` and safe fallback rules.
-    public func resolveSkinID(_ requested: String?) -> SpeakSkinID {
+    public func resolveSkinID(_ requested: String?, catalog: BiomeCatalog? = nil) -> SpeakSkinID {
         if isEnforced {
             return .nativeMinimal
         }
@@ -395,7 +161,7 @@ public struct SpeakSkinGuard: Sendable, Equatable {
         if let parsed = SpeakSkinID(rawValue: lower) {
             return parsed
         }
-        return SpeakRuntimeConfig.supportedPixelBiomes.contains(lower) ? .pixelBiome : .nativeMinimal
+        return SpeakRuntimeConfig.isPixelBiome(lower, catalog: catalog) ? .pixelBiome : .nativeMinimal
     }
 }
 
@@ -413,11 +179,19 @@ public struct RGBA8Color: Sendable, Equatable {
         self.a = a
     }
 
+    public init(_ color: BiomeRGBA8) {
+        self.r = color.r
+        self.g = color.g
+        self.b = color.b
+        self.a = color.a
+    }
+
     public func withAlpha(_ alpha: UInt8) -> RGBA8Color {
         RGBA8Color(r: r, g: g, b: b, a: alpha)
     }
 
     public func scaledAlpha(_ factor: Double) -> RGBA8Color {
+        guard factor.isFinite else { return RGBA8Color(r: r, g: g, b: b, a: 0) }
         let clamped = min(max(factor, 0.0), 1.0)
         let scaled = UInt8((Double(a) * clamped).rounded())
         return RGBA8Color(r: r, g: g, b: b, a: scaled)
@@ -1435,6 +1209,25 @@ public struct CameraOverlayBiomeSpec: Sendable, Equatable {
     public static let allFunSpecs: [SpeakBiomeID: CameraOverlayBiomeSpec] = Dictionary(
         uniqueKeysWithValues: SpeakBiomeID.allCases.map { ($0, fun($0)) }
     )
+
+    /// Resolves a camera overlay spec for any canonical or custom user pixel biome descriptor.
+    public static func forDescriptor(_ descriptor: BiomeDescriptor) -> CameraOverlayBiomeSpec {
+        if let builtin = SpeakBiomeID(rawValue: descriptor.id) {
+            return fun(builtin)
+        }
+        let tokens = SpeakThemeTokens(from: descriptor)
+        let rawTag = descriptor.shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = String((rawTag.isEmpty ? descriptor.name : rawTag).prefix(10)).uppercased()
+        return CameraOverlayBiomeSpec(
+            biome: .ancientTemple,
+            frameStyle: .sandstoneBrackets,
+            cornerAccent: .templeCarving,
+            borderColor: tokens.borderHi,
+            badgeTag: tag.isEmpty ? "CUSTOM" : tag,
+            idleCornerAlpha: 0.65,
+            activeBadgeColor: tokens.accent
+        )
+    }
 }
 
 /// Enterprise / Boring camera overlay token specification (zero OwO/Buddy/biome chrome, transparent when idle).
@@ -1447,9 +1240,11 @@ public struct CameraOverlayEnterpriseSpec: Sendable, Equatable {
     public let dictatingDotColor: RGBA8Color
     public let idleTransparent: Bool
 
-    public static func boring(_ palette: SpeakBoringPaletteID) -> CameraOverlayEnterpriseSpec {
-        let tokens = SpeakThemeTokens.boring(palette)
-        return CameraOverlayEnterpriseSpec(
+    public static func from(
+        tokens: SpeakThemeTokens,
+        palette: SpeakBoringPaletteID = .slateDark
+    ) -> CameraOverlayEnterpriseSpec {
+        CameraOverlayEnterpriseSpec(
             palette: palette,
             pillFill: tokens.panel.withAlpha(tokens.isLight ? 236 : 224),
             pillBorder: tokens.borderHi.withAlpha(tokens.isLight ? 210 : 195),
@@ -1458,6 +1253,10 @@ public struct CameraOverlayEnterpriseSpec: Sendable, Equatable {
             dictatingDotColor: tokens.accent,
             idleTransparent: true
         )
+    }
+
+    public static func boring(_ palette: SpeakBoringPaletteID) -> CameraOverlayEnterpriseSpec {
+        from(tokens: SpeakThemeTokens.boring(palette), palette: palette)
     }
 
     public static let allBoringSpecs: [SpeakBoringPaletteID: CameraOverlayEnterpriseSpec] = Dictionary(
@@ -1699,7 +1498,8 @@ public extension SpeakSkin {
     }
 }
 
-/// Zero-pixel Boring/Enterprise default skin (`v2-master.md` §3.2 `native-minimal`) themed by all 4 Boring palettes.
+/// Zero-pixel Boring/Enterprise default skin (`v2-master.md` §3.2 `native-minimal`) themed by
+/// all canonical minimal palettes (including `high-contrast`) and custom minimal biome packs.
 public struct NativeMinimalSkin: SpeakSkin {
     public let id: SpeakSkinID = .nativeMinimal
     public let displayMode: String = "boring"
@@ -1707,22 +1507,31 @@ public struct NativeMinimalSkin: SpeakSkin {
     public let prefersVibrancy: Bool = true
     public let palette: SpeakBoringPaletteID
     public let reduceMotion: Bool
+    public let customDescriptor: BiomeDescriptor?
 
     public var isLightAppearance: Bool {
-        SpeakThemeTokens.boring(palette).isLight
+        themeTokens.isLight
     }
 
     public var themeTokens: SpeakThemeTokens {
-        SpeakThemeTokens.boring(palette)
+        if let customDescriptor {
+            return SpeakThemeTokens(from: customDescriptor)
+        }
+        return SpeakThemeTokens.boring(palette)
     }
 
     public var visualSpec: SpeakBiomeVisualSpec {
         SpeakBiomeVisualSpec.boring(palette)
     }
 
-    public init(palette: SpeakBoringPaletteID = .slateDark, reduceMotion: Bool = false) {
+    public init(
+        palette: SpeakBoringPaletteID = .slateDark,
+        reduceMotion: Bool = false,
+        customDescriptor: BiomeDescriptor? = nil
+    ) {
         self.palette = palette
         self.reduceMotion = reduceMotion
+        self.customDescriptor = customDescriptor
     }
 
     public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive] {
@@ -1744,7 +1553,7 @@ public struct NativeMinimalSkin: SpeakSkin {
         phaseMs: UInt64,
         morph: SpeakPillMorphSnapshot
     ) -> [SpeakDrawPrimitive] {
-        let tokens = SpeakThemeTokens.boring(palette)
+        let tokens = themeTokens
         let effectivePhaseMs = reduceMotion ? 0 : phaseMs
         let tSec = Double(effectivePhaseMs) / 1_000.0
 
@@ -2260,7 +2069,7 @@ public struct NativeMinimalSkin: SpeakSkin {
     }
 }
 
-/// Fun Variant `#16` `pixel-biome` skin adapter themed by all 10 `owo-mux` biomes.
+/// Fun Variant `#16` `pixel-biome` skin adapter themed by all canonical & custom pixel biomes.
 /// Strictly presentation-only: zero coupling to ASR, XPC, audio capture, or vault modules.
 public struct PixelBiomeSkin: SpeakSkin {
     public let id: SpeakSkinID = .pixelBiome
@@ -2269,18 +2078,27 @@ public struct PixelBiomeSkin: SpeakSkin {
     public let prefersVibrancy: Bool = false
     public let biome: SpeakBiomeID
     public let reduceMotion: Bool
+    public let customDescriptor: BiomeDescriptor?
 
     public var themeTokens: SpeakThemeTokens {
-        SpeakThemeTokens.fun(biome)
+        if let customDescriptor {
+            return SpeakThemeTokens(from: customDescriptor)
+        }
+        return SpeakThemeTokens.fun(biome)
     }
 
     public var visualSpec: SpeakBiomeVisualSpec {
         SpeakBiomeVisualSpec.fun(biome)
     }
 
-    public init(biome: SpeakBiomeID = .ancientTemple, reduceMotion: Bool = false) {
+    public init(
+        biome: SpeakBiomeID = .ancientTemple,
+        reduceMotion: Bool = false,
+        customDescriptor: BiomeDescriptor? = nil
+    ) {
         self.biome = biome
         self.reduceMotion = reduceMotion
+        self.customDescriptor = customDescriptor
     }
 
     public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive] {
@@ -2302,7 +2120,7 @@ public struct PixelBiomeSkin: SpeakSkin {
         phaseMs: UInt64,
         morph: SpeakPillMorphSnapshot
     ) -> [SpeakDrawPrimitive] {
-        let tokens = SpeakThemeTokens.fun(biome)
+        let tokens = themeTokens
         let spec = visualSpec
         let effectivePhaseMs = reduceMotion ? 0 : phaseMs
         let tSec = Double(effectivePhaseMs) / 1_000.0
@@ -2986,6 +2804,7 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     private var activeSkinID: SpeakSkinID
     private var activeBiome: SpeakBiomeID
     private var activePalette: SpeakBoringPaletteID
+    private var activeCustomDescriptor: BiomeDescriptor?
     private var reduceMotion: Bool
 
     public init(
@@ -2999,6 +2818,9 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
         let normalizedBiome = initialBiome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let normalizedSkin = initialSkin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let biomeCandidate = normalizedBiome ?? normalizedSkin
+        let catalog = BiomeCatalog.load()
+        let loadedDesc = biomeCandidate.flatMap { catalog.descriptor(for: $0) }
+        self.activeCustomDescriptor = loadedDesc.flatMap { BiomeCatalog.canonicalIDSet.contains($0.id) ? nil : $0 }
         self.activeBiome = SpeakBiomeID.resolve(biomeCandidate)
         self.activePalette = biomeCandidate.flatMap(SpeakBoringPaletteID.init(rawValue:))
             ?? SpeakBoringPaletteID.resolve(initialPalette)
@@ -3031,7 +2853,14 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
         lock.withLock {
             let enforced = effectiveGuardLocked().isEnforced
             let effectiveSkin: SpeakSkinID = enforced ? .nativeMinimal : activeSkinID
-            let effectiveBiome = (effectiveSkin == .pixelBiome) ? activeBiome.rawValue : activePalette.rawValue
+            let effectiveBiome: String
+            if let custom = activeCustomDescriptor,
+               (effectiveSkin == .pixelBiome && custom.isPixel) || (effectiveSkin == .nativeMinimal && custom.isMinimal)
+            {
+                effectiveBiome = custom.id
+            } else {
+                effectiveBiome = (effectiveSkin == .pixelBiome) ? activeBiome.rawValue : activePalette.rawValue
+            }
             return SpeakOverlayAppearanceSnapshot(
                 skinID: effectiveSkin,
                 displayBiome: effectiveBiome,
@@ -3043,90 +2872,121 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     }
 
     public var currentSkin: any SpeakSkin {
-        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
+        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, BiomeDescriptor?, Bool, SpeakSkinGuard) in
             let g = effectiveGuardLocked()
-            return (g.isEnforced ? .nativeMinimal : activeSkinID, activeBiome, activePalette, reduceMotion, g)
+            return (g.isEnforced ? .nativeMinimal : activeSkinID, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)
         }
         return Self.makeSkin(
             for: snap.0,
             biome: snap.1,
             palette: snap.2,
-            reduceMotion: snap.3,
-            skinGuard: snap.4
+            customDescriptor: snap.3,
+            reduceMotion: snap.4,
+            skinGuard: snap.5
         )
     }
 
     @discardableResult
     public func setConfigNativeMinimalOnly(_ enforced: Bool) -> any SpeakSkin {
-        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
+        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, BiomeDescriptor?, Bool, SpeakSkinGuard) in
             configNativeMinimalOnly = enforced
             let g = effectiveGuardLocked()
             if g.isEnforced {
                 activeSkinID = .nativeMinimal
             }
-            return (activeSkinID, activeBiome, activePalette, reduceMotion, g)
+            return (activeSkinID, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)
         }
         return Self.makeSkin(
             for: snap.0,
             biome: snap.1,
             palette: snap.2,
-            reduceMotion: snap.3,
-            skinGuard: snap.4
+            customDescriptor: snap.3,
+            reduceMotion: snap.4,
+            skinGuard: snap.5
         )
     }
 
     @discardableResult
     public func selectSkin(_ requested: String) -> any SpeakSkin {
-        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
+        let catalog = BiomeCatalog.load()
+        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, BiomeDescriptor?, Bool, SpeakSkinGuard) in
             let g = effectiveGuardLocked()
             let lower = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let minimalPack = SpeakBoringPaletteID(rawValue: lower) {
                 activePalette = minimalPack
+                activeCustomDescriptor = nil
                 activeSkinID = .nativeMinimal
             } else if let pixelPack = SpeakBiomeID(rawValue: lower) {
                 if !g.isEnforced {
                     activeBiome = pixelPack
                 }
+                activeCustomDescriptor = nil
                 activeSkinID = g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue)
+            } else if let custom = catalog.descriptor(for: lower), !BiomeCatalog.canonicalIDSet.contains(custom.id) {
+                activeCustomDescriptor = custom
+                activeSkinID = custom.isPixel
+                    ? g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue)
+                    : .nativeMinimal
             } else {
+                activeCustomDescriptor = nil
                 activeSkinID = g.resolveSkinID(requested)
             }
-            return (activeSkinID, activeBiome, activePalette, reduceMotion, g)
+            return (activeSkinID, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)
         }
         return Self.makeSkin(
             for: snap.0,
             biome: snap.1,
             palette: snap.2,
-            reduceMotion: snap.3,
-            skinGuard: snap.4
+            customDescriptor: snap.3,
+            reduceMotion: snap.4,
+            skinGuard: snap.5
         )
     }
 
     @discardableResult
     public func applyConfig(
         _ config: SpeakRuntimeConfig,
-        explicitSkinOverride: String? = nil
+        explicitSkinOverride: String? = nil,
+        catalog: BiomeCatalog = BiomeCatalog.load()
     ) -> any SpeakSkin {
-        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
+        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, BiomeDescriptor?, Bool, SpeakSkinGuard) in
             configNativeMinimalOnly = config.nativeMinimalOnly
-            if let minimalPack = SpeakBoringPaletteID(rawValue: config.displayBiome) {
+            let lowerBiome = config.displayBiome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let minimalPack = SpeakBoringPaletteID(rawValue: lowerBiome) {
                 activePalette = minimalPack
+                activeCustomDescriptor = nil
+            } else if let pixelPack = SpeakBiomeID(rawValue: lowerBiome) {
+                activeBiome = pixelPack
+                activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
+                activeCustomDescriptor = nil
+            } else if let custom = catalog.descriptor(for: lowerBiome) {
+                activeCustomDescriptor = custom
+                activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
             } else {
                 activeBiome = SpeakBiomeID.resolve(config.displayBiome)
                 activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
+                activeCustomDescriptor = nil
             }
             reduceMotion = config.reduceMotion
             let g = effectiveGuardLocked()
-            let id = g.resolveSkinID(explicitSkinOverride ?? config.displayBiome)
+            let id: SpeakSkinID
+            if let explicitSkinOverride {
+                id = g.resolveSkinID(explicitSkinOverride, catalog: catalog)
+            } else if let custom = activeCustomDescriptor {
+                id = custom.isPixel ? g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue, catalog: catalog) : .nativeMinimal
+            } else {
+                id = g.resolveSkinID(config.displayBiome, catalog: catalog)
+            }
             activeSkinID = id
-            return (id, activeBiome, activePalette, reduceMotion, g)
+            return (id, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)
         }
         return Self.makeSkin(
             for: snap.0,
             biome: snap.1,
             palette: snap.2,
-            reduceMotion: snap.3,
-            skinGuard: snap.4
+            customDescriptor: snap.3,
+            reduceMotion: snap.4,
+            skinGuard: snap.5
         )
     }
 
@@ -3138,17 +2998,21 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
         for id: SpeakSkinID,
         biome: SpeakBiomeID = .ancientTemple,
         palette: SpeakBoringPaletteID = .slateDark,
+        customDescriptor: BiomeDescriptor? = nil,
         reduceMotion: Bool = false,
         skinGuard: SpeakSkinGuard = SpeakSkinGuard()
     ) -> any SpeakSkin {
         if skinGuard.isEnforced {
-            return NativeMinimalSkin(palette: palette, reduceMotion: reduceMotion)
+            let minCustom = customDescriptor?.isMinimal == true ? customDescriptor : nil
+            return NativeMinimalSkin(palette: palette, reduceMotion: reduceMotion, customDescriptor: minCustom)
         }
         switch id {
         case .nativeMinimal:
-            return NativeMinimalSkin(palette: palette, reduceMotion: reduceMotion)
+            let minCustom = customDescriptor?.isMinimal == true ? customDescriptor : nil
+            return NativeMinimalSkin(palette: palette, reduceMotion: reduceMotion, customDescriptor: minCustom)
         case .pixelBiome:
-            return PixelBiomeSkin(biome: biome, reduceMotion: reduceMotion)
+            let pixCustom = customDescriptor?.isPixel == true ? customDescriptor : nil
+            return PixelBiomeSkin(biome: biome, reduceMotion: reduceMotion, customDescriptor: pixCustom)
         }
     }
 }

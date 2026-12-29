@@ -75,7 +75,7 @@ fn inject_events(
 #[test]
 fn all_10_shipped_biomes_register_bespoke_poof_and_custom_pack_falls_back_to_puff() -> TestResult {
     let clock = ManualClock::new(1_000);
-    let _rt = new_fun_runtime(clock, "ancient-temple")?;
+    let rt = new_fun_runtime(clock, "ancient-temple")?;
 
     let expected = [
         ("ancient-temple", HabitatPoofStyle::Embers),
@@ -90,12 +90,13 @@ fn all_10_shipped_biomes_register_bespoke_poof_and_custom_pack_falls_back_to_puf
         ("fourth-of-july", HabitatPoofStyle::Fireworks),
     ];
     for (biome_id, style) in expected {
+        let art = rt.shell().biome_art(biome_id);
         assert_eq!(
-            biome_art::biome_poof_style(biome_id),
+            biome_art::biome_poof_style(art),
             style,
             "{biome_id}: poof style mismatch"
         );
-        let dur = biome_art::biome_poof_duration_ms(biome_id);
+        let dur = biome_art::biome_poof_duration_ms(art);
         assert!(
             (280..=360).contains(&dur),
             "{biome_id}: duration_ms {dur} outside 280..=360"
@@ -104,11 +105,11 @@ fn all_10_shipped_biomes_register_bespoke_poof_and_custom_pack_falls_back_to_puf
 
     // Custom/unloaded biome omits poof -> clean palette-tinted Puff fallback.
     assert_eq!(
-        biome_art::biome_poof_style("custom-pack-no-poof"),
+        biome_art::biome_poof_style(rt.shell().biome_art("custom-pack-no-poof")),
         HabitatPoofStyle::Puff
     );
     assert_eq!(
-        biome_art::biome_poof_duration_ms("custom-pack-no-poof"),
+        biome_art::biome_poof_duration_ms(rt.shell().biome_art("custom-pack-no-poof")),
         biome_art::DEFAULT_POOF_DURATION_MS
     );
     Ok(())
@@ -790,7 +791,7 @@ fn metal_capture_proof_frames_across_biomes_and_boring_mode() -> TestResult {
         let clock = ManualClock::new(50_000);
         let mut rt = new_fun_runtime(clock, biome_id)?;
         let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-        let dur = biome_art::biome_poof_duration_ms(biome_id);
+        let dur = biome_art::biome_poof_duration_ms(rt.shell().biome_art(biome_id));
         let t_vanish = dur * 28 / 100;
         let t_hidden = dur * 50 / 100;
         let t_reappear = dur * 78 / 100;

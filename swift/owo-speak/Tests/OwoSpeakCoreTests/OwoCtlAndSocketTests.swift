@@ -703,13 +703,14 @@ final class OwoCtlAndSocketTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
-        // 0. Default display.biome is "slate-dark" -> native-minimal, and all 14 canonical packs map cleanly.
+        // 0. Default display.biome is "slate-dark" -> native-minimal, and all 15 canonical packs map cleanly.
         XCTAssertEqual(SpeakRuntimeConfig.defaultDisplayBiome, "slate-dark")
         XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.displayBiome, "slate-dark")
         XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.skin, "native-minimal")
-        XCTAssertEqual(SpeakRuntimeConfig.supportedMinimalBiomes.count, 4)
+        XCTAssertEqual(SpeakRuntimeConfig.supportedMinimalBiomes.count, 5)
         XCTAssertEqual(SpeakRuntimeConfig.supportedPixelBiomes.count, 10)
-        XCTAssertEqual(SpeakRuntimeConfig.supportedBiomes.count, 14)
+        XCTAssertEqual(SpeakRuntimeConfig.supportedBiomes.count, 15)
+        XCTAssertTrue(SpeakRuntimeConfig.supportedMinimalBiomes.contains("high-contrast"))
         for slug in SpeakRuntimeConfig.supportedMinimalBiomes {
             let cfg = SpeakRuntimeConfig(displayBiome: slug)
             XCTAssertEqual(cfg.displayBiome, slug)

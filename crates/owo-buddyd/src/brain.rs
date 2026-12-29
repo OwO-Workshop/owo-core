@@ -62,30 +62,25 @@ const VALID_POSES: &[&str] = &[
     "snoozing",
 ];
 
-/// Built-in minimal clean biome slugs (ordered by default preference).
-pub(crate) const MINIMAL_BIOME_SLUGS: &[&str] =
-    &["slate-dark", "graphite", "paper-light", "nord-clean"];
-
-/// Returns `true` when `slug` matches a built-in minimal clean biome or legacy Boring alias
-/// (matching `owod::config_store::is_minimal_biome_id`).
+/// Returns `true` when `slug` matches a canonical minimal biome in `owo-packs` or a legacy Boring alias.
 #[must_use]
 pub(crate) fn is_minimal_biome_slug(slug: &str) -> bool {
     let trimmed = slug.trim();
-    MINIMAL_BIOME_SLUGS
-        .iter()
-        .any(|m| trimmed.eq_ignore_ascii_case(m))
+    owo_packs::is_builtin_minimal_biome(trimmed)
         || trimmed.eq_ignore_ascii_case("default")
         || trimmed.eq_ignore_ascii_case("slate")
         || trimmed.eq_ignore_ascii_case("slate-enterprise")
 }
 
 fn find_installed_minimal_biome(available_biomes: &[String]) -> Option<String> {
-    MINIMAL_BIOME_SLUGS.iter().find_map(|cand| {
-        available_biomes
-            .iter()
-            .find(|b| b.eq_ignore_ascii_case(cand))
-            .map(|b| b.to_ascii_lowercase())
-    })
+    owo_packs::builtin_minimal_biomes()
+        .iter()
+        .find_map(|cand| {
+            available_biomes
+                .iter()
+                .find(|b| b.eq_ignore_ascii_case(&cand.id))
+                .map(|b| b.to_ascii_lowercase())
+        })
 }
 
 fn find_installed_pixel_biome(available_biomes: &[String]) -> Option<String> {
@@ -2053,7 +2048,10 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
             "cozy-studio",
             &["cozy", "warm", "cabin", "lofi", "lo-fi", "amber"],
         ),
-        ("clean-studio", &["clean-studio", "studio"]),
+        (
+            "high-contrast",
+            &["high-contrast", "contrast", "wcag", "accessible", "hc"],
+        ),
         (
             "deep-ocean",
             &[

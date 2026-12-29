@@ -20,11 +20,10 @@ use std::path::{Component, Path, PathBuf};
 use owo_packs::{BiomePack, ChromeStyle, PackManifest};
 
 use crate::atlas_cache::{decode_png_rgba, AtlasSpriteSheet, BuddyCatalog};
+use crate::biome_art::BiomeArtHandle;
 use crate::palette::{
-    default_slate_tokens, parse_hex_rgba, PaletteDescriptor, PaletteError, PaletteRegistry,
-    PaletteTokens,
+    palette_descriptor_from_owo_packs, PaletteDescriptor, PaletteError, PaletteRegistry,
 };
-use crate::render_target::ColorRgba;
 
 /// Maximum custom Boring palette JSON file size (256 KiB).
 const MAX_BORING_PALETTE_BYTES: usize = 256 * 1024;
@@ -106,7 +105,7 @@ pub fn load_runtime_packs(
 }
 
 /// Validates and registers a single biome pack directory (`biome.json` + PNG assets) into
-/// `palette_registry` and [`crate::biome_art`]. Fails closed without mutating LKG on error.
+/// `palette_registry` with its instance-local [`BiomeArtHandle`]. Fails closed without mutating LKG on error.
 pub fn load_biome_pack_dir(
     dir: &Path,
     palette_registry: &mut PaletteRegistry,
@@ -121,13 +120,13 @@ pub fn load_biome_pack_dir(
         eprintln!("owo-mux: failed to load biome pack ({msg})");
         return Err(msg);
     };
-    let desc = biome_pack_to_descriptor(&biome).map_err(|e| {
-        let msg = format!("{}: palette conversion failed ({e})", dir.display());
+    let art = BiomeArtHandle::load(dir, &biome).map_err(|e| {
+        let msg = format!("{}: artwork load failed ({e})", dir.display());
         eprintln!("owo-mux: failed to load biome pack ({msg})");
         msg
     })?;
-    crate::biome_art::register_runtime_biome(dir, &biome).map_err(|e| {
-        let msg = format!("{}: artwork load failed ({e})", dir.display());
+    let desc = biome_pack_to_descriptor(&biome, Some(art)).map_err(|e| {
+        let msg = format!("{}: palette conversion failed ({e})", dir.display());
         eprintln!("owo-mux: failed to load biome pack ({msg})");
         msg
     })?;
@@ -306,32 +305,37 @@ fn load_validated_pack_dir(
     };
 
     match validated.manifest {
-        PackManifest::Biome(biome) => match biome_pack_to_descriptor(&biome) {
-            Ok(desc) => {
-                if let Err(err) = crate::biome_art::register_runtime_biome(dir, &biome) {
+        PackManifest::Biome(biome) => {
+            let art = match BiomeArtHandle::load(dir, &biome) {
+                Ok(a) => a,
+                Err(err) => {
                     let notice = format!("{}: artwork load failed ({err})", dir.display());
                     eprintln!("owo-mux: rejecting biome pack ({notice})");
                     report.notices.push(notice);
                     return;
                 }
-                let chrome_style = desc.chrome_style;
-                palette_registry.register_descriptor(desc);
-                match chrome_style {
-                    ChromeStyle::Pixel => {
-                        report.fun_biomes_loaded = report.fun_biomes_loaded.saturating_add(1);
-                    }
-                    ChromeStyle::Minimal => {
-                        report.boring_palettes_loaded =
-                            report.boring_palettes_loaded.saturating_add(1);
+            };
+            match biome_pack_to_descriptor(&biome, Some(art)) {
+                Ok(desc) => {
+                    let chrome_style = desc.chrome_style;
+                    palette_registry.register_descriptor(desc);
+                    match chrome_style {
+                        ChromeStyle::Pixel => {
+                            report.fun_biomes_loaded = report.fun_biomes_loaded.saturating_add(1);
+                        }
+                        ChromeStyle::Minimal => {
+                            report.boring_palettes_loaded =
+                                report.boring_palettes_loaded.saturating_add(1);
+                        }
                     }
                 }
+                Err(err) => {
+                    let notice = format!("{}: palette conversion failed ({err})", dir.display());
+                    eprintln!("owo-mux: rejecting biome pack ({notice})");
+                    report.notices.push(notice);
+                }
             }
-            Err(err) => {
-                let notice = format!("{}: palette conversion failed ({err})", dir.display());
-                eprintln!("owo-mux: rejecting biome pack ({notice})");
-                report.notices.push(notice);
-            }
-        },
+        }
         PackManifest::Buddy(buddy) => {
             match decode_sprite_sheet(dir, &buddy.id, &buddy.sprite, pack_rev) {
                 Ok(sheet) => {
@@ -478,130 +482,20 @@ fn decode_sprite_sheet(
         .map_err(|e| format!("atlas grid error: {e}"))
 }
 
-pub(crate) fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescriptor, PaletteError> {
-    let p = &biome.palette;
-    let base = default_slate_tokens();
-
-    let bg = parse_pack_color(&p.bg)?;
-    let surface = parse_pack_color(&p.surface)?;
-    let chrome = parse_pack_color(&p.chrome)?;
-    let border = parse_pack_color(&p.border)?;
-    let accent = parse_pack_color(&p.accent)?;
-    let glow = parse_pack_color(&p.glow)?;
-    let text = parse_pack_color(&p.text)?;
-    let muted = parse_pack_color(&p.muted)?;
-
-    let opt_color =
-        |val: &Option<String>, fallback: ColorRgba| -> Result<ColorRgba, PaletteError> {
-            match val {
-                Some(raw) => parse_pack_color(raw),
-                None => Ok(fallback),
-            }
-        };
-
-    let chrome_style = biome.effective_chrome_style();
-    let show_habitat = biome.effective_show_habitat();
-    let is_pixel = chrome_style == ChromeStyle::Pixel;
-    let border_px = biome
-        .frame_style
-        .as_ref()
-        .and_then(|f| f.border_width)
-        .map(f64::from)
-        .unwrap_or(if is_pixel { 2.0 } else { 1.0 })
-        .clamp(1.0, 4.0);
-    let (shadow_dx, shadow_dy, shadow_alpha) = if is_pixel {
-        (4.0, 4.0, 140)
-    } else {
-        (base.shadow_dx, base.shadow_dy, base.shadow_alpha)
-    };
-
-    let tokens = PaletteTokens {
-        bg,
-        panel: surface,
-        panel_2: opt_color(&p.panel2, chrome)?,
-        term_bg: opt_color(&p.term_bg, bg)?,
-        border,
-        border_hi: opt_color(&p.border_hi, accent)?,
-        text,
-        muted,
-        accent,
-        accent_2: opt_color(&p.accent2, accent)?,
-        ok: opt_color(&p.ok, base.ok)?,
-        warn: opt_color(&p.warn, base.warn)?,
-        err: opt_color(&p.err, base.err)?,
-        idle: opt_color(&p.idle, muted)?,
-        surface: if is_pixel { bg } else { surface },
-        chrome,
-        swatch: accent,
-        glow,
-        border_px,
-        shadow_dx,
-        shadow_dy,
-        shadow_alpha,
-    };
-
-    let tag = biome.tag.clone().unwrap_or_else(|| {
-        biome
-            .backdrop_fx
-            .as_ref()
-            .map(|fx| format!("{:?}", fx.preset).to_ascii_uppercase())
-            .unwrap_or_else(|| {
-                if is_pixel {
-                    "CUSTOM BIOME".to_owned()
-                } else {
-                    "CUSTOM MINIMAL".to_owned()
-                }
-            })
-    });
-
-    let short_label = biome
-        .short_label
-        .clone()
-        .unwrap_or_else(|| biome.name.clone());
-
-    Ok(PaletteDescriptor {
-        id: biome.id.clone(),
-        short_label,
-        label: biome.name.clone(),
-        tag,
-        chrome_style,
-        show_habitat,
-        tokens,
-    })
-}
-
-/// Parses `#RRGGBB`, `#RRGGBBAA`, or CSS `rgba(r, g, b, a)` (supported by `owo-packs`).
-pub(crate) fn parse_pack_color(raw: &str) -> Result<ColorRgba, PaletteError> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('#') {
-        return parse_hex_rgba(trimmed);
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix("rgba(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() == 4 {
-            let r = parts[0]
-                .parse::<u8>()
-                .map_err(|_| PaletteError::InvalidHex(trimmed.to_owned()))?;
-            let g = parts[1]
-                .parse::<u8>()
-                .map_err(|_| PaletteError::InvalidHex(trimmed.to_owned()))?;
-            let b = parts[2]
-                .parse::<u8>()
-                .map_err(|_| PaletteError::InvalidHex(trimmed.to_owned()))?;
-            let alpha_f = parts[3]
-                .parse::<f64>()
-                .map_err(|_| PaletteError::InvalidHex(trimmed.to_owned()))?;
-            if !alpha_f.is_finite() || !(0.0..=1.0).contains(&alpha_f) {
-                return Err(PaletteError::InvalidHex(trimmed.to_owned()));
-            }
-            let a = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
-            return Ok(ColorRgba::rgba(r, g, b, a));
+pub(crate) fn biome_pack_to_descriptor(
+    biome: &BiomePack,
+    biome_art: Option<BiomeArtHandle>,
+) -> Result<PaletteDescriptor, PaletteError> {
+    let mut resolved = owo_packs::resolve_biome_descriptor(biome)
+        .map_err(|e| PaletteError::InvalidHex(e.to_string()))?;
+    // Preserve canonical Variant #16 elevated `panel` tokens when an older pre-#589 minimal
+    // pack on disk omits optional `palette.panel`.
+    if biome.palette.panel.is_none() && owo_packs::is_builtin_minimal_biome(&biome.id) {
+        if let Some(canonical) = owo_packs::builtin_biome_by_id(&biome.id) {
+            resolved.palette.panel = canonical.palette.panel;
         }
     }
-    Err(PaletteError::InvalidHex(trimmed.to_owned()))
+    Ok(palette_descriptor_from_owo_packs(&resolved, biome_art))
 }
 
 fn collect_pack_dirs(root: &Path, max_depth: usize, notices: &mut Vec<String>) -> Vec<PathBuf> {
@@ -842,19 +736,25 @@ fn read_bounded_regular_file(file: File, max_bytes: usize) -> Result<Vec<u8>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::parse_color_rgba;
+    use crate::render_target::ColorRgba;
 
     #[test]
-    fn parses_hex_and_css_rgba_pack_colors() {
+    fn parses_hex_and_css_rgb_rgba_pack_colors() {
         assert_eq!(
-            parse_pack_color("#14100d"),
+            parse_color_rgba("#14100d"),
             Ok(ColorRgba::rgb(0x14, 0x10, 0x0d))
         );
         assert_eq!(
-            parse_pack_color("rgba(255, 159, 28, 0.5)"),
+            parse_color_rgba("rgb(28, 16, 36)"),
+            Ok(ColorRgba::rgb(28, 16, 36))
+        );
+        assert_eq!(
+            parse_color_rgba("rgba(255, 159, 28, 0.5)"),
             Ok(ColorRgba::rgba(255, 159, 28, 128))
         );
-        assert!(parse_pack_color("rgba(255, 0, 0, 1.5)").is_err());
-        assert!(parse_pack_color("https://evil.invalid/color").is_err());
+        assert!(parse_color_rgba("rgba(255, 0, 0, 1.5)").is_err());
+        assert!(parse_color_rgba("https://evil.invalid/color").is_err());
     }
 
     #[test]

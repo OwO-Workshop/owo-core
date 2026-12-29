@@ -196,11 +196,11 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertEqual(renderedHashes.count, 10)
     }
 
-    // MARK: - 2. All 4 Enterprise Boring Palettes & NATIVE_MINIMAL_ONLY Clamp
+    // MARK: - 2. All 5 Enterprise Boring Palettes & NATIVE_MINIMAL_ONLY Clamp
 
     func testEnterpriseBoringFourPalettesIdlePassthroughAndZeroOwOChrome() throws {
-        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 4)
-        XCTAssertEqual(CameraOverlayEnterpriseSpec.allBoringSpecs.count, 4)
+        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 5)
+        XCTAssertEqual(CameraOverlayEnterpriseSpec.allBoringSpecs.count, 5)
 
         let compositor = CameraOverlayCompositor(skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:]))
         var paletteDigests = Set<String>()
@@ -278,9 +278,9 @@ final class CameraOverlayCompositorTests: XCTestCase {
             XCTAssertGreaterThan(countNonZeroAlphaPixels(in: rgba, width: w, rect: topLeftRect), 100)
             XCTAssertTrue(paletteDigests.insert(sha256Hex(rgba)).inserted, "Boring palette \(palette.rawValue) should produce distinct overlay pixels")
         }
-        XCTAssertEqual(paletteDigests.count, 4)
+        XCTAssertEqual(paletteDigests.count, 5)
 
-        // Unified display.biome: passing any of the 4 minimal packs in state.biome resolves its tokens directly
+        // Unified display.biome: passing any of the 5 minimal packs in state.biome resolves its tokens directly
         // even when state.palette is left at the default "slate-dark", and keeps idle passthrough intact.
         var biomeDrivenDigests = Set<String>()
         for minimalPack in SpeakBoringPaletteID.allCases {

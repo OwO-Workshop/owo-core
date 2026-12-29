@@ -30,7 +30,7 @@ use crate::db::{BuddyDb, BuddyProfileRow, NewLedgerEntry, BUDDY_DB_FILENAME};
 use crate::error::BuddyError;
 use crate::hw_push::{
     parse_hw_display_state_delta, BuddyHwView, HwDisplayPusher, HwDisplayStateDelta, HwIntent,
-    HwPushStatus, HwReply,
+    HwPushStatus, HwReply, OledBiomePalette,
 };
 use crate::llm_worker::{InferenceDevice, LlmBackend, MODELS_SUBDIR};
 use crate::minigame::{
@@ -125,6 +125,47 @@ impl BuddyServiceConfig {
     }
 }
 
+/// Compact resolved biome palette published by `BuddyService` (`buddy.status` & `buddy.ambient`)
+/// so `OwO Buddy.app` Studio themes chrome identically for custom user packs and canonical biomes
+/// without holding `PackIndexSnapshot.biomes` in-process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedBiomePalette {
+    pub id: String,
+    pub label: String,
+    pub bg_rgb: [u8; 3],
+    pub panel_rgb: [u8; 3],
+    pub track_rgb: [u8; 3],
+    pub border_rgb: [u8; 3],
+    pub accent_rgb: [u8; 3],
+    pub accent2_rgb: [u8; 3],
+    pub warn_rgb: [u8; 3],
+    pub err_rgb: [u8; 3],
+    pub text_rgb: [u8; 3],
+    pub dim_rgb: [u8; 3],
+}
+
+impl PublishedBiomePalette {
+    #[must_use]
+    pub fn from_descriptor(desc: &owo_packs::BiomeDescriptor) -> Self {
+        let p = &desc.palette;
+        let to_arr = |c: owo_packs::Rgba8| [c.r, c.g, c.b];
+        Self {
+            id: desc.id.clone(),
+            label: desc.name.to_ascii_uppercase(),
+            bg_rgb: to_arr(p.bg),
+            panel_rgb: to_arr(p.panel),
+            track_rgb: to_arr(p.panel2),
+            border_rgb: to_arr(p.border),
+            accent_rgb: to_arr(p.accent),
+            accent2_rgb: to_arr(p.accent2),
+            warn_rgb: to_arr(p.warn),
+            err_rgb: to_arr(p.err),
+            text_rgb: to_arr(p.text),
+            dim_rgb: to_arr(p.muted),
+        }
+    }
+}
+
 /// Bounded `< 4 KiB` ambient `StateTable` projection (`STATE_KEY_AMBIENT`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmbientBuddyState {
@@ -132,6 +173,10 @@ pub struct AmbientBuddyState {
     pub index_blake3: String,
     pub display_biome: String,
     pub buddy_enabled: bool,
+    #[serde(default)]
+    pub habitat_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_biome_palette: Option<PublishedBiomePalette>,
     pub active_buddy_id: String,
     pub active_buddy_label: String,
     pub pose: String,
@@ -193,6 +238,10 @@ pub struct BuddyStatusResult {
     pub version: String,
     pub buddy_enabled: bool,
     pub display_biome: String,
+    #[serde(default)]
+    pub habitat_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_biome_palette: Option<PublishedBiomePalette>,
     pub active_buddy_id: String,
     pub brain: BrainKind,
     pub model_loaded: bool,
@@ -541,6 +590,18 @@ impl BuddyService {
         self.buddy_enabled && self.active_biome_shows_habitat()
     }
 
+    /// Resolves the active biome descriptor once from `PackIndexSnapshot.biomes` / `owo-packs`.
+    #[must_use]
+    pub fn active_biome_descriptor(&self) -> owo_packs::BiomeDescriptor {
+        let normalized = self.display_biome.trim().to_ascii_lowercase();
+        let snap = self.watcher.snapshot();
+        let loaded = snap
+            .biomes
+            .get(&self.display_biome)
+            .or_else(|| snap.biomes.get(&normalized));
+        owo_packs::resolve_biome_palette(&self.display_biome, loaded)
+    }
+
     #[must_use]
     pub const fn brain_kind(&self) -> BrainKind {
         self.brain.kind()
@@ -630,6 +691,7 @@ impl BuddyService {
     fn hw_view<'a>(
         &'a self,
         minigame_frame: Option<&'a crate::minigame::MiniGameFrame>,
+        biome_palette: &'a OledBiomePalette,
     ) -> BuddyHwView<'a> {
         BuddyHwView {
             habitat_active: self.habitat_active(),
@@ -639,6 +701,7 @@ impl BuddyService {
             pose: &self.pose,
             animation: &self.animation,
             biome_id: &self.display_biome,
+            biome_palette,
             quip: self.quip.as_deref(),
             stats: self.stats,
             buddy_root: &self.buddy_root,
@@ -655,6 +718,11 @@ impl BuddyService {
     ) -> R {
         let frame = self.current_minigame_frame();
         let habitat_active = self.habitat_active();
+        let resolved_palette = habitat_active
+            .then(|| OledBiomePalette::from_descriptor(&self.active_biome_descriptor()));
+        let biome_palette = resolved_palette
+            .as_ref()
+            .unwrap_or_else(|| crate::hw_push::default_oled_palette());
         let now_ms = self.clock.now_ms();
         let view = BuddyHwView {
             habitat_active,
@@ -664,6 +732,7 @@ impl BuddyService {
             pose: &self.pose,
             animation: &self.animation,
             biome_id: &self.display_biome,
+            biome_palette,
             quip: self.quip.as_deref(),
             stats: self.stats,
             buddy_root: &self.buddy_root,
@@ -955,7 +1024,7 @@ impl BuddyService {
             clamp_min(100);
         }
         let frame = self.current_minigame_frame();
-        let view = self.hw_view(frame.as_ref());
+        let view = self.hw_view(frame.as_ref(), crate::hw_push::default_oled_palette());
         if let Some(hw_deadline) = self.hw.next_deadline_ms(&view) {
             clamp_min(hw_deadline);
         }
@@ -1063,11 +1132,16 @@ impl BuddyService {
         let llm = self.brain.llm_status();
         let props: Vec<PropStateSnapshot> =
             self.props.values().take(8).map(PropFsm::snapshot).collect();
+        let active_biome_palette = Some(PublishedBiomePalette::from_descriptor(
+            &self.active_biome_descriptor(),
+        ));
         AmbientBuddyState {
             pack_rev: snap.pack_rev,
             index_blake3: snap.index_blake3.clone(),
             display_biome: self.display_biome.chars().take(64).collect(),
             buddy_enabled: self.buddy_enabled,
+            habitat_active: self.habitat_active(),
+            active_biome_palette,
             active_buddy_id: self.active_buddy_id.clone(),
             active_buddy_label: self.active_buddy_label.clone(),
             pose: self.pose.clone(),
@@ -1108,6 +1182,8 @@ impl BuddyService {
                 state.fallback_reason = None;
             } else if state.quip.is_some() {
                 state.quip = None;
+            } else if state.active_biome_palette.is_some() {
+                state.active_biome_palette = None;
             } else {
                 state.display_biome.truncate(32);
                 return to_json_map(&state);
@@ -1124,7 +1200,7 @@ impl BuddyService {
             index_blake3: snap.index_blake3.clone(),
             buddy_ids: snap.buddies.keys().take(32).cloned().collect(),
             prop_ids: snap.props.keys().take(16).cloned().collect(),
-            biome_ids: snap.biomes.keys().take(16).cloned().collect(),
+            biome_ids: snap.biomes.keys().take(64).cloned().collect(),
             gear_count: snap.gear.len(),
             audio_pack_count: snap.audio_packs.len(),
             asset_count: snap.assets.len(),
@@ -1184,11 +1260,16 @@ impl BuddyService {
     #[must_use]
     pub fn status(&self) -> BuddyStatusResult {
         let llm = self.brain.llm_status();
+        let active_biome_palette = Some(PublishedBiomePalette::from_descriptor(
+            &self.active_biome_descriptor(),
+        ));
         BuddyStatusResult {
             service_id: BUDDY_SERVICE_ID.to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             buddy_enabled: self.buddy_enabled,
             display_biome: self.display_biome.clone(),
+            habitat_active: self.habitat_active(),
+            active_biome_palette,
             active_buddy_id: self.active_buddy_id.clone(),
             brain: self.brain.kind(),
             model_loaded: llm.model_loaded,

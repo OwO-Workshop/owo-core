@@ -157,7 +157,13 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     /// Returns `false` (leaving `pixelBuffer` 100% unmodified) on zero-work passthrough.
     @discardableResult
     public func composite(onto pixelBuffer: CVPixelBuffer, state: CameraOverlayState) -> Bool {
-        let normalized = normalizedState(state)
+        // Fast-path passthrough BEFORE catalog resolution so idle/disabled frames do zero disk I/O.
+        guard !Self.isPassthrough(state: state, skinGuard: skinGuard) else {
+            lock.withLock { _passthroughCount += 1 }
+            return false
+        }
+        let catalog = Self.catalogFor(biome: state.biome, palette: state.palette)
+        let normalized = normalizedState(state, catalog: catalog)
         guard !Self.isPassthrough(state: normalized, skinGuard: skinGuard) else {
             lock.withLock { _passthroughCount += 1 }
             return false
@@ -167,7 +173,12 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         let height = CVPixelBufferGetHeight(pixelBuffer)
         guard width > 0, height > 0 else { return false }
 
-        guard let overlayImage = resolveOverlayImage(for: normalized, width: width, height: height) else {
+        guard let overlayImage = resolveOverlayImage(
+            for: normalized,
+            width: width,
+            height: height,
+            catalog: catalog
+        ) else {
             return false
         }
 
@@ -185,7 +196,12 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         destination: CVPixelBuffer,
         state: CameraOverlayState
     ) -> Bool {
-        let normalized = normalizedState(state)
+        guard !Self.isPassthrough(state: state, skinGuard: skinGuard) else {
+            lock.withLock { _passthroughCount += 1 }
+            return false
+        }
+        let catalog = Self.catalogFor(biome: state.biome, palette: state.palette)
+        let normalized = normalizedState(state, catalog: catalog)
         guard !Self.isPassthrough(state: normalized, skinGuard: skinGuard) else {
             lock.withLock { _passthroughCount += 1 }
             return false
@@ -195,7 +211,12 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         let height = CVPixelBufferGetHeight(destination)
         guard width > 0, height > 0 else { return false }
 
-        guard let overlayImage = resolveOverlayImage(for: normalized, width: width, height: height) else {
+        guard let overlayImage = resolveOverlayImage(
+            for: normalized,
+            width: width,
+            height: height,
+            catalog: catalog
+        ) else {
             return false
         }
 
@@ -209,14 +230,31 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     public func renderOverlayCGImage(
         state: CameraOverlayState,
         width: Int = 1280,
-        height: Int = 720
+        height: Int = 720,
+        catalog explicitCatalog: BiomeCatalog? = nil
     ) -> CGImage? {
-        let normalized = normalizedState(state)
+        let catalog = explicitCatalog ?? Self.catalogFor(biome: state.biome, palette: state.palette)
+        let normalized = normalizedState(state, catalog: catalog)
         guard !Self.isPassthrough(state: normalized, skinGuard: skinGuard), width > 0, height > 0 else {
             return nil
         }
-        let primitives = Self.overlayPrimitives(for: normalized, width: width, height: height, skinGuard: skinGuard)
+        let primitives = Self.overlayPrimitives(
+            for: normalized,
+            width: width,
+            height: height,
+            skinGuard: skinGuard,
+            catalog: catalog
+        )
         return Self.rasterizePrimitivesToCGImage(primitives: primitives, width: width, height: height, colorSpace: colorSpace)
+    }
+
+    private static func catalogFor(biome: String, palette: String) -> BiomeCatalog {
+        if BiomeCatalog.canonicalDescriptor(for: biome) != nil,
+           BiomeCatalog.canonicalDescriptor(for: palette) != nil
+        {
+            return BiomeCatalog.shared
+        }
+        return BiomeCatalog.load()
     }
 
     // MARK: - Declarative Primitive Generation
@@ -237,32 +275,40 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         for state: CameraOverlayState,
         width: Int = 1280,
         height: Int = 720,
-        skinGuard: SpeakSkinGuard = SpeakSkinGuard()
+        skinGuard: SpeakSkinGuard = SpeakSkinGuard(),
+        catalog explicitCatalog: BiomeCatalog? = nil
     ) -> [SpeakDrawPrimitive] {
         guard state.enabled, width > 0, height > 0 else { return [] }
 
-        let effectiveSkin = skinGuard.resolveSkinID(state.skin)
+        let catalog = explicitCatalog ?? Self.catalogFor(biome: state.biome, palette: state.palette)
+        let effectiveSkin = skinGuard.resolveSkinID(state.skin, catalog: catalog)
         let w = Double(width)
         let h = Double(height)
         let scale = max(0.5, min(w / 1280.0, h / 720.0))
 
         switch effectiveSkin {
         case .nativeMinimal:
-            return renderEnterpriseBoringPrimitives(state: state, scale: scale)
+            return renderEnterpriseBoringPrimitives(state: state, scale: scale, catalog: catalog)
         case .pixelBiome:
-            return renderFunBiomePrimitives(state: state, width: w, height: h, scale: scale)
+            return renderFunBiomePrimitives(state: state, width: w, height: h, scale: scale, catalog: catalog)
         }
     }
 
     private static func renderEnterpriseBoringPrimitives(
         state: CameraOverlayState,
-        scale s: Double
+        scale s: Double,
+        catalog: BiomeCatalog
     ) -> [SpeakDrawPrimitive] {
         guard state.recording || state.meeting else { return [] }
 
-        let biomeMinimal = SpeakBoringPaletteID(rawValue: state.biome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-        let palette = biomeMinimal ?? SpeakBoringPaletteID.resolve(state.palette)
-        let spec = CameraOverlayEnterpriseSpec.boring(palette)
+        let targetMinimal = catalog.isMinimal(state.biome)
+            ? state.biome
+            : (catalog.isMinimal(state.palette) ? state.palette : SpeakRuntimeConfig.defaultDisplayPalette)
+        let tokens = SpeakThemeTokens.resolve(biome: targetMinimal, catalog: catalog)
+        let spec = CameraOverlayEnterpriseSpec.from(
+            tokens: tokens,
+            palette: SpeakBoringPaletteID.resolve(targetMinimal)
+        )
 
         let x = (24.0 * s).rounded()
         let y = (20.0 * s).rounded()
@@ -313,11 +359,12 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         state: CameraOverlayState,
         width w: Double,
         height h: Double,
-        scale s: Double
+        scale s: Double,
+        catalog: BiomeCatalog
     ) -> [SpeakDrawPrimitive] {
-        let biome = SpeakBiomeID.resolve(state.biome)
-        let spec = CameraOverlayBiomeSpec.fun(biome)
-        let tokens = SpeakThemeTokens.fun(biome)
+        let descriptor = catalog.resolve(state.biome)
+        let spec = CameraOverlayBiomeSpec.forDescriptor(descriptor)
+        let tokens = SpeakThemeTokens(from: descriptor)
         let isActive = state.recording || state.meeting
         let cornerAlpha = isActive ? 1.0 : spec.idleCornerAlpha
 
@@ -604,29 +651,41 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
 
     // MARK: - Cache & Rasterization
 
-    private func normalizedState(_ state: CameraOverlayState) -> CameraOverlayState {
+    private func normalizedState(_ state: CameraOverlayState, catalog: BiomeCatalog) -> CameraOverlayState {
         let clamped = state.clamped(nativeMinimalOnly: skinGuard.isEnforced)
-        let effectiveSkin = skinGuard.resolveSkinID(clamped.skin)
+        let effectiveSkin = skinGuard.resolveSkinID(clamped.skin, catalog: catalog)
         let lowerBiome = clamped.biome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let safeBiome = SpeakRuntimeConfig.supportedBiomes.contains(lowerBiome)
+        let safeBiome = catalog.contains(lowerBiome)
             ? lowerBiome
             : SpeakRuntimeConfig.defaultDisplayBiome
-        let resolvedPalette = SpeakBoringPaletteID(rawValue: safeBiome)
-            ?? SpeakBoringPaletteID.resolve(clamped.palette)
+        let lowerPalette = clamped.palette.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let safePalette: String
+        if catalog.isMinimal(safeBiome) {
+            safePalette = safeBiome
+        } else if catalog.isMinimal(lowerPalette) {
+            safePalette = lowerPalette
+        } else {
+            safePalette = SpeakRuntimeConfig.defaultDisplayPalette
+        }
         return CameraOverlayState(
             enabled: clamped.enabled,
             recording: clamped.recording,
             meeting: clamped.meeting,
             skin: effectiveSkin.rawValue,
             biome: safeBiome,
-            palette: resolvedPalette.rawValue,
+            palette: safePalette,
             elapsedSec: clamped.elapsedSec,
             reduceMotion: clamped.reduceMotion,
             nativeMinimalOnly: skinGuard.isEnforced
         )
     }
 
-    private func resolveOverlayImage(for state: CameraOverlayState, width: Int, height: Int) -> CIImage? {
+    private func resolveOverlayImage(
+        for state: CameraOverlayState,
+        width: Int,
+        height: Int,
+        catalog: BiomeCatalog
+    ) -> CIImage? {
         let key = CacheKey(state: state, width: width, height: height)
         if let hit = lock.withLock({ () -> CIImage? in
             if cachedKey == key, let img = cachedOverlayImage {
@@ -638,7 +697,13 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
             return hit
         }
 
-        let primitives = Self.overlayPrimitives(for: state, width: width, height: height, skinGuard: skinGuard)
+        let primitives = Self.overlayPrimitives(
+            for: state,
+            width: width,
+            height: height,
+            skinGuard: skinGuard,
+            catalog: catalog
+        )
         guard let cgImage = Self.rasterizePrimitivesToCGImage(
             primitives: primitives,
             width: width,

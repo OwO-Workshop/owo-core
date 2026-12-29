@@ -23,6 +23,20 @@ pub struct Rgba {
     pub a: f64,
 }
 
+impl Rgba {
+    /// Converts floating-point alpha (`0.0..=1.0`) to rounded 8-bit alpha (`0..=255`).
+    #[must_use]
+    pub fn alpha_u8(self) -> u8 {
+        (self.a * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+
+    /// Returns packed `[r, g, b, a]` 8-bit sRGBA channels.
+    #[must_use]
+    pub fn to_rgba8(self) -> [u8; 4] {
+        [self.r, self.g, self.b, self.alpha_u8()]
+    }
+}
+
 /// Parses `#RRGGBB`, `#RRGGBBAA`, `rgb(r, g, b)`, or `rgba(r, g, b, a)` matching
 /// `biome-pack.schema.json#/$defs/colorValue` strictly (no outer whitespace or exponent syntax).
 pub fn parse_color(field: &str, raw: &str) -> Result<Rgba, PackError> {
@@ -110,7 +124,8 @@ pub fn wcag_contrast_ratio(fg: &str, bg: &str) -> Result<f64, PackError> {
     Ok(contrast_ratio_rgba(fg_c, bg_c))
 }
 
-/// Checks that `text` achieves WCAG AA (`>= 4.5:1`) contrast against `bg`, `surface`, and `chrome`.
+/// Checks that `text` achieves WCAG AA (`>= 4.5:1`) contrast against `bg`, `surface`, `chrome`,
+/// and optional `panel`.
 ///
 /// Translucent `bg` is evaluated conservatively against both `#000000` and `#ffffff` underlays
 /// so transparent backgrounds cannot bypass WCAG AA contrast checks.
@@ -119,11 +134,16 @@ pub fn check_palette_wcag_aa(
     bg: &str,
     surface: &str,
     chrome: &str,
+    panel: Option<&str>,
 ) -> Result<(), PackError> {
     let text_c = parse_color("palette.text", text)?;
     let bg_c = parse_color("palette.bg", bg)?;
     let surface_c = parse_color("palette.surface", surface)?;
     let chrome_c = parse_color("palette.chrome", chrome)?;
+    let panel_c = match panel {
+        Some(raw) => Some(parse_color("palette.panel", raw)?),
+        None => None,
+    };
 
     let underlays: &[Rgba] = if bg_c.a < 1.0 {
         &[BLACK, WHITE]
@@ -145,6 +165,17 @@ pub fn check_palette_wcag_aa(
             if ratio < MIN_WCAG_AA_CONTRAST {
                 return Err(PackError::LowContrast {
                     pair: pair.to_owned(),
+                    ratio,
+                    min_ratio: MIN_WCAG_AA_CONTRAST,
+                });
+            }
+        }
+        if let Some(pc) = panel_c {
+            let eff_panel = composite_over(pc, eff_bg);
+            let ratio = contrast_ratio_rgba(text_c, eff_panel);
+            if ratio < MIN_WCAG_AA_CONTRAST {
+                return Err(PackError::LowContrast {
+                    pair: "text/panel".to_owned(),
                     ratio,
                     min_ratio: MIN_WCAG_AA_CONTRAST,
                 });

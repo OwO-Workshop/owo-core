@@ -48,19 +48,18 @@ final class MacroDaemonSessionArchitectureTests: XCTestCase {
 
         XCTAssertTrue(main.contains("MacroDaemonSession"), "headless and window modes must construct MacroDaemonSession")
         XCTAssertTrue(
-            runner.contains("method == \"event.emit\" || method == themeChangedTopic || method == configChangedTopic")
+            runner.contains("method == \"event.emit\" || method == configChangedTopic")
                 || sessionSourceContainsUnifiedRouter(),
-            "theme/config notifications must share one router"
+            "config notifications must share one router"
         )
         let session = try String(contentsOf: sessionURL, encoding: .utf8)
-        let themeArms = session.components(separatedBy: "themeChangedTopic").count - 1
-            + runner.components(separatedBy: "case .control(.notify(themeChangedTopic").count - 1
-        XCTAssertLessThanOrEqual(
-            session.components(separatedBy: "handleThemeChanged").count - 1
-                + runner.components(separatedBy: "handleThemeChanged").count - 1,
-            2,
-            "duplicated themeChangedTopic switch arms must collapse; themeArms=\(themeArms)"
+        let vault = try String(
+            contentsOf: coreDir.appendingPathComponent("MacroVault.swift"),
+            encoding: .utf8
         )
+        XCTAssertFalse(runner.contains("owo.theme.changed"), "dead owo.theme.changed topic must stay deleted (#589)")
+        XCTAssertFalse(session.contains("themeChangedTopic"), "dead themeChangedTopic router branch must stay deleted (#589)")
+        XCTAssertFalse(vault.contains("loadGlobalDisplayConfig"), "dead global/config.json reader must stay deleted (#589)")
     }
 
     func testLockFreeDispatchAndManualClockTimestamps() throws {

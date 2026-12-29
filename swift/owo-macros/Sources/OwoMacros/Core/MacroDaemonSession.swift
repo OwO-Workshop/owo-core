@@ -406,7 +406,7 @@ public final class MacroDaemonSession: @unchecked Sendable {
             let payload = params["payload"]?.objectValue ?? params
             return (topic, payload)
         }
-        if method == MacroDaemonRunner.themeChangedTopic || method == MacroDaemonRunner.configChangedTopic {
+        if method == MacroDaemonRunner.configChangedTopic {
             return (method, params)
         }
         return nil

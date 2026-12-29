@@ -1,9 +1,10 @@
-//! Variant `#16` unified biome palette registry (`CHARTER.md` §5).
+//! Variant `#16` unified biome palette registry (`CHARTER.md` §5, `#589`).
 //!
-//! Ships the 4 built-in minimal clean-studio packs (`slate-dark` default, `graphite`,
-//! `paper-light`, `nord-clean`) with `chrome_style = ChromeStyle::Minimal` and
-//! `show_habitat = false`. Pixel biome packs (and custom minimal packs) are loaded at
-//! runtime from `$OWO_HOME/packs/` via [`crate::pack_loader`].
+//! Derives the 5 canonical built-in minimal clean-studio packs (`slate-dark` default, `graphite`,
+//! `paper-light`, `nord-clean`, `high-contrast`) directly from [`owo_packs::builtin_minimal_biomes`]
+//! with `chrome_style = ChromeStyle::Minimal` and `show_habitat = false`. Runtime pixel biome packs
+//! (and custom minimal packs) are loaded into instance-local [`PaletteDescriptor`]s (each carrying
+//! its optional [`BiomeArtHandle`]) from `$OWO_HOME/packs/` via [`crate::pack_loader`].
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -12,12 +13,13 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
+use crate::biome_art::BiomeArtHandle;
 use crate::headless::{DEFAULT_BORING_SKIN, DEFAULT_FUN_SKIN};
 use crate::render_target::ColorRgba;
 use crate::ChromeStyle;
 
 /// Default unified biome ID matching Variant `#16` (`clean-studio` / `slate-dark`).
-pub const DEFAULT_BIOME: &str = "slate-dark";
+pub const DEFAULT_BIOME: &str = owo_packs::DEFAULT_BIOME_ID;
 
 /// Exact Variant `#16` CSS token set (`prototype-16.html`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,7 +48,7 @@ pub struct PaletteTokens {
     pub shadow_alpha: u8,
 }
 
-/// Metadata + color tokens for a single registered biome (minimal or pixel).
+/// Metadata + color tokens + optional instance-local decoded artwork for a registered biome.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaletteDescriptor {
     pub id: String,
@@ -56,6 +58,7 @@ pub struct PaletteDescriptor {
     pub chrome_style: ChromeStyle,
     pub show_habitat: bool,
     pub tokens: PaletteTokens,
+    pub biome_art: Option<BiomeArtHandle>,
 }
 
 /// Resolved active theme passed into pure shell scene builders.
@@ -68,6 +71,8 @@ pub struct ResolvedTheme {
     pub short_label: String,
     pub label: String,
     pub tokens: PaletteTokens,
+    /// Instance-local decoded artwork handle for runtime-loaded pixel biomes (`None` for minimal).
+    pub biome_art: Option<BiomeArtHandle>,
     /// Number of embedded Fun sprite/biome/audio assets compiled into base `owo-mux` (always `0`).
     pub fun_assets_loaded: usize,
 }
@@ -77,6 +82,12 @@ impl ResolvedTheme {
     #[must_use]
     pub const fn is_pixel(&self) -> bool {
         matches!(self.chrome_style, ChromeStyle::Pixel)
+    }
+
+    /// Returns the instance-local runtime artwork handle for this biome, if loaded.
+    #[must_use]
+    pub fn biome_art(&self) -> Option<&BiomeArtHandle> {
+        self.biome_art.as_ref()
     }
 }
 
@@ -100,43 +111,84 @@ impl fmt::Display for PaletteError {
 
 impl Error for PaletteError {}
 
-/// Parses `#RRGGBB` or `#RRGGBBAA` into [`ColorRgba`] fail-closed.
+const fn color_from_pack_rgba8(c: owo_packs::Rgba8) -> ColorRgba {
+    ColorRgba::rgba(c.r, c.g, c.b, c.a)
+}
+
+/// Parses `#RRGGBB`, `#RRGGBBAA`, `rgb(r, g, b)`, or `rgba(r, g, b, a)` via [`owo_packs::parse_color`].
+pub fn parse_color_rgba(raw: &str) -> Result<ColorRgba, PaletteError> {
+    let parsed = owo_packs::parse_color("palette.color", raw)
+        .map_err(|_| PaletteError::InvalidHex(raw.trim().to_owned()))?;
+    let [r, g, b, a] = parsed.to_rgba8();
+    Ok(ColorRgba::rgba(r, g, b, a))
+}
+
+/// Parses `#RRGGBB` or `#RRGGBBAA` into [`ColorRgba`] fail-closed via [`owo_packs::parse_color`].
 pub fn parse_hex_rgba(hex: &str) -> Result<ColorRgba, PaletteError> {
     let trimmed = hex.trim();
-    let raw = trimmed
-        .strip_prefix('#')
-        .ok_or_else(|| PaletteError::InvalidHex(trimmed.to_owned()))?;
-    if !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !trimmed.starts_with('#') {
         return Err(PaletteError::InvalidHex(trimmed.to_owned()));
     }
-    let parse_byte = |pair: &str| {
-        u8::from_str_radix(pair, 16).map_err(|_| PaletteError::InvalidHex(trimmed.to_owned()))
+    parse_color_rgba(trimmed)
+}
+
+/// Projects an [`owo_packs::ResolvedBiomePalette`] into Variant `#16` [`PaletteTokens`].
+#[must_use]
+pub fn palette_tokens_from_owo_packs(
+    p: &owo_packs::ResolvedBiomePalette,
+    chrome_style: ChromeStyle,
+) -> PaletteTokens {
+    let is_pixel = chrome_style == ChromeStyle::Pixel;
+    let (shadow_dx, shadow_dy, shadow_alpha) = if is_pixel {
+        (4.0, 4.0, 140)
+    } else {
+        (0.0, 2.0, 60)
     };
-    match raw.len() {
-        6 => Ok(ColorRgba::rgb(
-            parse_byte(&raw[0..2])?,
-            parse_byte(&raw[2..4])?,
-            parse_byte(&raw[4..6])?,
-        )),
-        8 => Ok(ColorRgba::rgba(
-            parse_byte(&raw[0..2])?,
-            parse_byte(&raw[2..4])?,
-            parse_byte(&raw[4..6])?,
-            parse_byte(&raw[6..8])?,
-        )),
-        _ => Err(PaletteError::InvalidHex(trimmed.to_owned())),
+    PaletteTokens {
+        bg: color_from_pack_rgba8(p.bg),
+        panel: color_from_pack_rgba8(p.panel),
+        panel_2: color_from_pack_rgba8(p.panel2),
+        term_bg: color_from_pack_rgba8(p.term_bg),
+        border: color_from_pack_rgba8(p.border),
+        border_hi: color_from_pack_rgba8(p.border_hi),
+        text: color_from_pack_rgba8(p.text),
+        muted: color_from_pack_rgba8(p.muted),
+        accent: color_from_pack_rgba8(p.accent),
+        accent_2: color_from_pack_rgba8(p.accent2),
+        ok: color_from_pack_rgba8(p.ok),
+        warn: color_from_pack_rgba8(p.warn),
+        err: color_from_pack_rgba8(p.err),
+        idle: color_from_pack_rgba8(p.idle),
+        surface: color_from_pack_rgba8(if is_pixel { p.bg } else { p.surface }),
+        chrome: color_from_pack_rgba8(p.chrome),
+        swatch: color_from_pack_rgba8(p.swatch),
+        glow: color_from_pack_rgba8(p.glow),
+        border_px: f64::from(p.border_px),
+        shadow_dx,
+        shadow_dy,
+        shadow_alpha,
     }
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> ColorRgba {
-    ColorRgba::rgb(r, g, b)
+/// Projects an [`owo_packs::BiomeDescriptor`] + optional runtime artwork into a [`PaletteDescriptor`].
+#[must_use]
+pub fn palette_descriptor_from_owo_packs(
+    desc: &owo_packs::BiomeDescriptor,
+    biome_art: Option<BiomeArtHandle>,
+) -> PaletteDescriptor {
+    PaletteDescriptor {
+        id: desc.id.clone(),
+        short_label: desc.short_label.clone(),
+        label: desc.name.clone(),
+        tag: desc.tag.clone(),
+        chrome_style: desc.chrome_style,
+        show_habitat: desc.show_habitat,
+        tokens: palette_tokens_from_owo_packs(&desc.palette, desc.chrome_style),
+        biome_art,
+    }
 }
 
-const fn rgba(r: u8, g: u8, b: u8, a: u8) -> ColorRgba {
-    ColorRgba::rgba(r, g, b, a)
-}
-
-/// Unified biome registry holding the 4 built-in minimal packs plus any runtime-loaded packs.
+/// Unified biome registry holding the 5 canonical minimal packs plus any runtime-loaded packs.
 #[derive(Debug, Clone)]
 pub struct PaletteRegistry {
     entries: Vec<PaletteDescriptor>,
@@ -149,118 +201,16 @@ impl Default for PaletteRegistry {
 }
 
 impl PaletteRegistry {
-    /// Constructs the Variant `#16` biome registry:
-    /// - Always includes the 4 minimal packs (`slate-dark`, `graphite`, `paper-light`, `nord-clean`).
+    /// Constructs the Variant `#16` biome registry directly from [`owo_packs::builtin_minimal_biomes`]:
+    /// - Always includes all 5 canonical minimal packs (`slate-dark`, `graphite`, `paper-light`,
+    ///   `nord-clean`, `high-contrast`).
     /// - Ships ZERO hardcoded pixel biomes; runtime biome packs are loaded from `$OWO_HOME/packs/`.
     #[must_use]
     pub fn new() -> Self {
-        let entries = vec![
-            PaletteDescriptor {
-                id: "slate-dark".into(),
-                short_label: "Slate Dark".into(),
-                label: "Slate Dark".into(),
-                tag: "DEFAULT DARK".into(),
-                chrome_style: ChromeStyle::Minimal,
-                show_habitat: false,
-                tokens: default_slate_tokens(),
-            },
-            PaletteDescriptor {
-                id: "graphite".into(),
-                short_label: "Graphite".into(),
-                label: "Graphite".into(),
-                tag: "NEUTRAL MONO".into(),
-                chrome_style: ChromeStyle::Minimal,
-                show_habitat: false,
-                tokens: PaletteTokens {
-                    bg: rgb(0x14, 0x14, 0x16),
-                    panel: rgb(0x1c, 0x1c, 0x20),
-                    panel_2: rgb(0x25, 0x25, 0x2b),
-                    term_bg: rgb(0x11, 0x11, 0x13),
-                    border: rgb(0x32, 0x32, 0x3a),
-                    border_hi: rgb(0x52, 0x52, 0x5e),
-                    text: rgb(0xec, 0xec, 0xef),
-                    muted: rgb(0x93, 0x93, 0x9f),
-                    accent: rgb(0xa1, 0xa1, 0xaa),
-                    accent_2: rgb(0x71, 0x71, 0x7a),
-                    ok: rgb(0x4a, 0xde, 0x80),
-                    warn: rgb(0xfb, 0xbf, 0x24),
-                    err: rgb(0xf8, 0x71, 0x71),
-                    idle: rgb(0x71, 0x71, 0x7a),
-                    surface: rgb(0x17, 0x17, 0x1b),
-                    chrome: rgb(0x21, 0x21, 0x26),
-                    swatch: rgb(0xa1, 0xa1, 0xaa),
-                    glow: rgba(0xa1, 0xa1, 0xaa, 36),
-                    border_px: 1.0,
-                    shadow_dx: 0.0,
-                    shadow_dy: 2.0,
-                    shadow_alpha: 60,
-                },
-            },
-            PaletteDescriptor {
-                id: "paper-light".into(),
-                short_label: "Paper Light".into(),
-                label: "Paper Light".into(),
-                tag: "HIGH-CONTRAST".into(),
-                chrome_style: ChromeStyle::Minimal,
-                show_habitat: false,
-                tokens: PaletteTokens {
-                    bg: rgb(0xf3, 0xf4, 0xf6),
-                    panel: rgb(0xff, 0xff, 0xff),
-                    panel_2: rgb(0xee, 0xf0, 0xf4),
-                    term_bg: rgb(0xfa, 0xfb, 0xfc),
-                    border: rgb(0xd0, 0xd5, 0xdd),
-                    border_hi: rgb(0x98, 0xa2, 0xb3),
-                    text: rgb(0x10, 0x18, 0x28),
-                    muted: rgb(0x47, 0x54, 0x67),
-                    accent: rgb(0x25, 0x63, 0xeb),
-                    accent_2: rgb(0x02, 0x84, 0xc7),
-                    ok: rgb(0x15, 0x80, 0x3d),
-                    warn: rgb(0xb4, 0x53, 0x09),
-                    err: rgb(0xb9, 0x1c, 0x1c),
-                    idle: rgb(0x66, 0x70, 0x85),
-                    surface: rgb(0xf8, 0xf9, 0xfb),
-                    chrome: rgb(0xee, 0xf0, 0xf4),
-                    swatch: rgb(0x25, 0x63, 0xeb),
-                    glow: rgba(0x25, 0x63, 0xeb, 36),
-                    border_px: 1.0,
-                    shadow_dx: 0.0,
-                    shadow_dy: 2.0,
-                    shadow_alpha: 60,
-                },
-            },
-            PaletteDescriptor {
-                id: "nord-clean".into(),
-                short_label: "Nord Clean".into(),
-                label: "Nord Clean".into(),
-                tag: "ARCTIC SLATE".into(),
-                chrome_style: ChromeStyle::Minimal,
-                show_habitat: false,
-                tokens: PaletteTokens {
-                    bg: rgb(0x24, 0x29, 0x33),
-                    panel: rgb(0x2e, 0x34, 0x40),
-                    panel_2: rgb(0x3b, 0x42, 0x52),
-                    term_bg: rgb(0x20, 0x25, 0x2e),
-                    border: rgb(0x43, 0x4c, 0x5e),
-                    border_hi: rgb(0x61, 0x6e, 0x88),
-                    text: rgb(0xec, 0xef, 0xf4),
-                    muted: rgb(0x9a, 0xa7, 0xbd),
-                    accent: rgb(0x88, 0xc0, 0xd0),
-                    accent_2: rgb(0x81, 0xa1, 0xc1),
-                    ok: rgb(0xa3, 0xbe, 0x8c),
-                    warn: rgb(0xeb, 0xcb, 0x8b),
-                    err: rgb(0xbf, 0x61, 0x6a),
-                    idle: rgb(0x7b, 0x88, 0xa1),
-                    surface: rgb(0x27, 0x2c, 0x36),
-                    chrome: rgb(0x34, 0x3b, 0x49),
-                    swatch: rgb(0x88, 0xc0, 0xd0),
-                    glow: rgba(0x88, 0xc0, 0xd0, 46),
-                    border_px: 1.0,
-                    shadow_dx: 0.0,
-                    shadow_dy: 2.0,
-                    shadow_alpha: 60,
-                },
-            },
-        ];
+        let entries = owo_packs::builtin_minimal_biomes()
+            .iter()
+            .map(|desc| palette_descriptor_from_owo_packs(desc, None))
+            .collect();
         Self { entries }
     }
 
@@ -288,6 +238,18 @@ impl PaletteRegistry {
         self.entries.iter().find(|e| e.id == id)
     }
 
+    /// Returns the instance-local runtime artwork handle for `id`, if loaded.
+    #[must_use]
+    pub fn biome_art(&self, id: &str) -> Option<&BiomeArtHandle> {
+        self.get(id).and_then(|d| d.biome_art.as_ref())
+    }
+
+    /// Returns `true` when `id` has runtime artwork loaded in this registry instance.
+    #[must_use]
+    pub fn has_runtime_biome(&self, id: &str) -> bool {
+        self.biome_art(id).is_some()
+    }
+
     /// Resolves `biome_id` from the unified registry.
     ///
     /// When `biome_id` is missing or not loaded from a valid runtime pack, logs an error once
@@ -303,24 +265,27 @@ impl PaletteRegistry {
             }
             self.get(DEFAULT_BIOME).or_else(|| self.entries.first())
         };
-        let (chrome_style, show_habitat, palette_id, short_label, label, tokens) = match desc {
-            Some(d) => (
-                d.chrome_style,
-                d.show_habitat,
-                d.id.clone(),
-                d.short_label.clone(),
-                d.label.clone(),
-                d.tokens,
-            ),
-            None => (
-                ChromeStyle::Minimal,
-                false,
-                DEFAULT_BIOME.to_owned(),
-                "Slate Dark".to_owned(),
-                "Slate Dark".to_owned(),
-                default_slate_tokens(),
-            ),
-        };
+        let (chrome_style, show_habitat, palette_id, short_label, label, tokens, biome_art) =
+            match desc {
+                Some(d) => (
+                    d.chrome_style,
+                    d.show_habitat,
+                    d.id.clone(),
+                    d.short_label.clone(),
+                    d.label.clone(),
+                    d.tokens,
+                    d.biome_art.clone(),
+                ),
+                None => (
+                    ChromeStyle::Minimal,
+                    false,
+                    DEFAULT_BIOME.to_owned(),
+                    "Slate Dark".to_owned(),
+                    "Slate Dark".to_owned(),
+                    default_slate_tokens(),
+                    None,
+                ),
+            };
         let skin = match chrome_style {
             ChromeStyle::Minimal => DEFAULT_BORING_SKIN,
             ChromeStyle::Pixel => DEFAULT_FUN_SKIN,
@@ -333,6 +298,7 @@ impl PaletteRegistry {
             short_label,
             label,
             tokens,
+            biome_art,
             fun_assets_loaded: 0,
         }
     }
@@ -375,23 +341,23 @@ impl PaletteRegistry {
         let base = default_slate_tokens();
         let read_opt = |key: &str, fallback: ColorRgba| -> Result<ColorRgba, PaletteError> {
             match tokens_obj.get(key).and_then(Value::as_str) {
-                Some(hex) => parse_hex_rgba(hex),
+                Some(raw) => parse_color_rgba(raw),
                 None => Ok(fallback),
             }
         };
-        let bg = parse_hex_rgba(
+        let bg = parse_color_rgba(
             tokens_obj
                 .get("bg")
                 .and_then(Value::as_str)
                 .ok_or(PaletteError::MissingField("bg"))?,
         )?;
-        let panel = parse_hex_rgba(
+        let panel = parse_color_rgba(
             tokens_obj
                 .get("panel")
                 .and_then(Value::as_str)
                 .ok_or(PaletteError::MissingField("panel"))?,
         )?;
-        let accent = parse_hex_rgba(
+        let accent = parse_color_rgba(
             tokens_obj
                 .get("accent")
                 .and_then(Value::as_str)
@@ -431,6 +397,7 @@ impl PaletteRegistry {
             chrome_style: ChromeStyle::Minimal,
             show_habitat: false,
             tokens,
+            biome_art: None,
         };
         self.register_descriptor(descriptor);
         Ok(id)
@@ -473,31 +440,9 @@ fn log_missing_biome_once(biome_id: &str) {
     }
 }
 
-/// Default `slate-dark` minimal clean-studio token set.
+/// Default `slate-dark` minimal clean-studio token set resolved from [`owo_packs::default_biome_descriptor`].
 #[must_use]
-pub const fn default_slate_tokens() -> PaletteTokens {
-    PaletteTokens {
-        bg: rgb(0x0f, 0x11, 0x17),
-        panel: rgb(0x16, 0x19, 0x22),
-        panel_2: rgb(0x1e, 0x22, 0x2e),
-        term_bg: rgb(0x0c, 0x0e, 0x13),
-        border: rgb(0x2b, 0x32, 0x42),
-        border_hi: rgb(0x42, 0x4d, 0x66),
-        text: rgb(0xe6, 0xea, 0xf2),
-        muted: rgb(0x8b, 0x95, 0xa8),
-        accent: rgb(0x5b, 0x8d, 0xef),
-        accent_2: rgb(0x38, 0xbd, 0xf8),
-        ok: rgb(0x34, 0xd3, 0x99),
-        warn: rgb(0xf5, 0x9e, 0x0b),
-        err: rgb(0xf8, 0x71, 0x71),
-        idle: rgb(0x6b, 0x72, 0x80),
-        surface: rgb(0x12, 0x15, 0x1d),
-        chrome: rgb(0x1a, 0x1e, 0x29),
-        swatch: rgb(0x5b, 0x8d, 0xef),
-        glow: rgba(0x5b, 0x8d, 0xef, 46),
-        border_px: 1.0,
-        shadow_dx: 0.0,
-        shadow_dy: 2.0,
-        shadow_alpha: 60,
-    }
+pub fn default_slate_tokens() -> PaletteTokens {
+    let desc = owo_packs::default_biome_descriptor();
+    palette_tokens_from_owo_packs(&desc.palette, desc.chrome_style)
 }

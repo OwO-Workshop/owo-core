@@ -26,12 +26,16 @@ private enum CMIOConstants {
 
     static let allowedKeys: Set<String> = ["enabled", "recording", "meeting", "skin", "biome", "palette", "elapsed_sec", "reduce_motion"]
     static let allowedSkins: Set<String> = ["native-minimal", "pixel-biome"]
+    // BEGIN GENERATED BIOME CATALOG (scripts/gen_biome_catalog.py)
     static let allowedBiomes: Set<String> = [
-        "slate-dark", "graphite", "paper-light", "nord-clean",
-        "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
-        "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
+        "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
+        "ancient-temple", "christmas", "cozy-studio", "cyber-arcade", "deep-ocean",
+        "enchanted-forest", "fourth-of-july", "halloween", "sakura-shrine", "space",
     ]
-    static let allowedPalettes: Set<String> = ["slate-dark", "paper-light", "graphite", "nord-clean"]
+    static let allowedPalettes: Set<String> = [
+        "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
+    ]
+    // END GENERATED BIOME CATALOG
 }
 
 private enum OverlayStateValidator {
@@ -56,17 +60,19 @@ private enum OverlayStateValidator {
               elapsed.int64Value <= Int64(UInt32.max),
               elapsed.doubleValue == Double(elapsed.int64Value),
               let skin = dict["skin"] as? String, CMIOConstants.allowedSkins.contains(skin),
-              let biome = dict["biome"] as? String, CMIOConstants.allowedBiomes.contains(biome),
-              let palette = dict["palette"] as? String, CMIOConstants.allowedPalettes.contains(palette)
+              let biome = dict["biome"] as? String, isAllowedBiomeSlug(biome),
+              let palette = dict["palette"] as? String, isAllowedPaletteSlug(palette)
         else {
             throw err("unsupported overlay state field value")
         }
         #if NATIVE_MINIMAL_ONLY
-        if skin != "native-minimal" || !CMIOConstants.allowedPalettes.contains(biome) {
+        if skin != "native-minimal" || !CMIOConstants.allowedPalettes.contains(biome) || !CMIOConstants.allowedPalettes.contains(palette) {
             var clampedDict = dict
+            let safePalette = CMIOConstants.allowedPalettes.contains(palette) ? palette : "slate-dark"
             clampedDict["skin"] = "native-minimal"
+            clampedDict["palette"] = safePalette
             if !CMIOConstants.allowedPalettes.contains(biome) {
-                clampedDict["biome"] = palette
+                clampedDict["biome"] = safePalette
             }
             guard let clampedData = try? JSONSerialization.data(withJSONObject: clampedDict, options: [.sortedKeys]),
                   clampedData.count <= CMIOConstants.maxOverlayStateBytes,
@@ -78,6 +84,24 @@ private enum OverlayStateValidator {
         }
         #endif
         return raw
+    }
+
+    private static func isAllowedBiomeSlug(_ slug: String) -> Bool {
+        CMIOConstants.allowedBiomes.contains(slug) || isValidCustomPackSlug(slug)
+    }
+
+    private static func isAllowedPaletteSlug(_ slug: String) -> Bool {
+        CMIOConstants.allowedPalettes.contains(slug) || isValidCustomPackSlug(slug)
+    }
+
+    private static func isValidCustomPackSlug(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        guard bytes.count >= 2 && bytes.count <= 32 else { return false }
+        let first = bytes[0]
+        guard (first >= 97 && first <= 122) || (first >= 48 && first <= 57) else { return false }
+        return bytes.allSatisfy {
+            ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 45 || $0 == 95
+        }
     }
 
     private static func isBool(_ value: Any?) -> Bool {

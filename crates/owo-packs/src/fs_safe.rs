@@ -1,5 +1,5 @@
 use crate::error::PackError;
-use crate::validate::{is_ascii_slug, validate_pack, FORBIDDEN_URL_SCHEMES};
+use crate::validate::{is_ascii_slug, validate_pack_internal, FORBIDDEN_URL_SCHEMES};
 use crate::InstalledPack;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
@@ -250,7 +250,8 @@ pub fn install_pack(src_dir: &Path, dst_root: &Path) -> Result<InstalledPack, Pa
     drop(src_fd);
 
     // Verify-before-touch: strict fail-closed validation on the staged copy eliminates TOCTOU.
-    let validated = validate_pack(staging.path(), true)?;
+    // The staging mkdtemp name differs from `buddy.id`, while `dest_slug` commits to `dst_root/<id>`.
+    let validated = validate_pack_internal(staging.path(), true, false)?;
 
     let dest_slug = resolve_install_slug(&validated, src_dir)?;
     let stage_name = staging.file_name_str()?.to_owned();
@@ -575,7 +576,7 @@ fn read_fd_bounded(fd: OwnedFd, display_path: &str, max_bytes: usize) -> Result<
     Ok(buf)
 }
 
-fn read_dir_entries_fd(dir_fd: RawFd, prefix: &str) -> Result<Vec<String>, PackError> {
+pub(crate) fn read_dir_entries_fd(dir_fd: RawFd, prefix: &str) -> Result<Vec<String>, PackError> {
     // SAFETY: `dir_fd` is an open directory descriptor; `F_DUPFD_CLOEXEC` duplicates it safely.
     let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd < 0 {
@@ -673,7 +674,7 @@ fn fstatat_nofollow_opt(
     Ok(Some(stat_buf))
 }
 
-fn fstatat_nofollow(dir_fd: RawFd, name: &str, display_path: &str) -> Result<libc::stat, PackError> {
+pub(crate) fn fstatat_nofollow(dir_fd: RawFd, name: &str, display_path: &str) -> Result<libc::stat, PackError> {
     fstatat_nofollow_opt(dir_fd, name, display_path)?.ok_or_else(|| PackError::Io {
         path: display_path.to_owned(),
         message: "entry not found".to_owned(),

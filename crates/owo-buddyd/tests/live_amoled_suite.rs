@@ -572,12 +572,13 @@ fn biome_tinted_amoled_all_ten_biomes_and_config_sync_species_switch() -> TestRe
     let _ = enable_hw_display(&mut svc)?;
     let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_biome")?;
 
-    // Verify the 4 minimal clean biomes also resolve distinct native palettes.
+    // Verify all 5 canonical minimal clean biomes (including high-contrast) resolve distinct native palettes.
     for (minimal_id, expected_label) in [
         ("slate-dark", "SLATE DARK"),
         ("graphite", "GRAPHITE"),
         ("paper-light", "PAPER LIGHT"),
         ("nord-clean", "NORD CLEAN"),
+        ("high-contrast", "HIGH CONTRAST"),
     ] {
         let pal = resolve_oled_biome_palette(minimal_id);
         assert_eq!(pal.label, expected_label);
@@ -1693,5 +1694,135 @@ fn studio_care_and_select_share_buddy_owner_on_isolated_hub() -> TestResult {
     let _ = buddy_thread.join();
     let _ = hw_thread.join();
     hub_server.stop();
+    Ok(())
+}
+
+#[test]
+fn custom_biome_packs_resolve_on_amoled_and_publish_studio_habitat_and_palette() -> TestResult {
+    let tmp = TempDir::new("custom-biomes-589")?;
+    let buddy_root = tmp.path().join("buddy");
+    seed_real_pincer(&buddy_root)?;
+
+    // Install custom pixel pack `custom-sunset` and custom minimal pack `custom-minimal`
+    // under `$OWO_HOME/buddy/products/mux/` (scanned by PackWatcher).
+    let mux_packs = buddy_root.join("products").join("mux");
+    fs::create_dir_all(mux_packs.join("custom-sunset"))?;
+    fs::write(
+        mux_packs.join("custom-sunset").join("biome.json"),
+        r##"{
+            "schema": "owo.biome-pack.v2",
+            "id": "custom-sunset",
+            "name": "Custom Sunset",
+            "mode": "pixel",
+            "chrome_style": "pixel",
+            "show_habitat": true,
+            "palette": {
+                "bg": "rgb(28, 16, 36)",
+                "surface": "rgb(42, 24, 54)",
+                "chrome": "rgb(56, 32, 72)",
+                "border": "#a855f7",
+                "accent": "#fb7185",
+                "glow": "rgba(251, 113, 133, 0.5)",
+                "text": "#fff1f2",
+                "muted": "#f9a8d4"
+            }
+        }"##,
+    )?;
+    fs::create_dir_all(mux_packs.join("custom-minimal"))?;
+    fs::write(
+        mux_packs.join("custom-minimal").join("biome.json"),
+        r##"{
+            "schema": "owo.biome-pack.v2",
+            "id": "custom-minimal",
+            "name": "Custom Minimal",
+            "mode": "boring",
+            "chrome_style": "minimal",
+            "show_habitat": false,
+            "palette": {
+                "bg": "#111827",
+                "surface": "#1f2937",
+                "chrome": "#374151",
+                "border": "#4b5563",
+                "accent": "#10b981",
+                "glow": "#10b98140",
+                "text": "#f9fafb",
+                "muted": "#9ca3af"
+            }
+        }"##,
+    )?;
+
+    let clock = FakeClock::new(1_000);
+    let mut cfg = active_habitat_config(buddy_root);
+    cfg.display_biome = "ancient-temple".to_owned();
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+
+    // 1. Custom pixel pack renders custom RGB565 background & label on AMOLED and publishes palette.
+    let _ = enable_hw_display(&mut svc)?;
+    let _ = confirm_hw_lease(&mut svc, HW_TIER_AMBIENT, "lease_t1_custom")?;
+
+    let mut args = Map::new();
+    args.insert("display.biome".into(), json!("custom-sunset"));
+    let out = svc.dispatch_action("config_sync", &args)?;
+    let draw_call = out
+        .effects
+        .hw_calls
+        .iter()
+        .find(|c| c.action_name() == "draw")
+        .ok_or("expected hw.draw for custom-sunset")?;
+    let cmds = decode_draw_cmds(draw_call)?;
+    let expected_bg = rgb8_to_rgb565(28, 16, 36);
+    assert!(
+        matches!(cmds.first(), Some(DrawCmd::Clear { color_rgb565 }) if *color_rgb565 == expected_bg),
+        "custom-sunset Clear color must use custom RGB (28, 16, 36), not fallback"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text == "BIOME: CUSTOM SUNSET")),
+        "custom-sunset AMOLED HUD must render custom biome label 'BIOME: CUSTOM SUNSET'"
+    );
+
+    let status = svc.status();
+    assert!(status.habitat_active);
+    let pal = status
+        .active_biome_palette
+        .as_ref()
+        .ok_or("status missing active_biome_palette")?;
+    assert_eq!(pal.id, "custom-sunset");
+    assert_eq!(pal.label, "CUSTOM SUNSET");
+    assert_eq!(pal.bg_rgb, [28, 16, 36]);
+    assert_eq!(pal.accent_rgb, [0xfb, 0x71, 0x85]);
+
+    // Bounded < 4 KiB StateTable invariant holds with published palette.
+    let ambient_map = svc.ambient_state_map()?;
+    let encoded = serde_json::to_vec(&ambient_map)?;
+    assert!(
+        encoded.len() < owo_ctl::MAX_STATE_PAYLOAD_BYTES,
+        "buddy.ambient exceeded 4 KiB cap: {} B",
+        encoded.len()
+    );
+
+    // 2. P3.3 counterexample: switching to `custom-minimal` (`mode: "boring"`, `show_habitat: false`,
+    // `buddy.enabled: true`) suppresses habitat (`habitat_active == false`) and publishes custom
+    // palette tokens so Studio renders "Habitat: Inactive (custom-minimal)" with custom RGBs.
+    let mut min_args = Map::new();
+    min_args.insert("display.biome".into(), json!("custom-minimal"));
+    let _ = svc.dispatch_action("config_sync", &min_args)?;
+    assert!(!svc.habitat_active());
+    let min_status = svc.status();
+    assert!(!min_status.habitat_active);
+    assert!(min_status.buddy_enabled);
+    let min_pal = min_status
+        .active_biome_palette
+        .as_ref()
+        .ok_or("missing custom-minimal active_biome_palette")?;
+    assert_eq!(min_pal.id, "custom-minimal");
+    assert_eq!(min_pal.label, "CUSTOM MINIMAL");
+    assert_eq!(min_pal.bg_rgb, [0x11, 0x18, 0x27]);
+    assert_eq!(min_pal.accent_rgb, [0x10, 0xb9, 0x81]);
+
+    let min_amb = svc.ambient_state();
+    assert!(!min_amb.habitat_active);
+    assert_eq!(min_amb.active_biome_palette.as_ref(), Some(min_pal));
+
     Ok(())
 }

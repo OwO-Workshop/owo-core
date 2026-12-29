@@ -2603,7 +2603,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
     func testAll10FunBiomesAnd4BoringPalettesTokensLayoutInvariantAndCenteredGlyphs() throws {
         XCTAssertEqual(SpeakBiomeID.allCases.count, 10)
-        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 4)
+        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 5)
 
         // Verify exact RGB parity with owo-core/crates/owo-mux/src/palette.rs.
         let temple = SpeakThemeTokens.fun(.ancientTemple)
@@ -2661,7 +2661,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 return false
             }, "NativeMinimalSkin(\(palette.rawValue)) must center cancel '×' glyph")
         }
-        XCTAssertEqual(boringHashes.count, 4, "All 4 Boring palettes must produce distinct rendered PNGs")
+        XCTAssertEqual(boringHashes.count, 5, "All 5 Boring palettes must produce distinct rendered PNGs")
     }
 
     func testPhaseMsAnimationsAndReduceMotionFreeze() {
@@ -3054,7 +3054,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
     func testAllTenFunBiomesAndFourBoringPalettesDefineDistinctVisualSpecsAndCollapsedVsFullRender() throws {
         let layout = SpeakSkinLayout()
         XCTAssertEqual(SpeakBiomeID.allCases.count, 10)
-        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 4)
+        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 5)
 
         var idleMotifs = Set<String>()
         var cornerStyles = Set<String>()

@@ -1,5 +1,5 @@
 {
-  "digest": "579f88028dd9b0e830101d235fe64a075b6ab7ae6ed29eda712d54c8f5a77e63",
+  "digest": "fcab039dd641e3f9e112edc4b2a97c7bd2b57bf0278cf952c8ca4915d137c3b8",
   "files": [
     {
       "path": "spec/schemas/v2/agent-manifest.schema.json",
@@ -15,7 +15,7 @@
     },
     {
       "path": "spec/schemas/v2/biome-pack.schema.json",
-      "sha256": "1ba4d53405a01132565332551c431c518dcf0c406e465dd8c1b0d520e03c453d"
+      "sha256": "054b4e424e348bdadeae3223fa2ca7afbd29b822283be6662eab5009963254eb"
     },
     {
       "path": "spec/schemas/v2/buddy-personality.schema.json",

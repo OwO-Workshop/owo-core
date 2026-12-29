@@ -13,7 +13,9 @@ final class CameraOverlayStateTests: XCTestCase {
 
     func testCameraOverlayStateEncodeDecodeRoundTripAndMaxBytes() throws {
         XCTAssertEqual(CameraOverlayState().biome, "slate-dark")
-        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 14)
+        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 15)
+        XCTAssertTrue(CameraOverlayState.supportedBiomes.contains("high-contrast"))
+        XCTAssertTrue(CameraOverlayState.supportedPalettes.contains("high-contrast"))
 
         let requestedSkin = CameraOverlayState.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
         let state = CameraOverlayState(
@@ -35,7 +37,7 @@ final class CameraOverlayStateTests: XCTestCase {
         let decoded = try CameraOverlayState.decodeValidated(from: data)
         XCTAssertEqual(decoded, state)
 
-        // All 14 canonical BiomePack slugs (4 minimal + 10 pixel) round-trip within <= 512 B.
+        // All 15 canonical BiomePack slugs (5 minimal + 10 pixel) round-trip within <= 512 B.
         for slug in SpeakRuntimeConfig.supportedBiomes {
             let expectedSkin = SpeakRuntimeConfig.skinSlug(forBiome: slug)
             let s = CameraOverlayState(
@@ -58,7 +60,7 @@ final class CameraOverlayStateTests: XCTestCase {
             )
         }
 
-        // Verify OwoSpeakCameraExtension main.swift stays synchronized with all 14 canonical biomes & default "slate-dark".
+        // Verify OwoSpeakCameraExtension main.swift stays synchronized with all 15 canonical biomes & default "slate-dark".
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
