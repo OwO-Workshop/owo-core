@@ -610,7 +610,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     let biome_frame = target.render_frame(&biome_scene)?;
     let _ = save_and_roundtrip_png("biome_popover", &biome_frame)?;
 
-    // Minimal-only TopBar popover (without pixel packs loaded): 2x2 grid of 4 minimal biomes with swatches.
+    // Minimal-only TopBar popover (without pixel packs loaded): 2-column grid of 5 minimal biomes with swatches.
     let mut minimal_top_bar = TopBarState::default_boring();
     minimal_top_bar.toggle_palette_popover();
     let boring_theme = reg.resolve("nord-clean");

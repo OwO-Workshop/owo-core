@@ -135,7 +135,7 @@ pub struct TopBarState {
     pub system_attention: FleetAttention,
     /// True while macOS `PreventUserIdleDisplaySleep` is actively holding the display awake.
     pub display_awake_active: bool,
-    /// Instance-scoped unified biome descriptors (4 built-in minimal + loaded pixel/custom packs).
+    /// Instance-scoped unified biome descriptors (5 built-in minimal + loaded pixel/custom packs).
     available_biomes: Vec<PaletteDescriptor>,
 }
 

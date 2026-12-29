@@ -180,7 +180,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             ["nav_dictations", "nav_meetings", "nav_snippets", "nav_settings"]
         )
 
-        // All 4 Boring palettes and 10 Fun biomes produce identical layout geometry.
+        // All 5 Boring palettes and 10 Fun biomes produce identical layout geometry.
         for palette in SpeakBoringPaletteID.allCases {
             let boring = NativeMinimalSkin(palette: palette)
             XCTAssertEqual(boring.themeTokens, SpeakThemeTokens.boring(palette))
@@ -504,7 +504,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let expectedSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(stack.registry.currentSkin.id, expectedSkin)
 
-        // Runtime native_minimal_only restricts available themes to the 4 minimal packs, forces minimal skin, and blocks pixel biomes.
+        // Runtime native_minimal_only restricts available themes to the 5 canonical minimal packs, forces minimal skin, and blocks pixel biomes.
         XCTAssertTrue(vm.updateSetting(key: "speak.native_minimal_only", value: .bool(true)))
         vm.apply(config: stack.dispatcher.latestConfig, isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertTrue(stack.registry.isNativeMinimalOnlyEnforced)

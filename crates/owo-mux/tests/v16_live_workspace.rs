@@ -9440,7 +9440,7 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         serde_json::to_vec_pretty(&buddy_manifest)?,
     )?;
 
-    // 1. Unified Biome picker lists all 4 minimal packs + 10 pixel biomes & preserves strict geometry.
+    // 1. Unified Biome picker lists all 5 minimal packs + 10 pixel biomes & preserves strict geometry.
     let mut rt = MuxRuntime::new_demo(
         ManualClock::new(10_000),
         MetalOffscreenTarget::new()?,
@@ -9477,7 +9477,7 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
             "unified biome picker missing '{required}'"
         );
     }
-    // Settings view `display.biome` must expose the exact same 14 unified biomes & cycle cleanly,
+    // Settings view `display.biome` must expose the exact same 15 unified biomes & cycle cleanly,
     // while ignoring retired legacy keys (`display.mode`, `display.palette`, `display.theme`).
     let settings_biome_opts = rt
         .shell()
