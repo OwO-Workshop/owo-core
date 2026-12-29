@@ -78,6 +78,10 @@ public final class BridgeStdioTransport {
     private final Object writeLock = new Object();
     private final AtomicLong nextOddId = new AtomicLong(1L);
 
+    private Long cursorHubEpoch;
+    private Long cursorLastSeq;
+    private long pendingResyncWatchId = -1L;
+
     private volatile OutputStream activeOut;
     private volatile ChildConnection activeConn;
     private volatile Thread loopThread;
@@ -168,8 +172,20 @@ public final class BridgeStdioTransport {
     }
 
     public boolean sendServiceCall(String serviceId, String action, JsonObject arguments) {
+        return sendServiceCall(serviceId, action, arguments, OwoCtlFrameCodec.generateIdempotencyKey("osrs-rl"));
+    }
+
+    public boolean sendServiceCall(
+        String serviceId,
+        String action,
+        JsonObject arguments,
+        String idempotencyKey
+    ) {
         long id = OwoCtlFrameCodec.nextOddId(nextOddId);
-        JsonObject req = OwoCtlFrameCodec.buildServiceCallRequest(id, serviceId, action, arguments);
+        String key = (idempotencyKey == null || idempotencyKey.isEmpty())
+            ? OwoCtlFrameCodec.generateIdempotencyKey("osrs-rl")
+            : idempotencyKey;
+        JsonObject req = OwoCtlFrameCodec.buildServiceCallRequest(id, serviceId, action, arguments, key);
         synchronized (writeLock) {
             OutputStream out = activeOut;
             if (out == null) {
@@ -208,7 +224,7 @@ public final class BridgeStdioTransport {
                     listener.onStageUpdate(snap);
                 }
                 for (JsonObject notifyFrame : bufferedNotifications) {
-                    if (!dispatchNotification(notifyFrame)) {
+                    if (!dispatchNotification(notifyFrame, conn.output())) {
                         throw new IOException("hub.draining received during handshake");
                     }
                 }
@@ -251,21 +267,60 @@ public final class BridgeStdioTransport {
         List<StageSnapshot> initialSnapshots,
         List<JsonObject> bufferedNotifications
     ) throws IOException {
+        pendingResyncWatchId = -1L;
         String instanceId = "owo-osrs-bridge-" + pid + "-" + INSTANCE_SEQ.getAndIncrement();
 
         long helloId = OwoCtlFrameCodec.nextOddId(nextOddId);
         writeLocked(out, OwoCtlFrameCodec.buildHelloRequest(helloId, pluginVersion, pid, instanceId));
-        awaitOkResponse(in, out, helloId, "hello", bufferedNotifications);
+        JsonObject helloRes = awaitOkResponse(in, out, helloId, "hello", bufferedNotifications);
+        JsonObject helloResult = OwoCtlFrameCodec.optObject(helloRes, "result");
+        Long activeEpoch = optNullableLong(helloResult, "hub_epoch");
+        if (activeEpoch != null) {
+            if (cursorHubEpoch == null || !cursorHubEpoch.equals(activeEpoch)) {
+                cursorHubEpoch = activeEpoch;
+                cursorLastSeq = null;
+            }
+        }
+
+        Long resumeEpoch = cursorLastSeq != null ? cursorHubEpoch : null;
+        Long resumeSeq = cursorLastSeq;
 
         long watchId = OwoCtlFrameCodec.nextOddId(nextOddId);
-        writeLocked(out, OwoCtlFrameCodec.buildStateWatchRequest(watchId, "mux", "mux.stage"));
+        writeLocked(out, OwoCtlFrameCodec.buildStateWatchRequest(
+            watchId, "mux", "mux.stage", resumeEpoch, resumeSeq));
         JsonObject watchRes = awaitOkResponse(in, out, watchId, "state.watch", bufferedNotifications);
+        JsonObject watchResult = OwoCtlFrameCodec.optObject(watchRes, "result");
+        boolean watchNeedsResync = watchResult != null
+            && Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(watchResult, "resync_required", null));
+        if (watchNeedsResync && resumeSeq != null) {
+            long fullWatchId = OwoCtlFrameCodec.nextOddId(nextOddId);
+            writeLocked(out, OwoCtlFrameCodec.buildStateWatchRequest(
+                fullWatchId, "mux", "mux.stage", null, null));
+            watchRes = awaitOkResponse(in, out, fullWatchId, "state.watch", bufferedNotifications);
+            watchResult = OwoCtlFrameCodec.optObject(watchRes, "result");
+        }
+        observeSnapshotCursor(watchResult);
         collectWatchSnapshot(watchRes, initialSnapshots);
 
         // Exact topics match owo-ctl::is_valid_topic_pattern (multi-segment `osrs.cmd.*` is rejected by owod).
         long subId = OwoCtlFrameCodec.nextOddId(nextOddId);
-        writeLocked(out, OwoCtlFrameCodec.buildEventsSubscribeRequest(subId, TOPIC_CMD_CLOSE, TOPIC_CMD_SCREENSHOT));
-        awaitOkResponse(in, out, subId, "events.subscribe", bufferedNotifications);
+        writeLocked(out, OwoCtlFrameCodec.buildEventsSubscribeRequest(
+            subId, resumeEpoch, resumeSeq, TOPIC_CMD_CLOSE, TOPIC_CMD_SCREENSHOT));
+        JsonObject subRes = awaitOkResponse(in, out, subId, "events.subscribe", bufferedNotifications);
+        JsonObject subResult = OwoCtlFrameCodec.optObject(subRes, "result");
+        boolean subNeedsResync = subResult != null
+            && Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(subResult, "resync_required", null));
+        if (subNeedsResync) {
+            long fullWatchId = OwoCtlFrameCodec.nextOddId(nextOddId);
+            writeLocked(out, OwoCtlFrameCodec.buildStateWatchRequest(
+                fullWatchId, "mux", "mux.stage", null, null));
+            JsonObject resyncRes = awaitOkResponse(in, out, fullWatchId, "state.watch", bufferedNotifications);
+            initialSnapshots.clear();
+            observeSnapshotCursor(OwoCtlFrameCodec.optObject(resyncRes, "result"));
+            collectWatchSnapshot(resyncRes, initialSnapshots);
+        } else {
+            observeSnapshotCursor(subResult);
+        }
     }
 
     private void readLoop(InputStream in, OutputStream out) throws IOException {
@@ -315,8 +370,26 @@ public final class BridgeStdioTransport {
             return true;
         }
         if ("res".equals(type)) {
-            if (!Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(frame, "ok", null))) {
-                log.warn("owo-ctl request {} failed: {}", OwoCtlFrameCodec.optLong(frame, "id", -1L), frame.get("error"));
+            long resId = OwoCtlFrameCodec.optLong(frame, "id", -1L);
+            boolean ok = Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(frame, "ok", null));
+            if (resId == pendingResyncWatchId && pendingResyncWatchId > 0L) {
+                pendingResyncWatchId = -1L;
+                if (ok) {
+                    observeSnapshotCursor(OwoCtlFrameCodec.optObject(frame, "result"));
+                    List<StageSnapshot> snaps = new ArrayList<>();
+                    collectWatchSnapshot(frame, snaps);
+                    if (snaps.isEmpty()) {
+                        listener.onStageRemoved();
+                    } else {
+                        for (StageSnapshot snap : snaps) {
+                            listener.onStageUpdate(snap);
+                        }
+                    }
+                }
+                return true;
+            }
+            if (!ok) {
+                log.warn("owo-ctl request {} failed: {}", resId, frame.get("error"));
                 listener.onCallError();
             }
             return true;
@@ -329,17 +402,23 @@ public final class BridgeStdioTransport {
                 buffer.add(frame);
                 return true;
             }
-            return dispatchNotification(frame);
+            return dispatchNotification(frame, out);
         }
         return true;
     }
 
-    private boolean dispatchNotification(JsonObject frame) {
+    private boolean dispatchNotification(JsonObject frame, OutputStream out) throws IOException {
         String method = OwoCtlFrameCodec.optString(frame, "method", null);
         if ("hub.draining".equals(method)) {
             return false;
         }
         JsonObject params = OwoCtlFrameCodec.optObject(frame, "params");
+        if (observeNotifyNeedsResync(method, frame, params)) {
+            triggerFullStageResync(out);
+            if ("event.lagged".equals(method) || "state.lagged".equals(method)) {
+                return true;
+            }
+        }
         if (params == null) {
             return true;
         }
@@ -369,6 +448,77 @@ public final class BridgeStdioTransport {
             }
         }
         return true;
+    }
+
+    private boolean observeNotifyNeedsResync(String method, JsonObject frame, JsonObject params) {
+        if ("event.lagged".equals(method) || "state.lagged".equals(method)) {
+            cursorLastSeq = null;
+            return true;
+        }
+        if (method != null && method.startsWith("log.")) {
+            return false;
+        }
+        if (params != null && Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(params, "resync_required", null))) {
+            cursorLastSeq = null;
+            return true;
+        }
+        Long epoch = optNullableLong(params, "hub_epoch");
+        if (epoch != null) {
+            if (cursorHubEpoch != null && !cursorHubEpoch.equals(epoch)) {
+                cursorHubEpoch = epoch;
+                cursorLastSeq = null;
+                return true;
+            }
+            cursorHubEpoch = epoch;
+        }
+        Long seq = optNullableLong(frame, "seq");
+        if (seq == null) {
+            seq = optNullableLong(params, "seq");
+        }
+        if (seq != null && seq.longValue() > 0L) {
+            if (cursorLastSeq == null || seq.longValue() > cursorLastSeq.longValue()) {
+                cursorLastSeq = seq;
+            }
+        }
+        return false;
+    }
+
+    private void observeSnapshotCursor(JsonObject result) {
+        if (result == null) {
+            return;
+        }
+        Long epoch = optNullableLong(result, "hub_epoch");
+        if (epoch != null) {
+            cursorHubEpoch = epoch;
+        }
+        Long seq = optNullableLong(result, "seq");
+        if (seq != null && (cursorLastSeq == null || seq.longValue() > cursorLastSeq.longValue())) {
+            cursorLastSeq = seq;
+        }
+    }
+
+    private void triggerFullStageResync(OutputStream out) throws IOException {
+        if (pendingResyncWatchId > 0L) {
+            return;
+        }
+        long watchId = OwoCtlFrameCodec.nextOddId(nextOddId);
+        pendingResyncWatchId = watchId;
+        writeLocked(out, OwoCtlFrameCodec.buildStateWatchRequest(watchId, "mux", "mux.stage", null, null));
+    }
+
+    private static Long optNullableLong(JsonObject obj, String key) {
+        if (obj == null) {
+            return null;
+        }
+        JsonElement el = obj.get(key);
+        if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) {
+            return null;
+        }
+        try {
+            return el.getAsLong();
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private static void collectWatchSnapshot(JsonObject watchResponse, List<StageSnapshot> out) {

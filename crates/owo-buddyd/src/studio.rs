@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use owo_ctl::{
     drain_stream_fd, drain_wake_fd, read_frame, wait_ready, ClientIdentity, CtlError, DaemonHost,
     Envelope, ErrorCode, ErrorReason, FdPoller, HelloParams, HostEvent, PeerAuthPolicy, PeerRole,
-    PollEvent, PollInterest, ServiceCallParams, StateWatchParams, StreamFdKind, SyncCursor,
-    WakePipe, WakePipeWaker, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    PollEvent, PollInterest, ServiceCallParams, StreamFdKind, SyncCursor, SyncStep, WakePipe,
+    WakePipeWaker, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1121,9 +1121,11 @@ fn minimal_focus_config_entries() -> Vec<(String, Value)> {
     ]
 }
 
-/// Validates and serializes a single atomic `config.set` batch payload (`PROG-064`).
+/// Validates and serializes a single atomic `config.set` batch payload (`PROG-064`) with
+/// optional optimistic `expected_rev` concurrency protection.
 fn build_config_set_batch_params(
     entries: &[(String, Value)],
+    expected_rev: Option<u64>,
 ) -> Result<Map<String, Value>, BuddyError> {
     if entries.is_empty() {
         return Err(BuddyError::InvalidParams(
@@ -1148,6 +1150,9 @@ fn build_config_set_batch_params(
     }
     let mut params = Map::new();
     params.insert("entries".into(), Value::Array(wire_entries));
+    if let Some(rev) = expected_rev {
+        params.insert("expected_rev".into(), Value::from(rev));
+    }
     Ok(params)
 }
 
@@ -1921,11 +1926,13 @@ fn config_changed_affects_studio(payload: &Map<String, Value>) -> bool {
     })
 }
 
-/// Opens one persistent `owod.sock` connection and registers targeted watch/event subscriptions.
+/// Opens one persistent `owod.sock` connection and registers targeted watch/event subscriptions
+/// carrying the persisted [`SyncCursor`].
 fn connect_persistent_session(
     socket_path: &Path,
     connect_timeout: Duration,
     rpc_timeout: Duration,
+    cursor: SyncCursor,
 ) -> Result<PersistentStudioConn, BuddyError> {
     let pid = std::process::id().max(1);
     let hello = HelloParams {
@@ -1955,32 +1962,23 @@ fn connect_persistent_session(
         connect_timeout,
         &PeerAuthPolicy::default(),
         &hello,
-        SyncCursor::new(),
+        cursor,
     )?;
     host.set_drain_unexpected_stream_fds(true);
     for &(svc, key) in STUDIO_WATCH_FILTERS {
-        let watch = StateWatchParams {
-            service_id: svc.map(ToOwned::to_owned),
-            key: key.map(ToOwned::to_owned),
-            host_id: None,
-            hub_epoch: None,
-            since_seq: None,
-        };
-        let Value::Object(watch_map) = serde_json::to_value(&watch)
-            .map_err(|err| BuddyError::json("serialize state.watch", err))?
-        else {
-            return Err(BuddyError::InvalidParams(
-                "state.watch params must serialize as JSON object".into(),
-            ));
-        };
-        let _ = host.call("state.watch", watch_map)?;
+        let _ = host.watch_state_with_cursor(
+            svc.map(ToOwned::to_owned),
+            key.map(ToOwned::to_owned),
+            None,
+        )?;
     }
-    let mut ev_params = Map::new();
-    ev_params.insert(
-        "topics".into(),
-        json!([EVENT_TOPIC_PACK_UPDATED, "config.changed"]),
-    );
-    let _ = host.call("events.subscribe", ev_params)?;
+    let sub_out = host.subscribe_events_with_cursor(vec![
+        EVENT_TOPIC_PACK_UPDATED.to_owned(),
+        "config.changed".to_owned(),
+    ])?;
+    if sub_out.resync_required {
+        host.cursor_mut().clear_resync();
+    }
     host.stream_mut()
         .set_read_timeout(Some(rpc_timeout))
         .map_err(|err| BuddyError::io("set studio rpc read_timeout", err))?;
@@ -2015,7 +2013,8 @@ fn call_buddy_on_host(
         idempotency_key: None,
         target_host: None,
         approval_token: None,
-    };
+    }
+    .with_auto_idempotency_key("studio-buddy");
     let map = match serde_json::to_value(&params)
         .map_err(|err| BuddyError::json("serialize service.call", err))?
     {
@@ -2084,11 +2083,13 @@ fn fetch_snapshot_on_host(
     ))
 }
 
-/// Executes one [`StudioCommand`] mutation RPC on the persistent connection.
+/// Executes one [`StudioCommand`] mutation RPC on the persistent connection, using optimistic
+/// `expected_rev` on `config.set` transactions.
 fn execute_studio_command_on_host(
     host: &mut DaemonHost<UnixStream>,
     cmd: &StudioCommand,
     rpc_timeout: Duration,
+    expected_rev: Option<u64>,
 ) -> Result<(), BuddyError> {
     match cmd {
         StudioCommand::Refresh => Ok(()),
@@ -2131,12 +2132,12 @@ fn execute_studio_command_on_host(
             Ok(())
         }
         StudioCommand::SetConfigBatch(entries) => {
-            let cfg = build_config_set_batch_params(entries)?;
+            let cfg = build_config_set_batch_params(entries, expected_rev)?;
             let _ = host.call("config.set", cfg)?;
             Ok(())
         }
         StudioCommand::SetMinimalFocusMode => {
-            let cfg = build_config_set_batch_params(&minimal_focus_config_entries())?;
+            let cfg = build_config_set_batch_params(&minimal_focus_config_entries(), expected_rev)?;
             let _ = host.call("config.set", cfg)?;
             Ok(())
         }
@@ -2185,8 +2186,15 @@ fn drain_buffered_or_readable_events(
             force_first = false;
             match host.next_event() {
                 Ok(HostEvent::Exit(_)) => return StreamDrainOutcome::Exited,
-                Ok(HostEvent::Notify { method, params, .. }) => {
-                    if is_relevant_studio_notify(&method, &params) {
+                Ok(HostEvent::Notify {
+                    method,
+                    params,
+                    sync,
+                    ..
+                }) => {
+                    if matches!(sync, SyncStep::ResyncRequired)
+                        || is_relevant_studio_notify(&method, &params)
+                    {
                         saw_relevant = true;
                     }
                 }
@@ -2238,8 +2246,10 @@ fn drain_buffered_or_readable_events(
                     }
                     continue;
                 }
-                let _ = host.cursor_mut().observe_notify(&method, seq, &params);
-                if is_relevant_studio_notify(&method, &params) {
+                let step = host.cursor_mut().observe_notify(&method, seq, &params);
+                if matches!(step, SyncStep::ResyncRequired)
+                    || is_relevant_studio_notify(&method, &params)
+                {
                     saw_relevant = true;
                 }
             }
@@ -2278,6 +2288,7 @@ struct StudioSessionWorker {
     wake_fd: RawFd,
     events: Vec<PollEvent>,
     conn: Option<PersistentStudioConn>,
+    cursor: SyncCursor,
     phase: WorkerPhase,
     last_published_snapshot: Option<BuddyStudioSnapshot>,
     shared: Arc<StudioSessionShared>,
@@ -2287,9 +2298,10 @@ impl StudioSessionWorker {
     const TOK_WAKE: usize = 1;
     const TOK_STREAM: usize = 2;
 
-    /// Drops the active connection, deregisters its fd, and resets worker phase to `Disconnected`.
+    /// Drops the active connection, deregisters its fd, preserves `SyncCursor`, and resets worker phase.
     fn teardown_conn(&mut self) {
         if let Some(old) = self.conn.take() {
+            self.cursor = old.host.cursor().clone();
             let _ = self.poller.deregister(old.stream_fd);
         }
         self.phase = WorkerPhase::Disconnected;
@@ -2361,8 +2373,12 @@ impl StudioSessionWorker {
         if self.conn.is_some() {
             return true;
         }
-        match connect_persistent_session(&self.socket_path, self.connect_timeout, self.rpc_timeout)
-        {
+        match connect_persistent_session(
+            &self.socket_path,
+            self.connect_timeout,
+            self.rpc_timeout,
+            self.cursor.clone(),
+        ) {
             Ok(new_conn) => {
                 if let Err(err) = self
                     .poller
@@ -2511,10 +2527,17 @@ impl StudioSessionWorker {
             }
 
             let need_backoff = if let Some((cmd_id, cmd)) = next_cmd {
+                let expected_rev = self
+                    .last_published_snapshot
+                    .as_ref()
+                    .and_then(|s| s.saved_config.config_rev);
                 let exec_res = match self.conn.as_mut() {
-                    Some(active) => {
-                        execute_studio_command_on_host(&mut active.host, &cmd, self.rpc_timeout)
-                    }
+                    Some(active) => execute_studio_command_on_host(
+                        &mut active.host,
+                        &cmd,
+                        self.rpc_timeout,
+                        expected_rev,
+                    ),
                     None => Err(BuddyError::io(
                         "studio connection missing",
                         std::io::Error::new(
@@ -2650,6 +2673,7 @@ fn run_studio_session_worker(
         wake_fd,
         events: Vec::with_capacity(8),
         conn: None,
+        cursor: SyncCursor::new(),
         phase: WorkerPhase::Disconnected,
         last_published_snapshot: None,
         shared,
@@ -3094,9 +3118,10 @@ mod tests {
 
     #[test]
     fn atomic_config_batch_serialization_and_validation() -> Result<(), Box<dyn std::error::Error>> {
-        // Minimal focus batch serializes both keys into one atomic `entries` array.
+        // Minimal focus batch serializes both keys into one atomic `entries` array with `expected_rev`.
         let entries = minimal_focus_config_entries();
-        let params = build_config_set_batch_params(&entries)?;
+        let params = build_config_set_batch_params(&entries, Some(7))?;
+        assert_eq!(params["expected_rev"], json!(7));
         assert_eq!(
             params["entries"],
             json!([
@@ -3107,18 +3132,21 @@ mod tests {
 
         // Empty batch, empty key, and duplicate keys fail closed before sending (`PROG-064`).
         assert!(matches!(
-            build_config_set_batch_params(&[]).err(),
+            build_config_set_batch_params(&[], None).err(),
             Some(BuddyError::InvalidParams(_))
         ));
         assert!(matches!(
-            build_config_set_batch_params(&[("   ".into(), json!(true))]).err(),
+            build_config_set_batch_params(&[("   ".into(), json!(true))], None).err(),
             Some(BuddyError::InvalidParams(_))
         ));
         assert!(matches!(
-            build_config_set_batch_params(&[
-                ("display.biome".into(), json!("space")),
-                ("display.biome".into(), json!("slate-dark")),
-            ])
+            build_config_set_batch_params(
+                &[
+                    ("display.biome".into(), json!("space")),
+                    ("display.biome".into(), json!("slate-dark")),
+                ],
+                None,
+            )
             .err(),
             Some(BuddyError::InvalidParams(_))
         ));

@@ -318,7 +318,8 @@ fn invoke_single_capture<S: Read + Write>(
         idempotency_key: None,
         target_host: req.host_id.clone(),
         approval_token: None,
-    };
+    }
+    .with_auto_idempotency_key("cli-capture");
     let raw_map = rpc.service_call(&call)?;
     let capture: CaptureResult = serde_json::from_value(Value::Object(raw_map))
         .map_err(|err| RpcError::Protocol(format!("invalid CaptureResult payload: {err}")))?;

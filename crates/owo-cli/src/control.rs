@@ -1263,14 +1263,17 @@ pub(crate) fn resolve_dynamic_target<S: Read + Write>(
 }
 
 /// Executes an already-resolved dynamic `service.call` over [`ControlSession`]
-/// (`RetryPolicy::AtMostOnce`).
-pub(crate) fn invoke_resolved_service_call<S: Read + Write>(
+/// (`RetryPolicy::AtMostOnce`) carrying a caller-supplied or auto-generated `idempotency_key`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn invoke_resolved_service_call_with_idempotency<S: Read + Write>(
     session: &mut ControlSession<S>,
     service_id: &str,
     action: &str,
     arguments: Map<String, Value>,
     timeout_ms: Option<u64>,
     approval_token: Option<String>,
+    idempotency_key: Option<String>,
+    key_prefix: &str,
 ) -> Result<Map<String, Value>, RpcError> {
     let call = ServiceCallParams {
         service_id: service_id.to_owned(),
@@ -1279,17 +1282,18 @@ pub(crate) fn invoke_resolved_service_call<S: Read + Write>(
         timeout_ms,
         call_stack: Vec::new(),
         deadline_unix_ms: None,
-        idempotency_key: None,
+        idempotency_key,
         target_host: None,
         approval_token,
-    };
+    }
+    .with_auto_idempotency_key(key_prefix);
     call.validate()?;
     session.execute(RetryPolicy::AtMostOnce, |rpc| rpc.service_call(&call))
 }
 
 /// Unified dynamic `service.call` dispatch over [`ControlSession`] shared by CLI and MCP:
 /// resolves offline/cold-start policy under `Idempotent`, then invokes `service.call` under
-/// `AtMostOnce`.
+/// `AtMostOnce` with an auto-generated or caller-supplied `idempotency_key`.
 pub fn dispatch_dynamic<S: Read + Write>(
     session: &mut ControlSession<S>,
     surface: CallerSurface,
@@ -1299,6 +1303,30 @@ pub fn dispatch_dynamic<S: Read + Write>(
     timeout_ms: Option<u64>,
     approval_token: Option<String>,
 ) -> Result<Map<String, Value>, RpcError> {
+    dispatch_dynamic_with_idempotency(
+        session,
+        surface,
+        service_id,
+        raw_action,
+        arguments,
+        timeout_ms,
+        approval_token,
+        None,
+    )
+}
+
+/// Unified dynamic `service.call` dispatch carrying an optional explicit `idempotency_key`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_dynamic_with_idempotency<S: Read + Write>(
+    session: &mut ControlSession<S>,
+    surface: CallerSurface,
+    service_id: &str,
+    raw_action: &str,
+    arguments: Map<String, Value>,
+    timeout_ms: Option<u64>,
+    approval_token: Option<String>,
+    idempotency_key: Option<String>,
+) -> Result<Map<String, Value>, RpcError> {
     let action = resolve_dynamic_target(
         session,
         surface,
@@ -1306,18 +1334,25 @@ pub fn dispatch_dynamic<S: Read + Write>(
         raw_action,
         approval_token.as_deref(),
     )?;
-    invoke_resolved_service_call(
+    let prefix = match surface {
+        CallerSurface::Cli => "cli",
+        CallerSurface::Mcp => "mcp",
+    };
+    invoke_resolved_service_call_with_idempotency(
         session,
         service_id,
         &action,
         arguments,
         timeout_ms,
         approval_token,
+        idempotency_key,
+        prefix,
     )
 }
 
-/// Single-connection variant of [`dispatch_dynamic`] backing [`RpcClient::dispatch_dynamic_with_approval_token`].
-pub(crate) fn dispatch_dynamic_rpc<S: Read + Write>(
+/// Single-connection dynamic `service.call` carrying an optional caller-supplied `idempotency_key`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_dynamic_rpc_with_idempotency<S: Read + Write>(
     rpc: &mut RpcClient<S>,
     surface: CallerSurface,
     service_id: &str,
@@ -1325,10 +1360,15 @@ pub(crate) fn dispatch_dynamic_rpc<S: Read + Write>(
     arguments: Map<String, Value>,
     timeout_ms: Option<u64>,
     approval_token: Option<String>,
+    idempotency_key: Option<String>,
 ) -> Result<Map<String, Value>, RpcError> {
     let normalized =
         validate_dynamic_inputs(surface, service_id, raw_action, approval_token.as_deref())?;
     let action = resolve_dynamic_target_rpc(rpc, surface, service_id, raw_action, &normalized)?;
+    let prefix = match surface {
+        CallerSurface::Cli => "cli",
+        CallerSurface::Mcp => "mcp",
+    };
     let call = ServiceCallParams {
         service_id: service_id.to_owned(),
         action,
@@ -1336,9 +1376,10 @@ pub(crate) fn dispatch_dynamic_rpc<S: Read + Write>(
         timeout_ms,
         call_stack: Vec::new(),
         deadline_unix_ms: None,
-        idempotency_key: None,
+        idempotency_key,
         target_host: None,
         approval_token,
-    };
+    }
+    .with_auto_idempotency_key(prefix);
     rpc.service_call(&call)
 }

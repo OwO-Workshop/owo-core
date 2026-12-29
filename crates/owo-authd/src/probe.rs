@@ -887,6 +887,10 @@ pub fn submit_probe_reports_to_owod(
                 Value::String("probe_report".to_owned()),
             );
             params.insert("arguments".to_owned(), Value::Object(args));
+            params.insert(
+                "idempotency_key".to_owned(),
+                Value::String(owo_ctl::generate_idempotency_key("auth-probe")),
+            );
             Ok(client.call("service.call", params)?)
         });
         match sent {

@@ -288,6 +288,12 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             }
             try sendEnvelope(conn, .resOk(id: gId, result: ["config_rev": .int(1), "config": .object([:])]))
         }
+        guard case .req(let cfgPubId, "state.publish", let cfgPubParams) = try recvEnvelope(conn),
+              cfgPubParams["key"] == .string("macros.applied_config")
+        else {
+            throw OwoCtlError.invalidFrame("macros.applied_config state.publish")
+        }
+        try sendEnvelope(conn, .resOk(id: cfgPubId, result: [:]))
     }
 
     // MARK: - 1. MacroPermissionRuntime auto-rearm with dumb DaemonInputLoop (Zero-Restart & 0% Idle CPU Once Armed)

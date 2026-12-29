@@ -9,51 +9,111 @@ public enum OwoDaemonHostEvent: Sendable, Equatable {
     case exit(reason: String)
 }
 
+/// Outcome returned by [`OwoDaemonHost.watchStateWithCursor`].
+public struct StateWatchSyncOutcome: Sendable, Equatable {
+    public let result: StateWatchResult
+    public let resyncRequired: Bool
+    public let didResync: Bool
+
+    public init(result: StateWatchResult, resyncRequired: Bool, didResync: Bool) {
+        self.result = result
+        self.resyncRequired = resyncRequired
+        self.didResync = didResync
+    }
+}
+
+/// Outcome returned by [`OwoDaemonHost.subscribeEventsWithCursor`].
+public struct EventSubscribeSyncOutcome: Sendable, Equatable {
+    public let result: EventSubscribeResult
+    public let resyncRequired: Bool
+
+    public init(result: EventSubscribeResult, resyncRequired: Bool) {
+        self.result = result
+        self.resyncRequired = resyncRequired
+    }
+}
+
+/// Full snapshot returned by [`OwoDaemonHost.resyncStateAndConfig`] after a transition gap or
+/// hub epoch rollover.
+public struct ResyncSnapshot: Sendable, Equatable {
+    public let stateEntries: [StateEntry]
+    public let config: [String: JSONValue]?
+    public let configRev: UInt64?
+
+    public init(
+        stateEntries: [StateEntry],
+        config: [String: JSONValue]?,
+        configRev: UInt64?
+    ) {
+        self.stateEntries = stateEntries
+        self.config = config
+        self.configRev = configRev
+    }
+}
+
 /// Full-duplex 0 Hz `owod.sock` control-plane host for Swift product daemons.
 ///
 /// Owns `hello` + cold `launchd` re-verification, `service.register`, odd-ID outbound RPC
-/// correlation interleaved with inbound `req`/`notify`/`ping`, `SyncCursor`, `hub.draining`,
+/// correlation interleaved with inbound `req`/`notify`/`ping`, `SyncCursor`, bounded owner
+/// `IdempotencyTable`, `ConfigApplyTracker` (`<service_id>.applied_config`), `hub.draining`,
 /// `lifecycle.quit`, and indefinite `poll(2)` idle blocking on the socket plus an optional
 /// `WakePipe`.
 public final class OwoDaemonHost: @unchecked Sendable {
     public let client: OwoCtlClient<UnixSocketStream>
     public private(set) var hello: HelloResult
     public private(set) var registration: RegisterResult?
-    public private(set) var cursor: SyncCursor
+    public let idempotency: IdempotencyTable
     public private(set) var wakeups: UInt64 = 0
     public private(set) var lastHubDrainingReconnectMs: UInt64 = defaultDrainReconnectMs
 
     private let ioLock = NSLock()
+    private var _cursor: SyncCursor
+    private var _configTracker = ConfigApplyTracker()
     private var pending: [OwoDaemonHostEvent] = []
     private var closed = false
 
-    public init(client: OwoCtlClient<UnixSocketStream>, hello: HelloResult, cursor: SyncCursor) {
+    public var cursor: SyncCursor {
+        ioLock.withLock { _cursor }
+    }
+
+    public var configTracker: ConfigApplyTracker {
+        ioLock.withLock { _configTracker }
+    }
+
+    public init(
+        client: OwoCtlClient<UnixSocketStream>,
+        hello: HelloResult,
+        cursor: SyncCursor,
+        idempotency: IdempotencyTable = IdempotencyTable()
+    ) {
         self.client = client
         self.hello = hello
-        self.cursor = cursor
+        self._cursor = cursor
+        self.idempotency = idempotency
         client.autoConsumeStreamFDs = true
     }
 
-    /// Connects, completes `hello`, and optionally registers in one step.
+    /// Connects, completes `hello`, reconciles `cursor`, and optionally registers in one step.
     public static func connect(
         path: String,
         hello: HelloParams,
         register: RegisterParams? = nil,
         timeoutMs: UInt64 = HANDSHAKE_TIMEOUT_MS,
         policy: PeerAuthPolicy = .clientDefault,
-        cursor: SyncCursor = SyncCursor()
+        cursor: SyncCursor = SyncCursor(),
+        idempotency: IdempotencyTable = IdempotencyTable()
     ) throws -> OwoDaemonHost {
         let client = try OwoCtlClient.connect(path: path, timeoutMs: timeoutMs, policy: policy)
         do {
             let helloRes = try client.handshake(hello)
             var nextCursor = cursor
-            if nextCursor.hubEpoch == nil {
-                nextCursor = SyncCursor.fromHello(helloRes.hubEpoch)
-            } else if let advertised = helloRes.hubEpoch, advertised > 0, nextCursor.hubEpoch != advertised {
-                nextCursor = SyncCursor.fromHello(advertised)
-                _ = nextCursor.observeNotify(method: "hub.epoch", seq: nil, params: ["hub_epoch": .uint(advertised)])
-            }
-            let host = OwoDaemonHost(client: client, hello: helloRes, cursor: nextCursor)
+            _ = nextCursor.onReconnect(helloRes.hubEpoch)
+            let host = OwoDaemonHost(
+                client: client,
+                hello: helloRes,
+                cursor: nextCursor,
+                idempotency: idempotency
+            )
             if let register {
                 host.registration = try client.register(register)
             }
@@ -73,6 +133,30 @@ public final class OwoDaemonHost: @unchecked Sendable {
             closed = true
             client.close()
         }
+    }
+
+    public func clearCursorResync() {
+        ioLock.withLock {
+            _cursor.clearResync()
+        }
+    }
+
+    /// Parses an inbound `service.call` and runs `handler` through the bounded owner
+    /// [`IdempotencyTable`] so lost-reply retries replay cached results with zero duplicate side
+    /// effects while mismatched arguments for the same key fail closed with `CONFLICT`.
+    public func dispatchServiceCall(
+        params: [String: JSONValue],
+        handler: (ForwardedServiceCall) -> Result<[String: JSONValue], ErrorObject>
+    ) -> Result<[String: JSONValue], ErrorObject> {
+        let call: ForwardedServiceCall
+        do {
+            call = try ForwardedServiceCall.fromParamsMap(params)
+        } catch let err as OwoCtlError {
+            return .failure(ErrorObject(code: err.errorCode, message: err.description))
+        } catch {
+            return .failure(ErrorObject(code: .invalidParams, message: "\(error)"))
+        }
+        return idempotency.runCall(call, handler: handler)
     }
 
     /// Issues an outbound RPC, buffering interleaved inbound events for later [`waitForEvent`].
@@ -108,6 +192,37 @@ public final class OwoDaemonHost: @unchecked Sendable {
         }
     }
 
+    /// Publishes `<service_id>.applied_config` to `StateTable` AFTER applying configuration `rev`,
+    /// clearing any prior `config_apply_error`.
+    @discardableResult
+    public func publishConfigApplied(
+        serviceId: String,
+        rev: UInt64,
+        hostId: String? = nil
+    ) throws -> [String: JSONValue] {
+        let params: StatePublishParams = try ioLock.withLock {
+            _ = _configTracker.recordApplied(rev: rev)
+            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
+        }
+        return try publishState(params)
+    }
+
+    /// Publishes `<service_id>.applied_config` with `config_apply_error` and optional
+    /// `failed_config_rev` WITHOUT advancing `applied_config_rev` so drift remains visible.
+    @discardableResult
+    public func publishConfigApplyError(
+        serviceId: String,
+        attemptedRev: UInt64?,
+        error: String,
+        hostId: String? = nil
+    ) throws -> [String: JSONValue] {
+        let params: StatePublishParams = try ioLock.withLock {
+            _ = _configTracker.recordApplyError(attemptedRev: attemptedRev, errorMessage: error)
+            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
+        }
+        return try publishState(params)
+    }
+
     public func emitLog(_ params: LogEmitParams) throws {
         try ioLock.withLock {
             try client.emitLog(params)
@@ -121,6 +236,16 @@ public final class OwoDaemonHost: @unchecked Sendable {
             drainClientBuffersLocked()
             return result
         }
+    }
+
+    /// Invokes a target service action via `service.call`, automatically generating a fresh
+    /// `idempotency_key` when `params.idempotencyKey == nil` (preserving caller-supplied keys).
+    @discardableResult
+    public func callServiceWithIdempotency(
+        _ params: ServiceCallParams,
+        keyPrefix: String
+    ) throws -> [String: JSONValue] {
+        try callService(params.withAutoIdempotencyKey(prefix: keyPrefix))
     }
 
     public func discoverServices(
@@ -142,11 +267,151 @@ public final class OwoDaemonHost: @unchecked Sendable {
         }
     }
 
+    /// Subscribes to `topics` carrying `(hub_epoch, since_seq)` from [`cursor`] and tracks
+    /// `resync_required` / snapshot `(hub_epoch, seq)` returned by `owod`.
+    @discardableResult
+    public func subscribeEventsWithCursor(topics: [String]) throws -> EventSubscribeSyncOutcome {
+        try ioLock.withLock {
+            let activeEpoch = _cursor.hubEpoch ?? hello.hubEpoch
+            let sinceSeq = _cursor.sinceSeqForEpoch(activeEpoch)
+            let params = EventSubscribeParams(
+                topics: topics,
+                hubEpoch: sinceSeq != nil ? activeEpoch : nil,
+                sinceSeq: sinceSeq
+            )
+            try params.validate()
+            let rawParams = try encodeToJSONObject(params)
+            let raw = try client.sendRequest(method: "events.subscribe", params: rawParams)
+            drainClientBuffersLocked()
+            let resyncRequired = raw["resync_required"]?.boolValue ?? false
+            let parsed = try decodeFromJSONObject(EventSubscribeResult.self, from: raw)
+            if resyncRequired {
+                _cursor.markResyncRequired()
+            } else {
+                _cursor.observeSnapshot(hubEpoch: parsed.hubEpoch ?? activeEpoch, seq: parsed.seq)
+            }
+            return EventSubscribeSyncOutcome(result: parsed, resyncRequired: resyncRequired)
+        }
+    }
+
     public func watchState(_ params: StateWatchParams) throws -> StateWatchResult {
         try ioLock.withLock {
             let result = try client.watchState(params)
             drainClientBuffersLocked()
             return result
+        }
+    }
+
+    /// Watches retained `StateTable` entries carrying `(hub_epoch, since_seq)` from [`cursor`].
+    /// When `owod` reports `resync_required: true`, automatically re-issues a full snapshot watch
+    /// (`since_seq: nil`) and updates the cursor to the converged `(hub_epoch, seq)`.
+    public func watchStateWithCursor(
+        serviceId: String? = nil,
+        key: String? = nil,
+        hostId: String? = nil
+    ) throws -> StateWatchSyncOutcome {
+        try ioLock.withLock {
+            let activeEpoch = _cursor.hubEpoch ?? hello.hubEpoch
+            let sinceSeq = _cursor.sinceSeqForEpoch(activeEpoch)
+            let watch = StateWatchParams(
+                serviceId: serviceId,
+                key: key,
+                hostId: hostId,
+                hubEpoch: sinceSeq != nil ? activeEpoch : nil,
+                sinceSeq: sinceSeq
+            )
+            let rawParams = try encodeToJSONObject(watch)
+            let raw = try client.sendRequest(method: "state.watch", params: rawParams)
+            drainClientBuffersLocked()
+            let resyncRequired = raw["resync_required"]?.boolValue ?? false
+            let parsed = try decodeFromJSONObject(StateWatchResult.self, from: raw)
+
+            if resyncRequired, sinceSeq != nil {
+                let fullWatch = StateWatchParams(
+                    serviceId: serviceId,
+                    key: key,
+                    hostId: hostId,
+                    hubEpoch: nil,
+                    sinceSeq: nil
+                )
+                let fullRaw = try client.sendRequest(
+                    method: "state.watch",
+                    params: try encodeToJSONObject(fullWatch)
+                )
+                drainClientBuffersLocked()
+                let fullParsed = try decodeFromJSONObject(StateWatchResult.self, from: fullRaw)
+                _cursor.observeSnapshot(
+                    hubEpoch: fullParsed.hubEpoch ?? activeEpoch,
+                    seq: fullParsed.seq
+                )
+                return StateWatchSyncOutcome(
+                    result: fullParsed,
+                    resyncRequired: true,
+                    didResync: true
+                )
+            }
+
+            _cursor.observeSnapshot(hubEpoch: parsed.hubEpoch ?? activeEpoch, seq: parsed.seq)
+            return StateWatchSyncOutcome(
+                result: parsed,
+                resyncRequired: resyncRequired,
+                didResync: resyncRequired
+            )
+        }
+    }
+
+    /// Executes full transition-gap recovery: full-snapshot `state.watch` (`since_seq: nil`) for
+    /// each filter in `watchFilters` plus `config.get`, clearing `cursor.resyncRequired`.
+    public func resyncStateAndConfig(
+        watchFilters: [(serviceId: String?, key: String?)] = []
+    ) throws -> ResyncSnapshot {
+        try ioLock.withLock {
+            let activeEpoch = _cursor.hubEpoch ?? hello.hubEpoch
+            var entries: [StateEntry] = []
+            var latestEpoch = activeEpoch
+            var latestSeq = _cursor.lastSeenSeq
+
+            for filter in watchFilters {
+                let watch = StateWatchParams(
+                    serviceId: filter.serviceId,
+                    key: filter.key,
+                    hostId: nil,
+                    hubEpoch: nil,
+                    sinceSeq: nil
+                )
+                let raw = try client.sendRequest(
+                    method: "state.watch",
+                    params: try encodeToJSONObject(watch)
+                )
+                drainClientBuffersLocked()
+                let parsed = try decodeFromJSONObject(StateWatchResult.self, from: raw)
+                if let ep = parsed.hubEpoch, ep > 0 {
+                    latestEpoch = ep
+                }
+                if let seq = parsed.seq, seq > 0 {
+                    latestSeq = latestSeq.map { max($0, seq) } ?? seq
+                }
+                entries.append(contentsOf: parsed.snapshot)
+            }
+
+            var configObj: [String: JSONValue]? = nil
+            var configRev: UInt64? = nil
+            do {
+                let cfgRes = try client.sendRequest(method: "config.get", params: [:])
+                drainClientBuffersLocked()
+                configRev = cfgRes["config_rev"]?.uintValue ?? cfgRes["generation"]?.uintValue
+                configObj = cfgRes["config"]?.objectValue
+            } catch OwoCtlError.remoteError {
+                configObj = nil
+                configRev = nil
+            }
+
+            _cursor.observeSnapshot(hubEpoch: latestEpoch, seq: latestSeq)
+            return ResyncSnapshot(
+                stateEntries: entries,
+                config: configObj,
+                configRev: configRev
+            )
         }
     }
 
@@ -199,7 +464,7 @@ public final class OwoDaemonHost: @unchecked Sendable {
         case .control(.req(let id, let method, let params)):
             return .request(id: id, method: method, params: params)
         case .control(.notify(let method, let seq, let tsMs, let params)):
-            let sync = cursor.observeNotify(method: method, seq: seq, params: params)
+            let sync = _cursor.observeNotify(method: method, seq: seq, params: params)
             if method == "lifecycle.quit" {
                 return .exit(reason: "lifecycle.quit")
             }

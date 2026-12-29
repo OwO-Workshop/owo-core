@@ -291,7 +291,7 @@ fn live_owod_mux_loop_dispatches_auth_switch_and_confirm_and_hydrates_topbar(
                 "commands": [
                     { "name": "auth.list", "description": "list", "input_schema": {"type":"object"}, "output_schema": {"type":"object"}, "risk_tier": "read_only", "requires_approval": false, "async_job": false, "idempotent": true, "deprecated": false },
                     { "name": "auth.switch", "description": "switch", "input_schema": {"type":"object"}, "output_schema": {"type":"object"}, "risk_tier": "write", "requires_approval": false, "async_job": false, "idempotent": false, "deprecated": false },
-                    { "name": "auth.switch_confirm", "description": "confirm", "input_schema": {"type":"object"}, "output_schema": {"type":"object"}, "risk_tier": "write", "requires_approval": true, "async_job": false, "idempotent": false, "deprecated": false },
+                    { "name": "auth.switch_confirm", "description": "confirm", "input_schema": {"type":"object"}, "output_schema": {"type":"object"}, "risk_tier": "write", "requires_approval": false, "async_job": false, "idempotent": false, "deprecated": false },
                     { "name": "auth.probe", "description": "probe", "input_schema": {"type":"object"}, "output_schema": {"type":"object"}, "risk_tier": "write", "requires_approval": false, "async_job": false, "idempotent": true, "deprecated": false }
                 ],
                 "events": [],

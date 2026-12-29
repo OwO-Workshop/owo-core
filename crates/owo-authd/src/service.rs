@@ -3085,7 +3085,7 @@ pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
                 "auth.switch_confirm",
                 "Confirm or cancel a pending Tier 2/3 Agent Handoff auth switch",
                 RiskTier::Write,
-                true,
+                false,
                 false,
             ),
             cmd_spec(

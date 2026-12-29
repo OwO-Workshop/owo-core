@@ -418,6 +418,7 @@ public final class MacrosStudioControlBackend: MacrosStudioBackend {
     ) async throws -> [String: JSONValue] {
         if currentSnapshot.isSyncedToOwod {
             let call = ServiceCallParams(serviceId: serviceId, action: action, arguments: arguments)
+                .withAutoIdempotencyKey(prefix: "macros-studio")
             return try await controlCall(call)
         }
         guard let standaloneCall else {

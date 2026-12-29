@@ -3953,6 +3953,16 @@ pub struct ServiceCallParams {
 pub type ServiceCall = ServiceCallParams;
 
 impl ServiceCallParams {
+    /// Populates a fresh unique `idempotency_key` if none was supplied by the caller, preserving
+    /// any caller-supplied key on explicit retry.
+    #[must_use]
+    pub fn with_auto_idempotency_key(mut self, prefix: &str) -> Self {
+        if self.idempotency_key.is_none() {
+            self.idempotency_key = Some(crate::operate::generate_idempotency_key(prefix));
+        }
+        self
+    }
+
     /// Validates `service.call` syntax, `call_stack` cycle/depth guard, `deadline_unix_ms`,
     /// `idempotency_key`, concrete `target_host`, and optional `approval_token`.
     pub fn validate(&self) -> Result<(), CtlError> {

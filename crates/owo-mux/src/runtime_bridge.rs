@@ -24,14 +24,15 @@ pub use owo_ctl::agent_profile::{
 use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 use owo_ctl::is_permission_denied_io_error;
 use owo_ctl::{
-    is_security_error, parse_hub_draining_reconnect_ms, recv_stream_fd, wait_ready, write_frame,
-    AbilityManifest, ArtifactRef, AudioCmd, BackoffConfig, CaptureRequest, CaptureResult,
-    ClientIdentity, Clock, CommandSpec, ConfigSetEntry, ConfigSetParams, CtlClient, CtlError,
-    DaemonSession, Envelope, ErrorCode, EventSubscribeParams, HelloParams, InjectBatchParams,
-    LayoutRect, PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner, ReconnectMachine,
-    RegisterParams, RiskTier, RunnerExit, SessionExit, ShmRegion, StateWatchParams, StreamFdKind,
-    SurfaceSpec, SyncCursor, SyncStep, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
-    TccScopeGate, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    generate_idempotency_key, is_security_error, parse_hub_draining_reconnect_ms, recv_stream_fd,
+    wait_ready, write_frame, AbilityManifest, ArtifactRef, AudioCmd, BackoffConfig, CaptureRequest,
+    CaptureResult, ClientIdentity, Clock, CommandSpec, ConfigApplyTracker, ConfigSetEntry,
+    ConfigSetParams, CtlClient, CtlError, DaemonSession, Envelope, ErrorCode, EventSubscribeParams,
+    ForwardedServiceCall, HelloParams, IdempotencyTable, InjectBatchParams, LayoutRect,
+    PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner, ReconnectMachine, RegisterParams,
+    RiskTier, RunnerExit, SessionExit, ShmRegion, StateWatchParams, StreamFdKind, SurfaceSpec,
+    SyncCursor, SyncStep, TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate,
+    UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
     PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::Deserialize;
@@ -7933,12 +7934,61 @@ fn connect_config_client_with_timeout(
     Ok(client)
 }
 
+fn publish_mux_applied_config<W: io::Write>(
+    stream: &mut W,
+    max_frame_bytes: usize,
+    tracker: &mut ConfigApplyTracker,
+    rev: u64,
+) {
+    let _ = tracker.record_applied(rev);
+    if let Ok(pub_params) = tracker.state_publish_params(MUX_SERVICE_ID) {
+        if let Ok(Value::Object(map)) = serde_json::to_value(&pub_params) {
+            let _ = write_frame(
+                stream,
+                &Envelope::Notify {
+                    method: "state.publish".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: map,
+                },
+                max_frame_bytes,
+            );
+        }
+    }
+}
+
+fn publish_mux_config_apply_error<W: io::Write>(
+    stream: &mut W,
+    max_frame_bytes: usize,
+    tracker: &mut ConfigApplyTracker,
+    attempted_rev: Option<u64>,
+    err_msg: &str,
+) {
+    let _ = tracker.record_apply_error(attempted_rev, err_msg);
+    if let Ok(pub_params) = tracker.state_publish_params(MUX_SERVICE_ID) {
+        if let Ok(Value::Object(map)) = serde_json::to_value(&pub_params) {
+            let _ = write_frame(
+                stream,
+                &Envelope::Notify {
+                    method: "state.publish".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: map,
+                },
+                max_frame_bytes,
+            );
+        }
+    }
+}
+
 fn build_config_set_params(
     origin_client_id: &str,
     entries: Vec<ConfigSetEntry>,
+    expected_rev: Option<u64>,
 ) -> Result<Map<String, Value>, CtlError> {
     let params = ConfigSetParams {
         entries,
+        expected_rev,
         client_id: Some(origin_client_id.to_owned()),
         ..ConfigSetParams::default()
     };
@@ -7964,7 +8014,7 @@ pub fn write_owod_global_config(
         return Ok(Map::new());
     }
     let mut client = connect_config_client(socket_path, origin_client_id)?;
-    let params = build_config_set_params(origin_client_id, entries)?;
+    let params = build_config_set_params(origin_client_id, entries, None)?;
     client.call("config.set", params)
 }
 
@@ -8082,6 +8132,7 @@ impl DisplayStartupOverrides {
 
 struct ConfigSyncState {
     origin_client_id: String,
+    known_config_rev: Arc<AtomicU64>,
     last_display: Option<PersistedDisplayState>,
     last_workspace: Option<PersistedMuxWorkspace>,
     last_presets: Option<PersistedSessionPresetsState>,
@@ -8101,6 +8152,7 @@ impl ConfigSyncState {
         let seq = CONFIG_WRITER_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
             origin_client_id: format!("owo-mux-cfg-{pid}-{seq}"),
+            known_config_rev: Arc::new(AtomicU64::new(0)),
             last_display: None,
             last_workspace: None,
             last_presets: None,
@@ -8112,6 +8164,14 @@ impl ConfigSyncState {
             last_dirty_at: None,
             retry_after: None,
             writer: None,
+        }
+    }
+
+    fn note_config_rev(&self, rev: Option<u64>) {
+        if let Some(r) = rev {
+            if r > 0 {
+                let _ = self.known_config_rev.fetch_max(r, Ordering::AcqRel);
+            }
         }
     }
 
@@ -8231,6 +8291,10 @@ impl ConfigSyncState {
             params.insert("service_id".into(), json!("ptyd"));
             params.insert("action".into(), json!("preset"));
             params.insert("arguments".into(), arguments);
+            params.insert(
+                "idempotency_key".into(),
+                Value::String(generate_idempotency_key("mux-preset")),
+            );
             let mut client = match self.writer.take() {
                 Some(client) => client,
                 None => connect_config_client(socket_path, &self.origin_client_id)?,
@@ -8327,15 +8391,16 @@ impl ConfigSyncState {
             &mut self.writer,
             socket_path,
             &self.origin_client_id,
+            &self.known_config_rev,
             &batch,
         ) {
-            Ok(()) => {
+            Ok(_) => {
                 self.pending_entries.clear();
                 self.first_dirty_at = None;
                 self.last_dirty_at = None;
                 self.retry_after = None;
             }
-            Err(err) => {
+            Err((err, _conflict)) => {
                 self.retry_after = Some(now_ms.saturating_add(
                     u64::try_from(CONFIG_WRITE_RETRY_BACKOFF.as_millis()).unwrap_or(u64::MAX),
                 ));
@@ -8444,8 +8509,8 @@ fn send_config_rpc(
     origin_client_id: &str,
     method: &str,
     params: Map<String, Value>,
-) -> Result<(), String> {
-    let mut outcome: Result<(), CtlError> =
+) -> Result<Map<String, Value>, CtlError> {
+    let mut outcome: Result<Map<String, Value>, CtlError> =
         Err(CtlError::InvalidParams(format!("{method} not attempted")));
     for attempt in 0..2u8 {
         let reused = writer.is_some();
@@ -8461,9 +8526,9 @@ fn send_config_rpc(
             }
         };
         match client.call(method, params.clone()) {
-            Ok(_) => {
+            Ok(res) => {
                 *writer = Some(client);
-                outcome = Ok(());
+                outcome = Ok(res);
                 break;
             }
             Err(err @ CtlError::Remote(_)) => {
@@ -8481,15 +8546,16 @@ fn send_config_rpc(
             }
         }
     }
-    outcome.map_err(|err| err.to_string())
+    outcome
 }
 
 fn send_config_batch(
     writer: &mut Option<CtlClient<UnixStream>>,
     socket_path: &Path,
     origin_client_id: &str,
+    known_config_rev: &AtomicU64,
     batch: &[(String, Value)],
-) -> Result<(), String> {
+) -> Result<Option<u64>, (String, bool)> {
     let entries: Vec<ConfigSetEntry> = batch
         .iter()
         .map(|(key, value)| ConfigSetEntry {
@@ -8498,14 +8564,43 @@ fn send_config_batch(
             extra: Map::new(),
         })
         .collect();
-    let params = match build_config_set_params(origin_client_id, entries) {
+    let expected = {
+        let cur = known_config_rev.load(Ordering::Acquire);
+        (cur > 0).then_some(cur)
+    };
+    let params = match build_config_set_params(origin_client_id, entries, expected) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("owo-mux config.set serialize warning: {err}");
-            return Ok(());
+            return Ok(None);
         }
     };
-    send_config_rpc(writer, socket_path, origin_client_id, "config.set", params)
+    match send_config_rpc(writer, socket_path, origin_client_id, "config.set", params) {
+        Ok(res) => {
+            let new_rev = res.get("config_rev").and_then(Value::as_u64);
+            if let Some(r) = new_rev {
+                if r > 0 {
+                    let _ = known_config_rev.fetch_max(r, Ordering::AcqRel);
+                }
+            }
+            Ok(new_rev)
+        }
+        Err(CtlError::Remote(err_obj)) if err_obj.code == ErrorCode::Conflict => {
+            if let Some(cur) = err_obj
+                .data
+                .as_ref()
+                .and_then(|d| d.get("current_rev"))
+                .and_then(Value::as_u64)
+            {
+                known_config_rev.store(cur, Ordering::Release);
+            }
+            Err((
+                format!("{}: {}", err_obj.code.as_str(), err_obj.message),
+                true,
+            ))
+        }
+        Err(err) => Err((err.to_string(), false)),
+    }
 }
 
 enum ConfigWriteJob {
@@ -8513,8 +8608,10 @@ enum ConfigWriteJob {
     UndoLast,
 }
 
+type SetBatchErr = (Vec<(String, Value)>, String, bool);
+
 enum ConfigWriteOutcome {
-    SetBatch(Result<(), (Vec<(String, Value)>, String)>),
+    SetBatch(Result<Option<u64>, SetBatchErr>),
     Undo(Result<(), String>),
 }
 
@@ -8544,7 +8641,11 @@ impl ConfigWriterWorker {
         )
     }
 
-    fn spawn(socket_path: PathBuf, origin_client_id: String) -> io::Result<Self> {
+    fn spawn(
+        socket_path: PathBuf,
+        origin_client_id: String,
+        known_config_rev: Arc<AtomicU64>,
+    ) -> io::Result<Self> {
         let (job_tx, job_rx) = mpsc::channel::<ConfigWriteJob>();
         let (res_tx, res_rx) = mpsc::channel::<ConfigWriteOutcome>();
         let handle = thread::Builder::new()
@@ -8557,18 +8658,29 @@ impl ConfigWriterWorker {
                             &mut writer,
                             &socket_path,
                             &origin_client_id,
+                            &known_config_rev,
                             &batch,
                         ) {
-                            Ok(()) => ConfigWriteOutcome::SetBatch(Ok(())),
-                            Err(err) => ConfigWriteOutcome::SetBatch(Err((batch, err))),
+                            Ok(new_rev) => ConfigWriteOutcome::SetBatch(Ok(new_rev)),
+                            Err((err, conflict)) => {
+                                ConfigWriteOutcome::SetBatch(Err((batch, err, conflict)))
+                            }
                         },
-                        ConfigWriteJob::UndoLast => ConfigWriteOutcome::Undo(send_config_rpc(
-                            &mut writer,
-                            &socket_path,
-                            &origin_client_id,
-                            "config.undo",
-                            Map::new(),
-                        )),
+                        ConfigWriteJob::UndoLast => ConfigWriteOutcome::Undo(
+                            send_config_rpc(
+                                &mut writer,
+                                &socket_path,
+                                &origin_client_id,
+                                "config.undo",
+                                Map::new(),
+                            )
+                            .map(|res| {
+                                if let Some(r) = res.get("config_rev").and_then(Value::as_u64) {
+                                    known_config_rev.store(r, Ordering::Release);
+                                }
+                            })
+                            .map_err(|err| err.to_string()),
+                        ),
                     };
                     if res_tx.send(msg).is_err() {
                         break;
@@ -8588,8 +8700,15 @@ impl ConfigWriterWorker {
         while let Ok(outcome) = self.rx.try_recv() {
             self.in_flight = false;
             match outcome {
-                ConfigWriteOutcome::SetBatch(res) => {
-                    config_sync.on_async_flush_result(res, now_ms);
+                ConfigWriteOutcome::SetBatch(Ok(new_rev)) => {
+                    config_sync.note_config_rev(new_rev);
+                    config_sync.on_async_flush_result(Ok(()), now_ms);
+                }
+                ConfigWriteOutcome::SetBatch(Err((failed, err, conflict))) => {
+                    if conflict {
+                        needs_config_refresh = true;
+                    }
+                    config_sync.on_async_flush_result(Err((failed, err)), now_ms);
                 }
                 ConfigWriteOutcome::Undo(res) => {
                     if let Err(err) = res {
@@ -9126,6 +9245,9 @@ struct ConnectedSessionState {
     last_want_print_device: Option<String>,
     clock_now_ms: u64,
     rpc_timeouts_total: u64,
+    idempotency: IdempotencyTable,
+    idem_clock: UptimeClock,
+    config_tracker: ConfigApplyTracker,
 }
 
 // Field order matches intended drop order (`control_guard` before `stream` before `state`).
@@ -9228,6 +9350,9 @@ impl ConnectedSessionState {
             last_want_print_device: None,
             clock_now_ms: 0,
             rpc_timeouts_total: 0,
+            idempotency: IdempotencyTable::default(),
+            idem_clock: UptimeClock::new(),
+            config_tracker: ConfigApplyTracker::new(),
         }
     }
 
@@ -9289,7 +9414,7 @@ impl ConnectedSessionState {
                 "artifact.*".to_owned(),
                 "artifacts.*".to_owned(),
             ],
-            hub_epoch: hello_epoch,
+            hub_epoch: since_seq.and(hello_epoch),
             since_seq,
             extra: Map::new(),
         };
@@ -9340,7 +9465,11 @@ impl ConnectedSessionState {
                 service_id: service_id.clone(),
                 key: None,
                 host_id: None,
-                hub_epoch: if idx == 0 { hello_epoch } else { None },
+                hub_epoch: if idx == 0 {
+                    since_seq.and(hello_epoch)
+                } else {
+                    None
+                },
                 since_seq: if idx == 0 { since_seq } else { None },
             }) {
                 Ok(Value::Object(m)) => m,
@@ -9383,11 +9512,13 @@ impl ConnectedSessionState {
         }
 
         let mut config_sync = ConfigSyncState::new();
-        let mut config_writer =
-            ConfigWriterWorker::spawn(socket_path.to_owned(), config_sync.origin_client_id.clone())
-                .map_err(|e| {
-                    RenderError::CommandExecution(format!("config writer spawn failed: {e}"))
-                })?;
+        config_sync.note_config_rev(startup_cfg_rev.or(Some(session.hello.snapshot.config_rev)));
+        let mut config_writer = ConfigWriterWorker::spawn(
+            socket_path.to_owned(),
+            config_sync.origin_client_id.clone(),
+            Arc::clone(&config_sync.known_config_rev),
+        )
+        .map_err(|e| RenderError::CommandExecution(format!("config writer spawn failed: {e}")))?;
         {
             let mut guard = runtime
                 .lock()
@@ -9451,13 +9582,19 @@ impl ConnectedSessionState {
         sync_cursor_out.clear_resync();
         let buffered_envelopes: VecDeque<Envelope> =
             std::mem::take(&mut session.buffered_frames).into();
-        let stream = session.client.into_inner();
+        let mut stream = session.client.into_inner();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .map_err(|err| CtlError::io("set_read_timeout", err))?;
         stream
             .set_write_timeout(Some(Duration::from_secs(2)))
             .map_err(|err| CtlError::io("set_write_timeout", err))?;
+        let mut startup_tracker = ConfigApplyTracker::new();
+        let applied_rev = config_sync
+            .known_config_rev
+            .load(Ordering::Acquire)
+            .max(startup_cfg_rev.unwrap_or(0));
+        publish_mux_applied_config(&mut stream, max_frame_bytes, &mut startup_tracker, applied_rev);
 
         // Client and service connections must be distinct. Do not block AppKit or
         // wait on our own service while holding the Mux lock.
@@ -12022,7 +12159,7 @@ impl ConnectedSessionState {
             service_id: None,
             key: None,
             host_id: None,
-            hub_epoch: sync_cursor.hub_epoch(),
+            hub_epoch: None,
             since_seq: None,
         }) {
             Ok(Value::Object(m)) => m,
@@ -12197,6 +12334,18 @@ impl ConnectedSessionState {
             let needs_cfg = if topic == "config.changed"
                 && self.config_sync.should_suppress_echo(payload)
             {
+                if let Some(rev) = payload
+                    .and_then(|p| p.get("config_rev"))
+                    .and_then(Value::as_u64)
+                {
+                    self.config_sync.note_config_rev(Some(rev));
+                    publish_mux_applied_config(
+                        stream,
+                        self.max_frame_bytes,
+                        &mut self.config_tracker,
+                        rev,
+                    );
+                }
                 false
             } else if let (Some(p), Ok(mut guard)) = (payload, runtime.lock()) {
                 let ts = guard.clock.now_ms();
@@ -12242,25 +12391,43 @@ impl ConnectedSessionState {
         params: Map<String, Value>,
     ) -> Result<(), RenderError> {
         if method == "service.call" {
-            let action = params
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let arguments = params.get("arguments").and_then(Value::as_object);
-            let res = if action == "caffeine" {
-                set_caffeine(&self.socket_path, runtime, arguments)
-            } else {
-                handle_mux_service_call(
-                    runtime,
-                    action,
-                    arguments,
-                    params.get("deadline_unix_ms").and_then(Value::as_u64),
-                )
+            let call = match ForwardedServiceCall::from_params_map(params) {
+                Ok(c) => c,
+                Err(err) => {
+                    write_frame(
+                        stream,
+                        &Envelope::ResErr {
+                            id,
+                            error: err.to_error_object(),
+                        },
+                        self.max_frame_bytes,
+                    )?;
+                    return Ok(());
+                }
             };
-            match res {
+            let now_ms = self.idem_clock.now_ms();
+            let socket_path = &self.socket_path;
+            let mut executed = false;
+            let outcome = self.idempotency.run_call(&call, now_ms, |c| {
+                executed = true;
+                let res = if c.action == "caffeine" {
+                    set_caffeine(socket_path, runtime, Some(&c.arguments))
+                } else {
+                    handle_mux_service_call(
+                        runtime,
+                        &c.action,
+                        Some(&c.arguments),
+                        c.deadline_unix_ms,
+                    )
+                };
+                res.map_err(|(code, msg)| owo_ctl::ErrorObject::new(code, msg))
+            });
+            match outcome {
                 Ok(result) => {
-                    if let Ok(guard) = runtime.lock() {
-                        guard.notify_host_wake();
+                    if executed {
+                        if let Ok(guard) = runtime.lock() {
+                            guard.notify_host_wake();
+                        }
                     }
                     write_frame(
                         stream,
@@ -12268,13 +12435,10 @@ impl ConnectedSessionState {
                         self.max_frame_bytes,
                     )?;
                 }
-                Err((code, msg)) => {
+                Err(error) => {
                     write_frame(
                         stream,
-                        &Envelope::ResErr {
-                            id,
-                            error: owo_ctl::ErrorObject::new(code, msg),
-                        },
+                        &Envelope::ResErr { id, error },
                         self.max_frame_bytes,
                     )?;
                 }
@@ -12335,6 +12499,7 @@ impl ConnectedSessionState {
         match entry.kind {
             PendingMuxReq::ConfigGet { reset_omitted } => {
                 let rev = result.get("config_rev").and_then(Value::as_u64);
+                self.config_sync.note_config_rev(rev);
                 if let Some(Value::Object(cfg_map)) = result.get("config") {
                     if let Ok(mut guard) = runtime.lock() {
                         let mut live = cfg_map.clone();
@@ -12345,7 +12510,27 @@ impl ConnectedSessionState {
                                 .settings_mut()
                                 .reset_omitted_generic_defaults(&live);
                         }
-                        let _ = guard.apply_config_map_with_rev(&live, rev);
+                        match guard.apply_config_map_with_rev(&live, rev) {
+                            Ok(_) => {
+                                if let Some(r) = rev {
+                                    publish_mux_applied_config(
+                                        stream,
+                                        self.max_frame_bytes,
+                                        &mut self.config_tracker,
+                                        r,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                publish_mux_config_apply_error(
+                                    stream,
+                                    self.max_frame_bytes,
+                                    &mut self.config_tracker,
+                                    rev,
+                                    &err.to_string(),
+                                );
+                            }
+                        }
                         self.config_sync.on_remote_config_applied(
                             cfg_map,
                             guard.persisted_display_state(),

@@ -548,6 +548,27 @@ impl SyncCursor {
         self.resync_required = false;
     }
 
+    /// Records the authoritative `(hub_epoch, seq)` returned by a full snapshot (`state.watch` /
+    /// `events.subscribe` with `since_seq: None`), clearing `resync_required` when valid.
+    pub fn observe_snapshot(&mut self, hub_epoch: Option<u64>, seq: Option<u64>) {
+        if let Some(ep) = hub_epoch.filter(|&e| e > 0)
+            && self.hub_epoch != Some(ep)
+        {
+            self.hub_epoch = Some(ep);
+            self.last_seen_seq = None;
+        }
+        if let Some(s) = seq.filter(|&s| s > 0) {
+            self.last_seen_seq = Some(self.last_seen_seq.map_or(s, |prev| prev.max(s)));
+        }
+        self.resync_required = false;
+    }
+
+    /// Marks the cursor as needing a full snapshot resync (e.g. when `state.watch` or
+    /// `events.subscribe` reports `resync_required: true`).
+    pub fn mark_resync_required(&mut self) {
+        self.resync_required = true;
+    }
+
     /// Reconciles the cursor against a new `hello.hub_epoch` after reconnecting.
     ///
     /// Preserves `last_seen_seq` only on a matching non-zero epoch (or when adopting an initial
@@ -596,6 +617,11 @@ impl SyncCursor {
         seq: Option<u64>,
         params: &Map<String, Value>,
     ) -> SyncStep {
+        // `log.record` carries `owo-log.db` SQLite rowids rather than `owod`'s shared bus `seq`;
+        // never let it advance or stall `last_seen_seq`.
+        if method == "log.record" {
+            return SyncStep::Accepted;
+        }
         let lagged = method.ends_with(".lagged")
             || params
                 .get("resync_required")

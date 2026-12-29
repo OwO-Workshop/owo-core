@@ -23,15 +23,15 @@ use owo_ctl::helper::{
 use owo_ctl::keychain::{KeychainBackend, MacOsKeychainBackend};
 use owo_ctl::session_presets::validate_agent_kind;
 use owo_ctl::{
-    aggregate_scope_permission, drain_stream_fd, is_valid_host_id, recv_stream_fd, set_fd_cloexec,
-    wait_ready, AbilityManifest, ArtifactRef, BackoffConfig, Clock, CommandSpec, CtlError,
-    DaemonHost, Envelope, ErrorCode, ErrorObject, EventReactor, EventSpec, FdPollerWaker,
-    HelloParams, HostEvent, HostRpcSlot, PeerAuthPolicy, PendingStreamOpen, PollEvent,
-    PollInterest, ProductDaemonRunner, RegisterParams, Reversibility, RiskTier, RunnerExit,
-    SessionExit, StreamFdKind, StreamOpenNotify, StreamTransport, SummaryState, SyncCursor,
-    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker,
-    FEATURE_SCM_RIGHTS, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, RESERVED_HOST_ALL,
-    RESERVED_HOST_LOCAL,
+    aggregate_scope_permission, drain_stream_fd, generate_idempotency_key, is_valid_host_id,
+    recv_stream_fd, set_fd_cloexec, wait_ready, AbilityManifest, ArtifactRef, BackoffConfig, Clock,
+    CommandSpec, CtlError, DaemonHost, Envelope, ErrorCode, ErrorObject, EventReactor, EventSpec,
+    FdPollerWaker, ForwardedServiceCall, HelloParams, HostEvent, HostRpcSlot, IdempotencyTable,
+    PeerAuthPolicy, PendingStreamOpen, PollEvent, PollInterest, ProductDaemonRunner,
+    RegisterParams, Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind,
+    StreamOpenNotify, StreamTransport, SummaryState, SyncCursor, SyncStep, TccProtectedFolder,
+    TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker, FEATURE_SCM_RIGHTS,
+    MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -458,6 +458,10 @@ impl AuthRefResolver for OwodAuthRefResolver {
         params.insert("service_id".to_owned(), Value::String("auth".to_owned()));
         params.insert("action".to_owned(), Value::String("resolve_ref".to_owned()));
         params.insert("arguments".to_owned(), Value::Object(args));
+        params.insert(
+            "idempotency_key".to_owned(),
+            Value::String(generate_idempotency_key("ptyd-auth-ref")),
+        );
 
         let res = if let Some(ref slot) = self.rpc_slot {
             slot.call("service.call", params).map_err(|err| {
@@ -516,6 +520,10 @@ impl OwodAuthRotationHook {
         params.insert("service_id".to_owned(), Value::String("auth".to_owned()));
         params.insert("action".to_owned(), Value::String("list".to_owned()));
         params.insert("arguments".to_owned(), Value::Object(args));
+        params.insert(
+            "idempotency_key".to_owned(),
+            Value::String(generate_idempotency_key("ptyd-auth-list")),
+        );
 
         let res = {
             let slot = self.rpc_slot.as_ref()?;
@@ -1011,18 +1019,6 @@ struct AuthHandoffParams {
     tier: Option<AuthSwitchTier>,
     #[serde(default)]
     config_dir: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ForwardedServiceCallParams {
-    service_id: String,
-    action: String,
-    #[serde(default)]
-    arguments: Map<String, Value>,
-    #[serde(default)]
-    approval_token: Option<String>,
-    #[serde(default)]
-    caller_pid: Option<i32>,
 }
 
 /// Builds the canonical v2 [`AbilityManifest`] registered with `owod` under `service_id = "ptyd"`,
@@ -5007,8 +5003,11 @@ struct ControlLoopState {
     shutdown: Arc<AtomicBool>,
     reactor_wakeups: Arc<AtomicU64>,
     // Persisted across hub reconnects so an in-flight helper turn continues publishing approval
-    // updates after `owod` restarts.
+    // updates after `owod` restarts, and retried `idempotency_key`s dedupe across reconnects.
     active_helper_deadlines: HashMap<u64, Instant>,
+    idempotency: IdempotencyTable,
+    clock: UptimeClock,
+    cursor: SyncCursor,
 }
 
 struct DaemonLoopCtx {
@@ -5123,6 +5122,9 @@ impl PtydDaemon {
                     shutdown: Arc::clone(&shutdown),
                     reactor_wakeups: Arc::clone(&reactor_wakeups),
                     active_helper_deadlines: HashMap::new(),
+                    idempotency: IdempotencyTable::default(),
+                    clock: UptimeClock::new(),
+                    cursor: SyncCursor::new(),
                 },
                 exited: Arc::clone(&exited),
                 exit_waker,
@@ -5277,9 +5279,10 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
     let shutdown = Arc::clone(&control.shutdown);
     let service = Arc::clone(&control.service);
 
+    let cursor_slot = std::cell::RefCell::new(control.cursor.clone());
     let exit = runner.run(
         &shutdown,
-        || match connect_and_register(&socket_path, &service) {
+        || match connect_and_register(&socket_path, &service, cursor_slot.borrow().clone()) {
             Ok(session) => {
                 last_logged_err = None;
                 connected.store(true, Ordering::Release);
@@ -5301,6 +5304,7 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
         },
         |host| {
             let outcome = serve_control_loop(host, &mut control);
+            *cursor_slot.borrow_mut() = control.cursor.clone();
             connected.store(false, Ordering::Release);
             if let Ok(mut guard) = service.lock() {
                 if let Err(err) = guard.flush_dirty_sizes() {
@@ -5327,6 +5331,7 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
 fn connect_and_register(
     socket_path: &Path,
     service: &Arc<Mutex<PtydService>>,
+    cursor: SyncCursor,
 ) -> Result<DaemonHost<UnixStream>, CtlError> {
     let hello = HelloParams::product(
         SERVICE_ID,
@@ -5349,9 +5354,10 @@ fn connect_and_register(
         Duration::from_secs(2),
         &PeerAuthPolicy::default(),
         &hello,
-        SyncCursor::new(),
+        cursor,
     )?;
 
+    let mut applied_config_rev = host.hello().snapshot.config_rev;
     // Import the old config before exposing the owner. An empty catalog records
     // intentional deletion, so a restart can never resurrect removed entries.
     let catalog = service
@@ -5365,29 +5371,34 @@ fn connect_and_register(
         let mut params = Map::new();
         params.insert("key".into(), json!("mux.session_presets"));
         let config = host.call("config.get", params)?;
+        if let Some(rev) = config.get("config_rev").and_then(Value::as_u64) {
+            applied_config_rev = applied_config_rev.max(rev);
+        }
         if let Some(entries) = config.get("value").filter(|v| !v.is_null()) {
             catalog
                 .import_legacy(entries)
                 .map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
         }
     }
-    // Subscribe to `auth:permissions.local` BEFORE `service.register` so no inbound
-    // `service.call` or `stream.open` can race with the watch round-trip; `DaemonHost::call`
-    // buffers any interleaved `state.delta` frames automatically.
-    let mut watch_params = Map::new();
-    watch_params.insert("service_id".into(), json!("auth"));
-    watch_params.insert("key".into(), json!("permissions.local"));
-    if let Ok(watch_res) = host.call("state.watch", watch_params) {
-        if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
-            for entry in entries {
-                if entry.get("service_id").and_then(Value::as_str) == Some("auth")
-                    && entry.get("key").and_then(Value::as_str) == Some("permissions.local")
-                {
-                    if let Some(payload) = entry.get("payload").and_then(Value::as_object) {
-                        if let Ok(mut guard) = service.lock() {
-                            guard.sync_tcc_from_permissions_payload(payload);
-                        }
-                    }
+    // Subscribe to `auth:permissions.local` and `config.changed` BEFORE `service.register` so no
+    // inbound `service.call` or `stream.open` can race with the watch round-trip; `DaemonHost`
+    // buffers interleaved frames and auto-resyncs on transition gaps.
+    if let Ok(watch_out) = host.watch_state_with_cursor(
+        Some("auth".to_owned()),
+        Some("permissions.local".to_owned()),
+        None,
+    ) {
+        apply_ptyd_permissions_snapshot(service, &watch_out.result.snapshot);
+    }
+    if let Ok(sub_out) = host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
+        if sub_out.resync_required {
+            if let Ok(snap) = host.resync_state_and_config(&[(
+                Some("auth".to_owned()),
+                Some("permissions.local".to_owned()),
+            )]) {
+                apply_ptyd_permissions_snapshot(service, &snap.state_entries);
+                if let Some(rev) = snap.config_rev {
+                    applied_config_rev = applied_config_rev.max(rev);
                 }
             }
         }
@@ -5416,15 +5427,34 @@ fn connect_and_register(
             approval_payload,
         );
     }
+    let _ = host.publish_config_applied(SERVICE_ID, applied_config_rev);
 
     Ok(host)
 }
 
-struct RpcSlotGuard<'a>(&'a HostRpcSlot<UnixStream>);
+fn apply_ptyd_permissions_snapshot(
+    service: &Arc<Mutex<PtydService>>,
+    entries: &[owo_ctl::StateEntry],
+) {
+    for entry in entries {
+        if entry.service_id == "auth" && entry.key == "permissions.local" {
+            if let Ok(mut guard) = service.lock() {
+                guard.sync_tcc_from_permissions_payload(&entry.payload);
+            }
+        }
+    }
+}
+
+struct RpcSlotGuard<'a> {
+    slot: &'a HostRpcSlot<UnixStream>,
+    cursor: &'a mut SyncCursor,
+}
 
 impl Drop for RpcSlotGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.0.take();
+        if let Some(host) = self.slot.take() {
+            *self.cursor = host.cursor().clone();
+        }
     }
 }
 
@@ -5442,7 +5472,10 @@ fn serve_control_loop(host: DaemonHost<UnixStream>, state: &mut ControlLoopState
     if let Err(err) = state.rpc_slot.install(host) {
         return SessionExit::Error(err);
     }
-    let _slot_guard = RpcSlotGuard(&state.rpc_slot);
+    let _slot_guard = RpcSlotGuard {
+        slot: &state.rpc_slot,
+        cursor: &mut state.cursor,
+    };
 
     let mut reactor = match EventReactor::new() {
         Ok(r) => r,
@@ -5607,6 +5640,48 @@ fn serve_control_loop(host: DaemonHost<UnixStream>, state: &mut ControlLoopState
                     }
                 }
             }
+            HostEvent::Notify {
+                method,
+                params: _,
+                sync,
+                ..
+            } if matches!(sync, SyncStep::ResyncRequired) && method != "stream.open" => {
+                let resync = state.rpc_slot.with_host(|h| {
+                    h.resync_state_and_config(&[(
+                        Some("auth".to_owned()),
+                        Some("permissions.local".to_owned()),
+                    )])
+                });
+                if let Ok(Ok(snap)) = resync {
+                    apply_ptyd_permissions_snapshot(&state.service, &snap.state_entries);
+                    if let Some(rev) = snap.config_rev {
+                        let _ = state
+                            .rpc_slot
+                            .with_host(|h| h.publish_config_applied(SERVICE_ID, rev));
+                    }
+                }
+            }
+            HostEvent::Notify { method, params, .. } if method == "config.changed" => {
+                if let Some(rev) = params.get("config_rev").and_then(Value::as_u64) {
+                    let _ = state
+                        .rpc_slot
+                        .with_host(|h| h.publish_config_applied(SERVICE_ID, rev));
+                }
+            }
+            HostEvent::Notify { method, params, .. }
+                if matches!(method.as_str(), "event.emit" | "events.emit")
+                    && params.get("topic").and_then(Value::as_str) == Some("config.changed") =>
+            {
+                if let Some(rev) = params
+                    .get("payload")
+                    .and_then(|p| p.get("config_rev"))
+                    .and_then(Value::as_u64)
+                {
+                    let _ = state
+                        .rpc_slot
+                        .with_host(|h| h.publish_config_applied(SERVICE_ID, rev));
+                }
+            }
             HostEvent::Notify { method, params, .. } if method == "state.delta" => {
                 if params.get("service_id").and_then(Value::as_str) == Some("auth")
                     && params.get("key").and_then(Value::as_str) == Some("permissions.local")
@@ -5737,7 +5812,14 @@ fn serve_control_loop(host: DaemonHost<UnixStream>, state: &mut ControlLoopState
                 };
                 // `rpc_slot` is unlocked here so workspace/auth resolvers inside `handle_service_call`
                 // can execute full-duplex outbound RPCs directly over the persistent `DaemonHost`.
-                let (reply, mutated_topic) = handle_service_call(id, params, &state.service);
+                let now_ms = state.clock.now_ms();
+                let (reply, mutated_topic) = handle_service_call(
+                    id,
+                    params,
+                    &state.service,
+                    &mut state.idempotency,
+                    now_ms,
+                );
                 if let (Some((op, start_timeout_ms)), Envelope::ResOk { result, .. }) =
                     (helper_op, &reply)
                 {
@@ -5872,19 +5954,16 @@ fn handle_service_call(
     req_id: u64,
     params: Map<String, Value>,
     service: &Arc<Mutex<PtydService>>,
+    idempotency: &mut IdempotencyTable,
+    now_ms: u64,
 ) -> (Envelope, Option<(&'static str, String)>) {
-    let parsed: Result<ForwardedServiceCallParams, _> =
-        serde_json::from_value(Value::Object(params));
-    let call = match parsed {
+    let call = match ForwardedServiceCall::from_params_map(params) {
         Ok(c) => c,
         Err(err) => {
             return (
                 Envelope::ResErr {
                     id: req_id,
-                    error: ErrorObject::new(
-                        ErrorCode::InvalidParams,
-                        format!("invalid service.call params: {err}"),
-                    ),
+                    error: err.to_error_object(),
                 },
                 None,
             );
@@ -5906,37 +5985,38 @@ fn handle_service_call(
         );
     }
 
-    let catalog_changed = matches!(call.action.as_str(), "preset" | "agent")
-        && matches!(
-            call.arguments.get("op").and_then(Value::as_str),
-            Some("upsert" | "remove")
-        );
-    let action_name = call.action.clone();
-    let outcome = match service.lock() {
-        Ok(mut guard) => guard.dispatch_action_with_context(
-            &call.action,
-            call.arguments,
-            call.approval_token.as_deref(),
-            call.caller_pid,
-        ),
-        Err(_) => Err(PtydError::LockPoisoned),
-    };
-    match outcome {
-        Ok(result) => {
-            let topic = if catalog_changed {
-                Some(("ptyd.session.changed", action_name))
-            } else {
-                mutation_event_topic(&action_name).map(|t| (t, action_name))
-            };
-            (Envelope::ResOk { id: req_id, result }, topic)
+    let mut mutated_topic: Option<(&'static str, String)> = None;
+    let outcome = idempotency.run_call(&call, now_ms, |call| {
+        let catalog_changed = matches!(call.action.as_str(), "preset" | "agent")
+            && matches!(
+                call.arguments.get("op").and_then(Value::as_str),
+                Some("upsert" | "remove")
+            );
+        let action_name = call.action.clone();
+        let dispatch_res = match service.lock() {
+            Ok(mut guard) => guard.dispatch_action_with_context(
+                &call.action,
+                call.arguments.clone(),
+                call.approval_token.as_deref(),
+                call.caller_pid,
+            ),
+            Err(_) => Err(PtydError::LockPoisoned),
+        };
+        match dispatch_res {
+            Ok(result) => {
+                mutated_topic = if catalog_changed {
+                    Some(("ptyd.session.changed", action_name))
+                } else {
+                    mutation_event_topic(&action_name).map(|t| (t, action_name))
+                };
+                Ok(result)
+            }
+            Err(err) => Err(err.to_error_object()),
         }
-        Err(err) => (
-            Envelope::ResErr {
-                id: req_id,
-                error: err.to_error_object(),
-            },
-            None,
-        ),
+    });
+    match outcome {
+        Ok(result) => (Envelope::ResOk { id: req_id, result }, mutated_topic),
+        Err(error) => (Envelope::ResErr { id: req_id, error }, None),
     }
 }
 
@@ -6268,11 +6348,12 @@ mod set_cwd_tests {
             "approval_token".into(),
             Value::String("apr_0123456789abcdef".to_owned()),
         );
-        let (env, _) = handle_service_call(1, ok_params, &svc);
+        let mut idempotency = IdempotencyTable::default();
+        let (env, _) = handle_service_call(1, ok_params, &svc, &mut idempotency, 1_000);
         assert!(matches!(env, Envelope::ResOk { id: 1, .. }));
 
-        // 2. Malformed/bidi approval_token fails closed inside dispatch_action_with_approval
-        //    BEFORE mutating state (proving handle_service_call forwards call.approval_token).
+        // 2. Malformed/bidi approval_token fails closed inside ForwardedServiceCall / dispatch
+        //    BEFORE mutating state (proving handle_service_call validates call.approval_token).
         let mut bad_params = Map::new();
         bad_params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
         bad_params.insert("action".into(), Value::String("folder_create".to_owned()));
@@ -6281,7 +6362,7 @@ mod set_cwd_tests {
             "approval_token".into(),
             Value::String("apr_0123456789abcdef\u{202E}".to_owned()),
         );
-        let (err_env, topic) = handle_service_call(2, bad_params, &svc);
+        let (err_env, topic) = handle_service_call(2, bad_params, &svc, &mut idempotency, 1_001);
         assert!(topic.is_none());
         assert!(matches!(
             err_env,

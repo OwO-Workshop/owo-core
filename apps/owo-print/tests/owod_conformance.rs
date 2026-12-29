@@ -745,14 +745,23 @@ impl McpStdioSession {
     }
 
     async fn call_tool(&mut self, name: &str, arguments: Value) -> TestResult<Value> {
-        self.request(
-            "tools/call",
-            json!({
-                "name": name,
-                "arguments": arguments,
-            }),
-        )
-        .await
+        self.call_tool_with_meta(name, arguments, None).await
+    }
+
+    async fn call_tool_with_meta(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        meta: Option<Value>,
+    ) -> TestResult<Value> {
+        let mut params = json!({
+            "name": name,
+            "arguments": arguments,
+        });
+        if let Some(m) = meta {
+            params["_meta"] = m;
+        }
+        self.request("tools/call", params).await
     }
 
     async fn close(mut self) -> TestResult {
@@ -761,6 +770,15 @@ impl McpStdioSession {
         let _ = self.child.stop_gracefully().await;
         Ok(())
     }
+}
+
+fn extract_approval_id_from_text(text: &str) -> TestResult<String> {
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if token.starts_with("apr_") && owo_ctl::is_valid_approval_id(token) {
+            return Ok(token.to_owned());
+        }
+    }
+    Err(format!("expected apr_... approval_id in output, got: {text}").into())
 }
 
 /// Extracts the structured JSON domain payload returned by `owo mcp` `tools/call`.
@@ -1984,25 +2002,43 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
         .to_owned();
 
     // 4. Full lifecycle CLI <-> MCP parity from identical `idle` state:
+    //    `start_job` and `cancel_job` advertise `requires_approval: true` (RiskTier::Physical), so
+    //    real `owod` enforces Pillar 5 single-use approval tokens before forwarding to `owo-printd`!
     //    `start_job` -> `pause_job` -> `resume_job` -> `cancel_job` replayed identically on BOTH
-    //    CLI and MCP, verifying exact +1 effect per step, identical PrinterCommands, and live StateTable.
-    let cli_start = run_owo_cli_json(
-        &bins,
-        &owo_home,
-        &[
-            "print",
-            "start_job",
-            "--file",
-            &sliced_file,
-            "--plate_index",
-            "1",
-            "--ams_id",
-            "0",
-            "--slot_id",
-            "0",
-        ],
-    )
-    .await?;
+    //    CLI and MCP, verifying 0 effects unapproved, exact +1 effect approved, 0 effects on replay,
+    //    identical PrinterCommands, and live StateTable.
+    let cli_start_args = [
+        "print",
+        "start_job",
+        "--file",
+        &sliced_file,
+        "--plate_index",
+        "1",
+        "--ams_id",
+        "0",
+        "--slot_id",
+        "0",
+    ];
+    let cli_start_unapproved = run_owo_cli(&bins, &owo_home, &cli_start_args).await?;
+    assert!(!cli_start_unapproved.status.success());
+    let cli_start_stderr = String::from_utf8_lossy(&cli_start_unapproved.stderr);
+    assert!(
+        cli_start_stderr.contains("APPROVAL_REQUIRED"),
+        "unapproved start_job must fail closed with APPROVAL_REQUIRED, got: {cli_start_stderr}"
+    );
+    assert_eq!(printer.recorded_uploads().len(), 0);
+    assert_eq!(printer.recorded_commands().len(), 0);
+    let cli_start_apr = extract_approval_id_from_text(&cli_start_stderr)?;
+    let _ = run_owo_cli_json(&bins, &owo_home, &["approval", "approve", &cli_start_apr]).await?;
+
+    let mut cli_start_approved_args: Vec<&str> = cli_start_args.to_vec();
+    cli_start_approved_args.extend(["--approval-token", &cli_start_apr]);
+    let cli_start = run_owo_cli_json(&bins, &owo_home, &cli_start_approved_args).await?;
+    assert_eq!(printer.recorded_uploads().len(), 1);
+    assert_eq!(printer.recorded_commands().len(), 1);
+    // Replaying the consumed approval token fails closed with 0 additional effects.
+    let cli_start_replay = run_owo_cli(&bins, &owo_home, &cli_start_approved_args).await?;
+    assert!(!cli_start_replay.status.success());
     assert_eq!(printer.recorded_uploads().len(), 1);
     assert_eq!(printer.recorded_commands().len(), 1);
     let cli_start_cmd = printer.recorded_commands()[0].clone();
@@ -2027,7 +2063,18 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     })
     .await?;
 
-    let cli_cancel = run_owo_cli_json(&bins, &owo_home, &["print", "cancel_job"]).await?;
+    let cli_cancel_unapproved = run_owo_cli(&bins, &owo_home, &["print", "cancel_job"]).await?;
+    assert!(!cli_cancel_unapproved.status.success());
+    let cli_cancel_apr =
+        extract_approval_id_from_text(&String::from_utf8_lossy(&cli_cancel_unapproved.stderr))?;
+    assert_eq!(printer.recorded_commands().len(), 3);
+    let _ = run_owo_cli_json(&bins, &owo_home, &["approval", "approve", &cli_cancel_apr]).await?;
+    let cli_cancel = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &["print", "cancel_job", "--approval-token", &cli_cancel_apr],
+    )
+    .await?;
     assert_eq!(printer.recorded_commands().len(), 4);
     let cli_cancel_cmd = printer.recorded_commands()[3].clone();
     let cli_state_idle = wait_for_state_predicate(&bins, &owo_home, |entry| {
@@ -2035,16 +2082,32 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     })
     .await?;
 
-    // Replay the exact same 4-step lifecycle from `idle` via MCP (`owo mcp`).
+    // Replay the exact same 4-step lifecycle from `idle` via MCP (`owo mcp`) with Pillar 5 approval.
+    let mcp_start_args = json!({
+        "file": sliced_file,
+        "plate_index": 1,
+        "ams_id": 0,
+        "slot_id": 0,
+    });
+    let mcp_start_unapproved = mcp
+        .call_tool("owo_print_start_job", mcp_start_args.clone())
+        .await?;
+    assert_eq!(mcp_start_unapproved["result"]["isError"], json!(true));
+    assert_eq!(
+        mcp_start_unapproved["result"]["structuredContent"]["error_code"],
+        json!("APPROVAL_REQUIRED")
+    );
+    let mcp_start_apr = mcp_start_unapproved["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .ok_or("MCP start_job missing approval_id")?
+        .to_owned();
+    assert_eq!(printer.recorded_commands().len(), 4);
+    let _ = run_owo_cli_json(&bins, &owo_home, &["approval", "approve", &mcp_start_apr]).await?;
     let mcp_start = extract_mcp_tool_payload(
-        &mcp.call_tool(
+        &mcp.call_tool_with_meta(
             "owo_print_start_job",
-            json!({
-                "file": sliced_file,
-                "plate_index": 1,
-                "ams_id": 0,
-                "slot_id": 0,
-            }),
+            mcp_start_args,
+            Some(json!({ "approval_token": mcp_start_apr })),
         )
         .await?,
     )?;
@@ -2141,8 +2204,21 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
         printer.recorded_commands().len(),
     )?;
 
-    let mcp_cancel =
-        extract_mcp_tool_payload(&mcp.call_tool("owo_print_cancel_job", json!({})).await?)?;
+    let mcp_cancel_unapproved = mcp.call_tool("owo_print_cancel_job", json!({})).await?;
+    assert_eq!(mcp_cancel_unapproved["result"]["isError"], json!(true));
+    let mcp_cancel_apr = mcp_cancel_unapproved["result"]["structuredContent"]["approval_id"]
+        .as_str()
+        .ok_or("MCP cancel_job missing approval_id")?
+        .to_owned();
+    let _ = run_owo_cli_json(&bins, &owo_home, &["approval", "approve", &mcp_cancel_apr]).await?;
+    let mcp_cancel = extract_mcp_tool_payload(
+        &mcp.call_tool_with_meta(
+            "owo_print_cancel_job",
+            json!({}),
+            Some(json!({ "approval_token": mcp_cancel_apr })),
+        )
+        .await?,
+    )?;
     assert_control_parity(
         "print.cancel_job",
         &cli_cancel,
@@ -2240,7 +2316,7 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
         (
             "start_job",
             json!({ "file": "../escape.gcode.3mf" }),
-            "INVALID_PARAMS",
+            "APPROVAL_REQUIRED",
         ),
         (
             "set_temperatures",

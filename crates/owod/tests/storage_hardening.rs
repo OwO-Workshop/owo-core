@@ -575,6 +575,7 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
         value_type: ConfigValueType::Secret,
         default_value: None,
         description: "Keychain reference for provider credential".to_owned(),
+        requires_approval: false,
     })?;
     // Explicit non-Secret schema key whose name contains "token" must remain allowed.
     schema.register(ConfigSchemaField {
@@ -585,6 +586,7 @@ fn config_store_rejects_raw_secret_values_and_omits_secrets_from_export()
         },
         default_value: Some(json!(4096)),
         description: "Context token budget".to_owned(),
+        requires_approval: false,
     })?;
     let mut store = ConfigStore::open_with_schema(&db_path, schema)?;
 

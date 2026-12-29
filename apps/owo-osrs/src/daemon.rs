@@ -10,15 +10,21 @@
 use std::future::Future;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use owo_ctl::client::{SyncCursor, SyncStep};
+use owo_ctl::clock::{Clock, UptimeClock};
 use owo_ctl::error::{CtlError, ErrorCode, ErrorObject};
 use owo_ctl::model::{
     ClientIdentity, ConfigChangedParams, ConfigGetResult, Envelope, EventEmitParams,
     EventSubscribeParams, HelloParams, HubDrainingParams, PeerRole, RegisterParams,
-    ServiceCallParams, StatePublishParams,
+    StatePublishParams,
+};
+use owo_ctl::operate::{
+    ConfigApplyTracker, ForwardedServiceCall, IdempotencyDecision, IdempotencyReservation,
+    IdempotencyTable,
 };
 use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
 use owo_ctl::{
@@ -72,14 +78,6 @@ pub(crate) struct SessionDiagnostics {
     pub config_subscribed: bool,
     pub applied_config_rev: Option<u64>,
     pub config_reload_errors: u64,
-}
-
-/// Parsed inbound `service.call` envelope retaining typed [`ServiceCallParams`] metadata
-/// alongside `owod`'s optional forwarded `caller_pid`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ForwardedServiceCall {
-    params: ServiceCallParams,
-    caller_pid: Option<i32>,
 }
 
 /// Typed `config.get` response snapshot supporting both `owo_ctl::ConfigGetResult` and
@@ -183,13 +181,30 @@ fn build_event_emit_envelope(evt: &OutgoingEvent) -> Result<Envelope, DaemonErro
     })
 }
 
-fn build_event_subscribe_params(topics: Vec<String>) -> EventSubscribeParams {
+fn build_event_subscribe_params(
+    topics: Vec<String>,
+    cursor: &SyncCursor,
+) -> EventSubscribeParams {
+    let active_epoch = cursor.hub_epoch();
+    let since_seq = cursor.since_seq_for_epoch(active_epoch);
     EventSubscribeParams {
         topics,
-        hub_epoch: None,
-        since_seq: None,
+        hub_epoch: since_seq.and(active_epoch),
+        since_seq,
         extra: Map::new(),
     }
+}
+
+fn build_applied_config_envelope(
+    tracker: &ConfigApplyTracker,
+) -> Result<Envelope, DaemonError> {
+    let params = tracker.state_publish_params(OSRS_SERVICE_ID)?;
+    Ok(Envelope::Notify {
+        method: "state.publish".to_owned(),
+        seq: None,
+        ts_ms: None,
+        params: to_params_map(&params)?,
+    })
 }
 
 fn build_error_envelope(id: u64, code: ErrorCode, message: &str) -> Envelope {
@@ -200,25 +215,19 @@ fn build_error_envelope(id: u64, code: ErrorCode, message: &str) -> Envelope {
 }
 
 fn parse_service_call_params(mut params: Map<String, Value>) -> Result<ForwardedServiceCall, CtlError> {
-    let caller_pid = match params.remove("caller_pid") {
-        None | Some(Value::Null) => None,
-        Some(raw) => Some(
-            serde_json::from_value::<i32>(raw)
-                .map_err(|err| CtlError::InvalidParams(format!("invalid caller_pid: {err}")))?,
-        ),
-    };
-    let parsed: ServiceCallParams = serde_json::from_value(Value::Object(params))
-        .map_err(|err| CtlError::InvalidParams(format!("invalid service.call params: {err}")))?;
+    if let Some(Value::String(raw_action)) = params.get("action")
+        && let Some(stripped) = raw_action.strip_prefix("osrs.")
+    {
+        params.insert("action".to_owned(), Value::String(stripped.to_owned()));
+    }
+    let parsed = ForwardedServiceCall::from_params_map(params)?;
     if parsed.service_id != OSRS_SERVICE_ID {
         return Err(CtlError::InvalidParams(format!(
             "unexpected service_id '{}' routed to '{OSRS_SERVICE_ID}'",
             parsed.service_id
         )));
     }
-    Ok(ForwardedServiceCall {
-        params: parsed,
-        caller_pid,
-    })
+    Ok(parsed)
 }
 
 fn parse_config_get_result(result: &Map<String, Value>) -> Result<ParsedConfigSnapshot, CtlError> {
@@ -410,6 +419,8 @@ async fn perform_handshake<S, H>(
     stream: &mut S,
     service: &Arc<OsrsService>,
     diagnostics: &mut SessionDiagnostics,
+    cursor: &mut SyncCursor,
+    config_tracker: &mut ConfigApplyTracker,
     hooks: &H,
 ) -> Result<(watch::Receiver<OsrsSessionState>, Map<String, Value>), DaemonError>
 where
@@ -424,7 +435,7 @@ where
     hello_params.validate()?;
 
     // Client request IDs must be strictly odd (1, 3, 5, 7, ...) per owo-ctl v2 parity rules.
-    let _ = send_request_expect_ok(
+    let hello_res = send_request_expect_ok(
         reader,
         stream,
         1,
@@ -433,16 +444,29 @@ where
         hooks,
     )
     .await?;
+    if let Some(epoch) = hello_res.get("hub_epoch").and_then(Value::as_u64) {
+        let _ = cursor.on_reconnect(Some(epoch));
+    }
 
     hooks.on_post_hello(stream).await?;
 
     // Fetch `osrs.*` config overrides and subscribe to `config.changed` BEFORE `service.register`
     // so no inbound `service.call` can race ahead of handshake responses. Only non-security remote
     // RPC rejections degrade cleanly; security, I/O, framing, JSON, and protocol errors fail closed.
+    let mut initial_cfg_err: Option<String> = None;
     match send_request_expect_ok(reader, stream, 3, "config.get", Map::new(), hooks).await {
-        Ok(result) => apply_config_get_result(service, &result, diagnostics, "initial"),
+        Ok(result) => {
+            if let Err(err) = apply_config_get_result(service, &result, diagnostics, "initial") {
+                initial_cfg_err = Some(err);
+            }
+        }
         Err(DaemonError::Ctl(CtlError::Remote(remote_err))) => {
             diagnostics.config_synced = false;
+            initial_cfg_err = Some(format!(
+                "{}: {}",
+                remote_err.code.as_str(),
+                remote_err.message
+            ));
             eprintln!(
                 "owo-osrsd: initial config.get degraded ({}: {}); retaining default config",
                 remote_err.code.as_str(),
@@ -452,7 +476,7 @@ where
         Err(err) => return Err(err),
     }
 
-    let subscribe_params = build_event_subscribe_params(vec!["config.changed".to_owned()]);
+    let subscribe_params = build_event_subscribe_params(vec!["config.changed".to_owned()], cursor);
     subscribe_params.validate()?;
     match send_request_expect_ok(
         reader,
@@ -464,8 +488,22 @@ where
     )
     .await
     {
-        Ok(_) => {
+        Ok(sub_res) => {
             diagnostics.config_subscribed = true;
+            let resync_req = sub_res
+                .get("resync_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let epoch = sub_res
+                .get("hub_epoch")
+                .and_then(Value::as_u64)
+                .or_else(|| cursor.hub_epoch());
+            let seq = sub_res.get("seq").and_then(Value::as_u64);
+            if resync_req {
+                cursor.clear_resync();
+            } else {
+                cursor.observe_snapshot(epoch, seq);
+            }
         }
         Err(DaemonError::Ctl(CtlError::Remote(remote_err))) => {
             diagnostics.config_subscribed = false;
@@ -495,6 +533,14 @@ where
     let initial_payload = service.current_session_payload();
     write_envelope(stream, &build_state_publish_envelope(initial_payload.clone())?).await?;
 
+    if let Some(rev) = diagnostics.applied_config_rev {
+        let _ = config_tracker.record_applied(rev);
+        write_envelope(stream, &build_applied_config_envelope(config_tracker)?).await?;
+    } else if let Some(err_msg) = initial_cfg_err {
+        let _ = config_tracker.record_apply_error(None, &err_msg);
+        write_envelope(stream, &build_applied_config_envelope(config_tracker)?).await?;
+    }
+
     Ok((state_rx, initial_payload))
 }
 
@@ -503,7 +549,7 @@ fn apply_config_get_result(
     result: &Map<String, Value>,
     diagnostics: &mut SessionDiagnostics,
     context: &str,
-) {
+) -> Result<Option<u64>, String> {
     match parse_config_get_result(result) {
         Ok(snapshot) => {
             service.apply_owod_config(&snapshot.config);
@@ -511,12 +557,27 @@ fn apply_config_get_result(
             if snapshot.config_rev.is_some() {
                 diagnostics.applied_config_rev = snapshot.config_rev;
             }
+            Ok(snapshot.config_rev)
         }
         Err(err) => {
             diagnostics.config_reload_errors = diagnostics.config_reload_errors.saturating_add(1);
             eprintln!("owo-osrsd: {context} config.get response malformed ({err}); retaining previous config");
+            Err(err.to_string())
         }
     }
+}
+
+fn extract_config_changed_rev(method: &str, params: &Map<String, Value>) -> Option<u64> {
+    if method == "config.changed" {
+        return params.get("config_rev").and_then(Value::as_u64);
+    }
+    if params.get("topic").and_then(Value::as_str) == Some("config.changed") {
+        return params
+            .get("payload")
+            .and_then(|p| p.get("config_rev"))
+            .and_then(Value::as_u64);
+    }
+    None
 }
 
 fn config_changed_touches_osrs(method: &str, params: &Map<String, Value>) -> bool {
@@ -613,11 +674,39 @@ async fn send_config_get_request<S: AsyncWrite + Unpin>(
     write_envelope(stream, &req).await
 }
 
+#[cfg(test)]
 pub(crate) async fn run_daemon_session_io<S, H>(
+    stream: S,
+    service: &Arc<OsrsService>,
+    shutdown: &mut watch::Receiver<bool>,
+    diagnostics: &mut SessionDiagnostics,
+    hooks: &H,
+) -> Result<SessionOutcome, DaemonError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    H: SessionStreamHooks<S>,
+{
+    let mut cursor = SyncCursor::new();
+    let idempotency = Arc::new(Mutex::new(IdempotencyTable::default()));
+    run_daemon_session_io_with_state(
+        stream,
+        service,
+        shutdown,
+        diagnostics,
+        &mut cursor,
+        &idempotency,
+        hooks,
+    )
+    .await
+}
+
+pub(crate) async fn run_daemon_session_io_with_state<S, H>(
     mut stream: S,
     service: &Arc<OsrsService>,
     shutdown: &mut watch::Receiver<bool>,
     diagnostics: &mut SessionDiagnostics,
+    cursor: &mut SyncCursor,
+    idempotency: &Arc<Mutex<IdempotencyTable>>,
     hooks: &H,
 ) -> Result<SessionOutcome, DaemonError>
 where
@@ -630,6 +719,7 @@ where
     }
 
     let mut reader = EnvelopeReader::new();
+    let mut config_tracker = ConfigApplyTracker::new();
     let (mut state_rx, mut last_published) = tokio::select! {
         biased;
         () = wait_shutdown(shutdown) => {
@@ -639,7 +729,15 @@ where
         }
         res = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            perform_handshake(&mut reader, &mut stream, service, diagnostics, hooks),
+            perform_handshake(
+                &mut reader,
+                &mut stream,
+                service,
+                diagnostics,
+                cursor,
+                &mut config_tracker,
+                hooks,
+            ),
         ) => {
             res.map_err(|_| DaemonError::Protocol("owod handshake timed out".to_owned()))??
         }
@@ -708,7 +806,25 @@ where
                     Envelope::ResOk { id, result } => {
                         if pending_config_get_id == Some(id) {
                             pending_config_get_id = None;
-                            apply_config_get_result(service, &result, diagnostics, "live");
+                            match apply_config_get_result(service, &result, diagnostics, "live") {
+                                Ok(Some(rev)) => {
+                                    let _ = config_tracker.record_applied(rev);
+                                    if let Ok(env) = build_applied_config_envelope(&config_tracker)
+                                        && let Err(err) = write_envelope(&mut stream, &env).await
+                                    {
+                                        break Err(err);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err_msg) => {
+                                    let _ = config_tracker.record_apply_error(None, &err_msg);
+                                    if let Ok(env) = build_applied_config_envelope(&config_tracker)
+                                        && let Err(err) = write_envelope(&mut stream, &env).await
+                                    {
+                                        break Err(err);
+                                    }
+                                }
+                            }
                             if config_reload_dirty {
                                 config_reload_dirty = false;
                                 if let Err(err) = send_config_get_request(
@@ -735,6 +851,12 @@ where
                             eprintln!(
                                 "owo-osrsd: live config.get failed ({ctl}); retaining previous config"
                             );
+                            let _ = config_tracker.record_apply_error(None, &ctl.to_string());
+                            if let Ok(env) = build_applied_config_envelope(&config_tracker)
+                                && let Err(err) = write_envelope(&mut stream, &env).await
+                            {
+                                break Err(err);
+                            }
                             if config_reload_dirty {
                                 config_reload_dirty = false;
                                 if let Err(err) = send_config_get_request(
@@ -749,7 +871,29 @@ where
                             }
                         }
                     }
-                    Envelope::Notify { method, params, .. } => {
+                    Envelope::Notify {
+                        method,
+                        seq,
+                        params,
+                        ..
+                    } => {
+                        let sync = cursor.observe_notify(&method, seq, &params);
+                        if matches!(sync, SyncStep::ResyncRequired) && method != "stream.open" {
+                            cursor.clear_resync();
+                            if pending_config_get_id.is_none() {
+                                if let Err(err) = send_config_get_request(
+                                    &mut stream,
+                                    &mut next_client_req_id,
+                                    &mut pending_config_get_id,
+                                )
+                                .await
+                                {
+                                    break Err(err);
+                                }
+                            } else {
+                                config_reload_dirty = true;
+                            }
+                        }
                         match method.as_str() {
                             "stream.open" => {
                                 if let Err(err) = hooks.on_stream_open(&stream, params).await {
@@ -770,6 +914,16 @@ where
                                         }
                                     } else {
                                         config_reload_dirty = true;
+                                    }
+                                } else if let Some(rev) =
+                                    extract_config_changed_rev(&method, &params)
+                                {
+                                    diagnostics.applied_config_rev = Some(rev);
+                                    let _ = config_tracker.record_applied(rev);
+                                    if let Ok(env) = build_applied_config_envelope(&config_tracker)
+                                        && let Err(err) = write_envelope(&mut stream, &env).await
+                                    {
+                                        break Err(err);
                                     }
                                 }
                             }
@@ -811,18 +965,79 @@ where
                             };
 
                             let svc = Arc::clone(service);
+                            let idem = Arc::clone(idempotency);
                             let tx = res_tx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let _caller_pid = call.caller_pid;
-                                let resp = match svc
-                                    .handle_call(&call.params.action, &call.params.arguments)
-                                    .await
-                                {
-                                    Ok(result) => Envelope::ResOk { id, result },
+                                let clock = UptimeClock::new();
+                                let now_ms = clock.now_ms();
+                                enum BeginAction {
+                                    Run(Option<IdempotencyReservation>),
+                                    Reply(Envelope),
+                                }
+                                let action = if let Some(key) = call.idempotency_key.as_deref() {
+                                    let mut guard =
+                                        idem.lock().unwrap_or_else(PoisonError::into_inner);
+                                    match guard.begin(
+                                        &call.caller_identity(),
+                                        &call.action,
+                                        key,
+                                        &call.arguments,
+                                        now_ms,
+                                    ) {
+                                        IdempotencyDecision::Execute(tok) => {
+                                            BeginAction::Run(Some(tok))
+                                        }
+                                        IdempotencyDecision::ReplayOk(cached) => {
+                                            BeginAction::Reply(Envelope::ResOk {
+                                                id,
+                                                result: cached,
+                                            })
+                                        }
+                                        IdempotencyDecision::ReplayErr(err_obj)
+                                        | IdempotencyDecision::Conflict(err_obj)
+                                        | IdempotencyDecision::InFlight(err_obj) => {
+                                            BeginAction::Reply(Envelope::ResErr {
+                                                id,
+                                                error: err_obj,
+                                            })
+                                        }
+                                    }
+                                } else {
+                                    BeginAction::Run(None)
+                                };
+                                let token = match action {
+                                    BeginAction::Run(tok) => tok,
+                                    BeginAction::Reply(early) => {
+                                        let _ = tx.send(early).await;
+                                        return;
+                                    }
+                                };
+                                let outcome = svc.handle_call(&call.action, &call.arguments).await;
+                                let done_ms = clock.now_ms();
+                                let resp = match outcome {
+                                    Ok(result) => {
+                                        if let Some(tok) = token {
+                                            let mut guard = idem
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            guard.complete_ok(tok, result.clone(), done_ms);
+                                        }
+                                        Envelope::ResOk { id, result }
+                                    }
                                     Err(err) => {
                                         let msg = err.to_string();
-                                        build_error_envelope(id, err.code(), &msg)
+                                        let err_obj = ErrorObject::new(
+                                            err.code(),
+                                            truncate_error_message(&msg),
+                                        );
+                                        if let Some(tok) = token {
+                                            let mut guard = idem
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            guard.complete_err(tok, err_obj.clone(), done_ms);
+                                        }
+                                        Envelope::ResErr { id, error: err_obj }
                                     }
                                 };
                                 let _ = tx.send(resp).await;
@@ -851,11 +1066,22 @@ async fn run_daemon_session_unix(
     peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
     shutdown: &mut watch::Receiver<bool>,
     diagnostics: &mut SessionDiagnostics,
+    cursor: &mut SyncCursor,
+    idempotency: &Arc<Mutex<IdempotencyTable>>,
 ) -> Result<SessionOutcome, DaemonError> {
     let hooks = UnixSessionHooks {
         peer_ctx: peer_ctx.map(|(peer, policy)| (peer.clone(), policy.clone())),
     };
-    run_daemon_session_io(stream, service, shutdown, diagnostics, &hooks).await
+    run_daemon_session_io_with_state(
+        stream,
+        service,
+        shutdown,
+        diagnostics,
+        cursor,
+        idempotency,
+        &hooks,
+    )
+    .await
 }
 
 async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
@@ -893,6 +1119,8 @@ pub async fn connect_and_run_with_shutdown_and_policy(
     owo_ctl::transport::validate_socket_path(socket_path)?;
     service.set_socket_path(socket_path.to_path_buf());
     let mut machine = ReconnectMachine::new(config, reconnect_seed());
+    let mut cursor = SyncCursor::new();
+    let idempotency = Arc::new(Mutex::new(IdempotencyTable::default()));
 
     let final_res = loop {
         if *shutdown.borrow() || machine.is_security_halted() {
@@ -938,6 +1166,8 @@ pub async fn connect_and_run_with_shutdown_and_policy(
             Some((&peer, &policy)),
             &mut shutdown,
             &mut diagnostics,
+            &mut cursor,
+            &idempotency,
         )
         .await
         {
@@ -1078,11 +1308,21 @@ mod tests {
             state_pub,
             Envelope::Notify { ref method, .. } if method == "state.publish"
         ));
+        let applied_pub = reader
+            .next_envelope(hub)
+            .await?
+            .ok_or("eof waiting for initial osrs.applied_config state.publish")?;
+        assert!(matches!(
+            applied_pub,
+            Envelope::Notify { ref method, ref params, .. }
+                if method == "state.publish"
+                && params.get("key").and_then(Value::as_str) == Some("osrs.applied_config")
+        ));
         Ok(())
     }
 
     fn service_call_req(id: u64, action: &str, arguments: Map<String, Value>) -> Result<Envelope, DaemonError> {
-        let params = ServiceCallParams {
+        let params = owo_ctl::ServiceCallParams {
             service_id: OSRS_SERVICE_ID.to_owned(),
             action: action.to_owned(),
             arguments,
@@ -1570,24 +1810,28 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_degraded_errors_and_service_call_metadata_are_preserved() -> TestResult {
-        // 1. Verify typed ServiceCallParams parsing retains idempotency_key, approval_token,
-        //    call_stack, and forwarded caller_pid without silent drops.
+        // 1. Verify typed ForwardedServiceCall parsing retains idempotency_key, approval_token,
+        //    call_stack, and kernel-stamped caller metadata without silent drops.
         let mut raw_call = Map::new();
         raw_call.insert("service_id".to_owned(), json!("osrs"));
         raw_call.insert("action".to_owned(), json!("osrs.launch"));
         raw_call.insert("arguments".to_owned(), json!({}));
         raw_call.insert("idempotency_key".to_owned(), json!("idem-42"));
-        raw_call.insert("approval_token".to_owned(), json!("appr_0123456789abcdef"));
+        raw_call.insert("approval_token".to_owned(), json!("apr_0123456789abcdef"));
         raw_call.insert("call_stack".to_owned(), json!(["mcp", "cli"]));
         raw_call.insert("caller_pid".to_owned(), json!(4242));
+        raw_call.insert("caller_role".to_owned(), json!("product"));
+        raw_call.insert("caller_service_id".to_owned(), json!("mux"));
         let parsed = parse_service_call_params(raw_call)?;
-        assert_eq!(parsed.params.idempotency_key.as_deref(), Some("idem-42"));
+        assert_eq!(parsed.idempotency_key.as_deref(), Some("idem-42"));
         assert_eq!(
-            parsed.params.approval_token.as_deref(),
-            Some("appr_0123456789abcdef")
+            parsed.approval_token.as_deref(),
+            Some("apr_0123456789abcdef")
         );
-        assert_eq!(parsed.params.call_stack, vec!["mcp", "cli"]);
+        assert_eq!(parsed.call_stack, vec!["mcp", "cli"]);
         assert_eq!(parsed.caller_pid, Some(4242));
+        assert_eq!(parsed.caller_role, Some(PeerRole::Product));
+        assert_eq!(parsed.caller_service_id.as_deref(), Some("mux"));
 
         // Misrouted service_id fails closed with InvalidParams.
         let mut wrong_svc = Map::new();
@@ -1676,6 +1920,7 @@ mod tests {
             write_envelope(&mut hub_stream, &reply).await?;
         }
         let _initial_state = hub_reader.next_envelope(&mut hub_stream).await?;
+        let _initial_cfg_err = hub_reader.next_envelope(&mut hub_stream).await?;
 
         // 3. Live config.get ResErr increments `config_reload_errors` and still flushes a
         //    queued `config_reload_dirty` follow-up reload.
@@ -1713,18 +1958,21 @@ mod tests {
             &build_error_envelope(cg1_id, ErrorCode::Unavailable, "transient store busy"),
         )
         .await?;
-        let cg2_id = match tokio::time::timeout(
-            Duration::from_millis(500),
-            hub_reader.next_envelope(&mut hub_stream),
-        )
-        .await??
-        .ok_or("eof waiting for live config.get #2 after ResErr")?
-        {
-            Envelope::Req { id, method, .. } => {
-                assert_eq!(method, "config.get");
-                id
+        let cg2_id = loop {
+            let env = tokio::time::timeout(
+                Duration::from_millis(500),
+                hub_reader.next_envelope(&mut hub_stream),
+            )
+            .await??
+            .ok_or("eof waiting for live config.get #2 after ResErr")?;
+            match env {
+                Envelope::Notify { ref method, .. } if method == "state.publish" => continue,
+                Envelope::Req { id, method, .. } => {
+                    assert_eq!(method, "config.get");
+                    break id;
+                }
+                other => return Err(format!("expected follow-up config.get, got {other:?}").into()),
             }
-            other => return Err(format!("expected follow-up config.get, got {other:?}").into()),
         };
         let mut ok_res = Map::new();
         ok_res.insert("config_rev".to_owned(), Value::from(9u64));
@@ -1737,15 +1985,20 @@ mod tests {
             },
         )
         .await?;
-        // Synchronize with the session loop via ping/pong before signaling shutdown.
+        // Synchronize with the session loop via ping/pong before signaling shutdown
+        // (draining the `osrs.applied_config` state.publish first).
         write_envelope(&mut hub_stream, &Envelope::Ping { ts_ms: 77 }).await?;
-        assert_eq!(
-            hub_reader
+        loop {
+            let env = hub_reader
                 .next_envelope(&mut hub_stream)
                 .await?
-                .ok_or("eof waiting for sync pong")?,
-            Envelope::Pong { ts_ms: 77 }
-        );
+                .ok_or("eof waiting for sync pong")?;
+            if matches!(env, Envelope::Notify { ref method, .. } if method == "state.publish") {
+                continue;
+            }
+            assert_eq!(env, Envelope::Pong { ts_ms: 77 });
+            break;
+        }
 
         let _ = shutdown_tx.send(true);
         let (outcome, diag) = session_task.await?;

@@ -303,7 +303,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             timeoutMs: Self.hardwareRPCTimeoutMs,
             callStack: context?.callStack ?? [],
             deadlineUnixMs: context?.deadlineUnixMs
-        )
+        ).withAutoIdempotencyKey(prefix: "speak-hw")
         let result: [String: JSONValue]
         do {
             result = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
@@ -356,7 +356,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             timeoutMs: Self.hardwareRPCTimeoutMs,
             callStack: context?.callStack ?? [],
             deadlineUnixMs: context?.deadlineUnixMs
-        )
+        ).withAutoIdempotencyKey(prefix: "speak-hw")
         let result: [String: JSONValue]
         do {
             result = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
@@ -451,7 +451,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
                 "owner_id": .string(owner),
             ],
             timeoutMs: Self.hardwareRPCTimeoutMs
-        )
+        ).withAutoIdempotencyKey(prefix: "speak-hw")
         _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
     }
 
@@ -467,7 +467,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
                 "commands": .array(commands.map { .object($0) }),
             ],
             timeoutMs: Self.hardwareRPCTimeoutMs
-        )
+        ).withAutoIdempotencyKey(prefix: "speak-hw")
         _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
     }
 

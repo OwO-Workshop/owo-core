@@ -1278,6 +1278,11 @@ final class OwoMacrosTests: XCTestCase {
                 try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
                 guard case .req(let dId, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover") }
                 try send(.resOk(id: dId, result: try encodeToJSONObject(ServiceDiscoverResult(products: []))))
+                guard case .req(let cfgPubId, "state.publish", let cfgPubParams) = try recv(),
+                      cfgPubParams["key"] == .string("macros.applied_config") else {
+                    throw OwoCtlError.invalidFrame("expected initial macros.applied_config")
+                }
+                try send(.resOk(id: cfgPubId, result: [:]))
 
                 func emitHwKey(_ key: String, pressed: Bool, seq: UInt64) throws {
                     try send(.notify(method: "event.emit", seq: seq, tsMs: 1_700_000_000_000, params: [
@@ -1457,6 +1462,9 @@ final class OwoMacrosTests: XCTestCase {
                         case .req(let dId, "service.discover", _):
                             _ = state.incDiscover()
                             try send(.resOk(id: dId, result: try encodeToJSONObject(ServiceDiscoverResult(products: []))))
+                        case .req(let sPubId, "state.publish", let sPubParams)
+                            where sPubParams["key"] == .string("macros.applied_config"):
+                            try send(.resOk(id: sPubId, result: [:]))
                         case let other:
                             throw OwoCtlError.invalidFrame("unexpected frame while awaiting list_layers: \(other)")
                         }
@@ -1617,6 +1625,10 @@ final class OwoMacrosTests: XCTestCase {
                         ]))))
                     case .notify("log.emit", _, _, _), .pong:
                         continue
+                    case .req(let sPubId, "state.publish", let sPubParams)
+                        where sPubParams["key"] == .string("macros.applied_config"):
+                        try send(.resOk(id: sPubId, result: [:]))
+                        continue
                     case let other:
                         throw OwoCtlError.invalidFrame("expected discover 2, got \(other)")
                     }
@@ -1632,9 +1644,22 @@ final class OwoMacrosTests: XCTestCase {
                         "changed_keys": .array([.string("theme")]),
                     ]),
                 ]))
-                guard case .req(let d3Id, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover 3") }
-                _ = state.incDiscover()
-                try send(.resErr(id: d3Id, error: ErrorObject(code: .methodNotFound, message: "service.discover unsupported")))
+                while true {
+                    switch try recv() {
+                    case .req(let d3Id, "service.discover", _):
+                        _ = state.incDiscover()
+                        try send(.resErr(id: d3Id, error: ErrorObject(code: .methodNotFound, message: "service.discover unsupported")))
+                    case .req(let sPubId, "state.publish", let sPubParams)
+                        where sPubParams["key"] == .string("macros.applied_config"):
+                        try send(.resOk(id: sPubId, result: [:]))
+                        continue
+                    case .notify("log.emit", _, _, _), .pong:
+                        continue
+                    case let other:
+                        throw OwoCtlError.invalidFrame("discover 3: got \(other)")
+                    }
+                    break
+                }
 
                 try send(.notify(method: "state.delta", seq: 10, tsMs: 1_700_000_001_400, params: [
                     "service_id": .string("buddy"),
@@ -1803,6 +1828,11 @@ final class OwoMacrosTests: XCTestCase {
                     try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
                     guard case .req(let dId, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover") }
                     try send(.resOk(id: dId, result: try encodeToJSONObject(ServiceDiscoverResult(products: []))))
+                    guard case .req(let cfgPubId, "state.publish", let cfgPubParams) = try recv(),
+                          cfgPubParams["key"] == .string("macros.applied_config") else {
+                        throw OwoCtlError.invalidFrame("expected initial macros.applied_config")
+                    }
+                    try send(.resOk(id: cfgPubId, result: [:]))
 
                     guard fakeHotkey.startedSem.wait(timeout: .now() + .seconds(3)) == .success else {
                         throw OwoCtlError.invalidFrame("hotkey source did not start")
@@ -1926,6 +1956,11 @@ final class OwoMacrosTests: XCTestCase {
                     try send(.resOk(id: wId, result: try encodeToJSONObject(StateWatchResult(subscribed: true, snapshot: [], hubEpoch: 1, seq: 1))))
                     guard case .req(let dId, "service.discover", _) = try recv() else { throw OwoCtlError.invalidFrame("discover") }
                     try send(.resOk(id: dId, result: try encodeToJSONObject(ServiceDiscoverResult(products: []))))
+                    guard case .req(let cfgPubId, "state.publish", let cfgPubParams) = try recv(),
+                          cfgPubParams["key"] == .string("macros.applied_config") else {
+                        throw OwoCtlError.invalidFrame("expected initial macros.applied_config")
+                    }
+                    try send(.resOk(id: cfgPubId, result: [:]))
 
                     // 1. hw.input.key K3 single tap -> buddy.care(pet)
                     try send(.notify(method: "event.emit", seq: 2, tsMs: 1_700_000_002_000, params: [

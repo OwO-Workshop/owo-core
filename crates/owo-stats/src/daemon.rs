@@ -21,9 +21,8 @@ use owo_ctl::{
     drain_wake_fd, AudioPolicy, BackoffConfig, Clock, CtlError, DaemonHost, Envelope, ErrorCode,
     ErrorObject, EventReactor, HelloParams, HostEvent, HwDisplayClient, HwDisplayIntent,
     PeerAuthPolicy, PollEvent, ProductDaemonRunner, RegisterParams, RunnerExit, ServiceCallParams,
-    SessionExit, StateDeltaParams, StateEntry, StateGetParams, StateGetResult, StateWatchParams,
-    StateWatchResult, SyncCursor, WakePipe, WakePipeWaker, FALLBACK_LEASE_TTL_MS,
-    FEATURE_RPC_CANCEL,
+    SessionExit, StateDeltaParams, StateEntry, StateGetParams, StateGetResult, SyncCursor,
+    SyncStep, WakePipe, WakePipeWaker, FALLBACK_LEASE_TTL_MS, FEATURE_RPC_CANCEL,
 };
 use serde_json::{json, Map, Value};
 
@@ -267,6 +266,7 @@ impl CardSink for OwodHwCardSink<'_> {
 /// `hw.display_active == false` or Tier 0 is hidden.
 pub struct StatsDaemon<M: MetricsSampler> {
     engine: StatsEngine,
+    sync_cadence_from_hub: bool,
     sampler: M,
     clock: Arc<dyn Clock + Send + Sync>,
     // Declare `reactor` before `host` so `reactor` deregisters and drops before closing the socket.
@@ -304,6 +304,26 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         sampler: M,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<(Self, WakeHandle), StatsError> {
+        Self::connect_with_cursor(
+            socket_path,
+            connect_timeout,
+            config,
+            sync_cadence_from_hub,
+            sampler,
+            clock,
+            SyncCursor::new(),
+        )
+    }
+
+    fn connect_with_cursor(
+        socket_path: &Path,
+        connect_timeout: Duration,
+        config: StatsConfig,
+        sync_cadence_from_hub: bool,
+        sampler: M,
+        clock: Arc<dyn Clock + Send + Sync>,
+        cursor: SyncCursor,
+    ) -> Result<(Self, WakeHandle), StatsError> {
         let pid = std::process::id().max(1);
         let hello = HelloParams::product(
             SERVICE_ID,
@@ -316,28 +336,46 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             connect_timeout,
             &PeerAuthPolicy::default(),
             &hello,
-            SyncCursor::new(),
+            cursor,
         )?;
         host.set_drain_unexpected_stream_fds(true);
 
-        let watch_params = StateWatchParams::default();
-        let watch_raw = host.call("state.watch", to_json_map(&watch_params)?)?;
-        let watch_res: StateWatchResult = serde_json::from_value(Value::Object(watch_raw))
-            .map_err(|err| {
-                StatsError::InvalidParams(format!("invalid state.watch result: {err}"))
-            })?;
+        let watch_out = host.watch_state_with_cursor(None, None, None)?;
+        let sub_out = host.subscribe_events_with_cursor(vec!["config.changed".to_owned()])?;
 
         let mut engine = StatsEngine::new(config);
-        let _ = engine.apply_state_snapshot(&watch_res.snapshot);
+        let _ = engine.apply_state_snapshot(&watch_out.result.snapshot);
+        if sub_out.resync_required {
+            if let Ok(snap) = host.resync_state_and_config(&[(None, None)]) {
+                let _ = engine.apply_state_snapshot(&snap.state_entries);
+            }
+        }
 
+        let mut applied_config_rev = host.hello().snapshot.config_rev;
+        let mut initial_apply_err: Option<(Option<u64>, String)> = None;
         if sync_cadence_from_hub {
             let mut get_cfg = Map::new();
             get_cfg.insert("key".into(), Value::String("stats.cadence_ms".to_owned()));
             if let Ok(cfg_res) = host.call("config.get", get_cfg) {
+                let cfg_rev = cfg_res.get("config_rev").and_then(Value::as_u64);
                 if cfg_res.get("found").and_then(Value::as_bool) == Some(true) {
                     if let Some(ms) = cfg_res.get("value").and_then(Value::as_u64) {
-                        let _ = engine.set_cadence_ms(ms, clock.now_ms());
+                        match engine.set_cadence_ms(ms, clock.now_ms()) {
+                            Ok(_) => {
+                                if let Some(r) = cfg_rev {
+                                    applied_config_rev = applied_config_rev.max(r);
+                                }
+                            }
+                            Err(err) => {
+                                initial_apply_err = Some((cfg_rev, err.to_string()));
+                            }
+                        }
+                    } else if let Some(val) = cfg_res.get("value") {
+                        initial_apply_err =
+                            Some((cfg_rev, format!("invalid stats.cadence_ms value: {val}")));
                     }
+                } else if let Some(r) = cfg_rev {
+                    applied_config_rev = applied_config_rev.max(r);
                 }
             }
         }
@@ -362,6 +400,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
 
         let mut daemon = Self {
             engine,
+            sync_cadence_from_hub,
             sampler,
             clock,
             reactor,
@@ -385,6 +424,15 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             wake_handle: wake_pair.handle,
         };
         daemon.publish_state_notify()?;
+        if let Some((failed_rev, err_msg)) = initial_apply_err {
+            let _ = daemon
+                .host
+                .publish_config_apply_error(SERVICE_ID, failed_rev, &err_msg);
+        } else {
+            let _ = daemon
+                .host
+                .publish_config_applied(SERVICE_ID, applied_config_rev);
+        }
         Ok((daemon, external_handle))
     }
 
@@ -519,15 +567,17 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         )
         .with_socket_path(socket_path);
 
+        let cursor_slot = std::cell::RefCell::new(SyncCursor::new());
         let exit = runner.run(
             shutdown,
-            || match Self::connect_with_cadence_sync(
+            || match Self::connect_with_cursor(
                 socket_path,
                 Duration::from_secs(5),
                 config,
                 sync_cadence_from_hub,
                 sampler_factory(),
                 Arc::clone(&clock),
+                cursor_slot.borrow().clone(),
             ) {
                 Ok(pair) => {
                     last_logged_err = None;
@@ -574,6 +624,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                         SessionExit::Shutdown
                     }
                 };
+                *cursor_slot.borrow_mut() = daemon.host.cursor().clone();
                 if let Some(slot) = signal_wake_fd {
                     slot.store(-1, Ordering::Release);
                 }
@@ -640,11 +691,114 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             .tick_if_due(now_mono_ms, &mut self.sampler, &mut sink)
     }
 
+    fn apply_config_changed(&mut self, payload: &Map<String, Value>) -> Result<(), StatsError> {
+        let rev = payload.get("config_rev").and_then(Value::as_u64);
+        let touches_cadence = payload
+            .get("changed_keys")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| {
+                keys.iter()
+                    .any(|k| k.as_str() == Some("stats.cadence_ms"))
+            });
+        if touches_cadence && self.sync_cadence_from_hub {
+            let mut get_cfg = Map::new();
+            get_cfg.insert("key".into(), Value::String("stats.cadence_ms".to_owned()));
+            match self.host.call("config.get", get_cfg) {
+                Ok(cfg_res) => {
+                    let eff_rev = cfg_res
+                        .get("config_rev")
+                        .and_then(Value::as_u64)
+                        .or(rev);
+                    if cfg_res.get("found").and_then(Value::as_bool) == Some(true) {
+                        if let Some(ms) = cfg_res.get("value").and_then(Value::as_u64) {
+                            match self.engine.set_cadence_ms(ms, self.clock.now_ms()) {
+                                Ok(_) => {
+                                    self.publish_state_notify()?;
+                                    if let Some(r) = eff_rev {
+                                        let _ = self.host.publish_config_applied(SERVICE_ID, r);
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = self.host.publish_config_apply_error(
+                                        SERVICE_ID,
+                                        eff_rev,
+                                        &err.to_string(),
+                                    );
+                                }
+                            }
+                        } else if let Some(val) = cfg_res.get("value") {
+                            let _ = self.host.publish_config_apply_error(
+                                SERVICE_ID,
+                                eff_rev,
+                                &format!("invalid stats.cadence_ms value: {val}"),
+                            );
+                        }
+                    } else if let Some(r) = eff_rev {
+                        let _ = self.host.publish_config_applied(SERVICE_ID, r);
+                    }
+                }
+                Err(err) => {
+                    let _ = self
+                        .host
+                        .publish_config_apply_error(SERVICE_ID, rev, &err.to_string());
+                }
+            }
+        } else if let Some(r) = rev {
+            let _ = self.host.publish_config_applied(SERVICE_ID, r);
+        }
+        Ok(())
+    }
+
+    fn resync_from_hub(&mut self) -> Result<(), StatsError> {
+        let snap = self.host.resync_state_and_config(&[(None, None)])?;
+        if self.engine.apply_state_snapshot(&snap.state_entries) {
+            self.sync_lease_tracking_with_gate();
+            self.publish_state_notify()?;
+        }
+        if self.sync_cadence_from_hub {
+            if let Some(ms_val) = snap.config.as_ref().and_then(|c| c.get("stats.cadence_ms")) {
+                if let Some(ms) = ms_val.as_u64() {
+                    match self.engine.set_cadence_ms(ms, self.clock.now_ms()) {
+                        Ok(_) => {
+                            self.publish_state_notify()?;
+                        }
+                        Err(err) => {
+                            let _ = self.host.publish_config_apply_error(
+                                SERVICE_ID,
+                                snap.config_rev,
+                                &err.to_string(),
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let _ = self.host.publish_config_apply_error(
+                        SERVICE_ID,
+                        snap.config_rev,
+                        &format!("invalid stats.cadence_ms value: {ms_val}"),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(rev) = snap.config_rev {
+            let _ = self.host.publish_config_applied(SERVICE_ID, rev);
+        }
+        Ok(())
+    }
+
     fn handle_host_event(&mut self, ev: HostEvent) -> Result<Option<SessionExit>, StatsError> {
         match ev {
             HostEvent::Exit(exit) => Ok(Some(exit)),
-            HostEvent::Notify { method, params, .. } => {
-                if method == "state.delta" {
+            HostEvent::Notify {
+                method,
+                params,
+                sync,
+                ..
+            } => {
+                if matches!(sync, SyncStep::ResyncRequired) {
+                    self.resync_from_hub()?;
+                } else if method == "state.delta" {
                     if let Ok(delta) =
                         serde_json::from_value::<StateDeltaParams>(Value::Object(params))
                     {
@@ -652,6 +806,14 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                             self.sync_lease_tracking_with_gate();
                             self.publish_state_notify()?;
                         }
+                    }
+                } else if method == "config.changed" {
+                    self.apply_config_changed(&params)?;
+                } else if matches!(method.as_str(), "event.emit" | "events.emit")
+                    && params.get("topic").and_then(Value::as_str) == Some("config.changed")
+                {
+                    if let Some(payload) = params.get("payload").and_then(Value::as_object) {
+                        self.apply_config_changed(payload)?;
                     }
                 }
                 Ok(None)
@@ -700,10 +862,8 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             }
         }
 
-        let arguments = match params.get("arguments") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map.clone(),
-            Some(_) => {
+        if let Some(args_val) = params.get("arguments") {
+            if !args_val.is_null() && !args_val.is_object() {
                 self.host.reply_err(
                     req_id,
                     StatsError::InvalidParams(
@@ -713,7 +873,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                 )?;
                 return Ok(());
             }
-        };
+        }
 
         let action = params
             .get("action")
@@ -738,15 +898,33 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         }
 
         let now = self.clock.now_ms();
-        match self.engine.dispatch_action(action, &arguments, now) {
-            Ok(outcome) => {
-                if outcome.state_dirty {
+        let mut state_dirty = false;
+        let engine = &mut self.engine;
+        let outcome = self.host.dispatch_service_call(params, |call| {
+            if call.service_id != SERVICE_ID {
+                return Err(StatsError::InvalidParams(format!(
+                    "unexpected target service_id '{}', expected '{SERVICE_ID}'",
+                    call.service_id
+                ))
+                .to_error_object());
+            }
+            match engine.dispatch_action(&call.action, &call.arguments, now) {
+                Ok(out) => {
+                    state_dirty = out.state_dirty;
+                    Ok(out.result)
+                }
+                Err(err) => Err(err.to_error_object()),
+            }
+        });
+        match outcome {
+            Ok(result) => {
+                if state_dirty {
                     self.publish_state_notify()?;
                 }
-                self.host.reply_ok(req_id, outcome.result)?;
+                self.host.reply_ok(req_id, result)?;
             }
-            Err(err) => {
-                self.host.reply_err(req_id, err.to_error_object())?;
+            Err(error) => {
+                self.host.reply_err(req_id, error)?;
             }
         }
         Ok(())
@@ -900,7 +1078,8 @@ fn send_hw_lease_acquire_req(
         idempotency_key: None,
         target_host: None,
         approval_token: None,
-    };
+    }
+    .with_auto_idempotency_key("stats-hw");
     let req_id = host.send_request("service.call", to_json_map(&call)?)?;
     pending_rpcs.insert(req_id, PendingRpc::HwLeaseAcquire { pending_frame });
     Ok(())
@@ -931,7 +1110,8 @@ fn send_hw_draw_req(
         idempotency_key: None,
         target_host: None,
         approval_token: None,
-    };
+    }
+    .with_auto_idempotency_key("stats-hw");
     let req_id = host.send_request("service.call", to_json_map(&call)?)?;
     pending_rpcs.insert(
         req_id,

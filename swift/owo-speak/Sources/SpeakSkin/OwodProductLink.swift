@@ -337,6 +337,9 @@ public final class OwodProductLink: @unchecked Sendable {
     private var registerResult: RegisterResult?
     private var lastMuted: Bool?
     private var appliedConfigRev: UInt64 = 0
+    private var configApplyTracker = ConfigApplyTracker()
+    private var syncCursor = SyncCursor()
+    private let idempotencyTable: IdempotencyTable
     private var lastIdempotencyResults: [String: [String: JSONValue]] = [:]
     private var _onQuit: (@Sendable () -> Void)?
 
@@ -374,7 +377,8 @@ public final class OwodProductLink: @unchecked Sendable {
         controller: SpeakController,
         coordinator: SpeakInteractionCoordinator,
         skinRegistry: SpeakSkinRegistry,
-        dispatcher: SpeakServiceDispatcher
+        dispatcher: SpeakServiceDispatcher,
+        idempotencyTable: IdempotencyTable
     ) {
         self.publishQueue = publishQueue
         self.rpcTransport = rpcTransport
@@ -388,6 +392,7 @@ public final class OwodProductLink: @unchecked Sendable {
         self.coordinator = coordinator
         self.skinRegistry = skinRegistry
         self.dispatcher = dispatcher
+        self.idempotencyTable = idempotencyTable
         self.publishQueue.onPublished = { [weak self] params, sequence, gap in
             self?.emitTransitionEvents(params: params, sequence: sequence, gap: gap)
         }
@@ -437,6 +442,9 @@ public final class OwodProductLink: @unchecked Sendable {
         dynamicBroker.setLiveBroker(nil)
         rpcTransport.bind(nil)
         let old = lock.withLock { () -> (OwoDaemonHost?, OwoDaemonHost?, OwoDaemonHost?) in
+            if let currentHost = host {
+                syncCursor = currentHost.cursor
+            }
             let prev = (host, preserveUIClient ? nil : uiHost, configHost)
             host = nil
             if !preserveUIClient {
@@ -461,12 +469,13 @@ public final class OwodProductLink: @unchecked Sendable {
     }
 
     public func callAsUIClient(_ request: ServiceCallParams) throws -> [String: JSONValue] {
-        if let key = request.idempotencyKey, let cached = lock.withLock({ lastIdempotencyResults[key] }) {
+        let keyed = request.withAutoIdempotencyKey(prefix: "speak-ui")
+        if let key = keyed.idempotencyKey, let cached = lock.withLock({ lastIdempotencyResults[key] }) {
             return cached
         }
-        let client = try ensureUIClient(timeoutMs: request.timeoutMs ?? 5_000)
-        let result = try client.callService(request)
-        if let key = request.idempotencyKey {
+        let client = try ensureUIClient(timeoutMs: keyed.timeoutMs ?? 5_000)
+        let result = try client.callService(keyed)
+        if let key = keyed.idempotencyKey {
             lock.withLock {
                 lastIdempotencyResults[key] = result
                 if lastIdempotencyResults.count > 256, let oldest = lastIdempotencyResults.keys.first {
@@ -538,17 +547,36 @@ public final class OwodProductLink: @unchecked Sendable {
                     triggerQuit()
                 }
                 return
-            case .notify(let method, _, _, let params, _):
+            case .notify(let method, _, _, let params, let sync):
                 if method == "stream.open" {
                     handleIncomingStreamOpen(params: params, host: host)
+                } else if sync == .resyncRequired {
+                    do {
+                        _ = try dispatcher.refreshRuntimeConfig()
+                        host.clearCursorResync()
+                        if let rev = params["config_rev"]?.uintValue {
+                            lock.withLock { appliedConfigRev = max(appliedConfigRev, rev) }
+                        }
+                        publishAppliedConfigRev()
+                    } catch {
+                        publishAppliedConfigError(
+                            attemptedRev: params["config_rev"]?.uintValue,
+                            error: error
+                        )
+                        dispatcher.onConfigRefreshError?(error)
+                    }
                 } else if SpeakServiceDispatcher.isConfigChangedNotification(method: method, params: params) {
                     do {
                         _ = try dispatcher.refreshRuntimeConfig()
                         if let rev = params["config_rev"]?.uintValue {
-                            appliedConfigRev = rev
+                            lock.withLock { appliedConfigRev = max(appliedConfigRev, rev) }
                         }
                         publishAppliedConfigRev()
                     } catch {
+                        publishAppliedConfigError(
+                            attemptedRev: params["config_rev"]?.uintValue,
+                            error: error
+                        )
                         dispatcher.onConfigRefreshError?(error)
                     }
                 }
@@ -562,6 +590,38 @@ public final class OwodProductLink: @unchecked Sendable {
                         try host.replyErr(id: id, error: ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false))
                     } catch {
                         try host.replyErr(id: id, error: ErrorObject(code: .internalError, message: String(describing: error), retryable: false))
+                    }
+                } else if method == "service.call" {
+                    let outcome = host.dispatchServiceCall(params: params) { _ in
+                        do {
+                            let result = try dispatcher.dispatchRequest(
+                                method: method,
+                                params: params,
+                                deferQuitSideEffect: true
+                            )
+                            return .success(result)
+                        } catch let permErr as SpeakPermissionDeniedError {
+                            return .failure(permErr.errorObject)
+                        } catch let ctlErr as OwoCtlError {
+                            if case .remoteError(let obj) = ctlErr {
+                                return .failure(obj)
+                            }
+                            return .failure(ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false))
+                        } catch let muteErr as HardMuteError {
+                            return .failure(ErrorObject(code: .unavailable, message: muteErr.description, retryable: true))
+                        } catch {
+                            return .failure(ErrorObject(code: .internalError, message: String(describing: error), retryable: false))
+                        }
+                    }
+                    switch outcome {
+                    case .success(let result):
+                        try host.replyOk(id: id, result: result)
+                        if Self.isQuitRequest(method: method, params: params, result: result) {
+                            triggerQuit()
+                            return
+                        }
+                    case .failure(let errorObj):
+                        try host.replyErr(id: id, error: errorObj)
                     }
                 } else {
                     do {
@@ -685,12 +745,15 @@ public final class OwodProductLink: @unchecked Sendable {
             ?? vaultRoot?.appendingPathComponent("lkg-config.json", isDirectory: false)
             ?? SpeakRuntimeConfig.defaultLKGURL(environment: environment)
 
+        let initialIdempotency = IdempotencyTable()
         var connected: ConnectedProduct?
         let runtimeConfig: SpeakRuntimeConfig
         do {
             connected = try connectProductSession(
                 socketPath: resolvedSockPath,
                 lkgConfigURL: resolvedLKGURL,
+                cursor: SyncCursor(),
+                idempotency: initialIdempotency,
                 onStartupWarning: onStartupWarning
             )
             runtimeConfig = connected!.config
@@ -797,10 +860,12 @@ public final class OwodProductLink: @unchecked Sendable {
             controller: controller,
             coordinator: coordinator,
             skinRegistry: skinRegistry,
-            dispatcher: dispatcher
+            dispatcher: dispatcher,
+            idempotencyTable: initialIdempotency
         )
         publishQueue.setHostProvider { [weak link] in link?.inboundSession }
         if let connected {
+            link.syncCursor = connected.host.cursor
             link.attach(connected)
             link.appliedConfigRev = connected.configRev
             link.publishAppliedConfigRev()
@@ -817,9 +882,12 @@ public final class OwodProductLink: @unchecked Sendable {
     }
 
     private func connectProduct(socketPath: String) throws -> ConnectedProduct {
-        try Self.connectProductSession(
+        let cursor = lock.withLock { syncCursor }
+        return try Self.connectProductSession(
             socketPath: socketPath,
             lkgConfigURL: lkgConfigURL,
+            cursor: cursor,
+            idempotency: idempotencyTable,
             onStartupWarning: onStartupWarning
         )
     }
@@ -827,6 +895,8 @@ public final class OwodProductLink: @unchecked Sendable {
     private static func connectProductSession(
         socketPath: String,
         lkgConfigURL: URL,
+        cursor: SyncCursor,
+        idempotency: IdempotencyTable,
         onStartupWarning: (@Sendable (String) -> Void)?
     ) throws -> ConnectedProduct {
         try SpeakPathPolicy.refuseSymlinksOnAncestors(socketPath)
@@ -834,13 +904,15 @@ public final class OwodProductLink: @unchecked Sendable {
         let host = try OwoDaemonHost.connect(
             path: socketPath,
             hello: .speakDefault(),
-            register: nil
+            register: nil,
+            cursor: cursor,
+            idempotency: idempotency
         )
         host.client.autoConsumeStreamFDs = false
         do {
             let localLKG = try SpeakRuntimeConfig.loadLKG(from: lkgConfigURL)
-            let rawRemoteConfig: [String: JSONValue]?
-            let fetchedConfig: SpeakRuntimeConfig
+            var rawRemoteConfig: [String: JSONValue]?
+            var fetchedConfig: SpeakRuntimeConfig
             var configRev: UInt64 = host.hello.snapshot.configRev
             do {
                 let raw = try host.call(method: "config.get", params: ["file": .string("config")])
@@ -854,7 +926,17 @@ public final class OwodProductLink: @unchecked Sendable {
                 fetchedConfig = localLKG ?? .defaultConfig
             }
             do {
-                _ = try host.subscribeEvents(EventSubscribeParams(topics: ["config.changed"]))
+                let sub = try host.subscribeEventsWithCursor(topics: ["config.changed"])
+                if sub.resyncRequired {
+                    if let raw = try? host.call(method: "config.get", params: ["file": .string("config")]) {
+                        rawRemoteConfig = raw
+                        fetchedConfig = SpeakRuntimeConfig.parse(fromConfigResult: raw)
+                        if let rev = raw["config_rev"]?.uintValue {
+                            configRev = max(configRev, rev)
+                        }
+                    }
+                    host.clearCursorResync()
+                }
             } catch {
                 onStartupWarning?("Warning: owo-speak failed to subscribe to config.changed: \(error)")
             }
@@ -867,7 +949,14 @@ public final class OwodProductLink: @unchecked Sendable {
                     let plan = SpeakRuntimeConfig.reconcileStandalone(localLKG: localLKG, remoteConfigResult: rawRemoteConfig)
                     if !plan.entriesToSeed.isEmpty {
                         do {
-                            _ = try setSpeakConfig(host: host, entries: plan.entriesToSeed)
+                            let setRes = try setSpeakConfig(
+                                host: host,
+                                entries: plan.entriesToSeed,
+                                expectedRev: configRev > 0 ? configRev : nil
+                            )
+                            if let newRev = setRes["config_rev"]?.uintValue {
+                                configRev = max(configRev, newRev)
+                            }
                             hydratedConfig = plan.mergedConfig
                         } catch OwoCtlError.remoteError(let errObj) {
                             onStartupWarning?("Warning: owo-speak failed to seed standalone settings to owod: \(errObj.message)")
@@ -881,7 +970,14 @@ public final class OwodProductLink: @unchecked Sendable {
                 }
                 if hydratedConfig.skinOverride != nil {
                     do {
-                        _ = try setSpeakConfig(host: host, entries: [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+                        let setRes = try setSpeakConfig(
+                            host: host,
+                            entries: [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))],
+                            expectedRev: configRev > 0 ? configRev : nil
+                        )
+                        if let newRev = setRes["config_rev"]?.uintValue {
+                            configRev = max(configRev, newRev)
+                        }
                         hydratedConfig = hydratedConfig.clearingSkinOverride()
                     } catch OwoCtlError.remoteError(let errObj) {
                         onStartupWarning?("Warning: owo-speak failed to clear stale speak.skin in owod: \(errObj.message)")
@@ -904,11 +1000,27 @@ public final class OwodProductLink: @unchecked Sendable {
         }
     }
 
-    private static func setSpeakConfig(host: OwoDaemonHost, entries: [SpeakConfigEntry]) throws -> [String: JSONValue] {
+    private static func setSpeakConfig(
+        host: OwoDaemonHost,
+        entries: [SpeakConfigEntry],
+        expectedRev: UInt64? = nil
+    ) throws -> [String: JSONValue] {
         let wireEntries: [JSONValue] = entries.map {
             .object(["key": .string($0.key), "value": $0.value])
         }
-        return try host.call(method: "config.set", params: ["entries": .array(wireEntries)])
+        var params: [String: JSONValue] = ["entries": .array(wireEntries)]
+        if let expectedRev, expectedRev > 0 {
+            params["expected_rev"] = .uint(expectedRev)
+        }
+        do {
+            return try host.call(method: "config.set", params: params)
+        } catch OwoCtlError.remoteError(let errObj) where errObj.code == .conflict && expectedRev != nil {
+            if let currentRev = errObj.data?["current_rev"]?.uintValue {
+                params["expected_rev"] = .uint(currentRev)
+                return try host.call(method: "config.set", params: params)
+            }
+            throw OwoCtlError.remoteError(errObj)
+        }
     }
 
     private func attach(_ connected: ConnectedProduct) {
@@ -1040,10 +1152,28 @@ public final class OwodProductLink: @unchecked Sendable {
     }
 
     private func publishAppliedConfigRev() {
+        let payload = lock.withLock { () -> [String: JSONValue] in
+            configApplyTracker.recordApplied(rev: appliedConfigRev)
+        }
         publishQueue.enqueueAsync(StatePublishParams(
             serviceId: OwoCtlConstants.speakServiceID,
-            key: "speak.applied_config",
-            payload: ["applied_config_rev": .int(Int64(appliedConfigRev))],
+            key: appliedConfigStateKey(serviceId: OwoCtlConstants.speakServiceID),
+            payload: payload,
+            hostId: "local"
+        ))
+    }
+
+    private func publishAppliedConfigError(attemptedRev: UInt64?, error: Error) {
+        let payload = lock.withLock { () -> [String: JSONValue] in
+            configApplyTracker.recordApplyError(
+                attemptedRev: attemptedRev,
+                errorMessage: String(describing: error)
+            )
+        }
+        publishQueue.enqueueAsync(StatePublishParams(
+            serviceId: OwoCtlConstants.speakServiceID,
+            key: appliedConfigStateKey(serviceId: OwoCtlConstants.speakServiceID),
+            payload: payload,
             hostId: "local"
         ))
     }
@@ -1098,7 +1228,15 @@ extension OwodProductLink: SpeakControlPlanePort {
         guard let host = inboundSession else {
             throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
         }
-        _ = try Self.setSpeakConfig(host: host, entries: entries)
+        let rev = lock.withLock { appliedConfigRev }
+        let res = try Self.setSpeakConfig(
+            host: host,
+            entries: entries,
+            expectedRev: rev > 0 ? rev : nil
+        )
+        if let nextRev = res["config_rev"]?.uintValue {
+            lock.withLock { appliedConfigRev = max(appliedConfigRev, nextRev) }
+        }
     }
 
     public func writeGlobalConfig(_ entries: [SpeakConfigEntry]) throws {
@@ -1106,7 +1244,15 @@ extension OwodProductLink: SpeakControlPlanePort {
             throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
         }
         let client = try ensureConfigClient(timeoutMs: 5_000)
-        _ = try Self.setSpeakConfig(host: client, entries: entries)
+        let rev = lock.withLock { appliedConfigRev }
+        let res = try Self.setSpeakConfig(
+            host: client,
+            entries: entries,
+            expectedRev: rev > 0 ? rev : nil
+        )
+        if let nextRev = res["config_rev"]?.uintValue {
+            lock.withLock { appliedConfigRev = max(appliedConfigRev, nextRev) }
+        }
     }
 
     public func reportAuthPermissions(_ arguments: [String: JSONValue]) throws {
@@ -1120,6 +1266,6 @@ extension OwodProductLink: SpeakControlPlanePort {
             timeoutMs: 2_000,
             callStack: [OwoCtlConstants.speakServiceID]
         )
-        _ = try host.callService(params)
+        _ = try host.callServiceWithIdempotency(params, keyPrefix: "speak-perm")
     }
 }

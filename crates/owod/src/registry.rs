@@ -194,6 +194,8 @@ pub struct ValidatedCall {
     pub next_call_stack: Vec<String>,
     pub effective_timeout_ms: u64,
     pub deadline_unix_ms: u64,
+    /// Derived from the matched `CommandSpec.requires_approval` in the target's `AbilityManifest`.
+    pub requires_approval: bool,
 }
 
 /// Live or offline service entry tracked by [`ServiceRegistry`].
@@ -682,6 +684,24 @@ impl ServiceRegistry {
             ));
         }
 
+        // Fail-closed advertised-ability gating (Refs #592): when a service registered a non-empty
+        // `AbilityManifest`, reject any unadvertised action with `METHOD_NOT_FOUND` BEFORE touching
+        // the circuit breaker or forwarding to the target service.
+        let requires_approval = if svc.abilities.commands.is_empty() {
+            false
+        } else {
+            let Some(spec) = find_advertised_command(&svc.abilities.commands, service_id, action)
+            else {
+                return Err(CtlError::stream(
+                    ErrorCode::MethodNotFound,
+                    format!(
+                        "action '{action}' is not advertised in '{service_id}' AbilityManifest"
+                    ),
+                ));
+            };
+            spec.requires_approval
+        };
+
         if let Err(retry_after_ms) = svc.circuit.allow_call(now_mono_ms) {
             return Err(unavailable_service_error(
                 service_id,
@@ -699,6 +719,7 @@ impl ServiceRegistry {
             next_call_stack,
             effective_timeout_ms,
             deadline_unix_ms: clamped_deadline_unix_ms,
+            requires_approval,
         })
     }
 
@@ -1399,4 +1420,21 @@ impl ProcExitWatcher {
             Ok(Vec::new())
         }
     }
+}
+
+/// Resolves an advertised [`owo_ctl::CommandSpec`] matching a `service.call` `action`.
+///
+/// Matches bare `<action>`, service-scoped `<service_id>.<action>`, or standard cross-product
+/// `lifecycle.<action>` (e.g., `lifecycle.quit`, `lifecycle.close_windows`).
+#[must_use]
+pub(crate) fn find_advertised_command<'a>(
+    commands: &'a [owo_ctl::CommandSpec],
+    service_id: &str,
+    action: &str,
+) -> Option<&'a owo_ctl::CommandSpec> {
+    let dotted = format!("{service_id}.{action}");
+    let lifecycle = format!("lifecycle.{action}");
+    commands
+        .iter()
+        .find(|cmd| cmd.name == action || cmd.name == dotted || cmd.name == lifecycle)
 }

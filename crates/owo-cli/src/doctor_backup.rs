@@ -1903,7 +1903,7 @@ fn check_or_fix_live_owod(
             checks.push(DoctorCheckResult {
                 id: "rpc.owod.health".to_owned(),
                 status: "ok".to_owned(),
-                target: target_str,
+                target: target_str.clone(),
                 message: format!(
                     "owod healthy (v{ver}{commit_suffix}, {svc_count} registered service(s))"
                 ),
@@ -1925,13 +1925,15 @@ fn check_or_fix_live_owod(
         }
     };
 
-    // Query TCC permission projections on the health connection, then close `rpc` before opening
-    // dedicated sequential remediation connections (`tcc_rpc` / `start_rpc`).
+    // Query TCC permission projections AND applied_config_rev projections on the health connection,
+    // then close `rpc` before opening dedicated sequential remediation connections.
     let mut perm_query = Map::new();
     perm_query.insert("key".to_owned(), Value::String("permissions".to_owned()));
     let perm_state_res = rpc.call_raw("state.get", perm_query);
+    let all_state_res = rpc.call_raw("state.get", Map::new());
     drop(rpc);
 
+    check_applied_config_drift(&health, all_state_res, &target_str, checks);
     check_or_fix_tcc_permissions(perm_state_res, socket_path, fix, inspector, checks);
 
     let mut start_rpc: Option<RpcClient<UnixStream>> = None;
@@ -1965,6 +1967,81 @@ struct ParsedPermissionItem {
     status: String,
     settings_url: String,
     requires_restart: bool,
+}
+
+fn check_applied_config_drift(
+    health: &Map<String, Value>,
+    state_res: Result<Map<String, Value>, RpcError>,
+    target_str: &Option<String>,
+    checks: &mut Vec<DoctorCheckResult>,
+) {
+    let Some(saved_rev) = health.get("config_rev").and_then(Value::as_u64) else {
+        return;
+    };
+    let Ok(state_map) = state_res else {
+        return;
+    };
+    let Some(entries) = state_map.get("entries").and_then(Value::as_array) else {
+        return;
+    };
+    let mut reporting = Vec::new();
+    let mut drifted = Vec::new();
+    for entry in entries {
+        let Some(svc) = entry.get("service_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(key) = entry.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        if key != owo_ctl::applied_config_state_key(svc) {
+            continue;
+        }
+        let payload = entry.get("payload").and_then(Value::as_object);
+        let applied_rev = payload
+            .and_then(|p| p.get("applied_config_rev"))
+            .and_then(Value::as_u64);
+        let apply_err = payload
+            .and_then(|p| p.get("config_apply_error"))
+            .and_then(Value::as_str);
+        reporting.push(format!(
+            "{svc}={}",
+            applied_rev.map_or_else(|| "none".to_owned(), |r| r.to_string())
+        ));
+        if let Some(err) = apply_err {
+            drifted.push(format!("{svc} apply_error='{err}' (applied={applied_rev:?}, saved={saved_rev})"));
+        } else if applied_rev.is_some_and(|r| r < saved_rev) {
+            drifted.push(format!("{svc} applied={applied_rev:?} < saved={saved_rev}"));
+        }
+    }
+    if reporting.is_empty() {
+        return;
+    }
+    if drifted.is_empty() {
+        checks.push(DoctorCheckResult {
+            id: "rpc.owod.config_sync".to_owned(),
+            status: "ok".to_owned(),
+            target: target_str.clone(),
+            message: format!(
+                "saved config_rev={saved_rev}; all reporting services converged ({})",
+                reporting.join(", ")
+            ),
+            fix_hint: None,
+        });
+    } else {
+        checks.push(DoctorCheckResult {
+            id: "rpc.owod.config_sync".to_owned(),
+            status: "warn".to_owned(),
+            target: target_str.clone(),
+            message: format!(
+                "config_rev drift detected (saved={saved_rev}): {}",
+                drifted.join("; ")
+            ),
+            fix_hint: Some(
+                "Inspect `owo --state <service> <service>.applied_config` or reload the drifted daemon."
+                    .to_owned(),
+            ),
+        });
+    }
 }
 
 fn check_or_fix_tcc_permissions(
@@ -2133,7 +2210,8 @@ fn check_or_fix_tcc_permissions(
             idempotency_key: None,
             target_host: None,
             approval_token: None,
-        };
+        }
+        .with_auto_idempotency_key("cli-doctor-perm");
 
         if tcc_rpc.as_ref().is_some_and(RpcClient::is_poisoned) {
             tcc_rpc = None;

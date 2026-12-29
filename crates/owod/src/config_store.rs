@@ -181,6 +181,9 @@ pub struct ConfigSchemaField {
     pub value_type: ConfigValueType,
     pub default_value: Option<Value>,
     pub description: String,
+    /// When `true`, mutating this key via `config.set` requires a single-use Pillar 5 approval token.
+    #[serde(default)]
+    pub requires_approval: bool,
 }
 
 /// Extensible schema registry for `config_kv` keys (supports core + zero-core-edit plugins).
@@ -209,18 +212,21 @@ impl ConfigSchemaRegistry {
                 default_value: Some(Value::String(DEFAULT_BIOME_ID.to_owned())),
                 description: "Active unified biome slug (minimal clean theme or pixel biome)"
                     .to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "display.audio".to_owned(),
                 value_type: ConfigValueType::Bool,
                 default_value: Some(Value::Bool(false)),
                 description: "Opt-in cross-surface audio cues".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "buddy.enabled".to_owned(),
                 value_type: ConfigValueType::Bool,
                 default_value: Some(Value::Bool(false)),
                 description: "Enable optional owo-buddy actor independently of biome".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "buddy.brain".to_owned(),
@@ -231,6 +237,7 @@ impl ConfigSchemaRegistry {
                 ]),
                 default_value: Some(Value::String("code".to_owned())),
                 description: "BuddyBrain implementation selector".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "logging.level".to_owned(),
@@ -244,36 +251,42 @@ impl ConfigSchemaRegistry {
                 ]),
                 default_value: Some(Value::String("info".to_owned())),
                 description: "Default fleet structured log level".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "auth.enabled_providers".to_owned(),
                 value_type: ConfigValueType::StringArray,
                 default_value: Some(Value::Array(Vec::new())),
                 description: "Active fleet auth providers shown in Top-Bar status pills".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "auth.switch_confirm".to_owned(),
                 value_type: ConfigValueType::Bool,
                 default_value: Some(Value::Bool(true)),
                 description: "Require confirmation before Tier 2/3 fleet auth switches".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "mux.skin".to_owned(),
                 value_type: ConfigValueType::String,
                 default_value: None,
                 description: "Optional per-surface skin override for OwO Mux".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "speak.skin".to_owned(),
                 value_type: ConfigValueType::String,
                 default_value: None,
                 description: "Optional per-surface skin override for OwO Speak".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "speak.encrypt".to_owned(),
                 value_type: ConfigValueType::Bool,
                 default_value: Some(Value::Bool(false)),
                 description: "Opt-in at-rest dictation vault encryption".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "helper.agent".to_owned(),
@@ -281,12 +294,14 @@ impl ConfigSchemaRegistry {
                 default_value: Some(Value::String("auto".to_owned())),
                 description: "Legacy helper backend; read fallback for context_agent.agent"
                     .to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "context_agent.agent".to_owned(),
                 value_type: ConfigValueType::String,
                 default_value: Some(Value::String("auto".to_owned())),
                 description: "Contextual coding-agent slug, auto, buddy, or off".to_owned(),
+                requires_approval: false,
             },
             ConfigSchemaField {
                 key: "context_agent.effort".to_owned(),
@@ -298,6 +313,7 @@ impl ConfigSchemaRegistry {
                 ]),
                 default_value: Some(Value::String("low".to_owned())),
                 description: "Contextual coding-agent effort tier".to_owned(),
+                requires_approval: false,
             },
         ];
         for field in defaults {
@@ -335,6 +351,17 @@ impl ConfigSchemaRegistry {
             return matches!(field.value_type, ConfigValueType::Secret);
         }
         is_secret_key_name(key)
+    }
+
+    /// Returns `true` when mutating `key` requires a single-use Pillar 5 `approval_token`
+    /// (declared via schema `requires_approval: true` or under the `security.*` / `policy.*`
+    /// privileged config namespaces).
+    #[must_use]
+    pub fn key_requires_approval(&self, key: &str) -> bool {
+        if self.fields.get(key).is_some_and(|field| field.requires_approval) {
+            return true;
+        }
+        key.starts_with("security.") || key.starts_with("policy.")
     }
 
     /// Validates a single `(key, value)` pair against syntax, secret-key rules, and schema types.

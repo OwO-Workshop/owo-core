@@ -18,6 +18,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -148,20 +149,58 @@ public final class OwoCtlFrameCodec {
         return buildRequest(id, "hello", params);
     }
 
+    /** Generates a unique caller {@code idempotency_key} compatible with {@code owo-ctl}. */
+    public static String generateIdempotencyKey(String prefix) {
+        String cleanPrefix = (prefix == null || prefix.isEmpty()) ? "osrs" : prefix;
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        return cleanPrefix + "-" + suffix;
+    }
+
     public static JsonObject buildStateWatchRequest(long id, String serviceId, String key) {
+        return buildStateWatchRequest(id, serviceId, key, null, null);
+    }
+
+    public static JsonObject buildStateWatchRequest(
+        long id,
+        String serviceId,
+        String key,
+        Long hubEpoch,
+        Long sinceSeq
+    ) {
         JsonObject params = new JsonObject();
         params.addProperty("service_id", serviceId);
         params.addProperty("key", key);
+        if (sinceSeq != null) {
+            params.addProperty("since_seq", sinceSeq.longValue());
+            if (hubEpoch != null) {
+                params.addProperty("hub_epoch", hubEpoch.longValue());
+            }
+        }
         return buildRequest(id, "state.watch", params);
     }
 
     public static JsonObject buildEventsSubscribeRequest(long id, String... topics) {
+        return buildEventsSubscribeRequest(id, null, null, topics);
+    }
+
+    public static JsonObject buildEventsSubscribeRequest(
+        long id,
+        Long hubEpoch,
+        Long sinceSeq,
+        String... topics
+    ) {
         JsonArray arr = new JsonArray();
         for (String topic : topics) {
             arr.add(topic);
         }
         JsonObject params = new JsonObject();
         params.add("topics", arr);
+        if (sinceSeq != null) {
+            params.addProperty("since_seq", sinceSeq.longValue());
+            if (hubEpoch != null) {
+                params.addProperty("hub_epoch", hubEpoch.longValue());
+            }
+        }
         return buildRequest(id, "events.subscribe", params);
     }
 
@@ -171,10 +210,23 @@ public final class OwoCtlFrameCodec {
         String action,
         JsonObject arguments
     ) {
+        return buildServiceCallRequest(id, serviceId, action, arguments, null);
+    }
+
+    public static JsonObject buildServiceCallRequest(
+        long id,
+        String serviceId,
+        String action,
+        JsonObject arguments,
+        String idempotencyKey
+    ) {
         JsonObject params = new JsonObject();
         params.addProperty("service_id", serviceId);
         params.addProperty("action", action);
         params.add("arguments", arguments != null ? arguments : new JsonObject());
+        if (idempotencyKey != null && !idempotencyKey.isEmpty()) {
+            params.addProperty("idempotency_key", idempotencyKey);
+        }
         return buildRequest(id, "service.call", params);
     }
 

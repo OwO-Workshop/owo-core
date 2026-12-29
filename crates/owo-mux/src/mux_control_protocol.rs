@@ -485,13 +485,19 @@ pub(crate) fn send_req<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     method: &str,
-    params: Map<String, Value>,
+    mut params: Map<String, Value>,
     kind: PendingMuxReq,
     now_ms: u64,
 ) -> Result<(), CtlError> {
     let id = *next_req_id;
     *next_req_id = next_req_id.saturating_add(2);
     let dst = if method == "service.call" {
+        if !params.contains_key("idempotency_key") {
+            params.insert(
+                "idempotency_key".to_owned(),
+                Value::String(owo_ctl::generate_idempotency_key("mux")),
+            );
+        }
         params
             .get("service_id")
             .and_then(Value::as_str)

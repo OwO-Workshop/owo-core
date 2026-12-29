@@ -431,7 +431,10 @@ final class ControlParityTests: XCTestCase {
         )
 
         let (sentCall, sentConfig) = try await server.value
-        XCTAssertEqual(sentCall, command)
+        XCTAssertEqual(sentCall.serviceId, command.serviceId)
+        XCTAssertEqual(sentCall.action, command.action)
+        XCTAssertEqual(sentCall.arguments, command.arguments)
+        XCTAssertTrue(sentCall.idempotencyKey?.hasPrefix("ik_macros-ui_") == true)
         XCTAssertEqual(result["paused"], .bool(true))
         XCTAssertEqual(sentConfig.expectedRev, 4)
         XCTAssertEqual(sentConfig.entries, [ConfigSetEntry(key: MacroLKGConfig.chordWindowKey, value: .int(120))])

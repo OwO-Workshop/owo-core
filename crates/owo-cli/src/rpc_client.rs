@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use owo_ctl::{
     connect_verified_with_policy, is_security_error, is_valid_approval_id, is_valid_config_key,
-    is_valid_service_id, parse_hub_draining_reconnect_ms, resolve_socket_path, validate_host_id,
-    validate_third_party_service_id, verify_client_peer_with_policy, AbilitiesGetParams,
-    AbilitiesGetResult, ClientIdentity, ComponentListParams, ComponentListResult, ConfigGetParams,
-    ConfigSetEntry, ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode,
-    EventSubscribeParams, HelloParams, PeerAuthPolicy, PeerRole, ServiceCallParams,
-    VerifiedPeer, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, RESERVED_HOST_ALL,
+    is_valid_service_id, parse_hub_draining_reconnect_ms, resolve_socket_path,
+    validate_host_id, validate_idempotency_key, validate_third_party_service_id,
+    verify_client_peer_with_policy, AbilitiesGetParams, AbilitiesGetResult, ClientIdentity,
+    ComponentListParams, ComponentListResult, ConfigGetParams, ConfigSetEntry, ConfigSetParams,
+    CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams, HelloParams, PeerAuthPolicy,
+    PeerRole, ServiceCallParams, VerifiedPeer, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    RESERVED_HOST_ALL,
 };
 use serde_json::{Map, Value};
 
@@ -531,7 +532,8 @@ impl<S: Read + Write> RpcClient<S> {
             idempotency_key: None,
             target_host: None,
             approval_token: None,
-        };
+        }
+        .with_auto_idempotency_key("cli-auth-ref");
         let raw = self.service_call(&call)?;
         parse_resolved_auth_ref(&raw, host_id, provider, profile)
     }
@@ -609,7 +611,28 @@ impl<S: Read + Write> RpcClient<S> {
         timeout_ms: Option<u64>,
         approval_token: Option<String>,
     ) -> Result<Map<String, Value>, RpcError> {
-        crate::control::dispatch_dynamic_rpc(
+        self.dispatch_dynamic_with_options(
+            service_id,
+            raw_action,
+            arguments,
+            timeout_ms,
+            approval_token,
+            None,
+        )
+    }
+
+    /// Dynamically discovers `<service_id>` and dispatches `service.call` with optional
+    /// `approval_token` and `idempotency_key` (auto-generating a unique key when omitted).
+    pub fn dispatch_dynamic_with_options(
+        &mut self,
+        service_id: &str,
+        raw_action: &str,
+        arguments: Map<String, Value>,
+        timeout_ms: Option<u64>,
+        approval_token: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<Map<String, Value>, RpcError> {
+        crate::control::dispatch_dynamic_rpc_with_idempotency(
             self,
             crate::control::CallerSurface::Cli,
             service_id,
@@ -617,6 +640,7 @@ impl<S: Read + Write> RpcClient<S> {
             arguments,
             timeout_ms,
             approval_token,
+            idempotency_key,
         )
     }
 
@@ -665,6 +689,14 @@ impl<S: Read + Write> RpcClient<S> {
     /// without fetching all of `config_kv`), falling back once to legacy
     /// `ConfigGetParams { file: "owo.toml" }` if the peer rejects KV params with `INVALID_PARAMS`.
     pub fn get_enabled_plugins(&mut self) -> Result<BTreeSet<String>, RpcError> {
+        Ok(self.get_enabled_plugins_with_rev()?.0)
+    }
+
+    /// Queries enabled third-party plugins together with the hub's current `config_rev` (when
+    /// reported) so read-modify-write updates can supply optimistic `expected_rev`.
+    pub fn get_enabled_plugins_with_rev(
+        &mut self,
+    ) -> Result<(BTreeSet<String>, Option<u64>), RpcError> {
         let mut kv_params = Map::new();
         kv_params.insert(
             "key".to_owned(),
@@ -684,34 +716,55 @@ impl<S: Read + Write> RpcClient<S> {
             }
             Err(err) => return Err(err),
         };
-        Ok(extract_enabled_plugins(&raw))
+        let rev = raw
+            .get("config_rev")
+            .and_then(Value::as_u64)
+            .or_else(|| raw.get("generation").and_then(Value::as_u64));
+        Ok((extract_enabled_plugins(&raw), rev))
     }
 
     /// Persists explicit opt-in (`true`) or opt-out (`false`) for a third-party plugin via
-    /// `config.set` over `owod.sock` (`plugins.enabled` sorted `StringArray`, zero `rusqlite`).
+    /// optimistic `expected_rev` `config.set` over `owod.sock` (`plugins.enabled` sorted
+    /// `StringArray`, zero `rusqlite`), retrying cleanly on concurrent `CONFLICT`.
     pub fn set_plugin_enabled(
         &mut self,
         plugin_id: &str,
         enabled: bool,
     ) -> Result<Map<String, Value>, RpcError> {
+        const MAX_CAS_ATTEMPTS: usize = 3;
         validate_plugin_id(plugin_id)?;
-        let mut current = self.get_enabled_plugins()?;
-        if enabled {
-            current.insert(plugin_id.to_owned());
-        } else {
-            current.remove(plugin_id);
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let (mut current, observed_rev) = self.get_enabled_plugins_with_rev()?;
+            if enabled {
+                current.insert(plugin_id.to_owned());
+            } else {
+                current.remove(plugin_id);
+            }
+            let values: Vec<Value> = current.into_iter().map(Value::String).collect();
+            match self.config_set(
+                vec![ConfigSetEntry {
+                    key: PLUGINS_ENABLED_CONFIG_KEY.to_owned(),
+                    value: Value::Array(values),
+                    extra: Map::new(),
+                }],
+                observed_rev,
+                false,
+                None,
+            ) {
+                Ok(res) => return Ok(res),
+                Err(RpcError::Ctl(CtlError::Remote(ref err)))
+                    if err.code == ErrorCode::Conflict
+                        && observed_rev.is_some()
+                        && attempt + 1 < MAX_CAS_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let values: Vec<Value> = current.into_iter().map(Value::String).collect();
-        self.config_set(
-            vec![ConfigSetEntry {
-                key: PLUGINS_ENABLED_CONFIG_KEY.to_owned(),
-                value: Value::Array(values),
-                extra: Map::new(),
-            }],
-            None,
-            false,
-            None,
-        )
+        Err(RpcError::Protocol(
+            "exhausted optimistic expected_rev retries updating plugins.enabled".to_owned(),
+        ))
     }
 }
 
@@ -749,11 +802,51 @@ pub(crate) fn into_json_object(
     }
 }
 
-/// Parsed arguments and optional validated Pillar 5 `--approval-token` for `owo <service> <action>`.
+/// Parsed arguments and optional validated `--approval-token` / `--idempotency-key` for
+/// `owo <service> <action>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedServiceCall {
     pub arguments: Map<String, Value>,
     pub approval_token: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+/// Validates a CLI `--idempotency-key` fail-closed.
+pub(crate) fn validate_cli_idempotency_key(raw: &str) -> Result<String, RpcError> {
+    validate_idempotency_key(raw).map_err(|err| RpcError::InvalidArgument(err.to_string()))?;
+    Ok(raw.to_owned())
+}
+
+pub(crate) fn try_consume_idempotency_key(
+    args: &[String],
+    idx: &mut usize,
+    slot: &mut Option<String>,
+) -> Result<bool, RpcError> {
+    let Some(arg) = args.get(*idx) else {
+        return Ok(false);
+    };
+    let raw_key = if arg == "--idempotency-key" {
+        let Some(val) = args.get(*idx + 1) else {
+            return Err(RpcError::InvalidArgument(
+                "--idempotency-key requires a non-empty printable ASCII key (1..=128 bytes)"
+                    .to_owned(),
+            ));
+        };
+        *idx += 2;
+        val.as_str()
+    } else if let Some(val) = arg.strip_prefix("--idempotency-key=") {
+        *idx += 1;
+        val
+    } else {
+        return Ok(false);
+    };
+    if slot.is_some() {
+        return Err(RpcError::InvalidArgument(
+            "--idempotency-key may only be specified once".to_owned(),
+        ));
+    }
+    *slot = Some(validate_cli_idempotency_key(raw_key)?);
+    Ok(true)
 }
 
 /// Validates a Pillar 5 approval token fail-closed without echoing untrusted input bytes.
@@ -822,15 +915,17 @@ fn parse_service_call_inner(
     service: &str,
     action: &str,
     args: &[String],
-    extract_approval_token: bool,
+    extract_control_flags: bool,
 ) -> Result<ParsedServiceCall, RpcError> {
     let mut approval_token: Option<String> = None;
+    let mut idempotency_key: Option<String> = None;
     if service == "auth" && action == "switch" {
         let mut positional = Vec::new();
         let mut idx = 0usize;
         while idx < args.len() {
-            if extract_approval_token
-                && try_consume_approval_token(args, &mut idx, &mut approval_token)?
+            if extract_control_flags
+                && (try_consume_approval_token(args, &mut idx, &mut approval_token)?
+                    || try_consume_idempotency_key(args, &mut idx, &mut idempotency_key)?)
             {
                 continue;
             }
@@ -841,8 +936,12 @@ fn parse_service_call_inner(
             positional.push(arg.as_str());
             idx += 1;
         }
-        let mut out =
-            parse_cli_arguments_inner(&args[idx..], extract_approval_token, &mut approval_token)?;
+        let mut out = parse_cli_arguments_inner(
+            &args[idx..],
+            extract_control_flags,
+            &mut approval_token,
+            &mut idempotency_key,
+        )?;
         if let Some(&provider) = positional.first() {
             if out.contains_key("provider") {
                 return Err(RpcError::InvalidArgument(
@@ -862,12 +961,19 @@ fn parse_service_call_inner(
         return Ok(ParsedServiceCall {
             arguments: out,
             approval_token,
+            idempotency_key,
         });
     }
-    let arguments = parse_cli_arguments_inner(args, extract_approval_token, &mut approval_token)?;
+    let arguments = parse_cli_arguments_inner(
+        args,
+        extract_control_flags,
+        &mut approval_token,
+        &mut idempotency_key,
+    )?;
     Ok(ParsedServiceCall {
         arguments,
         approval_token,
+        idempotency_key,
     })
 }
 
@@ -876,19 +982,24 @@ fn parse_service_call_inner(
 /// Supports `--json '{"k":"v"}'`, `--key value`, `--key=value`, `key=value`, and boolean `--flag`.
 pub fn parse_cli_arguments(args: &[String]) -> Result<Map<String, Value>, RpcError> {
     let mut unused_token = None;
-    parse_cli_arguments_inner(args, false, &mut unused_token)
+    let mut unused_idem = None;
+    parse_cli_arguments_inner(args, false, &mut unused_token, &mut unused_idem)
 }
 
 fn parse_cli_arguments_inner(
     args: &[String],
-    extract_approval_token: bool,
+    extract_control_flags: bool,
     approval_token: &mut Option<String>,
+    idempotency_key: &mut Option<String>,
 ) -> Result<Map<String, Value>, RpcError> {
     let mut out = Map::new();
     let mut idx = 0usize;
 
     while let Some(arg) = args.get(idx) {
-        if extract_approval_token && try_consume_approval_token(args, &mut idx, approval_token)? {
+        if extract_control_flags
+            && (try_consume_approval_token(args, &mut idx, approval_token)?
+                || try_consume_idempotency_key(args, &mut idx, idempotency_key)?)
+        {
             continue;
         }
         if arg == "--json" {
@@ -1726,6 +1837,113 @@ impl<S: Read + Write> ControlSession<S> {
         }
         Err(RpcError::Protocol(
             "exhausted control session reconnect retry budget".to_owned(),
+        ))
+    }
+
+    /// Executes a mutating `service.call` with caller-generated (or preserved) `idempotency_key`
+    /// and lost-reply reconciliation: on `EOF`, `hub.draining`, or timeout, reconnects and replays
+    /// the EXACT SAME `idempotency_key` so the owner's `IdempotencyTable` returns the committed
+    /// result with zero duplicate side effects (`Almanac` Ch 3 Operate).
+    pub fn service_call_reconciled(
+        &mut self,
+        call: ServiceCallParams,
+        key_prefix: &str,
+    ) -> Result<Map<String, Value>, RpcError> {
+        let keyed = call.with_auto_idempotency_key(key_prefix);
+        keyed.validate()?;
+        if self.security_halted {
+            return Err(RpcError::SecurityHalted);
+        }
+        let max_attempts = 1usize.saturating_add(self.retry_delays.len());
+        for attempt in 0..max_attempts {
+            if self.connector.is_some()
+                && (self.pending_hub_draining_ms.is_some()
+                    || self.rpc.as_ref().is_some_and(RpcClient::is_poisoned))
+            {
+                if let Some(wait_ms) = self.pending_hub_draining_ms.take() {
+                    (self.sleep_fn)(Duration::from_millis(wait_ms));
+                }
+                self.rpc = None;
+            }
+
+            if self.rpc.is_none() {
+                if self.connector.is_none() {
+                    return Err(RpcError::Protocol(
+                        "control session has no active owod connection or reconnect connector"
+                            .to_owned(),
+                    ));
+                }
+                if let Err(err) = self.connect_once() {
+                    if is_security_rpc_error(&err) || attempt + 1 >= max_attempts {
+                        return Err(err);
+                    }
+                    let wait = self
+                        .retry_delays
+                        .get(attempt)
+                        .copied()
+                        .unwrap_or(Duration::from_millis(IDLE_RECONNECT_INITIAL_MS));
+                    (self.sleep_fn)(wait);
+                    continue;
+                }
+            }
+
+            let Some(rpc) = self.rpc.as_mut() else {
+                return Err(RpcError::Protocol(
+                    "control session has no active owod connection".to_owned(),
+                ));
+            };
+            let outcome = rpc.service_call(&keyed);
+            let poisoned = rpc.is_poisoned();
+            self.sync_client_flags();
+            let draining = self.pending_hub_draining_ms.is_some();
+
+            match outcome {
+                Ok(val) => {
+                    if self.connector.is_some() && (draining || poisoned) {
+                        self.rpc = None;
+                    }
+                    return Ok(val);
+                }
+                Err(err) => {
+                    if is_security_rpc_error(&err) {
+                        self.security_halted = true;
+                        if self.connector.is_some() {
+                            self.rpc = None;
+                        }
+                        return Err(err);
+                    }
+                    let lost_reply = is_timeout_rpc_error(&err)
+                        || is_retryable_call_error(&err)
+                        || draining
+                        || poisoned;
+                    let can_reconcile =
+                        self.connector.is_some() && lost_reply && attempt + 1 < max_attempts;
+                    if !can_reconcile {
+                        if self.connector.is_some() && (poisoned || draining) {
+                            self.rpc = None;
+                        }
+                        return Err(err);
+                    }
+                    let draining_delay = self
+                        .pending_hub_draining_ms
+                        .take()
+                        .map(Duration::from_millis)
+                        .or_else(|| hub_draining_rpc_delay(&err));
+                    self.rpc = None;
+                    let wait = draining_delay
+                        .or_else(|| boot_reconciling_rpc_delay(&err))
+                        .unwrap_or_else(|| {
+                            self.retry_delays
+                                .get(attempt)
+                                .copied()
+                                .unwrap_or(Duration::from_millis(IDLE_RECONNECT_INITIAL_MS))
+                        });
+                    (self.sleep_fn)(wait);
+                }
+            }
+        }
+        Err(RpcError::Protocol(
+            "exhausted reconciled service.call retry budget".to_owned(),
         ))
     }
 }

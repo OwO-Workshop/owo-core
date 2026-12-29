@@ -23,6 +23,7 @@ pub mod logging;
 pub mod manifest;
 pub mod metrics;
 pub mod model;
+pub mod operate;
 pub mod owor;
 pub mod peer;
 pub mod qos;
@@ -129,7 +130,8 @@ pub use hash::{
     sha256_hex,
 };
 pub use host::{
-    DaemonHost, HostEvent, HostRpcSlot, HostStep, PendingStreamOpen, ReactorOutcome, StepAction,
+    DaemonHost, EventSubscribeSyncOutcome, HostEvent, HostRpcSlot, HostStep, PendingStreamOpen,
+    ReactorOutcome, ResyncSnapshot, StateWatchSyncOutcome, StepAction,
 };
 pub use hw_display::{
     AssetUploadParams, AudioPolicy, DEFAULT_HW_LEASE_TTL_MS, DisplayClientGate, DisplayGateState,
@@ -189,6 +191,16 @@ pub use model::{
     validate_product_write_scope, validate_secret_config_write,
     validate_service_namespace_registration, validate_service_quotas,
     validate_third_party_service_id,
+};
+pub use operate::{
+    APPLIED_CONFIG_STATE_SUFFIX, APPROVALS_DIR_NAME, ApprovalRecord, ApprovalStatus,
+    CallerIdentity, ConfigApplyTracker, DEFAULT_APPROVAL_TTL_MS, DEFAULT_IDEMPOTENCY_CAPACITY,
+    DEFAULT_IDEMPOTENCY_TTL_MS, ForwardedServiceCall, IdempotencyDecision, IdempotencyReservation,
+    IdempotencyTable, MAX_CONFIG_APPLY_ERROR_BYTES, applied_config_state_key,
+    approvals_dir_for_owo_home, approve_pending_record, canonical_args_digest,
+    canonical_config_entries_binding, canonical_json_bytes, canonical_raw_args_digest,
+    deny_pending_record, generate_idempotency_key, mint_approval_id, read_approval_record,
+    resolve_default_approvals_dir, validate_idempotency_key, write_approval_record,
 };
 pub use owor::{
     MAX_OWOR_DIM, MAX_OWOR_FRAMEBUFFER_BYTES, OWOR_FORMAT_RGBA8, OWOR_HEADER_BYTES, OWOR_MAGIC,

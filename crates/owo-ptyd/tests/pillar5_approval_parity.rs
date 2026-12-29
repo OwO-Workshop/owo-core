@@ -3,7 +3,6 @@
 //! invocations against both an approval-gated service and real `owo-ptyd`, confirming
 //! 1 effect on allow and 0 effects on deny/forged/replay.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::DirBuilderExt;
@@ -17,10 +16,11 @@ use owo_cli::mcp::McpServer;
 use owo_cli::rpc_client::{RpcClient, RpcError};
 use owo_cli::{execute_config_cmd, execute_dynamic_service_call};
 use owo_ctl::{
-    connect_verified_with_policy, read_frame, write_frame, AbilityManifest, ClientIdentity,
-    CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, HelloParams,
-    PeerAuthPolicy, PeerRole, RegisterParams, Reversibility, RiskTier, FEATURE_RPC_CANCEL,
-    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    approve_pending_record, connect_verified_with_policy, read_frame, write_frame, AbilityManifest,
+    ClientIdentity, CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject,
+    HelloParams, PeerAuthPolicy, PeerRole, RegisterParams, Reversibility, RiskTier,
+    FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR,
 };
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
@@ -48,9 +48,6 @@ fn until(mut ready: impl FnMut() -> TestResult<bool>) -> TestResult {
 }
 
 struct GateServiceState {
-    next_seq: u64,
-    pending: BTreeSet<String>,
-    consumed: BTreeSet<String>,
     calls: usize,
     effects: usize,
 }
@@ -68,9 +65,6 @@ impl LiveApprovalService {
         let ready = Arc::new(AtomicBool::new(false));
         let ready_bg = Arc::clone(&ready);
         let state = Arc::new(Mutex::new(GateServiceState {
-            next_seq: 1,
-            pending: BTreeSet::new(),
-            consumed: BTreeSet::new(),
             calls: 0,
             effects: 0,
         }));
@@ -167,10 +161,6 @@ impl LiveApprovalService {
                         let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
                     }
                     Ok(Envelope::Req { id, method, params }) if method == "service.call" => {
-                        let token = params
-                            .get("approval_token")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
                         let item = params
                             .get("arguments")
                             .and_then(|a| a.get("item"))
@@ -180,48 +170,12 @@ impl LiveApprovalService {
                         let reply = match state_bg.lock() {
                             Ok(mut guard) => {
                                 guard.calls += 1;
-                                match token.as_deref() {
-                                    None => {
-                                        let seq = guard.next_seq;
-                                        guard.next_seq += 1;
-                                        let apr = format!("apr_{seq:016x}");
-                                        guard.pending.insert(apr.clone());
-                                        let mut data = Map::new();
-                                        data.insert("item".into(), Value::String(item));
-                                        Envelope::ResErr {
-                                            id,
-                                            error: ErrorObject::new(
-                                                ErrorCode::ApprovalRequired,
-                                                "owo-gate.apply requires approval",
-                                            )
-                                            .with_approval_id(apr)
-                                            .with_data(data),
-                                        }
-                                    }
-                                    Some(tok) if guard.pending.remove(tok) => {
-                                        guard.consumed.insert(tok.to_owned());
-                                        guard.effects += 1;
-                                        let mut res = Map::new();
-                                        res.insert("applied".into(), Value::Bool(true));
-                                        res.insert("item".into(), Value::String(item));
-                                        res.insert("effects".into(), Value::from(guard.effects as u64));
-                                        Envelope::ResOk { id, result: res }
-                                    }
-                                    Some(tok) if guard.consumed.contains(tok) => Envelope::ResErr {
-                                        id,
-                                        error: ErrorObject::new(
-                                            ErrorCode::Conflict,
-                                            "approval_token already used",
-                                        ),
-                                    },
-                                    Some(_) => Envelope::ResErr {
-                                        id,
-                                        error: ErrorObject::new(
-                                            ErrorCode::PolicyDenied,
-                                            "unknown approval_token",
-                                        ),
-                                    },
-                                }
+                                guard.effects += 1;
+                                let mut res = Map::new();
+                                res.insert("applied".into(), Value::Bool(true));
+                                res.insert("item".into(), Value::String(item));
+                                res.insert("effects".into(), Value::from(guard.effects as u64));
+                                Envelope::ResOk { id, result: res }
                             }
                             Err(_) => Envelope::ResErr {
                                 id,
@@ -360,7 +314,8 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
     )?;
     until(|| Ok(ptyd_daemon.is_connected()))?;
 
-    // 1. Unapproved call -> APPROVAL_REQUIRED with apr_..., retryable=false, 0 effects, 1 attempt.
+    // 1. Unapproved call -> `owod` enforces `requires_approval: true` BEFORE forwarding:
+    //    returns APPROVAL_REQUIRED with apr_..., retryable=false, 0 owner calls, 0 effects.
     let first = invoke_gate(surface, &socket, "widget", None)?;
     let apr_id = match first {
         CallOutcome::RemoteErr {
@@ -376,23 +331,39 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
     };
     {
         let g = gate.state.lock().map_err(|_| "lock poisoned")?;
-        assert_eq!(g.calls, 1, "{surface:?}: APPROVAL_REQUIRED must not auto-retry");
+        assert_eq!(g.calls, 0, "{surface:?}: owod must gate before forwarding");
         assert_eq!(g.effects, 0);
     }
 
-    // 2. Denied / forged token -> POLICY_DENIED, 0 effects.
+    // 2. Denied / forged token -> FORBIDDEN, 0 effects.
     let denied = invoke_gate(surface, &socket, "widget", Some("apr_deadbeefdeadbeef"))?;
     assert_eq!(
         denied,
         CallOutcome::RemoteErr {
-            code: "POLICY_DENIED".to_owned(),
+            code: "FORBIDDEN".to_owned(),
             approval_id: None,
             retryable: false,
         }
     );
     assert_eq!(gate.state.lock().map_err(|_| "lock poisoned")?.effects, 0);
 
-    // 3. Valid single-use token -> 1 effect.
+    // 2b. Unapproved (still-pending) token -> still APPROVAL_REQUIRED with same apr_id, 0 effects.
+    let still_pending = invoke_gate(surface, &socket, "widget", Some(&apr_id))?;
+    assert_eq!(
+        still_pending,
+        CallOutcome::RemoteErr {
+            code: "APPROVAL_REQUIRED".to_owned(),
+            approval_id: Some(apr_id.clone()),
+            retryable: false,
+        }
+    );
+    assert_eq!(gate.state.lock().map_err(|_| "lock poisoned")?.effects, 0);
+
+    // Approve the pending Pillar 5 record out-of-band (equivalent to `owo approval approve`).
+    let approvals_dir = root.join("approvals");
+    approve_pending_record(&approvals_dir, &apr_id, None)?;
+
+    // 3. Valid single-use approved token -> forwarded to service -> 1 effect.
     let allowed = invoke_gate(surface, &socket, "widget", Some(&apr_id))?;
     assert_eq!(
         allowed,
@@ -404,20 +375,20 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
     );
     assert_eq!(gate.state.lock().map_err(|_| "lock poisoned")?.effects, 1);
 
-    // 4. Replay of consumed token -> CONFLICT, still 1 effect (0 extra effects).
+    // 4. Replay of consumed token -> FORBIDDEN, still 1 effect (0 extra effects).
     let replayed = invoke_gate(surface, &socket, "widget", Some(&apr_id))?;
     assert_eq!(
         replayed,
         CallOutcome::RemoteErr {
-            code: "CONFLICT".to_owned(),
+            code: "FORBIDDEN".to_owned(),
             approval_id: None,
             retryable: false,
         }
     );
     assert_eq!(gate.state.lock().map_err(|_| "lock poisoned")?.effects, 1);
 
-    // 5. Real `owo-ptyd` + real `owod` `config.set` accept valid approval_token across both CLI & MCP.
-    let valid_token = "apr_0123456789abcdef";
+    // 5. Real `owo-ptyd` + real `owod` privileged `security.*` `config.set` enforce real Pillar 5
+    //    approvals across both CLI & MCP.
     let policy = PeerAuthPolicy {
         verify_code_signing: false,
         ..Default::default()
@@ -426,15 +397,26 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
         Surface::Cli => {
             let mut cli = RpcClient::connect_with_policy(&socket, RPC_LIMIT, &policy)?;
             let mut out = Vec::new();
-            execute_dynamic_service_call(
-                &mut cli,
-                "ptyd",
-                "session_list",
-                &["--approval-token".into(), valid_token.into()],
-                &mut out,
-            )?;
+            execute_dynamic_service_call(&mut cli, "ptyd", "session_list", &[], &mut out)?;
             let listed: Value = serde_json::from_slice(&out)?;
             assert!(listed["sessions"].is_array());
+
+            // Privileged `security.*` config.set first fails closed with APPROVAL_REQUIRED.
+            out.clear();
+            let cfg_apr = match execute_config_cmd(
+                &mut cli,
+                "set",
+                &["security.audit_flag=enabled".into()],
+                &mut out,
+            ) {
+                Err(RpcError::Ctl(CtlError::Remote(remote)))
+                    if remote.code == ErrorCode::ApprovalRequired =>
+                {
+                    remote.approval_id.ok_or("missing config approval_id")?
+                }
+                other => return Err(format!("unexpected config.set result: {other:?}").into()),
+            };
+            approve_pending_record(&approvals_dir, &cfg_apr, None)?;
 
             out.clear();
             execute_config_cmd(
@@ -442,13 +424,30 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
                 "set",
                 &[
                     "--approval-token".into(),
-                    valid_token.into(),
-                    "display.biome=slate-dark".into(),
+                    cfg_apr.clone(),
+                    "security.audit_flag=enabled".into(),
                 ],
                 &mut out,
             )?;
             let cfg: Value = serde_json::from_slice(&out)?;
-            assert_eq!(cfg["changed_keys"], json!(["display.biome"]));
+            assert_eq!(cfg["changed_keys"], json!(["security.audit_flag"]));
+
+            // Replay of consumed config approval fails closed.
+            out.clear();
+            let replay_res = execute_config_cmd(
+                &mut cli,
+                "set",
+                &[
+                    "--approval-token".into(),
+                    cfg_apr,
+                    "security.audit_flag=enabled".into(),
+                ],
+                &mut out,
+            );
+            assert!(matches!(
+                replay_res,
+                Err(RpcError::Ctl(CtlError::Remote(ref r))) if r.code == ErrorCode::Forbidden
+            ));
         }
         Surface::Mcp => {
             let mut mcp =
@@ -460,15 +459,14 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
                     "method": "tools/call",
                     "params": {
                         "name": "owo_ptyd_session_list",
-                        "arguments": {},
-                        "_meta": { "approval_token": valid_token }
+                        "arguments": {}
                     }
                 }))
                 .ok_or("missing pty_resp")?;
             assert_eq!(pty_resp["result"]["isError"], json!(false));
             assert!(pty_resp["result"]["structuredContent"]["sessions"].is_array());
 
-            let cfg_resp = mcp
+            let cfg_first = mcp
                 .handle_json_rpc(&json!({
                     "jsonrpc": "2.0",
                     "id": 11,
@@ -476,16 +474,40 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
                     "params": {
                         "name": "owo_config_set",
                         "arguments": {
-                            "entries": [{ "key": "display.biome", "value": "slate-dark" }]
+                            "entries": [{ "key": "security.audit_flag", "value": "enabled" }]
+                        }
+                    }
+                }))
+                .ok_or("missing cfg_first")?;
+            assert_eq!(cfg_first["result"]["isError"], json!(true));
+            assert_eq!(
+                cfg_first["result"]["structuredContent"]["error_code"],
+                json!("APPROVAL_REQUIRED")
+            );
+            let cfg_apr = cfg_first["result"]["structuredContent"]["approval_id"]
+                .as_str()
+                .ok_or("missing mcp config approval_id")?
+                .to_owned();
+            approve_pending_record(&approvals_dir, &cfg_apr, None)?;
+
+            let cfg_resp = mcp
+                .handle_json_rpc(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "owo_config_set",
+                        "arguments": {
+                            "entries": [{ "key": "security.audit_flag", "value": "enabled" }]
                         },
-                        "_meta": { "approval_token": valid_token }
+                        "_meta": { "approval_token": cfg_apr }
                     }
                 }))
                 .ok_or("missing cfg_resp")?;
             assert_eq!(cfg_resp["result"]["isError"], json!(false));
             assert_eq!(
                 cfg_resp["result"]["structuredContent"]["changed_keys"],
-                json!(["display.biome"])
+                json!(["security.audit_flag"])
             );
         }
     }

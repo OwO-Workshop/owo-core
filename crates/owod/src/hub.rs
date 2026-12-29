@@ -19,26 +19,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::manifest::{is_system_applications_bundle, is_trusted_bundle_owner_and_mode};
 use owo_ctl::{
-    accept_hello_frame, decode_borrowed_raw_payload, encode_borrowed_raw_frame, encode_frame,
-    encode_inband_frame, is_legacy_secret_key, is_valid_service_id, parse_wire_header,
-    recv_stream_fd, redact_fields, send_stream_fd, validate_peering_notification,
-    validate_product_write_scope, AbilitiesGetParams, BorrowedRawEnvelope, Clock,
-    ComponentListParams, ConfigSetEntry, ConfigSetParams, CtlError, CtlUnixListener, Envelope,
-    ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams, FrameDecoder, FrameHeaderKind,
-    HealthReportParams, HelloHandshakeOutcome, HelloSnapshot, HubDrainingParams, HubDrainingReason,
-    HubHandoffMode, InbandFrame, InflightTracker, LogLevel, PeerAuthPolicy,
-    PeerCodeSigningIdentity, PeerRole, ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams,
-    ResolvedPeerAuth, RpcCancelParams, RpcCancelResult, ServerConfig, ServiceCallParams,
-    ServiceHealthStatus, StateDeltaParams, StateGetParams, StatePublishParams, StateWatchParams,
-    StreamCloseParams, StreamCreditParams, StreamFdKind, StreamOpenNotify, StreamOpenParams,
-    StreamTransport, UptimeClock, VerifiedPeer, APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS,
-    FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
-    METHOD_STREAM_CREDIT, REDACTED,
+    accept_hello_frame, canonical_args_digest, canonical_config_entries_binding,
+    canonical_raw_args_digest, decode_borrowed_raw_payload, encode_borrowed_raw_frame,
+    encode_frame, encode_inband_frame, is_legacy_secret_key, is_valid_service_id,
+    parse_wire_header, recv_stream_fd, redact_fields, send_stream_fd,
+    validate_peering_notification, validate_product_write_scope, AbilitiesGetParams,
+    ApprovalRecord, BorrowedRawEnvelope, Clock, ComponentListParams, ConfigSetEntry,
+    ConfigSetParams, CtlError, CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams,
+    EventSubscribeParams, FrameDecoder, FrameHeaderKind, HealthReportParams,
+    HelloHandshakeOutcome, HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode,
+    InbandFrame, InflightTracker, LogLevel, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
+    ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams, ResolvedPeerAuth, RpcCancelParams,
+    RpcCancelResult, ServerConfig, ServiceCallParams, ServiceHealthStatus, StateDeltaParams,
+    StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams, StreamCreditParams,
+    StreamFdKind, StreamOpenNotify, StreamOpenParams, StreamTransport, UptimeClock, VerifiedPeer,
+    APPROVALS_DIR_NAME, APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS, FRAME_HEADER_LEN,
+    HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, REDACTED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
+use crate::approval::{ApprovalCheckRequest, ApprovalStore};
 use crate::config_store::{
     ConfigHistoryFilter, ConfigStore, ConfigStoreError, ConfigWriteOutcome, ConfigWriteRequest,
 };
@@ -731,6 +733,22 @@ impl HubConfig {
         self
     }
 
+    /// Returns the hardened `0700` Pillar 5 approvals directory for this hub configuration
+    /// (`~/.owo/global/approvals` under `in_global_root`, or `<root_dir>/approvals` under `in_dir`).
+    #[must_use]
+    pub fn approvals_dir(&self) -> PathBuf {
+        let parent = self
+            .owo_db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        if parent.file_name() == Some(OsStr::new("db")) {
+            if let Some(global_root) = parent.parent() {
+                return global_root.join(APPROVALS_DIR_NAME);
+            }
+        }
+        parent.join(APPROVALS_DIR_NAME)
+    }
+
     /// Builds the priority-ordered [`ComponentScanRoot`] list for this configuration.
     #[must_use]
     pub fn component_scan_roots(&self) -> Vec<ComponentScanRoot> {
@@ -837,7 +855,8 @@ struct BorrowedServiceCallWire<'a> {
     params: BorrowedServiceCallHeader<'a>,
 }
 
-/// Outbound forwarded `service.call` params embedding `arguments: &'a RawValue` with zero parsing.
+/// Outbound forwarded `service.call` params embedding `arguments: &'a RawValue` with zero parsing
+/// and uniform kernel-verified caller metadata (`caller_pid`, `caller_role`, `caller_service_id`).
 #[derive(Serialize)]
 struct ForwardedCallParams<'a> {
     service_id: &'a str,
@@ -852,8 +871,10 @@ struct ForwardedCallParams<'a> {
     target_host: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval_token: Option<&'a str>,
+    caller_pid: i32,
+    caller_role: PeerRole,
     #[serde(skip_serializing_if = "Option::is_none")]
-    caller_pid: Option<i32>,
+    caller_service_id: Option<&'a str>,
 }
 
 /// Outbound `req` envelope embedding pre-serialized `ForwardedCallParams` directly.
@@ -1183,6 +1204,7 @@ pub struct MicrokernelHub {
     registry: ServiceRegistry,
     config_store: Arc<Mutex<ConfigStore>>,
     config_rev: Arc<AtomicU64>,
+    approval_store: Arc<Mutex<ApprovalStore>>,
     state_table: StateTable,
     event_bus: EventBus,
     log_store: Arc<LogStore>,
@@ -1264,6 +1286,7 @@ impl MicrokernelHub {
                 }
             }
         }
+        let approvals_dir = config.approvals_dir();
         let stream_broker = StreamBroker::new();
         let proc_watcher = ProcExitWatcher::new()?;
         let supervisor = config.supervisor.map(Supervisor::new);
@@ -1275,6 +1298,7 @@ impl MicrokernelHub {
             registry,
             config_store: Arc::new(Mutex::new(config_store)),
             config_rev: Arc::new(AtomicU64::new(initial_config_rev)),
+            approval_store: Arc::new(Mutex::new(ApprovalStore::new(approvals_dir))),
             state_table,
             event_bus,
             log_store: Arc::new(log_store),
@@ -1531,8 +1555,46 @@ impl MicrokernelHub {
         });
     }
 
-    fn config_store_handles(&self) -> (Arc<Mutex<ConfigStore>>, Arc<AtomicU64>) {
-        (Arc::clone(&self.config_store), Arc::clone(&self.config_rev))
+    fn config_store_handles(
+        &self,
+    ) -> (
+        Arc<Mutex<ConfigStore>>,
+        Arc<AtomicU64>,
+        Arc<Mutex<ApprovalStore>>,
+    ) {
+        (
+            Arc::clone(&self.config_store),
+            Arc::clone(&self.config_rev),
+            Arc::clone(&self.approval_store),
+        )
+    }
+
+    /// Returns the hardened Pillar 5 approvals directory for this hub instance.
+    #[must_use]
+    pub fn approvals_dir(&self) -> PathBuf {
+        self.config.approvals_dir()
+    }
+
+    /// Inserts an explicit single-use Pillar 5 [`ApprovalRecord`] into the hub's approval store.
+    pub fn grant_approval(&self, record: ApprovalRecord) -> Result<(), CtlError> {
+        let mut store = self
+            .approval_store
+            .lock()
+            .map_err(|_| CtlError::LockPoisoned)?;
+        store.insert_record(record)
+    }
+
+    /// Approves a `Pending` Pillar 5 challenge in the hub's approval store.
+    pub fn approve_pending(
+        &self,
+        approval_id: &str,
+        bind_pid: Option<bool>,
+    ) -> Result<ApprovalRecord, CtlError> {
+        let mut store = self
+            .approval_store
+            .lock()
+            .map_err(|_| CtlError::LockPoisoned)?;
+        store.approve_pending(approval_id, bind_pid, now_unix_ms())
     }
 
     /// Shared [`LogStore`] handle for isolated health and writer-fault tests.
@@ -1910,6 +1972,7 @@ impl MicrokernelHub {
             .iter()
             .map(|s| s.as_ref().to_owned())
             .collect();
+        let now_unix = now_unix_ms();
         let routing = self.registry.validate_and_route_raw_call(
             ctx.service_id.as_deref(),
             header.service_id.as_ref(),
@@ -1920,9 +1983,45 @@ impl MicrokernelHub {
             header.idempotency_key.as_deref(),
             header.target_host.as_deref(),
             header.approval_token.as_deref(),
-            now_unix_ms(),
+            now_unix,
             self.clock.now_ms(),
         )?;
+
+        // Enforce single-use Pillar 5 approval binding ONLY on approval-gated actions or when an
+        // explicit `approval_token` is supplied, preserving zero-parse `&RawValue` on the hot path.
+        if routing.requires_approval || header.approval_token.is_some() {
+            let digest = match canonical_raw_args_digest(raw_args.get()) {
+                Ok(d) => d,
+                Err(err) => {
+                    self.registry.release_half_open_probe(&routing.service_id);
+                    return Err(err);
+                }
+            };
+            let check_res = {
+                let mut store = match self.approval_store.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        self.registry.release_half_open_probe(&routing.service_id);
+                        return Err(CtlError::LockPoisoned);
+                    }
+                };
+                store.verify_or_challenge(&ApprovalCheckRequest {
+                    caller_role: ctx.role,
+                    caller_service_id: ctx.service_id.as_deref(),
+                    caller_pid: ctx.owner.pid,
+                    target_service: &routing.service_id,
+                    action_or_keys: &routing.action,
+                    canonical_args_digest: &digest,
+                    approval_token: header.approval_token.as_deref(),
+                    required: routing.requires_approval,
+                    now_unix_ms: now_unix,
+                })
+            };
+            if let Err(err) = check_res {
+                self.registry.release_half_open_probe(&routing.service_id);
+                return Err(err);
+            }
+        }
 
         let target_req_id = match alloc_target_req_id(&routing) {
             Ok(id) => id,
@@ -1946,13 +2045,9 @@ impl MicrokernelHub {
                 idempotency_key: header.idempotency_key.as_deref(),
                 target_host: header.target_host.as_deref(),
                 approval_token: header.approval_token.as_deref(),
-                caller_pid: crate::kernel_policy::resolve_call_policy(
-                    &self.registry,
-                    &routing.service_id,
-                    &routing.action,
-                )
-                .forward_caller_pid
-                .then_some(ctx.owner.pid),
+                caller_pid: ctx.owner.pid,
+                caller_role: ctx.role,
+                caller_service_id: ctx.service_id.as_deref(),
             },
         };
         let mut wire_frame = Vec::with_capacity(estimated_len.saturating_add(96));
@@ -2300,6 +2395,42 @@ impl MicrokernelHub {
         let timeout_ms = parsed.timeout_ms.unwrap_or(30_000);
         if let Some(svc) = self.registry.get(&parsed.service_id) {
             if svc.online {
+                let requires_approval = if svc.abilities.commands.is_empty() {
+                    false
+                } else {
+                    let Some(spec) = crate::registry::find_advertised_command(
+                        &svc.abilities.commands,
+                        &parsed.service_id,
+                        &parsed.action,
+                    ) else {
+                        return Err(CtlError::stream(
+                            ErrorCode::MethodNotFound,
+                            format!(
+                                "action '{}' is not advertised in '{}' AbilityManifest",
+                                parsed.action, parsed.service_id
+                            ),
+                        ));
+                    };
+                    spec.requires_approval
+                };
+                if requires_approval || parsed.approval_token.is_some() {
+                    let digest = canonical_args_digest(&parsed.arguments);
+                    let mut store = self
+                        .approval_store
+                        .lock()
+                        .map_err(|_| CtlError::LockPoisoned)?;
+                    store.verify_or_challenge(&ApprovalCheckRequest {
+                        caller_role: ctx.role,
+                        caller_service_id: ctx.service_id.as_deref(),
+                        caller_pid: ctx.owner.pid,
+                        target_service: &parsed.service_id,
+                        action_or_keys: &parsed.action,
+                        canonical_args_digest: &digest,
+                        approval_token: parsed.approval_token.as_deref(),
+                        required: requires_approval,
+                        now_unix_ms: now_unix_ms(),
+                    })?;
+                }
                 let target_session_id = svc.session_id.clone();
                 let deadline = self.clock.now_ms().saturating_add(timeout_ms);
                 let skip_journal = crate::kernel_policy::resolve_call_policy(
@@ -3268,9 +3399,13 @@ impl MicrokernelHub {
                 let (out, changed) = execute_config_request(
                     &self.config_store,
                     &self.config_rev,
-                    ctx.role,
-                    ctx.service_id.as_deref(),
-                    &ctx.client_id,
+                    &self.approval_store,
+                    ConfigCallerCtx {
+                        role: ctx.role,
+                        service_id: ctx.service_id.as_deref(),
+                        caller_pid: ctx.owner.pid,
+                        client_id: &ctx.client_id,
+                    },
                     method,
                     params,
                 )?;
@@ -3846,17 +3981,30 @@ struct RpcJournalEntry {
     params: Map<String, Value>,
 }
 
+#[derive(Clone, Copy)]
+struct ConfigCallerCtx<'a> {
+    role: PeerRole,
+    service_id: Option<&'a str>,
+    caller_pid: i32,
+    client_id: &'a str,
+}
+
 /// Executes a `config.*` request against `store` without requiring a `MicrokernelHub` lock,
 /// keeping `config_rev` synchronized for lock-free `hello_snapshot()` / `health_snapshot()`.
 fn execute_config_request(
     store: &Arc<Mutex<ConfigStore>>,
     config_rev: &Arc<AtomicU64>,
-    role: PeerRole,
-    service_id: Option<&str>,
-    client_id: &str,
+    approval_store: &Arc<Mutex<ApprovalStore>>,
+    caller: ConfigCallerCtx<'_>,
     method: &str,
     params: Map<String, Value>,
 ) -> Result<(Map<String, Value>, Option<ConfigWriteOutcome>), CtlError> {
+    let ConfigCallerCtx {
+        role,
+        service_id,
+        caller_pid,
+        client_id,
+    } = caller;
     let mut cfg = store.lock().map_err(|_| CtlError::LockPoisoned)?;
     match method {
         "config.schema" => {
@@ -3914,6 +4062,24 @@ fn execute_config_request(
             };
             for entry in &entries {
                 validate_product_write_scope(role, service_id, None, Some(&entry.key))?;
+            }
+            let requires_approval = entries
+                .iter()
+                .any(|entry| cfg.schema().key_requires_approval(&entry.key));
+            if requires_approval || parsed.approval_token.is_some() {
+                let (keys_csv, digest) = canonical_config_entries_binding(&entries);
+                let mut approvals = approval_store.lock().map_err(|_| CtlError::LockPoisoned)?;
+                approvals.verify_or_challenge(&ApprovalCheckRequest {
+                    caller_role: role,
+                    caller_service_id: service_id,
+                    caller_pid,
+                    target_service: "config",
+                    action_or_keys: &keys_csv,
+                    canonical_args_digest: &digest,
+                    approval_token: parsed.approval_token.as_deref(),
+                    required: requires_approval,
+                    now_unix_ms: now_unix_ms(),
+                })?;
             }
             let actor_id = service_id.unwrap_or(client_id).to_owned();
             let origin_client_id = parsed.client_id.or_else(|| Some(client_id.to_owned()));
@@ -4166,8 +4332,10 @@ enum WorkerJob {
         session_id: String,
         store: Arc<Mutex<ConfigStore>>,
         config_rev: Arc<AtomicU64>,
+        approval_store: Arc<Mutex<ApprovalStore>>,
         role: PeerRole,
         service_id: Option<String>,
+        caller_pid: i32,
         client_id: String,
         method: String,
         params: Map<String, Value>,
@@ -4418,8 +4586,10 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
             session_id,
             store,
             config_rev,
+            approval_store,
             role,
             service_id,
+            caller_pid,
             client_id,
             method,
             params,
@@ -4428,9 +4598,13 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
             match execute_config_request(
                 &store,
                 &config_rev,
-                role,
-                service_id.as_deref(),
-                &client_id,
+                &approval_store,
+                ConfigCallerCtx {
+                    role,
+                    service_id: service_id.as_deref(),
+                    caller_pid,
+                    client_id: &client_id,
+                },
                 &method,
                 params,
             ) {
@@ -5937,7 +6111,7 @@ impl ReactorRuntime {
             }
         };
 
-        let (session_id, role, service_id, client_id) = match self.peers.get(&token) {
+        let (session_id, role, service_id, caller_pid, client_id) = match self.peers.get(&token) {
             Some(PeerState {
                 phase: PeerPhase::Active(active),
                 ..
@@ -5945,6 +6119,7 @@ impl ReactorRuntime {
                 active.ctx.session_id.clone(),
                 active.ctx.role,
                 active.ctx.service_id.clone(),
+                active.ctx.owner.pid,
                 active.ctx.client_id.clone(),
             ),
             _ => return,
@@ -5988,15 +6163,17 @@ impl ReactorRuntime {
                     }
                 },
                 _ => {
-                    let (store, config_rev) = guard.config_store_handles();
+                    let (store, config_rev, approval_store) = guard.config_store_handles();
                     WorkerJob::ConfigRpc {
                         peer_token: token,
                         req_id,
                         session_id,
                         store,
                         config_rev,
+                        approval_store,
                         role,
                         service_id,
+                        caller_pid,
                         client_id,
                         method: method.to_owned(),
                         params: parsed_map,
@@ -8054,6 +8231,27 @@ fn to_result_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, CtlError
 }
 
 fn config_err_to_ctl(err: ConfigStoreError) -> CtlError {
+    if let ConfigStoreError::Conflict {
+        current_rev,
+        ref conflicting_keys,
+        ..
+    } = err
+    {
+        let mut data = Map::new();
+        data.insert("current_rev".into(), Value::from(current_rev));
+        data.insert(
+            "conflicting_keys".into(),
+            Value::Array(
+                conflicting_keys
+                    .iter()
+                    .map(|k| Value::String(k.clone()))
+                    .collect(),
+            ),
+        );
+        return CtlError::Remote(
+            ErrorObject::new(ErrorCode::Conflict, err.to_string()).with_data(data),
+        );
+    }
     CtlError::stream(err.error_code(), err.to_string())
 }
 

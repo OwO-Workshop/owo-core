@@ -896,6 +896,11 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
                 }
                 serverCap.setSeeded(seeded)
                 try send(.resOk(id: setId, result: ["config_rev": .int(2), "changed_keys": .array(seeded.keys.map { .string($0) })]))
+                guard case .req(let cfgPub1Id, "state.publish", let cfgPub1Params) = try recv(),
+                      cfgPub1Params["key"] == .string("macros.applied_config") else {
+                    throw OwoCtlError.invalidFrame("macros.applied_config 1")
+                }
+                try send(.resOk(id: cfgPub1Id, result: [:]))
 
                 // Push live config.changed updating macros.hold_threshold_ms -> 420 and seize -> false!
                 try send(.notify(method: "event.emit", seq: 2, tsMs: 1_700_000_000_000, params: [
@@ -921,6 +926,11 @@ final class WootingUwUVaultAndRpcTests: XCTestCase {
                         "macros.seize_wooting_uwu": .bool(false),
                     ]),
                 ]))
+                guard case .req(let cfgPub2Id, "state.publish", let cfgPub2Params) = try recv(),
+                      cfgPub2Params["key"] == .string("macros.applied_config") else {
+                    throw OwoCtlError.invalidFrame("macros.applied_config 2")
+                }
+                try send(.resOk(id: cfgPub2Id, result: [:]))
 
                 for (offset, paused) in [true, true, false].enumerated() {
                     let id = UInt64(10 + offset)
