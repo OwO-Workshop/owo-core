@@ -4,8 +4,8 @@
   "name": "Cyber Arcade",
   "short_label": "Arcade",
   "tag": "CRT + NEON",
-  "mode": "pixel",
   "chrome_style": "pixel",
+  "slot_mode": "habitat",
   "show_habitat": true,
   "palette": {
     "bg": "#0b0614",

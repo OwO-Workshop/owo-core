@@ -43,8 +43,8 @@ swift build -c release -Xswiftc -DNATIVE_MINIMAL_ONLY
   - `76×10` minimized bar
   - `204×32` hover pill with quick **Dictate** / **Meeting** actions
   - `320×64` expanded live pill with an 8-band real-time audio waveform
-- **Display themes (`display.biome`, default `slate-dark`)**:
-  - **4 Clean Minimal `BiomePack`s**: `slate-dark`, `graphite`, `paper-light`, `nord-clean` (`-DNATIVE_MINIMAL_ONLY` builds clamp to these 4 minimal packs)
+- **Display themes (`display.biome`, default `minimal` + `display.color_scheme`, default `slate-dark`)**:
+  - **Biome #1 (`minimal`) + 5 Built-in Color Schemes + Custom WCAG-AA Palettes**: `slate-dark`, `graphite`, `paper-light`, `nord-clean`, `high-contrast`, plus saved/custom palettes (`-DNATIVE_MINIMAL_ONLY` builds clamp to Biome #1 color schemes)
   - **10 Pixel `BiomePack`s**: `ancient-temple`, `space`, `christmas`, `cozy-studio`, `deep-ocean`, `sakura-shrine`, `cyber-arcade`, `enchanted-forest`, `fourth-of-july`, `halloween`
 - **Global hotkeys**:
   - `⌘⇧D` — toggle dictation
@@ -68,7 +68,7 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
 ### Virtual Camera Overlay (`CMIOExtension`)
 
 [Set up permissions, activate the camera and test a preview](docs/feature-map.md#virtual-camera-and-permissions).
-- **`CameraOverlayCompositor`**: Metal-accelerated per-biome overlays (all 10 pixel biomes and 4 clean minimal packs) composited onto live video frames.
+- **`CameraOverlayCompositor`**: Metal-accelerated per-biome overlays (Biome #1 color schemes and all 10 pixel biomes) composited onto live video frames.
 - **Sandboxed `OwO Speak Camera` system extension**: Sink→Source `CMIOExtension` (`dev.owo-workshop.owo-speak.camera-extension.systemextension`).
 - **Demand-gated capture (`'owoc'`)**: Host webcam capture activates only while an external video app subscribes to `OwO Speak Camera` — **zero webcam LED when idle**.
 - **Minimal extension entitlements**: The `.systemextension` runs strictly under App Sandbox + App Groups only, with zero network, microphone, or camera entitlements inside the extension.

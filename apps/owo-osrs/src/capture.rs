@@ -371,6 +371,9 @@ pub fn build_capture_result(
         } else {
             "windowed".to_owned()
         },
+        chrome_style: None,
+        slot_mode: None,
+        color_scheme: None,
         render_ms,
         layout_rects: None,
         artifact: None,

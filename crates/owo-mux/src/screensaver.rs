@@ -213,6 +213,12 @@ impl ScreensaverState {
         self.session_locked || self.display_sleeping
     }
 
+    /// Returns `true` while macOS screen lock or display/system sleep holds the display off.
+    #[must_use]
+    pub const fn is_display_blocked(&self) -> bool {
+        self.is_blocked()
+    }
+
     #[must_use]
     pub const fn phase(&self) -> ScreensaverPhase {
         self.phase

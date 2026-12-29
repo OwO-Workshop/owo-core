@@ -51,14 +51,18 @@ final class BiomeCatalogTests: XCTestCase {
         }
 
         XCTAssertEqual(Set(BiomeCatalog.canonicalIDs), Set(diskIDs))
-        XCTAssertEqual(BiomeCatalog.canonicalMinimalIDs, [
+        XCTAssertEqual(BiomeCatalog.canonicalMinimalIDs, ["minimal"])
+        XCTAssertEqual(BiomeCatalog.canonicalColorSchemeIDs, [
             "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
         ])
         XCTAssertEqual(BiomeCatalog.canonicalPixelIDs.count, 10)
-        XCTAssertEqual(BiomeCatalog.canonicalAll.count, 15)
+        XCTAssertEqual(BiomeCatalog.canonicalAll.count, 11)
 
         let hc = try XCTUnwrap(BiomeCatalog.shared.descriptor(for: "high-contrast"))
+        XCTAssertEqual(hc.id, "minimal")
+        XCTAssertEqual(hc.colorScheme, "high-contrast")
         XCTAssertEqual(hc.chromeStyle, .minimal)
+        XCTAssertEqual(hc.slotMode, .metrics)
         XCTAssertFalse(hc.showHabitat)
         XCTAssertEqual(hc.palette.bg, BiomeRGBA8(r: 0, g: 0, b: 0))
         XCTAssertEqual(hc.palette.text, BiomeRGBA8(r: 255, g: 255, b: 255))
@@ -248,5 +252,89 @@ final class BiomeCatalogTests: XCTestCase {
             with: "\"mode\": \"pixel\", \"show_habitat\": 1,"
         )
         XCTAssertNil(BiomeCatalog.parseBiomeManifestData(Data(badIntHabitat.utf8), expectedDirectoryName: "hardened-test"))
+    }
+
+    func testBiome1ColorSchemesCustomPaletteWCAGAndDiskGlobalPalettes() throws {
+        // 1. Biome #1 preset selection (`minimal` + `paper-light`).
+        let paper = BiomeCatalog.shared.resolve(biome: "minimal", colorScheme: "paper-light")
+        XCTAssertEqual(paper.id, "minimal")
+        XCTAssertEqual(paper.colorScheme, "paper-light")
+        XCTAssertEqual(paper.slotMode, .metrics)
+        XCTAssertTrue(paper.palette.isLight)
+
+        // 2. Valid custom WCAG AA palette resolves on Biome #1.
+        let validCustom: [String: Any] = [
+            "bg": "#0b1020",
+            "surface": "#12182b",
+            "chrome": "#182038",
+            "term_bg": "#080c18",
+            "border": "#2a3556",
+            "text": "#f1f5f9",
+            "muted": "#94a3b8",
+            "accent": "#38bdf8",
+            "accent2": "#a78bfa",
+        ]
+        let resolvedCustom = BiomeCatalog.shared.resolve(
+            biome: "minimal",
+            colorScheme: "custom",
+            customPalette: validCustom
+        )
+        XCTAssertEqual(resolvedCustom.id, "minimal")
+        XCTAssertEqual(resolvedCustom.colorScheme, "custom")
+        XCTAssertEqual(resolvedCustom.palette.bg, BiomeRGBA8(r: 0x0B, g: 0x10, b: 0x20))
+        XCTAssertEqual(resolvedCustom.palette.accent, BiomeRGBA8(r: 0x38, g: 0xBD, b: 0xF8))
+
+        // 3. Low-contrast custom palette fails closed (validateCustomPalette == nil; resolve falls back to slate-dark).
+        let badCustom: [String: Any] = [
+            "bg": "#111111",
+            "surface": "#151515",
+            "chrome": "#191919",
+            "border": "#222222",
+            "text": "#222222",
+            "muted": "#333333",
+            "accent": "#555555",
+        ]
+        XCTAssertNil(BiomeCatalog.validateCustomPalette(badCustom))
+        let fallback = BiomeCatalog.shared.resolve(
+            biome: "minimal",
+            colorScheme: "custom",
+            customPalette: badCustom
+        )
+        XCTAssertEqual(fallback.colorScheme, "slate-dark")
+
+        // 4. User custom schemes in `$OWO_HOME/global/palettes/*.json` load valid schemes and reject bad contrast.
+        let tmp = try makeTempDir("owo-kit-global-palettes")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let palDir = tmp.appendingPathComponent("global/palettes", isDirectory: true)
+        try FileManager.default.createDirectory(at: palDir, withIntermediateDirectories: true)
+        try """
+        {"id":"ocean-mono","name":"Ocean Mono","bg":"#08121e","surface":"#0f1d2e","chrome":"#162940","border":"#284466","text":"#eef6ff","muted":"#8fb3d9","accent":"#38bdf8"}
+        """.write(to: palDir.appendingPathComponent("ocean-mono.json"), atomically: true, encoding: .utf8)
+        try """
+        {"id":"bad-scheme","name":"Bad","bg":"#111111","text":"#222222","accent":"#333333"}
+        """.write(to: palDir.appendingPathComponent("bad-scheme.json"), atomically: true, encoding: .utf8)
+
+        let diskCatalog = BiomeCatalog.load(owoHome: tmp)
+        XCTAssertNotNil(diskCatalog.colorScheme(for: "ocean-mono"))
+        XCTAssertNil(diskCatalog.colorScheme(for: "bad-scheme"))
+        let ocean = diskCatalog.resolve(biome: "minimal", colorScheme: "ocean-mono")
+        XCTAssertEqual(ocean.id, "minimal")
+        XCTAssertEqual(ocean.colorScheme, "ocean-mono")
+        XCTAssertEqual(ocean.palette.bg, BiomeRGBA8(r: 0x08, g: 0x12, b: 0x1E))
+
+        // Rust/Swift WCAG & schema parity (`#596` Step 4 catches):
+        // 1. Mid-luminance accent `#c06000` (4.91:1 vs #000000) MUST pass just like Rust `owo-packs`.
+        let amberAccent = BiomeCatalog.validateCustomPalette([
+            "bg": "#0b1020",
+            "text": "#f8fafc",
+            "accent": "#c06000",
+        ])
+        XCTAssertNotNil(amberAccent, "accent #c06000 must pass WCAG AA against #000000 matching Rust")
+        // 2. Unknown key, NSNull color, mixed top-level + tokens, and reserved/canonical disk IDs fail closed.
+        XCTAssertNil(BiomeCatalog.validateCustomPalette(["bg": "#0b1020", "bogus": "#ffffff"]))
+        XCTAssertNil(BiomeCatalog.validateCustomPalette(["bg": NSNull(), "text": "#ffffff"]))
+        XCTAssertNil(BiomeCatalog.validateCustomPalette(["bg": "#0b1020", "tokens": ["text": "#ffffff"]]))
+        XCTAssertNil(BiomeCatalog.parseNamedCustomPaletteData(Data(##"{"id":"slate-dark","bg":"#0b1020","text":"#f8fafc"}"##.utf8)))
+        XCTAssertNil(BiomeCatalog.parseNamedCustomPaletteData(Data(##"{"id":"custom","bg":"#0b1020","text":"#f8fafc"}"##.utf8)))
     }
 }

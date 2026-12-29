@@ -101,7 +101,7 @@ if [ "$WITH_JAVA" -eq 1 ]; then
 fi
 python3 -B scripts/test_owo_packaging.py
 python3 -B scripts/test_codesign_owo.py
-# #297 / #537 / #589: embedded-fun-assets must stay deleted and all 15 built-in biome packs must validate strictly.
+# #297 / #537 / #589 / #596: embedded-fun-assets must stay deleted and all 11 shipped biome packs (Biome #1 Minimal + 10 pixel biomes) must validate strictly.
 for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watch.sh scripts/cutting_edge.py; do
   if grep -Fq 'embedded-fun-assets' "$check_file"; then
     echo "ERROR: $check_file must not reference deleted embedded-fun-assets feature (#297)" >&2
@@ -109,11 +109,7 @@ for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watc
   fi
 done
 SHIPPED_BIOMES=(
-  slate-dark
-  graphite
-  paper-light
-  nord-clean
-  high-contrast
+  minimal
   ancient-temple
   space
   christmas

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OwoCtlSwift
 import OwoKit
 import OwoMacros
 
@@ -55,8 +56,8 @@ public struct MacrosRGBA8: Sendable, Equatable, Hashable {
     }
 }
 
-/// Canonical `display.biome` pack identifiers mirrored from `OwoKit.BiomeCatalog`
-/// (`spec/packs/biomes/*/biome.json`): 5 minimal packs + 10 pixel biomes.
+/// Canonical `display.biome` / Biome #1 color scheme identifiers mirrored from `OwoKit.BiomeCatalog`
+/// (`spec/packs/biomes/*/biome.json`): 5 Biome #1 minimal schemes + 10 pixel biomes.
 public enum MacrosBiomeID: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case slateDark = "slate-dark"
     case graphite = "graphite"
@@ -120,7 +121,7 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
 
     public init(from descriptor: BiomeDescriptor) {
         let p = descriptor.palette
-        self.id = descriptor.id
+        self.id = descriptor.colorScheme ?? descriptor.id
         self.label = descriptor.name
         self.usesPixelChrome = descriptor.chromeStyle.usesPixelChrome
         self.bg = MacrosRGBA8(p.bg)
@@ -168,19 +169,49 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
         MacrosBiomePalette(from: BiomeCatalog.shared.resolve(biome.rawValue))
     }
 
-    /// Resolves the active pack from `display.biome` across canonical and custom `$OWO_HOME/packs/biomes/` packs,
-    /// falling back cleanly to `slate-dark` (zero disk I/O for canonical slugs).
+    /// Resolves the active pack from `(display.biome, display.color_scheme, display.custom_palette)`
+    /// across canonical and custom `$OWO_HOME` packs/palettes, falling back cleanly to Biome #1
+    /// `slate-dark` (zero disk I/O for canonical slugs and built-in color schemes).
     public static func resolve(
         biome: String?,
+        colorScheme: String? = nil,
+        customPalette: [String: JSONValue]? = nil,
         catalog: BiomeCatalog? = nil
     ) -> MacrosBiomePalette {
+        let customAny = customPalette.map(BiomeCatalog.jsonObjectToAny)
         if let catalog {
-            return MacrosBiomePalette(from: catalog.resolve(biome, allowAliases: true))
+            return MacrosBiomePalette(
+                from: catalog.resolve(
+                    biome: biome,
+                    colorScheme: colorScheme,
+                    customPalette: customAny,
+                    allowAliases: true
+                )
+            )
         }
-        if let canonical = BiomeCatalog.canonicalDescriptor(for: biome) {
-            return MacrosBiomePalette(from: canonical)
+        let schemeNorm = colorScheme?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isCanonicalScheme = schemeNorm == nil
+            || schemeNorm?.isEmpty == true
+            || schemeNorm == BiomeCatalog.customColorSchemeID
+            || BiomeCatalog.canonicalColorScheme(for: schemeNorm) != nil
+        if BiomeCatalog.canonicalDescriptor(for: biome) != nil && isCanonicalScheme {
+            return MacrosBiomePalette(
+                from: BiomeCatalog.shared.resolve(
+                    biome: biome,
+                    colorScheme: colorScheme,
+                    customPalette: customAny,
+                    allowAliases: true
+                )
+            )
         }
-        return MacrosBiomePalette(from: BiomeCatalog.load().resolve(biome, allowAliases: true))
+        return MacrosBiomePalette(
+            from: BiomeCatalog.load().resolve(
+                biome: biome,
+                colorScheme: colorScheme,
+                customPalette: customAny,
+                allowAliases: true
+            )
+        )
     }
 
     /// Convenience resolver reading directly from `MacroLKGConfig`.
@@ -188,6 +219,11 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
         from config: MacroLKGConfig,
         catalog: BiomeCatalog? = nil
     ) -> MacrosBiomePalette {
-        resolve(biome: config.displayBiome, catalog: catalog)
+        resolve(
+            biome: config.displayBiome,
+            colorScheme: config.displayColorScheme,
+            customPalette: config.displayCustomPalette,
+            catalog: catalog
+        )
     }
 }

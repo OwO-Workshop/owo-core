@@ -172,13 +172,13 @@ public final class SpeakStudioViewModel {
         return !isDictating
     }
 
-    /// Canonical + installed custom `BiomePack` slugs selectable in Studio Settings
-    /// (restricted to minimal packs when `NATIVE_MINIMAL_ONLY` is enforced).
+    /// Canonical + installed custom Biome #1 color schemes and pixel biomes selectable in Studio Settings
+    /// (restricted to Biome #1 color schemes when `NATIVE_MINIMAL_ONLY` is enforced).
     public var availableDisplayBiomes: [String] {
         let catalog = SpeakRuntimeConfig.currentCatalog()
         return isNativeMinimalOnlyEnforced
-            ? catalog.minimalIDs
-            : catalog.allIDs
+            ? catalog.colorSchemeIDs
+            : (catalog.colorSchemeIDs + catalog.allDescriptors.filter(\.isPixel).map(\.id))
     }
 
     public var cameraExtensionStatusLabel: String {
@@ -1381,16 +1381,19 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         biomePopup.target = self
         biomePopup.action = #selector(handleDisplayBiomeChanged(_:))
         let catalog = SpeakRuntimeConfig.currentCatalog()
-        let available = viewModel.isNativeMinimalOnlyEnforced ? catalog.minimalIDs : catalog.allIDs
+        let available = viewModel.availableDisplayBiomes
         for slug in available {
             let item = NSMenuItem(title: catalog.displayName(for: slug), action: nil, keyEquivalent: "")
             item.representedObject = slug
             biomePopup.menu?.addItem(item)
         }
-        let activeSlug = (viewModel.isNativeMinimalOnlyEnforced && catalog.isPixel(viewModel.config.displayBiome))
-            ? viewModel.config.displayPalette
-            : viewModel.config.displayBiome
-        if let idx = available.firstIndex(of: activeSlug) {
+        let activeSlug = Self.activeThemePopupSlug(for: viewModel, catalog: catalog)
+        if activeSlug == BiomeCatalog.customColorSchemeID, !available.contains(activeSlug) {
+            let customItem = NSMenuItem(title: "Custom Scheme", action: nil, keyEquivalent: "")
+            customItem.representedObject = BiomeCatalog.customColorSchemeID
+            biomePopup.menu?.addItem(customItem)
+        }
+        if let idx = biomePopup.itemArray.firstIndex(where: { ($0.representedObject as? String) == activeSlug }) {
             biomePopup.selectItem(at: idx)
         }
         addRow(title: "Theme", control: biomePopup)
@@ -1584,13 +1587,25 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         _ = viewModel.updateSetting(key: "speak.compute_units", value: .string(raw))
     }
 
+    private static func activeThemePopupSlug(
+        for viewModel: SpeakStudioViewModel,
+        catalog: BiomeCatalog = SpeakRuntimeConfig.currentCatalog()
+    ) -> String {
+        if viewModel.isNativeMinimalOnlyEnforced && catalog.isPixel(viewModel.config.displayBiome) {
+            return viewModel.config.displayColorScheme
+        }
+        if viewModel.config.displayBiome == BiomeCatalog.defaultBiomeID {
+            return viewModel.config.displayColorScheme
+        }
+        return viewModel.config.displayBiome
+    }
+
     @objc private func handleDisplayBiomeChanged(_ sender: NSPopUpButton) {
         guard let slug = sender.selectedItem?.representedObject as? String else { return }
+        if slug == BiomeCatalog.customColorSchemeID { return }
         if !viewModel.updateDisplayBiome(slug) {
-            let activeSlug = (viewModel.isNativeMinimalOnlyEnforced && SpeakRuntimeConfig.isPixelBiome(viewModel.config.displayBiome))
-                ? viewModel.config.displayPalette
-                : viewModel.config.displayBiome
-            if let idx = viewModel.availableDisplayBiomes.firstIndex(of: activeSlug) {
+            let activeSlug = Self.activeThemePopupSlug(for: viewModel)
+            if let idx = sender.itemArray.firstIndex(where: { ($0.representedObject as? String) == activeSlug }) {
                 sender.selectItem(at: idx)
             }
         }

@@ -528,6 +528,9 @@ public struct CaptureResult: Sendable, Equatable, Codable {
     public let sha256: String
     public let skin: String
     public let displayMode: String
+    public let chromeStyle: String?
+    public let slotMode: String?
+    public let colorScheme: String?
     public let renderMs: UInt64
     public let layoutRects: [LayoutRect]?
 
@@ -535,6 +538,9 @@ public struct CaptureResult: Sendable, Equatable, Codable {
         case pngPath = "png_path"
         case width, height, scale, sha256, skin
         case displayMode = "display_mode"
+        case chromeStyle = "chrome_style"
+        case slotMode = "slot_mode"
+        case colorScheme = "color_scheme"
         case renderMs = "render_ms"
         case layoutRects = "layout_rects"
     }
@@ -547,6 +553,9 @@ public struct CaptureResult: Sendable, Equatable, Codable {
         sha256: String,
         skin: String,
         displayMode: String,
+        chromeStyle: String? = nil,
+        slotMode: String? = nil,
+        colorScheme: String? = nil,
         renderMs: UInt64,
         layoutRects: [LayoutRect]?
     ) {
@@ -557,6 +566,9 @@ public struct CaptureResult: Sendable, Equatable, Codable {
         self.sha256 = sha256
         self.skin = skin
         self.displayMode = displayMode
+        self.chromeStyle = chromeStyle
+        self.slotMode = slotMode
+        self.colorScheme = colorScheme
         self.renderMs = renderMs
         self.layoutRects = layoutRects
     }
@@ -908,9 +920,10 @@ public struct StandaloneReconciliationPlan: Sendable, Equatable {
 public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let minOverlayTTLMs: UInt64 = 1_000
     public static let maxOverlayTTLMs: UInt64 = OwoCtlConstants.maxOverlayTTLMs
-    public static let defaultDisplayBiome = "slate-dark"
+    public static let defaultDisplayBiome = BiomeCatalog.defaultBiomeID
+    public static let defaultDisplayColorScheme = BiomeCatalog.defaultColorSchemeID
     public static let defaultPixelBiome = "ancient-temple"
-    public static let defaultDisplayPalette = "slate-dark"
+    public static let defaultDisplayPalette = BiomeCatalog.defaultColorSchemeID
     public static let defaultPanelPosition = "bottom"
     public static let defaultAutoPaste = true
     public static let defaultLanguage = "en-US"
@@ -918,14 +931,18 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let defaultNormalizeContractions = false
     public static let defaultFilterDisfluencies = false
     public static let canonicalMinimalBiomes: [String] = BiomeCatalog.canonicalMinimalIDs
+    public static let canonicalColorSchemes: [String] = BiomeCatalog.canonicalColorSchemeIDs
     public static let canonicalBiomes: [String] = BiomeCatalog.canonicalIDs
     public static let supportedMinimalBiomes: Set<String> = BiomeCatalog.canonicalMinimalIDSet
+        .union(BiomeCatalog.canonicalColorSchemeIDSet)
     public static let supportedPixelBiomes: Set<String> = BiomeCatalog.canonicalPixelIDSet
-    public static let supportedBiomes: Set<String> = BiomeCatalog.canonicalIDSet
-    public static let supportedPalettes: Set<String> = BiomeCatalog.canonicalMinimalIDSet
+    public static let supportedBiomes: Set<String> = supportedMinimalBiomes
+        .union(BiomeCatalog.canonicalPixelIDSet)
+    public static let supportedPalettes: Set<String> = supportedMinimalBiomes
+        .union([BiomeCatalog.customColorSchemeID])
     public static let defaultConfig = SpeakRuntimeConfig(catalog: .shared)
 
-    /// Loads the active biome catalog (15 canonical shipped biomes + any custom user packs under `$OWO_HOME/packs/biomes/`).
+    /// Loads the active biome catalog (Biome #1 `minimal` with 5 color schemes + 10 pixel biomes + custom user packs under `$OWO_HOME/packs/biomes/` and `$OWO_HOME/global/palettes/`).
     public static func currentCatalog(
         owoHome: URL? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -995,6 +1012,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     /// Legacy `speak.skin` value parsed for backward-compatible LKG decoding and stale-override auto-healing; never overrides `display.biome`.
     public let skinOverride: String?
     public let displayBiome: String
+    public let displayColorScheme: String
+    public let displayCustomPalette: [String: JSONValue]?
     public let displayPalette: String
     public let reduceMotion: Bool
     public let encrypt: Bool
@@ -1028,6 +1047,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     enum CodingKeys: String, CodingKey {
         case skin = "speak.skin"
         case displayBiome = "display.biome"
+        case displayColorScheme = "display.color_scheme"
+        case displayCustomPalette = "display.custom_palette"
         case displayPalette = "display.palette"
         case reduceMotion = "display.reduce_motion"
         case accessibilityReduceMotion = "accessibility.reduce_motion"
@@ -1047,6 +1068,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public init(
         skinOverride: String? = nil,
         displayBiome: String = SpeakRuntimeConfig.defaultDisplayBiome,
+        displayColorScheme: String? = nil,
+        displayCustomPalette: [String: JSONValue]? = nil,
         displayPalette: String = SpeakRuntimeConfig.defaultDisplayPalette,
         reduceMotion: Bool = false,
         encrypt: Bool = false,
@@ -1066,12 +1089,27 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
         let resolvedBiome = Self.normalizeBiome(displayBiome, catalog: activeCatalog)
         self.displayBiome = resolvedBiome
+        let effectiveScheme: String
+        if let explicitScheme = displayColorScheme?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !explicitScheme.isEmpty,
+           BiomeCatalog.isValidColorSchemeSlug(explicitScheme)
+        {
+            effectiveScheme = explicitScheme
+        } else if resolvedBiome != BiomeCatalog.defaultBiomeID,
+                  let inferred = BiomeCatalog.resolveLegacyMinimalAlias(resolvedBiome)
+        {
+            effectiveScheme = inferred
+        } else {
+            effectiveScheme = Self.normalizePalette(displayPalette, catalog: activeCatalog)
+        }
+        self.displayColorScheme = effectiveScheme
+        self.displayCustomPalette = displayCustomPalette
         self.resolvedSkinSlug = activeCatalog.skinSlug(for: resolvedBiome)
         let paletteCatalog = activeCatalog.isMinimal(resolvedBiome)
             ? activeCatalog
             : Self.resolveCatalogForLookup(displayPalette, explicit: catalog)
         self.displayPalette = activeCatalog.isMinimal(resolvedBiome)
-            ? resolvedBiome
+            ? (resolvedBiome == BiomeCatalog.defaultBiomeID ? effectiveScheme : resolvedBiome)
             : Self.normalizePalette(displayPalette, catalog: paletteCatalog)
         self.reduceMotion = reduceMotion
         self.encrypt = encrypt
@@ -1090,6 +1128,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     private init(
         skinOverride: String?,
         validatedDisplayBiome: String,
+        validatedDisplayColorScheme: String,
+        validatedDisplayCustomPalette: [String: JSONValue]?,
         validatedSkinSlug: String,
         validatedDisplayPalette: String,
         reduceMotion: Bool,
@@ -1107,6 +1147,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     ) {
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
         self.displayBiome = validatedDisplayBiome
+        self.displayColorScheme = validatedDisplayColorScheme
+        self.displayCustomPalette = validatedDisplayCustomPalette
         self.resolvedSkinSlug = validatedSkinSlug
         self.displayPalette = validatedDisplayPalette
         self.reduceMotion = reduceMotion
@@ -1170,6 +1212,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let rawSkin = try c.decodeIfPresent(String.self, forKey: .skin)
         let rawBiome = try c.decodeIfPresent(String.self, forKey: .displayBiome)
+        let rawColorScheme = try c.decodeIfPresent(String.self, forKey: .displayColorScheme)
+        let rawCustomPalette = try c.decodeIfPresent([String: JSONValue].self, forKey: .displayCustomPalette)
         let rawPalette = try c.decodeIfPresent(String.self, forKey: .displayPalette)
         let resolvedBiome = Self.resolveBiomeWithLegacyFallback(
             explicitBiome: rawBiome,
@@ -1196,6 +1240,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.init(
             skinOverride: rawSkin,
             displayBiome: resolvedBiome,
+            displayColorScheme: rawColorScheme,
+            displayCustomPalette: rawCustomPalette,
             displayPalette: rawPalette ?? Self.defaultDisplayPalette,
             reduceMotion: rawReduceMotion,
             encrypt: rawEncrypt,
@@ -1216,6 +1262,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(skinOverride, forKey: .skin)
         try c.encode(displayBiome, forKey: .displayBiome)
+        try c.encode(displayColorScheme, forKey: .displayColorScheme)
+        try c.encodeIfPresent(displayCustomPalette, forKey: .displayCustomPalette)
         try c.encode(displayPalette, forKey: .displayPalette)
         try c.encode(reduceMotion, forKey: .reduceMotion)
         try c.encode(encrypt, forKey: .encrypt)
@@ -1261,13 +1309,42 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         let rawSkinOverride = lookupSpeak("speak.skin", shortKey: "skin")?.stringValue
         let skinOverride = rawSkinOverride != nil ? normalizeSkinOverride(rawSkinOverride) : defaults.skinOverride
         let rawDisplayBiome = lookupDisplay("display.biome", shortKey: "biome")?.stringValue
+        let rawDisplayColorScheme = lookupDisplay("display.color_scheme", shortKey: "color_scheme")?.stringValue
+        let rawDisplayCustomPalette = lookupDisplay("display.custom_palette", shortKey: "custom_palette")?.objectValue
         let rawDisplayPalette = lookupDisplay("display.palette", shortKey: "palette")?.stringValue
+        let trimmedExplicitBiome = rawDisplayBiome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let explicitBiomeInvalid = trimmedExplicitBiome != nil && !catalog.contains(trimmedExplicitBiome)
         let displayBiome = resolveBiomeWithLegacyFallback(
             explicitBiome: rawDisplayBiome,
             legacyPalette: rawDisplayPalette,
             fallback: defaults.displayBiome,
             catalog: catalog
         )
+        let effectiveDisplayPalette = explicitBiomeInvalid
+            ? Self.defaultDisplayPalette
+            : (rawDisplayPalette ?? defaults.displayPalette)
+        let isAuthoritativeConfigSnapshot = result["config"]?.objectValue != nil
+        let effectiveDisplayColorScheme: String?
+        if let rawDisplayColorScheme {
+            effectiveDisplayColorScheme = rawDisplayColorScheme
+        } else if explicitBiomeInvalid {
+            effectiveDisplayColorScheme = Self.defaultDisplayColorScheme
+        } else if isAuthoritativeConfigSnapshot {
+            effectiveDisplayColorScheme = (rawDisplayBiome == nil)
+                ? Self.defaultDisplayColorScheme
+                : nil
+        } else {
+            effectiveDisplayColorScheme = (rawDisplayBiome == nil) ? defaults.displayColorScheme : nil
+        }
+        let rawCustomEntry = lookupDisplay("display.custom_palette", shortKey: "custom_palette")
+        let effectiveCustomPalette: [String: JSONValue]?
+        if let rawDisplayCustomPalette {
+            effectiveCustomPalette = rawDisplayCustomPalette
+        } else if rawCustomEntry == .null || isAuthoritativeConfigSnapshot {
+            effectiveCustomPalette = nil
+        } else {
+            effectiveCustomPalette = defaults.displayCustomPalette
+        }
         let reduceMotion = lookupDisplay("display.reduce_motion", shortKey: "reduce_motion")?.boolValue
             ?? root["accessibility.reduce_motion"]?.boolValue
             ?? nestedAccessibility?["reduce_motion"]?.boolValue
@@ -1293,7 +1370,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         return SpeakRuntimeConfig(
             skinOverride: skinOverride,
             displayBiome: displayBiome,
-            displayPalette: rawDisplayPalette ?? defaults.displayPalette,
+            displayColorScheme: effectiveDisplayColorScheme,
+            displayCustomPalette: effectiveCustomPalette,
+            displayPalette: effectiveDisplayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
             computeUnits: computeUnits,
@@ -1441,6 +1520,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         return SpeakRuntimeConfig(
             skinOverride: nextSkin,
             validatedDisplayBiome: displayBiome,
+            validatedDisplayColorScheme: displayColorScheme,
+            validatedDisplayCustomPalette: displayCustomPalette,
             validatedSkinSlug: resolvedSkinSlug,
             validatedDisplayPalette: displayPalette,
             reduceMotion: reduceMotion,
@@ -1458,8 +1539,10 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         )
     }
 
-    /// Returns a validated copy with global `display.biome` updated across all canonical and
-    /// installed custom `BiomePack`s and legacy `speak.skin` cleared (`nil`) unless specified.
+    /// Returns a validated copy with global `display.biome` / `display.color_scheme` updated across
+    /// Biome #1 color schemes and canonical/installed `BiomePack`s, clearing legacy `speak.skin` (`nil`)
+    /// unless specified. Selecting a Biome #1 color scheme preset canonicalizes `displayBiome` to
+    /// `"minimal"` and sets `displayColorScheme` to that preset so all fleet products converge.
     public func updatingDisplayBiome(
         _ rawBiome: String,
         skinOverride nextSkinOverride: String? = nil,
@@ -1470,11 +1553,16 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         guard activeCatalog.contains(lower) else {
             throw OwoCtlError.invalidParams("display.biome must be a canonical or installed BiomePack (got '\(rawBiome)')")
         }
+        let isColorSchemePreset = activeCatalog.colorScheme(for: lower) != nil
+        let canonicalBiome = isColorSchemePreset ? BiomeCatalog.defaultBiomeID : lower
+        let nextScheme = isColorSchemePreset ? lower : displayColorScheme
         return SpeakRuntimeConfig(
             skinOverride: nextSkinOverride,
-            validatedDisplayBiome: lower,
-            validatedSkinSlug: activeCatalog.skinSlug(for: lower),
-            validatedDisplayPalette: activeCatalog.isMinimal(lower) ? lower : displayPalette,
+            validatedDisplayBiome: canonicalBiome,
+            validatedDisplayColorScheme: nextScheme,
+            validatedDisplayCustomPalette: displayCustomPalette,
+            validatedSkinSlug: activeCatalog.skinSlug(for: canonicalBiome),
+            validatedDisplayPalette: activeCatalog.isMinimal(canonicalBiome) ? nextScheme : displayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
             computeUnits: computeUnits,
@@ -1496,6 +1584,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         return SpeakRuntimeConfig(
             skinOverride: nil,
             validatedDisplayBiome: displayBiome,
+            validatedDisplayColorScheme: displayColorScheme,
+            validatedDisplayCustomPalette: displayCustomPalette,
             validatedSkinSlug: resolvedSkinSlug,
             validatedDisplayPalette: displayPalette,
             reduceMotion: reduceMotion,
@@ -1517,6 +1607,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         SpeakRuntimeConfig(
             skinOverride: skinOverride,
             validatedDisplayBiome: displayBiome,
+            validatedDisplayColorScheme: displayColorScheme,
+            validatedDisplayCustomPalette: displayCustomPalette,
             validatedSkinSlug: resolvedSkinSlug,
             validatedDisplayPalette: displayPalette,
             reduceMotion: reduceMotion,
@@ -1638,7 +1730,13 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         catalog: BiomeCatalog = BiomeCatalog.load()
     ) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return catalog.isMinimal(trimmed) ? trimmed : defaultDisplayPalette
+        if trimmed == BiomeCatalog.customColorSchemeID
+            || catalog.colorScheme(for: trimmed) != nil
+            || catalog.isMinimal(trimmed)
+        {
+            return trimmed
+        }
+        return defaultDisplayPalette
     }
 
     private static func normalizeComputeUnits(_ raw: String) -> String {

@@ -78,6 +78,37 @@ pub fn resolve_oled_biome_palette(biome_id: &str) -> OledBiomePalette {
     resolve_oled_biome_palette_with_pack(biome_id, None)
 }
 
+/// Resolves the 600x450 AMOLED palette from Biome #1 color scheme / custom palette,
+/// saved `$OWO_HOME/global/palettes/*.json`, or runtime-loaded [`owo_packs::BiomePack`].
+#[must_use]
+pub fn resolve_oled_biome_palette_with_scheme(
+    biome_id: &str,
+    color_scheme: Option<&str>,
+    custom_palette: Option<&Value>,
+    loaded_pack: Option<&owo_packs::BiomePack>,
+) -> OledBiomePalette {
+    let named_schemes = resolve_default_owo_home()
+        .map(|h| owo_packs::load_custom_color_schemes_for_owo_home(&h))
+        .unwrap_or_default();
+    OledBiomePalette::from_descriptor(&owo_packs::resolve_biome_with_scheme(
+        biome_id,
+        color_scheme,
+        custom_palette,
+        loaded_pack,
+        &named_schemes,
+    ))
+}
+
+fn resolve_default_owo_home() -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("OWO_HOME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".owo"))
+}
+
 /// Resolves the 600x450 AMOLED palette from an optional runtime-loaded [`owo_packs::BiomePack`],
 /// falling back to `owo-packs` canonical built-in descriptors (`spec/packs/biomes/*/biome.json`).
 #[must_use]
@@ -85,7 +116,7 @@ pub fn resolve_oled_biome_palette_with_pack(
     biome_id: &str,
     loaded_pack: Option<&owo_packs::BiomePack>,
 ) -> OledBiomePalette {
-    OledBiomePalette::from_descriptor(&owo_packs::resolve_biome_palette(biome_id, loaded_pack))
+    resolve_oled_biome_palette_with_scheme(biome_id, None, None, loaded_pack)
 }
 
 /// Cached default `slate-dark` OLED palette for non-drawing deadline queries (zero per-tick alloc).

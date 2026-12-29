@@ -135,8 +135,10 @@ pub struct TopBarState {
     pub system_attention: FleetAttention,
     /// True while macOS `PreventUserIdleDisplaySleep` is actively holding the display awake.
     pub display_awake_active: bool,
-    /// Instance-scoped unified biome descriptors (5 built-in minimal + loaded pixel/custom packs).
+    /// Instance-scoped unified biome descriptors (Biome #1 Minimal + loaded pixel/custom packs).
     available_biomes: Vec<PaletteDescriptor>,
+    /// Instance-scoped Biome #1 color scheme presets (5 canonical + validated user palettes).
+    available_color_schemes: Vec<owo_packs::ColorSchemePreset>,
 }
 
 impl Default for TopBarState {
@@ -235,6 +237,7 @@ impl TopBarState {
                 .into_iter()
                 .cloned()
                 .collect(),
+            available_color_schemes: owo_packs::builtin_color_schemes().to_vec(),
         }
     }
 
@@ -260,10 +263,11 @@ impl TopBarState {
                 .into_iter()
                 .cloned()
                 .collect(),
+            available_color_schemes: owo_packs::builtin_color_schemes().to_vec(),
         }
     }
 
-    /// Syncs the instance-scoped unified biome list from a [`PaletteRegistry`].
+    /// Syncs the instance-scoped unified biome and Biome #1 color scheme lists from [`PaletteRegistry`].
     pub fn sync_biomes(&mut self, registry: &PaletteRegistry) {
         let list = registry.all_biomes();
         let same = self.available_biomes.len() == list.len()
@@ -281,6 +285,16 @@ impl TopBarState {
                 self.palette_focused_idx = None;
             }
         }
+        let schemes = registry.color_schemes();
+        if self.available_color_schemes != schemes {
+            self.available_color_schemes = schemes.to_vec();
+        }
+    }
+
+    /// Returns the Biome #1 color schemes currently visible in the Top Bar picker.
+    #[must_use]
+    pub fn available_color_schemes(&self) -> &[owo_packs::ColorSchemePreset] {
+        &self.available_color_schemes
     }
 
     /// Returns the unified biomes currently visible in the Top Bar picker.
@@ -2062,21 +2076,36 @@ impl TopBarState {
         let is_pixel = theme.is_pixel();
         let light = is_light_theme(theme);
         let options = &self.available_biomes;
-        let minimal_count = options
+        let minimal_opt = options
             .iter()
-            .filter(|o| o.chrome_style == ChromeStyle::Minimal)
-            .count();
-        let pixel_count = options.len().saturating_sub(minimal_count);
+            .enumerate()
+            .find(|(_, o)| o.id == owo_packs::DEFAULT_BIOME_ID);
+        let other_opts: Vec<(usize, &PaletteDescriptor)> = options
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.id != owo_packs::DEFAULT_BIOME_ID)
+            .collect();
 
         // Exact 374px `.v16-popover` width (`10px pad + 174px col + 6px gap + 174px col + 10px pad`)
         let pop_w = 374.0_f64.min((viewport_w - 16.0).max(80.0)).min(viewport_w);
         let pad = 10.0;
         let inner_w = (pop_w - pad * 2.0).max(40.0);
-        let rows = options.len().div_ceil(2).max(1);
+        let featured_h = if minimal_opt.is_some() { 68.0 } else { 0.0 };
         let card_h = 44.0;
         let card_gap = 6.0;
-        let pop_h = (38.0 + (rows as f64) * card_h + ((rows - 1) as f64) * card_gap + 10.0)
-            .min((viewport_h - 16.0).max(76.0))
+        let other_rows = other_opts.len().div_ceil(2);
+        let other_h = if other_rows > 0 {
+            (other_rows as f64) * card_h + ((other_rows - 1) as f64) * card_gap
+        } else {
+            0.0
+        };
+        let sep_gap = if minimal_opt.is_some() && other_rows > 0 {
+            card_gap
+        } else {
+            0.0
+        };
+        let pop_h = (38.0 + featured_h + sep_gap + other_h + 10.0)
+            .min((viewport_h - 16.0).max(96.0))
             .min(viewport_h);
         let pop_x = (x + viewport_w - pop_w - 16.0).max(x);
         let max_y = (y + viewport_h - pop_h - 8.0).max(y);
@@ -2091,7 +2120,12 @@ impl TopBarState {
 
         let lx = pop_x + pad;
         let header_title = "BIOMES";
-        let header_sub = format!("{minimal_count} MINIMAL · {pixel_count} PIXEL");
+        let biome_word = if options.len() == 1 {
+            "BIOME"
+        } else {
+            "BIOMES"
+        };
+        let header_sub = format!("{} {biome_word}", options.len());
         push_text(
             scene,
             "palette_popover_hdr",
@@ -2127,22 +2161,249 @@ impl TopBarState {
             .with_z_layer(Z_POPOVER),
         );
 
-        let col_w = ((inner_w - card_gap) * 0.5).max(20.0);
         let inactive_card_bg = if light {
             t.panel_2
         } else {
             ColorRgba::rgba(0, 0, 0, 87)
         };
-        for (idx, opt) in options.iter().enumerate() {
-            let col = idx % 2;
-            let row = idx / 2;
+        let mut cursor_y = pop_y + 34.0;
+
+        // Biome #1 (`minimal`): featured full-width card with inline preset swatches + `Custom…` button.
+        if let Some((min_idx, min_opt)) = minimal_opt {
+            let is_active = theme.palette_id == owo_packs::DEFAULT_BIOME_ID;
+            let is_kb = self.palette_focused_idx == Some(min_idx);
+            let opt_id = format!("palette_opt_{}", min_opt.id);
+            if is_kb {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{opt_id}_kb_glow"),
+                        "glow",
+                        lx - 2.0,
+                        cursor_y - 2.0,
+                        inner_w + 4.0,
+                        featured_h + 4.0,
+                        t.glow,
+                    )
+                    .with_z_layer(Z_POPOVER),
+                );
+            }
+            scene.push_quad(
+                SceneQuad::new(
+                    &opt_id,
+                    "popover_item",
+                    lx,
+                    cursor_y,
+                    inner_w,
+                    featured_h,
+                    if is_active || is_kb {
+                        t.panel_2
+                    } else {
+                        inactive_card_bg
+                    },
+                )
+                .with_border(
+                    if is_active || is_kb {
+                        t.accent
+                    } else {
+                        t.border
+                    },
+                    2.0,
+                )
+                .with_z_layer(Z_POPOVER),
+            );
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{opt_id}_swatch"),
+                    "decoration",
+                    lx + 8.0,
+                    cursor_y + 9.0,
+                    8.0,
+                    8.0,
+                    if is_active {
+                        t.swatch
+                    } else {
+                        min_opt.tokens.swatch
+                    },
+                )
+                .with_border(ColorRgba::rgba(255, 255, 255, 102), 1.0)
+                .with_z_layer(Z_POPOVER),
+            );
+            let active_scheme_label = if is_active {
+                format!("Minimal · {}", theme.label)
+            } else {
+                "Minimal · Classic".to_owned()
+            };
+            push_text(
+                scene,
+                format!("{opt_id}_label"),
+                Rect::new(lx + 22.0, cursor_y + 6.0, (inner_w - 116.0).max(40.0), 15.0),
+                active_scheme_label,
+                11.0,
+                true,
+                t.text,
+                TextAlign::Left,
+                Z_POPOVER,
+            );
+            push_text(
+                scene,
+                format!("{opt_id}_tag"),
+                Rect::new(lx + inner_w - 92.0, cursor_y + 7.0, 84.0, 13.0),
+                "METRICS STRIP",
+                8.5,
+                true,
+                t.muted,
+                TextAlign::Right,
+                Z_POPOVER,
+            );
+            // Clickable top area selects Biome #1 directly; bottom row hosts scheme swatches + Custom.
+            push_hit(
+                hit_rects,
+                opt_id,
+                "popover_item",
+                lx,
+                cursor_y,
+                inner_w,
+                32.0,
+            );
+
+            let swatch_y = cursor_y + 38.0;
+            let swatch_size = 18.0;
+            let swatch_gap = 6.0;
+            let mut sx = lx + 8.0;
+            let custom_btn_w = 68.0;
+            let max_swatch_x = lx + inner_w - custom_btn_w - 12.0;
+            let active_scheme_id = theme
+                .color_scheme
+                .as_deref()
+                .unwrap_or(owo_packs::DEFAULT_COLOR_SCHEME_ID);
+
+            for scheme in &self.available_color_schemes {
+                if sx + swatch_size > max_swatch_x {
+                    break;
+                }
+                let scheme_hit_id = format!("palette_scheme_{}", scheme.id);
+                let is_cur_scheme =
+                    is_active && active_scheme_id.eq_ignore_ascii_case(&scheme.id);
+                let sw_bg = ColorRgba::rgba(
+                    scheme.palette.bg.r,
+                    scheme.palette.bg.g,
+                    scheme.palette.bg.b,
+                    scheme.palette.bg.a,
+                );
+                let sw_acc = ColorRgba::rgba(
+                    scheme.palette.accent.r,
+                    scheme.palette.accent.g,
+                    scheme.palette.accent.b,
+                    scheme.palette.accent.a,
+                );
+                scene.push_quad(
+                    SceneQuad::new(
+                        &scheme_hit_id,
+                        "popover_item",
+                        sx,
+                        swatch_y,
+                        swatch_size,
+                        swatch_size,
+                        sw_bg,
+                    )
+                    .with_border(
+                        if is_cur_scheme { t.accent } else { t.border_hi },
+                        if is_cur_scheme { 2.0 } else { 1.0 },
+                    )
+                    .with_z_layer(Z_POPOVER),
+                );
+                // Crisp 8x8 square accent dot inside each swatch (0px radius per Figma 5:61).
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{scheme_hit_id}_dot"),
+                        "decoration",
+                        sx + 5.0,
+                        swatch_y + 5.0,
+                        8.0,
+                        8.0,
+                        sw_acc,
+                    )
+                    .with_z_layer(Z_POPOVER),
+                );
+                push_hit(
+                    hit_rects,
+                    scheme_hit_id,
+                    "popover_item",
+                    sx,
+                    swatch_y,
+                    swatch_size,
+                    swatch_size,
+                );
+                sx += swatch_size + swatch_gap;
+            }
+
+            // `Custom…` pill button opening Settings -> Build Your Own Color Scheme builder.
+            let cust_x = lx + inner_w - custom_btn_w - 8.0;
+            let is_custom_active =
+                is_active && active_scheme_id.eq_ignore_ascii_case(owo_packs::CUSTOM_COLOR_SCHEME_ID);
+            scene.push_quad(
+                SceneQuad::new(
+                    "palette_scheme_customize",
+                    "popover_item",
+                    cust_x,
+                    swatch_y,
+                    custom_btn_w,
+                    swatch_size,
+                    if is_custom_active {
+                        t.accent
+                    } else {
+                        t.term_bg
+                    },
+                )
+                .with_border(
+                    if is_custom_active {
+                        t.accent
+                    } else {
+                        t.border_hi
+                    },
+                    1.0,
+                )
+                .with_z_layer(Z_POPOVER),
+            );
+            push_text(
+                scene,
+                "palette_scheme_customize_lbl",
+                Rect::new(cust_x + 2.0, swatch_y + 3.0, custom_btn_w - 4.0, 12.0),
+                "Custom…",
+                8.5,
+                true,
+                if is_custom_active {
+                    t.term_bg
+                } else {
+                    t.text
+                },
+                TextAlign::Center,
+                Z_POPOVER,
+            );
+            push_hit(
+                hit_rects,
+                "palette_scheme_customize",
+                "popover_item",
+                cust_x,
+                swatch_y,
+                custom_btn_w,
+                swatch_size,
+            );
+
+            cursor_y += featured_h + sep_gap;
+        }
+
+        let col_w = ((inner_w - card_gap) * 0.5).max(20.0);
+        for (grid_idx, (opt_idx, opt)) in other_opts.into_iter().enumerate() {
+            let col = grid_idx % 2;
+            let row = grid_idx / 2;
             let ox = lx + (col as f64) * (col_w + card_gap);
-            let oy = pop_y + 34.0 + (row as f64) * (card_h + card_gap);
+            let oy = cursor_y + (row as f64) * (card_h + card_gap);
             if oy + card_h > pop_y + pop_h - 6.0 {
                 break;
             }
             let is_active = opt.id == theme.palette_id;
-            let is_kb = self.palette_focused_idx == Some(idx);
+            let is_kb = self.palette_focused_idx == Some(opt_idx);
             let opt_id = format!("palette_opt_{}", opt.id);
             let opt_is_pixel = opt.chrome_style == ChromeStyle::Pixel;
             if is_kb {
@@ -2225,7 +2486,11 @@ impl TopBarState {
                 TextAlign::Left,
                 Z_POPOVER,
             );
-            let style_badge = if opt_is_pixel { "PIXEL" } else { "MINIMAL" };
+            let style_badge = if opt.show_habitat {
+                "HABITAT"
+            } else {
+                "CLASSIC"
+            };
             push_text(
                 scene,
                 format!("{opt_id}_tag"),

@@ -813,6 +813,15 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             sha256: placeholder_sha,
             skin: scene.skin.clone(),
             display_mode: chrome_style_wire_display_mode(scene.chrome_style).to_owned(),
+            chrome_style: Some(
+                match scene.chrome_style {
+                    ChromeStyle::Minimal => "minimal",
+                    ChromeStyle::Pixel => "pixel",
+                }
+                .to_owned(),
+            ),
+            slot_mode: Some(scene.slot_mode.as_str().to_owned()),
+            color_scheme: scene.color_scheme.clone(),
             render_ms: frame.render_ms,
             layout_rects: if req.include_layout_rects {
                 Some(canonical_rects.to_vec())
@@ -939,16 +948,23 @@ impl HeadlessCaptureState {
         }
     }
 
-    /// Validates a Boring palette ID against all canonical minimal palettes from `owo-packs`.
+    /// Validates a Biome #1 color scheme / palette ID against Biome #1 (`minimal`/`classic`),
+    /// its 5 canonical built-in presets from `owo-packs`, or `"custom"`.
     pub fn validate_palette(raw: &str) -> Result<String, String> {
         let norm = raw.trim().to_ascii_lowercase();
-        if owo_packs::is_builtin_minimal_biome(&norm) {
+        if owo_packs::is_builtin_minimal_biome(&norm)
+            || norm == owo_packs::CUSTOM_COLOR_SCHEME_ID
+            || owo_packs::builtin_color_scheme_by_id(&norm).is_some()
+        {
             Ok(norm)
         } else {
-            let expected: Vec<&str> = owo_packs::builtin_minimal_biomes()
-                .iter()
-                .map(|b| b.id.as_str())
-                .collect();
+            let mut expected: Vec<&str> = vec![owo_packs::DEFAULT_BIOME_ID];
+            expected.extend(
+                owo_packs::builtin_color_schemes()
+                    .iter()
+                    .map(|s| s.id.as_str()),
+            );
+            expected.push(owo_packs::CUSTOM_COLOR_SCHEME_ID);
             Err(format!(
                 "invalid --palette '{raw}' (expected one of: {})",
                 expected.join(", ")

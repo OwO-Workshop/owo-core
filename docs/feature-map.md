@@ -125,5 +125,16 @@ When any daemon has commit skew, a core daemon is offline, or a required permiss
 | Check/apply updates | `⌘M` → **Update Now** | `owo updater check` | `owo_updater_check` |
 | Request macOS permission | `⌘M` → **Request** / **Open Settings** | `owo <svc> request_permission --json '{"permission":"...","mode":"auto"}'` | `owo_<svc>_request_permission` |
 | Undo / rollback settings | `⌘,` → **Undo** / revision chip | `owo config undo` / `owo config rollback` | `owo_config_undo` / `owo_config_rollback` |
-| Switch Biome | `⌘,` → **Biome** picker (`display.biome`) | `owo config set display.biome=slate-dark` | `owo_config_set` |
+| Switch Biome | `⌘,` → **Biome** picker (`display.biome`) | `owo config set display.biome=minimal` | `owo_config_set` |
+| Select Biome #1 Color Scheme | Top Bar Biome popover swatches or `⌘,` → `display.color_scheme` | `owo config set display.color_scheme=paper-light` | `owo_config_set` |
+| Build Custom Color Scheme | `⌘,` → **Build Your Own Color Scheme** (`display.custom_palette`, WCAG 2.1 AA `>= 4.5:1`) | `owo config set display.color_scheme=custom display.custom_palette='{...}'` | `owo_config_set` |
+| Open System Monitor from Metrics Strip | Click the `268×92` **SYSTEM METRICS** strip in Biome #1 (`habitat_stage`) | `owo mux inject` (`habitat_stage`) | `owo_mux_inject` |
 | Toggle OwO Buddy | `⌘,` → **Buddy Actor Enabled** (`buddy.enabled`) | `owo config set buddy.enabled=false` | `owo_config_set` |
+
+## Unified Biomes, Biome #1 Color Schemes & Live System Metrics Strip
+
+There is no Fun/Boring product split: **Biome #1 (`minimal` / Minimal Classic)** ships alongside the 10 pixel habitat biomes (`#2–#11`) in one unified biome picker with identical Variant `#16` layout geometry (`canonical_rects` invariant). Biome #1 supports 5 built-in WCAG-AA color scheme presets (`slate-dark` default, `graphite`, `paper-light`, `nord-clean`, `high-contrast`), user saved presets (`~/.owo/global/palettes/*.json`, mode `0600`), and an interactive **Build Your Own** custom color scheme builder (`display.custom_palette`) that fails closed with a 3-part `Error/Cause/Fix` notice and zero `config_rev` mutation whenever hex syntax or WCAG 2.1 AA contrast (`>= 4.5:1`) fails.
+
+In Biome #1, the `268×92` left-rail top strip renders live **SYSTEM METRICS** (CPU with Apple Silicon P/E cluster split, RAM used/total, SSD used/total, active session count, truthful optional CTX/5H gauges, and `⌘M` hint) backed by `LiveDataPoller`, which parks unconditionally on a `Condvar` (`0.0%` idle CPU) whenever the Mux window is occluded, hidden, or minimized. Clicking the strip opens `⌘M` System Monitor.
+
+Replay Biome #1 color-scheme, WCAG-AA fail-closed, live metrics strip, and isolated UI/CLI/MCP parity with `cargo test --locked --all-features -p owo-mux --test biome_catalog_isolation --test control_parity biome1_color_scheme_and_wcag_parity -- --nocapture`.

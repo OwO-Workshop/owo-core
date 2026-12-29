@@ -102,6 +102,8 @@ pub struct BuddyServiceConfig {
     pub buddy_enabled: bool,
     pub display_audio: bool,
     pub display_biome: String,
+    pub display_color_scheme: String,
+    pub display_custom_palette: Option<Value>,
     pub initial_brain: BrainKind,
     pub active_buddy_id: Option<String>,
     pub owner_pid: i32,
@@ -117,7 +119,9 @@ impl BuddyServiceConfig {
             display_mode: String::new(),
             buddy_enabled: false,
             display_audio: false,
-            display_biome: "slate-dark".to_owned(),
+            display_biome: owo_packs::DEFAULT_BIOME_ID.to_owned(),
+            display_color_scheme: owo_packs::DEFAULT_COLOR_SCHEME_ID.to_owned(),
+            display_custom_palette: None,
             initial_brain: BrainKind::Code,
             active_buddy_id: None,
             owner_pid: pid,
@@ -173,6 +177,8 @@ pub struct AmbientBuddyState {
     pub pack_rev: u64,
     pub index_blake3: String,
     pub display_biome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_color_scheme: Option<String>,
     pub buddy_enabled: bool,
     #[serde(default)]
     pub habitat_active: bool,
@@ -239,6 +245,8 @@ pub struct BuddyStatusResult {
     pub version: String,
     pub buddy_enabled: bool,
     pub display_biome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_color_scheme: Option<String>,
     #[serde(default)]
     pub habitat_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,6 +447,8 @@ pub struct BuddyService {
     audio: AudioController,
     hw: HwDisplayPusher,
     display_biome: String,
+    display_color_scheme: String,
+    display_custom_palette: Option<Value>,
     buddy_enabled: bool,
     active_buddy_id: String,
     active_buddy_label: String,
@@ -489,6 +499,21 @@ impl BuddyService {
                 .unwrap_or_else(|| FALLBACK_BUDDY_ID.to_owned()),
         };
 
+        let persisted_color_scheme = if config.display_color_scheme == owo_packs::DEFAULT_COLOR_SCHEME_ID {
+            db.kv_get("display.color_scheme")?
+                .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| owo_packs::is_valid_color_scheme_slug(s))
+                .unwrap_or(config.display_color_scheme)
+        } else {
+            config.display_color_scheme
+        };
+        let persisted_custom_palette = match config.display_custom_palette {
+            Some(pal) => Some(pal),
+            None => db
+                .kv_get("display.custom_palette")?
+                .filter(|v| v.is_object() && owo_packs::validate_custom_palette_value(v).is_ok()),
+        };
+
         let models_dir = config.buddy_root.join(MODELS_SUBDIR);
         let mut brain = BuddyBrain::new_with_models_dir(config.initial_brain, models_dir);
         brain.set_quip_min_dwell_ms(DEFAULT_QUIP_MIN_DWELL_MS);
@@ -508,6 +533,8 @@ impl BuddyService {
             audio,
             hw: HwDisplayPusher::default(),
             display_biome: config.display_biome,
+            display_color_scheme: persisted_color_scheme,
+            display_custom_palette: persisted_custom_palette,
             buddy_enabled: config.buddy_enabled,
             active_buddy_id: persisted_active,
             active_buddy_label: "OwO Bot".to_owned(),
@@ -592,7 +619,9 @@ impl BuddyService {
         self.buddy_enabled && self.active_biome_shows_habitat()
     }
 
-    /// Resolves the active biome descriptor once from `PackIndexSnapshot.biomes` / `owo-packs`.
+    /// Resolves the active biome descriptor once from `PackIndexSnapshot.biomes` / `owo-packs`,
+    /// honoring `display.biome`, `display.color_scheme`, saved `$OWO_HOME/global/palettes/*.json`,
+    /// and validated `display.custom_palette`.
     #[must_use]
     pub fn active_biome_descriptor(&self) -> owo_packs::BiomeDescriptor {
         let normalized = self.display_biome.trim().to_ascii_lowercase();
@@ -601,7 +630,18 @@ impl BuddyService {
             .biomes
             .get(&self.display_biome)
             .or_else(|| snap.biomes.get(&normalized));
-        owo_packs::resolve_biome_palette(&self.display_biome, loaded)
+        let named_schemes = self
+            .buddy_root
+            .parent()
+            .map(owo_packs::load_custom_color_schemes_for_owo_home)
+            .unwrap_or_default();
+        owo_packs::resolve_biome_with_scheme(
+            &self.display_biome,
+            Some(&self.display_color_scheme),
+            self.display_custom_palette.as_ref(),
+            loaded,
+            &named_schemes,
+        )
     }
 
     #[must_use]
@@ -1141,6 +1181,7 @@ impl BuddyService {
             pack_rev: snap.pack_rev,
             index_blake3: snap.index_blake3.clone(),
             display_biome: self.display_biome.chars().take(64).collect(),
+            display_color_scheme: Some(self.display_color_scheme.chars().take(32).collect()),
             buddy_enabled: self.buddy_enabled,
             habitat_active: self.habitat_active(),
             active_biome_palette,
@@ -1270,6 +1311,7 @@ impl BuddyService {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             buddy_enabled: self.buddy_enabled,
             display_biome: self.display_biome.clone(),
+            display_color_scheme: Some(self.display_color_scheme.clone()),
             habitat_active: self.habitat_active(),
             active_biome_palette,
             active_buddy_id: self.active_buddy_id.clone(),
@@ -2189,10 +2231,55 @@ impl BuddyService {
                     "display.biome length must be 1..=64".into(),
                 ));
             }
-            if self.display_biome != biome {
-                self.display_biome = biome.to_owned();
+            let (effective_biome, legacy_scheme) = if let Some(specific) =
+                owo_packs::resolve_legacy_minimal_scheme_override(biome)
+            {
+                (owo_packs::DEFAULT_BIOME_ID, Some(specific))
+            } else if owo_packs::is_builtin_minimal_biome(biome) {
+                (owo_packs::DEFAULT_BIOME_ID, None)
+            } else {
+                (biome, None)
+            };
+            if self.display_biome != effective_biome {
+                self.display_biome = effective_biome.to_owned();
                 biome_changed = true;
                 effects.state_dirty = true;
+            }
+            if !cfg.contains_key("display.color_scheme") {
+                if let Some(inferred) = legacy_scheme {
+                    if self.display_color_scheme != inferred {
+                        self.display_color_scheme = inferred.to_owned();
+                        biome_changed = true;
+                        effects.state_dirty = true;
+                    }
+                }
+            }
+        }
+        if let Some(scheme) = cfg.get("display.color_scheme").and_then(Value::as_str) {
+            let norm = scheme.trim().to_ascii_lowercase();
+            if owo_packs::is_valid_color_scheme_slug(&norm) && self.display_color_scheme != norm {
+                self.display_color_scheme = norm;
+                biome_changed = true;
+                effects.state_dirty = true;
+            }
+        }
+        if let Some(custom_val) = cfg.get("display.custom_palette") {
+            if custom_val.is_null() {
+                if self.display_custom_palette.is_some() {
+                    self.display_custom_palette = None;
+                    biome_changed = true;
+                    effects.state_dirty = true;
+                }
+            } else if owo_packs::validate_custom_palette_value(custom_val).is_ok() {
+                if self.display_custom_palette.as_ref() != Some(custom_val) {
+                    self.display_custom_palette = Some(custom_val.clone());
+                    biome_changed = true;
+                    effects.state_dirty = true;
+                }
+            } else {
+                eprintln!(
+                    "owo-buddyd: ignoring invalid display.custom_palette (failed WCAG AA / color check); keeping LKG"
+                );
             }
         }
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {
@@ -2263,6 +2350,16 @@ impl BuddyService {
         if let Some(ref db) = self.db {
             if biome_changed {
                 db.kv_set("display.biome", &Value::String(self.display_biome.clone()))?;
+                db.kv_set(
+                    "display.color_scheme",
+                    &Value::String(self.display_color_scheme.clone()),
+                )?;
+                db.kv_set(
+                    "display.custom_palette",
+                    self.display_custom_palette
+                        .as_ref()
+                        .unwrap_or(&Value::Null),
+                )?;
             }
             if brain_changed {
                 db.kv_set(
@@ -2798,6 +2895,61 @@ pub fn run_owod_service_loop_with_wake(
     Ok(final_exit_reason)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct HubObservedKeys {
+    brain: bool,
+    color_scheme: bool,
+    custom_palette: bool,
+}
+
+fn apply_authoritative_hub_config_map(
+    service: &mut BuddyService,
+    cfg_map: &Map<String, Value>,
+    saw: &mut HubObservedKeys,
+) -> Result<BuddyEffects, BuddyError> {
+    let mut patched: Option<Map<String, Value>> = None;
+
+    if cfg_map.contains_key("buddy.brain") {
+        saw.brain = true;
+    } else if saw.brain {
+        saw.brain = false;
+        patched
+            .get_or_insert_with(|| cfg_map.clone())
+            .insert(
+                "buddy.brain".into(),
+                Value::String(BrainKind::Code.as_str().to_owned()),
+            );
+    }
+
+    if cfg_map.contains_key("display.color_scheme") {
+        saw.color_scheme = true;
+    } else if saw.color_scheme {
+        saw.color_scheme = false;
+        let inferred = cfg_map
+            .get("display.biome")
+            .and_then(Value::as_str)
+            .and_then(owo_packs::resolve_legacy_minimal_scheme_override)
+            .unwrap_or(owo_packs::DEFAULT_COLOR_SCHEME_ID);
+        patched
+            .get_or_insert_with(|| cfg_map.clone())
+            .insert(
+                "display.color_scheme".into(),
+                Value::String(inferred.to_owned()),
+            );
+    }
+
+    if cfg_map.contains_key("display.custom_palette") {
+        saw.custom_palette = true;
+    } else if saw.custom_palette {
+        saw.custom_palette = false;
+        patched
+            .get_or_insert_with(|| cfg_map.clone())
+            .insert("display.custom_palette".into(), Value::Null);
+    }
+
+    service.apply_config_map(patched.as_ref().unwrap_or(cfg_map))
+}
+
 /// Live `owod.sock` session state owned by [`run_owod_service_loop_with_wake`].
 struct BuddyLiveSession {
     /// Persistent full-duplex `owod.sock` connection host.
@@ -2808,8 +2960,8 @@ struct BuddyLiveSession {
     self_client_id: String,
     /// Highest `config_rev` observed or committed on this session.
     last_applied_config_rev: u64,
-    /// Tracks whether `owod` `config_kv` held `buddy.brain` so `config.undo` deletion reverts to default.
-    saw_hub_brain_key: bool,
+    /// Tracks hub-observed keys so `owo config undo` / `rollback 0` deletions revert cleanly.
+    saw_hub_keys: HubObservedKeys,
 }
 
 fn connect_buddy_session(
@@ -2871,11 +3023,10 @@ fn connect_buddy_session_inner(
         .get("config_rev")
         .and_then(Value::as_u64)
         .unwrap_or(host.hello().snapshot.config_rev);
-    let mut saw_hub_brain_key = false;
+    let mut saw_hub_keys = HubObservedKeys::default();
     if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
-        saw_hub_brain_key = cfg_map.contains_key("buddy.brain");
         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        let cfg_eff = guard.apply_config_map(cfg_map)?;
+        let cfg_eff = apply_authoritative_hub_config_map(&mut guard, cfg_map, &mut saw_hub_keys)?;
         startup_hw_effects.hw_calls.extend(cfg_eff.hw_calls);
         startup_hw_effects.audio_cmds.extend(cfg_eff.audio_cmds);
     }
@@ -2919,8 +3070,8 @@ fn connect_buddy_session_inner(
                 startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
             }
             if let Some(cfg_map) = snap.config.as_ref() {
-                saw_hub_brain_key = cfg_map.contains_key("buddy.brain");
-                let cfg_eff = guard.apply_config_map(cfg_map)?;
+                let cfg_eff =
+                    apply_authoritative_hub_config_map(&mut guard, cfg_map, &mut saw_hub_keys)?;
                 startup_hw_effects.hw_calls.extend(cfg_eff.hw_calls);
                 startup_hw_effects.audio_cmds.extend(cfg_eff.audio_cmds);
             }
@@ -2964,7 +3115,7 @@ fn connect_buddy_session_inner(
         pending_reqs,
         self_client_id,
         last_applied_config_rev,
-        saw_hub_brain_key,
+        saw_hub_keys,
     })
 }
 
@@ -3083,7 +3234,7 @@ fn serve_buddy_session_inner(
     let pending_reqs = &mut session.pending_reqs;
     let self_client_id = session.self_client_id.as_str();
     let last_applied_config_rev = &mut session.last_applied_config_rev;
-    let saw_hub_brain_key = &mut session.saw_hub_brain_key;
+    let saw_hub_keys = &mut session.saw_hub_keys;
     const TOK_STREAM: usize = 1;
     const TOK_WAKE: usize = 2;
 
@@ -3247,20 +3398,11 @@ fn serve_buddy_session_inner(
                             resync_effects.audio_cmds.extend(eff.audio_cmds);
                         }
                         if let Some(cfg_map) = snap.config.as_ref() {
-                            match if cfg_map.contains_key("buddy.brain") {
-                                *saw_hub_brain_key = true;
-                                guard.apply_config_map(cfg_map)
-                            } else if *saw_hub_brain_key {
-                                *saw_hub_brain_key = false;
-                                let mut defaulted = cfg_map.clone();
-                                defaulted.insert(
-                                    "buddy.brain".into(),
-                                    Value::String(BrainKind::Code.as_str().to_owned()),
-                                );
-                                guard.apply_config_map(&defaulted)
-                            } else {
-                                guard.apply_config_map(cfg_map)
-                            } {
+                            match apply_authoritative_hub_config_map(
+                                &mut guard,
+                                cfg_map,
+                                saw_hub_keys,
+                            ) {
                                 Ok(cfg_eff) => {
                                     resync_effects.hw_calls.extend(cfg_eff.hw_calls);
                                     resync_effects.audio_cmds.extend(cfg_eff.audio_cmds);
@@ -3413,7 +3555,7 @@ fn serve_buddy_session_inner(
                             )))
                         }) {
                             Ok(cfg_res) => {
-                                *saw_hub_brain_key = true;
+                                saw_hub_keys.brain = true;
                                 if let Some(rev) =
                                     cfg_res.get("config_rev").and_then(Value::as_u64)
                                 {
@@ -3536,22 +3678,7 @@ fn serve_buddy_session_inner(
                     if let Some(Value::Object(cfg_map)) = result.get("config") {
                         let apply_res = {
                             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                            if cfg_map.contains_key("buddy.brain") {
-                                *saw_hub_brain_key = true;
-                                guard.apply_config_map(cfg_map)
-                            } else if *saw_hub_brain_key {
-                                // `buddy.brain` was explicitly removed from `config_kv` (e.g.
-                                // `owo config undo` / `config.rollback 0`): revert to default `code`.
-                                *saw_hub_brain_key = false;
-                                let mut defaulted = cfg_map.clone();
-                                defaulted.insert(
-                                    "buddy.brain".into(),
-                                    Value::String(BrainKind::Code.as_str().to_owned()),
-                                );
-                                guard.apply_config_map(&defaulted)
-                            } else {
-                                guard.apply_config_map(cfg_map)
-                            }
+                            apply_authoritative_hub_config_map(&mut guard, cfg_map, saw_hub_keys)
                         };
                         match apply_res {
                             Ok(effects) => {

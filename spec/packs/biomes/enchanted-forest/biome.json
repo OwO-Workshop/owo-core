@@ -4,8 +4,8 @@
   "name": "Enchanted Forest",
   "short_label": "Forest",
   "tag": "SHROOMS + SPORE",
-  "mode": "pixel",
   "chrome_style": "pixel",
+  "slot_mode": "habitat",
   "show_habitat": true,
   "palette": {
     "bg": "#0b130e",

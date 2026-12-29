@@ -182,4 +182,44 @@ final class BiomeCatalogParityTests: XCTestCase {
         XCTAssertNotEqual(minPrims, slatePrims, "custom-minimal camera overlay must use its own tokens, not slate-dark")
         XCTAssertNotNil(compositor.renderOverlayCGImage(state: minCamState, width: 640, height: 360, catalog: catalogWithMin))
     }
+
+    func testTicket596Biome1CustomColorSchemeAndWcagFailClosedEvenUnderNativeMinimalOnly() throws {
+        let validCustom = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.biome": .string("minimal"),
+                "display.color_scheme": .string("custom"),
+                "display.custom_palette": .object([
+                    "bg": .string("#0b1020"),
+                    "panel": .string("#141b30"),
+                    "text": .string("#f8fafc"),
+                    "accent": .string("#38bdf8"),
+                ]),
+            ]),
+        ])
+        XCTAssertEqual(validCustom.displayBiome, "minimal")
+        XCTAssertEqual(validCustom.displayColorScheme, "custom")
+
+        let enforcedGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: true, environment: [:])
+        let reg = SpeakSkinRegistry(initialBiome: "minimal", skinGuard: enforcedGuard)
+        reg.applyConfig(validCustom)
+        XCTAssertEqual(reg.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(reg.currentSkin.themeTokens.panel, RGBA8Color(r: 0x14, g: 0x1B, b: 0x30))
+        XCTAssertEqual(reg.currentSkin.themeTokens.accent, RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8))
+
+        // Low-contrast custom palette fails closed back to canonical slate-dark.
+        let lowContrast = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.biome": .string("minimal"),
+                "display.color_scheme": .string("custom"),
+                "display.custom_palette": .object([
+                    "bg": .string("#111111"),
+                    "text": .string("#222222"),
+                ]),
+            ]),
+        ])
+        reg.applyConfig(lowContrast)
+        let slateTokens = SpeakSkinRegistry(initialBiome: "minimal").currentSkin.themeTokens
+        XCTAssertEqual(reg.currentSkin.themeTokens.bg, slateTokens.bg)
+        XCTAssertEqual(reg.currentSkin.themeTokens.text, slateTokens.text)
+    }
 }

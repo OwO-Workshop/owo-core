@@ -1051,6 +1051,11 @@ fn scan_buddy_root(
         });
         match result {
             Ok((biome, staged, loaded_props)) => {
+                // Skip retired pre-#596 minimal preset directories left on disk after upgrade;
+                // those 5 presets now live inside Biome #1 (`minimal`).
+                if owo_packs::is_canonical_color_scheme_id(&biome.id) {
+                    continue;
+                }
                 let id = biome.id.clone();
                 acc.assets.extend(staged);
                 for p in &loaded_props {

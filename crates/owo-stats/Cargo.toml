@@ -3,7 +3,7 @@ name = "owo-stats"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tiny (< 1 MB RSS) Zone B1 Tier 0 fallback Boring stats card daemon gated strictly on hw.display_active"
+description = "Tiny (< 1 MB RSS) Zone B1 Tier 0 fallback System Metrics AMOLED stats card daemon gated strictly on hw.display_active"
 publish = false
 
 [lib]
@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 libc.workspace = true
 owo-ctl.workspace = true
+owo-packs = { path = "../owo-packs" }
 serde.workspace = true
 serde_json.workspace = true
 

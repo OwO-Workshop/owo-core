@@ -636,8 +636,13 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
             "Control Plane / owod",
         ]
     );
-    assert_eq!(settings.visible_entries().len(), 32);
+    assert_eq!(settings.visible_entries().len(), 34);
     assert!(!settings.reduce_motion());
+    settings.sync_available_biomes(&[
+        "minimal".to_owned(),
+        "ancient-temple".to_owned(),
+        "space".to_owned(),
+    ]);
 
     // Segmented/toggle button clicks: biome cycle x2, audio, reduce_motion -> 4 revisions.
     assert!(settings.apply_click("settings_val_display.biome_cycle", 100));
@@ -783,7 +788,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
         .iter()
         .find(|e| e.key == "display.biome")
         .ok_or("missing display.biome")?;
-    assert_eq!(biome_entry.current_value, json!("graphite"));
+    assert_eq!(biome_entry.current_value, json!("ancient-temple"));
 
     // Secret redaction + Boring mode zero ornaments check.
     settings.ingest_component_manifest(&json!({
@@ -1633,14 +1638,16 @@ fn ticket_123_runtime_bridge_ingests_live_schema_manifests_and_config_values() -
     let _ = rt.apply_config_map(cfg.as_object().ok_or("cfg obj")?)?;
 
     let settings = rt.shell().settings();
-    // Built-in Mux enum options must survive owod generic string schema.
+    // Built-in Mux enum options must survive owod generic string schema, and legacy alias
+    // `display.biome = "nord-clean"` normalizes to Biome #1 (`minimal`) + `display.color_scheme = "nord-clean"`.
     let biome_e = settings
         .entries()
         .iter()
         .find(|e| e.key == "display.biome")
         .ok_or("missing display.biome")?;
-    assert!(biome_e.options.contains(&"nord-clean".to_owned()));
-    assert_eq!(biome_e.current_value, json!("nord-clean"));
+    assert!(biome_e.options.contains(&"minimal".to_owned()));
+    assert_eq!(biome_e.current_value, json!("minimal"));
+    assert_eq!(settings.display_color_scheme(), "nord-clean");
 
     let log_lvl = settings
         .entries()

@@ -9,8 +9,9 @@ pub mod gate;
 pub mod metrics;
 
 pub use card::{
-    build_boring_card_draw_cmds, format_cpu_cluster_text, format_pct_opt, rgb8_to_rgb565,
-    StatsCardFrame, CARD_HEIGHT, CARD_WIDTH, FALLBACK_TIER, FALLBACK_TIER_NAME,
+    build_boring_card_draw_cmds, build_stats_card_draw_cmds, format_cpu_cluster_text,
+    format_pct_opt, rgb8_to_rgb565, StatsCardFrame, StatsCardPalette, CARD_HEIGHT, CARD_WIDTH,
+    FALLBACK_TIER, FALLBACK_TIER_NAME,
 };
 pub use daemon::{create_wake_pair, Reactor, ReactorReady, StatsDaemon, WakeHandle, WakePair};
 pub use error::StatsError;

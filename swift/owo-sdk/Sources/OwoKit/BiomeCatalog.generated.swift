@@ -3,16 +3,15 @@
 // Regenerate with: python3 -B scripts/gen_biome_catalog.py
 
 extension BiomeCatalog {
-    /// Canonical minimal clean-studio biomes shipped in `spec/packs/biomes/` (5 packs).
-    public static let canonicalMinimal: [BiomeDescriptor] = [
-        BiomeDescriptor(
+    /// Canonical Biome #1 color scheme presets shipped in `spec/packs/biomes/minimal/biome.json` (5 presets).
+    public static let canonicalColorSchemes: [BiomeColorSchemePreset] = [
+        BiomeColorSchemePreset(
             id: "slate-dark",
             name: "Slate Dark",
             shortLabel: "Slate Dark",
             tag: "DEFAULT DARK",
-            chromeStyle: .minimal,
-            showHabitat: false,
-            palette: BiomePaletteTokens(
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x0F, g: 0x11, b: 0x17),
                 surface: BiomeRGBA8(r: 0x12, g: 0x15, b: 0x1D),
                 panel: BiomeRGBA8(r: 0x16, g: 0x19, b: 0x22),
@@ -35,14 +34,13 @@ extension BiomeCatalog {
                 isLight: false
             )
         ),
-        BiomeDescriptor(
+        BiomeColorSchemePreset(
             id: "graphite",
             name: "Graphite",
             shortLabel: "Graphite",
             tag: "NEUTRAL MONO",
-            chromeStyle: .minimal,
-            showHabitat: false,
-            palette: BiomePaletteTokens(
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x14, g: 0x14, b: 0x16),
                 surface: BiomeRGBA8(r: 0x17, g: 0x17, b: 0x1B),
                 panel: BiomeRGBA8(r: 0x1C, g: 0x1C, b: 0x20),
@@ -65,14 +63,13 @@ extension BiomeCatalog {
                 isLight: false
             )
         ),
-        BiomeDescriptor(
+        BiomeColorSchemePreset(
             id: "paper-light",
             name: "Paper Light",
             shortLabel: "Paper Light",
-            tag: "HIGH-CONTRAST",
-            chromeStyle: .minimal,
-            showHabitat: false,
-            palette: BiomePaletteTokens(
+            tag: "LIGHT STUDIO",
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0xF3, g: 0xF4, b: 0xF6),
                 surface: BiomeRGBA8(r: 0xF8, g: 0xF9, b: 0xFB),
                 panel: BiomeRGBA8(r: 0xFF, g: 0xFF, b: 0xFF),
@@ -95,14 +92,13 @@ extension BiomeCatalog {
                 isLight: true
             )
         ),
-        BiomeDescriptor(
+        BiomeColorSchemePreset(
             id: "nord-clean",
             name: "Nord Clean",
             shortLabel: "Nord Clean",
             tag: "ARCTIC SLATE",
-            chromeStyle: .minimal,
-            showHabitat: false,
-            palette: BiomePaletteTokens(
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x24, g: 0x29, b: 0x33),
                 surface: BiomeRGBA8(r: 0x27, g: 0x2C, b: 0x36),
                 panel: BiomeRGBA8(r: 0x2E, g: 0x34, b: 0x40),
@@ -125,14 +121,13 @@ extension BiomeCatalog {
                 isLight: false
             )
         ),
-        BiomeDescriptor(
+        BiomeColorSchemePreset(
             id: "high-contrast",
             name: "High Contrast",
             shortLabel: "High Contrast",
             tag: "WCAG AAA",
-            chromeStyle: .minimal,
-            showHabitat: false,
-            palette: BiomePaletteTokens(
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x00, g: 0x00, b: 0x00),
                 surface: BiomeRGBA8(r: 0x0A, g: 0x0A, b: 0x0D),
                 panel: BiomeRGBA8(r: 0x0A, g: 0x0A, b: 0x0D),
@@ -157,6 +152,45 @@ extension BiomeCatalog {
         ),
     ]
 
+    /// Canonical minimal biome(s) shipped in `spec/packs/biomes/` (1 pack: Biome #1 Minimal).
+    public static let canonicalMinimal: [BiomeDescriptor] = [
+        BiomeDescriptor(
+            id: "minimal",
+            name: "Minimal",
+            shortLabel: "Minimal",
+            tag: "CLASSIC · METRICS",
+            chromeStyle: .minimal,
+            slotMode: .metrics,
+            showHabitat: false,
+            colorScheme: "slate-dark",
+            defaultColorScheme: "slate-dark",
+            colorSchemes: canonicalColorSchemes,
+            palette:
+            BiomePaletteTokens(
+                bg: BiomeRGBA8(r: 0x0F, g: 0x11, b: 0x17),
+                surface: BiomeRGBA8(r: 0x12, g: 0x15, b: 0x1D),
+                panel: BiomeRGBA8(r: 0x16, g: 0x19, b: 0x22),
+                panel2: BiomeRGBA8(r: 0x1E, g: 0x22, b: 0x2E),
+                chrome: BiomeRGBA8(r: 0x1A, g: 0x1E, b: 0x29),
+                termBg: BiomeRGBA8(r: 0x0C, g: 0x0E, b: 0x13),
+                border: BiomeRGBA8(r: 0x2B, g: 0x32, b: 0x42),
+                borderHi: BiomeRGBA8(r: 0x42, g: 0x4D, b: 0x66),
+                text: BiomeRGBA8(r: 0xE6, g: 0xEA, b: 0xF2),
+                muted: BiomeRGBA8(r: 0x8B, g: 0x95, b: 0xA8),
+                accent: BiomeRGBA8(r: 0x5B, g: 0x8D, b: 0xEF),
+                accent2: BiomeRGBA8(r: 0x38, g: 0xBD, b: 0xF8),
+                ok: BiomeRGBA8(r: 0x34, g: 0xD3, b: 0x99),
+                warn: BiomeRGBA8(r: 0xF5, g: 0x9E, b: 0x0B),
+                err: BiomeRGBA8(r: 0xF8, g: 0x71, b: 0x71),
+                idle: BiomeRGBA8(r: 0x6B, g: 0x72, b: 0x80),
+                swatch: BiomeRGBA8(r: 0x5B, g: 0x8D, b: 0xEF),
+                glow: BiomeRGBA8(r: 0x5B, g: 0x8D, b: 0xEF, a: 0x2E),
+                borderPx: 1.0,
+                isLight: false
+            )
+        ),
+    ]
+
     /// Canonical pixel biomes shipped in `spec/packs/biomes/` (10 packs).
     public static let canonicalPixel: [BiomeDescriptor] = [
         BiomeDescriptor(
@@ -165,8 +199,13 @@ extension BiomeCatalog {
             shortLabel: "Temple",
             tag: "TORCH + MOSS",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x14, g: 0x10, b: 0x0D),
                 surface: BiomeRGBA8(r: 0x1F, g: 0x19, b: 0x15),
                 panel: BiomeRGBA8(r: 0x1F, g: 0x19, b: 0x15),
@@ -195,8 +234,13 @@ extension BiomeCatalog {
             shortLabel: "Xmas",
             tag: "SNOW + PINE",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x12, g: 0x17, b: 0x14),
                 surface: BiomeRGBA8(r: 0x24, g: 0x19, b: 0x14),
                 panel: BiomeRGBA8(r: 0x24, g: 0x19, b: 0x14),
@@ -225,8 +269,13 @@ extension BiomeCatalog {
             shortLabel: "Studio",
             tag: "PEGBOARD",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x17, g: 0x14, b: 0x12),
                 surface: BiomeRGBA8(r: 0x23, g: 0x1F, b: 0x1C),
                 panel: BiomeRGBA8(r: 0x23, g: 0x1F, b: 0x1C),
@@ -255,8 +304,13 @@ extension BiomeCatalog {
             shortLabel: "Arcade",
             tag: "CRT + NEON",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x0B, g: 0x06, b: 0x14),
                 surface: BiomeRGBA8(r: 0x15, g: 0x0C, b: 0x26),
                 panel: BiomeRGBA8(r: 0x15, g: 0x0C, b: 0x26),
@@ -285,8 +339,13 @@ extension BiomeCatalog {
             shortLabel: "Ocean",
             tag: "KELP + SONAR",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x04, g: 0x13, b: 0x1A),
                 surface: BiomeRGBA8(r: 0x08, g: 0x20, b: 0x2C),
                 panel: BiomeRGBA8(r: 0x08, g: 0x20, b: 0x2C),
@@ -315,8 +374,13 @@ extension BiomeCatalog {
             shortLabel: "Forest",
             tag: "SHROOMS + SPORE",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x0B, g: 0x13, b: 0x0E),
                 surface: BiomeRGBA8(r: 0x15, g: 0x21, b: 0x18),
                 panel: BiomeRGBA8(r: 0x15, g: 0x21, b: 0x18),
@@ -345,8 +409,13 @@ extension BiomeCatalog {
             shortLabel: "July 4th",
             tag: "FIREWORKS + BUNTING",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x0B, g: 0x11, b: 0x24),
                 surface: BiomeRGBA8(r: 0x13, g: 0x1C, b: 0x38),
                 panel: BiomeRGBA8(r: 0x13, g: 0x1C, b: 0x38),
@@ -375,8 +444,13 @@ extension BiomeCatalog {
             shortLabel: "Spooky",
             tag: "PUMPKINS + BATS",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x12, g: 0x0C, b: 0x1A),
                 surface: BiomeRGBA8(r: 0x1D, g: 0x13, b: 0x2B),
                 panel: BiomeRGBA8(r: 0x1D, g: 0x13, b: 0x2B),
@@ -405,8 +479,13 @@ extension BiomeCatalog {
             shortLabel: "Sakura",
             tag: "SHOJI + LANTERN",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x17, g: 0x0D, b: 0x12),
                 surface: BiomeRGBA8(r: 0x24, g: 0x14, b: 0x1B),
                 panel: BiomeRGBA8(r: 0x24, g: 0x14, b: 0x1B),
@@ -435,8 +514,13 @@ extension BiomeCatalog {
             shortLabel: "Space",
             tag: "PCB + LEDS",
             chromeStyle: .pixel,
+            slotMode: .habitat,
             showHabitat: true,
-            palette: BiomePaletteTokens(
+            colorScheme: nil,
+            defaultColorScheme: nil,
+            colorSchemes: [],
+            palette:
+            BiomePaletteTokens(
                 bg: BiomeRGBA8(r: 0x07, g: 0x0B, b: 0x14),
                 surface: BiomeRGBA8(r: 0x0E, g: 0x17, b: 0x26),
                 panel: BiomeRGBA8(r: 0x0E, g: 0x17, b: 0x26),

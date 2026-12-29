@@ -261,7 +261,9 @@ public struct MacrosStudioRenderState: Sendable, Equatable {
         ui: MacrosStudioUIState
     ) -> MacrosStudioRenderState {
         let effectiveBiome = ui.themeOverrideBiome ?? snapshot.appliedConfig.displayBiome
-        let theme = MacrosBiomePalette.resolve(biome: effectiveBiome)
+        let theme = ui.themeOverrideBiome != nil
+            ? MacrosBiomePalette.resolve(biome: effectiveBiome)
+            : MacrosBiomePalette.resolve(from: snapshot.appliedConfig)
         let pixelChrome = theme.usesPixelChrome
 
         let syncBadgeText: String
@@ -1051,6 +1053,8 @@ public final class MacrosStudioStore {
         snapshot = next
 
         if next.appliedConfig.displayBiome != previous.appliedConfig.displayBiome
+            || next.appliedConfig.displayColorScheme != previous.appliedConfig.displayColorScheme
+            || next.appliedConfig.displayCustomPalette != previous.appliedConfig.displayCustomPalette
             || next.appliedConfig.configRev != previous.appliedConfig.configRev
         {
             ui.themeOverrideBiome = nil

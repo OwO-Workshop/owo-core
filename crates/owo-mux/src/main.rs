@@ -4585,7 +4585,7 @@ mod macos_window {
                     let occluded = occ == WindowOcclusionState::Occluded;
                     let was_occluded = if let Ok(mut rt) = ui.runtime.lock() {
                         let prev = rt.pacer().is_occluded();
-                        rt.pacer_mut().set_occluded(occluded);
+                        rt.set_window_occluded(occluded);
                         prev
                     } else {
                         false
@@ -4921,7 +4921,7 @@ mod macos_window {
                     let occluded = occ == WindowOcclusionState::Occluded;
                     if occluded {
                         if let Ok(mut rt) = ui.runtime.lock() {
-                            rt.pacer_mut().set_occluded(true);
+                            rt.set_window_occluded(true);
                         }
                         ui.sched.park_for_occlusion();
                         ui.surface.mark_gpu_resources_volatile();
@@ -4999,7 +4999,7 @@ mod macos_window {
                                 ui.sched.dirty = true;
                             }
 
-                            rt.pacer_mut().set_occluded(false);
+                            rt.set_window_occluded(false);
                             let fun_ambient = resolve_fun_ambient_state(&rt, now_ms);
                             let has_blinking =
                                 rt.has_blinking_status_pip() || rt.has_blinking_terminal_cursor();

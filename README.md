@@ -14,8 +14,8 @@ Unified Rust Cargo workspace for **The OwO Line v2 ("Playfully Powerful")** — 
 
 120Hz Apple Silicon **Metal GPU** (`MetalSceneRenderer` + `CAMetalLayer`, with CPU `SceneRasterTarget` fallback) multi-agent terminal cockpit:
 
-- **4 Boring Enterprise Palettes:** `slate-dark`, `graphite`, `paper-light`, and `nord-clean` — shipped 100% Boring by default with zero Fun assets on disk.
-- **10 Fun Biomes:** Loaded dynamically from runtime packs under `~/.owo/packs/biomes/` and `~/.owo/buddy/`.
+- **Biome #1 — Minimal / Classic (`minimal`, default):** Ships with 5 selectable color schemes (`slate-dark`, `graphite`, `paper-light`, `nord-clean`, `high-contrast`), a WCAG 2.1 AA Build-Your-Own custom color scheme editor (`display.color_scheme`, `display.custom_palette`), and a live `268×92` System Metrics strip (CPU + P/E split, RAM, SSD, sessions, `⌘M`) backed by `0.0%` idle polling when hidden.
+- **10 Habitat Biomes (#2–#11):** Loaded dynamically from runtime packs under `~/.owo/packs/biomes/` and `~/.owo/buddy/`.
 - **Unified Top-5+1 `AgentProfile` Registry:** First-class support for `agy`, `claude`, `codex`, `gemini`, `opencode`, and `aider` (plus `kimi`, `grok`, and `generic_shell`), driving live `CTX`, `5H`, `7D`, and `PACE` telemetry with strict Pillar 6 silent omission when a metric is unavailable.
 - **Fast Multi-Session Workflow:** `Tab` session cycling across live `owo-ptyd` PTYs, `⌘M` Monitor / `⌘M ×2` Wire Inspector, headless `--headless` capture/inject parity, and a double-click `OwO Mux.app` macOS bundle (`scripts/package-mux-app.sh`).
 
@@ -24,7 +24,7 @@ Unified Rust Cargo workspace for **The OwO Line v2 ("Playfully Powerful")** — 
 Optional Zone B1 zero-network Fun companion daemon (`service_id = "buddy"`):
 
 - **Local Metal LLM Brain:** Runs quantized **Qwen2.5-1.5B-Instruct** (or `--tiny` **0.5B**) GGUF weights locally on Apple Silicon via `candle` (`scripts/fetch-buddy-model.sh` fetches weights outside Zone B1), with deterministic `Code` and `Off` fallback modes.
-- **Live Reactions & Sprites:** Event-driven reactions, scrolling quip bubble, and **16 sprites** following the `owo.sprite.v1` contract. Self-exits to `0 MB` RAM whenever `display.mode == "boring"`.
+- **Live Reactions & Sprites:** Event-driven reactions, scrolling quip bubble, and **16 sprites** following the `owo.sprite.v1` contract. Self-exits to `0 MB` RAM whenever Biome #1 (`minimal`) is active or `buddy.enabled == false`.
 
 ## Hourly cutting-edge updates
 
@@ -112,7 +112,7 @@ brew install --cask owo-mux
 | `owo-cli` | Thin `owo` CLI & `owo mcp` bridge (zero `rusqlite`; routes over `owod.sock` + offline `owo doctor` / `owo rollback`) |
 | `owo-ptyd` | Headless PTY session host in an independent LaunchAgent domain (`4 MiB` scrollback ring, survives `owod` upgrades) |
 | `owo-authd` | Local fleet authentication service (`service_id = "auth"`) |
-| `owo-stats` | Tiny (`< 1 MB` RSS) Tier 0 Boring stats card daemon gated on `hw.display_active` (`service_id = "stats"`) |
+| `owo-stats` | Tiny (`< 1 MB` RSS) Tier 0 System Metrics fallback card daemon gated on `hw.display_active` (`service_id = "stats"`) |
 | `owo-packs` | Palette, biome, and `owo.sprite.v1` pack parser & validator |
 | `owo-ssh-bridge` | Signed Zone B2 SSH transport bridge reserved for remote host routing |
 | `owo-hw-broker` | Display-blind USB HID/CDC hardware broker, 4-tier surface lease stack, headless capture/inject, and `owo hw sim` (`service_id = "hw"`) |

@@ -4973,6 +4973,7 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
                 label: label.into(),
                 tag: "RUNTIME PACK".into(),
                 chrome_style: ChromeStyle::Pixel,
+                slot_mode: owo_packs::SlotMode::Habitat,
                 show_habitat: true,
                 tokens: base_tokens,
                 biome_art: None,
@@ -5028,10 +5029,11 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
     let _ = submit_helper(&mut shell, "switch to forest biome", &clock)?;
     assert_eq!(shell.active_biome_id(), "enchanted-forest");
 
-    // 3. Switching back to minimal biome via `/biome nord` updates chrome_style to Minimal.
+    // 3. Switching back to Biome #1 minimal + nord-clean scheme via `/biome nord` updates chrome_style to Minimal.
     let _ = submit_helper(&mut shell, "/biome nord", &clock)?;
     assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
-    assert_eq!(shell.active_biome_id(), "nord-clean");
+    assert_eq!(shell.active_biome_id(), "minimal");
+    assert_eq!(shell.active_color_scheme(), "nord-clean");
 
     // 4. `/status`, `/tickets`, `/artifacts`, `/speak`, `/help`, `/new <name>`, `/refresh`, `/settings`.
     let _ = submit_helper(&mut shell, "/status", &clock)?;
@@ -5039,7 +5041,7 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
         shell
             .helper_lines()
             .iter()
-            .any(|l| l.text.contains("biome nord-clean"))
+            .any(|l| l.text.contains("biome minimal (nord-clean)"))
     );
 
     shell.right_panel_mut().is_open = false;
@@ -5090,7 +5092,7 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
         shell
             .helper_lines()
             .iter()
-            .any(|l| l.text.contains("/biome") && l.text.contains("/mode"))
+            .any(|l| l.text.contains("/biome") && l.text.contains("/scheme"))
     );
 
     let settings_res = submit_helper(&mut shell, "open settings", &clock)?;
@@ -7075,6 +7077,7 @@ fn ticket_213_helper_fuzzy_biome_matching_and_nl_fallthrough() -> TestResult {
                 label: label.into(),
                 tag: "TEST PACK".into(),
                 chrome_style: ChromeStyle::Pixel,
+                slot_mode: owo_packs::SlotMode::Habitat,
                 show_habitat: true,
                 tokens: base_tokens,
                 biome_art: None,

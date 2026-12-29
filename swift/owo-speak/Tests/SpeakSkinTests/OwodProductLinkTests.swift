@@ -678,7 +678,8 @@ final class OwodProductLinkTests: XCTestCase {
         wait(for: [clientWrote], timeout: 4.0)
         XCTAssertNil(serverErr.get())
         XCTAssertFalse(productWrites.items.contains("display.biome"))
-        XCTAssertEqual(clientWrites.items.last, "display.biome=nord-clean")
+        XCTAssertTrue(clientWrites.items.contains("display.biome=minimal"))
+        XCTAssertEqual(clientWrites.items.last, "display.color_scheme=nord-clean")
         link.signalStop()
     }
 
@@ -834,7 +835,10 @@ final class OwodProductLinkTests: XCTestCase {
         DispatchQueue.global().async {
             do {
                 let reply = try actions.call("skin_set", ["skin": .string("graphite")])
-                if reply["display_biome"]?.stringValue == "graphite" || reply["skin"]?.stringValue == "graphite" {
+                if (reply["display_biome"]?.stringValue == "minimal"
+                    && reply["display_color_scheme"]?.stringValue == "graphite")
+                    || reply["skin"]?.stringValue == "graphite"
+                {
                     skinReplied.fulfill()
                 } else {
                     uiErr.set("unexpected skin_set reply: \(reply)")
@@ -849,7 +853,8 @@ final class OwodProductLinkTests: XCTestCase {
         XCTAssertNil(uiErr.get(), uiErr.get() ?? "")
         XCTAssertNil(serverErr.get(), serverErr.get() ?? "")
         XCTAssertFalse(productWrites.items.contains("display.biome"))
-        XCTAssertTrue(clientWrites.items.contains("display.biome=graphite"))
+        XCTAssertTrue(clientWrites.items.contains("display.biome=minimal"))
+        XCTAssertTrue(clientWrites.items.contains("display.color_scheme=graphite"))
         link.signalStop()
     }
 

@@ -947,7 +947,7 @@ fn live_owod_hub_registration_shm_minigame_and_clean_shutdown(
     minimal_args.insert("buddy.enabled".into(), json!(false));
     let sync_res = call_buddy(&mut client, "config_sync", minimal_args)?;
     assert_eq!(sync_res["habitat_active"], json!(false));
-    assert_eq!(sync_res["display_biome"], json!("slate-dark"));
+    assert_eq!(sync_res["display_biome"], json!("minimal"));
 
     let mut ask_args = Map::new();
     ask_args.insert("prompt".into(), json!("open settings"));
@@ -2037,11 +2037,11 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
         ),
         (
             "go boring mode",
-            json!({"type": "set_biome", "biome": "slate-dark"}),
+            json!({"type": "set_biome", "biome": "minimal"}),
         ),
         (
             "clean theme",
-            json!({"type": "set_biome", "biome": "slate-dark"}),
+            json!({"type": "set_biome", "biome": "minimal"}),
         ),
         (
             "switch buddy to byte",
@@ -3758,7 +3758,7 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     let models_dir = buddy_root.join("models");
     let _ = write_stub_model_files(&models_dir)?;
     let _ = write_pincer_buddy(&buddy_root, 18)?;
-    for biome_id in ["slate-dark", "ancient-temple", "nord-clean"] {
+    for biome_id in ["minimal", "ancient-temple"] {
         copy_dir_recursive(
             &workspace_root().join("spec/packs/biomes").join(biome_id),
             &tmp.path().join("packs/biomes").join(biome_id),
@@ -3774,7 +3774,7 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     assert!(!svc.habitat_active());
     assert!(!svc.active_biome_shows_habitat());
     assert!(!svc.status().buddy_enabled);
-    assert_eq!(svc.status().display_biome, "slate-dark");
+    assert_eq!(svc.status().display_biome, "minimal");
 
     // Wire a lazy-loading mock LlmWorker (`0 MB` until first `buddy.ask`).
     let (mock_backend, mock_stats) = MockLlmBackend::new(
@@ -4049,7 +4049,9 @@ fn wave_b2_helper_brain_online_in_minimal_biomes_and_habitat_amoled_audio_gating
     assert!(rsvc.habitat_active());
     assert!(!rstats.loaded.load(Ordering::SeqCst));
 
-    let toggled_off = toggled_on.replace("\"show_habitat\": true", "\"show_habitat\": false");
+    let toggled_off = toggled_on
+        .replace("\"show_habitat\": true", "\"show_habitat\": false")
+        .replace("\"slot_mode\": \"habitat\"", "\"slot_mode\": \"metrics\"");
     fs::write(&biome_json_path, &toggled_off)?;
     let reload_off = rsvc.dispatch_action("buddy.pack_reload", &Map::new())?;
     assert!(!rsvc.habitat_active());
@@ -4432,5 +4434,79 @@ fn config_undo_after_set_brain_on_unseeded_hub_reverts_live_brain_to_code(
     stop.store(true, Ordering::Release);
     let _ = handle.join();
     hub_server.stop();
+    Ok(())
+}
+
+#[test]
+fn ticket_596_buddy_resolves_biome1_presets_and_custom_palette_for_oled(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("ticket-596-biome1-custom");
+    let buddy_root = tmp.path().join("buddy");
+    let clock = FakeClock::new(200_000);
+    let cfg = BuddyServiceConfig::new(buddy_root);
+    let (mut svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+
+    assert_eq!(svc.status().display_biome, "minimal");
+    assert_eq!(
+        svc.status().display_color_scheme.as_deref(),
+        Some("slate-dark")
+    );
+    assert!(!svc.habitat_active());
+
+    // Switch Biome #1 color scheme preset to `paper-light`.
+    let mut preset_cfg = Map::new();
+    preset_cfg.insert("display.biome".into(), json!("minimal"));
+    preset_cfg.insert("display.color_scheme".into(), json!("paper-light"));
+    let _ = svc.apply_config_map(&preset_cfg)?;
+    assert_eq!(svc.status().display_biome, "minimal");
+    assert_eq!(
+        svc.status().display_color_scheme.as_deref(),
+        Some("paper-light")
+    );
+    let paper_oled = owo_buddyd::hw_push::resolve_oled_biome_palette_with_scheme(
+        "minimal",
+        Some("paper-light"),
+        None,
+        None,
+    );
+    assert_eq!(paper_oled.label, "PAPER LIGHT");
+
+    // Apply WCAG-AA custom palette via `display.color_scheme="custom"` + `display.custom_palette`.
+    let custom_pal = json!({
+        "bg": "#0b1020",
+        "surface": "#12182b",
+        "chrome": "#182038",
+        "term_bg": "#080c18",
+        "border": "#2a3556",
+        "text": "#f1f5f9",
+        "muted": "#94a3b8",
+        "accent": "#38bdf8",
+        "accent2": "#a78bfa"
+    });
+    let mut custom_cfg = Map::new();
+    custom_cfg.insert("display.biome".into(), json!("minimal"));
+    custom_cfg.insert("display.color_scheme".into(), json!("custom"));
+    custom_cfg.insert("display.custom_palette".into(), custom_pal.clone());
+    let _ = svc.apply_config_map(&custom_cfg)?;
+    assert_eq!(svc.status().display_color_scheme.as_deref(), Some("custom"));
+    let custom_oled = owo_buddyd::hw_push::resolve_oled_biome_palette_with_scheme(
+        "minimal",
+        Some("custom"),
+        Some(&custom_pal),
+        None,
+    );
+    assert_eq!(custom_oled.label, "CUSTOM");
+    assert_eq!(custom_oled.accent_rgb, (0x38, 0xbd, 0xf8));
+
+    // Legacy alias `display.biome = "nord-clean"` normalizes smoothly to Biome #1 + `nord-clean`.
+    let mut legacy_cfg = Map::new();
+    legacy_cfg.insert("display.biome".into(), json!("nord-clean"));
+    let _ = svc.apply_config_map(&legacy_cfg)?;
+    assert_eq!(svc.status().display_biome, "minimal");
+    assert_eq!(
+        svc.status().display_color_scheme.as_deref(),
+        Some("nord-clean")
+    );
     Ok(())
 }

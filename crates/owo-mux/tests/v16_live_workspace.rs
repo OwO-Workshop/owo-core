@@ -3651,7 +3651,7 @@ fn ticket_189_helper_real_agent_runner_e2e_thinking_async_reply_and_badge() -> T
     assert_eq!(seen[0].prompt, "why is my build failing?");
     assert_eq!(seen[0].cwd, dir);
     assert!(seen[0].workspace_summary.contains("mode=minimal"));
-    assert!(seen[0].workspace_summary.contains("theme=slate-dark"));
+    assert!(seen[0].workspace_summary.contains("theme=minimal"));
     assert!(seen[0].workspace_summary.contains("sessions="));
 
     // 5. `helper.agent` config switches badge to CLAUDE, CODEX, and CODE · 0 MB when off.
@@ -6706,6 +6706,7 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
                 label: label.into(),
                 tag: "TEST PACK".into(),
                 chrome_style: ChromeStyle::Pixel,
+                slot_mode: owo_packs::SlotMode::Habitat,
                 show_habitat: true,
                 tokens: base_tokens,
                 biome_art: None,
@@ -6953,7 +6954,8 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
             50_500,
         ));
         assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
-        assert_eq!(shell.active_biome_id(), "slate-dark");
+        assert_eq!(shell.active_biome_id(), "minimal");
+        assert_eq!(shell.active_color_scheme(), "slate-dark");
 
         // open_settings
         assert!(shell.apply_buddy_ask_response(
@@ -7168,6 +7170,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
             label: "Halloween".into(),
             tag: "TEST PACK".into(),
             chrome_style: ChromeStyle::Pixel,
+            slot_mode: owo_packs::SlotMode::Habitat,
             show_habitat: true,
             tokens: base_tokens,
             biome_art: None,
@@ -9444,14 +9447,15 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         serde_json::to_vec_pretty(&buddy_manifest)?,
     )?;
 
-    // 1. Unified Biome picker lists all 5 minimal packs + 10 pixel biomes & preserves strict geometry.
+    // 1. Unified Biome picker lists Biome #1 (Minimal + 5 color schemes) + 10 pixel biomes & preserves strict geometry.
     let mut rt = MuxRuntime::new_demo(
         ManualClock::new(10_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
     )?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
-    assert_eq!(rt.shell().active_biome_id(), "slate-dark");
+    assert_eq!(rt.shell().active_biome_id(), "minimal");
+    assert_eq!(rt.shell().active_color_scheme(), "slate-dark");
     assert_eq!(rt.chrome_style(), ChromeStyle::Minimal);
     assert!(!rt.habitat_active());
 
@@ -9464,24 +9468,30 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         .collect();
     assert_eq!(
         biome_cards.len(),
-        15,
-        "unified picker must list 5 minimal + 10 pixel biomes"
+        11,
+        "unified picker must list Biome #1 (minimal) + 10 pixel biomes"
     );
-    for required in [
-        "slate-dark",
-        "graphite",
-        "paper-light",
-        "nord-clean",
-        "high-contrast",
-        "ancient-temple",
-        "space",
-    ] {
+    for required in ["minimal", "ancient-temple", "space"] {
         assert!(
             biome_cards.contains(&required),
             "unified biome picker missing '{required}'"
         );
     }
-    // Settings view `display.biome` must expose the exact same 15 unified biomes & cycle cleanly,
+    for scheme_id in [
+        "slate-dark",
+        "graphite",
+        "paper-light",
+        "nord-clean",
+        "high-contrast",
+    ] {
+        assert!(
+            min_rects
+                .iter()
+                .any(|r| r.id == format!("palette_scheme_{scheme_id}")),
+            "unified biome picker missing Biome #1 color scheme swatch '{scheme_id}'"
+        );
+    }
+    // Settings view `display.biome` must expose the exact same 11 unified biomes & cycle cleanly,
     // while ignoring retired legacy keys (`display.mode`, `display.palette`, `display.theme`).
     let settings_biome_opts = rt
         .shell()
@@ -9494,10 +9504,10 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         .clone();
     assert_eq!(
         settings_biome_opts.len(),
-        15,
-        "Settings display.biome must list 5 minimal + 10 pixel biomes"
+        11,
+        "Settings display.biome must list Biome #1 minimal + 10 pixel biomes"
     );
-    assert!(settings_biome_opts.iter().any(|s| s == "slate-dark"));
+    assert!(settings_biome_opts.iter().any(|s| s == "minimal"));
     assert!(settings_biome_opts.iter().any(|s| s == "ancient-temple"));
     let bad_cfg = rt.apply_config_map(
         json!({
@@ -9516,7 +9526,7 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
     );
     assert_eq!(
         rt.shell().active_biome_id(),
-        "slate-dark",
+        "minimal",
         "invalid display.biome must preserve LKG biome"
     );
     assert!(
@@ -9535,8 +9545,8 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         .settings_mut()
         .apply_click("settings_val_display.biome_cycle", 10_005));
     rt.shell_mut().sync_shell_from_settings();
-    assert_eq!(rt.shell().active_biome_id(), "graphite");
-    assert!(rt.shell_mut().select_biome_recorded("slate-dark", 10_006));
+    assert_eq!(rt.shell().active_biome_id(), "ancient-temple");
+    assert!(rt.shell_mut().select_biome_recorded("minimal", 10_006));
 
     // Helper `/buddy picker` in minimal `slate-dark` must NOT open an invisible BuddyPicker modal,
     // and `/biome ancient-temple` must record exactly ONE Settings revision so single-step Undo reverts cleanly.
@@ -9593,8 +9603,8 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
     rt.shell_mut().sync_shell_from_settings();
     assert_eq!(
         rt.shell().active_biome_id(),
-        "slate-dark",
-        "single-step Settings Undo after /biome must restore slate-dark"
+        "minimal",
+        "single-step Settings Undo after /biome must restore minimal"
     );
     assert!(
         min_scene
@@ -9722,7 +9732,7 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
     // submitting a Helper prompt with `helper.agent = "buddy"` triggers `service.start("buddy")`!
     {
         let mut guard = live_rt.lock().map_err(|_| "live_rt lock")?;
-        assert_eq!(guard.shell().active_biome_id(), "slate-dark");
+        assert_eq!(guard.shell().active_biome_id(), "minimal");
         assert_eq!(guard.chrome_style(), ChromeStyle::Minimal);
         let _ = guard.apply_config_map(
             json!({ "helper.agent": "buddy" })

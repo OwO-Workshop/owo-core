@@ -531,24 +531,23 @@ fn palette_registry_matches_prototype_16_short_labels_tags_and_tokens() -> Resul
         assert_eq!(resolved.short_label, short_label);
     }
 
-    let expected_boring = [
+    let expected_schemes = [
         ("slate-dark", "Slate Dark", "DEFAULT DARK"),
         ("graphite", "Graphite", "NEUTRAL MONO"),
-        ("paper-light", "Paper Light", "HIGH-CONTRAST"),
+        ("paper-light", "Paper Light", "LIGHT STUDIO"),
         ("nord-clean", "Nord Clean", "ARCTIC SLATE"),
+        ("high-contrast", "High Contrast", "WCAG AAA"),
     ];
 
-    for (id, label, tag) in expected_boring {
-        let desc = reg
-            .get(id)
-            .ok_or_else(|| format!("missing boring palette {id}"))?;
-        assert_eq!(desc.label, label, "label for {id}");
-        assert_eq!(desc.tag, tag, "tag for {id}");
+    for (id, label, tag) in expected_schemes {
+        let scheme = reg
+            .get_color_scheme(id)
+            .ok_or_else(|| format!("missing Biome #1 color scheme {id}"))?;
+        assert_eq!(scheme.name, label, "label for {id}");
+        assert_eq!(scheme.tag, tag, "tag for {id}");
     }
 
-    let paper = reg
-        .get("paper-light")
-        .ok_or("missing paper-light")?;
+    let paper = reg.resolve_with_scheme("minimal", Some("paper-light"), None);
     assert_eq!(paper.tokens.bg, ColorRgba::rgb(0xf3, 0xf4, 0xf6));
     assert_eq!(paper.tokens.panel, ColorRgba::rgb(0xff, 0xff, 0xff));
     assert_eq!(paper.tokens.accent, ColorRgba::rgb(0x25, 0x63, 0xeb));

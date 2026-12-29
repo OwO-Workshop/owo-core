@@ -73,14 +73,24 @@ pub(crate) fn is_minimal_biome_slug(slug: &str) -> bool {
 }
 
 fn find_installed_minimal_biome(available_biomes: &[String]) -> Option<String> {
-    owo_packs::builtin_minimal_biomes()
+    if available_biomes
         .iter()
-        .find_map(|cand| {
-            available_biomes
-                .iter()
-                .find(|b| b.eq_ignore_ascii_case(&cand.id))
-                .map(|b| b.to_ascii_lowercase())
-        })
+        .any(|b| b.eq_ignore_ascii_case(owo_packs::DEFAULT_BIOME_ID))
+    {
+        return Some(owo_packs::DEFAULT_BIOME_ID.to_owned());
+    }
+    if let Some(found) = owo_packs::builtin_color_schemes().iter().find_map(|cand| {
+        available_biomes
+            .iter()
+            .find(|b| b.eq_ignore_ascii_case(&cand.id))
+            .map(|b| b.to_ascii_lowercase())
+    }) {
+        return Some(found);
+    }
+    available_biomes
+        .iter()
+        .find(|b| is_minimal_biome_slug(b))
+        .map(|b| b.to_ascii_lowercase())
 }
 
 fn find_installed_pixel_biome(available_biomes: &[String]) -> Option<String> {
@@ -517,7 +527,7 @@ fn code_ask(
     if let Some(style) = match_mode_intent(&lower, &words) {
         let (biome, reply, default_quip, pose) = if style == "minimal" {
             let biome = find_installed_minimal_biome(&ctx.available_biomes)
-                .unwrap_or_else(|| "slate-dark".to_owned());
+                .unwrap_or_else(|| owo_packs::DEFAULT_BIOME_ID.to_owned());
             (
                 biome.clone(),
                 format!("{buddy_name}: Switching to clean minimal biome {biome}."),
@@ -1118,6 +1128,22 @@ pub fn parse_and_validate_ask_json(
     Ok((reply, pose, quip, action))
 }
 
+fn is_biome_or_scheme_allowed(norm: &str, available_biomes: &[String]) -> bool {
+    if norm.is_empty() {
+        return false;
+    }
+    if available_biomes
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(norm))
+    {
+        return true;
+    }
+    let minimal_available = available_biomes
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(owo_packs::DEFAULT_BIOME_ID));
+    minimal_available && owo_packs::builtin_color_scheme_by_id(norm).is_some()
+}
+
 /// Validates a parsed [`WorkspaceAction`] fail-closed against OwO allowlists and optional
 /// `workspace_context` (`components` and `tiles`).
 #[must_use]
@@ -1129,11 +1155,8 @@ pub fn validate_workspace_action(
     match action {
         WorkspaceAction::SetBiome { biome } => {
             let norm = biome.trim().to_ascii_lowercase();
-            let valid = !norm.is_empty()
-                && available_biomes
-                    .iter()
-                    .any(|b| b.eq_ignore_ascii_case(&norm));
-            valid.then_some(WorkspaceAction::SetBiome { biome: norm })
+            is_biome_or_scheme_allowed(&norm, available_biomes)
+                .then_some(WorkspaceAction::SetBiome { biome: norm })
         }
         WorkspaceAction::SetMode { mode } => {
             // Translate legacy model-hallucinated `set_mode` fail-closed into an installed biome.
@@ -2001,6 +2024,20 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
         }
     }
 
+    // When Biome #1 (`minimal`) is installed, also recognize its 5 built-in color scheme presets.
+    if available_biomes
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(owo_packs::DEFAULT_BIOME_ID))
+    {
+        for scheme in owo_packs::builtin_color_schemes() {
+            let s_lower = scheme.id.to_ascii_lowercase();
+            let spaced = s_lower.replace('-', " ");
+            if lower.contains(&s_lower) || lower.contains(&spaced) {
+                return Some(s_lower);
+            }
+        }
+    }
+
     const BIOME_SYNONYMS: &[(&str, &[&str])] = &[
         (
             "halloween",
@@ -2085,10 +2122,7 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
     ];
 
     for (biome_id, synonyms) in BIOME_SYNONYMS {
-        if !available_biomes
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(biome_id))
-        {
+        if !is_biome_or_scheme_allowed(biome_id, available_biomes) {
             continue;
         }
         if words.iter().any(|w| matches_fuzzy(w, synonyms)) {

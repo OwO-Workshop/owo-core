@@ -129,46 +129,59 @@ fn write_custom_sunset_pack(owo_home: &Path, bg_css: &str, poof_ms: u64) -> Test
 fn mux_palette_registry_matches_owo_packs_canonical_catalog_including_high_contrast() -> TestResult {
     let reg = PaletteRegistry::new();
     let expected_minimal = owo_packs::builtin_minimal_biomes();
-    assert_eq!(expected_minimal.len(), 5);
-    assert_eq!(reg.all_biomes().len(), 5);
+    assert_eq!(expected_minimal.len(), 1);
+    assert_eq!(reg.all_biomes().len(), 1);
+    assert_eq!(reg.color_schemes().len(), 5);
 
-    for desc in expected_minimal {
-        let mux_desc = reg
-            .get(&desc.id)
-            .ok_or_else(|| format!("missing minimal biome '{}' in PaletteRegistry", desc.id))?;
-        assert_eq!(mux_desc.chrome_style, ChromeStyle::Minimal);
-        assert!(!mux_desc.show_habitat);
+    let minimal_desc = reg
+        .get("minimal")
+        .ok_or("missing Biome #1 'minimal' in PaletteRegistry")?;
+    assert_eq!(minimal_desc.chrome_style, ChromeStyle::Minimal);
+    assert!(!minimal_desc.show_habitat);
+    assert_eq!(minimal_desc.slot_mode, owo_packs::SlotMode::Metrics);
+
+    for scheme in owo_packs::builtin_color_schemes() {
+        let resolved = reg.resolve_with_scheme("minimal", Some(&scheme.id), None);
+        assert_eq!(resolved.chrome_style, ChromeStyle::Minimal);
+        assert!(!resolved.show_habitat);
+        assert_eq!(resolved.slot_mode, owo_packs::SlotMode::Metrics);
+        assert_eq!(resolved.color_scheme.as_deref(), Some(scheme.id.as_str()));
         assert_eq!(
-            mux_desc.tokens.bg,
-            ColorRgba::rgba(desc.palette.bg.r, desc.palette.bg.g, desc.palette.bg.b, desc.palette.bg.a)
-        );
-        assert_eq!(
-            mux_desc.tokens.panel,
+            resolved.tokens.bg,
             ColorRgba::rgba(
-                desc.palette.panel.r,
-                desc.palette.panel.g,
-                desc.palette.panel.b,
-                desc.palette.panel.a
+                scheme.palette.bg.r,
+                scheme.palette.bg.g,
+                scheme.palette.bg.b,
+                scheme.palette.bg.a
             )
         );
         assert_eq!(
-            mux_desc.tokens.accent,
+            resolved.tokens.panel,
             ColorRgba::rgba(
-                desc.palette.accent.r,
-                desc.palette.accent.g,
-                desc.palette.accent.b,
-                desc.palette.accent.a
+                scheme.palette.panel.r,
+                scheme.palette.panel.g,
+                scheme.palette.panel.b,
+                scheme.palette.panel.a
             )
         );
         assert_eq!(
-            HeadlessCaptureState::validate_palette(&desc.id)?,
-            desc.id,
+            resolved.tokens.accent,
+            ColorRgba::rgba(
+                scheme.palette.accent.r,
+                scheme.palette.accent.g,
+                scheme.palette.accent.b,
+                scheme.palette.accent.a
+            )
+        );
+        assert_eq!(
+            HeadlessCaptureState::validate_palette(&scheme.id)?,
+            scheme.id,
             "HeadlessCaptureState::validate_palette must accept '{}'",
-            desc.id
+            scheme.id
         );
     }
 
-    assert!(reg.get("high-contrast").is_some());
+    assert!(reg.get_color_scheme("high-contrast").is_some());
     assert_eq!(
         parse_color_rgba("rgb(28, 16, 36)")?,
         ColorRgba::rgb(28, 16, 36)
@@ -413,5 +426,208 @@ fn isolated_owod_syncs_custom_biome_display_blind_and_pack_rev_hot_reloads_mux()
     assert_eq!(biome_poof_duration_ms(Some(&art_rev2)), 380);
 
     server.stop();
+    Ok(())
+}
+
+#[test]
+fn ticket_596_biome1_color_scheme_builder_metrics_strip_and_layout_invariant() -> TestResult {
+    let tmp = TempDir::new("ticket-596-builder")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
+    let clock = ManualClock::new(50_000);
+
+    let mut shell = BoringShell::new();
+    let report = shell.load_runtime_packs_from(tmp.path());
+    assert!(report.notices.is_empty());
+    assert_eq!(shell.active_biome_id(), "minimal");
+    assert_eq!(shell.active_color_scheme(), "slate-dark");
+
+    // 1. Strict Layout Invariant: Biome #1 (`minimal` + live System Metrics strip) vs
+    //    Habitat Biome (`ancient-temple`) must have bit-for-bit identical canonical rects!
+    let (min_scene, min_rects) = shell.build_scene(1440, 900, 1.0, 1_000)?;
+    assert_eq!(min_scene.slot_mode, owo_packs::SlotMode::Metrics);
+    assert_eq!(min_scene.color_scheme.as_deref(), Some("slate-dark"));
+    assert!(min_scene.texts.iter().any(|t| t.text == "SYSTEM METRICS"));
+    for retired in ["clean-studio", "0.0% idle", "0 MB", "owo-buddy: paused"] {
+        assert!(
+            !min_scene.texts.iter().any(|t| t.text == retired),
+            "retired placeholder '{retired}' leaked into System Metrics strip"
+        );
+    }
+
+    assert!(shell.select_biome("ancient-temple"));
+    let (hab_scene, hab_rects) = shell.build_scene(1440, 900, 1.0, 2_000)?;
+    assert_eq!(hab_scene.slot_mode, owo_packs::SlotMode::Habitat);
+    assert_eq!(hab_scene.color_scheme, None);
+
+    for canonical_id in [
+        "top_bar",
+        "left_rail",
+        "habitat_stage",
+        "terminal_viewport",
+        "right_panel",
+    ] {
+        let a = min_rects
+            .iter()
+            .find(|r| r.id == canonical_id)
+            .ok_or_else(|| format!("missing minimal rect {canonical_id}"))?;
+        let b = hab_rects
+            .iter()
+            .find(|r| r.id == canonical_id)
+            .ok_or_else(|| format!("missing habitat rect {canonical_id}"))?;
+        assert!((a.x - b.x).abs() < f64::EPSILON, "{canonical_id}.x drifted");
+        assert!((a.y - b.y).abs() < f64::EPSILON, "{canonical_id}.y drifted");
+        assert!(
+            (a.width - b.width).abs() < f64::EPSILON,
+            "{canonical_id}.width drifted"
+        );
+        assert!(
+            (a.height - b.height).abs() < f64::EPSILON,
+            "{canonical_id}.height drifted"
+        );
+    }
+
+    // 2. Switch back to Biome #1, click `habitat_stage` -> opens ⌘M System Monitor.
+    assert!(shell.select_biome("minimal"));
+    let click_stage = shell.inject_batch(
+        &owo_ctl::InjectBatchParams {
+            events: vec![owo_ctl::InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("habitat_stage".into()),
+                meta: false,
+            }],
+            surface: Some("mux".into()),
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(click_stage
+        .dispatched
+        .iter()
+        .any(|h| h.action == "click:habitat_stage->open_monitor"));
+    assert_eq!(shell.monitor_wire().mode(), owo_mux::MonitorOverlay::Monitor);
+    shell.monitor_wire_mut().close();
+
+    // 3. Open Biome picker -> click `palette_scheme_customize` -> opens Build Your Own in Settings.
+    let _ = shell.inject_batch(
+        &owo_ctl::InjectBatchParams {
+            events: vec![
+                owo_ctl::InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("top_bar_palette_picker".into()),
+                    meta: false,
+                },
+                owo_ctl::InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("palette_scheme_customize".into()),
+                    meta: false,
+                },
+            ],
+            surface: Some("mux".into()),
+            extra: Map::new(),
+        },
+        &clock,
+    )?;
+    assert!(shell.settings().is_open);
+
+    // 4. Low-contrast custom palette fails closed with inline WCAG AA error and 0 config_rev mutation.
+    let rev_before = shell.settings().config_rev();
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("bg", "#111111");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("text", "#222222");
+    assert!(shell
+        .settings_mut()
+        .apply_custom_palette_draft(51_000)
+        .is_err());
+    assert_eq!(shell.settings().config_rev(), rev_before);
+    assert!(shell
+        .settings()
+        .custom_palette_error()
+        .is_some_and(|e| e.contains("WCAG") || e.contains("contrast")));
+
+    // 5. Valid high-contrast custom palette applies cleanly, renders in scene, and saves 0600 JSON preset.
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("bg", "#0b1020");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("surface", "#12182b");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("chrome", "#182038");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("term_bg", "#080c18");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("border", "#2a3556");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("text", "#f1f5f9");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("muted", "#94a3b8");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("accent", "#38bdf8");
+    shell
+        .settings_mut()
+        .set_custom_palette_draft_token("accent2", "#a78bfa");
+    assert!(shell
+        .settings_mut()
+        .apply_custom_palette_draft(52_000)
+        .is_ok());
+    shell.sync_shell_from_settings();
+    assert_eq!(shell.active_biome_id(), "minimal");
+    assert_eq!(shell.active_color_scheme(), "custom");
+    assert_eq!(shell.resolved_theme().tokens.bg, ColorRgba::rgb(0x0b, 0x10, 0x20));
+    assert_eq!(
+        shell.resolved_theme().tokens.accent,
+        ColorRgba::rgb(0x38, 0xbd, 0xf8)
+    );
+
+    // 6. Single Undo after Apply atomically restores previous biome + color_scheme + custom_palette.
+    assert!(shell.settings_mut().undo_last().is_some());
+    shell.sync_shell_from_settings();
+    assert_eq!(shell.active_biome_id(), "minimal");
+    assert_eq!(shell.active_color_scheme(), "slate-dark");
+    assert!(shell.settings().display_custom_palette().is_none());
+
+    // 7. Save Preset while on a pixel biome switches cleanly to Biome #1 + saved preset (never snaps back),
+    //    writes 0600 file into temp `$OWO_HOME/global/palettes/`, and registers it.
+    assert!(shell.select_biome_recorded("cyber-arcade", 52_500));
+    assert_eq!(shell.active_biome_id(), "cyber-arcade");
+    assert!(shell
+        .settings_mut()
+        .apply_click("settings_custom_palette_save", 53_000));
+    shell.sync_shell_from_settings();
+    assert_eq!(
+        shell.active_biome_id(),
+        "minimal",
+        "Save Preset from pixel biome must switch to Biome #1 instead of snapping back"
+    );
+    assert_eq!(shell.active_color_scheme(), "custom-1");
+    let saved_files: Vec<_> = fs::read_dir(tmp.path().join("global").join("palettes"))?
+        .flatten()
+        .collect();
+    assert_eq!(saved_files.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = saved_files[0].metadata()?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "saved custom preset must be mode 0600");
+    }
+
     Ok(())
 }

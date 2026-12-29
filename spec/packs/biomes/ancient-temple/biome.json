@@ -4,8 +4,8 @@
   "name": "Ancient Temple",
   "short_label": "Temple",
   "tag": "TORCH + MOSS",
-  "mode": "pixel",
   "chrome_style": "pixel",
+  "slot_mode": "habitat",
   "show_habitat": true,
   "palette": {
     "bg": "#14100d",

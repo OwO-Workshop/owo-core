@@ -4,8 +4,8 @@
   "name": "Sakura Shrine",
   "short_label": "Sakura",
   "tag": "SHOJI + LANTERN",
-  "mode": "pixel",
   "chrome_style": "pixel",
+  "slot_mode": "habitat",
   "show_habitat": true,
   "palette": {
     "bg": "#170d12",

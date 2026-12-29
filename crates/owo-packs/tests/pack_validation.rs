@@ -1550,29 +1550,48 @@ fn habitat_diorama_poof_validation_and_asset_refs() -> Result<(), Box<dyn std::e
 fn ticket_537_chrome_style_minimal_and_pixel_shipped_packs_validate() -> TestResult {
     let biomes_root = repo_root().join("spec/packs/biomes");
 
-    for id in ["slate-dark", "graphite", "paper-light", "nord-clean"] {
-        let validated = validate_pack(&biomes_root.join(id), true)?;
-        assert_eq!(validated.kind, PackKind::Biome);
-        let PackManifest::Biome(biome) = validated.manifest else {
-            return Err(format!("{id}: expected Biome manifest").into());
-        };
-        assert_eq!(biome.id, id);
-        assert_eq!(biome.chrome_style, Some(ChromeStyle::Minimal));
-        assert_eq!(biome.show_habitat, Some(false));
-        assert_eq!(biome.effective_chrome_style(), ChromeStyle::Minimal);
-        assert!(!biome.effective_show_habitat());
-        assert_eq!(biome.speak_pill_skin.as_deref(), Some("minimal"));
-        assert_eq!(
-            biome.frame_style.as_ref().and_then(|f| f.border_radius),
-            Some(4)
-        );
-        assert!(wcag_contrast_ratio(&biome.palette.text, &biome.palette.bg)? >= MIN_WCAG_AA_CONTRAST);
+    let validated = validate_pack(&biomes_root.join("minimal"), true)?;
+    assert_eq!(validated.kind, PackKind::Biome);
+    let PackManifest::Biome(biome) = validated.manifest else {
+        return Err("minimal: expected Biome manifest".into());
+    };
+    assert_eq!(biome.id, "minimal");
+    assert_eq!(biome.chrome_style, Some(ChromeStyle::Minimal));
+    assert_eq!(biome.slot_mode, Some(owo_packs::SlotMode::Metrics));
+    assert_eq!(biome.show_habitat, Some(false));
+    assert_eq!(biome.effective_chrome_style(), ChromeStyle::Minimal);
+    assert_eq!(biome.effective_slot_mode(), owo_packs::SlotMode::Metrics);
+    assert!(!biome.effective_show_habitat());
+    assert_eq!(biome.speak_pill_skin.as_deref(), Some("minimal"));
+    assert_eq!(
+        biome.frame_style.as_ref().and_then(|f| f.border_radius),
+        Some(4)
+    );
+    let schemes = biome
+        .color_schemes
+        .as_ref()
+        .ok_or("minimal: missing color_schemes presets")?;
+    let scheme_ids: Vec<&str> = schemes.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        scheme_ids,
+        vec![
+            "slate-dark",
+            "graphite",
+            "paper-light",
+            "nord-clean",
+            "high-contrast"
+        ]
+    );
+    for scheme in schemes {
         assert!(
-            wcag_contrast_ratio(&biome.palette.text, &biome.palette.surface)?
+            wcag_contrast_ratio(&scheme.palette.text, &scheme.palette.bg)? >= MIN_WCAG_AA_CONTRAST
+        );
+        assert!(
+            wcag_contrast_ratio(&scheme.palette.text, &scheme.palette.surface)?
                 >= MIN_WCAG_AA_CONTRAST
         );
         assert!(
-            wcag_contrast_ratio(&biome.palette.text, &biome.palette.chrome)?
+            wcag_contrast_ratio(&scheme.palette.text, &scheme.palette.chrome)?
                 >= MIN_WCAG_AA_CONTRAST
         );
     }
@@ -1747,22 +1766,39 @@ fn builtin_biome_catalog_matches_every_shipped_manifest_on_disk() -> TestResult 
         .collect();
     catalog_ids.sort();
     assert_eq!(catalog_ids, disk_ids);
-    assert_eq!(owo_packs::builtin_minimal_biomes().len(), 5);
-    assert_eq!(owo_packs::builtin_all_biomes().len(), 15);
+    assert_eq!(owo_packs::builtin_minimal_biomes().len(), 1);
+    assert_eq!(owo_packs::builtin_pixel_biomes().len(), 10);
+    assert_eq!(owo_packs::builtin_all_biomes().len(), 11);
+    assert_eq!(owo_packs::builtin_color_schemes().len(), 5);
 
-    // High-contrast is canonical minimal with WCAG AAA contrast.
-    let hc = owo_packs::builtin_biome_by_id("high-contrast")
-        .ok_or("missing high-contrast in catalog")?;
-    assert_eq!(hc.chrome_style, ChromeStyle::Minimal);
-    assert!(!hc.show_habitat);
+    // Biome #1 ("minimal") carries slot_mode=metrics, show_habitat=false, and all 5 presets.
+    let minimal = owo_packs::builtin_minimal_biome();
+    assert_eq!(minimal.id, "minimal");
+    assert_eq!(minimal.chrome_style, ChromeStyle::Minimal);
+    assert_eq!(minimal.slot_mode, owo_packs::SlotMode::Metrics);
+    assert!(!minimal.show_habitat);
+    assert_eq!(minimal.default_color_scheme.as_deref(), Some("slate-dark"));
+    assert_eq!(
+        owo_packs::builtin_biome_by_id("classic"),
+        Some(minimal),
+        "classic must alias Biome #1 minimal"
+    );
+
+    // High-contrast is a Biome #1 color scheme preset with WCAG AAA contrast + legacy alias support.
+    let hc = owo_packs::builtin_color_scheme_by_id("high-contrast")
+        .ok_or("missing high-contrast preset in Biome #1")?;
     assert!(owo_packs::is_builtin_minimal_biome("high-contrast"));
     assert_eq!(hc.palette.bg, owo_packs::Rgba8::rgb(0, 0, 0));
     assert_eq!(hc.palette.text, owo_packs::Rgba8::rgb(255, 255, 255));
     assert_eq!(hc.palette.accent, owo_packs::Rgba8::rgb(0xff, 0xd6, 0x0a));
+    let hc_resolved = owo_packs::resolve_biome_palette("high-contrast", None);
+    assert_eq!(hc_resolved.id, "minimal");
+    assert_eq!(hc_resolved.color_scheme.as_deref(), Some("high-contrast"));
+    assert_eq!(hc_resolved.palette.bg, owo_packs::Rgba8::rgb(0, 0, 0));
 
     // Paper Light preserves Variant #16 pure white panel fill.
-    let paper = owo_packs::builtin_biome_by_id("paper-light")
-        .ok_or("missing paper-light in catalog")?;
+    let paper = owo_packs::builtin_color_scheme_by_id("paper-light")
+        .ok_or("missing paper-light preset in Biome #1")?;
     assert_eq!(paper.palette.panel, owo_packs::Rgba8::rgb(0xff, 0xff, 0xff));
     assert!(paper.palette.is_light);
 
@@ -1771,8 +1807,8 @@ fn builtin_biome_catalog_matches_every_shipped_manifest_on_disk() -> TestResult 
         "schema": "owo.biome-pack.v2",
         "id": "custom-sunset",
         "name": "Custom Sunset",
-        "mode": "pixel",
         "chrome_style": "pixel",
+        "slot_mode": "habitat",
         "show_habitat": true,
         "palette": {
             "bg": "rgb(28, 16, 36)",
@@ -1791,9 +1827,142 @@ fn builtin_biome_catalog_matches_every_shipped_manifest_on_disk() -> TestResult 
     let resolved = owo_packs::resolve_biome_palette("custom-sunset", Some(&custom_pack));
     assert_eq!(resolved.id, "custom-sunset");
     assert_eq!(resolved.name, "Custom Sunset");
+    assert_eq!(resolved.slot_mode, owo_packs::SlotMode::Habitat);
     assert_eq!(resolved.palette.bg, owo_packs::Rgba8::rgb(28, 16, 36));
     assert_eq!(resolved.palette.panel, owo_packs::Rgba8::rgb(42, 24, 54));
     assert_eq!(resolved.palette.accent, owo_packs::Rgba8::rgb(0xfb, 0x71, 0x85));
+
+    Ok(())
+}
+
+#[test]
+fn biome1_custom_palette_validates_wcag_aa_and_rejects_low_contrast_or_invalid_hex() -> TestResult {
+    // Valid high-contrast custom palette passes and derives defaults cleanly.
+    let valid = serde_json::json!({
+        "bg": "#10141c",
+        "surface": "#161c28",
+        "chrome": "#1c2434",
+        "text": "#f8fafc",
+        "accent": "#10b981"
+    });
+    let resolved_pal = owo_packs::validate_custom_palette_value(&valid)?;
+    assert_eq!(resolved_pal.bg, owo_packs::Rgba8::rgb(0x10, 0x14, 0x1c));
+    assert_eq!(resolved_pal.panel, owo_packs::Rgba8::rgb(0x16, 0x1c, 0x28));
+    assert_eq!(resolved_pal.term_bg, owo_packs::Rgba8::rgb(0x10, 0x14, 0x1c));
+    assert_eq!(resolved_pal.accent, owo_packs::Rgba8::rgb(0x10, 0xb9, 0x81));
+
+    let resolved_biome = owo_packs::resolve_biome_with_scheme(
+        "minimal",
+        Some("custom"),
+        Some(&valid),
+        None,
+        &[],
+    );
+    assert_eq!(resolved_biome.id, "minimal");
+    assert_eq!(resolved_biome.color_scheme.as_deref(), Some("custom"));
+    assert_eq!(resolved_biome.slot_mode, owo_packs::SlotMode::Metrics);
+    assert_eq!(resolved_biome.palette.accent, owo_packs::Rgba8::rgb(0x10, 0xb9, 0x81));
+
+    // Counterexample: low-contrast text (#222222) on #1e1e1e bg fails closed with 3-part error.
+    let low_contrast = serde_json::json!({
+        "bg": "#1e1e1e",
+        "surface": "#202020",
+        "chrome": "#242424",
+        "text": "#222222",
+        "accent": "#38bdf8"
+    });
+    let err = owo_packs::validate_custom_palette_value(&low_contrast)
+        .err()
+        .ok_or("expected low-contrast custom palette to fail")?;
+    assert!(matches!(err, PackError::LowContrast { .. }), "got {err:?}");
+    let msg = err.to_three_part_message();
+    assert!(msg.contains("Error:") && msg.contains("Cause:") && msg.contains("Fix:"));
+
+    // Counterexample: invalid hex token fails closed.
+    let bad_hex = serde_json::json!({
+        "bg": "#10141c",
+        "text": "#zzzzzz"
+    });
+    assert!(matches!(
+        owo_packs::validate_custom_palette_value(&bad_hex),
+        Err(PackError::InvalidColor { ref field, .. }) if field == "palette.text"
+    ));
+
+    // Counterexample: remote URL rejected fail-closed (Zone B1).
+    let remote_url = serde_json::json!({
+        "bg": "#10141c",
+        "text": "https://evil.example/color"
+    });
+    assert!(matches!(
+        owo_packs::validate_custom_palette_value(&remote_url),
+        Err(PackError::RemoteUrlForbidden { .. })
+    ));
+
+    // Counterexample: unknown token key rejected fail-closed.
+    let unknown_key = serde_json::json!({
+        "bg": "#10141c",
+        "text": "#f8fafc",
+        "bogus_token": "#ffffff"
+    });
+    assert!(matches!(
+        owo_packs::validate_custom_palette_value(&unknown_key),
+        Err(PackError::UnknownField { ref field, .. }) if field == "bogus_token"
+    ));
+
+    // Counterexample: mixing top-level color keys with nested `tokens` rejected fail-closed.
+    let mixed_tokens = serde_json::json!({
+        "bg": "not-a-color",
+        "tokens": { "bg": "#10141c", "text": "#f8fafc" }
+    });
+    assert!(matches!(
+        owo_packs::validate_custom_palette_value(&mixed_tokens),
+        Err(PackError::SchemaViolation { .. })
+    ));
+
+    // Counterexample: disk palette cannot shadow reserved `custom` or canonical preset IDs.
+    assert!(owo_packs::parse_named_custom_palette_json(
+        r##"{"id":"slate-dark","bg":"#0b1020","text":"#f8fafc"}"##
+    )
+    .is_err());
+    assert!(owo_packs::parse_named_custom_palette_json(
+        r##"{"id":"custom","bg":"#0b1020","text":"#f8fafc"}"##
+    )
+    .is_err());
+
+    // Explicit `color_scheme` wins over legacy minimal biome ID (matches Swift OwoKit).
+    let resolved_override = owo_packs::resolve_biome_with_scheme(
+        "paper-light",
+        Some("nord-clean"),
+        None,
+        None,
+        &[],
+    );
+    assert_eq!(resolved_override.id, "minimal");
+    assert_eq!(resolved_override.color_scheme.as_deref(), Some("nord-clean"));
+
+    // Contradictory slot_mode + show_habitat fails closed.
+    let bad_slot = r##"{
+        "schema": "owo.biome-pack.v2",
+        "id": "bad-slot",
+        "name": "Bad Slot",
+        "chrome_style": "minimal",
+        "slot_mode": "metrics",
+        "show_habitat": true,
+        "palette": {
+            "bg": "#0f1117",
+            "surface": "#12151d",
+            "chrome": "#1a1e29",
+            "border": "#2b3242",
+            "accent": "#5b8def",
+            "glow": "#5b8def2e",
+            "text": "#e6eaf2",
+            "muted": "#8b95a8"
+        }
+    }"##;
+    assert!(matches!(
+        parse_manifest_str(bad_slot, true),
+        Err(PackError::SchemaViolation { ref field, .. }) if field == "biome.slot_mode"
+    ));
 
     Ok(())
 }

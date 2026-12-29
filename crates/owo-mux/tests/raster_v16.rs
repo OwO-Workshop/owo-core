@@ -466,15 +466,15 @@ fn palette_tokens_match_exact_variant_16_biomes_and_chrome() -> TestResult {
         assert!(desc.tokens.glow.a > 0, "{id}.glow alpha");
     }
 
-    for id in ["slate-dark", "graphite", "paper-light", "nord-clean"] {
-        let desc = reg
-            .get(id)
-            .ok_or_else(|| format!("missing Boring palette {id}"))?;
-        assert_eq!(desc.tokens.border_px, 1.0, "{id}.border_px");
-        assert_eq!(desc.tokens.shadow_dx, 0.0, "{id}.shadow_dx");
-        assert_eq!(desc.tokens.shadow_dy, 2.0, "{id}.shadow_dy");
-        assert_eq!(desc.tokens.shadow_alpha, 60, "{id}.shadow_alpha");
-        assert!(desc.tokens.glow.a > 0, "{id}.glow alpha");
+    for id in ["slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast"] {
+        let resolved = reg.resolve_with_scheme("minimal", Some(id), None);
+        assert_eq!(resolved.color_scheme.as_deref(), Some(id));
+        let expected_border = if id == "high-contrast" { 2.0 } else { 1.0 };
+        assert_eq!(resolved.tokens.border_px, expected_border, "{id}.border_px");
+        assert_eq!(resolved.tokens.shadow_dx, 0.0, "{id}.shadow_dx");
+        assert_eq!(resolved.tokens.shadow_dy, 2.0, "{id}.shadow_dy");
+        assert_eq!(resolved.tokens.shadow_alpha, 60, "{id}.shadow_alpha");
+        assert!(resolved.tokens.glow.a > 0, "{id}.glow alpha");
     }
 
     Ok(())

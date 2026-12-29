@@ -726,7 +726,7 @@ fn headless_self_check_and_deleted_display_mode_flag() -> Result<(), Box<dyn std
     let parsed: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(parsed["service_id"], json!("buddy"));
     assert_eq!(parsed["buddy_enabled"], json!(false));
-    assert_eq!(parsed["display_biome"], json!("slate-dark"));
+    assert_eq!(parsed["display_biome"], json!("minimal"));
     assert!(parsed.get("display_mode").is_none());
     assert!(parsed.get("boring_exit_requested").is_none());
 
@@ -987,7 +987,7 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
 #[test]
 fn studio_stays_online_on_minimal_biome_and_default_config(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(DEFAULT_STUDIO_BIOME, "slate-dark");
+    assert_eq!(DEFAULT_STUDIO_BIOME, "minimal");
 
     let tmp = TempDir::new("minimal-online")?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
@@ -1032,13 +1032,13 @@ fn studio_stays_online_on_minimal_biome_and_default_config(
     vm.apply_session_update(upd);
     assert!(!vm.quit_requested);
     assert_eq!(vm.connection_state, StudioConnectionState::Connected);
-    assert_eq!(vm.snapshot.display_biome, "slate-dark");
+    assert_eq!(vm.snapshot.display_biome, "minimal");
     assert!(!vm.snapshot.buddy_enabled);
-    assert!(vm.habitat_status_label().contains("Hidden (slate-dark)"));
+    assert!(vm.habitat_status_label().contains("Hidden (minimal)"));
     assert!(vm.habitat_status_label().contains("Helper: code"));
     vm.snapshot.buddy_enabled = true;
     assert!(
-        vm.habitat_status_label().contains("Inactive (slate-dark)"),
+        vm.habitat_status_label().contains("Inactive (minimal)"),
         "buddy_enabled=true on minimal biome must report Inactive, got {}",
         vm.habitat_status_label()
     );
@@ -1337,7 +1337,7 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
         "minimal clean focus must keep Studio UI & Helper online"
     );
     let cfg_after = inspector.call("config.get", Map::new())?;
-    assert_eq!(cfg_after["config"]["display.biome"], json!("slate-dark"));
+    assert_eq!(cfg_after["config"]["display.biome"], json!("minimal"));
     assert_eq!(cfg_after["config"]["buddy.enabled"], json!(false));
     assert_eq!(
         cfg_after["config_rev"].as_u64(),
@@ -1348,13 +1348,13 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
     // Wait for `owo-buddyd` to apply the atomic config change and push live state back.
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline
-        && (vm.snapshot.display_biome != "slate-dark" || vm.snapshot.buddy_enabled)
+        && (vm.snapshot.display_biome != "minimal" || vm.snapshot.buddy_enabled)
     {
         if let Some(next_upd) = session.wait_for_update(&mut rev, Duration::from_millis(50)) {
             vm.apply_session_update(next_upd);
         }
     }
-    assert_eq!(vm.snapshot.display_biome, "slate-dark");
+    assert_eq!(vm.snapshot.display_biome, "minimal");
     assert!(!vm.snapshot.buddy_enabled);
 
     // 6. Ticket #393: Buddy Studio uses 3 biome-styled hearts with zero Happiness/Energy/Focus XP.
@@ -1786,7 +1786,7 @@ fn studio_session_reuses_single_connection_across_five_mutations_and_atomic_batc
     );
     assert_eq!(
         cfg_after_focus["config"]["display.biome"],
-        json!("slate-dark")
+        json!("minimal")
     );
     assert_eq!(cfg_after_focus["config"]["buddy.enabled"], json!(false));
 
@@ -1818,7 +1818,7 @@ fn studio_session_reuses_single_connection_across_five_mutations_and_atomic_batc
     );
     assert_eq!(
         cfg_after_bad["config"]["display.biome"],
-        json!("slate-dark"),
+        json!("minimal"),
         "failed multi-key batch must not partially write display.biome"
     );
 

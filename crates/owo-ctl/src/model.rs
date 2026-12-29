@@ -2994,6 +2994,12 @@ pub struct CaptureResult {
     pub sha256: String,
     pub skin: String,
     pub display_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_scheme: Option<String>,
     pub render_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_rects: Option<Vec<LayoutRect>>,
@@ -3028,6 +3034,15 @@ impl CaptureResult {
         }
         validate_printable_field(&self.skin, "capture skin", 64)?;
         validate_printable_field(&self.display_mode, "capture display_mode", 32)?;
+        if let Some(ref chrome_style) = self.chrome_style {
+            validate_printable_field(chrome_style, "capture chrome_style", 32)?;
+        }
+        if let Some(ref slot_mode) = self.slot_mode {
+            validate_printable_field(slot_mode, "capture slot_mode", 32)?;
+        }
+        if let Some(ref color_scheme) = self.color_scheme {
+            validate_printable_field(color_scheme, "capture color_scheme", 32)?;
+        }
         if let Some(ref rects) = self.layout_rects {
             if rects.len() > 2_048 {
                 return Err(CtlError::InvalidParams(

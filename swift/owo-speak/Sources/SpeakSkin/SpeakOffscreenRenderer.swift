@@ -601,6 +601,9 @@ public enum SpeakOffscreenRenderer {
             sha256: persisted.validated.sha256,
             skin: skin.id.rawValue,
             displayMode: skin.displayMode,
+            chromeStyle: skin.chromeStyle,
+            slotMode: skin.slotMode,
+            colorScheme: skin.colorSchemeSlug,
             renderMs: renderMs,
             layoutRects: layoutRects
         )

@@ -4,8 +4,8 @@
   "name": "Deep Ocean",
   "short_label": "Ocean",
   "tag": "KELP + SONAR",
-  "mode": "pixel",
   "chrome_style": "pixel",
+  "slot_mode": "habitat",
   "show_habitat": true,
   "biome_auto_hat": "scuba",
   "palette": {

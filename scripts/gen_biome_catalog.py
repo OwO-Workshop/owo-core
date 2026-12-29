@@ -3,8 +3,9 @@
 
 Single source of truth: spec/packs/biomes/*/biome.json (excluding test fixture starter-temple).
 Outputs:
-  1. swift/owo-sdk/Sources/OwoKit/BiomeCatalog.generated.swift (canonical 15-biome data tables only;
-     all Swift types, color parsing, and disk loading live in hand-authored BiomeCatalog.swift)
+  1. swift/owo-sdk/Sources/OwoKit/BiomeCatalog.generated.swift (canonical 11-biome + 5 color-scheme
+     data tables only; all Swift types, color parsing, and disk loading live in hand-authored
+     BiomeCatalog.swift)
   2. Generated canonical allowlist block in swift/owo-speak/Sources/OwoSpeakCameraExtension/main.swift
 
 Usage:
@@ -24,7 +25,8 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXCLUDED_FIXTURE_IDS = {"starter-temple"}
-MINIMAL_ORDER = ("slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast")
+MINIMAL_BIOME_ID = "minimal"
+COLOR_SCHEME_ORDER = ("slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast")
 
 FALLBACK_OK = (0x34, 0xD3, 0x99, 255)
 FALLBACK_WARN = (0xF5, 0x9E, 0x0B, 255)
@@ -149,29 +151,7 @@ def swift_rgba(rgba: tuple[int, int, int, int]) -> str:
     return f"BiomeRGBA8(r: 0x{r:02X}, g: 0x{g:02X}, b: 0x{b:02X}, a: 0x{a:02X})"
 
 
-def resolve_manifest(path: Path) -> dict[str, Any]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    biome_id = raw["id"]
-    if not isinstance(biome_id, str) or biome_id != path.parent.name:
-        raise CodegenError(f"{path}: id {biome_id!r} must match directory {path.parent.name!r}")
-
-    mode = raw["mode"]
-    if mode not in ("boring", "pixel"):
-        raise CodegenError(f"{path}: invalid mode {mode!r}")
-
-    chrome_style = raw.get("chrome_style")
-    if chrome_style is None:
-        chrome_style = "minimal" if mode == "boring" else "pixel"
-    if chrome_style not in ("minimal", "pixel"):
-        raise CodegenError(f"{path}: invalid chrome_style {chrome_style!r}")
-
-    show_habitat = raw.get("show_habitat")
-    if show_habitat is None:
-        show_habitat = chrome_style == "pixel"
-    if not isinstance(show_habitat, bool):
-        raise CodegenError(f"{path}: show_habitat must be boolean")
-
-    p = raw["palette"]
+def resolve_palette_dict(p: dict[str, Any], path: Path, border_px: int) -> dict[str, Any]:
     bg = parse_color("palette.bg", p["bg"])
     surface = parse_color("palette.surface", p["surface"])
     panel = parse_color("palette.panel", p["panel"]) if p.get("panel") is not None else surface
@@ -198,10 +178,72 @@ def resolve_manifest(path: Path) -> dict[str, Any]:
         ("palette.bg", bg),
         ("palette.surface", surface),
         ("palette.panel", panel),
+        ("palette.chrome", chrome),
+        ("palette.term_bg", term_bg),
     ):
         ratio = wcag_contrast(text, bg_val)
         if ratio < 4.5:
             raise CodegenError(f"{path}: WCAG AA failed for text on {bg_name} ({ratio:.2f} < 4.5)")
+
+    return {
+        "bg": bg,
+        "surface": surface,
+        "panel": panel,
+        "panel2": panel2,
+        "chrome": chrome,
+        "term_bg": term_bg,
+        "border": border,
+        "border_hi": border_hi,
+        "text": text,
+        "muted": muted,
+        "accent": accent,
+        "accent2": accent2,
+        "ok": ok,
+        "warn": warn,
+        "err": err,
+        "idle": idle,
+        "swatch": accent,
+        "glow": glow,
+        "border_px": border_px,
+        "is_light": is_light(bg),
+    }
+
+
+def resolve_manifest(path: Path) -> dict[str, Any]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    schema = raw.get("schema")
+    biome_id = raw["id"]
+    if not isinstance(biome_id, str) or biome_id != path.parent.name:
+        raise CodegenError(f"{path}: id {biome_id!r} must match directory {path.parent.name!r}")
+
+    mode = raw.get("mode")
+    if mode is not None and mode not in ("boring", "pixel"):
+        raise CodegenError(f"{path}: invalid mode {mode!r}")
+    if schema == "owo.biome-pack.v1" and mode is None:
+        raise CodegenError(f"{path}: v1 manifest requires mode")
+
+    chrome_style = raw.get("chrome_style")
+    if chrome_style is None:
+        chrome_style = "minimal" if mode == "boring" else "pixel"
+    if chrome_style not in ("minimal", "pixel"):
+        raise CodegenError(f"{path}: invalid chrome_style {chrome_style!r}")
+
+    slot_mode = raw.get("slot_mode")
+    if slot_mode is not None and slot_mode not in ("metrics", "habitat"):
+        raise CodegenError(f"{path}: invalid slot_mode {slot_mode!r}")
+
+    show_habitat = raw.get("show_habitat")
+    if show_habitat is None:
+        show_habitat = (slot_mode == "habitat") if slot_mode is not None else (chrome_style == "pixel")
+    if not isinstance(show_habitat, bool):
+        raise CodegenError(f"{path}: show_habitat must be boolean")
+
+    if slot_mode is None:
+        slot_mode = "habitat" if show_habitat else "metrics"
+    if (slot_mode == "habitat") != show_habitat:
+        raise CodegenError(
+            f"{path}: slot_mode {slot_mode!r} contradicts show_habitat={show_habitat}"
+        )
 
     is_pixel = chrome_style == "pixel"
     frame_style = raw.get("frame_style") or {}
@@ -212,6 +254,24 @@ def resolve_manifest(path: Path) -> dict[str, Any]:
         raise CodegenError(f"{path}: frame_style.border_width must be integer")
     border_px = max(1, min(4, border_width)) if border_width is not None else (2 if is_pixel else 1)
 
+    palette = resolve_palette_dict(raw["palette"], path, border_px)
+
+    color_schemes: list[dict[str, Any]] = []
+    for raw_scheme in raw.get("color_schemes") or []:
+        sid = raw_scheme["id"]
+        sname = raw_scheme["name"]
+        sbw = raw_scheme.get("border_width")
+        s_border_px = max(1, min(4, sbw)) if isinstance(sbw, int) and not isinstance(sbw, bool) else border_px
+        color_schemes.append(
+            {
+                "id": sid,
+                "name": sname,
+                "short_label": raw_scheme.get("short_label") or sname,
+                "tag": raw_scheme.get("tag") or "COLOR SCHEME",
+                "palette": resolve_palette_dict(raw_scheme["palette"], path, s_border_px),
+            }
+        )
+
     name = raw["name"]
     short_label = raw.get("short_label") or name
     tag = raw.get("tag")
@@ -220,7 +280,11 @@ def resolve_manifest(path: Path) -> dict[str, Any]:
         if preset:
             tag = str(preset).upper()
         else:
-            tag = "CUSTOM BIOME" if is_pixel else "CUSTOM MINIMAL"
+            tag = "CUSTOM BIOME" if is_pixel else "CLASSIC · METRICS"
+
+    default_color_scheme = raw.get("default_color_scheme")
+    if default_color_scheme is None and color_schemes:
+        default_color_scheme = color_schemes[0]["id"]
 
     return {
         "id": biome_id,
@@ -228,33 +292,17 @@ def resolve_manifest(path: Path) -> dict[str, Any]:
         "short_label": short_label,
         "tag": tag,
         "chrome_style": chrome_style,
+        "slot_mode": slot_mode,
         "show_habitat": show_habitat,
-        "palette": {
-            "bg": bg,
-            "surface": surface,
-            "panel": panel,
-            "panel2": panel2,
-            "chrome": chrome,
-            "term_bg": term_bg,
-            "border": border,
-            "border_hi": border_hi,
-            "text": text,
-            "muted": muted,
-            "accent": accent,
-            "accent2": accent2,
-            "ok": ok,
-            "warn": warn,
-            "err": err,
-            "idle": idle,
-            "swatch": accent,
-            "glow": glow,
-            "border_px": border_px,
-            "is_light": is_light(bg),
-        },
+        "default_color_scheme": default_color_scheme,
+        "color_schemes": color_schemes,
+        "palette": palette,
     }
 
 
-def load_biomes(biomes_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def load_biomes(
+    biomes_dir: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     entries: dict[str, dict[str, Any]] = {}
     for child in sorted(biomes_dir.iterdir()):
         if not child.is_dir() or child.name in EXCLUDED_FIXTURE_IDS:
@@ -265,33 +313,86 @@ def load_biomes(biomes_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, 
         desc = resolve_manifest(manifest_path)
         entries[desc["id"]] = desc
 
-    minimal: list[dict[str, Any]] = []
-    for mid in MINIMAL_ORDER:
-        if mid not in entries:
-            raise CodegenError(f"missing required canonical minimal biome {mid!r} in {biomes_dir}")
-        desc = entries.pop(mid)
-        if desc["chrome_style"] != "minimal":
-            raise CodegenError(f"canonical minimal biome {mid!r} must have chrome_style='minimal'")
-        minimal.append(desc)
+    if MINIMAL_BIOME_ID not in entries:
+        raise CodegenError(f"missing required Biome #1 {MINIMAL_BIOME_ID!r} in {biomes_dir}")
+    minimal_primary = entries.pop(MINIMAL_BIOME_ID)
+    if minimal_primary["chrome_style"] != "minimal" or minimal_primary["slot_mode"] != "metrics":
+        raise CodegenError("Biome #1 'minimal' must have chrome_style='minimal' and slot_mode='metrics'")
+
+    schemes_by_id = {s["id"]: s for s in minimal_primary["color_schemes"]}
+    ordered_schemes: list[dict[str, Any]] = []
+    for sid in COLOR_SCHEME_ORDER:
+        if sid not in schemes_by_id:
+            raise CodegenError(f"Biome #1 'minimal' missing required color scheme preset {sid!r}")
+        ordered_schemes.append(schemes_by_id.pop(sid))
+    ordered_schemes.extend(sorted(schemes_by_id.values(), key=lambda s: s["id"]))
+    minimal_primary["color_schemes"] = ordered_schemes
 
     extra_minimal = sorted(
         (d for d in entries.values() if d["chrome_style"] == "minimal"),
         key=lambda d: d["id"],
     )
-    minimal.extend(extra_minimal)
+    minimal = [minimal_primary] + extra_minimal
 
     pixel = sorted(
         (d for d in entries.values() if d["chrome_style"] == "pixel"),
         key=lambda d: d["id"],
     )
-    return minimal, pixel
+    return minimal, ordered_schemes, pixel
 
 
-def render_descriptor_swift(desc: dict[str, Any]) -> str:
-    p = desc["palette"]
-    chrome = ".pixel" if desc["chrome_style"] == "pixel" else ".minimal"
-    show_hab = "true" if desc["show_habitat"] else "false"
+def render_palette_swift(p: dict[str, Any], indent: str) -> str:
     light = "true" if p["is_light"] else "false"
+    return (
+        f"{indent}BiomePaletteTokens(\n"
+        f"{indent}    bg: {swift_rgba(p['bg'])},\n"
+        f"{indent}    surface: {swift_rgba(p['surface'])},\n"
+        f"{indent}    panel: {swift_rgba(p['panel'])},\n"
+        f"{indent}    panel2: {swift_rgba(p['panel2'])},\n"
+        f"{indent}    chrome: {swift_rgba(p['chrome'])},\n"
+        f"{indent}    termBg: {swift_rgba(p['term_bg'])},\n"
+        f"{indent}    border: {swift_rgba(p['border'])},\n"
+        f"{indent}    borderHi: {swift_rgba(p['border_hi'])},\n"
+        f"{indent}    text: {swift_rgba(p['text'])},\n"
+        f"{indent}    muted: {swift_rgba(p['muted'])},\n"
+        f"{indent}    accent: {swift_rgba(p['accent'])},\n"
+        f"{indent}    accent2: {swift_rgba(p['accent2'])},\n"
+        f"{indent}    ok: {swift_rgba(p['ok'])},\n"
+        f"{indent}    warn: {swift_rgba(p['warn'])},\n"
+        f"{indent}    err: {swift_rgba(p['err'])},\n"
+        f"{indent}    idle: {swift_rgba(p['idle'])},\n"
+        f"{indent}    swatch: {swift_rgba(p['swatch'])},\n"
+        f"{indent}    glow: {swift_rgba(p['glow'])},\n"
+        f"{indent}    borderPx: {p['border_px']}.0,\n"
+        f"{indent}    isLight: {light}\n"
+        f"{indent})"
+    )
+
+
+def render_color_scheme_swift(scheme: dict[str, Any]) -> str:
+    pal = render_palette_swift(scheme["palette"], "            ")
+    return (
+        "        BiomeColorSchemePreset(\n"
+        f"            id: {swift_str(scheme['id'])},\n"
+        f"            name: {swift_str(scheme['name'])},\n"
+        f"            shortLabel: {swift_str(scheme['short_label'])},\n"
+        f"            tag: {swift_str(scheme['tag'])},\n"
+        f"            palette:\n{pal}\n"
+        "        )"
+    )
+
+
+def render_descriptor_swift(desc: dict[str, Any], include_schemes_ref: bool = False) -> str:
+    chrome = ".pixel" if desc["chrome_style"] == "pixel" else ".minimal"
+    slot = ".habitat" if desc["slot_mode"] == "habitat" else ".metrics"
+    show_hab = "true" if desc["show_habitat"] else "false"
+    pal = render_palette_swift(desc["palette"], "            ")
+    default_scheme = (
+        swift_str(desc["default_color_scheme"])
+        if desc.get("default_color_scheme") is not None
+        else "nil"
+    )
+    schemes_expr = "canonicalColorSchemes" if include_schemes_ref else "[]"
     return (
         "        BiomeDescriptor(\n"
         f"            id: {swift_str(desc['id'])},\n"
@@ -299,37 +400,26 @@ def render_descriptor_swift(desc: dict[str, Any]) -> str:
         f"            shortLabel: {swift_str(desc['short_label'])},\n"
         f"            tag: {swift_str(desc['tag'])},\n"
         f"            chromeStyle: {chrome},\n"
+        f"            slotMode: {slot},\n"
         f"            showHabitat: {show_hab},\n"
-        "            palette: BiomePaletteTokens(\n"
-        f"                bg: {swift_rgba(p['bg'])},\n"
-        f"                surface: {swift_rgba(p['surface'])},\n"
-        f"                panel: {swift_rgba(p['panel'])},\n"
-        f"                panel2: {swift_rgba(p['panel2'])},\n"
-        f"                chrome: {swift_rgba(p['chrome'])},\n"
-        f"                termBg: {swift_rgba(p['term_bg'])},\n"
-        f"                border: {swift_rgba(p['border'])},\n"
-        f"                borderHi: {swift_rgba(p['border_hi'])},\n"
-        f"                text: {swift_rgba(p['text'])},\n"
-        f"                muted: {swift_rgba(p['muted'])},\n"
-        f"                accent: {swift_rgba(p['accent'])},\n"
-        f"                accent2: {swift_rgba(p['accent2'])},\n"
-        f"                ok: {swift_rgba(p['ok'])},\n"
-        f"                warn: {swift_rgba(p['warn'])},\n"
-        f"                err: {swift_rgba(p['err'])},\n"
-        f"                idle: {swift_rgba(p['idle'])},\n"
-        f"                swatch: {swift_rgba(p['swatch'])},\n"
-        f"                glow: {swift_rgba(p['glow'])},\n"
-        f"                borderPx: {p['border_px']}.0,\n"
-        f"                isLight: {light}\n"
-        "            )\n"
+        f"            colorScheme: {default_scheme},\n"
+        f"            defaultColorScheme: {default_scheme},\n"
+        f"            colorSchemes: {schemes_expr},\n"
+        f"            palette:\n{pal}\n"
         "        )"
     )
 
 
 def render_owokit_generated_swift(
-    minimal: list[dict[str, Any]], pixel: list[dict[str, Any]]
+    minimal: list[dict[str, Any]],
+    schemes: list[dict[str, Any]],
+    pixel: list[dict[str, Any]],
 ) -> str:
-    minimal_entries = ",\n".join(render_descriptor_swift(d) for d in minimal)
+    scheme_entries = ",\n".join(render_color_scheme_swift(s) for s in schemes)
+    minimal_entries = ",\n".join(
+        render_descriptor_swift(d, include_schemes_ref=(d["id"] == MINIMAL_BIOME_ID))
+        for d in minimal
+    )
     pixel_entries = ",\n".join(render_descriptor_swift(d) for d in pixel)
     return (
         "// GENERATED FILE — DO NOT EDIT BY HAND.\n"
@@ -337,7 +427,12 @@ def render_owokit_generated_swift(
         "// Regenerate with: python3 -B scripts/gen_biome_catalog.py\n"
         "\n"
         "extension BiomeCatalog {\n"
-        f"    /// Canonical minimal clean-studio biomes shipped in `spec/packs/biomes/` ({len(minimal)} packs).\n"
+        f"    /// Canonical Biome #1 color scheme presets shipped in `spec/packs/biomes/minimal/biome.json` ({len(schemes)} presets).\n"
+        "    public static let canonicalColorSchemes: [BiomeColorSchemePreset] = [\n"
+        f"{scheme_entries},\n"
+        "    ]\n"
+        "\n"
+        f"    /// Canonical minimal biome(s) shipped in `spec/packs/biomes/` ({len(minimal)} pack: Biome #1 Minimal).\n"
         "    public static let canonicalMinimal: [BiomeDescriptor] = [\n"
         f"{minimal_entries},\n"
         "    ]\n"
@@ -350,8 +445,14 @@ def render_owokit_generated_swift(
     )
 
 
-def render_cmio_block(minimal: list[dict[str, Any]], pixel: list[dict[str, Any]]) -> str:
-    min_quoted = ", ".join(swift_str(d["id"]) for d in minimal)
+def render_cmio_block(
+    minimal: list[dict[str, Any]],
+    schemes: list[dict[str, Any]],
+    pixel: list[dict[str, Any]],
+) -> str:
+    min_and_scheme_ids = [d["id"] for d in minimal] + [s["id"] for s in schemes]
+    min_quoted = ", ".join(swift_str(x) for x in min_and_scheme_ids)
+    pal_quoted = ", ".join(swift_str(x) for x in (min_and_scheme_ids + ["custom"]))
     pix_rows: list[str] = []
     pix_ids = [d["id"] for d in pixel]
     for i in range(0, len(pix_ids), 5):
@@ -364,7 +465,7 @@ def render_cmio_block(minimal: list[dict[str, Any]], pixel: list[dict[str, Any]]
         f"{pix_body}\n"
         "    ]\n"
         "    static let allowedPalettes: Set<String> = [\n"
-        f"        {min_quoted},\n"
+        f"        {pal_quoted},\n"
         "    ]\n"
         f"{CMIO_END}"
     )
@@ -405,10 +506,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        minimal, pixel = load_biomes(biomes_dir)
-        expected_owokit = render_owokit_generated_swift(minimal, pixel)
+        minimal, schemes, pixel = load_biomes(biomes_dir)
+        expected_owokit = render_owokit_generated_swift(minimal, schemes, pixel)
         cmio_existing = cmio_path.read_text(encoding="utf-8")
-        expected_cmio = splice_cmio_file(cmio_existing, render_cmio_block(minimal, pixel))
+        expected_cmio = splice_cmio_file(cmio_existing, render_cmio_block(minimal, schemes, pixel))
     except (OSError, KeyError, ValueError, CodegenError) as exc:
         print(f"ERROR: biome catalog codegen failed: {exc}", file=sys.stderr)
         return 1
@@ -432,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(
             f"ok: BiomeCatalog fresh ({len(minimal)} minimal + {len(pixel)} pixel = "
-            f"{len(minimal) + len(pixel)} canonical biomes)"
+            f"{len(minimal) + len(pixel)} canonical biomes; {len(schemes)} color schemes)"
         )
         return 0
 
@@ -441,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     cmio_path.write_text(expected_cmio, encoding="utf-8")
     print(
         f"generated {owokit_gen_path.relative_to(repo_root)} and synced "
-        f"{cmio_path.relative_to(repo_root)} ({len(minimal)} minimal + {len(pixel)} pixel)"
+        f"{cmio_path.relative_to(repo_root)} ({len(minimal)} minimal + {len(pixel)} pixel; {len(schemes)} color schemes)"
     )
     return 0
 

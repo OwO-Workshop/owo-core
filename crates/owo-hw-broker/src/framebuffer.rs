@@ -497,6 +497,9 @@ impl Rgb565Framebuffer {
             // Strictly biome-blind and buddy-blind: reports only neutral hardware pixel format.
             skin: "hardware-rgb565".to_owned(),
             display_mode: "hardware".to_owned(),
+            chrome_style: None,
+            slot_mode: None,
+            color_scheme: None,
             render_ms,
             layout_rects,
             artifact: Some(artifact),

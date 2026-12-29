@@ -419,15 +419,17 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         }
     }
 
-    /// Updates global `display.biome` across all 14 canonical `BiomePack`s via `role=client` `config.set`
-    /// (and resets stale `speak.skin` to `"auto"`), or persists locally in LKG when standalone.
-    /// Under `NATIVE_MINIMAL_ONLY`, allows switching among the 5 canonical minimal packs while refusing pixel biomes.
+    /// Updates global `display.biome` (and `display.color_scheme` when picking a Biome #1 preset)
+    /// via `role=client` `config.set` (and resets stale `speak.skin` to `"auto"`), or persists
+    /// locally in LKG when standalone.
+    /// Under `NATIVE_MINIMAL_ONLY`, allows switching among Biome #1 color schemes while refusing pixel biomes.
     @discardableResult
     public func applyGlobalDisplayBiome(_ rawBiome: String) throws -> SpeakRuntimeConfig {
         let (persisted, callbacks) = try configMutationLock.withLock {
             () throws -> (SpeakRuntimeConfig, AppliedConfigCallbacks) in
             let standalone = isStandalone
             let current = latestConfig
+            let requestedLower = rawBiome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let next = try current.updatingDisplayBiome(rawBiome)
 
             if SpeakRuntimeConfig.isPixelBiome(next.displayBiome)
@@ -446,7 +448,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 guard let writer = callbackLock.withLock({ _controlPlane }) else {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod global config writer unavailable")
                 }
-                try writer.writeGlobalConfig([SpeakConfigEntry(key: "display.biome", value: .string(next.displayBiome))])
+                var entries = [SpeakConfigEntry(key: "display.biome", value: .string(next.displayBiome))]
+                if next.displayBiome == BiomeCatalog.defaultBiomeID && requestedLower != BiomeCatalog.defaultBiomeID {
+                    entries.append(SpeakConfigEntry(key: "display.color_scheme", value: .string(next.displayColorScheme)))
+                }
+                try writer.writeGlobalConfig(entries)
                 if current.skinOverride != nil {
                     do {
                         try writer.writeGlobalConfig([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
@@ -834,9 +840,14 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
             let active = skinRegistry.currentSkin
             let appearance = skinRegistry.overlayAppearanceSnapshot()
+            let currentConfig = latestConfig
+            let effectiveBiome = (appearance.isNativeMinimalOnlyEnforced && !SpeakRuntimeConfig.isMinimalBiome(currentConfig.displayBiome))
+                ? appearance.displayBiome
+                : currentConfig.displayBiome
             return [
                 "skin": .string(active.id.rawValue),
-                "display_biome": .string(appearance.displayBiome),
+                "display_biome": .string(effectiveBiome),
+                "display_color_scheme": .string(currentConfig.displayColorScheme),
                 "display_mode": .string(active.displayMode),
                 "native_minimal_only": .bool(appearance.isNativeMinimalOnlyEnforced),
             ]

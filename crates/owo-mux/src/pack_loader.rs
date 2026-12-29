@@ -306,6 +306,11 @@ fn load_validated_pack_dir(
 
     match validated.manifest {
         PackManifest::Biome(biome) => {
+            // Skip retired pre-#596 minimal preset pack directories left in `~/.owo/packs/biomes/`
+            // on upgraded installs; those 5 presets now live inside Biome #1 (`minimal`).
+            if owo_packs::is_canonical_color_scheme_id(&biome.id) {
+                return;
+            }
             let art = match BiomeArtHandle::load(dir, &biome) {
                 Ok(a) => a,
                 Err(err) => {

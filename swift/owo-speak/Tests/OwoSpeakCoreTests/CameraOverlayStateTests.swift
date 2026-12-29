@@ -12,10 +12,13 @@ final class CameraOverlayStateTests: XCTestCase {
     }
 
     func testCameraOverlayStateEncodeDecodeRoundTripAndMaxBytes() throws {
-        XCTAssertEqual(CameraOverlayState().biome, "slate-dark")
-        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 15)
+        XCTAssertEqual(CameraOverlayState().biome, "minimal")
+        XCTAssertEqual(CameraOverlayState().palette, "slate-dark")
+        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 16)
+        XCTAssertTrue(CameraOverlayState.supportedBiomes.contains("minimal"))
         XCTAssertTrue(CameraOverlayState.supportedBiomes.contains("high-contrast"))
         XCTAssertTrue(CameraOverlayState.supportedPalettes.contains("high-contrast"))
+        XCTAssertTrue(CameraOverlayState.supportedPalettes.contains("custom"))
 
         let requestedSkin = CameraOverlayState.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
         let state = CameraOverlayState(
@@ -36,6 +39,20 @@ final class CameraOverlayStateTests: XCTestCase {
 
         let decoded = try CameraOverlayState.decodeValidated(from: data)
         XCTAssertEqual(decoded, state)
+
+        // Biome #1 with `"custom"` color scheme palette validates and round-trips cleanly (`#596` BR-4).
+        let customState = CameraOverlayState(
+            enabled: true,
+            recording: false,
+            meeting: false,
+            skin: "native-minimal",
+            biome: "minimal",
+            palette: "custom",
+            elapsedSec: 42,
+            reduceMotion: false
+        )
+        let customRT = try CameraOverlayState.decodeValidated(from: try customState.encodeValidated())
+        XCTAssertEqual(customRT, customState)
 
         // All 15 canonical BiomePack slugs (5 minimal + 10 pixel) round-trip within <= 512 B.
         for slug in SpeakRuntimeConfig.supportedBiomes {
@@ -60,7 +77,7 @@ final class CameraOverlayStateTests: XCTestCase {
             )
         }
 
-        // Verify OwoSpeakCameraExtension main.swift stays synchronized with all 15 canonical biomes & default "slate-dark".
+        // Verify OwoSpeakCameraExtension main.swift stays synchronized with Biome #1 ("minimal"), presets, and 10 pixel biomes.
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -69,7 +86,8 @@ final class CameraOverlayStateTests: XCTestCase {
             contentsOf: repoRoot.appendingPathComponent("Sources/OwoSpeakCameraExtension/main.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(extSource.contains("\\\"biome\\\":\\\"slate-dark\\\""))
+        XCTAssertTrue(extSource.contains("\\\"biome\\\":\\\"minimal\\\""))
+        XCTAssertTrue(extSource.contains("\\\"palette\\\":\\\"slate-dark\\\""))
         for slug in SpeakRuntimeConfig.supportedBiomes {
             XCTAssertTrue(extSource.contains("\"\(slug)\""), "CMIOExtension missing canonical biome '\(slug)'")
         }

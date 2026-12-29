@@ -1,4 +1,6 @@
 //! Tier 5. Production entry points through isolated Control fixtures.
+#[path = "control_parity/biome1_596.rs"]
+mod biome1_596;
 #[path = "control_parity/clipboard.rs"]
 mod clipboard;
 #[path = "control_parity/external_capture_590.rs"]
@@ -751,4 +753,9 @@ fn ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scraping() -> 
 #[test]
 fn mixed_surface_session_parity() -> Result {
     mixed_surfaces::replay()
+}
+
+#[test]
+fn biome1_color_scheme_and_wcag_parity() -> Result {
+    biome1_596::biome1_color_scheme_and_wcag_parity()
 }
