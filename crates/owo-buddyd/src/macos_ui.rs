@@ -2,26 +2,21 @@
 //! official `AppIcon.icns`, and Variant C pinnable floating Studio window).
 //!
 //! Uses direct Objective-C runtime FFI matching `crates/owo-mux/src/main.rs` (zero extra Cargo
-//! dependencies, zero HTTP/network code, zero `unwrap`/`expect`/`panic`). All Studio mutations
-//! route strictly through `owod.sock` via [`OwodStudioClient`].
+//! dependencies, zero HTTP/network code, zero `unwrap`/`expect`/`panic`). All Studio reads and
+//! mutations route non-blockingly through one persistent background [`StudioControlSession`] over
+//! `owod.sock`.
 
 #![cfg(target_os = "macos")]
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
-use owo_ctl::{
-    wait_ready, ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, PollInterest,
-    ServiceInstanceLock, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
-};
+use owo_ctl::ServiceInstanceLock;
 
 use crate::brain::{BrainKind, BUDDY_SERVICE_ID};
 use crate::care::{CareAction, HEARTS_MAX};
@@ -29,9 +24,9 @@ use crate::error::BuddyError;
 use crate::service::{run_owod_service_loop_with_wake, BuddyService, BuddyServiceConfig};
 use crate::studio::{
     display_buddy_root, render_pixel_head_template_rgba, render_studio_heart_rgba_for_palette,
-    should_close_on_status_click, step_studio_sync, BuddyStudioLayout, BuddyStudioPalette,
-    BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient, StudioConnectionState,
-    StudioControlTransport, StudioRect, StudioSyncOutcome, STUDIO_POLL_TIMEOUT,
+    should_close_on_status_click, BuddyStudioLayout, BuddyStudioPalette, BuddyStudioTab,
+    BuddyStudioViewModel, StudioCommand, StudioConnectionState, StudioControlSession, StudioRect,
+    StudioSessionConfig,
 };
 
 /// Embedded official OwO Workshop `AppIcon.icns` (self-contained in Option A `owo-buddyd`).
@@ -492,89 +487,10 @@ const NS_EVENT_TYPE_KEY_DOWN: usize = 10;
 const NS_EVENT_TYPE_APPLICATION_DEFINED: usize = 15;
 const NS_EVENT_MODIFIER_FLAG_COMMAND: usize = 1 << 20;
 const NS_EVENT_MODIFIER_MASK: usize = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
-const STUDIO_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
-const STUDIO_WATCH_IDLE: Duration = Duration::from_secs(3_600);
 static UI_HANDLER_PTR: AtomicUsize = AtomicUsize::new(0);
 
-struct SyncSharedState {
-    revision: u64,
-    latest: Option<StudioSyncOutcome>,
-    force_poll: bool,
-}
-
-struct SyncCoordinator {
-    shared: Mutex<SyncSharedState>,
-    wake: Condvar,
-    shutdown: Arc<AtomicBool>,
-}
-
-impl SyncCoordinator {
-    fn new() -> Self {
-        Self {
-            shared: Mutex::new(SyncSharedState {
-                revision: 0,
-                latest: None,
-                force_poll: false,
-            }),
-            wake: Condvar::new(),
-            shutdown: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn request_refresh(&self) {
-        if let Ok(mut guard) = self.shared.lock() {
-            guard.force_poll = true;
-            self.wake.notify_all();
-        }
-    }
-
-    fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.shared.lock() {
-            guard.force_poll = true;
-            self.wake.notify_all();
-        }
-    }
-
-    fn publish(&self, outcome: StudioSyncOutcome) {
-        if let Ok(mut guard) = self.shared.lock() {
-            guard.revision = guard.revision.saturating_add(1);
-            guard.latest = Some(outcome);
-        }
-        dispatch_ui_refresh();
-    }
-
-    fn take_update(&self, last_seen_rev: &mut u64) -> Option<StudioSyncOutcome> {
-        let guard = self.shared.lock().ok()?;
-        if guard.revision == *last_seen_rev {
-            return None;
-        }
-        *last_seen_rev = guard.revision;
-        guard.latest.clone()
-    }
-
-    fn wait_for_next_tick(&self, interval: Duration) {
-        let Ok(mut guard) = self.shared.lock() else {
-            return;
-        };
-        if !guard.force_poll && !self.shutdown.load(Ordering::Acquire) {
-            if interval >= STUDIO_WATCH_IDLE {
-                if let Ok(next_guard) = self.wake.wait(guard) {
-                    guard = next_guard;
-                } else {
-                    return;
-                }
-            } else if let Ok((next_guard, _)) = self.wake.wait_timeout(guard, interval) {
-                guard = next_guard;
-            } else {
-                return;
-            }
-        }
-        guard.force_poll = false;
-    }
-}
-
 fn dispatch_ui_refresh() {
+    let _pool = AutoreleasePool::push();
     let handler = UI_HANDLER_PTR.load(Ordering::Acquire);
     if handler == 0 {
         return;
@@ -617,9 +533,8 @@ struct MainThreadUiState {
     nav_buttons: [NonNull<c_void>; 3],
     dock_buttons: [NonNull<c_void>; 3],
     layout: BuddyStudioLayout,
-    transport: OwodStudioClient,
+    session: StudioControlSession,
     vm: BuddyStudioViewModel,
-    sync: Arc<SyncCoordinator>,
     last_sync_rev: u64,
 }
 
@@ -1397,7 +1312,7 @@ fn show_or_toggle_panel(state: &mut MainThreadUiState, force_open: bool) {
     // Render immediately from cached state and trigger non-blocking background sync so opening
     // the popover never stalls the AppKit main thread when `owod` is unreachable.
     let _ = render_studio_ui(state);
-    state.sync.request_refresh();
+    let _ = state.session.enqueue(StudioCommand::Refresh);
     // SAFETY: Activates app and brings Studio panel forward.
     if let (Ok(sel_act), Ok(sel_front)) = (
         get_sel(c"activateIgnoringOtherApps:"),
@@ -1412,7 +1327,7 @@ fn show_or_toggle_panel(state: &mut MainThreadUiState, force_open: bool) {
 
 fn request_quit_now(state: &mut MainThreadUiState) {
     state.vm.request_quit();
-    state.sync.request_shutdown();
+    state.session.shutdown();
     stop_runloop(state.app);
 }
 
@@ -1439,23 +1354,24 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
                 }
             });
         }
-        state.sync.request_refresh();
+        let _ = state.session.enqueue(StudioCommand::Refresh);
         let _ = render_studio_ui(state);
         return;
     }
 
+    let mut queued_cmd: Option<StudioCommand> = None;
     match tag {
         t if (TAG_NAV_BASE..TAG_NAV_BASE + 3).contains(&t) => {
             if let Some(tab) = BuddyStudioTab::from_index((t - TAG_NAV_BASE) as usize) {
                 state.vm.select_tab(tab);
-                state.sync.request_refresh();
+                let _ = state.session.enqueue(StudioCommand::Refresh);
             }
         }
         TAG_DOCK_PET | TAG_CARE_PET | TAG_MENU_PET => {
-            let _ = state.vm.care(&state.transport, CareAction::Pet);
+            queued_cmd = Some(StudioCommand::Care(CareAction::Pet));
         }
         TAG_DOCK_RELOAD => {
-            let _ = state.vm.pack_reload(&state.transport);
+            queued_cmd = Some(StudioCommand::PackReload);
         }
         TAG_PIN | TAG_MENU_PIN => {
             let _ = state.vm.toggle_pin();
@@ -1470,35 +1386,25 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
             return;
         }
         TAG_BRAIN_CODE => {
-            let _ = state.vm.set_brain(&state.transport, BrainKind::Code);
+            queued_cmd = Some(StudioCommand::SetBrain(BrainKind::Code));
         }
         TAG_BRAIN_LOCAL_LLM => {
-            let _ = state.vm.set_brain(&state.transport, BrainKind::LocalLlm);
+            queued_cmd = Some(StudioCommand::SetBrain(BrainKind::LocalLlm));
         }
         TAG_BRAIN_OFF => {
-            let _ = state.vm.set_brain(&state.transport, BrainKind::Off);
+            queued_cmd = Some(StudioCommand::SetBrain(BrainKind::Off));
         }
         TAG_TOGGLE_ENABLED => {
-            let next = !state.vm.snapshot.buddy_enabled;
-            let _ = state.vm.set_buddy_enabled(&state.transport, next);
+            queued_cmd = state.vm.next_toggle_enabled_command();
         }
         TAG_TOGGLE_AUDIO => {
-            let next = !state.vm.snapshot.display_audio;
-            let _ = state.vm.set_display_audio(&state.transport, next);
+            queued_cmd = state.vm.next_toggle_audio_command();
         }
         TAG_CYCLE_BIOME => {
-            let biomes = &state.vm.snapshot.available_biomes;
-            if !biomes.is_empty() {
-                let cur_idx = biomes
-                    .iter()
-                    .position(|b| b == &state.vm.snapshot.display_biome)
-                    .unwrap_or(0);
-                let next_biome = biomes[(cur_idx + 1) % biomes.len()].clone();
-                let _ = state.vm.set_display_biome(&state.transport, &next_biome);
-            }
+            queued_cmd = state.vm.next_cycle_biome_command();
         }
         TAG_MINIMAL_FOCUS => {
-            let _ = state.vm.set_minimal_focus_mode(&state.transport);
+            queued_cmd = Some(StudioCommand::SetMinimalFocusMode);
         }
         TAG_MENU_OPEN => {
             show_or_toggle_panel(state, true);
@@ -1507,27 +1413,18 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
         t if (TAG_BUDDY_PICK_BASE..TAG_GEAR_TOGGLE_BASE).contains(&t) => {
             let idx = (t - TAG_BUDDY_PICK_BASE) as usize;
             if let Some(id) = state.vm.snapshot.buddies.get(idx).map(|b| b.id.clone()) {
-                let _ = state.vm.select_buddy(&state.transport, &id);
+                queued_cmd = Some(StudioCommand::SelectBuddy(id));
             }
         }
         t if (TAG_GEAR_TOGGLE_BASE..TAG_MENU_OPEN).contains(&t) => {
             let idx = (t - TAG_GEAR_TOGGLE_BASE) as usize;
-            if let Some(gear) = state.vm.snapshot.gear.get(idx).cloned() {
-                let equipped = state
-                    .vm
-                    .snapshot
-                    .equipped_gear
-                    .get(&gear.slot)
-                    .is_some_and(|cur| cur == &gear.id);
-                let target = if equipped {
-                    None
-                } else {
-                    Some(gear.id.as_str())
-                };
-                let _ = state.vm.equip_gear(&state.transport, &gear.slot, target);
-            }
+            queued_cmd = state.vm.next_toggle_gear_command(idx);
         }
         _ => {}
+    }
+
+    if let Some(cmd) = queued_cmd {
+        let _ = state.vm.dispatch_command(&state.session, cmd);
     }
 
     let _ = render_studio_ui(state);
@@ -1698,8 +1595,8 @@ unsafe extern "C" fn imp_handle_poll_timer(
         let Some(state) = guard.as_mut() else {
             return;
         };
-        if let Some(outcome) = state.sync.take_update(&mut state.last_sync_rev) {
-            state.vm.apply_sync_outcome(outcome);
+        if let Some(update) = state.session.take_update(&mut state.last_sync_rev) {
+            state.vm.apply_session_update(update);
             // Always update the menu-bar tooltip even while the popover is closed.
             let _ = update_status_bar_tooltip(state);
             // Re-render whenever visible, including Disconnected/error states so `last_error`
@@ -1708,7 +1605,7 @@ unsafe extern "C" fn imp_handle_poll_timer(
                 let _ = render_studio_ui(state);
             }
         }
-        if state.sync.shutdown.load(Ordering::Acquire) {
+        if state.session.is_shutdown() {
             stop_runloop(state.app);
         }
     });
@@ -1868,214 +1765,84 @@ fn ensure_objc_classes() -> Result<RegisteredObjcClasses, BuddyError> {
     })
 }
 
-type EmbeddedBuddyWorker = (Option<owo_ctl::WakePipeWaker>, JoinHandle<()>);
+type EmbeddedBuddyWorker = (
+    Arc<AtomicBool>,
+    Option<owo_ctl::WakePipeWaker>,
+    JoinHandle<()>,
+);
 
-fn ensure_embedded_service(
-    config: &BuddyAppLaunchConfig,
-    transport: &OwodStudioClient,
-    worker: &mut Option<EmbeddedBuddyWorker>,
-    shutdown: &Arc<AtomicBool>,
-) -> bool {
-    if shutdown.load(Ordering::Acquire) {
-        return false;
-    }
-    if let Some((_, handle)) = worker.as_ref() {
-        if handle.is_finished() {
-            if let Some((_, finished)) = worker.take() {
-                let _ = finished.join();
-            }
-        }
-    }
-
-    if !config.embed_service {
-        return transport.is_buddy_registered().unwrap_or(false);
-    }
-
-    if worker.is_none() {
-        let mut svc_cfg = BuddyServiceConfig::new(config.buddy_root.clone());
-        svc_cfg.initial_brain = config.initial_brain;
-        let Ok(svc) = BuddyService::new_live(svc_cfg) else {
-            return false;
-        };
-        let shared = Arc::new(Mutex::new(svc));
-        let sock = config.socket_path.clone();
-        let flag = Arc::clone(shutdown);
-        let wake_pipe = owo_ctl::WakePipe::new().ok();
-        let wake_waker = wake_pipe.as_ref().map(owo_ctl::WakePipe::waker);
-        *worker = Some((
-            wake_waker,
-            thread::spawn(move || {
-                let wake_fd = wake_pipe.as_ref().map(owo_ctl::WakePipe::read_fd);
-                let _ = run_owod_service_loop_with_wake(&sock, shared, &flag, wake_fd);
-            }),
-        ));
-    }
-
-    // Give the embedded service up to 1s to register `service_id = "buddy"` before fetching,
-    // checking `shutdown` every 25ms so Quit never stalls.
-    for _ in 0..40 {
-        if shutdown.load(Ordering::Acquire) {
-            return false;
-        }
-        if transport.is_buddy_registered().unwrap_or(false) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    false
-}
-
-struct SyncWorkerGuard {
-    coordinator: Arc<SyncCoordinator>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Drop for SyncWorkerGuard {
-    fn drop(&mut self) {
-        self.coordinator.request_shutdown();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-struct StudioWatch {
-    stream: std::os::unix::net::UnixStream,
-    max_frame_bytes: usize,
-}
-
-impl StudioWatch {
-    fn connect(socket_path: &std::path::Path) -> Result<Self, BuddyError> {
-        let mut client = CtlClient::connect_with_policy(
-            socket_path,
-            STUDIO_POLL_TIMEOUT,
-            &PeerAuthPolicy::default(),
-        )
-        .map_err(BuddyError::Ctl)?;
-        let pid = std::process::id().max(1);
-        client
-            .handshake(&HelloParams {
-                protocol: PROTOCOL_NAME.to_owned(),
-                protocol_version: PROTOCOL_VERSION,
-                min_protocol_version: MIN_PROTOCOL_VERSION,
-                spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-                max_frame_bytes: MAX_FRAME_BYTES as u32,
-                role: PeerRole::Client,
-                client: ClientIdentity {
-                    service_id: None,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                    pid,
-                    instance_id: format!("owo-buddy-studio-watch-{pid}"),
-                },
-                capabilities: vec!["commands".into()],
-                features: vec![FEATURE_RPC_CANCEL.into()],
-                required_features: Vec::new(),
-            })
-            .map_err(BuddyError::Ctl)?;
-        let mut params = serde_json::Map::new();
-        client
-            .call("state.watch", params.clone())
-            .map_err(BuddyError::Ctl)?;
-        params.insert(
-            "topics".into(),
-            serde_json::Value::Array(vec![serde_json::Value::String("buddy.*".into())]),
-        );
-        let _ = client.call("events.subscribe", params);
-        let max_frame_bytes = client.max_frame_bytes();
-        let stream = client.into_inner();
-        Ok(Self {
-            stream,
-            max_frame_bytes,
-        })
-    }
-
-    fn wait_for_event_or_refresh(&mut self, coordinator: &SyncCoordinator) {
-        let fd = self.stream.as_raw_fd();
-        loop {
-            if coordinator.shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            if let Ok(guard) = coordinator.shared.lock() {
-                if guard.force_poll {
-                    drop(guard);
-                    coordinator.wait_for_next_tick(Duration::from_millis(1));
-                    return;
-                }
-            }
-            match wait_ready(fd, PollInterest::Readable, STUDIO_WATCH_IDLE) {
-                Ok(ready) if ready.readable || ready.hangup => {
-                    let _ = owo_ctl::read_frame(&mut self.stream, self.max_frame_bytes);
-                    return;
-                }
-                Ok(_) => {
-                    if coordinator.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                }
-                Err(_) => return,
-            }
-        }
-    }
-}
-
-fn spawn_studio_sync_worker(
+struct EmbeddedBuddyServiceHost {
     config: BuddyAppLaunchConfig,
-    coordinator: Arc<SyncCoordinator>,
-) -> SyncWorkerGuard {
-    let worker_coord = Arc::clone(&coordinator);
-    let handle = thread::spawn(move || {
-        let poll_transport =
-            OwodStudioClient::with_timeout(config.socket_path.clone(), STUDIO_POLL_TIMEOUT);
-        let mut embedded_worker: Option<EmbeddedBuddyWorker> = None;
+    worker: Option<EmbeddedBuddyWorker>,
+}
 
-        let mut watch = StudioWatch::connect(&config.socket_path).ok();
-        while !worker_coord.shutdown.load(Ordering::Acquire) {
-            let outcome = step_studio_sync(&poll_transport, || {
-                ensure_embedded_service(
-                    &config,
-                    &poll_transport,
-                    &mut embedded_worker,
-                    &worker_coord.shutdown,
-                )
-            });
-            let connected = matches!(outcome, StudioSyncOutcome::Connected(_));
-            worker_coord.publish(outcome);
-            if connected {
-                if let Some(watch_client) = watch.as_mut() {
-                    watch_client.wait_for_event_or_refresh(&worker_coord);
-                } else {
-                    watch = StudioWatch::connect(&config.socket_path).ok();
-                    worker_coord.wait_for_next_tick(STUDIO_WATCH_IDLE);
+impl EmbeddedBuddyServiceHost {
+    fn new(config: BuddyAppLaunchConfig) -> Self {
+        Self {
+            config,
+            worker: None,
+        }
+    }
+
+    fn ensure_started(&mut self, session_shutdown: &Arc<AtomicBool>) -> bool {
+        if session_shutdown.load(Ordering::Acquire) || !self.config.embed_service {
+            return false;
+        }
+        if let Some((_, _, handle)) = self.worker.as_ref() {
+            if handle.is_finished() {
+                if let Some((_, _, finished)) = self.worker.take() {
+                    let _ = finished.join();
                 }
-            } else {
-                worker_coord.wait_for_next_tick(STUDIO_RECONNECT_BACKOFF);
             }
         }
+        if self.worker.is_none() {
+            let mut svc_cfg = BuddyServiceConfig::new(self.config.buddy_root.clone());
+            svc_cfg.initial_brain = self.config.initial_brain;
+            let svc = match BuddyService::new_live(svc_cfg) {
+                Ok(svc) => svc,
+                Err(err) => {
+                    eprintln!("owo-buddy-app: failed to start embedded BuddyService: {err}");
+                    return false;
+                }
+            };
+            let shared = Arc::new(Mutex::new(svc));
+            let sock = self.config.socket_path.clone();
+            // Share `session_shutdown` directly so `session.shutdown()` stops both workers concurrently.
+            let worker_stop = Arc::clone(session_shutdown);
+            let loop_stop = Arc::clone(&worker_stop);
+            let wake_pipe = owo_ctl::WakePipe::new().ok();
+            let wake_waker = wake_pipe.as_ref().map(owo_ctl::WakePipe::waker);
+            let handle = thread::spawn(move || {
+                let wake_fd = wake_pipe.as_ref().map(owo_ctl::WakePipe::read_fd);
+                let _ = run_owod_service_loop_with_wake(&sock, shared, &loop_stop, wake_fd);
+            });
+            self.worker = Some((worker_stop, wake_waker, handle));
+        }
+        true
+    }
+}
 
-        if let Some((waker, handle)) = embedded_worker {
+impl Drop for EmbeddedBuddyServiceHost {
+    fn drop(&mut self) {
+        if let Some((stop, waker, handle)) = self.worker.take() {
+            stop.store(true, Ordering::Release);
             if let Some(w) = waker {
                 let _ = w.wake();
             }
             let _ = handle.join();
         }
-    });
-    SyncWorkerGuard {
-        coordinator,
-        handle: Some(handle),
     }
 }
 
 /// Launches the native macOS `OwO Buddy.app` menu-bar icon & pinnable Studio UI.
 ///
 /// Stays online across all biomes (including minimal clean themes) and routes 100% of Studio
-/// reads/mutations through `owod.sock`.
+/// reads/mutations non-blockingly through one persistent background [`StudioControlSession`].
 pub fn run_buddy_app(mut config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     let instance_lock =
         ServiceInstanceLock::try_acquire_for_socket(&config.socket_path, BUDDY_SERVICE_ID)?;
     config.embed_service = instance_lock.is_some();
     let _instance_lock = instance_lock;
-    let coordinator = Arc::new(SyncCoordinator::new());
-    let transport = OwodStudioClient::new(config.socket_path.clone());
 
     let _pool = AutoreleasePool::push();
     let RegisteredObjcClasses {
@@ -2358,6 +2125,29 @@ pub fn run_buddy_app(mut config: BuddyAppLaunchConfig) -> Result<(), BuddyError>
     }
 
     let vm = BuddyStudioViewModel::new(display_buddy_root(&config.buddy_root));
+    let open_window_on_launch = config.open_window_on_launch;
+    let socket_path = config.socket_path.clone();
+    let mut embedded_host = EmbeddedBuddyServiceHost::new(config);
+
+    // RAII teardown declared AFTER `_owned_handler` and `_owned_panel` so Rust drop order
+    // guarantees `UI_HANDLER_PTR` is cleared and `StudioControlSession` (plus any embedded
+    // `BuddyService` thread) joins BEFORE `objc_release(handler_ptr)` on every normal and `?` path.
+    struct UiTeardownGuard;
+    impl Drop for UiTeardownGuard {
+        fn drop(&mut self) {
+            UI_HANDLER_PTR.store(0, Ordering::Release);
+            UI_STATE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    let _ui_teardown = UiTeardownGuard;
+
+    let session = StudioControlSession::start(
+        StudioSessionConfig::new(socket_path)
+            .with_on_update(dispatch_ui_refresh)
+            .with_ensure_embedded_service(move |shutdown| embedded_host.ensure_started(shutdown)),
+    )?;
 
     let mut state = MainThreadUiState {
         app,
@@ -2377,34 +2167,26 @@ pub fn run_buddy_app(mut config: BuddyAppLaunchConfig) -> Result<(), BuddyError>
         nav_buttons: [nav0, nav1, nav2],
         dock_buttons: [dock_pet, dock_reload, dock_quit],
         layout,
-        transport,
+        session,
         vm,
-        sync: Arc::clone(&coordinator),
         last_sync_rev: 0,
     };
     let _ = render_studio_ui(&state);
-    if config.open_window_on_launch {
+    if open_window_on_launch {
         show_or_toggle_panel(&mut state, true);
     }
 
     UI_STATE.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
-
+    // Expose handler pointer ONLY after `UI_STATE` is installed, then kick one immediate UI
+    // refresh so any update published during startup is rendered without waiting for another event.
     UI_HANDLER_PTR.store(handler_ptr.as_ptr() as usize, Ordering::Release);
+    dispatch_ui_refresh();
 
-    // Spawn the background sync worker only after AppKit setup succeeds. UI refresh is
-    // dispatched from the worker when published state changes; idle Studio records 0 timer wakeups.
-    let _sync_worker = spawn_studio_sync_worker(config, Arc::clone(&coordinator));
-
-    // Enter AppKit run loop until Quit.
+    // Enter AppKit run loop until Quit (idle Studio records 0 timer wakeups).
     unsafe {
         msg_send!(app, get_sel(c"run")? => ());
     }
-
-    UI_HANDLER_PTR.store(0, Ordering::Release);
-    UI_STATE.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
     Ok(())
 }

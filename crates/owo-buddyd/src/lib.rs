@@ -83,11 +83,11 @@ pub use service::{
 };
 pub use studio::{
     display_buddy_root, render_pixel_head_template_rgba, render_studio_heart_rgba,
-    render_studio_heart_rgba_for_palette, should_close_on_status_click, step_studio_sync,
-    summarize_fleet_health, BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout,
-    BuddyStudioPalette, BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel,
-    FleetHealthSummary, GearPackItem, OwodStudioClient, StudioConnectionState,
-    StudioControlTransport, StudioRect, StudioSyncOutcome, BUDDY_APP_BUNDLE_NAME,
+    render_studio_heart_rgba_for_palette, should_close_on_status_click, summarize_fleet_health,
+    BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout, BuddyStudioPalette,
+    BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel, FleetHealthSummary, GearPackItem,
+    SavedStudioConfig, StudioCommand, StudioConnectionState, StudioControlSession, StudioRect,
+    StudioSessionConfig, StudioSessionUpdate, StudioSyncOutcome, BUDDY_APP_BUNDLE_NAME,
     DEFAULT_STUDIO_BIOME, STUDIO_POLL_TIMEOUT, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL,
 };
 pub use watcher::{
