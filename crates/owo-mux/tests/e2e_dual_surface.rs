@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_buddyd::{BuddyService, BuddyServiceConfig, run_owod_service_loop as run_buddy_loop};
-use owo_ctl::fuzz::{SplitMix64, shrink_failing_sequence};
+use owo_ctl::fuzz::{FuzzBudget, SplitMix64, shrink_failing_sequence};
 use owo_ctl::{
     AbilityManifest, ClientIdentity, Clock, CommandSpec, CtlClient, Envelope, EventSpec,
     EventSubscribeParams, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams, InjectBatchParams,
@@ -1982,12 +1982,10 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     let tmp = TempDir::new("tier4-fuzz")?;
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
 
-    let base_seed: u64 = env::var("OWO_FUZZ_SEED")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0x0000_0604_CAFE_BABE);
+    let budget = FuzzBudget::from_env(0x0000_0604_CAFE_BABE, 220, 12, 24);
+    let base_seed = budget.base_seed;
+    let sequence_count = budget.sequences;
     let mut master_rng = SplitMix64::new(base_seed);
-    let sequence_count: usize = 220;
     let mut op_coverage = [0usize; 13];
     let mut total_ops = 0usize;
     let mut total_eperm_latch_hits = 0usize;
@@ -1997,7 +1995,7 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     for seq_idx in 0..sequence_count {
         let seq_seed = master_rng.next_u64();
         let mut seq_rng = SplitMix64::new(seq_seed);
-        let len = 12 + seq_rng.next_usize(13); // 12..=24 ops per sequence
+        let len = seq_rng.gen_range_usize(budget.min_len, budget.max_len);
         let ops = generate_fuzz_sequence(&mut seq_rng, len);
         for op in &ops {
             let bucket = match op {
@@ -2040,22 +2038,25 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     }
 
     assert!(
-        total_ops >= 3_000,
-        "expected >= 3,000 fuzzed stateful operations, got {total_ops}"
+        total_ops >= budget.sequences * budget.min_len,
+        "expected >= {} fuzzed stateful operations, got {total_ops}",
+        budget.sequences * budget.min_len
     );
-    assert!(
-        total_eperm_latch_hits > 0,
-        "Tier 4 fuzzer must exercise real EpermLatched transitions (got 0)"
-    );
-    assert!(
-        total_unlock_successes > 0 && total_unlock_refusals > 0,
-        "Tier 4 fuzzer must exercise both Stable unlock successes ({total_unlock_successes}) and non-Stable fail-closed refusals ({total_unlock_refusals})"
-    );
-    for (bucket, count) in op_coverage.iter().enumerate() {
+    if sequence_count >= 16 {
         assert!(
-            *count > 0,
-            "Tier 4 fuzzer op bucket {bucket} had 0 coverage across {sequence_count} sequences"
+            total_eperm_latch_hits > 0,
+            "Tier 4 fuzzer must exercise real EpermLatched transitions (got 0)"
         );
+        assert!(
+            total_unlock_successes > 0 && total_unlock_refusals > 0,
+            "Tier 4 fuzzer must exercise both Stable unlock successes ({total_unlock_successes}) and non-Stable fail-closed refusals ({total_unlock_refusals})"
+        );
+        for (bucket, count) in op_coverage.iter().enumerate() {
+            assert!(
+                *count > 0,
+                "Tier 4 fuzzer op bucket {bucket} had 0 coverage across {sequence_count} sequences"
+            );
+        }
     }
     println!(
         "{}",

@@ -4020,21 +4020,9 @@ fn canonical_config_set_idempotency_args(
     batch_id: Option<&str>,
     dry_run: bool,
 ) -> Map<String, Value> {
-    let mut sorted: BTreeMap<&str, &Value> = BTreeMap::new();
-    for entry in entries {
-        sorted.insert(entry.key.as_str(), &entry.value);
-    }
-    let entries_arr: Vec<Value> = sorted
-        .into_iter()
-        .map(|(k, v)| {
-            let mut obj = Map::new();
-            obj.insert("key".into(), Value::String(k.to_owned()));
-            obj.insert("value".into(), v.clone());
-            Value::Object(obj)
-        })
-        .collect();
+    let (_, entries_digest) = canonical_config_entries_binding(entries);
     let mut args = Map::new();
-    args.insert("entries".into(), Value::Array(entries_arr));
+    args.insert("entries_digest".into(), Value::String(entries_digest));
     if let Some(rev) = expected_rev {
         args.insert("expected_rev".into(), Value::from(rev));
     }
@@ -4155,6 +4143,17 @@ fn execute_config_request(
                 "config.set requires entries, patch, or config".into(),
             ));
         };
+        // PROG-064: enforce non-empty batch and product write-scope checks BEFORE reserving
+        // an entry in the shared hub `IdempotencyTable` so unauthorized products cannot evict
+        // legitimate client entries.
+        if entries.is_empty() {
+            return Err(CtlError::InvalidParams(
+                "config.set requires at least one entry".into(),
+            ));
+        }
+        for entry in &entries {
+            validate_product_write_scope(role, service_id, None, Some(&entry.key))?;
+        }
 
         let mut idem_guard = if let Some(ref ik) = parsed.idempotency_key {
             let caller_identity = CallerIdentity {

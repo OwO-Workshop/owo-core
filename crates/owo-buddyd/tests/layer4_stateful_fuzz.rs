@@ -8,7 +8,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use owo_buddyd::{
@@ -17,40 +16,18 @@ use owo_buddyd::{
     HAPPINESS_MIN,
 };
 use owo_ctl::fuzz::{
-    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, SplitMix64,
+    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, FuzzTempDir,
+    SplitMix64,
 };
 use owo_ctl::{
-    CallerIdentity, Clock, ErrorCode, ForwardedServiceCall, IdempotencyTable, PeerRole, SimClock,
+    AudioCmd, CallerIdentity, Clock, ErrorCode, ForwardedServiceCall, IdempotencyTable, PeerRole,
+    SimClock,
 };
 use owo_packs::encode_rgba_png;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, String> {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/owobuddyd-l4-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -219,7 +196,7 @@ fn care_action_name(idx: u8) -> &'static str {
 }
 
 fn run_buddy_sequence(ops: &[BuddyFuzzOp], fault_mode: BuddyFaultMode) -> Result<(), String> {
-    let tmp = TempDir::new("seq")?;
+    let tmp = FuzzTempDir::new("buddyd-seq")?;
     let buddy_root = tmp.path().join("buddy");
     let db_path = buddy_root.join(BUDDY_DB_FILENAME);
     let _ = write_valid_pincer_pack(&buddy_root, 0x30)?;
@@ -229,6 +206,7 @@ fn run_buddy_sequence(ops: &[BuddyFuzzOp], fault_mode: BuddyFaultMode) -> Result
     let mut cfg = BuddyServiceConfig::new(buddy_root.clone());
     cfg.display_biome = "deep-ocean".to_owned();
     cfg.buddy_enabled = true;
+    cfg.display_audio = true;
     let (mut svc, fs_events) =
         BuddyService::new_manual(cfg, clock_dyn).map_err(|e| format!("new_manual: {e}"))?;
 
@@ -246,6 +224,7 @@ fn run_buddy_sequence(ops: &[BuddyFuzzOp], fault_mode: BuddyFaultMode) -> Result
     if !lkg_pincer_present {
         return Err("initial pack index missing valid pincer buddy".into());
     }
+    let mut speak_muted = false;
     let mut key_seq: u64 = 1;
     let mut pack_fill: u8 = 0x40;
 
@@ -277,13 +256,29 @@ fn run_buddy_sequence(ops: &[BuddyFuzzOp], fault_mode: BuddyFaultMode) -> Result
                 };
 
                 let before_rows = read_buddy_ledger_count(&db_path)?;
+                let mut emitted_play_cue_while_muted = false;
                 let first = idempotency
                     .run_call_with_clock(&call, clock.as_ref(), |c| {
-                        svc.dispatch_action(&c.action, &c.arguments)
-                            .map(|o| o.result)
-                            .map_err(|e| e.to_error_object())
+                        let out = svc
+                            .dispatch_action(&c.action, &c.arguments)
+                            .map_err(|e| e.to_error_object())?;
+                        if speak_muted
+                            && out
+                                .effects
+                                .audio_cmds
+                                .iter()
+                                .any(|cmd| matches!(cmd, AudioCmd::PlayCue { .. }))
+                        {
+                            emitted_play_cue_while_muted = true;
+                        }
+                        Ok(out.result)
                     })
                     .map_err(|e| format!("step {step_idx} buddy.care '{action}' failed: {e:?}"))?;
+                if emitted_play_cue_while_muted {
+                    return Err(format!(
+                        "step {step_idx}: buddy.care emitted AudioCmd::PlayCue while Speak hard-mute active"
+                    ));
+                }
                 let after_first = read_buddy_ledger_count(&db_path)?;
                 let delta = after_first.saturating_sub(before_rows);
                 if delta != 1 {
@@ -507,9 +502,9 @@ fn run_buddy_sequence(ops: &[BuddyFuzzOp], fault_mode: BuddyFaultMode) -> Result
                     ));
                 }
                 if *valid {
-                    if summary.pack_rev < lkg_pack_rev {
+                    if summary.pack_rev <= lkg_pack_rev {
                         return Err(format!(
-                            "step {step_idx}: pack_rev regressed ({} < {lkg_pack_rev})",
+                            "step {step_idx}: valid pack reload with new PNG bytes failed to advance pack_rev ({} <= {lkg_pack_rev})",
                             summary.pack_rev
                         ));
                     }
@@ -517,19 +512,30 @@ fn run_buddy_sequence(ops: &[BuddyFuzzOp], fault_mode: BuddyFaultMode) -> Result
                 } else {
                     // Clean up corrupt files afterwards so future valid reloads start clean.
                     let _ = fs::remove_file(&overlay);
-                    if summary.pack_rev < lkg_pack_rev {
+                    if summary.pack_rev != lkg_pack_rev {
                         return Err(format!(
-                            "step {step_idx}: corrupt reload regressed pack_rev"
+                            "step {step_idx}: corrupt pack update unexpectedly changed pack_rev ({lkg_pack_rev} -> {})",
+                            summary.pack_rev
                         ));
                     }
-                    lkg_pack_rev = summary.pack_rev;
                 }
             }
             BuddyFuzzOp::ToggleSpeakMute { listening } => {
-                let _ = svc.set_speak_listening(*listening);
-                if svc.status().audio.speak_listening != *listening {
+                let fx = svc.set_speak_listening(*listening);
+                speak_muted = *listening;
+                if svc.status().audio.speak_listening != speak_muted {
                     return Err(format!(
-                        "step {step_idx}: Speak hard-mute state diverged from {listening}"
+                        "step {step_idx}: Speak hard-mute state diverged from {speak_muted}"
+                    ));
+                }
+                if speak_muted
+                    && fx
+                        .audio_cmds
+                        .iter()
+                        .any(|cmd| matches!(cmd, AudioCmd::PlayCue { .. }))
+                {
+                    return Err(format!(
+                        "step {step_idx}: set_speak_listening(true) emitted PlayCue instead of Stop"
                     ));
                 }
             }
@@ -539,25 +545,67 @@ fn run_buddy_sequence(ops: &[BuddyFuzzOp], fault_mode: BuddyFaultMode) -> Result
                     0 => {
                         let mut args = Map::new();
                         args.insert("game_id".into(), json!(CRABBY_JUMP_ID));
-                        let _ = svc
+                        let out = svc
                             .dispatch_action("minigame_start", &args)
                             .map_err(|e| format!("step {step_idx} minigame_start: {e}"))?;
+                        if speak_muted
+                            && out
+                                .effects
+                                .audio_cmds
+                                .iter()
+                                .any(|cmd| matches!(cmd, AudioCmd::PlayCue { .. }))
+                        {
+                            return Err(format!(
+                                "step {step_idx}: minigame_start emitted PlayCue while Speak muted"
+                            ));
+                        }
+                        EffectCounter::verify_zero_mutation(
+                            &format!("step {step_idx} minigame_start ledger"),
+                            before_rows,
+                            read_buddy_ledger_count(&db_path)?,
+                        )?;
                     }
                     1 => {
                         let mut args = Map::new();
                         args.insert("input".into(), json!("jump"));
-                        let _ = svc.dispatch_action("minigame_input", &args);
+                        if let Ok(out) = svc.dispatch_action("minigame_input", &args) {
+                            if speak_muted
+                                && out
+                                    .effects
+                                    .audio_cmds
+                                    .iter()
+                                    .any(|cmd| matches!(cmd, AudioCmd::PlayCue { .. }))
+                            {
+                                return Err(format!(
+                                    "step {step_idx}: minigame_input emitted PlayCue while Speak muted"
+                                ));
+                            }
+                        }
+                        EffectCounter::verify_zero_mutation(
+                            &format!("step {step_idx} minigame_input ledger"),
+                            before_rows,
+                            read_buddy_ledger_count(&db_path)?,
+                        )?;
                     }
                     _ => {
+                        let was_active = svc.minigame_state().active;
                         let _ = svc.dispatch_action("minigame_stop", &Map::new());
+                        let after_rows = read_buddy_ledger_count(&db_path)?;
+                        let delta = after_rows.saturating_sub(before_rows);
+                        if !was_active && delta != 0 {
+                            return Err(format!(
+                                "step {step_idx}: minigame_stop while inactive wrote {delta} ledger rows"
+                            ));
+                        }
+                        if delta > 1 {
+                            return Err(format!(
+                                "step {step_idx}: minigame_stop wrote {delta} > 1 ledger rows"
+                            ));
+                        }
+                        if delta == 1 {
+                            ledger_oracle.record_committed(1);
+                        }
                     }
-                }
-                // MiniGame start/input/stop may append a high-score ledger row only on completion;
-                // sync any genuine MiniGame ledger delta explicitly from DB while verifying care
-                // counts stay exact.
-                let after_rows = read_buddy_ledger_count(&db_path)?;
-                if after_rows > before_rows {
-                    ledger_oracle.record_committed(after_rows - before_rows);
                 }
             }
             BuddyFuzzOp::AdvanceClockAndTick { delta_ms } => {
@@ -599,7 +647,7 @@ fn layer4_owo_buddyd_stateful_packs_brain_care_and_ledger_fuzzer() -> TestResult
         |ops| run_buddy_sequence(ops, BuddyFaultMode::None),
     )
     .map_err(|fail| fail.to_string())?;
-    assert!(report.total_ops >= 300);
+    assert!(report.total_ops >= budget.sequences * budget.min_len);
     println!("{}", report.to_json());
     Ok(())
 }
@@ -616,9 +664,12 @@ fn layer4_owo_buddyd_fault_injected_oracle_catches_duplicate_care_ledger_and_shr
         replay_same_key: true,
         conflict_retry: false,
     });
+    let err = run_buddy_sequence(&noisy, BuddyFaultMode::DuplicateCareLedgerOnReplay)
+        .err()
+        .ok_or("independent buddy.db ledger oracle MUST catch duplicate care mutation on replay")?;
     assert!(
-        run_buddy_sequence(&noisy, BuddyFaultMode::DuplicateCareLedgerOnReplay).is_err(),
-        "independent buddy.db ledger oracle MUST catch duplicate care mutation on replay"
+        err.contains("forbidden mutation on denied/replayed call"),
+        "expected duplicate-ledger diagnostic, got: {err}"
     );
     let shrunk = shrink_failing_sequence(&noisy, |cand| {
         run_buddy_sequence(cand, BuddyFaultMode::DuplicateCareLedgerOnReplay).is_err()

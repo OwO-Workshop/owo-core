@@ -6,48 +6,21 @@
 //! checker self-tests.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use owo_ctl::fuzz::{
-    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, SplitMix64,
+    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, FuzzTempDir,
+    SplitMix64,
 };
 use owo_ctl::{
-    CallerIdentity, ErrorCode, ForwardedServiceCall, IdempotencyTable, PeerRole, SimClock,
+    CallerIdentity, Clock, ErrorCode, ForwardedServiceCall, IdempotencyTable, PeerRole, SimClock,
+    DEFAULT_IDEMPOTENCY_TTL_MS,
 };
 use owo_ptyd::{PtydConfig, PtydService, ScrollbackRing, PTYD_DB_FILENAME};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, String> {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/owoptyd-l4-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn read_ptyd_session_count(db_path: &Path) -> Result<u64, String> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -144,7 +117,7 @@ fn bucket_ptyd_op(op: &PtydFuzzOp) -> usize {
 }
 
 fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<(), String> {
-    let tmp = TempDir::new("seq")?;
+    let tmp = FuzzTempDir::new("ptyd-seq")?;
     let db_path = tmp.path().join(PTYD_DB_FILENAME);
     let mut svc =
         PtydService::open(PtydConfig::in_dir(tmp.path())).map_err(|e| format!("open ptyd: {e}"))?;
@@ -159,7 +132,7 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
 
     let mut session_ids: Vec<String> = Vec::new();
     let mut folder_ids: BTreeSet<String> = BTreeSet::new();
-    let mut create_oracle = EffectCounter::new(read_ptyd_session_count(&db_path)?);
+    let mut last_create_call: Option<(ForwardedServiceCall, u64)> = None;
     let mut ring = ScrollbackRing::new(256, 8);
     let mut key_seq: u64 = 1;
     let mut folder_seq: u64 = 1;
@@ -208,7 +181,6 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                     .ok_or_else(|| format!("step {step_idx}: missing session.session_id in {first:?}"))?
                     .to_owned();
                 session_ids.push(sid);
-                create_oracle.record_committed(1);
                 let after = read_ptyd_session_count(&db_path)?;
                 if after != before + 1 {
                     return Err(format!(
@@ -236,7 +208,6 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                             ));
                         }
                     }
-                    create_oracle.record_replayed();
                     EffectCounter::verify_zero_mutation(
                         &format!("step {step_idx} session_create replay"),
                         before_replay,
@@ -249,7 +220,7 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                     bad_args.insert("title".into(), json!(format!("{title}-mutated")));
                     let conflict_call = ForwardedServiceCall {
                         arguments: bad_args,
-                        ..call
+                        ..call.clone()
                     };
                     let before_conflict = read_ptyd_session_count(&db_path)?;
                     match idempotency.run_call_with_clock(&conflict_call, &clock, |c| {
@@ -263,13 +234,13 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                             ));
                         }
                     }
-                    create_oracle.record_denied();
                     EffectCounter::verify_zero_mutation(
                         &format!("step {step_idx} session_create conflict"),
                         before_conflict,
                         read_ptyd_session_count(&db_path)?,
                     )?;
                 }
+                last_create_call = Some((call, clock.now_ms()));
             }
             PtydFuzzOp::RenameSession {
                 valid_target,
@@ -286,13 +257,10 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                             return Err(format!("step {step_idx}: rename_session title mismatch"));
                         }
                     }
-                } else {
-                    if svc.rename_session("nonexistent-sess-id", "bad").is_ok() {
-                        return Err(format!(
-                            "step {step_idx}: rename_session on missing session failed OPEN"
-                        ));
-                    }
-                    create_oracle.record_denied();
+                } else if svc.rename_session("nonexistent-sess-id", "bad").is_ok() {
+                    return Err(format!(
+                        "step {step_idx}: rename_session on missing session failed OPEN"
+                    ));
                 }
                 EffectCounter::verify_zero_mutation(
                     &format!("step {step_idx} rename session count"),
@@ -431,7 +399,6 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                         }
                     }
                 }
-                create_oracle.record_denied();
                 EffectCounter::verify_zero_mutation(
                     &format!("step {step_idx} adversarial ptyd"),
                     before,
@@ -455,9 +422,48 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                         ring.len_bytes()
                     ));
                 }
+                if ring.len_lines() > 8 {
+                    return Err(format!(
+                        "step {step_idx}: ScrollbackRing exceeded 8-line cap ({})",
+                        ring.len_lines()
+                    ));
+                }
             }
             PtydFuzzOp::AdvanceClock { delta_ms } => {
                 clock.advance_ms(*delta_ms);
+                // Exercise cross-step IdempotencyTable TTL behavior when a prior create exists.
+                if let Some((ref prev_call, committed_at)) = last_create_call {
+                    let age = clock.now_ms().saturating_sub(committed_at);
+                    let before = read_ptyd_session_count(&db_path)?;
+                    let res = idempotency
+                        .run_call_with_clock(prev_call, &clock, |c| {
+                            svc.dispatch_action(&c.action, c.arguments.clone())
+                                .map_err(|e| e.to_error_object())
+                        })
+                        .map_err(|e| format!("step {step_idx} cross-step create replay: {e:?}"))?;
+                    if age < DEFAULT_IDEMPOTENCY_TTL_MS {
+                        EffectCounter::verify_zero_mutation(
+                            &format!("step {step_idx} in-TTL cross-step create replay"),
+                            before,
+                            read_ptyd_session_count(&db_path)?,
+                        )?;
+                    } else {
+                        let after = read_ptyd_session_count(&db_path)?;
+                        if after != before + 1 {
+                            return Err(format!(
+                                "step {step_idx}: expired cross-step create replay expected +1 session ({before} -> {after})"
+                            ));
+                        }
+                        let new_sid = res
+                            .get("session")
+                            .and_then(|s| s.get("session_id"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| format!("step {step_idx}: missing expired replay sid"))?
+                            .to_owned();
+                        session_ids.push(new_sid);
+                        last_create_call = Some((prev_call.clone(), clock.now_ms()));
+                    }
+                }
             }
         }
     }
@@ -485,7 +491,7 @@ fn layer4_owo_ptyd_stateful_sessions_folders_ring_and_idempotency_fuzzer() -> Te
         |ops| run_ptyd_sequence(ops, PtydFaultMode::None),
     )
     .map_err(|fail| fail.to_string())?;
-    assert!(report.total_ops >= 600);
+    assert!(report.total_ops >= budget.sequences * budget.min_len);
     println!("{}", report.to_json());
     Ok(())
 }
@@ -499,9 +505,12 @@ fn layer4_owo_ptyd_fault_injected_oracle_catches_duplicate_session_and_shrinks()
         replay_same_key: true,
         conflict_retry: false,
     });
+    let err = run_ptyd_sequence(&noisy, PtydFaultMode::DuplicateSessionOnReplay)
+        .err()
+        .ok_or("independent ptyd.db session-count oracle MUST catch duplicate session on replay")?;
     assert!(
-        run_ptyd_sequence(&noisy, PtydFaultMode::DuplicateSessionOnReplay).is_err(),
-        "independent ptyd.db session-count oracle MUST catch duplicate session on replay"
+        err.contains("forbidden mutation on denied/replayed call"),
+        "expected duplicate-session diagnostic, got: {err}"
     );
     let shrunk = shrink_failing_sequence(&noisy, |cand| {
         run_ptyd_sequence(cand, PtydFaultMode::DuplicateSessionOnReplay).is_err()

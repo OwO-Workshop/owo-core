@@ -8,6 +8,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -30,6 +32,37 @@ use crate::umask::UmaskGuard;
 /// Default soak multiplier when `OWO_FUZZ_SOAK=1` is set and `OWO_FUZZ_ITERS` is unset.
 pub const DEFAULT_SOAK_MULTIPLIER: usize = 4;
 
+static FUZZ_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Isolated `0700` temporary directory under `/tmp` (well within `MAX_SUN_PATH_BYTES = 103`) with
+/// unconditional RAII `Drop` cleanup (`RULE-044`).
+pub struct FuzzTempDir(PathBuf);
+
+impl FuzzTempDir {
+    /// Creates a fresh `0700` temp directory `/tmp/owo-l4-<tag>-<pid>-<seq>`.
+    pub fn new(tag: &str) -> Result<Self, String> {
+        let seq = FUZZ_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/owo-l4-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    /// Returns the path of this isolated temporary directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for FuzzTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Deterministic zero-dependency SplitMix64 PRNG for seed-reproducible Layer 4 fuzzing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitMix64(u64);
@@ -48,11 +81,6 @@ impl SplitMix64 {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
-    }
-
-    /// Returns the next 32-bit pseudorandom value.
-    pub fn next_u32(&mut self) -> u32 {
-        (self.next_u64() >> 32) as u32
     }
 
     /// Returns a pseudorandom byte.
@@ -80,14 +108,6 @@ impl SplitMix64 {
         }
         let span = max_inclusive.saturating_sub(min_inclusive).saturating_add(1);
         min_inclusive.saturating_add(self.next_usize(span))
-    }
-
-    /// Selects a pseudorandom element from `items`, or `None` if `items` is empty.
-    pub fn choose<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
-        if items.is_empty() {
-            return None;
-        }
-        items.get(self.next_usize(items.len()))
     }
 
     /// Fills `buf` with deterministic pseudorandom bytes.
@@ -136,17 +156,33 @@ impl FuzzBudget {
         min_len: usize,
         max_len: usize,
     ) -> Self {
-        let base_seed = env::var("OWO_FUZZ_SEED")
-            .ok()
-            .and_then(|s| parse_seed_str(&s))
-            .unwrap_or(default_seed);
+        let base_seed = match env::var("OWO_FUZZ_SEED") {
+            Ok(raw) if !raw.trim().is_empty() => match parse_seed_str(&raw) {
+                Some(parsed) => parsed,
+                None => {
+                    eprintln!(
+                        "owo-fuzz warning: ignoring unparseable OWO_FUZZ_SEED='{raw}', using {default_seed:#x}"
+                    );
+                    default_seed
+                }
+            },
+            _ => default_seed,
+        };
         let soak = env::var("OWO_FUZZ_SOAK")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let env_iters = env::var("OWO_FUZZ_ITERS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0);
+        let env_iters = match env::var("OWO_FUZZ_ITERS") {
+            Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    eprintln!(
+                        "owo-fuzz warning: ignoring invalid OWO_FUZZ_ITERS='{raw}', using default"
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
         let scaled = if soak {
             default_sequences.saturating_mul(DEFAULT_SOAK_MULTIPLIER)
         } else {
@@ -228,7 +264,7 @@ impl<Op: fmt::Debug> fmt::Display for FuzzFailure<Op> {
 
 impl<Op: fmt::Debug> std::error::Error for FuzzFailure<Op> {}
 
-/// Delta-debugger minimal-sequence shrinker (`ddmin` chunk-halving + 1-minimal backward fixpoint).
+/// Delta-debugger minimal-sequence shrinker (`ddmin` halving granularity to 1-minimal fixpoint).
 ///
 /// Reduces any failing operation sequence to a 1-minimal reproducer under `fails`.
 #[must_use]
@@ -240,7 +276,8 @@ pub fn shrink_failing_sequence<Op: Clone>(
     if best.len() <= 1 || !fails(&best) {
         return best;
     }
-    // Phase 1: coarse chunk removal (halving granularity).
+    // Coarse chunk removal halving down to `chunk == 1`; terminates only after a full
+    // `chunk == 1` pass removes zero elements (guaranteeing a 1-minimal fixpoint).
     let mut chunk = best.len() / 2;
     while chunk >= 1 {
         let mut i = 0;
@@ -259,24 +296,6 @@ pub fn shrink_failing_sequence<Op: Clone>(
         }
         if !shrunk_in_round {
             chunk /= 2;
-        }
-    }
-    // Phase 2: 1-minimal backward pass until fixpoint.
-    loop {
-        let mut removed = false;
-        let mut idx = best.len();
-        while idx > 0 && best.len() > 1 {
-            idx -= 1;
-            let mut candidate = best.clone();
-            candidate.remove(idx);
-            if fails(&candidate) {
-                best = candidate;
-                removed = true;
-                break;
-            }
-        }
-        if !removed {
-            break;
         }
     }
     best
@@ -443,8 +462,6 @@ pub enum DropRule {
     NextConfigSet,
     /// Drop the next `ResOk` reply to a `service.call` targeting `(service_id, action)`.
     NextServiceCall { service_id: String, action: String },
-    /// Drop the next `ResOk` reply to either `config.set` or `service.call`.
-    NextAnyMutation,
 }
 
 impl DropRule {
@@ -456,7 +473,6 @@ impl DropRule {
                     && params.get("service_id").and_then(Value::as_str) == Some(service_id.as_str())
                     && params.get("action").and_then(Value::as_str) == Some(action.as_str())
             }
-            Self::NextAnyMutation => method == "config.set" || method == "service.call",
         }
     }
 }
@@ -465,7 +481,6 @@ struct DropProxyShared {
     rules: Mutex<VecDeque<DropRule>>,
     last_dropped_ok: Mutex<Option<Map<String, Value>>>,
     dropped_post_commit: AtomicU64,
-    forwarded_requests: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -479,7 +494,7 @@ pub struct DropReplyProxy {
 }
 
 impl DropReplyProxy {
-    /// Binds a hardened `0600` UDS proxy at `proxy_sock` forwarding traffic to `upstream_sock`.
+    /// Binds a hardened `0600` non-blocking UDS proxy at `proxy_sock` forwarding traffic to `upstream_sock`.
     pub fn start(proxy_sock: PathBuf, upstream_sock: PathBuf) -> Result<Self, CtlError> {
         validate_socket_path(&proxy_sock)?;
         let parent = proxy_sock.parent().ok_or_else(|| CtlError::InvalidPath {
@@ -487,21 +502,24 @@ impl DropReplyProxy {
             reason: "proxy socket path has no parent directory".into(),
         })?;
         ensure_socket_dir(parent)?;
-        let _ = std::fs::remove_file(&proxy_sock);
+        let _ = fs::remove_file(&proxy_sock);
         let listener = {
             let _umask = UmaskGuard::restrict_077()?;
             UnixListener::bind(&proxy_sock).map_err(|err| {
                 CtlError::io(format!("bind proxy socket {}", proxy_sock.display()), err)
             })?
         };
-        std::fs::set_permissions(&proxy_sock, std::fs::Permissions::from_mode(0o600)).map_err(
-            |err| CtlError::io(format!("chmod 0600 {}", proxy_sock.display()), err),
-        )?;
+        fs::set_permissions(&proxy_sock, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            CtlError::io(format!("chmod 0600 {}", proxy_sock.display()), err)
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| CtlError::io("set proxy listener nonblocking", err))?;
+
         let shared = Arc::new(DropProxyShared {
             rules: Mutex::new(VecDeque::new()),
             last_dropped_ok: Mutex::new(None),
             dropped_post_commit: AtomicU64::new(0),
-            forwarded_requests: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         });
         let shared_bg = Arc::clone(&shared);
@@ -510,16 +528,34 @@ impl DropReplyProxy {
             let mut relay_handles: Vec<thread::JoinHandle<()>> = Vec::new();
             let listen_fd = listener.as_raw_fd();
             while !shared_bg.stop.load(Ordering::Acquire) {
+                reap_finished_handles(&mut relay_handles);
                 match wait_ready(listen_fd, PollInterest::Readable, Duration::from_millis(20)) {
-                    Ok(ready) if ready.readable => match listener.accept() {
-                        Ok((client_stream, _)) => {
-                            let upstream = upstream_sock.clone();
-                            let state = Arc::clone(&shared_bg);
-                            relay_handles.push(thread::spawn(move || {
-                                relay_connection(client_stream, &upstream, &state);
-                            }));
+                    Ok(ready) if ready.readable => loop {
+                        match listener.accept() {
+                            Ok((client_stream, _)) => {
+                                // Clear nonblocking inherited on some BSDs before sync framing.
+                                let _ = client_stream.set_nonblocking(false);
+                                let upstream = upstream_sock.clone();
+                                let state = Arc::clone(&shared_bg);
+                                relay_handles.push(thread::spawn(move || {
+                                    relay_connection(client_stream, &upstream, &state);
+                                }));
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::WouldBlock
+                                        | ErrorKind::Interrupted
+                                        | ErrorKind::ConnectionAborted
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(_) => {
+                                shared_bg.stop.store(true, Ordering::Release);
+                                break;
+                            }
                         }
-                        Err(_) => break,
                     },
                     Ok(_) => {}
                     Err(_) => break,
@@ -550,23 +586,10 @@ impl DropReplyProxy {
         }
     }
 
-    /// Clears any unconsumed drop rules.
-    pub fn clear_rules(&self) {
-        if let Ok(mut guard) = self.shared.rules.lock() {
-            guard.clear();
-        }
-    }
-
     /// Total committed `ResOk` frames intercepted and dropped after owner commit.
     #[must_use]
     pub fn dropped_post_commit_count(&self) -> u64 {
         self.shared.dropped_post_commit.load(Ordering::Acquire)
-    }
-
-    /// Total client `Req` frames forwarded to `owod.sock`.
-    #[must_use]
-    pub fn forwarded_request_count(&self) -> u64 {
-        self.shared.forwarded_requests.load(Ordering::Acquire)
     }
 
     /// Returns the payload of the most recently dropped committed `ResOk` frame, if any.
@@ -586,7 +609,19 @@ impl Drop for DropReplyProxy {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.proxy_sock);
+        let _ = fs::remove_file(&self.proxy_sock);
+    }
+}
+
+fn reap_finished_handles(handles: &mut Vec<thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < handles.len() {
+        if handles[i].is_finished() {
+            let done = handles.swap_remove(i);
+            let _ = done.join();
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -637,7 +672,7 @@ fn relay_connection(mut client: UnixStream, upstream_sock: &Path, shared: &DropP
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
+            if err.kind() == ErrorKind::Interrupted {
                 continue;
             }
             break;
@@ -655,11 +690,9 @@ fn relay_connection(mut client: UnixStream, upstream_sock: &Path, shared: &DropP
                         ref method,
                         ref params,
                     } = env
+                        && try_pop_matching_rule(&shared.rules, method, params)
                     {
-                        shared.forwarded_requests.fetch_add(1, Ordering::AcqRel);
-                        if try_pop_matching_rule(&shared.rules, method, params) {
-                            armed_ids.insert(id);
-                        }
+                        armed_ids.insert(id);
                     }
                     if write_frame(&mut upstream, &env, MAX_FRAME_BYTES).is_err() {
                         break;
@@ -674,32 +707,28 @@ fn relay_connection(mut client: UnixStream, upstream_sock: &Path, shared: &DropP
         let upstream_rev = fds[1].revents;
         if (upstream_rev & libc::POLLIN) != 0 {
             match read_frame(&mut upstream, MAX_FRAME_BYTES) {
-                Ok(env) => {
-                    match env {
-                        Envelope::ResOk { id, ref result } if armed_ids.remove(&id) => {
-                            if let Ok(mut slot) = shared.last_dropped_ok.lock() {
-                                *slot = Some(result.clone());
-                            }
-                            shared.dropped_post_commit.fetch_add(1, Ordering::AcqRel);
-                            // SAFETY: `client_fd` is owned by `client` and still open here.
-                            unsafe {
-                                let _ = libc::shutdown(client_fd, libc::SHUT_RDWR);
-                            }
+                Ok(env) => match env {
+                    Envelope::ResOk { id, ref result } if armed_ids.remove(&id) => {
+                        if let Ok(mut slot) = shared.last_dropped_ok.lock() {
+                            *slot = Some(result.clone());
+                        }
+                        shared.dropped_post_commit.fetch_add(1, Ordering::AcqRel);
+                        // Dropping `client` right after `break` severs the UDS connection
+                        // cleanly (no `std::net::` import needed in Zone B1 `src/`).
+                        break;
+                    }
+                    Envelope::ResErr { id, .. } => {
+                        armed_ids.remove(&id);
+                        if write_frame(&mut client, &env, MAX_FRAME_BYTES).is_err() {
                             break;
                         }
-                        Envelope::ResErr { id, .. } => {
-                            armed_ids.remove(&id);
-                            if write_frame(&mut client, &env, MAX_FRAME_BYTES).is_err() {
-                                break;
-                            }
-                        }
-                        other => {
-                            if write_frame(&mut client, &other, MAX_FRAME_BYTES).is_err() {
-                                break;
-                            }
+                    }
+                    other => {
+                        if write_frame(&mut client, &other, MAX_FRAME_BYTES).is_err() {
+                            break;
                         }
                     }
-                }
+                },
                 Err(_) => break,
             }
         } else if (upstream_rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
@@ -731,7 +760,6 @@ mod tests {
 
     #[test]
     fn shrink_failing_sequence_reduces_noisy_trace_to_exact_minimal_pair() {
-        // Trigger requires an `Arm(7)` followed later by a `Fire(7)`.
         #[derive(Clone, Debug, PartialEq, Eq)]
         enum ToyOp {
             Noise(u8),

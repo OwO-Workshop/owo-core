@@ -5,12 +5,11 @@
 //! with automatic `ddmin` shrinking and fault-injected checker self-tests.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 
 use owo_ctl::fuzz::{
-    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, SplitMix64,
+    run_stateful_fuzzer, shrink_failing_sequence, FuzzBudget, FuzzTempDir, SplitMix64,
 };
 use owo_packs::{
     decode_png_rgba_bounded, encode_rgba_png, install_pack, png_crc32,
@@ -21,30 +20,11 @@ use serde_json::json;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, String> {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/owopacks-l4-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+/// Reads the destination pack directory's Unix inode directly from the filesystem so the oracle
+/// independently detects atomic directory swaps (`install_pack` creates a fresh staging dir with
+/// a new inode on every commit, even when final `gear.json` bytes are identical!).
+fn read_dir_inode(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path).ok().map(|m| m.ino())
 }
 
 fn make_valid_wav(sample_rate: u32, channels: u16, bits: u16, pcm_len: usize) -> Vec<u8> {
@@ -264,7 +244,7 @@ fn bucket_packs_op(op: &PacksFuzzOp) -> usize {
 }
 
 fn run_packs_sequence(ops: &[PacksFuzzOp], fault_mode: PacksFaultMode) -> Result<(), String> {
-    let tmp = TempDir::new("seq")?;
+    let tmp = FuzzTempDir::new("packs-seq")?;
     let dst_root = tmp.path().join("installed");
     let src_dir = tmp.path().join("staging-src");
     let audio_dir = tmp.path().join("audio-work");
@@ -273,9 +253,8 @@ fn run_packs_sequence(ops: &[PacksFuzzOp], fault_mode: PacksFaultMode) -> Result
         .map_err(|e| format!("chmod dst_root: {e}"))?;
 
     let fills = [0x20u8, 0x60u8, 0xA0u8, 0xE0u8];
-    let mut install_oracle = EffectCounter::new(0);
-    let mut observed_installs: u64 = 0;
     let mut expected_lkg_manifest: Option<String> = None;
+    let mut expected_dest_inode: Option<u64> = None;
     let mut rev: u32 = 0;
 
     for (step_idx, op) in ops.iter().enumerate() {
@@ -500,15 +479,23 @@ fn run_packs_sequence(ops: &[PacksFuzzOp], fault_mode: PacksFaultMode) -> Result
                 let manifest_text = stage_valid_gear_pack(&src_dir, rev, fill)?;
                 let installed = install_pack(&src_dir, &dst_root)
                     .map_err(|e| format!("step {step_idx} install_pack valid: {e}"))?;
-                observed_installs += 1;
+                let first_inode = read_dir_inode(&installed.dest_dir)
+                    .ok_or_else(|| format!("step {step_idx}: installed dir missing inode"))?;
                 if fault_mode == PacksFaultMode::DuplicateInstallEffect {
-                    // Deliberate fault: installs a second time (identical final file on disk,
-                    // but 2 install effects instead of 1!).
+                    // Deliberate fault: installs a second time into the same destination
+                    // (identical final `gear.json` bytes on disk, yet a fresh staging dir swap
+                    // replaces the directory inode!).
                     let _ = install_pack(&src_dir, &dst_root);
-                    observed_installs += 1;
                 }
-                install_oracle.record_committed(1);
+                let observed_inode = read_dir_inode(&installed.dest_dir)
+                    .ok_or_else(|| format!("step {step_idx}: installed dir vanished"))?;
+                if observed_inode != first_inode {
+                    return Err(format!(
+                        "step {step_idx}: duplicate atomic pack swap detected via destination inode change ({first_inode} -> {observed_inode})"
+                    ));
+                }
                 expected_lkg_manifest = Some(manifest_text.clone());
+                expected_dest_inode = Some(first_inode);
 
                 // Independent filesystem check: read destination manifest directly & verify 0 leftovers.
                 let on_disk = fs::read_to_string(installed.dest_dir.join("gear.json"))
@@ -523,11 +510,10 @@ fn run_packs_sequence(ops: &[PacksFuzzOp], fault_mode: PacksFaultMode) -> Result
                         "step {step_idx}: install_pack left staging temp dir behind"
                     ));
                 }
-                install_oracle
-                    .verify_owner_effects(&format!("step {step_idx} install"), observed_installs)?;
             }
             PacksFuzzOp::InstallCorruptGearRejected { variant } => {
-                let before_installs = observed_installs;
+                let dest_dir = dst_root.join("fuzz-crown");
+                let before_inode = read_dir_inode(&dest_dir);
                 stage_corrupt_gear_pack(&src_dir, *variant)?;
                 if install_pack(&src_dir, &dst_root).is_ok() {
                     return Err(format!(
@@ -535,18 +521,17 @@ fn run_packs_sequence(ops: &[PacksFuzzOp], fault_mode: PacksFaultMode) -> Result
                     ));
                 }
                 if fault_mode == PacksFaultMode::CorruptDestinationOnFailedInstall {
-                    let dest = dst_root.join("fuzz-crown");
-                    let _ = fs::create_dir_all(&dest);
-                    let _ = fs::write(dest.join("gear.json"), "CORRUPTED");
+                    let _ = fs::create_dir_all(&dest_dir);
+                    let _ = fs::write(dest_dir.join("gear.json"), "CORRUPTED");
                 }
-                install_oracle.record_denied();
-                EffectCounter::verify_zero_mutation(
-                    &format!("step {step_idx} rejected install"),
-                    before_installs,
-                    observed_installs,
-                )?;
-                // Independent LKG preservation check on destination directory!
-                let dest_manifest = dst_root.join("fuzz-crown").join("gear.json");
+                // Independent LKG preservation check on destination directory inode & manifest!
+                let after_inode = read_dir_inode(&dest_dir);
+                if after_inode != before_inode || after_inode != expected_dest_inode {
+                    return Err(format!(
+                        "step {step_idx}: rejected install mutated destination directory inode ({before_inode:?} -> {after_inode:?})"
+                    ));
+                }
+                let dest_manifest = dest_dir.join("gear.json");
                 match &expected_lkg_manifest {
                     Some(lkg) => {
                         let on_disk = fs::read_to_string(&dest_manifest).map_err(|e| {
@@ -575,7 +560,9 @@ fn run_packs_sequence(ops: &[PacksFuzzOp], fault_mode: PacksFaultMode) -> Result
         }
     }
 
-    install_oracle.verify_owner_effects("final owo-packs install count", observed_installs)?;
+    if read_dir_inode(&dst_root.join("fuzz-crown")) != expected_dest_inode {
+        return Err("final destination inode diverged from last committed pack install".into());
+    }
     Ok(())
 }
 
@@ -592,7 +579,7 @@ fn layer4_owo_packs_stateful_untrusted_parsers_and_lkg_install_fuzzer() -> TestR
         |ops| run_packs_sequence(ops, PacksFaultMode::None),
     )
     .map_err(|fail| fail.to_string())?;
-    assert!(report.total_ops >= 600);
+    assert!(report.total_ops >= budget.sequences * budget.min_len);
     println!("{}", report.to_json());
     Ok(())
 }
@@ -605,9 +592,12 @@ fn layer4_owo_packs_fault_injected_oracle_catches_lkg_corruption_and_duplicate_i
     // 1. Corrupt install overwriting destination LKG file.
     let mut noisy_lkg = generate_packs_sequence(&mut rng, 10);
     noisy_lkg.push(PacksFuzzOp::InstallCorruptGearRejected { variant: 1 });
+    let lkg_err = run_packs_sequence(&noisy_lkg, PacksFaultMode::CorruptDestinationOnFailedInstall)
+        .err()
+        .ok_or("filesystem oracle MUST catch destination mutation on rejected install")?;
     assert!(
-        run_packs_sequence(&noisy_lkg, PacksFaultMode::CorruptDestinationOnFailedInstall).is_err(),
-        "filesystem oracle MUST catch destination mutation on rejected install"
+        lkg_err.contains("rejected install"),
+        "expected rejected-install LKG diagnostic, got: {lkg_err}"
     );
     let shrunk_lkg = shrink_failing_sequence(&noisy_lkg, |cand| {
         run_packs_sequence(cand, PacksFaultMode::CorruptDestinationOnFailedInstall).is_err()
@@ -618,12 +608,16 @@ fn layer4_owo_packs_fault_injected_oracle_catches_lkg_corruption_and_duplicate_i
         "shrinker must reduce 11-op LKG fault to 1 op; got {shrunk_lkg:?}"
     );
 
-    // 2. Duplicate install effect with identical final manifest on disk.
+    // 2. Duplicate atomic swap detected independently via filesystem directory inode change
+    //    even though final `gear.json` bytes on disk are identical!
     let mut noisy_dup = generate_packs_sequence(&mut rng, 10);
     noisy_dup.push(PacksFuzzOp::InstallValidGearUpgrade { color_idx: 0 });
+    let dup_err = run_packs_sequence(&noisy_dup, PacksFaultMode::DuplicateInstallEffect)
+        .err()
+        .ok_or("independent inode oracle MUST catch duplicate atomic install swap")?;
     assert!(
-        run_packs_sequence(&noisy_dup, PacksFaultMode::DuplicateInstallEffect).is_err(),
-        "effect-counting oracle MUST catch duplicate install effect"
+        dup_err.contains("duplicate atomic pack swap detected via destination inode change"),
+        "expected inode duplicate-swap diagnostic, got: {dup_err}"
     );
     let shrunk_dup = shrink_failing_sequence(&noisy_dup, |cand| {
         run_packs_sequence(cand, PacksFaultMode::DuplicateInstallEffect).is_err()

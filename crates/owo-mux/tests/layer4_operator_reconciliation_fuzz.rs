@@ -20,10 +20,9 @@
 //!   identical!) are CAUGHT by the independent effect-counting oracle and shrunk by `ddmin` to the
 //!   exact 1-op minimal reproducer.
 
-mod common;
-
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,14 +30,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::FixtureTempDir;
 use owo_authd::{
     AuthConfig, AuthDaemon, AuthError, AuthService, AuthStore, LoginRequest, MemoryKeychainBackend,
     ProviderId, SwitchCommandOutput, SwitchExecutor,
 };
 use owo_ctl::fuzz::{
     run_stateful_fuzzer, shrink_failing_sequence, DropReplyProxy, DropRule, EffectCounter,
-    FuzzBudget, SplitMix64,
+    FuzzBudget, FuzzTempDir, SplitMix64,
 };
 use owo_ctl::{
     ClientIdentity, Clock, ConfigSetEntry, CtlClient, CtlError, ErrorCode, HelloParams,
@@ -50,6 +48,7 @@ use owo_hw_broker::{
     USB_SETTLE_DELAY_MS,
 };
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService, PtydStore, PTYD_DB_FILENAME};
+use owod::db_migrations::open_readonly_connection;
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
@@ -175,16 +174,15 @@ fn service_call_map(
     to_map(serde_json::to_value(&params).map_err(|e| format!("encode service.call: {e}"))?)
 }
 
-/// Independent owner oracle for `owod` reading authoritative `config_history` rows via direct hub.
-fn read_owod_history_count(direct: &mut CtlClient<UnixStream>) -> Result<u64, String> {
-    let res = direct
-        .call("config.history", Map::new())
-        .map_err(|e| format!("oracle config.history: {e}"))?;
-    let rows = res
-        .get("rows")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "missing rows in config.history".to_owned())?;
-    Ok(rows.len() as u64)
+/// Independent owner oracle for `owod` reading `owo.db` `config_history` directly read-only
+/// (never trusts `owod` RPCs or `LIMIT 500`, uses 5s busy timeout against concurrent hub writes).
+fn read_owod_history_count(owo_db: &Path) -> Result<u64, String> {
+    let conn = open_readonly_connection(owo_db, 5_000)
+        .map_err(|e| format!("open owo.db ro: {e}"))?;
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM config_history", [], |r| r.get(0))
+        .map_err(|e| format!("count config_history: {e}"))?;
+    u64::try_from(count).map_err(|_| format!("negative config_history count {count}"))
 }
 
 /// Independent owner oracle for `owo-ptyd` reading `ptyd.db` read-only directly from SQLite.
@@ -272,21 +270,49 @@ fn bucket_operator_op(op: &OperatorOp) -> usize {
     }
 }
 
+/// RAII teardown guard ensuring `stop` is set, `HubServer` stops first (waking daemons on
+/// immediate socket EOF without waiting out kqueue poll timers), and all daemon threads join even
+/// on early `?` returns or unwinds.
+struct OperatorRuntimeGuard {
+    stop: Arc<AtomicBool>,
+    proxy: Option<DropReplyProxy>,
+    ptyd_daemon: Option<PtydDaemon>,
+    server: Option<HubServer>,
+    threads: Vec<thread::JoinHandle<()>>,
+    _root: FuzzTempDir,
+}
+
+impl Drop for OperatorRuntimeGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        drop(self.proxy.take());
+        drop(self.ptyd_daemon.take());
+        if let Some(mut srv) = self.server.take() {
+            srv.stop();
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Runs one isolated multi-daemon operator-role sequence against live `owod`, `owo-ptyd`,
 /// `owo-authd`, and `owo-hw-broker` behind a real `AF_UNIX` `DropReplyProxy`.
 fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> Result<(), String> {
-    let root_guard =
-        FixtureTempDir::new("owo628-op").map_err(|e| format!("tempdir: {e}"))?;
+    let root_guard = FuzzTempDir::new("op")?;
     let root = root_guard.path().to_path_buf();
     let hub_dir = root.join("hub");
     let ptyd_dir = root.join("ptyd");
-    let hw_home = root.join("hw-home");
-    fs::create_dir_all(&hub_dir).map_err(|e| format!("mkdir hub: {e}"))?;
-    fs::create_dir_all(&ptyd_dir).map_err(|e| format!("mkdir ptyd: {e}"))?;
-    fs::create_dir_all(&hw_home).map_err(|e| format!("mkdir hw: {e}"))?;
+    let hw_home = root.join("hw");
+    for d in [&hub_dir, &ptyd_dir, &hw_home] {
+        fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod {}: {e}", d.display()))?;
+    }
 
     let hub_sock = hub_dir.join("owod.sock");
     let proxy_sock = hub_dir.join("proxy.sock");
+    let owo_db = hub_dir.join("owo.db");
     let ptyd_db = ptyd_dir.join(PTYD_DB_FILENAME);
     let auth_db = root.join("authd.db");
 
@@ -296,7 +322,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
     // 1. Start isolated `owod` HubServer with deterministic SimClock + DropReplyProxy.
     let hub = MicrokernelHub::open_with_clock(HubConfig::in_dir(&hub_dir), Arc::clone(&clock_dyn))
         .map_err(|e| format!("open hub: {e}"))?;
-    let mut server = HubServer::bind(&hub_sock, hub).map_err(|e| format!("bind hub: {e}"))?;
+    let server = HubServer::bind(&hub_sock, hub).map_err(|e| format!("bind hub: {e}"))?;
     let proxy =
         DropReplyProxy::start(proxy_sock.clone(), hub_sock.clone()).map_err(|e| format!("{e}"))?;
 
@@ -307,6 +333,17 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
         PtydService::open(PtydConfig::in_dir(&ptyd_dir)).map_err(|e| format!("open ptyd: {e}"))?;
     let ptyd_daemon =
         PtydDaemon::start(hub_sock.clone(), ptyd_svc).map_err(|e| format!("start ptyd: {e}"))?;
+
+    // Construct RAII guard early so every spawned daemon thread and server tears down cleanly
+    // even if a subsequent setup step fails with `?` or unwinds.
+    let mut rt_guard = OperatorRuntimeGuard {
+        stop: Arc::clone(&stop),
+        proxy: Some(proxy),
+        ptyd_daemon: Some(ptyd_daemon),
+        server: Some(server),
+        threads: Vec::new(),
+        _root: root_guard,
+    };
 
     // 3. Start live `owo-authd` daemon with CountingSwitchExecutor and seeded `gh` profiles.
     let (auth_store, _) = AuthStore::open(&auth_db).map_err(|e| format!("open authd: {e}"))?;
@@ -337,9 +374,9 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
     let mut auth_daemon = AuthDaemon::connect(&hub_sock, RPC_TIMEOUT, auth_svc)
         .map_err(|e| format!("connect authd: {e}"))?;
     let stop_auth = Arc::clone(&stop);
-    let auth_thread = thread::spawn(move || {
+    rt_guard.threads.push(thread::spawn(move || {
         let _ = auth_daemon.run_until(&stop_auth);
-    });
+    }));
 
     // 4. Start live `owo-hw-broker` daemon with virtual Pad & Terminal + shared SimClock.
     let hw_broker = HwBroker::new(
@@ -356,21 +393,26 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
     .map_err(|e| format!("new hw broker: {e}"))?;
     clock.advance_ms(USB_SETTLE_DELAY_MS + 10);
     let hw_arc = Arc::new(Mutex::new(hw_broker));
-    let hw_thread = {
+    {
         let sock = hub_sock.clone();
         let broker = Arc::clone(&hw_arc);
         let stop_hw = Arc::clone(&stop);
-        thread::spawn(move || {
+        rt_guard.threads.push(thread::spawn(move || {
             let _ = run_owod_service_loop_with_stop(&sock, broker, &stop_hw);
-        })
-    };
+        }));
+    }
+
+    let proxy = rt_guard
+        .proxy
+        .as_ref()
+        .ok_or_else(|| "missing proxy".to_owned())?;
 
     let mut direct = connect_client(&hub_sock, "direct-oracle")?;
     wait_for_services(&mut direct, &["ptyd", "auth", "hw"])?;
     let mut operator = connect_client(proxy.proxy_socket(), "operator-0")?;
 
     // Independent effect counters for ALL 4 Core owners.
-    let mut owod_oracle = EffectCounter::new(read_owod_history_count(&mut direct)?);
+    let mut owod_oracle = EffectCounter::new(read_owod_history_count(&owo_db)?);
     let mut ptyd_oracle = EffectCounter::new(read_ptyd_db_session_count(&ptyd_db)?);
     let mut auth_oracle = EffectCounter::new(switch_exec_calls.load(Ordering::SeqCst) as u64);
     let mut hw_oracle = EffectCounter::new(0);
@@ -442,7 +484,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
                     current_biome = Some(target.to_owned());
                     owod_oracle.verify_owner_effects(
                         &format!("step {step_idx} owod post-commit"),
-                        read_owod_history_count(&mut direct)?,
+                        read_owod_history_count(&owo_db)?,
                     )?;
 
                     if *interleave_toggle || fault_mode == OperatorFaultMode::BrokenConfigSetRetry {
@@ -466,7 +508,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
                     }
 
                     operator = connect_client(proxy.proxy_socket(), &format!("op-cfg-{step_idx}"))?;
-                    let before_retry = read_owod_history_count(&mut direct)?;
+                    let before_retry = read_owod_history_count(&owo_db)?;
                     let retry_params = if fault_mode == OperatorFaultMode::BrokenConfigSetRetry {
                         // Broken operator omits idempotency_key + expected_rev -> duplicate commit!
                         config_set_map(
@@ -488,7 +530,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
                     EffectCounter::verify_zero_mutation(
                         &format!("step {step_idx} owod config.set retry"),
                         before_retry,
-                        read_owod_history_count(&mut direct)?,
+                        read_owod_history_count(&owo_db)?,
                     )?;
                     if retry_res.get("config_rev") != dropped_ok.get("config_rev")
                         || retry_res.get("batch_id") != dropped_ok.get("batch_id")
@@ -726,7 +768,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
                             } else {
                                 "minimal"
                             };
-                            let before = read_owod_history_count(&mut direct)?;
+                            let before = read_owod_history_count(&owo_db)?;
                             let res = operator.call(
                                 "config.set",
                                 config_set_map(
@@ -751,7 +793,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
                             EffectCounter::verify_zero_mutation(
                                 &format!("step {step_idx} owod conflict"),
                                 before,
-                                read_owod_history_count(&mut direct)?,
+                                read_owod_history_count(&owo_db)?,
                             )?;
                         }
                     }
@@ -840,7 +882,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
                 },
                 OperatorOp::DeniedCall { owner_idx } => match owner_idx % 4 {
                     0 => {
-                        let before = read_owod_history_count(&mut direct)?;
+                        let before = read_owod_history_count(&owo_db)?;
                         let res = operator.call(
                             "config.set",
                             config_set_map(
@@ -865,7 +907,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
                         EffectCounter::verify_zero_mutation(
                             &format!("step {step_idx} owod denied"),
                             before,
-                            read_owod_history_count(&mut direct)?,
+                            read_owod_history_count(&owo_db)?,
                         )?;
                     }
                     1 => {
@@ -926,7 +968,7 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
             }
         }
 
-        owod_oracle.verify_owner_effects("final owod", read_owod_history_count(&mut direct)?)?;
+        owod_oracle.verify_owner_effects("final owod", read_owod_history_count(&owo_db)?)?;
         ptyd_oracle.verify_owner_effects("final ptyd", read_ptyd_db_session_count(&ptyd_db)?)?;
         auth_oracle.verify_owner_effects(
             "final auth",
@@ -936,14 +978,9 @@ fn run_operator_sequence(ops: &[OperatorOp], fault_mode: OperatorFaultMode) -> R
         Ok(())
     })();
 
-    stop.store(true, Ordering::Release);
     drop(operator);
     drop(direct);
-    drop(proxy);
-    drop(ptyd_daemon);
-    let _ = auth_thread.join();
-    let _ = hw_thread.join();
-    server.stop();
+    drop(rt_guard);
     run_result
 }
 
@@ -970,7 +1007,7 @@ fn layer4_operator_role_post_commit_dropped_reply_reconciliation_fuzzer() -> Tes
         |ops| run_operator_sequence(ops, fault_mode),
     )
     .map_err(|fail| fail.to_string())?;
-    assert!(report.total_ops >= 160);
+    assert!(report.total_ops >= budget.sequences * budget.min_len);
     println!("{}", report.to_json());
     Ok(())
 }
@@ -987,16 +1024,19 @@ fn layer4_operator_role_fault_injected_oracles_catch_all_four_owners_and_shrink(
                 interleave_toggle: true,
                 use_expected_rev: false,
             },
+            "owod config.set retry",
         ),
         (
             "ptyd_session_create",
             OperatorFaultMode::BrokenPtydCreateRetry,
             OperatorOp::DroppedPtydSessionCreate { title_idx: 1 },
+            "ptyd.session_create retry",
         ),
         (
             "authd_switch",
             OperatorFaultMode::BrokenAuthSwitchRetry,
             OperatorOp::DroppedAuthSwitch { profile_idx: 1 },
+            "auth.switch retry",
         ),
         (
             "hw_lease_acquire",
@@ -1005,17 +1045,24 @@ fn layer4_operator_role_fault_injected_oracles_catch_all_four_owners_and_shrink(
                 tier: 1,
                 ttl_ms: 15_000,
             },
+            "hw.lease_acquire retry",
         ),
     ];
 
     let mut shrunk_summary = Map::new();
-    for (label, mode, fault_op) in cases {
+    for (label, mode, fault_op, expected_diag) in cases {
         let mut noisy = generate_operator_sequence(&mut rng, 4);
         noisy.push(fault_op.clone());
         noisy.push(OperatorOp::DeniedCall { owner_idx: 0 });
+        let err = run_operator_sequence(&noisy, mode)
+            .err()
+            .ok_or_else(|| {
+                format!("independent owner oracle MUST catch broken-operator duplicate effect for {label}")
+            })?;
         assert!(
-            run_operator_sequence(&noisy, mode).is_err(),
-            "independent owner oracle MUST catch broken-operator duplicate effect for {label}"
+            err.contains("forbidden mutation on denied/replayed call")
+                && err.contains(expected_diag),
+            "expected '{expected_diag}' duplicate-effect diagnostic for {label}, got: {err}"
         );
         let shrunk = shrink_failing_sequence(&noisy, |cand| {
             run_operator_sequence(cand, mode).is_err()
@@ -1024,6 +1071,12 @@ fn layer4_operator_role_fault_injected_oracles_catch_all_four_owners_and_shrink(
             shrunk.len(),
             1,
             "shrinker must reduce {label} broken-operator trace to exact 1-op reproducer; got {shrunk:?}"
+        );
+        assert_eq!(
+            std::mem::discriminant(&shrunk[0]),
+            std::mem::discriminant(&fault_op),
+            "shrunk 1-op reproducer for {label} must match injected fault op variant; got {:?}",
+            shrunk[0]
         );
         shrunk_summary.insert(label.to_owned(), json!(shrunk.len()));
     }

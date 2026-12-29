@@ -4,14 +4,12 @@
 //! framing against an independent effect-counting oracle with automatic `ddmin` shrinking and
 //! fault-injected checker self-tests.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::path::Path;
 
 use owo_ctl::fuzz::{
-    EffectCounter, FuzzBudget, SplitMix64, run_stateful_fuzzer, shrink_failing_sequence,
+    EffectCounter, FuzzBudget, FuzzTempDir, SplitMix64, run_stateful_fuzzer,
+    shrink_failing_sequence,
 };
 use owo_ctl::{
     CallerIdentity, Clock, ErrorCode, ErrorObject, FrameDecoder, IdempotencyDecision,
@@ -23,40 +21,16 @@ use serde_json::{Map, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempShmDir(PathBuf);
-
-impl TempShmDir {
-    fn new(tag: &str) -> Result<Self, String> {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/owoctl-l4-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempShmDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CtlFuzzOp {
-    /// Start or replay an idempotent mutation for `(caller, key, val)` and settle it.
+    /// Start or replay an idempotent mutation for `(caller, key, val)` and settle it:
+    /// `outcome_mode`: `0` = commit ok, `1` = retryable `ApprovalRequired` (aborts),
+    /// `2` = deterministic terminal `InvalidParams` (cached & replayed via `ReplayErr`).
     IdemCommitOrReplay {
         caller_slot: u8,
         key_slot: u8,
         val: u8,
-        retryable_err: bool,
+        outcome_mode: u8,
     },
     /// Leave a reservation `InFlight`, probe duplicate arrival, then settle or abort.
     IdemInFlightRace {
@@ -97,7 +71,11 @@ fn generate_ctl_sequence(rng: &mut SplitMix64, len: usize) -> Vec<CtlFuzzOp> {
                 caller_slot: (rng.next_u64() % 3) as u8,
                 key_slot: (rng.next_u64() % 5) as u8,
                 val: (rng.next_u64() % 4) as u8,
-                retryable_err: rng.next_u64().is_multiple_of(5),
+                outcome_mode: match rng.next_u64() % 6 {
+                    0 => 1, // retryable ApprovalRequired (aborts reservation)
+                    1 => 2, // deterministic terminal InvalidParams (cached as ReplayErr)
+                    _ => 0, // committed Ok
+                },
             },
             1 => CtlFuzzOp::IdemInFlightRace {
                 caller_slot: (rng.next_u64() % 3) as u8,
@@ -181,9 +159,8 @@ fn run_ctl_sequence(
     let clock = SimClock::new(1_000);
     let mut table = IdempotencyTable::new(TABLE_CAP, TABLE_TTL_MS);
 
-    // Independent owner store & effect counter (never derived from IdempotencyTable replies!).
+    // Independent owner effect counter (never derived from IdempotencyTable replies!).
     let mut owner_ledger_effects: u64 = 0;
-    let mut owner_latest_values: BTreeMap<String, u8> = BTreeMap::new();
     let mut oracle = EffectCounter::new(0);
 
     // Reference model for live non-evicted IdempotencyTable entries.
@@ -216,7 +193,7 @@ fn run_ctl_sequence(
                 caller_slot,
                 key_slot,
                 val,
-                retryable_err,
+                outcome_mode,
             } => {
                 let caller = caller_for(*caller_slot);
                 let ik = format!("ik_{key_slot}");
@@ -229,8 +206,8 @@ fn run_ctl_sequence(
                 let decision = table.begin(&caller, "mutate", &ik, &args, now);
 
                 match (decision, expected_existing) {
-                    (IdempotencyDecision::Execute(res), None) => {
-                        if *retryable_err {
+                    (IdempotencyDecision::Execute(res), None) => match *outcome_mode % 3 {
+                        1 => {
                             // Retryable/ApprovalRequired errors MUST abort reservation with 0 effects.
                             table.complete_err(
                                 res,
@@ -243,9 +220,37 @@ fn run_ctl_sequence(
                                 before_effects,
                                 owner_ledger_effects,
                             )?;
-                        } else {
+                        }
+                        2 => {
+                            // Deterministic terminal InvalidParams caches CompletedErr -> ReplayErr with 0 effects.
+                            let done_ms = clock.now_ms();
+                            table.complete_err(
+                                res,
+                                ErrorObject::new(ErrorCode::InvalidParams, "bad terminal input"),
+                                done_ms,
+                            );
+                            if model_entries.len() >= TABLE_CAP && !model_order.is_empty() {
+                                let victim = model_order.remove(0);
+                                model_entries.remove(&victim);
+                            }
+                            model_entries.insert(
+                                composite.clone(),
+                                ExpectedIdemRecord {
+                                    val: *val,
+                                    committed_at_ms: done_ms,
+                                    terminal_err: true,
+                                },
+                            );
+                            model_order.push(composite);
+                            oracle.record_denied();
+                            EffectCounter::verify_zero_mutation(
+                                &format!("step {step_idx} terminal err"),
+                                before_effects,
+                                owner_ledger_effects,
+                            )?;
+                        }
+                        _ => {
                             owner_ledger_effects += 1;
-                            owner_latest_values.insert(ik.clone(), *val);
                             oracle.record_committed(1);
                             let mut out = Map::new();
                             out.insert("v".into(), json!(*val));
@@ -266,7 +271,7 @@ fn run_ctl_sequence(
                             );
                             model_order.push(composite);
                         }
-                    }
+                    },
                     (IdempotencyDecision::ReplayOk(cached), Some(rec))
                         if !rec.terminal_err && rec.val == *val =>
                     {
@@ -276,14 +281,27 @@ fn run_ctl_sequence(
                             ));
                         }
                         if fault_mode == CtlFaultMode::DuplicateEffectOnIdemReplay {
-                            // Deliberate fault: writes an extra owner effect while leaving
-                            // `owner_latest_values[ik]` identical!
+                            // Deliberate fault: writes an extra owner effect on exact replay!
                             owner_ledger_effects += 1;
-                            owner_latest_values.insert(ik.clone(), *val);
                         }
                         oracle.record_replayed();
                         EffectCounter::verify_zero_mutation(
                             &format!("step {step_idx} exact replay"),
+                            before_effects,
+                            owner_ledger_effects,
+                        )?;
+                    }
+                    (IdempotencyDecision::ReplayErr(err), Some(rec))
+                        if rec.terminal_err && rec.val == *val =>
+                    {
+                        if err.code != ErrorCode::InvalidParams {
+                            return Err(format!(
+                                "step {step_idx}: ReplayErr returned wrong code {err:?}"
+                            ));
+                        }
+                        oracle.record_replayed();
+                        EffectCounter::verify_zero_mutation(
+                            &format!("step {step_idx} terminal err replay"),
                             before_effects,
                             owner_ledger_effects,
                         )?;
@@ -370,7 +388,6 @@ fn run_ctl_sequence(
                     table.abort(res);
                 } else {
                     owner_ledger_effects += 1;
-                    owner_latest_values.insert(ik.clone(), *val);
                     oracle.record_committed(1);
                     let mut out = Map::new();
                     out.insert("v".into(), json!(*val));
@@ -637,7 +654,7 @@ fn run_ctl_sequence(
 
 #[test]
 fn layer4_owo_ctl_stateful_protocol_shm_and_idempotency_fuzzer() -> TestResult {
-    let tmp = TempShmDir::new("fuzz")?;
+    let tmp = FuzzTempDir::new("ctl-fuzz")?;
     let budget = FuzzBudget::from_env(0x0628_0002_0001, 120, 16, 28);
     let report = run_stateful_fuzzer(
         "owo-ctl",
@@ -649,38 +666,40 @@ fn layer4_owo_ctl_stateful_protocol_shm_and_idempotency_fuzzer() -> TestResult {
         |ops| run_ctl_sequence(tmp.path(), ops, CtlFaultMode::None),
     )
     .map_err(|fail| fail.to_string())?;
-    assert!(report.total_ops >= 1_800);
+    assert!(report.total_ops >= budget.sequences * budget.min_len);
     println!("{}", report.to_json());
     Ok(())
 }
 
 #[test]
 fn layer4_owo_ctl_fault_injected_oracle_catches_duplicate_replay_and_lkg_corruption() -> TestResult {
-    let tmp = TempShmDir::new("self-test")?;
+    let tmp = FuzzTempDir::new("ctl-self")?;
     let mut rng = SplitMix64::new(0x0628_DEAD_0002);
 
-    // 1. Duplicate owner effect on idempotent replay (identical final map value, ledger count +1).
+    // 1. Duplicate owner effect on idempotent replay.
     let mut noisy_dup = generate_ctl_sequence(&mut rng, 14);
     noisy_dup.push(CtlFuzzOp::IdemCommitOrReplay {
         caller_slot: 0,
         key_slot: 1,
         val: 2,
-        retryable_err: false,
+        outcome_mode: 0,
     });
     noisy_dup.push(CtlFuzzOp::IdemCommitOrReplay {
         caller_slot: 0,
         key_slot: 1,
         val: 2,
-        retryable_err: false,
+        outcome_mode: 0,
     });
+    let dup_err = run_ctl_sequence(
+        tmp.path(),
+        &noisy_dup,
+        CtlFaultMode::DuplicateEffectOnIdemReplay,
+    )
+    .err()
+    .ok_or("independent effect-counting oracle MUST catch duplicate mutation on idempotent replay")?;
     assert!(
-        run_ctl_sequence(
-            tmp.path(),
-            &noisy_dup,
-            CtlFaultMode::DuplicateEffectOnIdemReplay
-        )
-        .is_err(),
-        "independent effect-counting oracle MUST catch duplicate mutation on idempotent replay"
+        dup_err.contains("forbidden mutation on denied/replayed call"),
+        "expected replay mutation diagnostic, got: {dup_err}"
     );
     let shrunk_dup = shrink_failing_sequence(&noisy_dup, |cand| {
         run_ctl_sequence(tmp.path(), cand, CtlFaultMode::DuplicateEffectOnIdemReplay).is_err()
@@ -694,9 +713,12 @@ fn layer4_owo_ctl_fault_injected_oracle_catches_duplicate_replay_and_lkg_corrupt
     // 2. Corrupt OWOR overwriting LKG buffer.
     let mut noisy_owor = generate_ctl_sequence(&mut rng, 12);
     noisy_owor.push(CtlFuzzOp::WriteCorruptOworShm { kind: 1, noise: 42 });
+    let owor_err = run_ctl_sequence(tmp.path(), &noisy_owor, CtlFaultMode::CorruptLkgOnBadOwor)
+        .err()
+        .ok_or("oracle MUST catch corrupt OWOR mutating LKG snapshot")?;
     assert!(
-        run_ctl_sequence(tmp.path(), &noisy_owor, CtlFaultMode::CorruptLkgOnBadOwor).is_err(),
-        "oracle MUST catch corrupt OWOR mutating LKG snapshot"
+        owor_err.contains("corrupt OWOR mutated LKG snapshot"),
+        "expected OWOR LKG diagnostic, got: {owor_err}"
     );
     let shrunk_owor = shrink_failing_sequence(&noisy_owor, |cand| {
         run_ctl_sequence(tmp.path(), cand, CtlFaultMode::CorruptLkgOnBadOwor).is_err()

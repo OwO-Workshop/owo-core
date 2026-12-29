@@ -6,57 +6,30 @@
 //! oracle with automatic `ddmin` shrinking and fault-injected checker self-tests.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use owo_ctl::fuzz::{
-    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, SplitMix64,
+    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, FuzzTempDir,
+    SplitMix64,
 };
 use owo_ctl::{
     CallerIdentity, Clock, DrawCmd, ErrorCode, ForwardedServiceCall, IdempotencyTable, PeerRole,
     SimClock,
 };
 use owo_hw_broker::{
-    cobs_decode, cobs_encode, decode_draw_packet_cobs, decode_pad_key_report,
-    decode_pad_led_report, encode_draw_batch_cobs, encode_pad_key_report, encode_pad_led_report,
-    validate_terminal_packet_cobs, AudioPolicy, DrawRequestParams, HwBroker, HwBrokerConfig,
-    LeaseAcquireParams, LeaseReleaseParams, LedCommand, LedMode, PadKey, ToneRequestParams,
-    DEFAULT_PSRAM_BUDGET_BYTES, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS, PAD_HEARTBEAT_TIMEOUT_MS,
-    USB_SETTLE_DELAY_MS,
+    cobs_decode, cobs_encode, compute_asset_blake3, decode_draw_packet_cobs,
+    decode_pad_key_report, decode_pad_led_report, encode_draw_batch_cobs, encode_pad_key_report,
+    encode_pad_led_report, validate_terminal_packet_cobs, AssetUploadParams, AudioPolicy,
+    DrawRequestParams, HwBroker, HwBrokerConfig, LeaseAcquireParams, LeaseReleaseParams,
+    LedCommand, LedMode, PadKey, ToneRequestParams, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS,
+    PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS, USB_SETTLE_DELAY_MS,
 };
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, String> {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/owohw-l4-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+const FUZZ_PSRAM_BUDGET_BYTES: usize = 4_096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HwFuzzOp {
@@ -83,6 +56,9 @@ enum HwFuzzOp {
     FuzzRawHidReports { valid: bool, seed: u64 },
     /// Advance `SimClock` across `250 ms` USB settle, lease TTL expiry, and Pad heartbeat windows.
     AdvanceClockAndTick { delta_ms: u64 },
+    /// Upload an RGB565 sprite into the 4 KiB PSRAM BLAKE3 cache (checking dedup + LRU budget)
+    /// and optionally blit either the cached sprite or an uncached digest (which must fail closed).
+    AssetUploadAndBlit { sprite_slot: u8, blit_uncached: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +75,7 @@ enum HwFaultMode {
 fn generate_hw_sequence(rng: &mut SplitMix64, len: usize) -> Vec<HwFuzzOp> {
     let mut ops = Vec::with_capacity(len);
     for _ in 0..len {
-        let op = match rng.next_usize(8) {
+        let op = match rng.next_usize(9) {
             0 => {
                 let tier = (rng.next_u64() % 4) as u8;
                 let ttl_ms = if tier == 3 {
@@ -139,13 +115,17 @@ fn generate_hw_sequence(rng: &mut SplitMix64, len: usize) -> Vec<HwFuzzOp> {
                 valid: rng.next_bool(),
                 seed: rng.next_u64(),
             },
-            _ => HwFuzzOp::AdvanceClockAndTick {
+            7 => HwFuzzOp::AdvanceClockAndTick {
                 delta_ms: [
                     USB_SETTLE_DELAY_MS + 10,
                     600,
                     PAD_HEARTBEAT_TIMEOUT_MS + 50,
                     65_000,
                 ][rng.next_usize(4)],
+            },
+            _ => HwFuzzOp::AssetUploadAndBlit {
+                sprite_slot: (rng.next_u64() % 6) as u8,
+                blit_uncached: rng.next_bool(),
             },
         };
         ops.push(op);
@@ -163,6 +143,7 @@ fn bucket_hw_op(op: &HwFuzzOp) -> usize {
         HwFuzzOp::FuzzCobsAndDrawCodec { .. } => 5,
         HwFuzzOp::FuzzRawHidReports { .. } => 6,
         HwFuzzOp::AdvanceClockAndTick { .. } => 7,
+        HwFuzzOp::AssetUploadAndBlit { .. } => 8,
     }
 }
 
@@ -183,7 +164,7 @@ struct ExpectedLease {
 }
 
 fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), String> {
-    let tmp = TempDir::new("seq")?;
+    let tmp = FuzzTempDir::new("owohw-l4-seq")?;
     let clock = Arc::new(SimClock::new(10_000));
     let clock_dyn: Arc<dyn Clock + Send + Sync> = Arc::clone(&clock) as _;
     let mut broker = HwBroker::new(
@@ -192,18 +173,33 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
             virtual_terminal: true,
             owo_home: Some(tmp.path().to_path_buf()),
             socket_path: None,
-            psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
+            psram_budget_bytes: FUZZ_PSRAM_BUDGET_BYTES,
             live_os_proc_watch: false,
         },
         clock_dyn,
     )
     .map_err(|e| format!("new HwBroker: {e}"))?;
 
+    // Verify the mandatory 250ms USB settle gate is active at t=0 before settling.
+    let pre_settle = broker.status();
+    if pre_settle.terminal_settled || pre_settle.terminal_settle_remaining_ms == 0 {
+        return Err(format!(
+            "terminal must start unsettled during {USB_SETTLE_DELAY_MS}ms USB settle window; got {pre_settle:?}"
+        ));
+    }
+
     // Advance past USB 250ms settle so terminal packets flush deterministically.
     clock.advance_ms(USB_SETTLE_DELAY_MS + 10);
     let _ = broker
         .tick(Duration::ZERO)
         .map_err(|e| format!("boot tick: {e}"))?;
+    let post_settle = broker.status();
+    if !post_settle.terminal_settled || post_settle.terminal_settle_remaining_ms != 0 {
+        return Err(format!(
+            "terminal must settle after {USB_SETTLE_DELAY_MS}ms; got settled={} rem={}",
+            post_settle.terminal_settled, post_settle.terminal_settle_remaining_ms
+        ));
+    }
 
     let mut idempotency = IdempotencyTable::default();
     let caller = CallerIdentity {
@@ -212,10 +208,10 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
         role: Some(PeerRole::Product),
     };
 
-    // Independent model tracking live leases per tier (`0..=3`) and committed lease allocations.
+    // Independent model tracking live leases per tier (`0..=3`) and committed lease allocations
+    // read directly from `broker.lease_acquire_count()`.
     let mut model_leases: BTreeMap<u8, ExpectedLease> = BTreeMap::new();
-    let mut lease_alloc_oracle = EffectCounter::new(0);
-    let mut observed_lease_allocs: u64 = 0;
+    let mut lease_alloc_oracle = EffectCounter::new(broker.lease_acquire_count());
     let mut key_seq: u64 = 1;
 
     for (step_idx, op) in ops.iter().enumerate() {
@@ -261,12 +257,11 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
                 let held_by_other = model_leases
                     .get(tier)
                     .is_some_and(|existing| existing.owner_id != owner_id);
-                let before_allocs = observed_lease_allocs;
+                let before_allocs = broker.lease_acquire_count();
                 let first_res = idempotency.run_call_with_clock(&call, clock.as_ref(), |c| {
                     let out = broker
                         .dispatch_action(&c.action, &c.arguments)
                         .map_err(|e| e.to_error_object())?;
-                    observed_lease_allocs += 1;
                     Ok(out.result)
                 });
                 if held_by_other {
@@ -282,7 +277,7 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
                     EffectCounter::verify_zero_mutation(
                         &format!("step {step_idx} tier steal denied"),
                         before_allocs,
-                        observed_lease_allocs,
+                        broker.lease_acquire_count(),
                     )?;
                     continue;
                 }
@@ -305,24 +300,22 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
                 );
                 lease_alloc_oracle.verify_owner_effects(
                     &format!("step {step_idx} lease_acquire"),
-                    observed_lease_allocs,
+                    broker.lease_acquire_count(),
                 )?;
 
                 if *replay_same_key {
-                    let before_replay = observed_lease_allocs;
+                    let before_replay = broker.lease_acquire_count();
                     if fault_mode == HwFaultMode::DuplicateLeaseAcquireOnReplay {
-                        // Deliberate fault: bypasses IdempotencyTable and acquires a SECOND lease
-                        // on the same tier (leaving `active_tier` IDENTICAL, but allocating a new
-                        // lease_id and bumping observed_lease_allocs!).
+                        // Deliberate fault: bypasses IdempotencyTable and executes a real second
+                        // `lease_acquire` on the broker (leaving `active_tier` IDENTICAL while
+                        // incrementing the owner's real `broker.lease_acquire_count()`!).
                         let _ = broker.dispatch_action("lease_acquire", &call.arguments);
-                        observed_lease_allocs += 1;
                     } else {
                         let replay = idempotency
                             .run_call_with_clock(&call, clock.as_ref(), |c| {
                                 let out = broker
                                     .dispatch_action(&c.action, &c.arguments)
                                     .map_err(|e| e.to_error_object())?;
-                                observed_lease_allocs += 1;
                                 Ok(out.result)
                             })
                             .map_err(|e| format!("step {step_idx} lease replay failed: {e:?}"))?;
@@ -336,7 +329,7 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
                     EffectCounter::verify_zero_mutation(
                         &format!("step {step_idx} lease replay"),
                         before_replay,
-                        observed_lease_allocs,
+                        broker.lease_acquire_count(),
                     )?;
                 }
 
@@ -347,12 +340,11 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
                         arguments: bad_args,
                         ..call
                     };
-                    let before_conflict = observed_lease_allocs;
+                    let before_conflict = broker.lease_acquire_count();
                     match idempotency.run_call_with_clock(&conflict_call, clock.as_ref(), |c| {
                         let out = broker
                             .dispatch_action(&c.action, &c.arguments)
                             .map_err(|e| e.to_error_object())?;
-                        observed_lease_allocs += 1;
                         Ok(out.result)
                     }) {
                         Err(err) if err.code == ErrorCode::Conflict => {}
@@ -366,12 +358,13 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
                     EffectCounter::verify_zero_mutation(
                         &format!("step {step_idx} lease conflict"),
                         before_conflict,
-                        observed_lease_allocs,
+                        broker.lease_acquire_count(),
                     )?;
                 }
             }
             HwFuzzOp::DeniedLeaseAcquire { kind } => {
                 let before_state = broker.display_active_state();
+                let before_allocs = broker.lease_acquire_count();
                 let bad_params = match kind % 4 {
                     0 => LeaseAcquireParams {
                         tier: 4, // out of range 0..=3
@@ -412,6 +405,11 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
                     ));
                 }
                 lease_alloc_oracle.record_denied();
+                EffectCounter::verify_zero_mutation(
+                    &format!("step {step_idx} denied lease_acquire"),
+                    before_allocs,
+                    broker.lease_acquire_count(),
+                )?;
                 let after_state = broker.display_active_state();
                 if !after_state.semantic_eq(&before_state) {
                     return Err(format!(
@@ -636,10 +634,126 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
                 }
             }
             HwFuzzOp::AdvanceClockAndTick { delta_ms } => {
+                let hb_before = broker.status().pad_heartbeat_seq;
                 clock.advance_ms(*delta_ms);
+                if *delta_ms >= PAD_HEARTBEAT_TIMEOUT_MS
+                    && !broker.pad().is_heartbeat_timed_out(clock.now_ms())
+                {
+                    return Err(format!(
+                        "step {step_idx}: pad heartbeat must report timed-out after {delta_ms}ms stall before tick"
+                    ));
+                }
                 let _ = broker
                     .tick(Duration::ZERO)
                     .map_err(|e| format!("step {step_idx} tick: {e}"))?;
+                let st = broker.status();
+                if st.pad_firmware_fallback_expected {
+                    return Err(format!(
+                        "step {step_idx}: connected virtual pad unexpectedly expects firmware fallback after tick"
+                    ));
+                }
+                if *delta_ms >= PAD_HEARTBEAT_INTERVAL_MS && st.pad_heartbeat_seq == hb_before {
+                    return Err(format!(
+                        "step {step_idx}: pad heartbeat did not advance after {delta_ms}ms tick"
+                    ));
+                }
+            }
+            HwFuzzOp::AssetUploadAndBlit {
+                sprite_slot,
+                blit_uncached,
+            } => {
+                let color = 0x1001u16.wrapping_mul(u16::from(*sprite_slot % 6) + 1);
+                let pixels = vec![color; 16 * 32]; // 1,024 bytes per sprite -> 4 KiB budget forces LRU eviction
+                let expected_blake3 = compute_asset_blake3(16, 32, &pixels);
+                let first = broker
+                    .asset_upload(AssetUploadParams {
+                        width: 16,
+                        height: 32,
+                        pixels_rgb565: pixels.clone(),
+                    })
+                    .map_err(|e| format!("step {step_idx} asset_upload: {e}"))?;
+                if first.asset_blake3 != expected_blake3 {
+                    return Err(format!(
+                        "step {step_idx}: asset_upload BLAKE3 mismatch ({} != {expected_blake3})",
+                        first.asset_blake3
+                    ));
+                }
+                if first.used_bytes > FUZZ_PSRAM_BUDGET_BYTES {
+                    return Err(format!(
+                        "step {step_idx}: PSRAM budget exceeded ({} > {FUZZ_PSRAM_BUDGET_BYTES})",
+                        first.used_bytes
+                    ));
+                }
+                // Immediate duplicate upload MUST dedup via BLAKE3 with 0 evictions.
+                let dup = broker
+                    .asset_upload(AssetUploadParams {
+                        width: 16,
+                        height: 32,
+                        pixels_rgb565: pixels,
+                    })
+                    .map_err(|e| format!("step {step_idx} asset_upload dedup: {e}"))?;
+                if !dup.cache_hit || dup.asset_blake3 != expected_blake3 || dup.evicted_count != 0 {
+                    return Err(format!(
+                        "step {step_idx}: duplicate asset_upload failed to dedup (hit={} evicted={})",
+                        dup.cache_hit, dup.evicted_count
+                    ));
+                }
+                let status = broker.status();
+                if status.psram_used_bytes > FUZZ_PSRAM_BUDGET_BYTES {
+                    return Err(format!(
+                        "step {step_idx}: status psram_used_bytes {} > {FUZZ_PSRAM_BUDGET_BYTES}",
+                        status.psram_used_bytes
+                    ));
+                }
+
+                if let Some((_, top)) = model_leases.iter().next_back() {
+                    if *blit_uncached {
+                        let pkts_before = broker.status().terminal_packets_sent;
+                        if broker
+                            .draw(&DrawRequestParams {
+                                lease_id: top.lease_id.clone(),
+                                commands: vec![DrawCmd::BlitAsset {
+                                    asset_blake3: "f".repeat(64),
+                                    x: 0,
+                                    y: 0,
+                                    src_x: None,
+                                    src_y: None,
+                                    width: Some(16),
+                                    height: Some(32),
+                                }],
+                            })
+                            .is_ok()
+                        {
+                            return Err(format!(
+                                "step {step_idx}: uncached BlitAsset failed OPEN"
+                            ));
+                        }
+                        lease_alloc_oracle.record_denied();
+                        EffectCounter::verify_zero_mutation(
+                            &format!("step {step_idx} uncached blit packets"),
+                            pkts_before,
+                            broker.status().terminal_packets_sent,
+                        )?;
+                    } else {
+                        let _ = broker
+                            .draw(&DrawRequestParams {
+                                lease_id: top.lease_id.clone(),
+                                commands: vec![
+                                    DrawCmd::BlitAsset {
+                                        asset_blake3: first.asset_blake3,
+                                        x: 0,
+                                        y: 0,
+                                        src_x: None,
+                                        src_y: None,
+                                        width: Some(16),
+                                        height: Some(32),
+                                    },
+                                    DrawCmd::Present,
+                                ],
+                            })
+                            .map_err(|e| format!("step {step_idx} cached BlitAsset: {e}"))?;
+                    }
+                }
             }
         }
 
@@ -663,7 +777,7 @@ fn run_hw_sequence(ops: &[HwFuzzOp], fault_mode: HwFaultMode) -> Result<(), Stri
         }
     }
 
-    lease_alloc_oracle.verify_owner_effects("final hw lease count", observed_lease_allocs)?;
+    lease_alloc_oracle.verify_owner_effects("final hw lease count", broker.lease_acquire_count())?;
     Ok(())
 }
 
@@ -672,15 +786,15 @@ fn layer4_owo_hw_broker_stateful_leases_cobs_hid_and_mute_fuzzer() -> TestResult
     let budget = FuzzBudget::from_env(0x0628_0006_0001, 64, 14, 24);
     let report = run_stateful_fuzzer(
         "owo-hw-broker",
-        "leases_cobs_draw_rawhid_mute_and_idempotency",
+        "leases_cobs_draw_rawhid_psram_mute_and_idempotency",
         budget,
-        8,
+        9,
         generate_hw_sequence,
         bucket_hw_op,
         |ops| run_hw_sequence(ops, HwFaultMode::None),
     )
     .map_err(|fail| fail.to_string())?;
-    assert!(report.total_ops >= 900);
+    assert!(report.total_ops >= budget.sequences * budget.min_len);
     println!("{}", report.to_json());
     Ok(())
 }
@@ -699,9 +813,13 @@ fn layer4_owo_hw_broker_fault_injected_oracle_catches_dup_lease_and_muted_tone()
         replay_same_key: true,
         conflict_retry: false,
     });
+    let dup_err = run_hw_sequence(&noisy_dup, HwFaultMode::DuplicateLeaseAcquireOnReplay)
+        .err()
+        .ok_or("independent lease oracle MUST catch duplicate lease allocation on replay")?;
     assert!(
-        run_hw_sequence(&noisy_dup, HwFaultMode::DuplicateLeaseAcquireOnReplay).is_err(),
-        "independent lease oracle MUST catch duplicate lease allocation on replay"
+        dup_err.contains("lease replay")
+            && dup_err.contains("forbidden mutation on denied/replayed call"),
+        "expected lease-replay zero-mutation diagnostic, got: {dup_err}"
     );
     let shrunk_dup = shrink_failing_sequence(&noisy_dup, |cand| {
         run_hw_sequence(cand, HwFaultMode::DuplicateLeaseAcquireOnReplay).is_err()
@@ -726,9 +844,12 @@ fn layer4_owo_hw_broker_fault_injected_oracle_catches_dup_lease_and_muted_tone()
         freq_hz: 880,
         duration_ms: 50,
     });
+    let mute_err = run_hw_sequence(&noisy_mute, HwFaultMode::EmitToneWhileMuted)
+        .err()
+        .ok_or("independent terminal packet oracle MUST catch tone emitted while Tier 3 muted")?;
     assert!(
-        run_hw_sequence(&noisy_mute, HwFaultMode::EmitToneWhileMuted).is_err(),
-        "independent terminal packet oracle MUST catch tone emitted while Tier 3 muted"
+        mute_err.contains("terminal emitted tone packet while Tier 3 muted"),
+        "expected muted-tone diagnostic, got: {mute_err}"
     );
     let shrunk_mute = shrink_failing_sequence(&noisy_mute, |cand| {
         run_hw_sequence(cand, HwFaultMode::EmitToneWhileMuted).is_err()

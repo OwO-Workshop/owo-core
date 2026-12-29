@@ -7,49 +7,28 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use owo_authd::{
     AuthConfig, AuthError, AuthService, AuthStore, CredentialBlob, LoginRequest, LogoutRequest,
-    MemoryKeychainBackend, PermReportEntry, PermReportRequest, ProviderId, ResolveRefRequest,
-    SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest, TccStatus,
+    MemoryKeychainBackend, PermListRequest, PermReportEntry, PermReportRequest, ProviderId,
+    ResolveRefRequest, SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest,
+    TccStatus,
 };
 use owo_ctl::fuzz::{
-    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, SplitMix64,
+    run_stateful_fuzzer, shrink_failing_sequence, EffectCounter, FuzzBudget, FuzzTempDir,
+    SplitMix64,
 };
 use owo_ctl::{
-    CallerIdentity, ErrorCode, ForwardedServiceCall, IdempotencyTable, PeerRole, SimClock,
+    CallerIdentity, Clock, ErrorCode, ForwardedServiceCall, IdempotencyTable, PeerRole, SimClock,
+    DEFAULT_IDEMPOTENCY_TTL_MS,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, String> {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/owoauthd-l4-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Deterministic Tier 1 `SwitchExecutor` counting real external switch executions independently.
 struct CountingSwitchExecutor {
@@ -221,7 +200,7 @@ fn enabled_provider(slot: u8) -> ProviderId {
 }
 
 fn run_auth_sequence(ops: &[AuthFuzzOp], fault_mode: AuthFaultMode) -> Result<(), String> {
-    let tmp = TempDir::new("seq")?;
+    let tmp = FuzzTempDir::new("authd-seq")?;
     let db_path = tmp.path().join("authd.db");
     let (store, _) = AuthStore::open(&db_path).map_err(|e| format!("open store: {e}"))?;
     // Enable `gh` (Tier 1) and `anthropic` (Tier 2/3); leave `openai` disabled for deny tests.
@@ -244,6 +223,7 @@ fn run_auth_sequence(ops: &[AuthFuzzOp], fault_mode: AuthFaultMode) -> Result<()
     let mut switch_oracle = EffectCounter::new(0);
     let mut expected_profiles: BTreeSet<(ProviderId, String)> = BTreeSet::new();
     let mut secret_fixtures: Vec<String> = Vec::new();
+    let mut last_switch_call: Option<(ForwardedServiceCall, u64)> = None;
     let mut key_seq: u64 = 1;
 
     for (step_idx, op) in ops.iter().enumerate() {
@@ -396,7 +376,7 @@ fn run_auth_sequence(ops: &[AuthFuzzOp], fault_mode: AuthFaultMode) -> Result<()
                         bad_args.insert("profile".into(), json!(other_slug));
                         let conflict_call = ForwardedServiceCall {
                             arguments: bad_args,
-                            ..call
+                            ..call.clone()
                         };
                         let before_conflict = exec_calls.load(Ordering::SeqCst) as u64;
                         let err = idempotency.run_call_with_clock(&conflict_call, &clock, |c| {
@@ -419,6 +399,7 @@ fn run_auth_sequence(ops: &[AuthFuzzOp], fault_mode: AuthFaultMode) -> Result<()
                             exec_calls.load(Ordering::SeqCst) as u64,
                         )?;
                     }
+                    last_switch_call = Some((call, clock.now_ms()));
                 } else {
                     if first.is_ok() {
                         return Err(format!(
@@ -801,9 +782,64 @@ fn run_auth_sequence(ops: &[AuthFuzzOp], fault_mode: AuthFaultMode) -> Result<()
                         }]),
                     })
                     .map_err(|e| format!("step {step_idx} perm_report: {e}"))?;
+                let listed = svc
+                    .perm_list(&PermListRequest {
+                        host_id: Some("local".to_owned()),
+                        bundle_id: Some("dev.owo.hw-broker".to_owned()),
+                    })
+                    .map_err(|e| format!("step {step_idx} perm_list: {e}"))?;
+                let found = listed
+                    .items
+                    .iter()
+                    .find(|item| item.permission == "input_monitoring")
+                    .map(|item| item.status);
+                if found != Some(status) {
+                    return Err(format!(
+                        "step {step_idx}: perm_list returned {found:?} after reporting {status:?}"
+                    ));
+                }
             }
             AuthFuzzOp::AdvanceClock { delta_ms } => {
                 clock.advance_ms(*delta_ms);
+                // Exercise cross-step IdempotencyTable TTL behavior when a previous switch exists.
+                if let Some((ref prev_call, committed_at)) = last_switch_call {
+                    let age = clock.now_ms().saturating_sub(committed_at);
+                    let before_exec = exec_calls.load(Ordering::SeqCst) as u64;
+                    let res = idempotency.run_call_with_clock(prev_call, &clock, |c| {
+                        svc.dispatch_action(&c.action, Value::Object(c.arguments.clone()))
+                            .map(|(m, _)| m)
+                            .map_err(|e| e.to_error_object())
+                    });
+                    if age < DEFAULT_IDEMPOTENCY_TTL_MS {
+                        let _ = res.map_err(|e| {
+                            format!("step {step_idx}: in-TTL switch replay failed: {e:?}")
+                        })?;
+                        switch_oracle.record_replayed();
+                        EffectCounter::verify_zero_mutation(
+                            &format!("step {step_idx} in-TTL cross-step replay"),
+                            before_exec,
+                            exec_calls.load(Ordering::SeqCst) as u64,
+                        )?;
+                    } else if res.is_ok() {
+                        // Expired key re-executed cleanly once.
+                        switch_oracle.record_committed(1);
+                        switch_oracle.verify_owner_effects(
+                            &format!("step {step_idx} expired cross-step switch"),
+                            exec_calls.load(Ordering::SeqCst) as u64,
+                        )?;
+                        last_switch_call = Some((prev_call.clone(), clock.now_ms()));
+                    } else {
+                        // Profile may have been logged out after original switch; failed retry must
+                        // still record zero SwitchExecutor invocations.
+                        switch_oracle.record_denied();
+                        EffectCounter::verify_zero_mutation(
+                            &format!("step {step_idx} expired logged-out switch"),
+                            before_exec,
+                            exec_calls.load(Ordering::SeqCst) as u64,
+                        )?;
+                        last_switch_call = None;
+                    }
+                }
             }
         }
     }
@@ -848,7 +884,7 @@ fn layer4_owo_authd_stateful_profile_switch_and_secret_boundary_fuzzer() -> Test
         |ops| run_auth_sequence(ops, AuthFaultMode::None),
     )
     .map_err(|fail| fail.to_string())?;
-    assert!(report.total_ops >= 450);
+    assert!(report.total_ops >= budget.sequences * budget.min_len);
     println!("{}", report.to_json());
     Ok(())
 }
@@ -870,9 +906,12 @@ fn layer4_owo_authd_fault_injected_oracle_catches_duplicate_switch_and_denied_wr
         replay_same_key: true,
         conflict_retry: false,
     });
+    let sw_err = run_auth_sequence(&noisy_sw, AuthFaultMode::DuplicateTier1SwitchOnReplay)
+        .err()
+        .ok_or("independent SwitchExecutor oracle MUST catch duplicate switch execution on replay")?;
     assert!(
-        run_auth_sequence(&noisy_sw, AuthFaultMode::DuplicateTier1SwitchOnReplay).is_err(),
-        "independent SwitchExecutor oracle MUST catch duplicate switch execution on replay"
+        sw_err.contains("forbidden mutation on denied/replayed call"),
+        "expected switch replay diagnostic, got: {sw_err}"
     );
     let shrunk_sw = shrink_failing_sequence(&noisy_sw, |cand| {
         run_auth_sequence(cand, AuthFaultMode::DuplicateTier1SwitchOnReplay).is_err()
@@ -888,9 +927,12 @@ fn layer4_owo_authd_fault_injected_oracle_catches_duplicate_switch_and_denied_wr
         mode: 1,
         profile_slot: 0,
     });
+    let deny_err = run_auth_sequence(&noisy_deny, AuthFaultMode::MutateDbOnDeniedCall)
+        .err()
+        .ok_or("independent authd.db oracle MUST catch unauthorized mutation on denied call")?;
     assert!(
-        run_auth_sequence(&noisy_deny, AuthFaultMode::MutateDbOnDeniedCall).is_err(),
-        "independent authd.db oracle MUST catch unauthorized mutation on denied call"
+        deny_err.contains("forbidden mutation on denied/replayed call"),
+        "expected denied DB mutation diagnostic, got: {deny_err}"
     );
     let shrunk_deny = shrink_failing_sequence(&noisy_deny, |cand| {
         run_auth_sequence(cand, AuthFaultMode::MutateDbOnDeniedCall).is_err()

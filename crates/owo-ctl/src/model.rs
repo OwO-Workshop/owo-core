@@ -2628,7 +2628,7 @@ pub type ConfigSet = ConfigSetParams;
 impl ConfigSetParams {
     /// Validates `config.set` params: mutually exclusive `entries` vs `patch` vs `config`,
     /// valid `file` when required/present, unique valid entry keys, `client_id`, `batch_id`,
-    /// and optional `approval_token`.
+    /// optional `idempotency_key`, and optional `approval_token`.
     pub fn validate(&self) -> Result<(), CtlError> {
         if let Some(ref f) = self.file
             && !is_valid_config_file(f)

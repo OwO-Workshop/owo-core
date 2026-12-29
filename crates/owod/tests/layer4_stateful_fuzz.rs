@@ -4,57 +4,29 @@
 //! against an independent SQLite `config_history` effect-counting oracle with automatic `ddmin`
 //! shrinking and fault-injected checker self-tests.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use owo_ctl::fuzz::{
     run_stateful_fuzzer, shrink_failing_sequence, DropReplyProxy, DropRule, EffectCounter,
-    FuzzBudget, SplitMix64,
+    FuzzBudget, FuzzTempDir, SplitMix64,
 };
 use owo_ctl::{
     approve_pending_record, ClientIdentity, Clock, ConfigSetEntry, CtlClient, CtlError, ErrorCode,
-    HelloParams, PeerAuthPolicy, PeerRole, SimClock, StatePublishParams,
+    HelloParams, PeerAuthPolicy, PeerRole, SimClock, StateGetParams, StatePublishParams,
     DEFAULT_IDEMPOTENCY_TTL_MS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
     PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
+use owod::db_migrations::open_readonly_connection;
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
 const BIOMES: [&str; 4] = ["minimal", "ancient-temple", "deep-ocean", "space"];
-
-struct TempHubDir(PathBuf);
-
-impl TempHubDir {
-    fn new(tag: &str) -> Result<Self, String> {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/owod-l4-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempHubDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn permissive_policy() -> PeerAuthPolicy {
     PeerAuthPolicy {
@@ -90,9 +62,10 @@ fn connect_client(sock: &Path, instance: &str) -> Result<CtlClient<UnixStream>, 
     Ok(client)
 }
 
-/// Independent SQLite oracle reading `owo.db` directly (read-only) rather than trusting RPC replies.
+/// Independent SQLite oracle reading `owo.db` directly (read-only with 5s busy timeout)
+/// rather than trusting RPC replies.
 fn read_owner_config_history_count(db_path: &Path) -> Result<u64, String> {
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let conn = open_readonly_connection(db_path, 5_000)
         .map_err(|e| format!("open owo.db ro: {e}"))?;
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM config_history", [], |r| r.get(0))
@@ -101,7 +74,7 @@ fn read_owner_config_history_count(db_path: &Path) -> Result<u64, String> {
 }
 
 fn read_owner_config_value(db_path: &Path, key: &str) -> Result<Option<Value>, String> {
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let conn = open_readonly_connection(db_path, 5_000)
         .map_err(|e| format!("open owo.db ro: {e}"))?;
     let raw: Option<String> = conn
         .query_row(
@@ -109,7 +82,8 @@ fn read_owner_config_value(db_path: &Path, key: &str) -> Result<Option<Value>, S
             [key],
             |r| r.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| format!("query config_kv[{key}]: {e}"))?;
     match raw {
         Some(s) => serde_json::from_str(&s)
             .map(Some)
@@ -231,7 +205,7 @@ fn bucket_owod_op(op: &OwodFuzzOp) -> usize {
 }
 
 fn run_owod_sequence(ops: &[OwodFuzzOp], fault_mode: OwodFaultMode) -> Result<(), String> {
-    let tmp = TempHubDir::new("seq")?;
+    let tmp = FuzzTempDir::new("owod-seq")?;
     let hub_sock = tmp.path().join("owod.sock");
     let proxy_sock = tmp.path().join("proxy.sock");
     let db_path = tmp.path().join("owo.db");
@@ -647,6 +621,29 @@ fn run_owod_sequence(ops: &[OwodFuzzOp], fault_mode: OwodFaultMode) -> Result<()
                     }
                 }
                 oracle.record_denied();
+                // Read back StateTable independently to prove `buddy.ambient` was never written.
+                let get_params = serde_json::to_value(&StateGetParams {
+                    service_id: Some("buddy".into()),
+                    key: Some("buddy.ambient".into()),
+                    host_id: None,
+                })
+                .map_err(|e| format!("encode state.get: {e}"))?;
+                let get_map = get_params
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| "state.get obj".to_owned())?;
+                let state_res = direct
+                    .call("state.get", get_map)
+                    .map_err(|e| format!("step {step_idx} state.get: {e}"))?;
+                let entries = state_res
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if entries != 0 {
+                    return Err(format!(
+                        "step {step_idx}: denied state.publish left {entries} entry in StateTable"
+                    ));
+                }
             }
             OwodFuzzOp::AdvanceClock { delta_ms } => {
                 clock.advance_ms(*delta_ms);
@@ -665,7 +662,9 @@ fn run_owod_sequence(ops: &[OwodFuzzOp], fault_mode: OwodFaultMode) -> Result<()
 #[test]
 fn layer4_owod_stateful_config_state_and_approval_fuzzer() -> TestResult {
     let fault_mode = match std::env::var("OWO_FUZZ_INJECT_FAULT").ok().as_deref() {
-        None | Some("") => OwodFaultMode::None,
+        None | Some("") | Some("ptyd_session_create" | "authd_switch" | "hw_lease_acquire") => {
+            OwodFaultMode::None
+        }
         Some("owod_config_set") => OwodFaultMode::DropKeyOnRetryAfterInterleave,
         Some(other) => {
             return Err(format!("unknown OWO_FUZZ_INJECT_FAULT value '{other}'").into());
@@ -682,7 +681,7 @@ fn layer4_owod_stateful_config_state_and_approval_fuzzer() -> TestResult {
         |ops| run_owod_sequence(ops, fault_mode),
     )
     .map_err(|fail| fail.to_string())?;
-    assert!(report.total_ops >= 200);
+    assert!(report.total_ops >= budget.sequences * budget.min_len);
     println!("{}", report.to_json());
     Ok(())
 }
@@ -701,10 +700,12 @@ fn layer4_owod_fault_injected_oracle_catches_duplicate_config_effect_and_shrinks
         use_expected_rev: false,
     });
 
-    let fault_res = run_owod_sequence(&noisy, OwodFaultMode::DropKeyOnRetryAfterInterleave);
+    let fault_err = run_owod_sequence(&noisy, OwodFaultMode::DropKeyOnRetryAfterInterleave)
+        .err()
+        .ok_or("independent SQLite config_history oracle MUST catch duplicate mutation when retry drops idempotency_key")?;
     assert!(
-        fault_res.is_err(),
-        "independent SQLite config_history oracle MUST catch duplicate mutation when retry drops idempotency_key"
+        fault_err.contains("forbidden mutation on denied/replayed call"),
+        "expected duplicate-config diagnostic, got: {fault_err}"
     );
     let shrunk = shrink_failing_sequence(&noisy, |cand| {
         run_owod_sequence(cand, OwodFaultMode::DropKeyOnRetryAfterInterleave).is_err()
@@ -729,5 +730,98 @@ fn layer4_owod_fault_injected_oracle_catches_duplicate_config_effect_and_shrinks
             "status": "verified"
         })
     );
+    Ok(())
+}
+
+/// PROG-064 regression ratchet: unauthorized `PeerRole::Product` spamming `config.set` with
+/// distinct `idempotency_key`s MUST fail closed BEFORE inserting into the hub's shared
+/// `IdempotencyTable`, so it can never evict legitimate `PeerRole::Client` entries.
+#[test]
+fn ratchet_unauthorized_product_config_set_cannot_evict_client_idempotency() -> TestResult {
+    let tmp = FuzzTempDir::new("owod-dos")?;
+    let sock = tmp.path().join("owod.sock");
+    let db_path = tmp.path().join("owo.db");
+    let mut server = HubServer::bind(&sock, MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?)?;
+
+    let mut client = connect_client(&sock, "legit-client")?;
+    let mut rogue_product =
+        CtlClient::connect_with_policy(&sock, Duration::from_secs(3), &permissive_policy())?;
+    let _ = rogue_product.handshake(&HelloParams::product(
+        "rogue",
+        "2.0.0",
+        &["commands", "config.set"],
+        &[],
+    ))?;
+
+    // 1. Legitimate client commits `display.biome = "deep-ocean"` under `ik_client_protected`.
+    let client_params = config_set_params_map(
+        vec![ConfigSetEntry {
+            key: "display.biome".into(),
+            value: json!("deep-ocean"),
+            extra: Map::new(),
+        }],
+        None,
+        Some("ik_client_protected"),
+        None,
+    );
+    let committed = client.call("config.set", client_params.clone())?;
+    let hist_after_commit = read_owner_config_history_count(&db_path)?;
+
+    // 2. Rogue product spams >1,024 unauthorized writes to `display.biome` with unique keys.
+    for i in 0..1_100u32 {
+        let spam = config_set_params_map(
+            vec![ConfigSetEntry {
+                key: "display.biome".into(),
+                value: json!("minimal"),
+                extra: Map::new(),
+            }],
+            None,
+            Some(&format!("ik_rogue_spam_{i}")),
+            None,
+        );
+        match rogue_product.call("config.set", spam) {
+            Err(CtlError::Remote(obj)) if obj.code == ErrorCode::Forbidden => {}
+            other => {
+                return Err(format!("expected Forbidden for rogue product write {i}, got {other:?}").into());
+            }
+        }
+    }
+    assert_eq!(
+        read_owner_config_history_count(&db_path)?,
+        hist_after_commit,
+        "unauthorized product writes must cause 0 config_history mutations"
+    );
+
+    // 3. Another client toggles `display.biome` back to `"minimal"`, then the original client
+    //    retries `ik_client_protected`: entry MUST still be present in `config_idempotency`!
+    let _ = client.call(
+        "config.set",
+        config_set_params_map(
+            vec![ConfigSetEntry {
+                key: "display.biome".into(),
+                value: json!("minimal"),
+                extra: Map::new(),
+            }],
+            None,
+            None,
+            None,
+        ),
+    )?;
+    let hist_before_retry = read_owner_config_history_count(&db_path)?;
+    let replayed = client.call("config.set", client_params)?;
+    assert_eq!(
+        replayed.get("config_rev"),
+        committed.get("config_rev"),
+        "client idempotency entry was evicted by unauthorized product spam!"
+    );
+    assert_eq!(
+        read_owner_config_history_count(&db_path)?,
+        hist_before_retry,
+        "client retry after rogue spam must incur 0 new config_history rows"
+    );
+
+    drop(rogue_product);
+    drop(client);
+    server.stop();
     Ok(())
 }
