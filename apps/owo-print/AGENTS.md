@@ -28,7 +28,7 @@ Single crate `owo-printd` (`src/lib.rs` + `src/bin/owo-printd.rs`):
 
 Binary resolution and scope limits for `tests/owod_conformance.rs` (no hardcoded paths):
 - Override explicitly with `OWOD_BIN` and/or `OWO_BIN` (invalid explicit paths fail closed), otherwise auto-discovers paired `owod`/`owo` in sibling `owo-core-v2`/`owo-core` `target/{debug,release}`, `${OWO_HOME}` / `${HOME}/.owo/global/releases/current/bin`, or `PATH`.
-- Set `OWO_REQUIRE_OWOD_CONFORMANCE=1` to fail closed if `owod`/`owo` binaries are missing (recommended locally; unset skips gracefully on bare CI hosts).
+- Set `OWO_REQUIRE_OWOD_CONFORMANCE=1` to fail closed if `owod`/`owo` binaries are missing (enforced in `.github/workflows/ci.yml`'s `rust-print` job and `scripts/ci.sh`).
 - **Control Parity scope limits (`PROG-104`):** `SurfaceSpec { surface: "print", path: "view" }` is verified as registered (`declared-only` in this crate; UI rendering lives in companion app); live Bambu LAN hardware and Pillar 5 approval UI prompts are outside this crate's CI harness.
 
 ## Agent Entry Points (`PROG-010`)

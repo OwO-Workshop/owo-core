@@ -7,16 +7,19 @@
 use std::io;
 use std::time::{Duration, Instant};
 
+use owo_ctl::tcc_gate::permissions::{
+    CANONICAL_PRINT_BUNDLE_ID, LEGACY_PRINT_BUNDLE_ID, auth_perm_report_args,
+};
 use serde_json::{Map, Value, json};
 
 use crate::core::error::PrintError;
 use crate::core::lan_guard::LanSocketAddr;
 
 /// Canonical macOS bundle identifier for `OwO Print.app` packaging / LaunchAgent identity.
-pub const PRINT_BUNDLE_ID: &str = "dev.owo.printd";
+pub const PRINT_BUNDLE_ID: &str = LEGACY_PRINT_BUNDLE_ID;
 
 /// Canonical `auth.perm_report` bundle identifier (`dev.owo.printd` remains a packaging alias).
-pub const PRINT_AUTH_BUNDLE_ID: &str = "dev.owo.print";
+pub const PRINT_AUTH_BUNDLE_ID: &str = CANONICAL_PRINT_BUNDLE_ID;
 
 /// Canonical permission identifier in `owo-authd` (`auth.perm_report`).
 pub const LOCAL_NETWORK_PERMISSION_ID: &str = "local_network";
@@ -211,16 +214,15 @@ pub fn clamp_preflight_timeout(timeout: Duration) -> Duration {
     }
 }
 
-/// Builds the `arguments` object for `auth.perm_report`, strictly matching `owo-core#447`'s
-/// `#[serde(deny_unknown_fields)]` `PermReportRequest` contract.
+/// Builds the `arguments` object for `auth.perm_report`, delegating to `owo-ctl`'s shared
+/// canonical `#586` permission payload helper (`#[serde(deny_unknown_fields)]` compatible).
 #[must_use]
 pub fn build_auth_perm_report_params(status: LocalNetworkStatus) -> Value {
-    json!({
-        "host_id": "local",
-        "bundle_id": PRINT_AUTH_BUNDLE_ID,
-        "permission": LOCAL_NETWORK_PERMISSION_ID,
-        "status": status.as_str(),
-    })
+    auth_perm_report_args(
+        PRINT_AUTH_BUNDLE_ID,
+        LOCAL_NETWORK_PERMISSION_ID,
+        status.as_str(),
+    )
 }
 
 /// Builds the `service.call` `params` map for `auth.perm_report`.
@@ -238,20 +240,6 @@ pub fn build_auth_perm_report_service_call_params(
         json!(timeout_ms.clamp(100, PERM_REPORT_SERVICE_CALL_TIMEOUT_MS)),
     );
     params
-}
-
-/// Builds the complete `owod` v2 `service.call` request frame for `auth.perm_report`.
-#[must_use]
-pub fn build_auth_perm_report_service_call(req_id: u64, status: LocalNetworkStatus) -> Value {
-    json!({
-        "type": "req",
-        "id": req_id,
-        "method": "service.call",
-        "params": build_auth_perm_report_service_call_params(
-            status,
-            PERM_REPORT_SERVICE_CALL_TIMEOUT_MS,
-        ),
-    })
 }
 
 /// Runs a bounded macOS `Network.framework` (`NWConnection`) Local Network consent preflight

@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+mod common;
+
 use async_trait::async_trait;
+use common::{accept_mock_owod_handshake, read_json_frame, write_json_frame};
 use owo_printd::bambu::camera::{
     DEFAULT_RTSP_KEEPALIVE_SECS, FFMPEG_STDERR_TAIL_MAX_BYTES, StderrTailBuffer,
     format_rtsp_session_request, keepalive_interval, parse_rtsp_session_header,
@@ -19,9 +22,7 @@ use owo_printd::core::domain::{
     PrinterCommand, PrinterTelemetry, UploadTarget, UploadedProjectFile,
 };
 use owo_printd::core::{CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
-use owo_printd::daemon::{
-    MAX_CAMERA_SHM_STREAMS, read_json_frame, run_daemon_session, write_json_frame,
-};
+use owo_printd::daemon::{MAX_CAMERA_SHM_STREAMS, run_daemon_session};
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::{PrintService, PrinterEntry};
 use owo_printd::shm_camera::{
@@ -143,65 +144,12 @@ async fn perform_mock_owod_handshake(
     hub: &mut UnixStream,
     expected_printers: usize,
 ) -> TestResult {
-    let hello = timeout(Duration::from_secs(2), read_json_frame(hub))
-        .await??
-        .ok_or("missing hello frame")?;
-    assert_eq!(hello["method"], json!("hello"));
+    let (hello, _) = timeout(
+        Duration::from_secs(2),
+        accept_mock_owod_handshake(hub, expected_printers, 1),
+    )
+    .await??;
     assert_eq!(hello["params"]["features"], json!(["scm_rights"]));
-    let hello_id = hello["id"].as_u64().ok_or("hello missing id")?;
-    write_json_frame(
-        hub,
-        &json!({
-            "type": "res",
-            "id": hello_id,
-            "ok": true,
-            "result": {
-                "protocol": owo_ctl::PROTOCOL_NAME,
-                "negotiated_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-                "server_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-                "server_min_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-                "daemon_version": "2.0.0",
-                "session_id": "ses_0123456789abcdef",
-                "max_frame_bytes": owo_ctl::MAX_FRAME_BYTES,
-                "ping_interval_ms": 0,
-                "idle_timeout_ms": 45000,
-                "capabilities": [],
-                "snapshot": { "config_rev": 1 },
-                "features": [],
-                "client_id": "cli-cam-test",
-                "hub_epoch": 1
-            }
-        }),
-    )
-    .await?;
-
-    let reg = timeout(Duration::from_secs(2), read_json_frame(hub))
-        .await??
-        .ok_or("missing service.register frame")?;
-    assert_eq!(reg["method"], json!("service.register"));
-    let reg_id = reg["id"].as_u64().ok_or("service.register missing id")?;
-    write_json_frame(
-        hub,
-        &json!({
-            "type": "res",
-            "id": reg_id,
-            "ok": true,
-            "result": {
-                "registered": true,
-                "service_id": "print",
-                "registry_rev": 1
-            }
-        }),
-    )
-    .await?;
-
-    // Drain initial default `print.status` plus one `print.status.<device_id>` per printer.
-    for _ in 0..(1 + expected_printers) {
-        let state = timeout(Duration::from_secs(2), read_json_frame(hub))
-            .await??
-            .ok_or("missing initial state.publish frame")?;
-        assert_eq!(state["method"], json!("state.publish"));
-    }
     Ok(())
 }
 

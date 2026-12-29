@@ -10,13 +10,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod common;
+
+use common::{accept_mock_owod_handshake, read_json_frame, write_json_frame};
 use owo_printd::core::config::{
     FleetConfig, PrinterBackendKind, PrinterProfile, check_printer_credentials,
     onboard_printer_profile,
 };
 use owo_printd::core::credentials::{AccessCode, CredentialStore, InMemoryCredentialStore};
 use owo_printd::core::{LanGuard, PrintError, PrinterId, PrinterModel};
-use owo_printd::daemon::{read_json_frame, write_json_frame};
 use owo_printd::models::ModelLibrary;
 use owo_printd::slicer::{EMBEDDED_H2C_MACHINE_PRESET, seed_h2c_presets};
 use serde_json::{Value, json};
@@ -95,61 +97,12 @@ async fn complete_handshake(
     server: &mut UnixStream,
     expected_printers: usize,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let hello = read_json_frame(server).await?.ok_or("missing hello")?;
-    write_json_frame(
-        server,
-        &json!({
-            "type": "res",
-            "id": hello["id"],
-            "ok": true,
-            "result": {
-                "protocol": owo_ctl::PROTOCOL_NAME,
-                "negotiated_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-                "server_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-                "server_min_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-                "daemon_version": "2.0.0",
-                "session_id": "ses_0123456789abcdef",
-                "max_frame_bytes": owo_ctl::MAX_FRAME_BYTES,
-                "ping_interval_ms": 0,
-                "idle_timeout_ms": 45000,
-                "capabilities": [],
-                "snapshot": { "config_rev": 1 },
-                "features": [],
-                "client_id": "cli-onboard-test",
-                "hub_epoch": 1
-            }
-        }),
-    )
-    .await?;
-
-    let reg = read_json_frame(server)
-        .await?
-        .ok_or("missing service.register")?;
-    write_json_frame(
-        server,
-        &json!({
-            "type": "res",
-            "id": reg["id"],
-            "ok": true,
-            "result": {
-                "registered": true,
-                "service_id": "print",
-                "registry_rev": 1
-            }
-        }),
-    )
-    .await?;
-
-    let default_pub = read_json_frame(server)
-        .await?
-        .ok_or("missing initial state.publish")?;
-    for _ in 0..expected_printers {
-        let per_device = read_json_frame(server)
-            .await?
-            .ok_or("missing per-printer initial state.publish")?;
-        assert_eq!(per_device["method"], json!("state.publish"));
-    }
-    Ok(default_pub)
+    let (_, pubs) = accept_mock_owod_handshake(server, expected_printers, 1)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    pubs.into_iter()
+        .next()
+        .ok_or_else(|| "missing initial state.publish".into())
 }
 
 #[test]
@@ -618,22 +571,25 @@ async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_preserve
     )
     .await?;
     // Startup preflight may send an over-session auth.perm_report req concurrently; answer it and wait for id=10.
-    let printers_resp = loop {
-        let frame = read_json_frame(&mut server)
-            .await?
-            .ok_or("missing list_printers response")?;
-        if frame["type"] == json!("req") && frame["method"] == json!("service.call") {
-            write_json_frame(
-                &mut server,
-                &json!({ "type": "res", "id": frame["id"], "ok": true, "result": {} }),
-            )
-            .await?;
-            continue;
+    let printers_resp = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = read_json_frame(&mut server)
+                .await?
+                .ok_or("missing list_printers response")?;
+            if frame["type"] == json!("req") && frame["method"] == json!("service.call") {
+                write_json_frame(
+                    &mut server,
+                    &json!({ "type": "res", "id": frame["id"], "ok": true, "result": {} }),
+                )
+                .await?;
+                continue;
+            }
+            if frame["type"] == json!("res") && frame["id"] == json!(10) {
+                return Ok::<Value, Box<dyn std::error::Error>>(frame);
+            }
         }
-        if frame["type"] == json!("res") && frame["id"] == json!(10) {
-            break frame;
-        }
-    };
+    })
+    .await??;
     assert_eq!(printers_resp["ok"], json!(true));
     assert_eq!(
         printers_resp["result"]["printers"]

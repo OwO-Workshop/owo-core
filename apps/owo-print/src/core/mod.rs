@@ -42,9 +42,9 @@ pub use local_network::{
     LOCAL_NETWORK_SETTINGS_PATH, LOCAL_NETWORK_SETTINGS_URL, LocalNetworkPreflightReport,
     LocalNetworkStatus, MAX_PREFLIGHT_TIMEOUT, NwConnectionState, NwErrorDomain,
     PERM_REPORT_SERVICE_CALL_TIMEOUT_MS, PRINT_AUTH_BUNDLE_ID, PRINT_BUNDLE_ID,
-    build_auth_perm_report_params, build_auth_perm_report_service_call,
-    build_auth_perm_report_service_call_params, clamp_preflight_timeout, classify_nw_transition,
-    format_local_network_denied_message, is_local_network_denied_errno, is_local_network_denied_io,
+    build_auth_perm_report_params, build_auth_perm_report_service_call_params,
+    clamp_preflight_timeout, classify_nw_transition, format_local_network_denied_message,
+    is_local_network_denied_errno, is_local_network_denied_io,
     local_network_denied_message_for_io, preflight_local_network,
     preflight_local_network_blocking, translate_lan_io_error, translate_print_error,
 };

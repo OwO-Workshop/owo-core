@@ -1081,10 +1081,9 @@ async fn connect_printer_resilient(
     loop {
         match backend.connect().await {
             Ok(()) => {
-                if reported_denied {
-                    reported_denied = false;
-                    perm_reports.report(LocalNetworkStatus::Granted);
-                }
+                reported_denied = false;
+                // Always clear any prior preflight Denied/NotDetermined status once LAN MQTT connects.
+                perm_reports.report(LocalNetworkStatus::Granted);
                 break;
             }
             Err(err) => {

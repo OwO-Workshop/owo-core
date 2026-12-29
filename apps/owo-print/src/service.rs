@@ -458,13 +458,12 @@ pub fn build_print_view_state_payload(
 
     let mut out = owo_ctl::PrintStatusProjection::from_map(&map).to_map();
     if let Some(age) = t.age() {
+        // Keep `state.publish` payloads deterministic across idle MQTT heartbeats (`StateEntry.updated_at_unix_ms`
+        // already timestamps each snapshot in `owod`).
         out.insert(
             "telemetry_stale".to_owned(),
             Value::Bool(age > MAX_TELEMETRY_AGE),
         );
-        if let Some(ts_ms) = t.received_at_unix_ms {
-            out.insert("telemetry_updated_at_unix_ms".to_owned(), json!(ts_ms));
-        }
         owo_ctl::shed_print_status_budget(&mut out);
     }
     out
@@ -499,16 +498,22 @@ pub enum ServiceError {
 }
 
 impl ServiceError {
+    /// Returns the canonical `owo-ctl` [`owo_ctl::error::ErrorCode`] for this error.
+    #[must_use]
+    pub const fn error_code(&self) -> owo_ctl::error::ErrorCode {
+        match self {
+            Self::InvalidParams(_) => owo_ctl::error::ErrorCode::InvalidParams,
+            Self::MethodNotFound(_) => owo_ctl::error::ErrorCode::MethodNotFound,
+            Self::NotFound(_) => owo_ctl::error::ErrorCode::Unavailable,
+            Self::PolicyDenied(_) => owo_ctl::error::ErrorCode::PolicyDenied,
+            Self::Failed(_) => owo_ctl::error::ErrorCode::InternalError,
+        }
+    }
+
     /// Returns the canonical `owo-ctl` `SCREAMING_SNAKE_CASE` `ErrorCode` wire string.
     #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidParams(_) => "INVALID_PARAMS",
-            Self::MethodNotFound(_) => "METHOD_NOT_FOUND",
-            Self::NotFound(_) => "UNAVAILABLE",
-            Self::PolicyDenied(_) => "POLICY_DENIED",
-            Self::Failed(_) => "INTERNAL_ERROR",
-        }
+    pub const fn code(&self) -> &'static str {
+        self.error_code().as_str()
     }
 
     /// Maps a backend [`crate::core::error::PrintError`] into a wire [`ServiceError`], preserving
@@ -827,61 +832,49 @@ impl PrintService {
             .or_else(|| self.printers.keys().next().map(String::as_str))
     }
 
-    /// Returns all registered printer IDs in deterministic order (default printer first).
-    #[must_use]
-    pub fn printer_ids(&self) -> Vec<String> {
-        let mut ids = Vec::with_capacity(self.printers.len());
-        if let Some(default_id) = self.default_printer_id() {
-            ids.push(default_id.to_owned());
-        }
-        for id in self.printers.keys() {
-            if ids.first().map(String::as_str) != Some(id.as_str()) {
-                ids.push(id.clone());
-            }
-        }
-        ids
-    }
-
-    /// Returns live telemetry watch receivers for every registered printer (default first).
+    /// Returns live `(printer_id, display_name, telemetry_rx)` entries for every registered
+    /// printer in deterministic order (default printer first).
     #[must_use]
     pub fn telemetry_receivers(
         &self,
     ) -> Vec<(
         String,
+        String,
         tokio::sync::watch::Receiver<Option<PrinterTelemetry>>,
     )> {
-        self.printer_ids()
-            .into_iter()
-            .filter_map(|id| {
-                let entry = self.printers.get(&id)?;
-                Some((id, entry.backend.telemetry_receiver()))
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.printers.len());
+        let default_id = self.default_printer_id();
+        if let Some(id) = default_id
+            && let Some(entry) = self.printers.get(id)
+        {
+            out.push((
+                entry.id.clone(),
+                entry.name.clone(),
+                entry.backend.telemetry_receiver(),
+            ));
+        }
+        for (id, entry) in &self.printers {
+            if default_id != Some(id.as_str()) {
+                out.push((
+                    entry.id.clone(),
+                    entry.name.clone(),
+                    entry.backend.telemetry_receiver(),
+                ));
+            }
+        }
+        out
     }
 
-    /// Returns the compact `print.status` payload for a specific registered printer.
+    /// Returns the compact `print.status` payload and current telemetry snapshot for a printer.
     #[must_use]
-    pub fn status_payload_for_printer(&self, printer_id: &str) -> Option<Map<String, Value>> {
+    pub fn status_snapshot_for_printer(
+        &self,
+        printer_id: &str,
+    ) -> Option<(Map<String, Value>, Option<PrinterTelemetry>)> {
         let entry = self.printers.get(printer_id)?;
         let telemetry = entry.backend.telemetry_receiver().borrow().clone();
-        Some(build_print_view_state_payload(
-            &entry.id,
-            &entry.name,
-            telemetry.as_ref(),
-        ))
-    }
-
-    /// Returns the compact `print.status` payload for the default (or first) printer,
-    /// or an offline placeholder when zero printers are configured.
-    #[must_use]
-    pub fn default_status_payload(&self) -> Map<String, Value> {
-        if let Some(default_id) = self.default_printer_id()
-            && let Some(payload) = self.status_payload_for_printer(default_id)
-        {
-            payload
-        } else {
-            build_print_view_state_payload("default", "Printer", None)
-        }
+        let payload = build_print_view_state_payload(&entry.id, &entry.name, telemetry.as_ref());
+        Some((payload, telemetry))
     }
 
     fn resolve_printer(&self, args: &Map<String, Value>) -> Result<&PrinterEntry, ServiceError> {
@@ -1054,16 +1047,16 @@ impl PrintService {
             .or_else(|| self.printers.values().next()))
     }
 
-    fn resolve_slice_presets(
-        &self,
+    fn resolve_slice_presets_for(
+        profiles_dir: Option<&Path>,
         model: &PrinterModel,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ServiceError> {
         if !matches!(model, PrinterModel::H2C) {
             return Ok((Vec::new(), Vec::new()));
         }
-        let seeded = if let Some(ref dir) = self.profiles_dir {
+        let seeded = if let Some(dir) = profiles_dir {
             let root = if dir.file_name() == Some(OsStr::new("h2c")) {
-                dir.clone()
+                dir.to_path_buf()
             } else {
                 dir.join("h2c")
             };
@@ -1087,36 +1080,11 @@ impl PrintService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 ServiceError::InvalidParams("missing required 'model' argument".to_owned())
-            })?;
+            })?
+            .to_owned();
 
-        // Resolve either an existing path or a query/name in the local model library.
-        let model_path = {
-            let candidate = PathBuf::from(model_arg);
-            if candidate.is_file() {
-                candidate
-            } else {
-                let matches = self
-                    .models
-                    .list_models(Some(model_arg))
-                    .map_err(|e| ServiceError::Failed(e.to_string()))?;
-                matches.into_iter().next().map(|m| m.path).ok_or_else(|| {
-                    ServiceError::NotFound(format!("no local model matches '{model_arg}'"))
-                })?
-            }
-        };
-
-        // Optional per-part filament overrides staged into a private 0700 StagingDir via model_settings.rs.
+        // Parse and validate pure arguments and telemetry before offloading blocking FS/ZIP/slicer work.
         let part_filaments = parse_part_filaments(args)?;
-        let staged_model = if part_filaments.is_empty() {
-            None
-        } else {
-            Some(stage_part_filaments_3mf(&model_path, &part_filaments)?)
-        };
-        let effective_model_path = staged_model
-            .as_ref()
-            .map_or_else(|| model_path.clone(), |(_, path)| path.clone());
-
-        // Optional color hint resolved against the printer's loaded AMS/external trays.
         let color_hint = args
             .get("color")
             .and_then(Value::as_str)
@@ -1128,6 +1096,22 @@ impl PrintService {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let use_ams_hint = parse_optional_bool(args, "use_ams")?;
+
+        let raw_output_path = match args.get("output_path") {
+            None | Some(Value::Null) => None,
+            Some(raw_out) => {
+                let out_str = raw_out
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ServiceError::InvalidParams(
+                            "'output_path' must be a non-empty string".to_owned(),
+                        )
+                    })?;
+                Some(out_str.to_owned())
+            }
+        };
 
         let target_printer = if color_hint.is_some() {
             Some(self.resolve_printer(args)?)
@@ -1173,50 +1157,67 @@ impl PrintService {
                 })
         };
 
-        let output_path = match args.get("output_path") {
-            None | Some(Value::Null) => {
-                let stem = model_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sliced");
-                let temp_dir = std::env::var_os("DARWIN_USER_TEMP_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir);
-                unique_slice_output_path(&temp_dir, stem)
-                    .map_err(|e| ServiceError::Failed(e.to_string()))?
-            }
-            Some(raw_out) => {
-                let out_str = raw_out
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ServiceError::InvalidParams(
-                            "'output_path' must be a non-empty string".to_owned(),
-                        )
-                    })?;
-                canonicalize_output_path(Path::new(out_str))
-                    .map_err(|e| ServiceError::InvalidParams(e.to_string()))?
-            }
-        };
+        // Offload all blocking FS, 3MF ZIP re-staging, preset seeding, and slicer subprocess work
+        // to the blocking pool while keeping `StagingDir` alive until `slicer.slice` returns.
+        let models = self.models.clone();
+        let profiles_dir = self.profiles_dir.clone();
+        let slice_model = target_model.clone();
+        let mut slice_out = tokio::task::spawn_blocking(move || -> Result<_, ServiceError> {
+            let model_path = {
+                let candidate = PathBuf::from(&model_arg);
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    let matches = models
+                        .list_models(Some(&model_arg))
+                        .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    matches.into_iter().next().map(|m| m.path).ok_or_else(|| {
+                        ServiceError::NotFound(format!("no local model matches '{model_arg}'"))
+                    })?
+                }
+            };
 
-        let (settings_files, filament_files) = self.resolve_slice_presets(&target_model)?;
-        let mut req = SliceRequest::new(vec![effective_model_path], output_path);
-        req.settings_files = settings_files;
-        req.filament_files = filament_files;
-        req.arrange = Some(true);
-        req.ensure_on_bed = true;
+            let staged_model = if part_filaments.is_empty() {
+                None
+            } else {
+                Some(stage_part_filaments_3mf(&model_path, &part_filaments)?)
+            };
+            let effective_model_path = staged_model
+                .as_ref()
+                .map_or_else(|| model_path.clone(), |(_, path)| path.clone());
 
-        // Offload synchronous slicer execution to the blocking pool while retaining `staged_model`
-        // so the staging directory lives for the entire subprocess run even if this future drops.
-        let mut slice_out = tokio::task::spawn_blocking(move || {
+            let output_path = match raw_output_path {
+                None => {
+                    let stem = model_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("sliced");
+                    let temp_dir = std::env::var_os("DARWIN_USER_TEMP_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(std::env::temp_dir);
+                    unique_slice_output_path(&temp_dir, stem)
+                        .map_err(|e| ServiceError::Failed(e.to_string()))?
+                }
+                Some(ref out_str) => canonicalize_output_path(Path::new(out_str))
+                    .map_err(|e| ServiceError::InvalidParams(e.to_string()))?,
+            };
+
+            let (settings_files, filament_files) =
+                Self::resolve_slice_presets_for(profiles_dir.as_deref(), &slice_model)?;
+            let mut req = SliceRequest::new(vec![effective_model_path], output_path);
+            req.settings_files = settings_files;
+            req.filament_files = filament_files;
+            req.arrange = Some(true);
+            req.ensure_on_bed = true;
+
             let _staged_guard = staged_model;
-            slicer.slice(&req)
+            slicer
+                .slice(&req)
+                .map_err(|e| ServiceError::Failed(e.to_string()))
         })
         .await
-        .map_err(|e| ServiceError::Failed(format!("slice task failed: {e}")))?
-        .map_err(|e| ServiceError::Failed(e.to_string()))?;
+        .map_err(|e| ServiceError::Failed(format!("slice task failed: {e}")))??;
 
         let slot_plan = match (live_telemetry.as_ref(), slice_out.manifest.plates.first()) {
             (Some(telem), Some(plate)) => plan_vortek_slots_for_plate(
@@ -1720,23 +1721,48 @@ mod tests {
         assert_eq!(surf.path.as_deref(), Some("view"));
 
         for cmd in &manifest.commands {
-            if matches!(
-                cmd.name.as_str(),
+            match cmd.name.as_str() {
                 "print.list_printers"
-                    | "print.get_status"
-                    | "print.get_camera_frame"
-                    | "print.list_models"
-                    | "print.list_profiles"
-            ) {
-                assert_eq!(cmd.risk_tier, RiskTier::ReadOnly);
-                assert!(cmd.idempotent);
-            } else if matches!(
-                cmd.name.as_str(),
-                "print.start_job" | "print.cancel_job" | "print.set_temperatures"
-            ) {
-                assert_eq!(cmd.risk_tier, RiskTier::Physical);
-            } else {
-                assert_eq!(cmd.risk_tier, RiskTier::Write);
+                | "print.get_status"
+                | "print.get_camera_frame"
+                | "print.list_models"
+                | "print.list_profiles" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::ReadOnly);
+                    assert!(cmd.idempotent);
+                    assert_eq!(cmd.reversibility, None);
+                }
+                "print.slice" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Write);
+                    assert!(!cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Reversible));
+                }
+                "print.start_job" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Physical);
+                    assert!(cmd.requires_approval);
+                    assert!(!cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Compensatable));
+                }
+                "print.cancel_job" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Physical);
+                    assert!(cmd.requires_approval);
+                    assert!(cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Irreversible));
+                }
+                "print.set_temperatures" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Physical);
+                    assert!(!cmd.requires_approval);
+                    assert!(cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Reversible));
+                }
+                "print.pause_job"
+                | "print.resume_job"
+                | "print.set_speed"
+                | "print.control_aux" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Write);
+                    assert!(cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Reversible));
+                }
+                other => return Err(format!("unexpected command '{other}'").into()),
             }
         }
 
@@ -1759,8 +1785,17 @@ mod tests {
         fresh.stamp_received();
         let fresh_payload = build_print_view_state_payload("h2c", "H2C", Some(&fresh));
         assert_eq!(fresh_payload.get("telemetry_stale"), Some(&json!(false)));
-        assert!(fresh_payload.get("telemetry_updated_at_unix_ms").is_some());
+        assert!(
+            fresh_payload.get("telemetry_updated_at_unix_ms").is_none(),
+            "changing per-tick timestamp must not be embedded in state.publish payloads"
+        );
         assert!(serde_json::to_vec(&fresh_payload)?.len() <= PRINT_STATE_MAX_BYTES);
+
+        // Two consecutive heartbeats with identical fields must produce identical maps for dedup.
+        let mut fresh2 = fresh.clone();
+        fresh2.received_at_unix_ms = fresh.received_at_unix_ms.map(|ts| ts.saturating_add(1_000));
+        let fresh_payload2 = build_print_view_state_payload("h2c", "H2C", Some(&fresh2));
+        assert_eq!(fresh_payload, fresh_payload2);
 
         let stale_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)

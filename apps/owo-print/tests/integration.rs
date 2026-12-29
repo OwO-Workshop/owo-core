@@ -17,20 +17,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod common;
+
 use async_trait::async_trait;
+use common::{
+    accept_mock_owod_handshake, read_json_frame, valid_hello_ok_result, write_json_frame,
+};
+use owo_printd::core::LocalNetworkStatus;
 use owo_printd::core::backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 use owo_printd::core::domain::{
     GcodeState, HmsAlert, HmsSeverity, PrinterCommand, PrinterTelemetry, UploadTarget,
     UploadedProjectFile,
 };
 use owo_printd::core::error::PrintError;
-use owo_printd::core::LocalNetworkStatus;
 use owo_printd::daemon::{
-    BackoffConfig, DaemonConnectOptions, PermReportHandle, connect_and_run, read_json_frame,
-    run_daemon_session, write_json_frame,
+    BackoffConfig, DaemonConnectOptions, PermReportHandle, connect_and_run, run_daemon_session,
 };
 use owo_printd::models::ModelLibrary;
-use owo_printd::service::{PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, PrinterEntry};
+use owo_printd::service::{PRINT_STATUS_STATE_KEY, PrintService, PrinterEntry};
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
@@ -168,91 +172,14 @@ impl PrinterBackend for WatchOnlyBackend {
     }
 }
 
-fn valid_hello_ok_result(hub_epoch: u64) -> Value {
-    json!({
-        "protocol": owo_ctl::PROTOCOL_NAME,
-        "negotiated_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-        "server_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-        "server_min_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
-        "daemon_version": "2.0.0",
-        "session_id": "ses_0123456789abcdef",
-        "max_frame_bytes": owo_ctl::MAX_FRAME_BYTES,
-        "ping_interval_ms": 0,
-        "idle_timeout_ms": 45000,
-        "capabilities": [],
-        "snapshot": { "config_rev": 1 },
-        "features": [],
-        "client_id": "cli-integ-test",
-        "hub_epoch": hub_epoch
-    })
-}
-
-fn valid_register_ok_result() -> Value {
-    json!({
-        "registered": true,
-        "service_id": PRINT_SERVICE_ID,
-        "registry_rev": 1
-    })
-}
-
-/// Minimal `owod` socket handshake acceptor returning spec-valid `HelloResult` / `RegisterResult`
-/// and draining initial `state.publish` frames (`print.status` + one `print.status.<id>` per printer).
 async fn accept_minimal_handshake_with_printers(
     server: &mut UnixStream,
     expected_printers: usize,
     hub_epoch: u64,
 ) -> Result<(Value, Vec<Value>), Box<dyn std::error::Error>> {
-    let hello = read_json_frame(server)
-        .await?
-        .ok_or("missing hello frame")?;
-    assert_eq!(hello.get("method"), Some(&json!("hello")));
-    assert_eq!(hello["params"]["role"], json!("product"));
-    assert_eq!(
-        hello["params"]["client"]["service_id"],
-        json!(PRINT_SERVICE_ID)
-    );
-    write_json_frame(
-        server,
-        &json!({
-            "type": "res",
-            "id": hello["id"],
-            "ok": true,
-            "result": valid_hello_ok_result(hub_epoch)
-        }),
-    )
-    .await?;
-
-    let reg = read_json_frame(server)
-        .await?
-        .ok_or("missing service.register frame")?;
-    assert_eq!(reg.get("method"), Some(&json!("service.register")));
-    write_json_frame(
-        server,
-        &json!({
-            "type": "res",
-            "id": reg["id"],
-            "ok": true,
-            "result": valid_register_ok_result()
-        }),
-    )
-    .await?;
-
-    let mut initial_pubs = Vec::with_capacity(1 + expected_printers);
-    let state_pub = read_json_frame(server)
-        .await?
-        .ok_or("missing initial state.publish frame")?;
-    assert_eq!(state_pub.get("method"), Some(&json!("state.publish")));
-    assert_eq!(state_pub["params"]["key"], json!(PRINT_STATUS_STATE_KEY));
-    initial_pubs.push(state_pub);
-
-    for _ in 0..expected_printers {
-        let per_device = read_json_frame(server)
-            .await?
-            .ok_or("missing per-printer initial state.publish frame")?;
-        assert_eq!(per_device.get("method"), Some(&json!("state.publish")));
-        initial_pubs.push(per_device);
-    }
-    Ok((hello, initial_pubs))
+    accept_mock_owod_handshake(server, expected_printers, hub_epoch)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e })
 }
 
 async fn accept_minimal_handshake(
@@ -1549,5 +1476,254 @@ fn control_loop_stays_responsive_during_blocking_slice_and_slow_ftps_upload()
     }
 
     assert_eq!(cancels.load(Ordering::SeqCst), 1);
+
+    // Subcase C: Immediately after Subcase B aborted mid-upload on `lifecycle.quit`, the
+    // per-printer `StartJobReservations` lock must already be released (never left wedged).
+    let (hub_std, daemon_thread) = spawn_single_thread_daemon(Arc::clone(&svc))?;
+    hub_rt.block_on(async {
+        let mut hub = UnixStream::from_std(hub_std)?;
+        let (_, _) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+        write_json_frame(
+            &mut hub,
+            &json!({
+                "type": "req",
+                "id": 30,
+                "method": "service.call",
+                "params": {
+                    "action": "print.start_job",
+                    "arguments": {
+                        "printer_id": "h2c-hol",
+                        "file": "ftp:///sdcard/quick-check.gcode.3mf",
+                        "use_ams": false
+                    }
+                }
+            }),
+        )
+        .await?;
+        let resp = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub))
+            .await??
+            .ok_or("missing post-abort start_job response")?;
+        assert_eq!(
+            resp["ok"],
+            json!(true),
+            "StartJobReservations must be released deterministically after prior session abort: {resp}"
+        );
+        write_json_frame(
+            &mut hub,
+            &json!({ "type": "notify", "method": "lifecycle.quit", "params": {} }),
+        )
+        .await?;
+        let _ = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub)).await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    daemon_thread
+        .join()
+        .map_err(|_| "daemon thread panicked")??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_stamped_heartbeats_emit_zero_duplicate_state_publishes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = TempDirGuard::new("opd-dedup-hb")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let mut initial = PrinterTelemetry {
+        gcode_state: GcodeState::Idle,
+        bed_temp_c: Some(25.0),
+        ..PrinterTelemetry::default()
+    };
+    initial.stamp_received();
+    let backend = Arc::new(WatchOnlyBackend::new(initial.clone()));
+    let mut svc = PrintService::new(models);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-idle".to_owned(),
+        name: "Idle H2C".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&backend) as Arc<dyn PrinterBackend>,
+    });
+
+    let (mut hub, client) = UnixStream::pair()?;
+    let session = tokio::spawn(run_daemon_session(client, Arc::new(svc)));
+    let (_, initial_pubs) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+    assert_eq!(
+        initial_pubs[0]["params"]["payload"]["telemetry_stale"],
+        json!(false)
+    );
+
+    // Push two consecutive stamped heartbeats with identical projected fields (simulating 1-2 Hz idle MQTT).
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut hb = initial.clone();
+        hb.stamp_received();
+        backend.push_telemetry(hb);
+    }
+
+    // Send a ping barrier; the very next frame MUST be the pong with zero duplicate state.publish frames ahead of it.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    write_json_frame(&mut hub, &json!({ "type": "ping", "ts_ms": 7777 })).await?;
+    let next = tokio::time::timeout(Duration::from_secs(1), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing pong")?;
+    assert_eq!(
+        next,
+        json!({ "type": "pong", "ts_ms": 7777 }),
+        "idle stamped heartbeats must not emit duplicate state.publish frames, saw: {next}"
+    );
+
+    drop(hub);
+    tokio::time::timeout(Duration::from_secs(2), session).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn max_inflight_requests_returns_too_many_inflight_and_recovers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::sync::Notify;
+
+    struct BarrierBackend {
+        telem_tx: watch::Sender<Option<PrinterTelemetry>>,
+        entered: Arc<AtomicU64>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl PrinterBackend for BarrierBackend {
+        async fn connect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
+            self.telem_tx.subscribe()
+        }
+        async fn send_command(&self, _cmd: PrinterCommand) -> Result<(), PrintError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            self.release.notified().await;
+            Ok(())
+        }
+        async fn upload_3mf(
+            &self,
+            _file: File,
+            target: UploadTarget,
+            _plate_index: u32,
+            _on_progress: ProgressCallback,
+        ) -> Result<UploadedProjectFile, PrintError> {
+            Ok(UploadedProjectFile {
+                remote_path: format!("/{}", target.remote_filename),
+                project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+                bytes_written: 0,
+                sha256_hex: "0".repeat(64),
+            })
+        }
+        async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(rx)
+        }
+    }
+
+    let base = TempDirGuard::new("opd-max-inflight")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let (telem_tx, _) = watch::channel(Some(PrinterTelemetry {
+        gcode_state: GcodeState::Idle,
+        ..PrinterTelemetry::default()
+    }));
+    let entered = Arc::new(AtomicU64::new(0));
+    let release = Arc::new(Notify::new());
+    let backend = Arc::new(BarrierBackend {
+        telem_tx,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let mut svc = PrintService::new(models);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-cap".to_owned(),
+        name: "H2C Cap".to_owned(),
+        model: "h2c".to_owned(),
+        backend: backend as Arc<dyn PrinterBackend>,
+    });
+
+    let (mut hub, client) = UnixStream::pair()?;
+    let session = tokio::spawn(run_daemon_session(client, Arc::new(svc)));
+    let (_, _) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+
+    let limit = owo_ctl::MAX_INFLIGHT_REQUESTS;
+    for i in 0..limit {
+        let req_id = u64::try_from(100 + i * 2)?;
+        write_json_frame(
+            &mut hub,
+            &json!({
+                "type": "req",
+                "id": req_id,
+                "method": "service.call",
+                "params": { "action": "print.pause_job", "arguments": { "printer_id": "h2c-cap" } }
+            }),
+        )
+        .await?;
+    }
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while entered.load(Ordering::SeqCst) < u64::try_from(limit)? {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "all {limit} requests must occupy permits concurrently"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Request #(limit + 1) must be rejected immediately with TOO_MANY_INFLIGHT while ping still works.
+    let overflow_id = u64::try_from(100 + limit * 2)?;
+    write_json_frame(
+        &mut hub,
+        &json!({
+            "type": "req",
+            "id": overflow_id,
+            "method": "service.call",
+            "params": { "action": "print.pause_job", "arguments": { "printer_id": "h2c-cap" } }
+        }),
+    )
+    .await?;
+    write_json_frame(&mut hub, &json!({ "type": "ping", "ts_ms": 4242 })).await?;
+
+    let overflow_res = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing TOO_MANY_INFLIGHT reply")?;
+    assert_eq!(overflow_res["id"], json!(overflow_id));
+    assert_eq!(overflow_res["ok"], json!(false));
+    assert_eq!(overflow_res["error"]["code"], json!("TOO_MANY_INFLIGHT"));
+
+    let pong = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing pong at inflight saturation")?;
+    assert_eq!(pong, json!({ "type": "pong", "ts_ms": 4242 }));
+
+    // Release all 32 tasks, drain all 32 OK replies, then confirm permit recovery on a new call.
+    release.notify_waiters();
+    for _ in 0..limit {
+        let ok_res = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut hub))
+            .await??
+            .ok_or("missing drained inflight reply")?;
+        assert_eq!(ok_res["ok"], json!(true));
+    }
+
+    let recovery_id = overflow_id + 2;
+    write_json_frame(
+        &mut hub,
+        &json!({
+            "type": "req",
+            "id": recovery_id,
+            "method": "service.call",
+            "params": { "action": "print.get_status", "arguments": { "printer_id": "h2c-cap" } }
+        }),
+    )
+    .await?;
+    let recovered = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing permit recovery reply")?;
+    assert_eq!(recovered["id"], json!(recovery_id));
+    assert_eq!(recovered["ok"], json!(true));
+
+    drop(hub);
+    tokio::time::timeout(Duration::from_secs(2), session).await???;
     Ok(())
 }
