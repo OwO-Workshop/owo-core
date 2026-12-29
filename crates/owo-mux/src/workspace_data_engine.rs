@@ -578,6 +578,7 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
     /// Reconciles `TccScopeGate`, `local_tcc_paused_scopes`, and `remote_tcc_paused_scopes` against
     /// `auth_permissions_local` + `permissions_by_service` (`#597`). Returns `(merged_rows,
     /// newly_unlocked_folders)`.
+    #[must_use = "caller must propagate newly_unlocked_folders to trigger immediate workspace refresh (#597)"]
     pub(crate) fn reconcile_tcc_permissions_and_pauses(
         &mut self,
         active_tickets_cwd: Option<&Path>,
@@ -1534,5 +1535,35 @@ mod tests {
             "single reconcile after ingest must report Documents in newly_unlocked_folders"
         );
         Ok(())
+    }
+
+    #[test]
+    fn workspace_data_engine_prod_has_zero_os_io_unsafe_or_wall_clock() {
+        let src = include_str!("workspace_data_engine.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let forbidden_instant = concat!("Instant", "::now(");
+        let forbidden_fs = concat!("std::", "fs::");
+        let forbidden_cmd = concat!("Command", "::new");
+        let forbidden_allow = concat!("#[", "allow(");
+        assert!(
+            !prod.contains(forbidden_instant),
+            "workspace_data_engine.rs production code must route time through Clock"
+        );
+        assert!(
+            !prod.contains(forbidden_fs),
+            "workspace_data_engine.rs production code must route filesystem reads through HostProbePort"
+        );
+        assert!(
+            !prod.contains(forbidden_cmd),
+            "workspace_data_engine.rs production code must route CLI probes through HostProbePort"
+        );
+        assert!(
+            !prod.contains("unsafe "),
+            "workspace_data_engine.rs production code must contain zero unsafe blocks"
+        );
+        assert!(
+            !prod.contains(forbidden_allow),
+            "workspace_data_engine.rs production code must contain zero #[allow(...)] suppressions"
+        );
     }
 }
