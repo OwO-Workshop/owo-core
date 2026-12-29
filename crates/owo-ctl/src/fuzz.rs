@@ -714,7 +714,7 @@ fn relay_connection(mut client: UnixStream, upstream_sock: &Path, shared: &DropP
                         }
                         shared.dropped_post_commit.fetch_add(1, Ordering::AcqRel);
                         // Dropping `client` right after `break` severs the UDS connection
-                        // cleanly (no `std::net::` import needed in Zone B1 `src/`).
+                        // cleanly without calling libc shutdown or importing network types.
                         break;
                     }
                     Envelope::ResErr { id, .. } => {
