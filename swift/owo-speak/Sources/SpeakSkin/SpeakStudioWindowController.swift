@@ -1,7 +1,9 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import OwoKit
 import OwoSpeakCore
+import SpeakCameraContract
 
 extension CameraExtensionStatus {
     func label(permissions: SpeakPermissionsSnapshot) -> String {
@@ -1592,13 +1594,16 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         for viewModel: SpeakStudioViewModel,
         catalog: BiomeCatalog = BiomeCatalog.load()
     ) -> String {
-        if viewModel.isNativeMinimalOnlyEnforced && catalog.isPixel(viewModel.config.displayBiome) {
-            return viewModel.config.displayColorScheme
-        }
-        if viewModel.config.displayBiome == BiomeCatalog.defaultBiomeID {
-            return viewModel.config.displayColorScheme
-        }
-        return viewModel.config.displayBiome
+        let resolved = SpeakDisplayPolicy.normalizeAndClampAppearance(
+            skin: viewModel.config.skin,
+            biome: viewModel.config.displayBiome,
+            palette: viewModel.config.displayColorScheme,
+            nativeMinimalOnly: viewModel.isNativeMinimalOnlyEnforced,
+            catalog: catalog
+        )
+        return (resolved.biome == BiomeCatalog.defaultBiomeID)
+            ? resolved.palette
+            : resolved.biome
     }
 
     @objc private func handleDisplayBiomeChanged(_ sender: NSPopUpButton) {

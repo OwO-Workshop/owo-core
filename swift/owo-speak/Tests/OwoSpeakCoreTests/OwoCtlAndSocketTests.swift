@@ -617,7 +617,8 @@ final class OwoCtlAndSocketTests: XCTestCase {
         defer { session.close() }
         _ = try session.handshake(.speakDefault())
 
-        let cfg = try session.fetchCoreConfig(file: "config")
+        let rawCfg = try session.fetchRawConfig(file: "config")
+        let cfg = SpeakCoreConfig.parse(fromConfigResult: rawCfg)
         XCTAssertTrue(cfg.encrypt)
         XCTAssertEqual(cfg.computeUnits, "cpuAndGPU")
         XCTAssertEqual(cfg.computeMode, .cpuAndGPU)
@@ -633,7 +634,9 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
         let lkgURL = tmpDir.appendingPathComponent("speak-lkg/lkg-config.json")
         XCTAssertNil(try SpeakCoreConfig.loadLKG(from: lkgURL))
-        try SpeakCoreConfig.saveLKG(cfg, to: lkgURL)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(cfg), to: lkgURL, ensureSecureParent: true)
 
         var st = Darwin.stat()
         XCTAssertEqual(Darwin.lstat(lkgURL.path, &st), 0)
@@ -641,7 +644,11 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(try SpeakCoreConfig.loadLKG(from: lkgURL), cfg)
 
         XCTAssertEqual(Darwin.chmod(lkgURL.path, 0o644), 0)
-        XCTAssertThrowsError(try SpeakCoreConfig.loadLKG(from: lkgURL))
+        XCTAssertThrowsError(try SpeakCoreConfig.loadLKG(from: lkgURL)) { err in
+            guard case OwoCtlError.insecurePermissions = err else {
+                return XCTFail("expected OwoCtlError.insecurePermissions for 0644 LKG, got \(err)")
+            }
+        }
 
         let linkLKG = tmpDir.appendingPathComponent("speak-lkg/link-lkg.json")
         try FileManager.default.createSymbolicLink(atPath: linkLKG.path, withDestinationPath: lkgURL.path)
@@ -692,14 +699,16 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let decodedLegacy = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: legacyURL))
         XCTAssertEqual(decodedLegacy.panelPosition, "bottom")
 
-        // Round-trip saveLKG/loadLKG preserves "top" and "bottom".
+        // Round-trip encode/loadLKG preserves "top" and "bottom".
         let roundTripURL = tmpDir.appendingPathComponent("pos-lkg.json")
-        try SpeakCoreConfig.saveLKG(flatTop, to: roundTripURL)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(flatTop), to: roundTripURL, ensureSecureParent: true)
         XCTAssertEqual(try SpeakCoreConfig.loadLKG(from: roundTripURL), flatTop)
         XCTAssertEqual(try SpeakCoreConfig.loadLKG(from: roundTripURL)?.panelPosition, "top")
     }
 
-    func testSpeakCoreConfigAutoPasteLanguageAndDirtyKeys() throws {
+    func testSpeakCoreConfigAutoPasteLanguageAndReadOnlyLKG() throws {
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("owo-cfg-sync-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -707,12 +716,12 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
         XCTAssertTrue(SpeakCoreConfig.defaultConfig.autoPaste)
         XCTAssertEqual(SpeakCoreConfig.defaultConfig.language, "en-US")
-        XCTAssertEqual(SpeakCoreConfig.defaultConfig.standaloneDirtyKeys, [])
 
         let legacyJSON = """
         {
           "speak.encrypt": true,
-          "speak.position": "top"
+          "speak.position": "top",
+          "display.biome": "cyber-arcade"
         }
         """
         let legacyURL = tmpDir.appendingPathComponent("legacy-sync-lkg.json")
@@ -720,35 +729,36 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let decoded = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: legacyURL))
         XCTAssertTrue(decoded.autoPaste)
         XCTAssertEqual(decoded.language, "en-US")
-        XCTAssertEqual(decoded.standaloneDirtyKeys, [])
+        XCTAssertTrue(decoded.encrypt)
+        XCTAssertEqual(decoded.panelPosition, "top")
 
         var local = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
             key: "speak.auto_paste",
-            value: .bool(false),
-            markStandaloneDirty: true
+            value: .bool(false)
         )
         local = try local.updatingCoreSetting(
             key: "speak.language",
-            value: .string("de-DE"),
-            markStandaloneDirty: true
+            value: .string("de-DE")
         )
         local = try local.updatingCoreSetting(
             key: "speak.encrypt",
-            value: .bool(true),
-            markStandaloneDirty: true
+            value: .bool(true)
         )
         XCTAssertThrowsError(try local.updatingCoreSetting(
             key: "display.biome",
-            value: .string("cyber-arcade"),
-            markStandaloneDirty: true
-        ))
-        XCTAssertEqual(local.standaloneDirtyKeys, ["speak.auto_paste", "speak.encrypt", "speak.language"])
+            value: .string("cyber-arcade")
+        )) { err in
+            guard case OwoCtlError.invalidParams = err else {
+                return XCTFail("expected invalidParams for display.biome in SpeakCoreConfig, got \(err)")
+            }
+        }
 
-        let lkgURL = tmpDir.appendingPathComponent("dirty-lkg.json")
-        try SpeakCoreConfig.saveLKG(local, to: lkgURL)
+        let lkgURL = tmpDir.appendingPathComponent("core-lkg.json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(local), to: lkgURL, ensureSecureParent: true)
         let reloaded = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: lkgURL))
         XCTAssertEqual(reloaded, local)
-        XCTAssertEqual(reloaded.standaloneDirtyKeys, ["speak.auto_paste", "speak.encrypt", "speak.language"])
     }
 
     func testGoertzelVoiceBandExtractionAndPerceptualDBScaling() {

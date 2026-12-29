@@ -905,6 +905,9 @@ public struct SpeakConfigEntry: Sendable, Equatable {
 
 /// Display-blind core configuration hydrated from `owod` `config.get` (`speak.*` non-visual keys)
 /// and readable directly from `~/.owo/products/speak/lkg-config.json` by `OwoSpeakCore` / `owo-core-xpc`.
+///
+/// Write/save ownership stays exclusively on `SpeakRuntimeConfig` in `SpeakSkin` so saving core
+/// fields can never drop `display.*` or `speak.native_minimal_only` keys from `lkg-config.json`.
 public struct SpeakCoreConfig: Sendable, Equatable, Codable {
     public static let minOverlayTTLMs: UInt64 = 1_000
     public static let maxOverlayTTLMs: UInt64 = OwoCtlConstants.maxOverlayTTLMs
@@ -939,7 +942,6 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
     public let normalizeContractions: Bool
     /// Opt-in deterministic disfluency filtering (fillers, immediate stutters, simple restarts); defaults to `false`.
     public let filterDisfluencies: Bool
-    public let standaloneDirtyKeys: [String]
 
     /// Derived post-processing configuration passed to `TranscriptPostProcessor.process`.
     public var postProcessorConfig: TranscriptPostProcessorConfig {
@@ -963,7 +965,6 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
         case cameraOverlay = "speak.camera_overlay"
         case normalizeContractions = "speak.normalize_contractions"
         case filterDisfluencies = "speak.filter_disfluencies"
-        case standaloneDirtyKeys = "standalone_dirty_keys"
     }
 
     public init(
@@ -975,8 +976,7 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
         language: String = SpeakCoreConfig.defaultLanguage,
         cameraOverlay: Bool = SpeakCoreConfig.defaultCameraOverlay,
         normalizeContractions: Bool = SpeakCoreConfig.defaultNormalizeContractions,
-        filterDisfluencies: Bool = SpeakCoreConfig.defaultFilterDisfluencies,
-        standaloneDirtyKeys: [String] = []
+        filterDisfluencies: Bool = SpeakCoreConfig.defaultFilterDisfluencies
     ) {
         self.encrypt = encrypt
         self.computeUnits = Self.normalizeComputeUnits(computeUnits)
@@ -987,7 +987,6 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
         self.cameraOverlay = cameraOverlay
         self.normalizeContractions = normalizeContractions
         self.filterDisfluencies = filterDisfluencies
-        self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
     }
 
     public init(from decoder: Decoder) throws {
@@ -1004,7 +1003,6 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
             ?? Self.defaultNormalizeContractions
         let rawFilterDisfluencies = try c.decodeIfPresent(Bool.self, forKey: .filterDisfluencies)
             ?? Self.defaultFilterDisfluencies
-        let rawDirty = try c.decodeIfPresent([String].self, forKey: .standaloneDirtyKeys) ?? []
         self.init(
             encrypt: rawEncrypt,
             computeUnits: rawUnits,
@@ -1014,8 +1012,7 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
             language: rawLanguage,
             cameraOverlay: rawCameraOverlay,
             normalizeContractions: rawNormalizeContractions,
-            filterDisfluencies: rawFilterDisfluencies,
-            standaloneDirtyKeys: rawDirty
+            filterDisfluencies: rawFilterDisfluencies
         )
     }
 
@@ -1030,9 +1027,6 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
         try c.encode(cameraOverlay, forKey: .cameraOverlay)
         try c.encode(normalizeContractions, forKey: .normalizeContractions)
         try c.encode(filterDisfluencies, forKey: .filterDisfluencies)
-        if !standaloneDirtyKeys.isEmpty {
-            try c.encode(standaloneDirtyKeys, forKey: .standaloneDirtyKeys)
-        }
     }
 
     /// Parses core non-visual `speak.*` keys from `owod` `config.get` (flat or nested).
@@ -1101,11 +1095,7 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
         }
     }
 
-    public func updatingCoreSetting(
-        key: String,
-        value: JSONValue,
-        markStandaloneDirty: Bool
-    ) throws -> SpeakCoreConfig {
+    public func updatingCoreSetting(key: String, value: JSONValue) throws -> SpeakCoreConfig {
         guard key.hasPrefix("speak.") else {
             throw OwoCtlError.invalidParams("role=product can only write speak.* settings; refused '\(key)'")
         }
@@ -1176,10 +1166,6 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
             throw OwoCtlError.invalidParams("unsupported speak setting '\(key)'")
         }
 
-        var nextDirty = standaloneDirtyKeys
-        if markStandaloneDirty {
-            nextDirty.append(key)
-        }
         return SpeakCoreConfig(
             encrypt: nextEncrypt,
             computeUnits: nextComputeUnits,
@@ -1189,61 +1175,7 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
             language: nextLanguage,
             cameraOverlay: nextCameraOverlay,
             normalizeContractions: nextNormalizeContractions,
-            filterDisfluencies: nextFilterDisfluencies,
-            standaloneDirtyKeys: nextDirty
-        )
-    }
-
-    public func withStandaloneDirtyKeys(_ keys: [String]) -> SpeakCoreConfig {
-        SpeakCoreConfig(
-            encrypt: encrypt,
-            computeUnits: computeUnits,
-            overlayTTLMs: overlayTTLMs,
-            panelPosition: panelPosition,
-            autoPaste: autoPaste,
-            language: language,
-            cameraOverlay: cameraOverlay,
-            normalizeContractions: normalizeContractions,
-            filterDisfluencies: filterDisfluencies,
-            standaloneDirtyKeys: keys
-        )
-    }
-
-    public func clearingStandaloneDirtyKeys() -> SpeakCoreConfig {
-        withStandaloneDirtyKeys([])
-    }
-
-    public struct ReconciliationPlan: Sendable, Equatable {
-        public let entriesToSeed: [SpeakConfigEntry]
-        public let mergedConfig: SpeakCoreConfig
-
-        public init(entriesToSeed: [SpeakConfigEntry], mergedConfig: SpeakCoreConfig) {
-            self.entriesToSeed = entriesToSeed
-            self.mergedConfig = mergedConfig
-        }
-    }
-
-    /// Reconciles standalone dirty core `speak.*` keys against `owod`'s explicit config.
-    public static func reconcileStandalone(
-        localLKG: SpeakCoreConfig,
-        remoteConfigResult: [String: JSONValue]
-    ) -> ReconciliationPlan {
-        let remoteExplicit = explicitCoreKeys(inConfigResult: remoteConfigResult)
-        var merged = parse(fromConfigResult: remoteConfigResult)
-        var entriesToSeed: [SpeakConfigEntry] = []
-
-        for key in localLKG.standaloneDirtyKeys where key.hasPrefix("speak.") {
-            guard !remoteExplicit.contains(key), let localVal = localLKG.jsonValue(forCoreKey: key) else {
-                continue
-            }
-            entriesToSeed.append(SpeakConfigEntry(key: key, value: localVal))
-            if let applied = try? merged.updatingCoreSetting(key: key, value: localVal, markStandaloneDirty: false) {
-                merged = applied
-            }
-        }
-        return ReconciliationPlan(
-            entriesToSeed: entriesToSeed,
-            mergedConfig: merged.clearingStandaloneDirtyKeys()
+            filterDisfluencies: nextFilterDisfluencies
         )
     }
 
@@ -1254,14 +1186,6 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent("speak", isDirectory: true)
             .appendingPathComponent("lkg-config.json", isDirectory: false)
-    }
-
-    /// Atomically persists validated core config snapshot (`0600`, refusing symlinks).
-    public static func saveLKG(_ config: SpeakCoreConfig, to url: URL = defaultLKGURL()) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(config)
-        try SpeakVault.atomicWrite0600(data: data, to: url, ensureSecureParent: true)
     }
 
     /// Loads verified core LKG snapshot (`O_NOFOLLOW`, owner-only `0600`). Returns `nil` only on `ENOENT`.
@@ -1298,10 +1222,5 @@ public struct SpeakCoreConfig: Sendable, Equatable, Codable {
             return defaultLanguage
         }
         return trimmed
-    }
-
-    private static func normalizeDirtyKeys(_ raw: [String]) -> [String] {
-        let allowed = Set(knownCoreKeys.map(\.dotted))
-        return Array(Set(raw.filter { allowed.contains($0) })).sorted()
     }
 }

@@ -300,4 +300,104 @@ final class SpeakRuntimeConfigTests: XCTestCase {
         XCTAssertEqual(plan.mergedConfig.skin, "pixel-biome")
         XCTAssertEqual(plan.mergedConfig.standaloneDirtyKeys, [])
     }
+
+    func testDisplayColorSchemePrecedenceOverLegacyPaletteAndTranscriptReconciliation() throws {
+        // #596: display.color_scheme wins over legacy display.palette even when display.biome is a pixel biome.
+        let schemeOnly = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.biome": .string("cyber-arcade"),
+                "display.color_scheme": .string("nord-clean"),
+            ]),
+        ])
+        XCTAssertEqual(schemeOnly.displayBiome, "cyber-arcade")
+        XCTAssertEqual(schemeOnly.displayColorScheme, "nord-clean")
+        XCTAssertEqual(schemeOnly.displayPalette, "nord-clean")
+
+        let schemeOverridesLegacyPalette = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.biome": .string("cyber-arcade"),
+                "display.color_scheme": .string("nord-clean"),
+                "display.palette": .string("paper-light"),
+            ]),
+        ])
+        XCTAssertEqual(schemeOverridesLegacyPalette.displayColorScheme, "nord-clean")
+        XCTAssertEqual(schemeOverridesLegacyPalette.displayPalette, "nord-clean")
+
+        // "minimal" is NOT a valid display.palette and must normalize to "slate-dark".
+        let minimalPalette = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.biome": .string("minimal"),
+                "display.palette": .string("minimal"),
+            ]),
+        ])
+        XCTAssertEqual(minimalPalette.displayColorScheme, "slate-dark")
+        XCTAssertEqual(minimalPalette.displayPalette, "slate-dark")
+
+        // Standalone LKG reconciliation for normalize_contractions & filter_disfluencies.
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-cfg-tx-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let lkgURL = tmpDir.appendingPathComponent("lkg-config.json")
+
+        var dirty = try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+            key: "speak.normalize_contractions",
+            value: .bool(true),
+            markStandaloneDirty: true
+        )
+        dirty = try dirty.updatingSpeakSetting(
+            key: "speak.filter_disfluencies",
+            value: .bool(true),
+            markStandaloneDirty: true
+        )
+        try SpeakRuntimeConfig.saveLKG(dirty, to: lkgURL)
+        let loaded = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertTrue(loaded.normalizeContractions)
+        XCTAssertTrue(loaded.filterDisfluencies)
+
+        let seedPlan = SpeakRuntimeConfig.reconcileStandalone(localLKG: loaded, remoteConfigResult: [:])
+        XCTAssertEqual(
+            seedPlan.entriesToSeed,
+            [
+                SpeakConfigEntry(key: "speak.filter_disfluencies", value: .bool(true)),
+                SpeakConfigEntry(key: "speak.normalize_contractions", value: .bool(true)),
+            ]
+        )
+
+        let remoteWins = SpeakRuntimeConfig.reconcileStandalone(
+            localLKG: loaded,
+            remoteConfigResult: [
+                "speak.normalize_contractions": .bool(false),
+                "speak.filter_disfluencies": .bool(false),
+            ]
+        )
+        XCTAssertTrue(remoteWins.entriesToSeed.isEmpty)
+        XCTAssertFalse(remoteWins.mergedConfig.normalizeContractions)
+        XCTAssertFalse(remoteWins.mergedConfig.filterDisfluencies)
+
+        // Custom Biome #1 WCAG palette preserved when pixel biome clamps under nativeMinimalOnly = true.
+        let customCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.biome": .string("cyber-arcade"),
+                "display.color_scheme": .string("custom"),
+                "display.custom_palette": .object([
+                    "bg": .string("#0E141B"),
+                    "panel": .string("#17212B"),
+                    "text": .string("#F2F5F8"),
+                    "muted": .string("#9EB0C2"),
+                    "accent": .string("#5AD1FF"),
+                ]),
+                "speak.native_minimal_only": .bool(true),
+            ]),
+        ])
+        let registry = SpeakSkinRegistry(
+            skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:])
+        )
+        let appliedSkin = registry.applyConfig(customCfg)
+        XCTAssertEqual(appliedSkin.id, .nativeMinimal)
+        let appearance = registry.overlayAppearanceSnapshot()
+        XCTAssertEqual(appearance.skinID, .nativeMinimal)
+        XCTAssertEqual(appearance.displayBiome, "minimal")
+        XCTAssertEqual(appearance.palette, "custom")
+        XCTAssertTrue(appearance.isNativeMinimalOnlyEnforced)
+    }
 }

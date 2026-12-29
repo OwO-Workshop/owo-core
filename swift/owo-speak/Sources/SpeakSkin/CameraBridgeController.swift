@@ -84,20 +84,15 @@ public final class CameraBridgeController: @unchecked Sendable {
         self.captureBackend = captureBackend
         self.sinkBackend = sinkBackend
         self.compositor = compositor
-        self._overlayState = SpeakDisplayPolicy.normalizeAndClamp(
-            initialState,
-            nativeMinimalOnly: compositor.isNativeMinimalOnlyEnforced
-        )
+        self._overlayState = initialState
         self.onWarning = onWarning
     }
 
     public var isCapturing: Bool { lock.withLock { _isCapturing } }
     public var subscriberCount: Int { lock.withLock { _subscriberCount } }
     public var currentOverlayState: CameraOverlayState {
-        let enforced = compositor.isNativeMinimalOnlyEnforced
-        return lock.withLock {
-            SpeakDisplayPolicy.normalizeAndClamp(_overlayState, nativeMinimalOnly: enforced)
-        }
+        let raw = lock.withLock { _overlayState }
+        return SpeakDisplayPolicy.normalizeAndClamp(raw, nativeMinimalOnly: compositor.isNativeMinimalOnlyEnforced)
     }
     public var lastErrorMessage: String? { lock.withLock { _lastErrorMessage } }
 
@@ -119,23 +114,30 @@ public final class CameraBridgeController: @unchecked Sendable {
             state,
             nativeMinimalOnly: compositor.isNativeMinimalOnlyEnforced
         )
-        let jsonToPush: String? = lock.withLock {
-            _overlayState = clamped
-            do {
-                let data = try clamped.encodeValidated()
-                guard let json = String(data: data, encoding: .utf8) else { return nil }
-                if json == _lastPushedStateJSON { return nil }
-                _lastPushedStateJSON = json
-                return json
-            } catch {
+        let encodedJSON: String?
+        do {
+            let data = try clamped.encodeValidated()
+            encodedJSON = String(data: data, encoding: .utf8)
+        } catch {
+            lock.withLock {
+                _overlayState = state
                 _lastErrorMessage = "overlay state validation failed: \(error)"
-                return nil
             }
+            reconcileCapture()
+            return
+        }
+
+        let jsonToPush: String? = lock.withLock {
+            // Preserve the caller's underlying state so toggling `speak.native_minimal_only` true -> false restores cleanly.
+            _overlayState = state
+            guard let encodedJSON, encodedJSON != _lastPushedStateJSON else { return nil }
+            return encodedJSON
         }
 
         if let jsonToPush {
             do {
                 try sinkBackend.pushOverlayStateJSON(jsonToPush)
+                lock.withLock { _lastPushedStateJSON = jsonToPush }
             } catch {
                 recordWarning("Warning: owo-speak failed to push 'owos' state: \(error)")
             }
@@ -145,23 +147,23 @@ public final class CameraBridgeController: @unchecked Sendable {
 
     /// Re-pushes the current validated `'owos'` JSON unconditionally (e.g., once the virtual CMIO device appears).
     public func republishOverlayState() {
-        let enforced = compositor.isNativeMinimalOnlyEnforced
-        let jsonToPush: String? = lock.withLock {
-            let clamped = SpeakDisplayPolicy.normalizeAndClamp(_overlayState, nativeMinimalOnly: enforced)
-            _overlayState = clamped
-            do {
-                let data = try clamped.encodeValidated()
-                guard let json = String(data: data, encoding: .utf8) else { return nil }
-                _lastPushedStateJSON = json
-                return json
-            } catch {
-                _lastErrorMessage = "overlay state validation failed: \(error)"
-                return nil
-            }
+        let raw = lock.withLock { _overlayState }
+        let clamped = SpeakDisplayPolicy.normalizeAndClamp(
+            raw,
+            nativeMinimalOnly: compositor.isNativeMinimalOnlyEnforced
+        )
+        let jsonToPush: String?
+        do {
+            let data = try clamped.encodeValidated()
+            jsonToPush = String(data: data, encoding: .utf8)
+        } catch {
+            lock.withLock { _lastErrorMessage = "overlay state validation failed: \(error)" }
+            return
         }
         if let jsonToPush {
             do {
                 try sinkBackend.pushOverlayStateJSON(jsonToPush)
+                lock.withLock { _lastPushedStateJSON = jsonToPush }
             } catch {
                 recordWarning("Warning: owo-speak failed to republish 'owos' state: \(error)")
             }
@@ -178,10 +180,10 @@ public final class CameraBridgeController: @unchecked Sendable {
 
     /// Composites the active overlay onto a captured physical frame and forwards it to the CMIO sink queue.
     public func handleCapturedFrame(_ pixelBuffer: CVPixelBuffer, presentationTimeNs: UInt64) {
-        let enforced = compositor.isNativeMinimalOnlyEnforced
+        // Read raw state under lock only; compositor owns clamping + caching with zero disk I/O under lock.
         let state: CameraOverlayState? = lock.withLock {
             guard _isCapturing, _overlayState.enabled, _subscriberCount > 0 else { return nil }
-            return SpeakDisplayPolicy.normalizeAndClamp(_overlayState, nativeMinimalOnly: enforced)
+            return _overlayState
         }
         guard let state else { return }
 

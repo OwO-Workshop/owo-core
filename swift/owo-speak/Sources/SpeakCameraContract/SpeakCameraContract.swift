@@ -113,7 +113,9 @@ public enum SpeakDisplayPolicy {
     ) -> Bool {
         guard isExactLowercaseSlug(raw) else { return false }
         if catalog.contains(raw) { return true }
-        return allowUnregisteredSlugs && BiomeCatalog.isValidBiomeSlug(raw)
+        return allowUnregisteredSlugs
+            && raw != BiomeCatalog.customColorSchemeID
+            && BiomeCatalog.isValidBiomeSlug(raw)
     }
 
     /// Strict exact-lowercase minimal palette/color-scheme allowlist check backed by `OwoKit.BiomeCatalog`.
@@ -122,7 +124,9 @@ public enum SpeakDisplayPolicy {
         catalog: BiomeCatalog,
         allowUnregisteredSlugs: Bool = false
     ) -> Bool {
-        guard isExactLowercaseSlug(raw) else { return false }
+        guard isExactLowercaseSlug(raw), raw != defaultBiome, !catalog.isPixel(raw) else {
+            return false
+        }
         if raw == BiomeCatalog.customColorSchemeID
             || catalog.colorScheme(for: raw) != nil
             || catalog.isMinimal(raw)
@@ -206,15 +210,20 @@ public enum SpeakDisplayPolicy {
             )
         }
 
-        let safeBiome: String
-        if isAllowedBiome(trimmedBiome, catalog: activeCatalog, allowUnregisteredSlugs: allowUnregisteredSlugs) {
-            safeBiome = trimmedBiome
+        let biomeAllowed = isAllowedBiome(
+            trimmedBiome,
+            catalog: activeCatalog,
+            allowUnregisteredSlugs: allowUnregisteredSlugs
+        )
+        let safeBiome = biomeAllowed ? trimmedBiome : defaultBiome
+        let effectiveSkin: String
+        if !biomeAllowed || activeCatalog.isMinimal(safeBiome) {
+            effectiveSkin = nativeMinimalSkinSlug
+        } else if supportedSkins.contains(trimmedSkin) {
+            effectiveSkin = trimmedSkin
         } else {
-            safeBiome = defaultBiome
+            effectiveSkin = activeCatalog.skinSlug(for: safeBiome)
         }
-        let effectiveSkin = supportedSkins.contains(trimmedSkin)
-            ? trimmedSkin
-            : activeCatalog.skinSlug(for: safeBiome)
         let effectivePalette = resolveSafeMinimalPalette(
             palette: trimmedPalette,
             biome: safeBiome,
@@ -331,24 +340,26 @@ public struct CameraOverlayState: Sendable, Equatable, Hashable, Codable {
         self.elapsedSec = elapsedSec
         self.reduceMotion = reduceMotion
 
-        let activeCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([biome, palette], explicit: catalog)
         let enforced = SpeakDisplayPolicy.isEnforced(runtimeNativeMinimalOnly: nativeMinimalOnly)
         // Preserve unrecognized fields so direct `validate()` / `encodeValidated()` still fails closed.
-        if enforced
-            && Self.supportedSkins.contains(skin)
-            && SpeakDisplayPolicy.isAllowedBiome(biome, catalog: activeCatalog)
-            && SpeakDisplayPolicy.isAllowedPalette(palette, catalog: activeCatalog)
-        {
-            let resolved = SpeakDisplayPolicy.normalizeAndClampAppearance(
-                skin: skin,
-                biome: biome,
-                palette: palette,
-                nativeMinimalOnly: true,
-                catalog: activeCatalog
-            )
-            self.skin = resolved.skin
-            self.biome = resolved.biome
-            self.palette = resolved.palette
+        if enforced {
+            let activeCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([biome, palette], explicit: catalog)
+            if Self.hasValidFields(skin: skin, biome: biome, palette: palette, catalog: activeCatalog, allowUnregisteredSlugs: false) {
+                let resolved = SpeakDisplayPolicy.normalizeAndClampAppearance(
+                    skin: skin,
+                    biome: biome,
+                    palette: palette,
+                    nativeMinimalOnly: true,
+                    catalog: activeCatalog
+                )
+                self.skin = resolved.skin
+                self.biome = resolved.biome
+                self.palette = resolved.palette
+            } else {
+                self.skin = skin
+                self.biome = biome
+                self.palette = palette
+            }
         } else {
             self.skin = skin
             self.biome = biome
@@ -416,22 +427,31 @@ public struct CameraOverlayState: Sendable, Equatable, Hashable, Codable {
         catalog: BiomeCatalog? = nil,
         allowUnregisteredSlugs: Bool = false
     ) -> CameraOverlayState {
-        let activeCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([biome, palette], explicit: catalog)
         guard SpeakDisplayPolicy.isEnforced(runtimeNativeMinimalOnly: nativeMinimalOnly) else {
             return self
         }
-        guard Self.supportedSkins.contains(skin)
-            && SpeakDisplayPolicy.isAllowedBiome(biome, catalog: activeCatalog, allowUnregisteredSlugs: allowUnregisteredSlugs)
-            && SpeakDisplayPolicy.isAllowedPalette(palette, catalog: activeCatalog, allowUnregisteredSlugs: allowUnregisteredSlugs)
-        else {
+        guard Self.supportedSkins.contains(skin) else {
             return self
         }
+        let activeCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([biome, palette], explicit: catalog)
         return SpeakDisplayPolicy.normalizeAndClamp(
             self,
             nativeMinimalOnly: true,
             catalog: activeCatalog,
             allowUnregisteredSlugs: allowUnregisteredSlugs
         )
+    }
+
+    private static func hasValidFields(
+        skin: String,
+        biome: String,
+        palette: String,
+        catalog: BiomeCatalog,
+        allowUnregisteredSlugs: Bool
+    ) -> Bool {
+        supportedSkins.contains(skin)
+            && SpeakDisplayPolicy.isAllowedBiome(biome, catalog: catalog, allowUnregisteredSlugs: allowUnregisteredSlugs)
+            && SpeakDisplayPolicy.isAllowedPalette(palette, catalog: catalog, allowUnregisteredSlugs: allowUnregisteredSlugs)
     }
 
     /// Validates allowlisted `skin`, `biome`, and `palette` values fail-closed against `OwoKit.BiomeCatalog`.

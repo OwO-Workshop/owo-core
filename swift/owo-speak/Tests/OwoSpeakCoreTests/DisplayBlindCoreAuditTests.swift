@@ -114,7 +114,13 @@ final class DisplayBlindCoreAuditTests: XCTestCase {
             XCTAssertThrowsError(
                 try controller.handleServiceCall(command: cmd, arguments: ["enabled": .bool(true)]),
                 "OwoSpeakCore must not shadow display-owned command '\(cmd)'"
-            )
+            ) { error in
+                guard case OwoCtlError.invalidParams(let msg) = error else {
+                    XCTFail("expected OwoCtlError.invalidParams for '\(cmd)', got \(error)")
+                    return
+                }
+                XCTAssertTrue(msg.contains(cmd))
+            }
         }
     }
 
@@ -135,27 +141,31 @@ final class DisplayBlindCoreAuditTests: XCTestCase {
         ])
         XCTAssertTrue(nested.cameraOverlay)
 
-        let dirty = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
+        let updated = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
             key: "speak.camera_overlay",
-            value: .bool(true),
-            markStandaloneDirty: true
+            value: .bool(true)
         )
-        XCTAssertTrue(dirty.cameraOverlay)
-        XCTAssertEqual(dirty.standaloneDirtyKeys, ["speak.camera_overlay"])
-        XCTAssertEqual(dirty.jsonValue(forCoreKey: "speak.camera_overlay"), .bool(true))
+        XCTAssertTrue(updated.cameraOverlay)
+        XCTAssertEqual(updated.jsonValue(forCoreKey: "speak.camera_overlay"), .bool(true))
 
         XCTAssertThrowsError(
             try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
                 key: "speak.camera_overlay",
-                value: .string("yes"),
-                markStandaloneDirty: false
+                value: .string("yes")
             )
-        )
+        ) { error in
+            guard case OwoCtlError.invalidParams(let msg) = error else {
+                XCTFail("expected OwoCtlError.invalidParams, got \(error)")
+                return
+            }
+            XCTAssertTrue(msg.contains("speak.camera_overlay"))
+        }
 
-        try SpeakCoreConfig.saveLKG(dirty, to: lkgURL)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(updated), to: lkgURL, ensureSecureParent: true)
         let loaded = try XCTUnwrap(SpeakCoreConfig.loadLKG(from: lkgURL))
         XCTAssertTrue(loaded.cameraOverlay)
-        XCTAssertEqual(loaded.standaloneDirtyKeys, ["speak.camera_overlay"])
 
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

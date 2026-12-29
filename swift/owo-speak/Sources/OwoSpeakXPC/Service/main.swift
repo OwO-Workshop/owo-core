@@ -4,7 +4,15 @@ import OwoSpeakXPC
 
 // Entry point for the isolated `owo-core.xpc` CoreML/ANE transcription worker.
 do {
-    let coreConfig = (try? SpeakCoreConfig.loadLKG()) ?? .defaultConfig
+    let coreConfig: SpeakCoreConfig
+    do {
+        coreConfig = try SpeakCoreConfig.loadLKG() ?? .defaultConfig
+    } catch {
+        FileHandle.standardError.write(
+            Data("Warning: owo-core-xpc failed to load lkg-config.json (\(error)); using defaults.\n".utf8)
+        )
+        coreConfig = .defaultConfig
+    }
     let resolvedModel = CoreMLANEASREngine.resolveInstalledModelURL()
     let engine = try CoreMLANEASREngine(
         computeMode: coreConfig.computeMode,

@@ -279,10 +279,23 @@ final class CameraOverlayStateTests: XCTestCase {
         XCTAssertEqual(decodedUnreg.palette, "high-contrast")
     }
 
+    private func assertThrowsInvalidParams(
+        _ expr: @autoclosure () throws -> some Any,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try expr(), file: file, line: line) { error in
+            guard case OwoCtlError.invalidParams = error else {
+                XCTFail("expected OwoCtlError.invalidParams, got \(error)", file: file, line: line)
+                return
+            }
+        }
+    }
+
     func testCameraOverlayStateAndValidatorFailClosedOnOversizedMalformedAndUnknownInputs() throws {
         // 1. Empty payload rejected.
-        XCTAssertThrowsError(try CameraOverlayState.decodeValidated(from: Data()))
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(""))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data()))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(""))
 
         // 2. Oversized (> 512 B) rejected before decoding with frameTooLarge.
         let oversized = Data(repeating: UInt8(ascii: " "), count: 513)
@@ -293,73 +306,144 @@ final class CameraOverlayStateTests: XCTestCase {
             XCTAssertEqual(len, 513)
             XCTAssertEqual(max, 512)
         }
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(String(repeating: " ", count: 513)))
+        do {
+            _ = try CameraOverlayValidator.validateJSON(String(repeating: " ", count: 513))
+            XCTFail("expected frameTooLarge for > 512 B validator payload")
+        } catch OwoCtlError.frameTooLarge(let len, let max) {
+            XCTAssertEqual(len, 513)
+            XCTAssertEqual(max, 512)
+        }
 
         // 3. Malformed JSON / non-object JSON rejected.
-        XCTAssertThrowsError(try CameraOverlayState.decodeValidated(from: Data("{bad json".utf8)))
-        XCTAssertThrowsError(try CameraOverlayState.decodeValidated(from: Data("[1,2,3]".utf8)))
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON("{bad json"))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data("{bad json".utf8)))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data("[1,2,3]".utf8)))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON("{bad json"))
 
         // 4. Unknown extra key and missing key rejected fail-closed.
         let extraKeyJSON = """
         {"biome":"space","elapsed_sec":0,"enabled":true,"extra":"nope","meeting":false,"palette":"slate-dark","recording":false,"reduce_motion":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayState.decodeValidated(from: Data(extraKeyJSON.utf8)))
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(extraKeyJSON, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data(extraKeyJSON.utf8)))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(extraKeyJSON, allowUnregisteredSlugs: true))
 
         let missingKeyJSON = """
         {"biome":"space","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"slate-dark","recording":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(missingKeyJSON, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(missingKeyJSON, allowUnregisteredSlugs: true))
 
         // 5. Wrong field types (integer for bool, bool for elapsed_sec, negative/float elapsed_sec) rejected.
         let intBoolJSON = """
         {"biome":"space","elapsed_sec":0,"enabled":1,"meeting":false,"palette":"slate-dark","recording":false,"reduce_motion":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(intBoolJSON, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(intBoolJSON, allowUnregisteredSlugs: true))
 
         let boolElapsedJSON = """
         {"biome":"space","elapsed_sec":true,"enabled":true,"meeting":false,"palette":"slate-dark","recording":false,"reduce_motion":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(boolElapsedJSON, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(boolElapsedJSON, allowUnregisteredSlugs: true))
 
         let negativeElapsedJSON = """
         {"biome":"space","elapsed_sec":-1,"enabled":true,"meeting":false,"palette":"slate-dark","recording":false,"reduce_motion":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(negativeElapsedJSON, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(negativeElapsedJSON, allowUnregisteredSlugs: true))
 
         // 6. Unknown skin, unknown biome, unknown palette, and invalid slug syntax rejected fail-closed.
         let badSkinJSON = """
         {"biome":"space","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"slate-dark","recording":false,"reduce_motion":false,"skin":"custom-untrusted"}
         """
-        XCTAssertThrowsError(try CameraOverlayState.decodeValidated(from: Data(badSkinJSON.utf8)))
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(badSkinJSON, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data(badSkinJSON.utf8)))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(badSkinJSON, allowUnregisteredSlugs: true))
 
         let badBiomeJSON = """
         {"biome":"volcano-lair","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"slate-dark","recording":false,"reduce_motion":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayState.decodeValidated(from: Data(badBiomeJSON.utf8), catalog: .shared))
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(badBiomeJSON, catalog: .shared))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data(badBiomeJSON.utf8), catalog: .shared))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(badBiomeJSON, catalog: .shared))
 
         let badPaletteJSON = """
         {"biome":"space","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"neon-pink","recording":false,"reduce_motion":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayState.decodeValidated(from: Data(badPaletteJSON.utf8), catalog: .shared))
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(badPaletteJSON, catalog: .shared))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data(badPaletteJSON.utf8), catalog: .shared))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(badPaletteJSON, catalog: .shared))
+
+        // 6b. Even under allowUnregisteredSlugs=true (sandboxed extension), canonical pixel biomes as palette,
+        // "minimal" as palette, and "custom" as biome MUST fail closed.
+        let pixelInPaletteJSON = """
+        {"biome":"minimal","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"cyber-arcade","recording":false,"reduce_motion":false,"skin":"native-minimal"}
+        """
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(pixelInPaletteJSON, catalog: .shared, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data(pixelInPaletteJSON.utf8), catalog: .shared))
+
+        let minimalAsPaletteJSON = """
+        {"biome":"minimal","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"minimal","recording":false,"reduce_motion":false,"skin":"native-minimal"}
+        """
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(minimalAsPaletteJSON, catalog: .shared, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayState.decodeValidated(from: Data(minimalAsPaletteJSON.utf8), catalog: .shared))
+        XCTAssertFalse(SpeakDisplayPolicy.isAllowedPalette("minimal", catalog: .shared, allowUnregisteredSlugs: true))
+
+        let customAsBiomeJSON = """
+        {"biome":"custom","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"custom","recording":false,"reduce_motion":false,"skin":"native-minimal"}
+        """
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(customAsBiomeJSON, catalog: .shared, allowUnregisteredSlugs: true))
+        XCTAssertFalse(SpeakDisplayPolicy.isAllowedBiome("custom", catalog: .shared, allowUnregisteredSlugs: true))
 
         let badSlugSyntaxJSON = """
         {"biome":"../escape","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"slate-dark","recording":false,"reduce_motion":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(badSlugSyntaxJSON, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(badSlugSyntaxJSON, allowUnregisteredSlugs: true))
 
         let uppercaseSlugJSON = """
         {"biome":"SPACE","elapsed_sec":0,"enabled":true,"meeting":false,"palette":"slate-dark","recording":false,"reduce_motion":false,"skin":"native-minimal"}
         """
-        XCTAssertThrowsError(try CameraOverlayValidator.validateJSON(uppercaseSlugJSON, allowUnregisteredSlugs: true))
+        assertThrowsInvalidParams(try CameraOverlayValidator.validateJSON(uppercaseSlugJSON, allowUnregisteredSlugs: true))
 
         // 7. Direct invalid struct fails encodeValidated() even under NATIVE_MINIMAL_ONLY.
         let badStruct = CameraOverlayState(enabled: true, skin: "untrusted-skin")
-        XCTAssertThrowsError(try badStruct.encodeValidated())
+        assertThrowsInvalidParams(try badStruct.encodeValidated())
+    }
+
+    func testNormalizeAndClampAppearanceNeverEmitsPixelSkinOnMinimalOrFallbackBiomeAndClampsUppercase() {
+        // Fallback unknown biome or explicit "minimal" must ALWAYS emit native-minimal skin.
+        let fallbackUnknown = SpeakDisplayPolicy.normalizeAndClampAppearance(
+            skin: "pixel-biome",
+            biome: "not-a-biome",
+            palette: "nord-clean",
+            nativeMinimalOnly: false,
+            catalog: .shared
+        )
+        XCTAssertEqual(fallbackUnknown.skin, "native-minimal")
+        XCTAssertEqual(
+            fallbackUnknown.biome,
+            SpeakDisplayPolicy.isCompileTimeNativeMinimalOnly ? "nord-clean" : "minimal"
+        )
+        XCTAssertEqual(fallbackUnknown.palette, "nord-clean")
+
+        let minimalWithPixelSkin = SpeakDisplayPolicy.normalizeAndClampAppearance(
+            skin: "pixel-biome",
+            biome: "minimal",
+            palette: "paper-light",
+            nativeMinimalOnly: false,
+            catalog: .shared
+        )
+        XCTAssertEqual(minimalWithPixelSkin.skin, "native-minimal")
+        XCTAssertEqual(minimalWithPixelSkin.biome, "minimal")
+        XCTAssertEqual(minimalWithPixelSkin.palette, "paper-light")
+
+        // clamped(nativeMinimalOnly: true) clamps even when raw biome is uppercase/unnormalized.
+        let uppercasePixel = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "pixel-biome",
+            biome: "CYBER-ARCADE",
+            palette: "nord-clean",
+            elapsedSec: 10,
+            reduceMotion: false
+        )
+        let clamped = uppercasePixel.clamped(nativeMinimalOnly: true, catalog: .shared)
+        XCTAssertEqual(clamped.skin, "native-minimal")
+        XCTAssertEqual(clamped.biome, "nord-clean")
+        XCTAssertEqual(clamped.palette, "nord-clean")
     }
 
     func testCameraBridgeConstantsDefaultJSONMatchesValidatorAndFourCCs() throws {

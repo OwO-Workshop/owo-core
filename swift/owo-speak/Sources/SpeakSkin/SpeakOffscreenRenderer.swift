@@ -5,6 +5,7 @@ import Foundation
 import ImageIO
 import OwoKit
 import OwoSpeakCore
+import SpeakCameraContract
 
 /// Adapter B (Headless Offscreen Capture): renders any `SpeakSkin` + `SpeakState` directly to an
 /// atomic `0600` PNG with zero `NSWindow`, zero Screen Recording TCC, and zero focus steal.
@@ -390,9 +391,16 @@ public enum SpeakOffscreenRenderer {
                 ("Compute Engine", snapshot.config.computeMode == .cpuAndGPU ? "GPU" : "Apple ANE"),
             ]
             let catalog = BiomeCatalog.load()
-            let activeThemeSlug = (snapshot.isNativeMinimalOnlyEnforced && catalog.isPixel(snapshot.config.displayBiome))
-                ? snapshot.config.displayPalette
-                : snapshot.config.displayBiome
+            let resolved = SpeakDisplayPolicy.normalizeAndClampAppearance(
+                skin: snapshot.config.skin,
+                biome: snapshot.config.displayBiome,
+                palette: snapshot.config.displayColorScheme,
+                nativeMinimalOnly: snapshot.isNativeMinimalOnlyEnforced,
+                catalog: catalog
+            )
+            let activeThemeSlug = (resolved.biome == BiomeCatalog.defaultBiomeID)
+                ? resolved.palette
+                : resolved.biome
             settingRows.append(("Theme", catalog.displayName(for: activeThemeSlug)))
             settingRows.append(("Camera Overlay", snapshot.config.cameraOverlay ? "On" : "Off"))
             settingRows.append(("Virtual Camera", snapshot.cameraExtensionStatus.label(permissions: snapshot.permissions)))

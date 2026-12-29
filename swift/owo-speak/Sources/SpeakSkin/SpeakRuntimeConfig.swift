@@ -74,16 +74,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         case displayPalette = "display.palette"
         case reduceMotion = "display.reduce_motion"
         case accessibilityReduceMotion = "accessibility.reduce_motion"
-        case encrypt = "speak.encrypt"
-        case computeUnits = "speak.compute_units"
-        case overlayTTLMs = "speak.overlay_ttl_ms"
         case nativeMinimalOnly = "speak.native_minimal_only"
-        case panelPosition = "speak.position"
-        case autoPaste = "speak.auto_paste"
-        case language = "speak.language"
-        case cameraOverlay = "speak.camera_overlay"
-        case normalizeContractions = "speak.normalize_contractions"
-        case filterDisfluencies = "speak.filter_disfluencies"
         case standaloneDirtyKeys = "standalone_dirty_keys"
     }
 
@@ -92,7 +83,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         displayBiome: String = SpeakRuntimeConfig.defaultDisplayBiome,
         displayColorScheme: String? = nil,
         displayCustomPalette: [String: JSONValue]? = nil,
-        displayPalette: String = SpeakRuntimeConfig.defaultDisplayPalette,
+        displayPalette: String? = nil,
         reduceMotion: Bool = false,
         encrypt: Bool = false,
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
@@ -107,36 +98,49 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         standaloneDirtyKeys: [String] = [],
         catalog: BiomeCatalog? = nil
     ) {
-        let activeCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([displayBiome, displayPalette], explicit: catalog)
+        let lookupSlugs = [displayBiome, displayColorScheme ?? "", displayPalette ?? ""]
+        let activeCatalog = SpeakDisplayPolicy.resolveCatalogForLookup(lookupSlugs, explicit: catalog)
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
         let resolvedBiome = Self.normalizeBiome(displayBiome, catalog: activeCatalog)
         self.displayBiome = resolvedBiome
+
+        // Canonical #596 `display.color_scheme` wins over deprecated `display.palette` when explicitly set.
+        let explicitSchemeRaw = displayColorScheme?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasValidExplicitScheme = explicitSchemeRaw.map {
+            !$0.isEmpty && $0 != BiomeCatalog.defaultBiomeID
+                && !activeCatalog.isPixel($0)
+                && ($0 == BiomeCatalog.customColorSchemeID || BiomeCatalog.isValidColorSchemeSlug($0))
+        } ?? false
+
         let effectiveScheme: String
-        if let explicitScheme = displayColorScheme?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           !explicitScheme.isEmpty,
-           BiomeCatalog.isValidColorSchemeSlug(explicitScheme)
-        {
+        if hasValidExplicitScheme, let explicitScheme = explicitSchemeRaw {
             effectiveScheme = explicitScheme
         } else if resolvedBiome != BiomeCatalog.defaultBiomeID,
                   let inferred = BiomeCatalog.resolveLegacyMinimalAlias(resolvedBiome)
         {
             effectiveScheme = inferred
-        } else {
+        } else if let displayPalette {
             effectiveScheme = Self.normalizePalette(displayPalette, catalog: activeCatalog)
+        } else {
+            effectiveScheme = Self.defaultDisplayColorScheme
         }
         self.displayColorScheme = effectiveScheme
         self.displayCustomPalette = displayCustomPalette
         self.resolvedSkinSlug = activeCatalog.skinSlug(for: resolvedBiome)
-        let paletteCatalog = activeCatalog.isMinimal(resolvedBiome)
-            ? activeCatalog
-            : SpeakDisplayPolicy.resolveCatalogForLookup([displayPalette], explicit: catalog)
-        self.displayPalette = activeCatalog.isMinimal(resolvedBiome)
-            ? (resolvedBiome == BiomeCatalog.defaultBiomeID ? effectiveScheme : resolvedBiome)
-            : Self.normalizePalette(displayPalette, catalog: paletteCatalog)
+
+        if activeCatalog.isMinimal(resolvedBiome) {
+            self.displayPalette = (resolvedBiome == BiomeCatalog.defaultBiomeID) ? effectiveScheme : resolvedBiome
+        } else if hasValidExplicitScheme {
+            self.displayPalette = effectiveScheme
+        } else if let displayPalette {
+            self.displayPalette = Self.normalizePalette(displayPalette, catalog: activeCatalog)
+        } else {
+            self.displayPalette = effectiveScheme
+        }
+
         self.reduceMotion = reduceMotion
         self.nativeMinimalOnly = nativeMinimalOnly
-        let normalizedDirty = Self.normalizeDirtyKeys(standaloneDirtyKeys)
-        self.standaloneDirtyKeys = normalizedDirty
+        self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
         self.core = SpeakCoreConfig(
             encrypt: encrypt,
             computeUnits: computeUnits,
@@ -146,8 +150,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             language: language,
             cameraOverlay: cameraOverlay,
             normalizeContractions: normalizeContractions,
-            filterDisfluencies: filterDisfluencies,
-            standaloneDirtyKeys: normalizedDirty
+            filterDisfluencies: filterDisfluencies
         )
     }
 
@@ -163,8 +166,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         nativeMinimalOnly: Bool,
         standaloneDirtyKeys: [String]
     ) {
-        let normalizedDirty = Self.normalizeDirtyKeys(standaloneDirtyKeys)
-        self.core = core.withStandaloneDirtyKeys(normalizedDirty)
+        self.core = core
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
         self.displayBiome = validatedDisplayBiome
         self.displayColorScheme = validatedDisplayColorScheme
@@ -173,7 +175,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.displayPalette = validatedDisplayPalette
         self.reduceMotion = reduceMotion
         self.nativeMinimalOnly = nativeMinimalOnly
-        self.standaloneDirtyKeys = normalizedDirty
+        self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
     }
 
     /// Source-compatible convenience initializer mapping `skin` onto a default `displayBiome`.
@@ -244,7 +246,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             displayBiome: resolvedBiome,
             displayColorScheme: rawColorScheme,
             displayCustomPalette: rawCustomPalette,
-            displayPalette: rawPalette ?? Self.defaultDisplayPalette,
+            displayPalette: rawPalette,
             reduceMotion: rawReduceMotion,
             encrypt: core.encrypt,
             computeUnits: core.computeUnits,
@@ -261,6 +263,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     }
 
     public func encode(to encoder: Encoder) throws {
+        try core.encode(to: encoder)
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(skinOverride, forKey: .skin)
         try c.encode(displayBiome, forKey: .displayBiome)
@@ -268,16 +271,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         try c.encodeIfPresent(displayCustomPalette, forKey: .displayCustomPalette)
         try c.encode(displayPalette, forKey: .displayPalette)
         try c.encode(reduceMotion, forKey: .reduceMotion)
-        try c.encode(core.encrypt, forKey: .encrypt)
-        try c.encode(core.computeUnits, forKey: .computeUnits)
-        try c.encode(core.overlayTTLMs, forKey: .overlayTTLMs)
         try c.encode(nativeMinimalOnly, forKey: .nativeMinimalOnly)
-        try c.encode(core.panelPosition, forKey: .panelPosition)
-        try c.encode(core.autoPaste, forKey: .autoPaste)
-        try c.encode(core.language, forKey: .language)
-        try c.encode(core.cameraOverlay, forKey: .cameraOverlay)
-        try c.encode(core.normalizeContractions, forKey: .normalizeContractions)
-        try c.encode(core.filterDisfluencies, forKey: .filterDisfluencies)
         if !standaloneDirtyKeys.isEmpty {
             try c.encode(standaloneDirtyKeys, forKey: .standaloneDirtyKeys)
         }
@@ -319,19 +313,28 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             fallback: defaults.displayBiome,
             catalog: catalog
         )
-        let effectiveDisplayPalette = explicitBiomeInvalid
-            ? Self.defaultDisplayPalette
-            : (rawDisplayPalette ?? defaults.displayPalette)
         let isAuthoritativeConfigSnapshot = result["config"]?.objectValue != nil
         let effectiveDisplayColorScheme: String?
         if let rawDisplayColorScheme {
             effectiveDisplayColorScheme = rawDisplayColorScheme
         } else if explicitBiomeInvalid {
             effectiveDisplayColorScheme = Self.defaultDisplayColorScheme
+        } else if rawDisplayPalette != nil {
+            effectiveDisplayColorScheme = nil
         } else if isAuthoritativeConfigSnapshot {
             effectiveDisplayColorScheme = (rawDisplayBiome == nil) ? Self.defaultDisplayColorScheme : nil
         } else {
             effectiveDisplayColorScheme = (rawDisplayBiome == nil) ? defaults.displayColorScheme : nil
+        }
+        let effectiveDisplayPalette: String?
+        if explicitBiomeInvalid {
+            effectiveDisplayPalette = Self.defaultDisplayPalette
+        } else if let rawDisplayPalette {
+            effectiveDisplayPalette = rawDisplayPalette
+        } else if rawDisplayColorScheme != nil {
+            effectiveDisplayPalette = nil
+        } else {
+            effectiveDisplayPalette = defaults.displayPalette
         }
         let rawCustomEntry = lookupDisplay("display.custom_palette", shortKey: "custom_palette")
         let effectiveCustomPalette: [String: JSONValue]?
@@ -446,7 +449,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             )
         }
 
-        let updatedCore = try core.updatingCoreSetting(key: key, value: value, markStandaloneDirty: markStandaloneDirty)
+        let updatedCore = try core.updatingCoreSetting(key: key, value: value)
         var nextDirty = standaloneDirtyKeys
         if markStandaloneDirty {
             nextDirty.append(key)
@@ -540,9 +543,13 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             guard !remoteExplicit.contains(key), let localVal = localLKG.jsonValue(forSpeakKey: key) else {
                 continue
             }
-            entriesToSeed.append(SpeakConfigEntry(key: key, value: localVal))
-            if let applied = try? merged.updatingSpeakSetting(key: key, value: localVal, markStandaloneDirty: false) {
-                merged = applied
+            do {
+                merged = try merged.updatingSpeakSetting(key: key, value: localVal, markStandaloneDirty: false)
+                entriesToSeed.append(SpeakConfigEntry(key: key, value: localVal))
+            } catch {
+                FileHandle.standardError.write(
+                    Data("Warning: skipped invalid standalone LKG setting '\(key)' during reconcile: \(error)\n".utf8)
+                )
             }
         }
         return StandaloneReconciliationPlan(
@@ -618,6 +625,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         catalog: BiomeCatalog = BiomeCatalog.load()
     ) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed != BiomeCatalog.defaultBiomeID, !catalog.isPixel(trimmed) else {
+            return defaultDisplayPalette
+        }
         if trimmed == BiomeCatalog.customColorSchemeID
             || catalog.colorScheme(for: trimmed) != nil
             || catalog.isMinimal(trimmed)

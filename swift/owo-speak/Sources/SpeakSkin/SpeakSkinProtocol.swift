@@ -2898,7 +2898,8 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     private var activeBiome: SpeakBiomeID
     private var activePalette: SpeakBoringPaletteID
     private var activePaletteSlug: String
-    private var activeCustomDescriptor: BiomeDescriptor?
+    private var activeCustomMinimalDescriptor: BiomeDescriptor?
+    private var activeCustomPixelDescriptor: BiomeDescriptor?
     private var reduceMotion: Bool
 
     public init(
@@ -2914,14 +2915,16 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
         let biomeCandidate = normalizedBiome ?? normalizedSkin
         let catalog = BiomeCatalog.load()
         let loadedDesc = biomeCandidate.flatMap { catalog.descriptor(for: $0) }
-        self.activeCustomDescriptor = loadedDesc.flatMap { BiomeCatalog.canonicalIDSet.contains($0.id) ? nil : $0 }
+        let customDesc = loadedDesc.flatMap { BiomeCatalog.canonicalIDSet.contains($0.id) ? nil : $0 }
+        self.activeCustomMinimalDescriptor = (customDesc?.isMinimal == true) ? customDesc : nil
+        self.activeCustomPixelDescriptor = (customDesc?.isPixel == true) ? customDesc : nil
         self.activeBiome = SpeakBiomeID.resolve(biomeCandidate)
         let resolvedPalette = biomeCandidate.flatMap(SpeakBoringPaletteID.init(rawValue:))
             ?? SpeakBoringPaletteID.resolve(initialPalette)
         self.activePalette = resolvedPalette
         let trimmedInitialPalette = initialPalette?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let custom = self.activeCustomDescriptor, custom.isMinimal {
-            self.activePaletteSlug = custom.colorScheme ?? custom.id
+        if let customMin = self.activeCustomMinimalDescriptor {
+            self.activePaletteSlug = customMin.colorScheme ?? customMin.id
         } else if trimmedInitialPalette == BiomeCatalog.customColorSchemeID {
             self.activePaletteSlug = BiomeCatalog.customColorSchemeID
         } else if let trimmedInitialPalette, catalog.colorScheme(for: trimmedInitialPalette) != nil {
@@ -2962,21 +2965,32 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     }
 
     public func overlayAppearanceSnapshot(catalog explicitCatalog: BiomeCatalog? = nil) -> SpeakOverlayAppearanceSnapshot {
-        let raw = lock.withLock { () -> (String, String, String, Bool, Bool, BiomeDescriptor?) in
+        let raw = lock.withLock { () -> (String, String, String, Bool, Bool, [BiomeDescriptor]) in
             let enforced = effectiveGuardLocked().isEnforced
             let rawBiome: String
-            if let custom = activeCustomDescriptor {
-                rawBiome = custom.id
+            if activeSkinID == .pixelBiome {
+                rawBiome = activeCustomPixelDescriptor?.id ?? activeBiome.rawValue
+            } else if let customMin = activeCustomMinimalDescriptor {
+                rawBiome = customMin.id
             } else {
-                rawBiome = (activeSkinID == .pixelBiome) ? activeBiome.rawValue : activePaletteSlug
+                rawBiome = activePaletteSlug == BiomeCatalog.customColorSchemeID
+                    ? BiomeCatalog.defaultBiomeID
+                    : activePaletteSlug
             }
-            return (activeSkinID.rawValue, rawBiome, activePaletteSlug, reduceMotion, enforced, activeCustomDescriptor)
+            var customs: [BiomeDescriptor] = []
+            if let minD = activeCustomMinimalDescriptor, !BiomeCatalog.canonicalIDSet.contains(minD.id) {
+                customs.append(minD)
+            }
+            if let pixD = activeCustomPixelDescriptor, !BiomeCatalog.canonicalIDSet.contains(pixD.id) {
+                customs.append(pixD)
+            }
+            return (activeSkinID.rawValue, rawBiome, activePaletteSlug, reduceMotion, enforced, customs)
         }
         let lookupCatalog: BiomeCatalog?
         if let explicitCatalog {
             lookupCatalog = explicitCatalog
-        } else if let custom = raw.5, !BiomeCatalog.canonicalIDSet.contains(custom.id) {
-            lookupCatalog = BiomeCatalog(customDescriptors: [custom])
+        } else if !raw.5.isEmpty {
+            lookupCatalog = BiomeCatalog(customDescriptors: raw.5)
         } else {
             lookupCatalog = nil
         }
@@ -2999,7 +3013,9 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     public var currentSkin: any SpeakSkin {
         let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, BiomeDescriptor?, Bool, SpeakSkinGuard) in
             let g = effectiveGuardLocked()
-            return (g.isEnforced ? .nativeMinimal : activeSkinID, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)
+            let effectiveID: SpeakSkinID = g.isEnforced ? .nativeMinimal : activeSkinID
+            let custom = (effectiveID == .pixelBiome) ? activeCustomPixelDescriptor : activeCustomMinimalDescriptor
+            return (effectiveID, activeBiome, activePalette, custom, reduceMotion, g)
         }
         return Self.makeSkin(
             for: snap.0,
@@ -3014,12 +3030,12 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     @discardableResult
     public func setConfigNativeMinimalOnly(_ enforced: Bool) -> any SpeakSkin {
         let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, BiomeDescriptor?, Bool, SpeakSkinGuard) in
+            // Preserve `activeSkinID` so toggling `speak.native_minimal_only` true -> false restores the underlying skin cleanly.
             configNativeMinimalOnly = enforced
             let g = effectiveGuardLocked()
-            if g.isEnforced {
-                activeSkinID = .nativeMinimal
-            }
-            return (activeSkinID, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)
+            let effectiveID: SpeakSkinID = g.isEnforced ? .nativeMinimal : activeSkinID
+            let custom = (effectiveID == .pixelBiome) ? activeCustomPixelDescriptor : activeCustomMinimalDescriptor
+            return (effectiveID, activeBiome, activePalette, custom, reduceMotion, g)
         }
         return Self.makeSkin(
             for: snap.0,
@@ -3040,27 +3056,32 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
             if let minimalPack = SpeakBoringPaletteID(rawValue: lower) {
                 activePalette = minimalPack
                 activePaletteSlug = minimalPack.rawValue
-                activeCustomDescriptor = nil
+                activeCustomMinimalDescriptor = nil
+                activeCustomPixelDescriptor = nil
                 activeSkinID = .nativeMinimal
             } else if let pixelPack = SpeakBiomeID(rawValue: lower) {
                 if !g.isEnforced {
                     activeBiome = pixelPack
                 }
-                activeCustomDescriptor = nil
+                activeCustomPixelDescriptor = nil
                 activeSkinID = g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue)
             } else if let custom = catalog.descriptor(for: lower), !BiomeCatalog.canonicalIDSet.contains(custom.id) {
-                activeCustomDescriptor = custom
                 if custom.isMinimal {
+                    activeCustomMinimalDescriptor = custom
+                    activeCustomPixelDescriptor = nil
                     activePaletteSlug = custom.colorScheme ?? custom.id
+                    activeSkinID = .nativeMinimal
+                } else {
+                    activeCustomPixelDescriptor = custom
+                    activeSkinID = g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue)
                 }
-                activeSkinID = custom.isPixel
-                    ? g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue)
-                    : .nativeMinimal
             } else {
-                activeCustomDescriptor = nil
+                activeCustomPixelDescriptor = nil
                 activeSkinID = g.resolveSkinID(requested)
             }
-            return (activeSkinID, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)
+            let effectiveID: SpeakSkinID = g.isEnforced ? .nativeMinimal : activeSkinID
+            let custom = (effectiveID == .pixelBiome) ? activeCustomPixelDescriptor : activeCustomMinimalDescriptor
+            return (effectiveID, activeBiome, activePalette, custom, reduceMotion, g)
         }
         return Self.makeSkin(
             for: snap.0,
@@ -3082,74 +3103,90 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
             configNativeMinimalOnly = config.nativeMinimalOnly
             let lowerBiome = config.displayBiome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let lowerScheme = config.displayColorScheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if lowerBiome == BiomeCatalog.defaultBiomeID {
-                if lowerScheme == BiomeCatalog.customColorSchemeID,
-                   let rawCustom = config.displayCustomPalette
-                {
-                    let customAny = BiomeCatalog.jsonObjectToAny(rawCustom)
-                    let resolvedCustom = catalog.resolve(
-                        biome: BiomeCatalog.defaultBiomeID,
-                        colorScheme: BiomeCatalog.customColorSchemeID,
-                        customPalette: customAny
-                    )
-                    if resolvedCustom.colorScheme == BiomeCatalog.customColorSchemeID {
-                        activeCustomDescriptor = resolvedCustom
-                        activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
-                        activePaletteSlug = BiomeCatalog.customColorSchemeID
-                    } else {
-                        activeCustomDescriptor = nil
-                        activePalette = .slateDark
-                        activePaletteSlug = BiomeCatalog.defaultColorSchemeID
-                    }
-                } else if let builtIn = SpeakBoringPaletteID(rawValue: lowerScheme) {
-                    activePalette = builtIn
-                    activePaletteSlug = builtIn.rawValue
-                    activeCustomDescriptor = nil
-                } else if let customScheme = catalog.colorScheme(for: lowerScheme) {
-                    activeCustomDescriptor = catalog.resolve(
-                        biome: BiomeCatalog.defaultBiomeID,
-                        colorScheme: customScheme.id
-                    )
-                    activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
-                    activePaletteSlug = customScheme.id
+            let lowerPalette = config.displayPalette.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+            // Always resolve the active Biome #1 minimal color scheme + WCAG-validated custom minimal descriptor
+            // so clamping ANY pixel biome under NATIVE_MINIMAL_ONLY uses the exact configured color_scheme/custom_palette.
+            let schemeCandidate = (lowerScheme != BiomeCatalog.defaultBiomeID && !lowerScheme.isEmpty)
+                ? lowerScheme
+                : lowerPalette
+            if schemeCandidate == BiomeCatalog.customColorSchemeID,
+               let rawCustom = config.displayCustomPalette
+            {
+                let customAny = BiomeCatalog.jsonObjectToAny(rawCustom)
+                let resolvedCustom = catalog.resolve(
+                    biome: BiomeCatalog.defaultBiomeID,
+                    colorScheme: BiomeCatalog.customColorSchemeID,
+                    customPalette: customAny
+                )
+                if resolvedCustom.colorScheme == BiomeCatalog.customColorSchemeID {
+                    activeCustomMinimalDescriptor = resolvedCustom
+                    activePalette = SpeakBoringPaletteID.resolve(lowerPalette)
+                    activePaletteSlug = BiomeCatalog.customColorSchemeID
                 } else {
-                    activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
-                    activePaletteSlug = activePalette.rawValue
-                    activeCustomDescriptor = nil
+                    activeCustomMinimalDescriptor = nil
+                    activePalette = .slateDark
+                    activePaletteSlug = BiomeCatalog.defaultColorSchemeID
                 }
+            } else if let builtIn = SpeakBoringPaletteID(rawValue: schemeCandidate) {
+                activePalette = builtIn
+                activePaletteSlug = builtIn.rawValue
+                activeCustomMinimalDescriptor = nil
+            } else if let customScheme = catalog.colorScheme(for: schemeCandidate) {
+                activeCustomMinimalDescriptor = catalog.resolve(
+                    biome: BiomeCatalog.defaultBiomeID,
+                    colorScheme: customScheme.id
+                )
+                activePalette = SpeakBoringPaletteID.resolve(lowerPalette)
+                activePaletteSlug = customScheme.id
+            } else {
+                activePalette = SpeakBoringPaletteID.resolve(lowerPalette)
+                activePaletteSlug = activePalette.rawValue
+                activeCustomMinimalDescriptor = nil
+            }
+
+            if lowerBiome == BiomeCatalog.defaultBiomeID {
+                activeCustomPixelDescriptor = nil
             } else if let minimalPack = SpeakBoringPaletteID(rawValue: lowerBiome) {
                 activePalette = minimalPack
                 activePaletteSlug = minimalPack.rawValue
-                activeCustomDescriptor = nil
+                activeCustomMinimalDescriptor = nil
+                activeCustomPixelDescriptor = nil
             } else if let pixelPack = SpeakBiomeID(rawValue: lowerBiome) {
                 activeBiome = pixelPack
-                activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
-                activePaletteSlug = (lowerScheme == BiomeCatalog.customColorSchemeID && config.displayCustomPalette != nil)
-                    ? BiomeCatalog.customColorSchemeID
-                    : (catalog.colorScheme(for: config.displayPalette) != nil ? config.displayPalette : activePalette.rawValue)
-                activeCustomDescriptor = nil
+                activeCustomPixelDescriptor = nil
             } else if let custom = catalog.descriptor(for: lowerBiome) {
-                activeCustomDescriptor = custom
-                activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
-                activePaletteSlug = custom.isMinimal ? custom.id : activePalette.rawValue
+                if custom.isMinimal {
+                    activeCustomMinimalDescriptor = custom
+                    activeCustomPixelDescriptor = nil
+                    activePaletteSlug = custom.id
+                } else {
+                    activeCustomPixelDescriptor = custom
+                }
             } else {
                 activeBiome = SpeakBiomeID.resolve(config.displayBiome)
-                activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
-                activePaletteSlug = activePalette.rawValue
-                activeCustomDescriptor = nil
+                activeCustomPixelDescriptor = nil
             }
+
             reduceMotion = config.reduceMotion
             let g = effectiveGuardLocked()
-            let id: SpeakSkinID
+            let requestedID: SpeakSkinID
             if let explicitSkinOverride {
-                id = g.resolveSkinID(explicitSkinOverride, catalog: catalog)
-            } else if let custom = activeCustomDescriptor {
-                id = custom.isPixel ? g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue, catalog: catalog) : .nativeMinimal
+                let rawExplicit = explicitSkinOverride.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let parsed = SpeakSkinID(rawValue: rawExplicit) {
+                    requestedID = parsed
+                } else {
+                    requestedID = catalog.isPixel(rawExplicit) ? .pixelBiome : .nativeMinimal
+                }
+            } else if activeCustomPixelDescriptor != nil {
+                requestedID = .pixelBiome
             } else {
-                id = g.resolveSkinID(config.displayBiome, catalog: catalog)
+                requestedID = catalog.isPixel(lowerBiome) ? .pixelBiome : .nativeMinimal
             }
-            activeSkinID = id
-            return (id, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)
+            activeSkinID = requestedID
+            let effectiveID: SpeakSkinID = g.isEnforced ? .nativeMinimal : requestedID
+            let custom = (effectiveID == .pixelBiome) ? activeCustomPixelDescriptor : activeCustomMinimalDescriptor
+            return (effectiveID, activeBiome, activePalette, custom, reduceMotion, g)
         }
         return Self.makeSkin(
             for: snap.0,

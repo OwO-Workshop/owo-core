@@ -531,42 +531,33 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertTrue(nested.normalizeContractions)
 
         // 3. Validated updatingCoreSetting + invalid type rejection
-        let dirty = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
+        let updated = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
             key: "speak.normalize_contractions",
-            value: .bool(true),
-            markStandaloneDirty: true
+            value: .bool(true)
         )
-        XCTAssertTrue(dirty.normalizeContractions)
-        XCTAssertEqual(dirty.standaloneDirtyKeys, ["speak.normalize_contractions"])
-        XCTAssertEqual(dirty.jsonValue(forCoreKey: "speak.normalize_contractions"), .bool(true))
+        XCTAssertTrue(updated.normalizeContractions)
+        XCTAssertEqual(updated.jsonValue(forCoreKey: "speak.normalize_contractions"), .bool(true))
         XCTAssertThrowsError(
             try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
                 key: "speak.normalize_contractions",
-                value: .string("true"),
-                markStandaloneDirty: false
+                value: .string("true")
             )
-        )
+        ) { err in
+            guard case OwoCtlError.invalidParams = err else {
+                return XCTFail("expected invalidParams, got \(err)")
+            }
+        }
 
-        // 4. 0600 LKG persistence round-trip and standalone reconciliation
+        // 4. 0600 LKG read-only decode round-trip
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("owo-speak-cfg-65-\(UUID().uuidString.lowercased())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
         let lkgURL = tmpRoot.appendingPathComponent("lkg-config.json", isDirectory: false)
-        try SpeakCoreConfig.saveLKG(dirty, to: lkgURL)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(updated), to: lkgURL, ensureSecureParent: true)
         let loaded = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: lkgURL))
         XCTAssertTrue(loaded.normalizeContractions)
-        XCTAssertEqual(loaded.standaloneDirtyKeys, ["speak.normalize_contractions"])
-
-        let seedPlan = SpeakCoreConfig.reconcileStandalone(localLKG: loaded, remoteConfigResult: [:])
-        XCTAssertEqual(seedPlan.entriesToSeed, [SpeakConfigEntry(key: "speak.normalize_contractions", value: .bool(true))])
-        XCTAssertTrue(seedPlan.mergedConfig.normalizeContractions)
-
-        let remoteWins = SpeakCoreConfig.reconcileStandalone(
-            localLKG: loaded,
-            remoteConfigResult: ["speak.normalize_contractions": .bool(false)]
-        )
-        XCTAssertTrue(remoteWins.entriesToSeed.isEmpty)
-        XCTAssertFalse(remoteWins.mergedConfig.normalizeContractions)
 
         // 5. owo-component.json declares speak.normalize_contractions boolean toggle defaulting to false
         let repoRoot = URL(fileURLWithPath: #filePath)
@@ -889,42 +880,33 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertTrue(nested.filterDisfluencies)
 
         // 3. Validated updatingCoreSetting + invalid type rejection
-        let dirty = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
+        let updated = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
             key: "speak.filter_disfluencies",
-            value: .bool(true),
-            markStandaloneDirty: true
+            value: .bool(true)
         )
-        XCTAssertTrue(dirty.filterDisfluencies)
-        XCTAssertEqual(dirty.standaloneDirtyKeys, ["speak.filter_disfluencies"])
-        XCTAssertEqual(dirty.jsonValue(forCoreKey: "speak.filter_disfluencies"), .bool(true))
+        XCTAssertTrue(updated.filterDisfluencies)
+        XCTAssertEqual(updated.jsonValue(forCoreKey: "speak.filter_disfluencies"), .bool(true))
         XCTAssertThrowsError(
             try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
                 key: "speak.filter_disfluencies",
-                value: .string("true"),
-                markStandaloneDirty: false
+                value: .string("true")
             )
-        )
+        ) { err in
+            guard case OwoCtlError.invalidParams = err else {
+                return XCTFail("expected invalidParams, got \(err)")
+            }
+        }
 
-        // 4. 0600 LKG persistence round-trip and standalone reconciliation
+        // 4. 0600 LKG read-only decode round-trip
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("owo-speak-cfg-67-\(UUID().uuidString.lowercased())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
         let lkgURL = tmpRoot.appendingPathComponent("lkg-config.json", isDirectory: false)
-        try SpeakCoreConfig.saveLKG(dirty, to: lkgURL)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(updated), to: lkgURL, ensureSecureParent: true)
         let loaded = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: lkgURL))
         XCTAssertTrue(loaded.filterDisfluencies)
-        XCTAssertEqual(loaded.standaloneDirtyKeys, ["speak.filter_disfluencies"])
-
-        let seedPlan = SpeakCoreConfig.reconcileStandalone(localLKG: loaded, remoteConfigResult: [:])
-        XCTAssertEqual(seedPlan.entriesToSeed, [SpeakConfigEntry(key: "speak.filter_disfluencies", value: .bool(true))])
-        XCTAssertTrue(seedPlan.mergedConfig.filterDisfluencies)
-
-        let remoteWins = SpeakCoreConfig.reconcileStandalone(
-            localLKG: loaded,
-            remoteConfigResult: ["speak.filter_disfluencies": .bool(false)]
-        )
-        XCTAssertTrue(remoteWins.entriesToSeed.isEmpty)
-        XCTAssertFalse(remoteWins.mergedConfig.filterDisfluencies)
 
         // 5. owo-component.json declares speak.filter_disfluencies boolean toggle defaulting to false
         let repoRoot = URL(fileURLWithPath: #filePath)

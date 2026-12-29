@@ -517,9 +517,10 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         if let leaseCfg = try? OverlayLeaseConfig(ttlMs: config.overlayTTLMs) {
             controller.hardMute.updateLeaseConfig(leaseCfg)
         }
+        let catalog = BiomeCatalog.load()
         return callbackLock.withLock {
             _latestConfig = config
-            let selected = skinRegistry.applyConfig(config)
+            let selected = skinRegistry.applyConfig(config, catalog: catalog)
             return AppliedConfigCallbacks(
                 active: selected,
                 config: config,
@@ -834,14 +835,13 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let active = skinRegistry.currentSkin
             let appearance = skinRegistry.overlayAppearanceSnapshot()
             let currentConfig = latestConfig
-            let currentCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([currentConfig.displayBiome], explicit: nil)
-            let effectiveBiome = (appearance.isNativeMinimalOnlyEnforced && !currentCatalog.isMinimal(currentConfig.displayBiome))
-                ? appearance.displayBiome
-                : currentConfig.displayBiome
+            let effectiveBiome = (currentConfig.displayBiome == BiomeCatalog.defaultBiomeID)
+                ? BiomeCatalog.defaultBiomeID
+                : appearance.displayBiome
             return [
                 "skin": .string(active.id.rawValue),
                 "display_biome": .string(effectiveBiome),
-                "display_color_scheme": .string(currentConfig.displayColorScheme),
+                "display_color_scheme": .string(appearance.palette),
                 "display_mode": .string(active.displayMode),
                 "native_minimal_only": .bool(appearance.isNativeMinimalOnlyEnforced),
             ]
@@ -977,10 +977,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         }
     }
 
-    private func currentCameraStatusPayload() throws -> [String: JSONValue] {
+    /// Single canonical `CameraOverlayState` builder shared by `speak.camera_status`, `speak.camera_overlay_set`,
+    /// and `OwoSpeakApp`'s live `HostCameraBridge` push path (`RULE-027`).
+    public func currentCameraOverlayState() -> CameraOverlayState {
         let cfg = latestConfig
         let appearance = skinRegistry.overlayAppearanceSnapshot()
-        let overlayState = CameraOverlayState.from(
+        return CameraOverlayState.from(
             speakState: controller.currentState,
             activeMeeting: controller.currentMeeting,
             enabled: cfg.cameraOverlay,
@@ -990,8 +992,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             reduceMotion: appearance.reduceMotion,
             nativeMinimalOnly: appearance.isNativeMinimalOnlyEnforced
         )
+    }
+
+    private func currentCameraStatusPayload() throws -> [String: JSONValue] {
+        let overlayState = currentCameraOverlayState()
         var payload = try JSONValue.fromEncodable(overlayState)
-        payload["native_minimal_only"] = .bool(appearance.isNativeMinimalOnlyEnforced)
+        payload["native_minimal_only"] = .bool(skinRegistry.isNativeMinimalOnlyEnforced)
         payload["setup"] = permissions.map { .object($0.cameraStatusPayload()) } ?? .null
         return payload
     }

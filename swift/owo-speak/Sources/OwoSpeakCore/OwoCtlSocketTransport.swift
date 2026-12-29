@@ -89,12 +89,6 @@ public extension OwoSpeakRPCTransport {
         return try sendRequest(method: "config.get", params: params)
     }
 
-    /// Fetches display-blind core `speak.*` config from `owod` via `config.get`.
-    func fetchCoreConfig(file: String? = "config") throws -> SpeakCoreConfig {
-        let result = try fetchRawConfig(file: file)
-        return SpeakCoreConfig.parse(fromConfigResult: result)
-    }
-
     /// Writes `speak.*` config entries to `owod` via `config.set` (must be called on a registered `role=product` session).
     @discardableResult
     func setConfigEntries(_ entries: [SpeakConfigEntry]) throws -> [String: JSONValue] {

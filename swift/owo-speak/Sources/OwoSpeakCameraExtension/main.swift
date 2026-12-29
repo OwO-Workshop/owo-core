@@ -217,7 +217,8 @@ private final class DeviceSource: NSObject, CMIOExtensionDeviceSource, @unchecke
         }
         let validated: String
         do {
-            // Sandboxed system extension cannot scan $OWO_HOME/packs/biomes/; custom pack slugs pass syntax validation outside NATIVE_MINIMAL_ONLY and clamp under NATIVE_MINIMAL_ONLY.
+            // Sandboxed system extension cannot scan $OWO_HOME/packs/biomes/; custom pack slugs pass
+            // syntax validation outside NATIVE_MINIMAL_ONLY and fail-closed clamp to canonical schemes under -DNATIVE_MINIMAL_ONLY.
             validated = try CameraOverlayValidator.validateJSON(raw, catalog: .shared, allowUnregisteredSlugs: true)
         } catch {
             throw NSError(
