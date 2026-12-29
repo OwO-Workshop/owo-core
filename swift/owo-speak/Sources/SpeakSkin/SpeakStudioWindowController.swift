@@ -172,11 +172,13 @@ public final class SpeakStudioViewModel {
         return !isDictating
     }
 
-    /// Canonical `BiomePack` slugs selectable in Studio Settings (restricted to the 4 clean minimal packs when `NATIVE_MINIMAL_ONLY` is enforced).
+    /// Canonical + installed custom `BiomePack` slugs selectable in Studio Settings
+    /// (restricted to minimal packs when `NATIVE_MINIMAL_ONLY` is enforced).
     public var availableDisplayBiomes: [String] {
-        isNativeMinimalOnlyEnforced
-            ? SpeakRuntimeConfig.canonicalMinimalBiomes
-            : SpeakRuntimeConfig.canonicalBiomes
+        let catalog = SpeakRuntimeConfig.currentCatalog()
+        return isNativeMinimalOnlyEnforced
+            ? catalog.minimalIDs
+            : catalog.allIDs
     }
 
     public var cameraExtensionStatusLabel: String {

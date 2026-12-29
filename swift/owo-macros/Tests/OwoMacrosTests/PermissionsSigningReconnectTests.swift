@@ -267,7 +267,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             throw OwoCtlError.invalidFrame("events.subscribe")
         }
         try sendEnvelope(conn, .resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(
-            subscribed: ["hw.input.key", "config.changed", "owo.theme.changed"], hubEpoch: 1, seq: 1
+            subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1
         ))))
         guard case .req(let wId, "state.watch", _) = try recvEnvelope(conn) else {
             throw OwoCtlError.invalidFrame("state.watch")
@@ -1893,7 +1893,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("events.subscribe")
                 }
                 try Self.sendEnvelope(conn, .resOk(id: sId, result: try encodeToJSONObject(EventSubscribeResult(
-                    subscribed: ["hw.input.key", "config.changed", "owo.theme.changed"], hubEpoch: 1, seq: 1
+                    subscribed: ["hw.input.key", "config.changed"], hubEpoch: 1, seq: 1
                 ))))
                 guard case .req(let wId, "state.watch", _) = try Self.recvEnvelope(conn) else {
                     throw OwoCtlError.invalidFrame("state.watch")

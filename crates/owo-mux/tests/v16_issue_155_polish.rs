@@ -43,7 +43,7 @@ fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
 
 #[test]
 fn sakura_shoji_lattice_steps_by_20px_both_axes() -> TestResult {
-    let _reg = common::registry_with_shipped_biomes();
+    let reg = common::registry_with_shipped_biomes();
     let mut scene = RenderScene::new(
         400,
         300,
@@ -54,7 +54,7 @@ fn sakura_shoji_lattice_steps_by_20px_both_axes() -> TestResult {
     );
     append_biome_frame_texture(
         &mut scene,
-        "sakura-shrine",
+        reg.biome_art("sakura-shrine"),
         Rect::new(10.0, 10.0, 200.0, 160.0),
         Z_PANEL,
     );
@@ -104,12 +104,13 @@ fn sakura_shoji_lattice_steps_by_20px_both_axes() -> TestResult {
 #[test]
 fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respect_reduce_motion(
 ) -> TestResult {
-    let _reg = common::registry_with_shipped_biomes();
+    let reg = common::registry_with_shipped_biomes();
     assert_eq!(common::SHIPPED_BIOME_IDS.len(), 10);
     for biome_id in common::SHIPPED_BIOME_IDS {
-        let (left_a, right_a) = habitat_prop_sprites(biome_id, false)
+        let art = reg.biome_art(biome_id);
+        let (left_a, right_a) = habitat_prop_sprites(art, false)
             .ok_or_else(|| format!("missing alt=false habitat props for {biome_id}"))?;
-        let (left_b, right_b) = habitat_prop_sprites(biome_id, true)
+        let (left_b, right_b) = habitat_prop_sprites(art, true)
             .ok_or_else(|| format!("missing alt=true habitat props for {biome_id}"))?;
         assert_ne!(
             left_a, left_b,
@@ -137,8 +138,8 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             "pixel-biome",
             ChromeStyle::Pixel,
         );
-        append_habitat_room_scene(&mut s_rm0, biome_id, rect, 0, true);
-        append_habitat_room_scene(&mut s_rm1, biome_id, rect, 1_500, true);
+        append_habitat_room_scene(&mut s_rm0, art, rect, 0, true);
+        append_habitat_room_scene(&mut s_rm1, art, rect, 1_500, true);
         assert_eq!(
             s_rm0.sprites, s_rm1.sprites,
             "reduce_motion must freeze habitat props for biome '{biome_id}'"
@@ -153,6 +154,7 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
         Some(Rect::new(1120.0, 50.0, 316.0, 840.0)),
     );
     for biome_id in ["deep-ocean", "enchanted-forest"] {
+        let art = reg.biome_art(biome_id);
         let mut anim_a = RenderScene::new(
             1440,
             900,
@@ -169,8 +171,8 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             "pixel-biome",
             ChromeStyle::Pixel,
         );
-        append_primary_frame_ornaments(&mut anim_a, biome_id, rects, 0, false);
-        append_primary_frame_ornaments(&mut anim_b, biome_id, rects, 1_200, false);
+        append_primary_frame_ornaments(&mut anim_a, art, rects, 0, false);
+        append_primary_frame_ornaments(&mut anim_b, art, rects, 1_200, false);
         assert!(
             anim_a.sprites != anim_b.sprites || anim_a.glows != anim_b.glows,
             "biome '{biome_id}' secondary frame ornaments must animate when reduce_motion=false"
@@ -192,8 +194,8 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             "pixel-biome",
             ChromeStyle::Pixel,
         );
-        append_primary_frame_ornaments(&mut rm_a, biome_id, rects, 0, true);
-        append_primary_frame_ornaments(&mut rm_b, biome_id, rects, 1_200, true);
+        append_primary_frame_ornaments(&mut rm_a, art, rects, 0, true);
+        append_primary_frame_ornaments(&mut rm_b, art, rects, 1_200, true);
         assert_eq!(rm_a.sprites, rm_b.sprites);
         assert_eq!(rm_a.glows, rm_b.glows);
     }

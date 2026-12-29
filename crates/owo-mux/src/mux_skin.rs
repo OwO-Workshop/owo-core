@@ -15,10 +15,11 @@ use owo_packs::{parse_manifest_str, PackError, PackManifest, SCHEMA_SKIN};
 
 use crate::headless::DEFAULT_BORING_SKIN;
 use crate::palette::{
-    default_slate_tokens, parse_hex_rgba, PaletteError, PaletteRegistry, PaletteTokens,
+    default_slate_tokens, parse_color_rgba, PaletteError, PaletteRegistry, PaletteTokens,
     ResolvedTheme, DEFAULT_BIOME,
 };
 use crate::render_target::{ColorRgba, RenderScene, SceneQuad};
+pub use crate::render_target::ORNAMENT_PASSTHROUGH_KIND;
 use crate::ChromeStyle;
 
 /// Canonical z-index for strictly non-interactive decorative frame ornaments (`CHARTER.md` §5).
@@ -26,9 +27,6 @@ pub const ORNAMENT_Z_INDEX: u16 = 25;
 
 /// Hard upper bound on decorative frame ornaments per skin pack (bounds per-frame scene quad cost).
 pub const MAX_SKIN_ORNAMENTS: usize = 32;
-
-/// Reserved quad kind tag emitted for decorative `z-index: 25` passthrough ornaments.
-pub const ORNAMENT_PASSTHROUGH_KIND: &str = "ornament_z25_passthrough";
 
 /// Errors returned when validating or parsing a declarative [`MuxSkinSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,7 +305,7 @@ impl MuxSkinSpec {
                     y: item.y,
                     width: item.width,
                     height: item.height,
-                    color: parse_hex_rgba(&item.color)?,
+                    color: parse_color_rgba(&item.color)?,
                     z_index: item.z_index,
                     pointer_events: item.pointer_events,
                 });
@@ -548,7 +546,7 @@ fn apply_token_overrides(
     ];
     for (key, target) in slots {
         if let Some(hex) = overrides.get(key) {
-            *target = parse_hex_rgba(hex)?;
+            *target = parse_color_rgba(hex)?;
         }
     }
     Ok(())

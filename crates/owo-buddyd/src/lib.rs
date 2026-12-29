@@ -77,18 +77,18 @@ pub use service::{
     build_ability_manifest, run_owod_service_loop, run_owod_service_loop_with_stop,
     run_owod_service_loop_with_wake, AmbientBuddyState, BuddyActionOutcome, BuddyEffects,
     BuddyService, BuddyServiceConfig, BuddyStatusResult, DaemonExitReason, MiniGameStateProjection,
-    PackIndexSummary, CONFIG_KEY_QUIP_MIN_DWELL_MS, DEFAULT_QUIP_MIN_DWELL_MS,
-    EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED, FALLBACK_BUDDY_ID, MAX_SHM_STREAMS,
-    STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX,
+    PackIndexSummary, PublishedBiomePalette, CONFIG_KEY_QUIP_MIN_DWELL_MS,
+    DEFAULT_QUIP_MIN_DWELL_MS, EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED, FALLBACK_BUDDY_ID,
+    MAX_SHM_STREAMS, STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX,
 };
 pub use studio::{
-    display_buddy_root, filter_studio_biome_packs, render_pixel_head_template_rgba,
-    should_close_on_status_click, step_studio_sync, summarize_fleet_health, BuddyListItem,
-    BuddyStatusBarPresentation, BuddyStudioLayout, BuddyStudioPalette, BuddyStudioSnapshot,
-    BuddyStudioTab, BuddyStudioViewModel, FleetHealthSummary, GearPackItem, OwodStudioClient,
-    StudioConnectionState, StudioControlTransport, StudioRect, StudioSyncOutcome,
-    BUDDY_APP_BUNDLE_NAME, DEFAULT_STUDIO_BIOME, STUDIO_POLL_TIMEOUT, WINDOW_LEVEL_FLOATING,
-    WINDOW_LEVEL_NORMAL,
+    display_buddy_root, render_pixel_head_template_rgba, render_studio_heart_rgba,
+    render_studio_heart_rgba_for_palette, should_close_on_status_click, step_studio_sync,
+    summarize_fleet_health, BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout,
+    BuddyStudioPalette, BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel,
+    FleetHealthSummary, GearPackItem, OwodStudioClient, StudioConnectionState,
+    StudioControlTransport, StudioRect, StudioSyncOutcome, BUDDY_APP_BUNDLE_NAME,
+    DEFAULT_STUDIO_BIOME, STUDIO_POLL_TIMEOUT, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL,
 };
 pub use watcher::{
     is_model_watch_path, is_pack_watch_path, validate_single_file_buddy_dir, verify_png_complete,

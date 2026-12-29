@@ -834,80 +834,25 @@ pub fn verify_png_complete(bytes: &[u8]) -> Result<(), BuddyError> {
     Ok(())
 }
 
-/// Enforces strictly 1-file `buddy.json` isolation inside `<buddy_id>/`:
+/// Enforces strictly 1-file `buddy.json` isolation inside `<buddy_id>/` by delegating directly
+/// to the single authoritative `owo_packs::load_pack` seam (shared with `owo pack validate`):
 /// - `buddy.json` must be the ONLY `.json` manifest in the directory (case-insensitive on APFS)
 /// - Zero subdirectories (no overlay folders)
 /// - Zero non-UTF-8 filenames, zero symlinks, zero cross-buddy references
-/// - `buddy.id` matches directory basename and `voice_prompt <= 280` chars via `owo-packs`
+/// - `buddy.id` matches directory basename and `sprite.sheet_path` is a local single-directory PNG
 pub fn validate_single_file_buddy_dir(dir: &Path) -> Result<BuddyPersonality, BuddyError> {
-    let dir_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            BuddyError::PackValidation(format!(
-                "buddy directory '{}' has non-UTF-8 name",
-                dir.display()
-            ))
-        })?;
-
-    let entries = fs::read_dir(dir)
-        .map_err(|err| BuddyError::io(format!("read buddy dir '{}'", dir.display()), err))?;
-
-    let mut json_files = Vec::new();
-    for entry_res in entries {
-        let entry = entry_res
-            .map_err(|err| BuddyError::io(format!("iterate buddy dir '{}'", dir.display()), err))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|err| BuddyError::io(format!("lstat '{}'", path.display()), err))?;
-        if meta.file_type().is_symlink() {
-            return Err(BuddyError::SymlinkRefused(path));
+    let validated = load_pack(dir).map_err(|err| match err {
+        owo_packs::PackError::SymlinkForbidden { path } => {
+            BuddyError::SymlinkRefused(PathBuf::from(path))
         }
-        if meta.is_dir() {
-            return Err(BuddyError::PackValidation(format!(
-                "buddy directory '{}' must be flat with zero overlay subdirectories (found '{}')",
-                dir.display(),
-                entry.file_name().to_string_lossy()
-            )));
-        }
-        let name = entry.file_name().into_string().map_err(|_| {
-            BuddyError::PackValidation(format!(
-                "buddy directory '{}' contains non-UTF-8 filename",
-                dir.display()
-            ))
-        })?;
-        if has_ext_ignore_ascii_case(&path, "json") {
-            json_files.push(name);
-        }
-    }
-
-    if json_files != ["buddy.json"] {
-        return Err(BuddyError::PackValidation(format!(
-            "buddy directory '{}' must contain strictly one manifest 'buddy.json' (found {:?})",
-            dir.display(),
-            json_files
-        )));
-    }
-
-    let validated = load_pack(dir)?;
+        other => BuddyError::from(other),
+    })?;
     let PackManifest::Buddy(buddy) = validated.manifest else {
         return Err(BuddyError::PackValidation(format!(
             "buddy directory '{}' did not resolve to schema owo.buddy-personality.v1",
             dir.display()
         )));
     };
-    if buddy.id != dir_name {
-        return Err(BuddyError::PackValidation(format!(
-            "buddy id '{}' must match directory name '{dir_name}'",
-            buddy.id
-        )));
-    }
-    if buddy.sprite.sheet_path.contains('/') || buddy.sprite.sheet_path.contains("..") {
-        return Err(BuddyError::PackValidation(format!(
-            "buddy '{}' sprite.sheet_path '{}' must be local single-directory PNG",
-            buddy.id, buddy.sprite.sheet_path
-        )));
-    }
     Ok(*buddy)
 }
 

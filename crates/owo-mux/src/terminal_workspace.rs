@@ -1537,7 +1537,7 @@ fn append_telemetry_strip(
     hit_rects.push(bar_quad.to_layout_rect());
     scene.push_quad(bar_quad);
     if is_pixel {
-        crate::biome_art::append_biome_frame_texture(scene, &theme.palette_id, rect, Z_PANEL);
+        crate::biome_art::append_biome_frame_texture(scene, theme.biome_art(), rect, Z_PANEL);
     }
 
     // Pillar 6 truthful omission: NEVER fabricate `0%` for `None` agent gauges.

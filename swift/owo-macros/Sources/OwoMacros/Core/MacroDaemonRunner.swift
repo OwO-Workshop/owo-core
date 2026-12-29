@@ -564,7 +564,6 @@ final class DaemonInputLoop: MacroInputArmingPort, @unchecked Sendable {
 /// dynamic `service.discover` `macro_layers[]` registration, and live `config.changed` hot-reload.
 public enum MacroDaemonRunner {
     public static let configChangedTopic = "config.changed"
-    public static let themeChangedTopic = "owo.theme.changed"
     public typealias ErrorLogger = @Sendable (String, Error, [String: JSONValue]) -> Void
 
     public static func printJSON(_ value: [String: JSONValue], toStderr: Bool = false) {
@@ -791,7 +790,6 @@ public enum MacroDaemonRunner {
             _ = try host.subscribeEvents(EventSubscribeParams(topics: [
                 HwInputKeyParser.topicName,
                 configChangedTopic,
-                themeChangedTopic,
             ]))
             let watchRes = try host.watchState(StateWatchParams())
             return ConnectedSession(host: host, hello: hello, reg: reg, watchSnapshot: watchRes.snapshot)
@@ -878,19 +876,6 @@ public enum MacroDaemonRunner {
             session.host.close()
             throw error
         }
-    }
-
-    /// Applies an incoming `owo.theme.changed` payload dictionary onto `baseConfig`,
-    /// treating `biome` / `display.biome` as authoritative and falling back to legacy `palette`
-    /// only when no biome key is present.
-    public static func applyThemeChangedPayload(
-        _ payload: [String: JSONValue],
-        baseConfig: MacroLKGConfig
-    ) -> MacroLKGConfig {
-        let biome = MacroLKGConfig.nonEmptyTrimmed(payload["biome"]?.stringValue)
-            ?? MacroLKGConfig.parseDisplayBiome(in: payload)
-            ?? MacroLKGConfig.nonEmptyTrimmed(payload["palette"]?.stringValue)
-        return baseConfig.withDisplayTheme(biome: biome)
     }
 
     /// Applies an optional `HelloSnapshot.themePreset` hint when `owod` `config.get` did not supply display keys.
@@ -1542,7 +1527,7 @@ public enum MacroDaemonRunner {
                 }
 
             case .control(.notify(let method, _, _, let params))
-                where method == "event.emit" || method == themeChangedTopic || method == configChangedTopic:
+                where method == "event.emit" || method == configChangedTopic:
                 do {
                     try handleNormalizedNotification(
                         method: method,
@@ -1704,25 +1689,6 @@ public enum MacroDaemonRunner {
                 _ = try dispatcher.handleHwInputKeyEvent(hwEvent)
             } catch {
                 logError("hw_input_error", error, [:])
-            }
-            return
-        }
-        if topic == themeChangedTopic {
-            let base = session.latestConfig
-            let patched = applyThemeChangedPayload(payload, baseConfig: base)
-            if patched != base {
-                session.recordConfigFromDaemon(patched)
-                if let vault {
-                    try? vault.saveLKGConfig(patched)
-                }
-            } else if let synced = try? syncConfigWithOwod(
-                client: client,
-                vault: vault,
-                dispatcher: dispatcher,
-                hidSource: hidSource,
-                logError: logError
-            ) {
-                session.recordConfigFromDaemon(synced)
             }
             return
         }

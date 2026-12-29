@@ -688,11 +688,11 @@ impl TopBarState {
         .with_z_layer(Z_PANEL);
         bar_quad.kind = "chrome".to_owned();
         scene.push_quad(bar_quad);
-        let has_underlay = is_pixel && has_top_bar_underlay(&theme.palette_id);
+        let has_underlay = is_pixel && has_top_bar_underlay(theme.biome_art());
         if is_pixel {
-            append_biome_frame_texture(scene, &theme.palette_id, bar_rect, Z_PANEL);
+            append_biome_frame_texture(scene, theme.biome_art(), bar_rect, Z_PANEL);
             if has_underlay {
-                append_top_bar_underlay(scene, &theme.palette_id, bar_rect, Z_PANEL);
+                append_top_bar_underlay(scene, theme.biome_art(), bar_rect, Z_PANEL);
             }
         }
         // When the loaded biome pack declares top-bar underlay ornaments (e.g. PCB traces),

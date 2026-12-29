@@ -317,7 +317,7 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     ) -> [SpeakDrawPrimitive] {
         let biome = SpeakBiomeID.resolve(state.biome)
         let spec = CameraOverlayBiomeSpec.fun(biome)
-        let tokens = SpeakThemeTokens.fun(biome)
+        let tokens = SpeakThemeTokens.resolve(biome: state.biome)
         let isActive = state.recording || state.meeting
         let cornerAlpha = isActive ? 1.0 : spec.idleCornerAlpha
 
@@ -608,7 +608,7 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         let clamped = state.clamped(nativeMinimalOnly: skinGuard.isEnforced)
         let effectiveSkin = skinGuard.resolveSkinID(clamped.skin)
         let lowerBiome = clamped.biome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let safeBiome = SpeakRuntimeConfig.supportedBiomes.contains(lowerBiome)
+        let safeBiome = SpeakRuntimeConfig.isSupportedBiome(lowerBiome)
             ? lowerBiome
             : SpeakRuntimeConfig.defaultDisplayBiome
         let resolvedPalette = SpeakBoringPaletteID(rawValue: safeBiome)

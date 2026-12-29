@@ -2110,11 +2110,11 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
     //    and Boring / reduce_motion produces static linear bar with zero shake!
     let mut biome_buffers: Vec<(&str, Vec<u8>)> = Vec::new();
     let card_rect = owo_mux::render_target::Rect::new(24.0, 180.0, 268.0, 62.0);
-    let _reg = common::registry_with_shipped_biomes();
+    let reg = common::registry_with_shipped_biomes();
     for &biome_id in &common::SHIPPED_BIOME_IDS {
         let fx = owo_mux::biome_art::build_delete_fx_overlay(
             "mini-shell",
-            biome_id,
+            reg.biome_art(biome_id),
             ChromeStyle::Pixel,
             false,
             1_300,
@@ -2141,7 +2141,7 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
     }
     let boring_fx = owo_mux::biome_art::build_delete_fx_overlay(
         "mini-shell",
-        "ancient-temple",
+        reg.biome_art("ancient-temple"),
         ChromeStyle::Minimal,
         false,
         1_300,
@@ -2150,7 +2150,7 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
     );
     let rm_fx = owo_mux::biome_art::build_delete_fx_overlay(
         "mini-shell",
-        "ancient-temple",
+        reg.biome_art("ancient-temple"),
         ChromeStyle::Pixel,
         true,
         1_300,
@@ -4975,6 +4975,7 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
                 chrome_style: ChromeStyle::Pixel,
                 show_habitat: true,
                 tokens: base_tokens,
+                biome_art: None,
             });
     }
 
@@ -7076,6 +7077,7 @@ fn ticket_213_helper_fuzzy_biome_matching_and_nl_fallthrough() -> TestResult {
                 chrome_style: ChromeStyle::Pixel,
                 show_habitat: true,
                 tokens: base_tokens,
+                biome_art: None,
             });
     }
 

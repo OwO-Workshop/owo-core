@@ -226,6 +226,7 @@ pub struct RoamRenderParams<'a> {
     pub reduce_motion: bool,
     pub now_ms: u64,
     pub biome_id: &'a str,
+    pub biome_art: Option<&'a biome_art::BiomeArtHandle>,
     pub buddy_id: &'a str,
     pub hat: BuddyHat,
     pub accessory: BuddyAccessory,
@@ -929,7 +930,7 @@ impl ScreensaverRoamState {
                 biome_art::append_screensaver_poof_fx(
                     scene,
                     biome_art::PoofFxParams {
-                        biome_id: params.biome_id,
+                        biome_art: params.biome_art,
                         id_prefix,
                         center: (
                             pos.0 + ROAM_BUDDY_SIZE * 0.5,

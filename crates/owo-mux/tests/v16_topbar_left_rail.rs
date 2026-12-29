@@ -172,7 +172,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     assert!(fun_scene.texts.iter().any(|t| t.text == "Auth"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "5/6"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "!"));
-    assert!(fun_scene.texts.iter().any(|t| t.text == "Temple (5/14)"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "Temple (6/15)"));
 
     let fun_frame = target.render_frame(&fun_scene)?;
     let _ = save_and_roundtrip_png("topbar_fun", &fun_frame)?;
@@ -240,7 +240,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     assert!(boring_bar.outer_outline_color.is_none());
     assert!(boring_scene.texts.iter().any(|t| t.text == "×"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "5/6"));
-    assert!(boring_scene.texts.iter().any(|t| t.text == "Slate Dark (1/14)"));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "Slate Dark (1/15)"));
     assert!(boring_scene
         .quads
         .iter()
@@ -548,13 +548,13 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     assert!(biome_scene
         .texts
         .iter()
-        .any(|t| t.text == "4 MINIMAL · 10 PIXEL"));
+        .any(|t| t.text == "5 MINIMAL · 10 PIXEL"));
     let biome_opts: Vec<&LayoutRect> = biome_hits
         .iter()
         .filter(|r| r.id.starts_with("palette_opt_"))
         .collect();
-    assert_eq!(biome_opts.len(), 14);
-    // 2 columns x 7 rows: card 0 and card 1 share y, card 2 is on next row.
+    assert_eq!(biome_opts.len(), 15);
+    // 2 columns x 8 rows: card 0 and card 1 share y, card 2 is on next row.
     assert!((biome_opts[0].y - biome_opts[1].y).abs() < f64::EPSILON);
     assert!(biome_opts[2].y > biome_opts[0].y);
     for (id, full) in [
@@ -562,6 +562,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         ("graphite", "Graphite"),
         ("paper-light", "Paper Light"),
         ("nord-clean", "Nord Clean"),
+        ("high-contrast", "High Contrast"),
     ] {
         assert!(
             biome_opts.iter().any(|r| r.id == format!("palette_opt_{id}")),
@@ -635,7 +636,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     assert!(boring_pop_scene
         .texts
         .iter()
-        .any(|t| t.text == "4 MINIMAL · 0 PIXEL"));
+        .any(|t| t.text == "5 MINIMAL · 0 PIXEL"));
     assert!(boring_pop_scene
         .texts
         .iter()
@@ -645,7 +646,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         .iter()
         .filter(|r| r.id.starts_with("palette_opt_"))
         .collect();
-    assert_eq!(boring_opts.len(), 4);
+    assert_eq!(boring_opts.len(), 5);
     assert!((boring_opts[0].y - boring_opts[1].y).abs() < f64::EPSILON);
     assert!(boring_opts[2].y > boring_opts[0].y);
     assert_eq!(
@@ -654,7 +655,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
             .iter()
             .filter(|q| q.id.ends_with("_swatch"))
             .count(),
-        4
+        5
     );
 
     // Offset & tight viewport clamping for popovers (non-zero x/y, short 180px height).

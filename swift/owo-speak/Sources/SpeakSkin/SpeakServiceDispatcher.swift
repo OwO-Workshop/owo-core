@@ -778,7 +778,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
             let normalized = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let targetBiome: String?
-            if SpeakRuntimeConfig.supportedBiomes.contains(normalized) {
+            if SpeakRuntimeConfig.isSupportedBiome(normalized) {
                 targetBiome = normalized
             } else {
                 switch normalized {
@@ -793,7 +793,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                     targetBiome = nil
                 default:
                     throw OwoCtlError.invalidParams(
-                        "unsupported speak.skin_set value '\(requested)' (expected one of the 14 BiomePack slugs, 'native-minimal', 'pixel-biome', or 'auto')"
+                        "unsupported speak.skin_set value '\(requested)' (expected a canonical or installed BiomePack slug, 'native-minimal', 'pixel-biome', or 'auto')"
                     )
                 }
             }

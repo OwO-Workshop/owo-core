@@ -785,21 +785,11 @@ fn studio_poll_timeout_is_bounded_on_hung_socket() -> Result<(), Box<dyn std::er
 fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use owo_buddyd::{
-        BuddyStudioPalette, FleetHealthSummary, filter_studio_biome_packs,
+        BuddyStudioPalette, FleetHealthSummary, PublishedBiomePalette,
         should_close_on_status_click, summarize_fleet_health,
     };
 
-    // 1. Non-pack entries `clean-studio` / `pixel-biome` are never prepended or kept.
-    let packs = filter_studio_biome_packs([
-        "clean-studio",
-        "Clean-Studio",
-        "pixel-biome",
-        "PIXEL-BIOME",
-        "Space",
-        "ancient-temple",
-        "space",
-    ]);
-    assert_eq!(packs, vec!["ancient-temple".to_owned(), "space".to_owned()]);
+    // 1. Default snapshot starts with an empty biome list (no fabricated non-pack entries).
     assert!(
         owo_buddyd::BuddyStudioSnapshot::default()
             .available_biomes
@@ -807,7 +797,7 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
         "default snapshot must not fabricate clean-studio/pixel-biome entries"
     );
 
-    // 2. Live biome palette varies dynamically across pixel AND minimal clean biomes.
+    // 2. Live biome palette varies dynamically across pixel AND minimal clean biomes (incl. high-contrast).
     let temple = BuddyStudioPalette::for_biome("ancient-temple");
     let space = BuddyStudioPalette::for_biome("space");
     let sakura = BuddyStudioPalette::for_biome("sakura-shrine");
@@ -815,6 +805,7 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
     let graphite = BuddyStudioPalette::for_biome("graphite");
     let paper = BuddyStudioPalette::for_biome("paper-light");
     let nord = BuddyStudioPalette::for_biome("nord-clean");
+    let hc = BuddyStudioPalette::for_biome("high-contrast");
     assert_ne!(temple.accent, space.accent);
     assert_ne!(space.accent, sakura.accent);
     assert_ne!(temple.root_bg, space.root_bg);
@@ -822,13 +813,62 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_minimal_focus(
     assert_eq!(graphite.biome_label, "GRAPHITE");
     assert_eq!(paper.biome_label, "PAPER LIGHT");
     assert_eq!(nord.biome_label, "NORD CLEAN");
+    assert_eq!(hc.biome_label, "HIGH CONTRAST");
+    assert_eq!(hc.root_bg, (0, 0, 0));
+    assert_eq!(hc.text, (255, 255, 255));
+    assert_eq!(hc.accent, (0xFF, 0xD6, 0x0A));
     assert!(paper.is_light(), "paper-light must trigger light AppKit appearance");
     assert!(!slate.is_light());
     assert!(!graphite.is_light());
     assert!(!nord.is_light());
+    assert!(!hc.is_light());
     assert!(!temple.is_light());
     assert_ne!(slate.root_bg, paper.root_bg);
     assert_ne!(slate.accent, nord.accent);
+
+    // 2b. P3.3 counterexample: custom minimal biome pack (`mode: "boring"`, `show_habitat: false`,
+    // `buddy.enabled: true`) renders "Habitat: Inactive (custom-minimal)" from published
+    // `habitat_active == false` and themes chrome with `custom-minimal` tokens.
+    let custom_minimal_pal = PublishedBiomePalette {
+        id: "custom-minimal".to_owned(),
+        label: "CUSTOM MINIMAL".to_owned(),
+        bg_rgb: [0x11, 0x18, 0x27],
+        panel_rgb: [0x1F, 0x29, 0x37],
+        track_rgb: [0x37, 0x41, 0x51],
+        border_rgb: [0x4B, 0x55, 0x63],
+        accent_rgb: [0x10, 0xB9, 0x81],
+        accent2_rgb: [0x38, 0xBD, 0xF8],
+        warn_rgb: [0xF5, 0x9E, 0x0B],
+        err_rgb: [0xEF, 0x44, 0x44],
+        text_rgb: [0xF9, 0xFA, 0xFB],
+        dim_rgb: [0x9C, 0xA3, 0xAF],
+    };
+    let custom_snap = owo_buddyd::BuddyStudioSnapshot {
+        connected: true,
+        display_biome: "custom-minimal".to_owned(),
+        buddy_enabled: true,
+        habitat_active: false,
+        active_biome_palette: Some(custom_minimal_pal),
+        ..owo_buddyd::BuddyStudioSnapshot::default()
+    };
+    let mut vm = owo_buddyd::BuddyStudioViewModel::new("studio-fixture".to_owned());
+    vm.snapshot = custom_snap;
+    vm.connection_state = owo_buddyd::StudioConnectionState::Connected;
+    assert!(
+        vm.habitat_status_label()
+            .starts_with("Habitat: Inactive (custom-minimal)"),
+        "expected Inactive habitat status for custom minimal pack, got: {}",
+        vm.habitat_status_label()
+    );
+    assert!(
+        vm.display_biome_badge_text()
+            .contains("CUSTOM MINIMAL (custom-minimal)"),
+        "expected custom biome label in Studio badge, got: {}",
+        vm.display_biome_badge_text()
+    );
+    let resolved_studio_pal = BuddyStudioPalette::for_snapshot(&vm.snapshot);
+    assert_eq!(resolved_studio_pal.root_bg, (0x11, 0x18, 0x27));
+    assert_eq!(resolved_studio_pal.accent, (0x10, 0xB9, 0x81));
 
     // 3. 1-click menu-bar toggle predicate: unfocused panel opens/activates on click 1 instead of closing.
     assert!(!should_close_on_status_click(false, false, false, false));

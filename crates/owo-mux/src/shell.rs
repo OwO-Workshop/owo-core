@@ -33,8 +33,9 @@ use crate::atlas_cache::{
     AtlasError, AtlasSpriteSheet, BuddyBadge, BuddyCatalog, BuddyEntryMeta, BuddyPose, BuddyStyle,
     ALL_BUDDIES,
 };
-use crate::biome_art::{self, PrimaryFrameRects};
+use crate::biome_art::{self, BiomeArtHandle, PrimaryFrameRects};
 use crate::clock::is_within_window;
+use crate::display_pack_store::DisplayPackStore;
 use crate::headless::{
     resolve_owo_home, CaptureModal, CapturePopover, DispatchedInput, HeadlessCaptureState,
     HeadlessMuxHost, InputInjector, DOUBLE_TAP_WINDOW_MS, HOLD_DELETE_THRESHOLD_MS,
@@ -42,7 +43,7 @@ use crate::headless::{
     STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use crate::left_rail::{
-    resolve_habitat_hat, DropTarget, FolderGroup, HabitatPropSide, KeybarKeyId,
+    resolve_habitat_hat_with_art, DropTarget, FolderGroup, HabitatPropSide, KeybarKeyId,
     LeftRailRenderOptions, LeftRailState, SessionDropOutcome, SessionItem, SessionKind,
     SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
 };
@@ -53,7 +54,7 @@ use crate::monitor_wire::{
     format_attention_kind, format_cost_usd, format_token_breakdown, sanitize_telemetry_display,
     MonitorAction, MonitorWireState,
 };
-use crate::pack_loader::{load_buddy_sheet_from_dir, load_runtime_packs, RuntimePackLoadReport};
+use crate::pack_loader::{load_buddy_sheet_from_dir, RuntimePackLoadReport};
 use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BIOME};
 use crate::pty_pool::{PollTerminalResult, PtyWorkerPool};
 use crate::px_icon::{
@@ -1649,12 +1650,9 @@ pub(crate) struct MuxOutbox {
 
 /// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
-    palette_registry: PaletteRegistry,
-    buddy_catalog: BuddyCatalog,
-    pack_load_notices: Vec<String>,
+    pack_store: DisplayPackStore,
     buddy_enabled: bool,
     active_biome_id: String,
-    pack_rev: u64,
     buddy_sheet: Option<AtlasSpriteSheet>,
     top_bar: TopBarState,
     left_rail: LeftRailState,
@@ -1886,12 +1884,9 @@ impl BoringShell {
         monitor_wire.set_live_scm_info(Some(active_id), None, false);
 
         Self {
-            palette_registry: PaletteRegistry::new(),
-            buddy_catalog: BuddyCatalog::new_empty(),
-            pack_load_notices: Vec::new(),
+            pack_store: DisplayPackStore::new(),
             buddy_enabled: true,
             active_biome_id: DEFAULT_BIOME.to_owned(),
-            pack_rev: 1,
             buddy_sheet: None,
             top_bar: TopBarState::empty_live(),
             left_rail,
@@ -2042,12 +2037,9 @@ impl BoringShell {
             let _ = session_ledger.mark_tracked(&sess.id);
         }
         Self {
-            palette_registry: PaletteRegistry::new(),
-            buddy_catalog: BuddyCatalog::new_empty(),
-            pack_load_notices: Vec::new(),
+            pack_store: DisplayPackStore::new(),
             buddy_enabled: true,
             active_biome_id: DEFAULT_BIOME.to_owned(),
-            pack_rev: 1,
             buddy_sheet: None,
             top_bar: TopBarState::default_boring(),
             left_rail,
@@ -2444,7 +2436,7 @@ impl BoringShell {
 
     #[must_use]
     pub fn resolved_theme(&self) -> ResolvedTheme {
-        self.palette_registry.resolve(&self.active_biome_id)
+        self.pack_store.resolve(&self.active_biome_id)
     }
 
     #[must_use]
@@ -2480,7 +2472,7 @@ impl BoringShell {
     }
 
     fn select_biome_inner(&mut self, id: &str, emit_buddy_event: bool) -> bool {
-        let Some(desc) = self.palette_registry.get(id) else {
+        let Some(desc) = self.pack_store.palettes().get(id) else {
             return false;
         };
         let show_habitat = desc.show_habitat;
@@ -2512,7 +2504,8 @@ impl BoringShell {
     /// Cycles cyclically through all unified biomes (minimal + pixel) by `delta`.
     pub fn step_palette(&mut self, delta: isize) -> String {
         let next = self
-            .palette_registry
+            .pack_store
+            .palettes()
             .step_biome(&self.active_biome_id, delta);
         let _ = self.select_biome(&next);
         self.active_biome_id.clone()
@@ -2772,15 +2765,15 @@ impl BoringShell {
     }
 
     pub fn notify_pack_rev(&mut self, pack_rev: u64) {
-        if pack_rev > self.pack_rev {
-            self.pack_rev = pack_rev;
+        if pack_rev > self.pack_store.pack_rev() {
+            self.pack_store.set_pack_rev(pack_rev);
         }
         self.habitat_slot.on_pack_rev(pack_rev);
     }
 
     #[must_use]
     pub const fn pack_rev(&self) -> u64 {
-        self.pack_rev
+        self.pack_store.pack_rev()
     }
 
     /// Supplies a decoded `512x256` PNG-32 buddy sheet for active habitat sprites (ignored when
@@ -4614,7 +4607,8 @@ impl BoringShell {
                     return;
                 }
                 let resolved = self
-                    .buddy_catalog
+                    .pack_store
+                    .buddies()
                     .all_entries()
                     .into_iter()
                     .find(|s| {
@@ -5560,7 +5554,8 @@ impl BoringShell {
             &self.last_hit_rects,
             now_ms,
         );
-        let poof_ms = biome_art::biome_poof_duration_ms(&self.active_biome_id);
+        let poof_ms =
+            biome_art::biome_poof_duration_ms(self.pack_store.biome_art(&self.active_biome_id));
         let changed = self.screensaver_roam.sync_phase(
             phase,
             poof_ms,
@@ -5613,7 +5608,7 @@ impl BoringShell {
             return false;
         }
         let layout = self.build_screensaver_roam_layout(viewport.0, viewport.1, hit_rects, now_ms);
-        let poof_ms = biome_art::biome_poof_duration_ms(biome_id);
+        let poof_ms = biome_art::biome_poof_duration_ms(self.pack_store.biome_art(biome_id));
         let ctx = crate::screensaver_roam::RoamTickCtx {
             show_habitat,
             buddy_enabled: true,
@@ -6290,64 +6285,69 @@ impl BoringShell {
     }
 
     #[must_use]
+    pub const fn pack_store(&self) -> &DisplayPackStore {
+        &self.pack_store
+    }
+
+    pub fn pack_store_mut(&mut self) -> &mut DisplayPackStore {
+        &mut self.pack_store
+    }
+
+    #[must_use]
+    pub fn biome_art(&self, biome_id: &str) -> Option<&BiomeArtHandle> {
+        self.pack_store.biome_art(biome_id)
+    }
+
+    #[must_use]
     pub const fn palette_registry(&self) -> &PaletteRegistry {
-        &self.palette_registry
+        self.pack_store.palettes()
     }
 
     pub fn palette_registry_mut(&mut self) -> &mut PaletteRegistry {
-        &mut self.palette_registry
+        self.pack_store.palettes_mut()
     }
 
     #[must_use]
     pub const fn buddy_catalog(&self) -> &BuddyCatalog {
-        &self.buddy_catalog
+        self.pack_store.buddies()
     }
 
     pub fn buddy_catalog_mut(&mut self) -> &mut BuddyCatalog {
-        &mut self.buddy_catalog
+        self.pack_store.buddies_mut()
     }
 
     /// Non-fatal pack/palette validation notices recorded during the latest runtime pack load.
     #[must_use]
     pub fn pack_load_notices(&self) -> &[String] {
-        &self.pack_load_notices
+        self.pack_store.notices()
     }
 
     /// Returns `true` when at least one runtime pixel biome or buddy pack is loaded.
     #[must_use]
     pub fn has_fun_packs(&self) -> bool {
-        self.palette_registry
-            .all_biomes()
-            .iter()
-            .any(|b| b.chrome_style == ChromeStyle::Pixel)
-            || !self.buddy_catalog.is_empty()
+        self.pack_store.has_fun_packs()
     }
 
     /// Scans `owo_home` for custom minimal palettes (`$OWO_HOME/global/palettes/*.json`) and
     /// runtime packs (`$OWO_HOME/packs/`, `$OWO_HOME/buddy/global/buddies/`,
     /// `$OWO_HOME/buddy/products/mux/`).
     pub fn load_runtime_packs_from(&mut self, owo_home: &Path) -> RuntimePackLoadReport {
-        let report = load_runtime_packs(
-            owo_home,
-            self.pack_rev,
-            &mut self.palette_registry,
-            &mut self.buddy_catalog,
-        );
-        self.pack_load_notices = report.notices.clone();
+        let report = self.pack_store.load_runtime_packs_from(owo_home);
         let biome_ids: Vec<String> = self
-            .palette_registry
+            .pack_store
+            .palettes()
             .all_biomes()
             .into_iter()
             .map(|d| d.id.clone())
             .collect();
         self.settings.sync_available_biomes(&biome_ids);
-        self.top_bar.sync_biomes(&self.palette_registry);
+        self.top_bar.sync_biomes(self.pack_store.palettes());
         report
     }
 
     /// Selects a helper buddy by canonical or runtime-loaded pack ID.
     pub fn select_helper_buddy(&mut self, buddy_id: &str) -> bool {
-        if self.buddy_catalog.has_buddy(buddy_id) {
+        if self.pack_store.buddies().has_buddy(buddy_id) {
             self.left_rail.habitat_mut().set_helper_buddy_id(buddy_id);
             true
         } else {
@@ -8554,7 +8554,8 @@ impl BoringShell {
         let (_, buddy_id, hat, acc) = self.current_buddy_picker_state();
         match self.buddy_picker_tab {
             BuddyPickerTab::Buddy => self
-                .buddy_catalog
+                .pack_store
+                .buddies()
                 .all_entries()
                 .iter()
                 .position(|e| e.id == buddy_id)
@@ -9254,7 +9255,8 @@ impl BoringShell {
                         return;
                     }
                     let loaded_biomes: Vec<&str> = self
-                        .palette_registry
+                        .pack_store
+                        .palettes()
                         .all_biomes()
                         .into_iter()
                         .map(|b| b.id.as_str())
@@ -9298,7 +9300,7 @@ impl BoringShell {
             }
             Some(name) => {
                 let norm = name.to_ascii_lowercase();
-                if let Some(spec) = self.buddy_catalog.all_entries().into_iter().find(|s| {
+                if let Some(spec) = self.pack_store.buddies().all_entries().into_iter().find(|s| {
                     s.id == norm
                         || s.id.contains(&norm)
                         || s.title.to_ascii_lowercase().contains(&norm)
@@ -9310,7 +9312,8 @@ impl BoringShell {
                         return;
                     }
                     let loaded: Vec<String> = self
-                        .buddy_catalog
+                        .pack_store
+                        .buddies()
                         .all_entries()
                         .into_iter()
                         .map(|s| s.id)
@@ -9546,7 +9549,7 @@ impl BoringShell {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("-");
-        let biomes = self.palette_registry.all_biomes();
+        let biomes = self.pack_store.palettes().all_biomes();
         if biomes.is_empty() {
             return None;
         }
@@ -9865,7 +9868,7 @@ impl BoringShell {
             .active_hold_delete
             .as_ref()
             .map(|h| (h.session_id.as_str(), now_ms.saturating_sub(h.started_ms)));
-        let display_rev = self.settings.config_rev().max(self.pack_rev);
+        let display_rev = self.settings.config_rev().max(self.pack_store.pack_rev());
         let lr_opts = LeftRailRenderOptions::new(self.buddy_enabled)
             .with_clock(now_ms, self.reduce_motion())
             .with_pack_rev(display_rev)
@@ -9880,7 +9883,7 @@ impl BoringShell {
             )
             .with_hovered_id(self.hovered_id.as_deref())
             .with_hold_delete(hold_delete_arg)
-            .with_buddy_catalog(&self.buddy_catalog)
+            .with_buddy_catalog(self.pack_store.buddies())
             .with_buddy_gear(self.mux_buddy_gear())
             .with_agent_registry(&self.agent_registry);
 
@@ -9932,7 +9935,7 @@ impl BoringShell {
                 rw,
                 rh,
                 theme,
-                &self.buddy_catalog,
+                self.pack_store.buddies(),
                 scene,
                 hit_rects,
             );
@@ -11283,7 +11286,7 @@ impl BoringShell {
         if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
-                &theme.palette_id,
+                theme.biome_art(),
                 modal_rect,
                 now_ms,
                 self.reduce_motion(),
@@ -11466,7 +11469,7 @@ impl BoringShell {
             ));
             biome_art::append_helper_hallway_scene(
                 scene,
-                &theme.palette_id,
+                theme.biome_art(),
                 hallway_rect,
                 now_ms,
                 self.reduce_motion(),
@@ -11508,7 +11511,7 @@ impl BoringShell {
             let helper_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
             let helper_seed = derive_anim_seed(scene.anim_seed, "helper_modal_buddy");
             let col = helper_anim.step(now_ms, helper_seed, 8, self.reduce_motion()) as u32;
-            self.buddy_catalog.push_buddy_composite(
+            self.pack_store.buddies().push_buddy_composite(
                 scene,
                 "helper_hallway_buddy",
                 hab.helper_buddy_id(),
@@ -11516,7 +11519,11 @@ impl BoringShell {
                 Rect::new(buddy_x, buddy_y, 40.0, 40.0),
                 BuddyStyle {
                     flip_x: !self.helper_facing_right,
-                    hat: hab.effective_hat_with_gear(&theme.palette_id, self.mux_buddy_gear()),
+                    hat: hab.effective_hat_with_gear_and_art(
+                        &theme.palette_id,
+                        theme.biome_art(),
+                        self.mux_buddy_gear(),
+                    ),
                     accessory: hab.accessory,
                     badge,
                     biome_id: &theme.palette_id,
@@ -12153,7 +12160,7 @@ impl BoringShell {
         if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
-                &theme.palette_id,
+                theme.biome_art(),
                 modal_rect,
                 now_ms,
                 self.reduce_motion(),
@@ -13418,7 +13425,7 @@ impl BoringShell {
         if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
-                &theme.palette_id,
+                theme.biome_art(),
                 modal_rect,
                 now_ms,
                 self.reduce_motion(),
@@ -13439,7 +13446,8 @@ impl BoringShell {
         let (title_text, active_buddy_id, active_hat, active_acc) =
             self.current_buddy_picker_state();
         let spec = self
-            .buddy_catalog
+            .pack_store
+            .buddies()
             .entry_meta(&active_buddy_id)
             .unwrap_or_else(|| BuddyEntryMeta {
                 id: ALL_BUDDIES[1].id.to_owned(),
@@ -13568,7 +13576,7 @@ impl BoringShell {
         let stage_y = my + hdr_h + 3.0;
         let stage_h = 82.0;
         let stage_rect = Rect::new(mx + 2.0, stage_y, modal_w - 4.0, stage_h);
-        biome_art::append_dressing_room_scene(scene, &theme.palette_id, stage_rect, Z_MODAL);
+        biome_art::append_dressing_room_scene(scene, theme.biome_art(), stage_rect, Z_MODAL);
         scene.push_quad(
             SceneQuad::new(
                 "buddy_stage_rule",
@@ -13593,9 +13601,13 @@ impl BoringShell {
         let preview_anim = OrganicAnim::new(preview_pose.frame_duration_ms().saturating_mul(8), 10);
         let preview_seed = derive_anim_seed(scene.anim_seed, "buddy_customizer_preview");
         let col = preview_anim.step(now_ms, preview_seed, 8, self.reduce_motion()) as u32;
-        let resolved_hat =
-            resolve_habitat_hat(active_hat, &theme.palette_id, self.mux_buddy_gear());
-        self.buddy_catalog.push_buddy_composite(
+        let resolved_hat = resolve_habitat_hat_with_art(
+            active_hat,
+            &theme.palette_id,
+            theme.biome_art(),
+            self.mux_buddy_gear(),
+        );
+        self.pack_store.buddies().push_buddy_composite(
             scene,
             "buddy_picker_spotlight_sprite",
             &spec.id,
@@ -13682,7 +13694,7 @@ impl BoringShell {
 
         let picker_hearts_rect = biome_art::append_habitat_hearts(
             scene,
-            &theme.palette_id,
+            theme.biome_art(),
             "buddy_picker_heart",
             stage_rect,
             self.left_rail.habitat().hearts(),
@@ -14023,7 +14035,7 @@ impl BoringShell {
 
         match self.buddy_picker_tab {
             BuddyPickerTab::Buddy => {
-                let buddy_entries = self.buddy_catalog.all_entries();
+                let buddy_entries = self.pack_store.buddies().all_entries();
                 for (idx, b) in buddy_entries.iter().enumerate() {
                     let cx = grid_x + ((idx % cols) as f64) * (cell_w + grid_gap);
                     let cy = grid_y + ((idx / cols) as f64) * (tile_h + grid_gap);
@@ -14069,7 +14081,7 @@ impl BoringShell {
                         );
                     }
 
-                    self.buddy_catalog.push_buddy_composite(
+                    self.pack_store.buddies().push_buddy_composite(
                         scene,
                         &format!("{oid}_spr"),
                         &b.id,
@@ -14248,7 +14260,7 @@ impl BoringShell {
 
         biome_art::append_modal_ornaments(
             scene,
-            &theme.palette_id,
+            theme.biome_art(),
             modal_rect,
             now_ms,
             self.reduce_motion(),
@@ -14267,7 +14279,7 @@ impl BoringShell {
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         self.last_viewport = (logical_width, logical_height);
         self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
-        self.top_bar.sync_biomes(&self.palette_registry);
+        self.top_bar.sync_biomes(self.pack_store.palettes());
         let reduce = self.reduce_motion();
         let _ = self.expire_keycap_flash(now_ms);
         let _ = self.poll_active_hold_delete(now_ms);
@@ -14384,7 +14396,7 @@ impl BoringShell {
         if is_pixel {
             biome_art::append_biome_backdrop(
                 &mut scene,
-                &theme.palette_id,
+                theme.biome_art(),
                 f64::from(logical_width),
                 f64::from(logical_height),
                 now_ms,
@@ -14472,14 +14484,18 @@ impl BoringShell {
                             scene.anim_seed,
                             reduce,
                         );
-                        self.buddy_catalog.push_buddy_overlays(
+                        self.pack_store.buddies().push_buddy_overlays(
                             &mut scene,
                             "habitat_buddy_sprite",
                             hab_pose_frame,
                             ambient_rect,
                             BuddyStyle {
                                 flip_x: !hab.facing_right,
-                                hat: hab.effective_hat_with_gear(&theme.palette_id, buddy_gear),
+                                hat: hab.effective_hat_with_gear_and_art(
+                                    &theme.palette_id,
+                                    theme.biome_art(),
+                                    buddy_gear,
+                                ),
                                 accessory: hab.accessory,
                                 badge: if has_alert {
                                     BuddyBadge::AlertBang
@@ -14517,7 +14533,7 @@ impl BoringShell {
                 .map(|[rx, ry, rw, rh]| Rect::new(rx, ry, rw, rh));
             biome_art::append_primary_frame_ornaments(
                 &mut scene,
-                &theme.palette_id,
+                theme.biome_art(),
                 PrimaryFrameRects::new(
                     Rect::new(tx, ty, tw, th),
                     Rect::new(lx, ly, lw, lh),
@@ -14560,8 +14576,13 @@ impl BoringShell {
                         reduce_motion: reduce,
                         now_ms,
                         biome_id: &theme.palette_id,
+                        biome_art: theme.biome_art(),
                         buddy_id: hab.helper_buddy_id(),
-                        hat: hab.effective_hat_with_gear(&theme.palette_id, buddy_gear),
+                        hat: hab.effective_hat_with_gear_and_art(
+                            &theme.palette_id,
+                            theme.biome_art(),
+                            buddy_gear,
+                        ),
                         accessory: hab.accessory,
                         fallback_poof_colors: [
                             theme.tokens.accent,
@@ -14569,7 +14590,7 @@ impl BoringShell {
                             theme.tokens.text,
                             theme.tokens.border_hi,
                         ],
-                        buddy_catalog: &self.buddy_catalog,
+                        buddy_catalog: self.pack_store.buddies(),
                     },
                 );
             }
@@ -18456,7 +18477,7 @@ impl BoringShell {
 
     fn buddy_picker_tab_len(&self) -> usize {
         match self.buddy_picker_tab {
-            BuddyPickerTab::Buddy => self.buddy_catalog.len(),
+            BuddyPickerTab::Buddy => self.pack_store.buddies().len(),
             BuddyPickerTab::Hat => BuddyHat::ALL.len(),
             BuddyPickerTab::Accessory => BuddyAccessory::ALL.len(),
         }
@@ -18608,7 +18629,7 @@ impl BoringShell {
                 "left" => -1,
                 _ => 1,
             };
-            self.top_bar.sync_biomes(&self.palette_registry);
+            self.top_bar.sync_biomes(self.pack_store.palettes());
             let idx = self.top_bar.step_palette_focus(&cur_id, step);
             return Some(format!("nav:{dir}->palette_popover:{idx}"));
         }
@@ -19136,7 +19157,7 @@ impl BoringShell {
         if self.buddy_picker_target().is_some() {
             match self.buddy_picker_tab {
                 BuddyPickerTab::Buddy => {
-                    let entries = self.buddy_catalog.all_entries();
+                    let entries = self.pack_store.buddies().all_entries();
                     if let Some(b) = entries.get(self.buddy_picker_idx % entries.len().max(1)) {
                         self.apply_buddy_picker_selection(Some(&b.id), None, None);
                     }
@@ -22665,7 +22686,7 @@ mod helper_intent_tests {
         assert!(shell.select_biome("ancient-temple"));
         let before_id = shell.left_rail.habitat().helper_buddy_id().to_owned();
         let expected_idx = shell
-            .buddy_catalog
+            .buddy_catalog()
             .all_entries()
             .iter()
             .position(|e| e.id == before_id)

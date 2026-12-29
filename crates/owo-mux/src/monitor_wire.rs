@@ -1749,7 +1749,7 @@ impl MonitorWireState {
         if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
-                &theme.palette_id,
+                theme.biome_art(),
                 modal_rect,
                 scene.frame_time_ms,
                 self.reduce_motion,

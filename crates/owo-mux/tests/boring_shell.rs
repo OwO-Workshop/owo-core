@@ -170,10 +170,10 @@ fn boots_100_percent_boring_clean_studio_with_zero_fun_assets() {
     assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
     assert_eq!(shell.fun_assets_loaded(), 0);
 
-    // Palette registry always carries 4 built-in minimal biomes and 0 hardcoded pixel biomes;
+    // Palette registry always carries 5 built-in minimal biomes and 0 hardcoded pixel biomes;
     // pixel biomes are loaded at runtime from `$OWO_HOME/packs/biomes/`.
     let reg = PaletteRegistry::new();
-    assert_eq!(reg.all_biomes().len(), 4);
+    assert_eq!(reg.all_biomes().len(), 5);
     assert!(reg
         .all_biomes()
         .iter()

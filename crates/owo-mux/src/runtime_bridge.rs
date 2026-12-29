@@ -84,7 +84,6 @@ pub use crate::mux_control_protocol::{
     encode_auth_shell_action, encode_buddy_shell_action, encode_mux_buddy_event,
 };
 use crate::mux_controller::{ControlEffect, MuxEffects};
-use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::DEFAULT_BIOME;
 pub use crate::pty_pool::PollTerminalResult;
 use crate::pty_pool::PtyWorkerPool;
@@ -1121,8 +1120,6 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     shell: BoringShell,
     effect_outbox: Arc<Mutex<MuxOutbox>>,
     bridge: WiredHabitatSlotBridge,
-    skin: MuxSkin,
-    custom_skin_override: bool,
     last_synced_skin_key: Option<SyncedSkinKey>,
     #[cfg(test)]
     skin_sync_count: u64,
@@ -1163,7 +1160,6 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     corrupt_print_shm_frames: u64,
     print_shm_closes: Vec<(u32, &'static str)>,
     minigame_active: bool,
-    skin_fallback_notice: Option<String>,
     prev_cpu_ticks: Option<Vec<[u32; 4]>>,
     daemon_sampler: DaemonProcessSampler,
     caffeine: Caffeine,
@@ -1534,8 +1530,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             shell,
             effect_outbox,
             bridge,
-            skin: MuxSkin::boring_default(),
-            custom_skin_override: false,
             last_synced_skin_key: None,
             #[cfg(test)]
             skin_sync_count: 0,
@@ -1581,7 +1575,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             corrupt_print_shm_frames: 0,
             print_shm_closes: Vec::new(),
             minigame_active: false,
-            skin_fallback_notice: None,
             prev_cpu_ticks: None,
             daemon_sampler: DaemonProcessSampler::default(),
             caffeine: Caffeine::default(),
@@ -3585,16 +3578,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.skin_sync_count = self.skin_sync_count.saturating_add(1);
         }
         self.pacer.set_reduce_motion(reduce_motion);
-        if self.custom_skin_override {
+        if self.shell.pack_store().custom_skin_override() {
             self.last_synced_skin_key = Some(next_key);
             return;
         }
-        self.skin = MuxSkin::from_registry(self.shell.palette_registry(), &pid);
+        self.shell.pack_store_mut().sync_skin_for_biome(&pid);
         if show_habitat && buddy_enabled {
             let _ = self.bridge.seed_fun_ambient_if_idle();
         }
         self.refresh_buddy_sheet_if_habitat();
-        self.host.set_display(self.skin.active_id(), chrome_style);
+        self.host
+            .set_display(self.shell.pack_store().skin().active_id(), chrome_style);
         self.last_synced_skin_key = Some(next_key);
     }
 
@@ -6286,7 +6280,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
             match crate::headless::HeadlessCaptureState::validate_biome(biome) {
                 Ok(norm_biome) => {
-                    self.custom_skin_override = false;
+                    self.shell
+                        .pack_store_mut()
+                        .clear_custom_skin_override(&norm_biome);
                     self.last_synced_skin_key = None;
                     if self.shell.apply_biome_from_config(&norm_biome) {
                         let _ = self.shell.settings_mut().set_value(
@@ -6294,8 +6290,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             Value::String(norm_biome.clone()),
                             now,
                         );
-                        self.skin =
-                            MuxSkin::from_registry(self.shell.palette_registry(), &norm_biome);
+                        self.shell.pack_store_mut().sync_skin_for_biome(&norm_biome);
                         if self.shell.habitat_active() {
                             let _ = self.bridge.seed_fun_ambient_if_idle();
                         }
@@ -6375,10 +6370,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
 
         if let Some(skin_raw) = cfg.get("mux.skin").and_then(Value::as_str) {
-            let parsed = MuxSkinSpec::from_json(skin_raw, self.shell.palette_registry());
-            let outcome = self.skin.apply_spec(parsed);
-            self.skin_fallback_notice = outcome.fallback_notice;
-            self.custom_skin_override = !outcome.fell_back_to_minimal;
+            let _ = self.shell.pack_store_mut().apply_custom_skin_json(skin_raw);
             self.last_synced_skin_key = None;
         }
 
@@ -6425,13 +6417,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         self.sync_helper_agent_badge();
         self.sync_skin_from_shell();
-        let effective_chrome_style = if self.custom_skin_override {
-            self.skin.chrome_style()
+        let effective_chrome_style = if self.shell.pack_store().custom_skin_override() {
+            self.shell.pack_store().skin().chrome_style()
         } else {
             self.shell.chrome_style()
         };
-        self.host
-            .set_display(self.skin.active_id(), effective_chrome_style);
+        self.host.set_display(
+            self.shell.pack_store().skin().active_id(),
+            effective_chrome_style,
+        );
         self.refresh_caffeine();
         self.notify_host_wake();
         if let Some(err) = invalid_biome_err {
@@ -6920,9 +6914,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let (mut scene, canonical_rects) =
             self.shell
                 .build_scene(logical_width, logical_height, scale, now_ms)?;
-        if self.custom_skin_override {
-            self.skin.apply_to_scene(&mut scene);
-        }
+        self.shell
+            .pack_store()
+            .apply_custom_skin_to_scene(&mut scene);
         Ok((scene, canonical_rects))
     }
 
@@ -7219,7 +7213,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         out.insert("show_habitat".into(), Value::Bool(self.show_habitat()));
         out.insert(
             "skin".into(),
-            Value::String(self.skin.active_id().to_owned()),
+            Value::String(self.shell.pack_store().skin().active_id().to_owned()),
         );
         out.insert("buddy_enabled".into(), Value::Bool(self.buddy_enabled()));
         out.insert("pack_rev".into(), Value::from(self.bridge.pack_rev()));
@@ -7308,8 +7302,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             out.insert("pty_session_id".into(), Value::String(sid.to_owned()));
         }
         out.insert("layout_invariant".into(), Value::Bool(true));
-        if let Some(ref notice) = self.skin_fallback_notice {
-            out.insert("skin_fallback_notice".into(), Value::String(notice.clone()));
+        if let Some(notice) = self.shell.pack_store().skin_fallback_notice() {
+            out.insert("skin_fallback_notice".into(), Value::String(notice.to_owned()));
         }
         out
     }

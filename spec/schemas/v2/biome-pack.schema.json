@@ -199,6 +199,9 @@
         "accent2": {
           "$ref": "#/$defs/colorValue"
         },
+        "panel": {
+          "$ref": "#/$defs/colorValue"
+        },
         "panel2": {
           "$ref": "#/$defs/colorValue"
         },

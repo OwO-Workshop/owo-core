@@ -26,12 +26,16 @@ private enum CMIOConstants {
 
     static let allowedKeys: Set<String> = ["enabled", "recording", "meeting", "skin", "biome", "palette", "elapsed_sec", "reduce_motion"]
     static let allowedSkins: Set<String> = ["native-minimal", "pixel-biome"]
+    // BEGIN GENERATED BIOME CATALOG (scripts/gen_biome_catalog.py)
     static let allowedBiomes: Set<String> = [
-        "slate-dark", "graphite", "paper-light", "nord-clean",
-        "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
-        "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
+        "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
+        "ancient-temple", "christmas", "cozy-studio", "cyber-arcade", "deep-ocean",
+        "enchanted-forest", "fourth-of-july", "halloween", "sakura-shrine", "space",
     ]
-    static let allowedPalettes: Set<String> = ["slate-dark", "paper-light", "graphite", "nord-clean"]
+    static let allowedPalettes: Set<String> = [
+        "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
+    ]
+    // END GENERATED BIOME CATALOG
 }
 
 private enum OverlayStateValidator {

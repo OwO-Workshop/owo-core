@@ -1695,3 +1695,162 @@ fn ticket_537_chrome_style_minimal_and_pixel_shipped_packs_validate() -> TestRes
 
     Ok(())
 }
+
+#[test]
+fn public_color_parser_supports_hex_rgb_and_rgba_strictly() -> TestResult {
+    let hex6 = owo_packs::parse_color("test", "#1a2b3c")?;
+    assert_eq!(hex6.to_rgba8(), [0x1a, 0x2b, 0x3c, 255]);
+
+    let hex8 = owo_packs::parse_color("test", "#ff9f1c7a")?;
+    assert_eq!(hex8.to_rgba8(), [0xff, 0x9f, 0x1c, 0x7a]);
+
+    let rgb_val = owo_packs::parse_color("test", "rgb(12, 34, 56)")?;
+    assert_eq!(rgb_val.to_rgba8(), [12, 34, 56, 255]);
+
+    let rgba_val = owo_packs::parse_color("test", "rgba(255, 128, 0, 0.5)")?;
+    assert_eq!(rgba_val.to_rgba8(), [255, 128, 0, 128]);
+
+    assert!(owo_packs::parse_color("test", "rgb(256, 0, 0)").is_err());
+    assert!(owo_packs::parse_color("test", "hsl(0, 100%, 50%)").is_err());
+    Ok(())
+}
+
+#[test]
+fn builtin_biome_catalog_matches_every_shipped_manifest_on_disk() -> TestResult {
+    let biomes_root = repo_root().join("spec/packs/biomes");
+    let mut disk_ids = Vec::new();
+    for entry in fs::read_dir(&biomes_root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id == "starter-temple" {
+            continue;
+        }
+        let validated = validate_pack(&entry.path(), true)?;
+        assert_eq!(validated.kind, PackKind::Biome);
+        let PackManifest::Biome(pack) = validated.manifest else {
+            return Err("expected Biome manifest".into());
+        };
+        let from_disk = owo_packs::resolve_biome_descriptor(&pack)?;
+        let from_catalog = owo_packs::builtin_biome_by_id(&id)
+            .ok_or_else(|| format!("shipped biome '{id}' missing from owo_packs catalog"))?;
+        assert_eq!(from_catalog, &from_disk, "catalog drift for '{id}'");
+        disk_ids.push(id);
+    }
+
+    disk_ids.sort();
+    let mut catalog_ids: Vec<String> = owo_packs::builtin_all_biomes()
+        .iter()
+        .map(|d| d.id.clone())
+        .collect();
+    catalog_ids.sort();
+    assert_eq!(catalog_ids, disk_ids);
+    assert_eq!(owo_packs::builtin_minimal_biomes().len(), 5);
+    assert_eq!(owo_packs::builtin_all_biomes().len(), 15);
+
+    // High-contrast is canonical minimal with WCAG AAA contrast.
+    let hc = owo_packs::builtin_biome_by_id("high-contrast")
+        .ok_or("missing high-contrast in catalog")?;
+    assert_eq!(hc.chrome_style, ChromeStyle::Minimal);
+    assert!(!hc.show_habitat);
+    assert!(owo_packs::is_builtin_minimal_biome("high-contrast"));
+    assert_eq!(hc.palette.bg, owo_packs::Rgba8::rgb(0, 0, 0));
+    assert_eq!(hc.palette.text, owo_packs::Rgba8::rgb(255, 255, 255));
+    assert_eq!(hc.palette.accent, owo_packs::Rgba8::rgb(0xff, 0xd6, 0x0a));
+
+    // Paper Light preserves Variant #16 pure white panel fill.
+    let paper = owo_packs::builtin_biome_by_id("paper-light")
+        .ok_or("missing paper-light in catalog")?;
+    assert_eq!(paper.palette.panel, owo_packs::Rgba8::rgb(0xff, 0xff, 0xff));
+    assert!(paper.palette.is_light);
+
+    // Custom pack using rgb() syntax resolves directly via resolve_biome_palette.
+    let custom_json = r##"{
+        "schema": "owo.biome-pack.v2",
+        "id": "custom-sunset",
+        "name": "Custom Sunset",
+        "mode": "pixel",
+        "chrome_style": "pixel",
+        "show_habitat": true,
+        "palette": {
+            "bg": "rgb(28, 16, 36)",
+            "surface": "rgb(42, 24, 54)",
+            "chrome": "rgb(56, 32, 72)",
+            "border": "#a855f7",
+            "accent": "#fb7185",
+            "glow": "rgba(251, 113, 133, 0.5)",
+            "text": "#fff1f2",
+            "muted": "#f9a8d4"
+        }
+    }"##;
+    let PackManifest::Biome(custom_pack) = parse_manifest_str(custom_json, true)? else {
+        return Err("expected Biome".into());
+    };
+    let resolved = owo_packs::resolve_biome_palette("custom-sunset", Some(&custom_pack));
+    assert_eq!(resolved.id, "custom-sunset");
+    assert_eq!(resolved.name, "Custom Sunset");
+    assert_eq!(resolved.palette.bg, owo_packs::Rgba8::rgb(28, 16, 36));
+    assert_eq!(resolved.palette.panel, owo_packs::Rgba8::rgb(42, 24, 54));
+    assert_eq!(resolved.palette.accent, owo_packs::Rgba8::rgb(0xfb, 0x71, 0x85));
+
+    Ok(())
+}
+
+#[test]
+fn validate_pack_enforces_single_file_buddy_isolation_rules() -> TestResult {
+    let pincer_src = repo_root().join("spec/buddies/pincer");
+    let pincer_json = fs::read_to_string(pincer_src.join("buddy.json"))?;
+    let pincer_png = fs::read(pincer_src.join("sheet.png"))?;
+
+    let stage = |parent: &Path, dir_name: &str, json: &str| -> Result<PathBuf, std::io::Error> {
+        let dir = parent.join(dir_name);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("buddy.json"), json)?;
+        fs::write(dir.join("sheet.png"), &pincer_png)?;
+        Ok(dir)
+    };
+
+    // (a) Extra .json file alongside buddy.json (case-insensitive on APFS).
+    let t_extra = TempDir::new("buddy-extra-json")?;
+    let d_extra = stage(t_extra.path(), "pincer", &pincer_json)?;
+    fs::write(d_extra.join("notes.JSON"), "{}")?;
+    assert!(matches!(
+        validate_pack(&d_extra, false),
+        Err(PackError::SchemaViolation { ref field, .. }) if field == "buddy.dir"
+    ));
+
+    // (b) Nested overlay subdirectory.
+    let t_sub = TempDir::new("buddy-overlay-subdir")?;
+    let d_sub = stage(t_sub.path(), "pincer", &pincer_json)?;
+    fs::create_dir_all(d_sub.join("overlay"))?;
+    assert!(matches!(
+        validate_pack(&d_sub, false),
+        Err(PackError::SchemaViolation { ref field, .. }) if field == "buddy.dir"
+    ));
+
+    // (c) buddy.id mismatching directory name.
+    let t_mis = TempDir::new("buddy-id-mismatch")?;
+    let d_mis = stage(t_mis.path(), "not_pincer", &pincer_json)?;
+    assert!(matches!(
+        validate_pack(&d_mis, false),
+        Err(PackError::SchemaViolation { ref field, .. }) if field == "buddy.id"
+    ));
+
+    // (d) sprite.sheet_path containing subdirectory slash.
+    let t_slash = TempDir::new("buddy-slash-sheet")?;
+    let d_slash = t_slash.path().join("pincer");
+    fs::create_dir_all(d_slash.join("sub"))?;
+    fs::write(
+        d_slash.join("buddy.json"),
+        pincer_json.replace("\"sheet.png\"", "\"sub/sheet.png\""),
+    )?;
+    fs::write(d_slash.join("sub/sheet.png"), &pincer_png)?;
+    assert!(matches!(
+        validate_pack(&d_slash, false),
+        Err(PackError::PathTraversal { ref path }) if path == "sub/sheet.png"
+    ));
+
+    Ok(())
+}

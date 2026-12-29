@@ -13,7 +13,9 @@ final class CameraOverlayStateTests: XCTestCase {
 
     func testCameraOverlayStateEncodeDecodeRoundTripAndMaxBytes() throws {
         XCTAssertEqual(CameraOverlayState().biome, "slate-dark")
-        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 14)
+        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 15)
+        XCTAssertTrue(CameraOverlayState.supportedBiomes.contains("high-contrast"))
+        XCTAssertTrue(CameraOverlayState.supportedPalettes.contains("high-contrast"))
 
         let requestedSkin = CameraOverlayState.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
         let state = CameraOverlayState(

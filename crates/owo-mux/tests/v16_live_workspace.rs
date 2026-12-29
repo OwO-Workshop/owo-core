@@ -6708,6 +6708,7 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
                 chrome_style: ChromeStyle::Pixel,
                 show_habitat: true,
                 tokens: base_tokens,
+                biome_art: None,
             });
     }
     let _ = rt.shell_mut().select_biome("space");
@@ -7169,6 +7170,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
             chrome_style: ChromeStyle::Pixel,
             show_habitat: true,
             tokens: base_tokens,
+            biome_art: None,
         });
     let _ = rt.shell_mut().take_mux_buddy_events();
 
@@ -8716,7 +8718,7 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
     let mut distinct_filled_pixels = std::collections::BTreeSet::new();
     for biome_id in common::SHIPPED_BIOME_IDS {
         assert!(
-            owo_mux::biome_art::biome_has_custom_hearts(biome_id),
+            owo_mux::biome_art::biome_has_custom_hearts(rt.shell().biome_art(biome_id)),
             "shipped biome '{biome_id}' must load custom heart_filled.png & heart_empty.png"
         );
         assert!(
@@ -8782,7 +8784,7 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
     );
     let fallback_rect = owo_mux::biome_art::append_habitat_hearts(
         &mut fallback_scene,
-        "unloaded-custom-biome",
+        None,
         "fallback_heart",
         owo_mux::render_target::Rect::new(0.0, 0.0, 268.0, 92.0),
         2,
@@ -9458,14 +9460,15 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         .collect();
     assert_eq!(
         biome_cards.len(),
-        14,
-        "unified picker must list 4 minimal + 10 pixel biomes"
+        15,
+        "unified picker must list 5 minimal + 10 pixel biomes"
     );
     for required in [
         "slate-dark",
         "graphite",
         "paper-light",
         "nord-clean",
+        "high-contrast",
         "ancient-temple",
         "space",
     ] {
@@ -9487,8 +9490,8 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         .clone();
     assert_eq!(
         settings_biome_opts.len(),
-        14,
-        "Settings display.biome must list 4 minimal + 10 pixel biomes"
+        15,
+        "Settings display.biome must list 5 minimal + 10 pixel biomes"
     );
     assert!(settings_biome_opts.iter().any(|s| s == "slate-dark"));
     assert!(settings_biome_opts.iter().any(|s| s == "ancient-temple"));

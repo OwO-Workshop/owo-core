@@ -484,7 +484,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
             XCTAssertTrue(vm.updateDisplayBiome("graphite"))
         } else {
-            XCTAssertEqual(vm.availableDisplayBiomes.count, 14)
+            XCTAssertEqual(vm.availableDisplayBiomes.count, 15)
             XCTAssertTrue(vm.updateDisplayBiome("cyber-arcade"))
         }
 

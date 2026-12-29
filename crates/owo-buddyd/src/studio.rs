@@ -20,8 +20,9 @@ use serde_json::{json, Map, Value};
 use crate::brain::{resolve_available_biomes, BrainKind, BUDDY_SERVICE_ID};
 use crate::care::{CareAction, TamagotchiStats, HEARTS_MAX, PIXEL_HEART_GRID};
 use crate::error::BuddyError;
-use crate::hw_push::resolve_oled_biome_palette;
-use crate::service::{AmbientBuddyState, FALLBACK_BUDDY_ID, STATE_KEY_AMBIENT};
+use crate::service::{
+    AmbientBuddyState, PublishedBiomePalette, FALLBACK_BUDDY_ID, STATE_KEY_AMBIENT,
+};
 
 /// Canonical macOS `.app` bundle name for the optional Option A Buddy companion app.
 pub const BUDDY_APP_BUNDLE_NAME: &str = "OwO Buddy.app";
@@ -274,6 +275,17 @@ pub fn render_pixel_head_template_rgba(scale: usize) -> (usize, usize, Vec<u8>) 
 #[must_use]
 pub fn render_studio_heart_rgba(biome_id: &str, filled: bool, scale: usize) -> (usize, usize, Vec<u8>) {
     let pal = BuddyStudioPalette::for_biome(biome_id);
+    render_studio_heart_rgba_for_palette(&pal, filled, scale)
+}
+
+/// Renders a crisp biome-styled `9x8` Minecraft pixel heart from an already-resolved
+/// [`BuddyStudioPalette`] (supporting custom user packs published over `owod.sock`).
+#[must_use]
+pub fn render_studio_heart_rgba_for_palette(
+    pal: &BuddyStudioPalette,
+    filled: bool,
+    scale: usize,
+) -> (usize, usize, Vec<u8>) {
     let s = scale.max(1);
     let width = 9 * s;
     let height = 8 * s;
@@ -389,9 +401,9 @@ impl FleetHealthSummary {
 }
 
 /// Live biome-derived RGB palette for `OwO Buddy.app` Studio chrome and buttons.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuddyStudioPalette {
-    pub biome_label: &'static str,
+    pub biome_label: String,
     pub root_bg: (u8, u8, u8),
     pub rail_bg: (u8, u8, u8),
     pub button_bg: (u8, u8, u8),
@@ -414,25 +426,52 @@ impl BuddyStudioPalette {
         (r as u32) * 299 + (g as u32) * 587 + (b as u32) * 114 >= 128_000
     }
 
-    /// Resolves the live Buddy Studio palette from the active `display.biome` pack ID.
+    /// Builds a Studio palette directly from a published [`PublishedBiomePalette`] received over
+    /// `owod.sock` (`buddy.status` / `buddy.ambient`), preserving full custom-pack fidelity.
+    #[must_use]
+    pub fn from_published(p: &PublishedBiomePalette) -> Self {
+        let to_tuple = |a: [u8; 3]| (a[0], a[1], a[2]);
+        let button_bg = to_tuple(p.track_rgb);
+        let accent = to_tuple(p.accent_rgb);
+        let active_bg = blend_rgb(button_bg, accent, 24);
+        Self {
+            biome_label: p.label.clone(),
+            root_bg: to_tuple(p.bg_rgb),
+            rail_bg: to_tuple(p.panel_rgb),
+            button_bg,
+            active_bg,
+            border: to_tuple(p.border_rgb),
+            accent,
+            text: to_tuple(p.text_rgb),
+            muted: to_tuple(p.dim_rgb),
+            err: to_tuple(p.err_rgb),
+            warn: to_tuple(p.warn_rgb),
+            ok: to_tuple(p.accent2_rgb),
+        }
+    }
+
+    /// Builds a Studio palette directly from a canonical or custom [`owo_packs::BiomeDescriptor`].
+    #[must_use]
+    pub fn from_descriptor(desc: &owo_packs::BiomeDescriptor) -> Self {
+        Self::from_published(&PublishedBiomePalette::from_descriptor(desc))
+    }
+
+    /// Resolves the live Buddy Studio palette from a [`BuddyStudioSnapshot`], preferring the
+    /// daemon-published [`PublishedBiomePalette`] when present so custom user packs never degrade.
+    #[must_use]
+    pub fn for_snapshot(snapshot: &BuddyStudioSnapshot) -> Self {
+        if let Some(ref published) = snapshot.active_biome_palette {
+            if published.id.eq_ignore_ascii_case(snapshot.display_biome.trim()) {
+                return Self::from_published(published);
+            }
+        }
+        Self::for_biome(&snapshot.display_biome)
+    }
+
+    /// Resolves a built-in canonical Studio palette directly from `owo-packs` by biome ID.
     #[must_use]
     pub fn for_biome(biome_id: &str) -> Self {
-        let p = resolve_oled_biome_palette(biome_id);
-        let active_bg = blend_rgb(p.track_rgb, p.accent_rgb, 24);
-        Self {
-            biome_label: p.label,
-            root_bg: p.bg_rgb,
-            rail_bg: p.panel_rgb,
-            button_bg: p.track_rgb,
-            active_bg,
-            border: p.border_rgb,
-            accent: p.accent_rgb,
-            text: p.text_rgb,
-            muted: p.dim_rgb,
-            err: (0xF8, 0x71, 0x71),
-            warn: p.amber_rgb,
-            ok: p.accent2_rgb,
-        }
+        Self::from_descriptor(&owo_packs::resolve_biome_palette(biome_id, None))
     }
 }
 
@@ -461,19 +500,6 @@ pub const fn should_close_on_status_click(
     is_pinned: bool,
 ) -> bool {
     !force_open && panel_visible && (app_active || is_pinned)
-}
-
-/// Filters `pack_index.biome_ids` into real installed biome pack slugs, excluding legacy non-pack
-/// UI skin identifiers (`"clean-studio"`, `"pixel-biome"`).
-#[must_use]
-pub fn filter_studio_biome_packs<'a, I>(biome_ids: I) -> Vec<String>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    resolve_available_biomes(biome_ids)
-        .into_iter()
-        .filter(|id| !matches!(id.as_str(), "clean-studio" | "pixel-biome"))
-        .collect()
 }
 
 /// Computes a compact [`FleetHealthSummary`]. Prefers the `auth:fleet.health` projection;
@@ -809,6 +835,10 @@ pub struct BuddyStudioSnapshot {
     pub connected: bool,
     pub display_biome: String,
     pub buddy_enabled: bool,
+    #[serde(default)]
+    pub habitat_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_biome_palette: Option<PublishedBiomePalette>,
     pub display_audio: bool,
     pub active_buddy_id: String,
     pub active_buddy_label: String,
@@ -838,6 +868,8 @@ impl Default for BuddyStudioSnapshot {
             connected: false,
             display_biome: DEFAULT_STUDIO_BIOME.to_owned(),
             buddy_enabled: false,
+            habitat_active: false,
+            active_biome_palette: None,
             display_audio: false,
             active_buddy_id: FALLBACK_BUDDY_ID.to_owned(),
             active_buddy_label: "OwO Bot".to_owned(),
@@ -1024,6 +1056,16 @@ impl StudioControlTransport for OwodStudioClient {
         if let Some(enabled) = status.get("buddy_enabled").and_then(Value::as_bool) {
             snap.buddy_enabled = enabled;
         }
+        let mut saw_habitat_active = false;
+        if let Some(active) = status.get("habitat_active").and_then(Value::as_bool) {
+            snap.habitat_active = active;
+            saw_habitat_active = true;
+        }
+        if let Some(pal_val) = status.get("active_biome_palette") {
+            if let Ok(parsed) = serde_json::from_value::<PublishedBiomePalette>(pal_val.clone()) {
+                snap.active_biome_palette = Some(parsed);
+            }
+        }
         if let Some(audio) = status
             .get("audio")
             .and_then(|a| a.get("display_audio_enabled"))
@@ -1066,13 +1108,19 @@ impl StudioControlTransport for OwodStudioClient {
                 snap.pack_rev = rev;
             }
             if let Some(biomes) = pack_idx.get("biome_ids").and_then(Value::as_array) {
-                snap.available_biomes = filter_studio_biome_packs(
-                    biomes.iter().filter_map(Value::as_str),
-                );
+                snap.available_biomes =
+                    resolve_available_biomes(biomes.iter().filter_map(Value::as_str));
             }
         }
 
         if let Some(amb) = ambient {
+            if !saw_habitat_active {
+                snap.habitat_active = amb.habitat_active;
+                saw_habitat_active = true;
+            }
+            if snap.active_biome_palette.is_none() {
+                snap.active_biome_palette = amb.active_biome_palette;
+            }
             snap.active_buddy_label = amb.active_buddy_label;
             snap.pose = amb.pose;
             snap.animation = amb.animation;
@@ -1083,6 +1131,10 @@ impl StudioControlTransport for OwodStudioClient {
             if let Some(h) = ambient_explicit_hearts {
                 snap.stats.hearts = h;
             }
+        }
+        if !saw_habitat_active {
+            snap.habitat_active =
+                snap.buddy_enabled && !owo_packs::is_builtin_minimal_biome(&snap.display_biome);
         }
 
         if let Some(arr) = list.get("buddies").and_then(Value::as_array) {
@@ -1437,10 +1489,10 @@ impl BuddyStudioViewModel {
             StudioConnectionState::Connected => {
                 let companion = if !self.snapshot.buddy_enabled {
                     "Hidden"
-                } else if crate::brain::is_minimal_biome_slug(&self.snapshot.display_biome) {
-                    "Inactive"
-                } else {
+                } else if self.snapshot.habitat_active {
                     "Enabled"
+                } else {
+                    "Inactive"
                 };
                 let helper = match self.snapshot.brain {
                     BrainKind::LocalLlm => {
@@ -1490,7 +1542,7 @@ impl BuddyStudioViewModel {
     pub fn display_biome_badge_text(&self) -> String {
         match self.connection_state {
             StudioConnectionState::Connected => {
-                let pal = BuddyStudioPalette::for_biome(&self.snapshot.display_biome);
+                let pal = BuddyStudioPalette::for_snapshot(&self.snapshot);
                 let label = pal.biome_label.trim();
                 let base = if label.is_empty() {
                     format!("Biome: {}", self.snapshot.display_biome)

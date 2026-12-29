@@ -1,9 +1,9 @@
-//! Data-driven runtime biome artwork renderer (`OwO-Workshop/owo-core#297`, `CHARTER.md` §5).
+//! Data-driven runtime biome artwork renderer (`OwO-Workshop/owo-core#297`, `#589`, `CHARTER.md` §5).
 //!
-//! Ships ZERO hardcoded pixel biome IDs or embedded pixel-art assets. All biomes are loaded at
-//! runtime from validated disk packs (`$OWO_HOME/packs/biomes/<id>/` or
-//! `$OWO_HOME/buddy/products/mux/`) via [`crate::pack_loader`]. Unknown or unloaded biome IDs
-//! cleanly no-op (falling back to minimal `slate-dark` chrome without panicking).
+//! Ships ZERO hardcoded pixel biome IDs, embedded pixel-art assets, or process-global mutable
+//! biome caches. All biomes are loaded into instance-local [`BiomeArtHandle`]s stored inside
+//! each [`crate::display_pack_store::DisplayPackStore`] / [`crate::palette::PaletteRegistry`].
+//! Unknown or unloaded biome handles cleanly no-op without panicking.
 
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -18,7 +18,8 @@ use owo_packs::{
 };
 
 use crate::anim::{derive_anim_seed, splitmix64, OrganicAnim, SeededAnimation};
-use crate::pack_loader::{parse_pack_color, read_rel_regular_file_nofollow};
+use crate::pack_loader::read_rel_regular_file_nofollow;
+use crate::palette::parse_color_rgba;
 use crate::px_icon::{px_icon_sprite, PixelCanvas, PxIcon};
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
@@ -28,7 +29,7 @@ use crate::ChromeStyle;
 
 /// `owo-mux` compiles ZERO hardcoded Fun biome IDs (`CHARTER.md` §5, `#297`).
 /// Runtime Fun biomes are discovered from `$OWO_HOME/packs/` into [`crate::palette::PaletteRegistry`]
-/// and registered here via [`register_runtime_biome`].
+/// with instance-local [`BiomeArtHandle`] artwork.
 pub const ALL_BIOME_IDS: [&str; 0] = [];
 
 /// Canonical nearest-neighbor `delete_fx` pixel canvas dimensions.
@@ -106,130 +107,182 @@ struct RuntimeBiomeArt {
     biome_auto_hat: Option<String>,
 }
 
-fn biome_store() -> &'static RwLock<HashMap<String, Arc<RuntimeBiomeArt>>> {
-    static STORE: OnceLock<RwLock<HashMap<String, Arc<RuntimeBiomeArt>>>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(HashMap::new()))
+/// Immutable instance-local handle to decoded runtime artwork for a validated [`BiomePack`].
+///
+/// Owned per [`crate::palette::PaletteRegistry`] / [`crate::display_pack_store::DisplayPackStore`]
+/// instance so multiple `MuxRuntime` / `BoringShell` instances never share mutable global state.
+#[derive(Debug, Clone)]
+pub struct BiomeArtHandle {
+    id: String,
+    inner: Arc<RuntimeBiomeArt>,
 }
 
-fn get_biome(biome_id: &str) -> Option<Arc<RuntimeBiomeArt>> {
-    biome_store()
-        .read()
-        .ok()
-        .and_then(|map| map.get(biome_id).map(Arc::clone))
+impl PartialEq for BiomeArtHandle {
+    fn eq(&self, other: &Self) -> bool {
+        if self.id != other.id {
+            return false;
+        }
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return true;
+        }
+        self.inner.sprites.len() == other.inner.sprites.len()
+            && self.inner.delete_fx_preset == other.inner.delete_fx_preset
+            && self.inner.biome_auto_hat == other.inner.biome_auto_hat
+            && self.has_top_bar_underlay() == other.has_top_bar_underlay()
+            && self.has_custom_hearts() == other.has_custom_hearts()
+            && self.poof_duration_ms() == other.poof_duration_ms()
+            && self.poof_style() == other.poof_style()
+            && self.inner.sprites.iter().all(|(k, v)| {
+                other
+                    .inner
+                    .sprites
+                    .get(k)
+                    .is_some_and(|ov| ov.width == v.width && ov.height == v.height && ov.rgba.len() == v.rgba.len())
+            })
+    }
 }
 
-/// Returns `true` if `biome_id` has been loaded from a validated runtime biome pack.
-#[must_use]
-pub fn has_runtime_biome(biome_id: &str) -> bool {
-    get_biome(biome_id).is_some()
-}
+impl BiomeArtHandle {
+    /// Decodes a validated runtime [`BiomePack`] from `pack_dir` into an immutable [`BiomeArtHandle`].
+    ///
+    /// Fails closed if any referenced PNG asset cannot be read (`O_NOFOLLOW`) or decoded.
+    pub fn load(pack_dir: &Path, biome: &BiomePack) -> Result<Self, String> {
+        let mut sprites = HashMap::new();
+        let mut asset_paths: Vec<&str> = Vec::new();
 
-/// Returns sorted runtime-loaded biome pack IDs currently registered in the renderer.
-#[must_use]
-pub fn loaded_biome_ids() -> Vec<String> {
-    let mut ids: Vec<String> = biome_store()
-        .read()
-        .map(|map| map.keys().cloned().collect())
-        .unwrap_or_default();
-    ids.sort();
-    ids
+        let hallway_asset = biome
+            .rooms
+            .as_ref()
+            .and_then(|r| r.hallway.as_ref())
+            .and_then(|slot| match slot {
+                VisualSlot::Path(p) if p.ends_with(".png") => Some(p.clone()),
+                _ => None,
+            });
+        if let Some(ref p) = hallway_asset {
+            asset_paths.push(p.as_str());
+        }
+        let dressing_room_asset = biome
+            .rooms
+            .as_ref()
+            .and_then(|r| r.dressing_room.as_ref())
+            .and_then(|slot| match slot {
+                VisualSlot::Path(p) if p.ends_with(".png") => Some(p.clone()),
+                _ => None,
+            });
+        if let Some(ref p) = dressing_room_asset {
+            asset_paths.push(p.as_str());
+        }
+
+        asset_paths.extend(biome.referenced_v2_png_assets());
+
+        for rel in asset_paths {
+            if sprites.contains_key(rel) {
+                continue;
+            }
+            let bytes = read_rel_regular_file_nofollow(pack_dir, rel, MAX_BIOME_PNG_BYTES)?;
+            let decoded = owo_packs::decode_png_rgba(&bytes)
+                .map_err(|e| format!("{rel}: PNG decode failed ({e})"))?;
+            sprites.insert(
+                rel.to_owned(),
+                DecodedSprite {
+                    width: decoded.width,
+                    height: decoded.height,
+                    rgba: Arc::new(decoded.rgba),
+                },
+            );
+        }
+
+        let delete_fx_preset = match &biome.delete_fx {
+            Some(DeleteFx::Inline(spec)) => spec.preset.clone(),
+            _ => None,
+        };
+
+        let art = Arc::new(RuntimeBiomeArt {
+            sprites,
+            frame_texture: biome.frame_style.as_ref().and_then(|f| f.texture.clone()),
+            backdrop_layers: biome.backdrop_fx.as_ref().and_then(|b| b.layers.clone()),
+            habitat_diorama: biome
+                .rooms
+                .as_ref()
+                .and_then(|r| r.habitat_diorama.clone()),
+            hallway_asset,
+            hallway_sconces: biome
+                .rooms
+                .as_ref()
+                .and_then(|r| r.hallway_sconces.clone()),
+            dressing_room_asset,
+            ornaments: biome.ornaments.clone(),
+            delete_fx_preset,
+            biome_auto_hat: biome.biome_auto_hat.clone(),
+        });
+
+        Ok(Self {
+            id: biome.id.clone(),
+            inner: art,
+        })
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn auto_hat_slug(&self) -> Option<&str> {
+        self.inner.biome_auto_hat.as_deref()
+    }
+
+    #[must_use]
+    pub fn has_top_bar_underlay(&self) -> bool {
+        self.inner
+            .ornaments
+            .as_ref()
+            .is_some_and(|o| !o.top_bar_underlay.is_empty())
+    }
+
+    #[must_use]
+    pub fn has_custom_hearts(&self) -> bool {
+        self.inner
+            .habitat_diorama
+            .as_ref()
+            .and_then(|d| d.hearts.as_ref())
+            .is_some_and(|h| {
+                self.inner.sprites.contains_key(&h.filled_asset)
+                    && self.inner.sprites.contains_key(&h.empty_asset)
+            })
+    }
+
+    #[must_use]
+    pub fn poof_duration_ms(&self) -> u64 {
+        self.inner
+            .habitat_diorama
+            .as_ref()
+            .and_then(|d| d.poof.as_ref())
+            .and_then(|p| p.duration_ms)
+            .map_or(DEFAULT_POOF_DURATION_MS, |ms| ms.clamp(160, 600))
+    }
+
+    #[must_use]
+    pub fn poof_style(&self) -> HabitatPoofStyle {
+        self.inner
+            .habitat_diorama
+            .as_ref()
+            .and_then(|d| d.poof.as_ref())
+            .map(|p| p.style)
+            .unwrap_or(HabitatPoofStyle::Puff)
+    }
 }
 
 /// Returns the optional auto-hat slug declared by a loaded biome pack (e.g. `"santa"`).
 #[must_use]
-pub fn biome_auto_hat_slug(biome_id: &str) -> Option<String> {
-    get_biome(biome_id).and_then(|b| b.biome_auto_hat.clone())
+pub fn biome_auto_hat_slug(art: Option<&BiomeArtHandle>) -> Option<&str> {
+    art.and_then(BiomeArtHandle::auto_hat_slug)
 }
 
 /// Returns `true` when the loaded biome pack declares top-bar underlay ornaments (e.g. PCB traces).
 #[must_use]
-pub fn has_top_bar_underlay(biome_id: &str) -> bool {
-    get_biome(biome_id).is_some_and(|b| {
-        b.ornaments
-            .as_ref()
-            .is_some_and(|o| !o.top_bar_underlay.is_empty())
-    })
-}
-
-/// Decodes and registers a validated runtime [`BiomePack`] from `pack_dir` into the renderer.
-///
-/// Fails closed if any referenced PNG asset cannot be read (`O_NOFOLLOW`) or decoded,
-/// leaving any previous Last-Known-Good (LKG) entry intact.
-pub fn register_runtime_biome(pack_dir: &Path, biome: &BiomePack) -> Result<(), String> {
-    let mut sprites = HashMap::new();
-    let mut asset_paths: Vec<&str> = Vec::new();
-
-    let hallway_asset = biome
-        .rooms
-        .as_ref()
-        .and_then(|r| r.hallway.as_ref())
-        .and_then(|slot| match slot {
-            VisualSlot::Path(p) if p.ends_with(".png") => Some(p.clone()),
-            _ => None,
-        });
-    if let Some(ref p) = hallway_asset {
-        asset_paths.push(p.as_str());
-    }
-    let dressing_room_asset = biome
-        .rooms
-        .as_ref()
-        .and_then(|r| r.dressing_room.as_ref())
-        .and_then(|slot| match slot {
-            VisualSlot::Path(p) if p.ends_with(".png") => Some(p.clone()),
-            _ => None,
-        });
-    if let Some(ref p) = dressing_room_asset {
-        asset_paths.push(p.as_str());
-    }
-
-    asset_paths.extend(biome.referenced_v2_png_assets());
-
-    for rel in asset_paths {
-        if sprites.contains_key(rel) {
-            continue;
-        }
-        let bytes = read_rel_regular_file_nofollow(pack_dir, rel, MAX_BIOME_PNG_BYTES)?;
-        let decoded = owo_packs::decode_png_rgba(&bytes)
-            .map_err(|e| format!("{rel}: PNG decode failed ({e})"))?;
-        sprites.insert(
-            rel.to_owned(),
-            DecodedSprite {
-                width: decoded.width,
-                height: decoded.height,
-                rgba: Arc::new(decoded.rgba),
-            },
-        );
-    }
-
-    let delete_fx_preset = match &biome.delete_fx {
-        Some(DeleteFx::Inline(spec)) => spec.preset.clone(),
-        _ => None,
-    };
-
-    let art = Arc::new(RuntimeBiomeArt {
-        sprites,
-        frame_texture: biome.frame_style.as_ref().and_then(|f| f.texture.clone()),
-        backdrop_layers: biome.backdrop_fx.as_ref().and_then(|b| b.layers.clone()),
-        habitat_diorama: biome
-            .rooms
-            .as_ref()
-            .and_then(|r| r.habitat_diorama.clone()),
-        hallway_asset,
-        hallway_sconces: biome
-            .rooms
-            .as_ref()
-            .and_then(|r| r.hallway_sconces.clone()),
-        dressing_room_asset,
-        ornaments: biome.ornaments.clone(),
-        delete_fx_preset,
-        biome_auto_hat: biome.biome_auto_hat.clone(),
-    });
-
-    let mut map = biome_store()
-        .write()
-        .map_err(|_| "runtime biome store lock poisoned".to_owned())?;
-    map.insert(biome.id.clone(), art);
-    Ok(())
+pub fn has_top_bar_underlay(art: Option<&BiomeArtHandle>) -> bool {
+    art.is_some_and(BiomeArtHandle::has_top_bar_underlay)
 }
 
 // =========================================================================
@@ -245,7 +298,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> ColorRgba {
 }
 
 fn color_or_transparent(raw: &str) -> ColorRgba {
-    parse_pack_color(raw).unwrap_or(rgba(0, 0, 0, 0))
+    parse_color_rgba(raw).unwrap_or(rgba(0, 0, 0, 0))
 }
 
 fn stops3(raw: &[String; 3]) -> [ColorRgba; 3] {
@@ -322,11 +375,11 @@ fn smoothstep(t: f64) -> f64 {
 // 1. AMBIENT BACKDROPS (Layer Z_BACKDROP = 0)
 // =========================================================================
 
-/// Appends the full-window living pixel backdrop for a runtime-loaded `biome_id` at `Z_BACKDROP = 0`.
-/// Unknown biome IDs cleanly no-op. Respects `reduce_motion`.
+/// Appends the full-window living pixel backdrop for a runtime-loaded biome at `Z_BACKDROP = 0`.
+/// Unloaded biome handles cleanly no-op. Respects `reduce_motion`.
 pub fn append_biome_backdrop(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     width: f64,
     height: f64,
     now_ms: u64,
@@ -335,7 +388,7 @@ pub fn append_biome_backdrop(
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return;
     }
-    let Some(biome) = get_biome(biome_id) else {
+    let Some(biome) = art.map(|h| h.inner.as_ref()) else {
         return;
     };
     let Some(layers) = biome.backdrop_layers.as_ref() else {
@@ -493,7 +546,7 @@ pub fn append_biome_backdrop(
     {
         append_backdrop_particles(
             scene,
-            &biome,
+            biome,
             particles,
             width,
             height,
@@ -933,7 +986,7 @@ fn append_grid_lines(
 /// Appends the biome's declarative interior frame texture (if declared by the loaded pack).
 pub fn append_biome_frame_texture(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     frame_rect: Rect,
     z_layer: u8,
 ) {
@@ -953,7 +1006,7 @@ pub fn append_biome_frame_texture(
     if inner.width <= 0.0 || inner.height <= 0.0 {
         return;
     }
-    let Some(biome) = get_biome(biome_id) else {
+    let Some(biome) = art.map(|h| h.inner.as_ref()) else {
         return;
     };
     let Some(tex) = biome.frame_texture.as_ref() else {
@@ -1085,27 +1138,32 @@ pub fn append_biome_frame_texture(
 // =========================================================================
 
 /// Appends any top-bar underlay ornaments declared by the loaded biome pack behind controls.
-pub fn append_top_bar_underlay(scene: &mut RenderScene, biome_id: &str, top: Rect, z: u8) {
-    let Some(biome) = get_biome(biome_id) else {
+pub fn append_top_bar_underlay(
+    scene: &mut RenderScene,
+    art: Option<&BiomeArtHandle>,
+    top: Rect,
+    z: u8,
+) {
+    let Some(biome) = art.map(|h| h.inner.as_ref()) else {
         return;
     };
     let Some(ornaments) = biome.ornaments.as_ref() else {
         return;
     };
     for p in &ornaments.top_bar_underlay {
-        render_ornament_placement(scene, &biome, p, top, None, 0, true, z);
+        render_ornament_placement(scene, biome, p, top, None, 0, true, z);
     }
 }
 
 /// Appends per-biome mounted frame ornaments across the primary chrome panels at `Z_CHROME_ORNAMENT = 20`.
 pub fn append_primary_frame_ornaments(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     frames: PrimaryFrameRects,
     now_ms: u64,
     reduce_motion: bool,
 ) {
-    let Some(biome) = get_biome(biome_id) else {
+    let Some(biome) = art.map(|h| h.inner.as_ref()) else {
         return;
     };
     let Some(ornaments) = biome.ornaments.as_ref() else {
@@ -1122,7 +1180,7 @@ pub fn append_primary_frame_ornaments(
         if let Some(rect) = target_rect {
             render_ornament_placement(
                 scene,
-                &biome,
+                biome,
                 p,
                 rect,
                 Some(frames),
@@ -1137,12 +1195,12 @@ pub fn append_primary_frame_ornaments(
 /// Appends per-biome overgrowth ornaments around a centered modal at `Z_MODAL_ORNAMENT = 60`.
 pub fn append_modal_ornaments(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     modal_rect: Rect,
     now_ms: u64,
     reduce_motion: bool,
 ) {
-    let Some(biome) = get_biome(biome_id) else {
+    let Some(biome) = art.map(|h| h.inner.as_ref()) else {
         return;
     };
     let Some(ornaments) = biome.ornaments.as_ref() else {
@@ -1151,7 +1209,7 @@ pub fn append_modal_ornaments(
     for p in &ornaments.modal {
         render_ornament_placement(
             scene,
-            &biome,
+            biome,
             p,
             modal_rect,
             None,
@@ -1862,14 +1920,14 @@ fn push_ornament_glow(
 /// Renders the full biome-specific pixel diorama inside the `268x92` habitat stage.
 pub fn append_habitat_room_scene(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     stage_rect: Rect,
     now_ms: u64,
     reduce_motion: bool,
 ) {
     append_habitat_room_scene_with_props(
         scene,
-        biome_id,
+        art,
         stage_rect,
         now_ms,
         reduce_motion,
@@ -1881,13 +1939,13 @@ pub fn append_habitat_room_scene(
 /// animation cadence and accent glows.
 pub fn append_habitat_room_scene_with_props(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     stage_rect: Rect,
     now_ms: u64,
     reduce_motion: bool,
     props: HabitatPropRenderState,
 ) {
-    let Some(biome) = get_biome(biome_id) else {
+    let Some(biome) = art.map(|h| h.inner.as_ref()) else {
         return;
     };
     let Some(diorama) = biome.habitat_diorama.as_ref() else {
@@ -2126,7 +2184,7 @@ pub fn append_habitat_room_scene_with_props(
             }
             push_roaming_spider(
                 scene,
-                &biome,
+                biome,
                 spider_id,
                 spider_frames,
                 RoamingSpiderSpec {
@@ -2243,17 +2301,8 @@ fn fallback_heart_rgba(filled: bool, accent: ColorRgba, border: ColorRgba) -> Ar
 
 /// Returns `true` when the runtime-loaded biome pack declares and decoded custom `9x8` heart assets.
 #[must_use]
-pub fn biome_has_custom_hearts(biome_id: &str) -> bool {
-    get_biome(biome_id).is_some_and(|biome| {
-        biome
-            .habitat_diorama
-            .as_ref()
-            .and_then(|d| d.hearts.as_ref())
-            .is_some_and(|h| {
-                biome.sprites.contains_key(&h.filled_asset)
-                    && biome.sprites.contains_key(&h.empty_asset)
-            })
-    })
+pub fn biome_has_custom_hearts(art: Option<&BiomeArtHandle>) -> bool {
+    art.is_some_and(BiomeArtHandle::has_custom_hearts)
 }
 
 /// Renders 3 crisp nearest-neighbor biome-styled Minecraft hearts at the bottom-left corner of
@@ -2266,7 +2315,7 @@ pub fn biome_has_custom_hearts(biome_id: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn append_habitat_hearts(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     id_prefix: &str,
     stage_rect: Rect,
     hearts: u8,
@@ -2300,22 +2349,19 @@ pub fn append_habitat_hearts(
         .with_z_layer(z_layer),
     );
 
-    let biome = get_biome(biome_id);
+    let biome = art.map(|h| h.inner.as_ref());
     let hearts_spec = biome
-        .as_ref()
         .and_then(|b| b.habitat_diorama.as_ref())
         .and_then(|d| d.hearts.as_ref());
     let custom_filled = biome
-        .as_ref()
         .zip(hearts_spec)
         .and_then(|(b, h)| b.sprites.get(&h.filled_asset));
     let custom_empty = biome
-        .as_ref()
         .zip(hearts_spec)
         .and_then(|(b, h)| b.sprites.get(&h.empty_asset));
     let glow_color = hearts_spec
         .and_then(|h| h.glow_color.as_deref())
-        .and_then(|c| parse_pack_color(c).ok())
+        .and_then(|c| parse_color_rgba(c).ok())
         .unwrap_or_else(|| rgba(accent.r, accent.g, accent.b, 84));
 
     for i in 0..count {
@@ -2372,10 +2418,10 @@ pub type SharedRgbaBuffer = Arc<Vec<u8>>;
 /// Returns decoded `(left, right)` `16x20` habitat prop RGBA buffers for a loaded biome pack.
 #[must_use]
 pub fn habitat_prop_sprites(
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     alt: bool,
 ) -> Option<(SharedRgbaBuffer, SharedRgbaBuffer)> {
-    let biome = get_biome(biome_id)?;
+    let biome = art.map(|h| h.inner.as_ref())?;
     let diorama = biome.habitat_diorama.as_ref()?;
     let idx = usize::from(alt);
     let left = biome.sprites.get(&diorama.prop_left_frames[idx])?;
@@ -2386,12 +2432,12 @@ pub fn habitat_prop_sprites(
 /// Renders the Master OwO Helper Hallway inside `hallway_rect` from the loaded biome pack.
 pub fn append_helper_hallway_scene(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     hallway_rect: Rect,
     now_ms: u64,
     reduce_motion: bool,
 ) {
-    let Some(biome) = get_biome(biome_id) else {
+    let Some(biome) = art.map(|h| h.inner.as_ref()) else {
         return;
     };
     let Some(asset) = biome.hallway_asset.as_ref() else {
@@ -2448,11 +2494,11 @@ pub fn append_helper_hallway_scene(
 /// Renders the Buddy Customizer Dressing Room stage inside `room_rect` from the loaded biome pack.
 pub fn append_dressing_room_scene(
     scene: &mut RenderScene,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     room_rect: Rect,
     z_layer: u8,
 ) {
-    let Some(biome) = get_biome(biome_id) else {
+    let Some(biome) = art.map(|h| h.inner.as_ref()) else {
         return;
     };
     let Some(asset) = biome.dressing_room_asset.as_ref() else {
@@ -2817,7 +2863,7 @@ fn shuffled_delete_cells(seed: u64) -> Vec<(i32, i32)> {
 #[must_use]
 pub fn build_delete_fx_overlay(
     session_id: &str,
-    biome_id: &str,
+    art: Option<&BiomeArtHandle>,
     chrome_style: ChromeStyle,
     reduce_motion: bool,
     elapsed_ms: u64,
@@ -2837,10 +2883,10 @@ pub fn build_delete_fx_overlay(
     let preset = if chrome_style == ChromeStyle::Minimal || reduce_motion {
         None
     } else {
-        get_biome(biome_id).and_then(|b| b.delete_fx_preset.clone())
+        art.and_then(|b| b.inner.delete_fx_preset.as_deref())
     };
 
-    match preset.as_deref() {
+    match preset {
         None => {
             let fill_w = (raw_t * f64::from(w)).floor() as i32;
             c.rect(0, 0, fill_w, h, rgba(239, 68, 68, 41));
@@ -3167,19 +3213,15 @@ pub const DEFAULT_POOF_DURATION_MS: u64 = 320;
 /// Returns the loaded biome's declared `rooms.habitat_diorama.poof.duration_ms`,
 /// falling back to [`DEFAULT_POOF_DURATION_MS`] (`320ms`) when omitted or unloaded.
 #[must_use]
-pub fn biome_poof_duration_ms(biome_id: &str) -> u64 {
-    get_biome(biome_id)
-        .and_then(|b| b.habitat_diorama.as_ref().and_then(|d| d.poof.as_ref()).and_then(|p| p.duration_ms))
-        .map_or(DEFAULT_POOF_DURATION_MS, |ms| ms.clamp(160, 600))
+pub fn biome_poof_duration_ms(art: Option<&BiomeArtHandle>) -> u64 {
+    art.map_or(DEFAULT_POOF_DURATION_MS, BiomeArtHandle::poof_duration_ms)
 }
 
 /// Returns the loaded biome's declared `rooms.habitat_diorama.poof.style`,
 /// falling back to [`HabitatPoofStyle::Puff`] for custom packs omitting `poof`.
 #[must_use]
-pub fn biome_poof_style(biome_id: &str) -> HabitatPoofStyle {
-    get_biome(biome_id)
-        .and_then(|b| b.habitat_diorama.as_ref().and_then(|d| d.poof.as_ref()).map(|p| p.style))
-        .unwrap_or(HabitatPoofStyle::Puff)
+pub fn biome_poof_style(art: Option<&BiomeArtHandle>) -> HabitatPoofStyle {
+    art.map_or(HabitatPoofStyle::Puff, BiomeArtHandle::poof_style)
 }
 
 fn poof_alpha(color: ColorRgba, alpha_scale: f64) -> ColorRgba {
@@ -3190,7 +3232,7 @@ fn poof_alpha(color: ColorRgba, alpha_scale: f64) -> ColorRgba {
 /// Parameters for [`append_screensaver_poof_fx`] (`#404`).
 #[derive(Debug, Clone, Copy)]
 pub struct PoofFxParams<'a> {
-    pub biome_id: &'a str,
+    pub biome_art: Option<&'a BiomeArtHandle>,
     pub id_prefix: &'a str,
     pub center: (f64, f64),
     pub progress: f64,
@@ -3206,7 +3248,7 @@ pub struct PoofFxParams<'a> {
 /// omits `rooms.habitat_diorama.poof`.
 pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<'_>) {
     let PoofFxParams {
-        biome_id,
+        biome_art,
         id_prefix,
         center,
         progress,
@@ -3221,9 +3263,8 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
         return;
     }
 
-    let biome = get_biome(biome_id);
+    let biome = biome_art.map(|h| h.inner.as_ref());
     let poof_spec = biome
-        .as_ref()
         .and_then(|b| b.habitat_diorama.as_ref())
         .and_then(|d| d.poof.as_ref());
     let style = poof_spec.map_or(HabitatPoofStyle::Puff, |p| p.style);
@@ -3232,7 +3273,7 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
         .map(|p| {
             p.colors
                 .iter()
-                .filter_map(|c| parse_pack_color(c).ok())
+                .filter_map(|c| parse_color_rgba(c).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -3694,7 +3735,7 @@ mod poof_tests {
             let _ = fs::remove_dir_all(&tmp);
             return Err("expected biome manifest".into());
         };
-        register_runtime_biome(&tmp, &biome)?;
+        let art = BiomeArtHandle::load(&tmp, &biome)?;
         let _ = fs::remove_dir_all(&tmp);
 
         let mut scene = RenderScene::new(
@@ -3708,7 +3749,7 @@ mod poof_tests {
         append_screensaver_poof_fx(
             &mut scene,
             PoofFxParams {
-                biome_id: "unit-star-poof",
+                biome_art: Some(&art),
                 id_prefix: "test_poof",
                 center: (200.0, 200.0),
                 progress: 0.4,
@@ -3741,7 +3782,7 @@ mod poof_tests {
         append_screensaver_poof_fx(
             &mut scene,
             PoofFxParams {
-                biome_id: "unloaded-puff-fallback",
+                biome_art: None,
                 id_prefix: "smoke_check",
                 center: (320.0, 240.0),
                 progress: 0.35,
@@ -3782,7 +3823,7 @@ mod poof_tests {
         append_screensaver_poof_fx(
             &mut end_scene,
             PoofFxParams {
-                biome_id: "unloaded-puff-fallback",
+                biome_art: None,
                 id_prefix: "smoke_end",
                 center: (320.0, 240.0),
                 progress: 1.0,

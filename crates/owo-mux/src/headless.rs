@@ -1189,16 +1189,19 @@ impl HeadlessCaptureState {
         }
     }
 
-    /// Validates a Boring palette ID against all 4 canonical corporate palettes.
+    /// Validates a Boring palette ID against all canonical minimal palettes from `owo-packs`.
     pub fn validate_palette(raw: &str) -> Result<String, String> {
-        const BORING_IDS: [&str; 4] = ["slate-dark", "graphite", "paper-light", "nord-clean"];
         let norm = raw.trim().to_ascii_lowercase();
-        if BORING_IDS.contains(&norm.as_str()) {
+        if owo_packs::is_builtin_minimal_biome(&norm) {
             Ok(norm)
         } else {
+            let expected: Vec<&str> = owo_packs::builtin_minimal_biomes()
+                .iter()
+                .map(|b| b.id.as_str())
+                .collect();
             Err(format!(
                 "invalid --palette '{raw}' (expected one of: {})",
-                BORING_IDS.join(", ")
+                expected.join(", ")
             ))
         }
     }

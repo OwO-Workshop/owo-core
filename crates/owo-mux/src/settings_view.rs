@@ -235,7 +235,12 @@ impl fmt::Display for SettingsError {
 
 impl Error for SettingsError {}
 
-const DEFAULT_MINIMAL_BIOMES: [&str; 4] = ["slate-dark", "graphite", "paper-light", "nord-clean"];
+fn default_minimal_biome_ids() -> Vec<String> {
+    owo_packs::builtin_minimal_biomes()
+        .iter()
+        .map(|b| b.id.clone())
+        .collect()
+}
 
 const BUDDY_BRAIN_BUTTONS: [(&str, &str); 3] = [
     ("code", "code (0 MB)"),
@@ -346,12 +351,13 @@ impl SettingsViewState {
             last_visible_cards: Cell::new(5),
         };
 
+        let default_minimal_biomes = default_minimal_biome_ids();
         let core_schema = json!({
             "fields": [
                 {
                     "key": "display.biome",
                     "title": "Biome",
-                    "value_type": { "enum": DEFAULT_MINIMAL_BIOMES },
+                    "value_type": { "enum": default_minimal_biomes },
                     "default_value": DEFAULT_BIOME,
                     "description": "Active unified biome (minimal or pixel) synchronized across Mux, Speak, and OwO Terminal."
                 },
@@ -1451,12 +1457,7 @@ impl SettingsViewState {
             .find(|e| e.key == "display.biome")
             .filter(|e| !e.options.is_empty())
             .map(|e| e.options.clone())
-            .unwrap_or_else(|| {
-                DEFAULT_MINIMAL_BIOMES
-                    .iter()
-                    .map(|&s| s.to_owned())
-                    .collect()
-            });
+            .unwrap_or_else(default_minimal_biome_ids);
         if enum_choices.is_empty() {
             return self.set_value("display.biome", json!(cur), ts_ms);
         }
@@ -3019,7 +3020,7 @@ impl SettingsViewState {
         if is_pixel {
             biome_art::append_modal_ornaments(
                 scene,
-                &theme.palette_id,
+                theme.biome_art(),
                 modal_rect,
                 scene.frame_time_ms,
                 self.reduce_motion(),

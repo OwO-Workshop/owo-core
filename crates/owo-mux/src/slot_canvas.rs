@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ChromeStyle;
 use crate::atlas_cache::{AtlasCache, PackRevSyncReport};
-use crate::mux_skin::ORNAMENT_PASSTHROUGH_KIND;
 use crate::render_target::{
     ColorRgba, MuxSlotBridge, RenderError, SceneQuad, SceneSprite, SlotDescriptor,
+    ORNAMENT_PASSTHROUGH_KIND,
 };
 
 /// Hard upper bound on `StateTable` ambient slot descriptors (`4_096` B, matching `owo-ctl`).

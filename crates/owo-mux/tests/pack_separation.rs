@@ -153,7 +153,7 @@ fn base_boring_build_has_zero_embedded_pngs_and_empty_catalog() -> TestResult {
     let shell = BoringShell::new();
     assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
     assert_eq!(shell.fun_assets_loaded(), 0);
-    assert_eq!(shell.palette_registry().all_biomes().len(), 4);
+    assert_eq!(shell.palette_registry().all_biomes().len(), 5);
 
     assert!(
         shell.buddy_catalog().is_empty(),
@@ -211,7 +211,7 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
         report.notices
     );
     assert_eq!(report.fun_biomes_loaded, 10);
-    assert_eq!(shell.palette_registry().all_biomes().len(), 14);
+    assert_eq!(shell.palette_registry().all_biomes().len(), 15);
 
     let mut target = SceneRasterTarget::new()?;
     let mut hashes = HashSet::new();
@@ -221,10 +221,12 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
             "missing loaded biome '{biome_id}' in PaletteRegistry"
         );
         assert!(
-            owo_mux::biome_art::has_runtime_biome(biome_id),
-            "missing loaded biome '{biome_id}' in biome_art"
+            shell.pack_store().has_runtime_biome(biome_id),
+            "missing loaded biome '{biome_id}' in instance DisplayPackStore"
         );
         let theme = shell.palette_registry().resolve(biome_id);
+        let art = theme.biome_art();
+        assert!(art.is_some(), "resolved theme must carry instance-local BiomeArtHandle");
         assert_eq!(theme.chrome_style, ChromeStyle::Pixel);
         assert!(theme.show_habitat);
         assert_eq!(theme.palette_id, biome_id);
@@ -237,11 +239,11 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
             "pixel-biome",
             ChromeStyle::Pixel,
         );
-        append_biome_backdrop(&mut scene, biome_id, 400.0, 300.0, 500, false);
-        append_habitat_room_scene(&mut scene, biome_id, Rect::new(10.0, 60.0, 268.0, 92.0), 500, false);
+        append_biome_backdrop(&mut scene, art, 400.0, 300.0, 500, false);
+        append_habitat_room_scene(&mut scene, art, Rect::new(10.0, 60.0, 268.0, 92.0), 500, false);
         append_primary_frame_ornaments(
             &mut scene,
-            biome_id,
+            art,
             PrimaryFrameRects::new(
                 Rect::new(8.0, 8.0, 384.0, 44.0),
                 Rect::new(8.0, 58.0, 120.0, 230.0),
@@ -251,12 +253,12 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
             500,
             false,
         );
-        append_modal_ornaments(&mut scene, biome_id, Rect::new(60.0, 60.0, 280.0, 180.0), 500, false);
-        append_helper_hallway_scene(&mut scene, biome_id, Rect::new(50.0, 160.0, 300.0, 44.0), 500, false);
-        append_dressing_room_scene(&mut scene, biome_id, Rect::new(80.0, 210.0, 220.0, 40.0), Z_MODAL);
+        append_modal_ornaments(&mut scene, art, Rect::new(60.0, 60.0, 280.0, 180.0), 500, false);
+        append_helper_hallway_scene(&mut scene, art, Rect::new(50.0, 160.0, 300.0, 44.0), 500, false);
+        append_dressing_room_scene(&mut scene, art, Rect::new(80.0, 210.0, 220.0, 40.0), Z_MODAL);
         let fx = build_delete_fx_overlay(
             "sess",
-            biome_id,
+            art,
             ChromeStyle::Pixel,
             false,
             900,
