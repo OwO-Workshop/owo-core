@@ -420,8 +420,9 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             last_session_wakeups: 0,
         };
         if let Err(err) = daemon.service.run_startup_perm_audit() {
+            let code = err.error_code();
             eprintln!(
-                "owo-authd: startup perm_audit failed (retaining persisted permissions; fresh installs stay fail-closed): {err}"
+                "owo-authd: startup perm_audit failed ({code}; retaining persisted permissions; fresh installs stay fail-closed)"
             );
         }
         daemon.refresh_fleet_health_inputs();
