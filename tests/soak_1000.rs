@@ -226,7 +226,6 @@ fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: Some(captures_dir.clone()),
             socket_path: None,
             psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,

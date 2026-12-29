@@ -573,7 +573,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: Some(captures_dir.clone()),
             socket_path: Some(sock_path.clone()),
             psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
@@ -1005,7 +1004,6 @@ fn standalone_virtual_pad_operates_with_zero_terminals_over_owod() -> TestResult
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: false,
-            sim_window: false,
             owo_home: Some(captures_dir),
             socket_path: Some(sock_path.clone()),
             psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,

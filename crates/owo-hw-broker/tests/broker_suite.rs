@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use owo_ctl::{
     CaptureRequest, CaptureResult, ClientIdentity, Clock, CtlClient, DrawCmd, EventSubscribeParams,
     HelloParams, InjectBatchParams, InjectEvent, PeerRole, ServiceCallParams, StateGetParams,
+    StreamFdKind, StreamOpenParams, StreamTransport, WakePipe, FEATURE_SCM_RIGHTS,
     MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use owo_hw_broker::{
@@ -19,13 +20,15 @@ use owo_hw_broker::{
     encode_asset_upload_packets, encode_audio_set_mute_cobs, encode_audio_stop_cobs,
     encode_draw_batch_cobs, encode_pad_heartbeat_report, encode_pad_key_report,
     encode_tone_packet_cobs, rgb8_to_rgb565, run_headless_self_capture, run_owod_service_loop,
-    run_sim_attach_client_loop, sha256_hex, AdapterMode, AssetUploadParams, AudioPolicy,
-    DrawRequestParams, HwBroker, HwBrokerConfig, HwError, LeaseAcquireParams, LeaseOwnerIdentity,
-    LeaseReleaseParams, LeaseTier, PadActor, PadKey, PadTransport, RealUsbPadTransport,
-    RealUsbTerminalTransport, SimRequestParams, SimWindowBridge, SimWindowLayout, TerminalActor,
-    TerminalTransport, TonePacket, ToneRequestParams, VirtualPadTransport,
-    VirtualTerminalTransport, BURN_IN_OFFSETS, DEFAULT_PSRAM_BUDGET_BYTES, DISPLAY_HEIGHT,
-    DISPLAY_WIDTH, EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS,
+    run_owod_service_loop_with_wake, run_sim_attach_client_loop,
+    run_sim_attach_client_loop_with_wake, sha256_hex, AdapterMode, AssetUploadParams, AudioPolicy,
+    DisplayFrameSource, DrawRequestParams, HwBroker, HwBrokerConfig, HwError,
+    InMemoryDisplayFrameStream, LeaseAcquireParams, LeaseOwnerIdentity, LeaseReleaseParams,
+    LeaseTier, PadActor, PadKey, PadTransport, RealUsbPadTransport, RealUsbTerminalTransport,
+    SimRequestParams, SimWindowBridge, SimWindowLayout, TerminalActor, TerminalTransport,
+    TonePacket, ToneRequestParams, VirtualPadTransport, VirtualTerminalTransport, BURN_IN_OFFSETS,
+    DEFAULT_PSRAM_BUDGET_BYTES, DISPLAY_HEIGHT, DISPLAY_STREAM_PURPOSE, DISPLAY_WIDTH,
+    EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS,
     MAX_SETTLE_QUEUE_PACKETS, OP_ASSET_BEGIN, OP_ASSET_CHUNK, OP_ASSET_COMMIT, OP_AUDIO_PLAY_CUE,
     OP_AUDIO_PLAY_TONE, OP_AUDIO_SET_MUTE, OP_AUDIO_SET_VOLUME, OP_AUDIO_STOP, OP_TONE,
     PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS, RAW_HID_REPORT_LEN, RAW_HID_USAGE_PAGE,
@@ -300,7 +303,6 @@ fn terminal_enforces_250ms_usb_settle_cobs_under_2kb_and_psram_blit() -> TestRes
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -377,7 +379,6 @@ fn four_tier_lease_priority_preemption_0rtt_shadow_resume_ttl_and_audio_mute() -
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -540,7 +541,6 @@ fn real_kqueue_evfilt_proc_auto_releases_lease_on_child_exit_with_0rtt_resume() 
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -708,7 +708,6 @@ fn hw_draw_infinite_loop_guardrail_never_emits_input_events() -> TestResult {
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -798,7 +797,6 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: true,
             owo_home: Some(tmp.clone()),
             socket_path: Some(sock_path.clone()),
             psram_budget_bytes: 256 * 1024,
@@ -807,8 +805,6 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
     )?;
     let _ = broker_inner.advance_ms(300);
-    let sim_bridge = Arc::new(SimWindowBridge::new());
-    broker_inner.attach_sim_bridge(Arc::clone(&sim_bridge));
 
     let broker_arc = Arc::new(Mutex::new(broker_inner));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -865,8 +861,7 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     }
     assert!(discovered_hw, "hw service must register online on owod");
 
-    // Verify `hw.display_active` is published in `StateTable` and auto-wakes for `--sim-window`.
-    // Register makes `hw` discoverable before the follow-up `state.publish` notify lands.
+    // Verify `hw.display_active` is published in `StateTable` (asleep until leased/woken).
     let state_params: Map<String, Value> =
         serde_json::from_value(serde_json::to_value(StateGetParams {
             service_id: Some("hw".into()),
@@ -892,7 +887,7 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
             .get("payload")
             .and_then(|p| p.get("active"))
             .and_then(Value::as_bool),
-        Some(true)
+        Some(false)
     );
     assert_eq!(
         entries[0]
@@ -900,6 +895,37 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
             .and_then(|p| p.get("terminal_connected"))
             .and_then(Value::as_bool),
         Some(true)
+    );
+
+    // Attach a live `--sim-attach` client over `DisplayFrameStream` (`stream.open` `shm`).
+    let attach_bridge = Arc::new(SimWindowBridge::new_client());
+    assert!(!attach_bridge.is_available());
+    assert!(!attach_bridge.push_key_event(PadKey::K1, true));
+    assert!(attach_bridge.drain_key_actions().is_empty());
+    let attach_shutdown = Arc::new(AtomicBool::new(false));
+    let attach_sock = sock_path.clone();
+    let attach_b = Arc::clone(&attach_bridge);
+    let attach_s = Arc::clone(&attach_shutdown);
+    let attach_thread = thread::spawn(move || {
+        let _ = run_sim_attach_client_loop(&attach_sock, attach_b, attach_s);
+    });
+    for _ in 0..80 {
+        let count = broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count();
+        if attach_bridge.is_available() && count == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(attach_bridge.is_available());
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count(),
+        1
     );
 
     // Subscribe to `hw.input.key` on `owod` EventBus.
@@ -946,8 +972,8 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         .ok_or("missing lease_id")?
         .to_owned();
 
-    // 2. Draw via `service.call("hw", "draw")` and verify simulator bridge frame_seq advances!
-    let seq_before = sim_bridge.frame_seq();
+    // 2. Draw via `service.call("hw", "draw")` and verify live SHM viewer frame_seq advances!
+    let seq_before = attach_bridge.frame_seq();
     let teal = rgb8_to_rgb565(45, 212, 191);
     let mut draw_args = Map::new();
     draw_args.insert("lease_id".into(), json!(lease_id));
@@ -961,7 +987,23 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     );
     let draw_res = call_hw(&mut client, "draw", draw_args)?;
     assert_eq!(draw_res.get("visible").and_then(Value::as_bool), Some(true));
-    assert!(sim_bridge.frame_seq() > seq_before);
+    let expected_teal = owo_hw_broker::rgb565_to_rgba8(teal);
+    let mut attach_frame_synced = false;
+    for _ in 0..40 {
+        if attach_bridge.frame_seq() > seq_before
+            && attach_bridge
+                .snapshot_rgba()
+                .is_some_and(|rgba| rgba[0..4] == expected_teal)
+        {
+            attach_frame_synced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        attach_frame_synced,
+        "DisplayFrameStream SHM viewer must receive live teal framebuffer after hw.draw"
+    );
 
     // Verify `hw.display_active` updated to active=true on `owod` StateTable.
     let active_state_params: Map<String, Value> =
@@ -1033,16 +1075,16 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         .ok_or("expected events_emitted")?;
     assert_eq!(inj_events.len(), 2);
 
-    // 5. Simulate human clicking `K3` in the live simulator window (`SimWindowBridge`) and verify
-    //    the broker's background tick drains it and increments `pad.events_emitted()`.
+    // 5. Simulate human clicking `K3` in the live `--sim-attach` simulator window and verify
+    //    `run_sim_attach_client_loop` forwards it through `owod` `service.call("hw", "inject")`.
     let count_before_click = broker_arc
         .lock()
         .map_err(|_| "lock poisoned")?
         .pad()
         .events_emitted();
-    sim_bridge.push_key_click(PadKey::K3);
+    attach_bridge.push_key_click(PadKey::K3);
     let mut clicked_processed = false;
-    for _ in 0..30 {
+    for _ in 0..40 {
         let count_now = broker_arc
             .lock()
             .map_err(|_| "lock poisoned")?
@@ -1056,7 +1098,7 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
     }
     assert!(
         clicked_processed,
-        "SimWindowBridge K3 click must be processed and emitted through owod"
+        "--sim-attach K3 click must be processed and emitted through owod"
     );
 
     // Verify all 4 `hw.input.key` events (k1 down/up + K3 down/up) arrived on `owod`'s live EventBus!
@@ -1106,45 +1148,29 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         Some(true)
     );
 
-    // 7. Verify `owo hw sim` RPC (`service.call("hw", "sim")`) returns active simulator metadata
-    //    and `run_sim_attach_client_loop` forwards K2 clicks through `owod` without Conflict!
+    // 7. Verify `owo hw sim` RPC (`service.call("hw", "sim")`) reports active simulator metadata
+    //    derived from the live `DisplayFrameStream` viewer and K2 clicks forward cleanly!
     let sim_res = call_hw(&mut client, "sim", Map::new())?;
     assert_eq!(
         sim_res.get("sim_window_active").and_then(Value::as_bool),
         Some(true)
     );
     assert_eq!(
+        sim_res.get("launched").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
         sim_res.get("adapter_mode").and_then(Value::as_str),
-        Some("sim_window")
+        Some("headless_virtual")
     );
 
-    let attach_bridge = Arc::new(SimWindowBridge::new_client());
-    assert!(!attach_bridge.is_available());
-    assert!(!attach_bridge.push_key_event(PadKey::K1, true));
-    assert!(attach_bridge.drain_key_actions().is_empty());
-    let attach_seq_before = attach_bridge.frame_seq();
-    let attach_shutdown = Arc::new(AtomicBool::new(false));
-    let attach_sock = sock_path.clone();
-    let attach_b = Arc::clone(&attach_bridge);
-    let attach_s = Arc::clone(&attach_shutdown);
-    let attach_thread = thread::spawn(move || {
-        let _ = run_sim_attach_client_loop(&attach_sock, attach_b, attach_s);
-    });
     let count_before_attach = broker_arc
         .lock()
         .map_err(|_| "lock poisoned")?
         .pad()
         .events_emitted();
-    for _ in 0..40 {
-        if attach_bridge.is_available() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(attach_bridge.is_available());
     attach_bridge.push_key_click(PadKey::K2);
     let mut attach_delivered = false;
-    let mut attach_frame_synced = false;
     for _ in 0..40 {
         let count_now = broker_arc
             .lock()
@@ -1153,11 +1179,6 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
             .events_emitted();
         if count_now >= count_before_attach + 2 {
             attach_delivered = true;
-        }
-        if attach_bridge.frame_seq() > attach_seq_before {
-            attach_frame_synced = true;
-        }
-        if attach_delivered && attach_frame_synced {
             break;
         }
         thread::sleep(Duration::from_millis(25));
@@ -1176,8 +1197,27 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         count_before_attach + 2,
         "one press and one release, with no replay of offline keys"
     );
+    for _ in 0..40 {
+        if broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count()
+            == 0
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count(),
+        0,
+        "stream.close on sim-attach exit must detach viewer slot"
+    );
 
-    // AtomicBool-only stop must unblock the indefinite sim-attach wait.
+    // AtomicBool-only stop must unblock sim-attach wait without request_shutdown.
     let stop_only = Arc::new(AtomicBool::new(false));
     let stop_bridge = Arc::new(SimWindowBridge::new_client());
     let stop_sock = sock_path.clone();
@@ -1207,14 +1247,9 @@ fn end_to_end_live_owod_service_register_state_events_draw_capture_and_sim() -> 
         attach_delivered,
         "--sim-attach client must forward K2 clicks through owod without Conflict"
     );
-    assert!(
-        attach_frame_synced,
-        "--sim-attach client must sync live 600x450 framebuffer frames into SimWindowBridge"
-    );
     let synced_rgba = attach_bridge
         .snapshot_rgba()
         .ok_or("expected synced RGBA frame in attach_bridge")?;
-    let expected_teal = owo_hw_broker::rgb565_to_rgba8(teal);
     assert_eq!(
         &synced_rgba[0..4],
         &expected_teal,
@@ -1235,7 +1270,6 @@ fn atomic_draw_rollback_and_incremental_shadow_resume_preserve_consistency() -> 
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -1375,7 +1409,6 @@ fn inject_pointer_click_and_burn_in_shift_work_deterministically() -> TestResult
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -1429,13 +1462,12 @@ fn inject_pointer_click_and_burn_in_shift_work_deterministically() -> TestResult
 }
 
 #[test]
-fn sim_window_cold_boot_auto_wakes_while_headless_virtual_starts_asleep() -> TestResult {
+fn headless_virtual_starts_asleep_with_display_stream_and_wakes_on_action_or_key() -> TestResult {
     let clock = Arc::new(ManualClock::new(1_000));
-    let sim_broker = HwBroker::new(
+    let mut broker = HwBroker::new(
         HwBrokerConfig {
             virtual_pad: true,
-            virtual_terminal: true,
-            sim_window: true,
+            virtual_terminal: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -1443,44 +1475,37 @@ fn sim_window_cold_boot_auto_wakes_while_headless_virtual_starts_asleep() -> Tes
         },
         Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
     )?;
-    let sim_state = sim_broker.display_active_state();
-    assert!(
-        sim_state.active,
-        "--sim-window must auto-wake hw.display_active.active == true on cold boot"
-    );
-    assert!(sim_state.terminal_connected);
-    assert_eq!(sim_state.active_lease_id, None);
-    assert_eq!(sim_broker.status().display_active, sim_state);
+    let initial = broker.display_active_state();
+    assert!(!initial.active, "HeadlessVirtual must stay asleep until woken or leased");
+    assert!(!initial.terminal_connected);
 
-    let mut headless = HwBroker::new(
-        HwBrokerConfig {
-            virtual_pad: true,
-            virtual_terminal: true,
-            sim_window: false,
-            owo_home: None,
-            socket_path: None,
-            psram_budget_bytes: 64 * 1024,
-            live_os_proc_watch: false,
-        },
-        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
-    )?;
-    let initial = headless.display_active_state();
+    // Passive DisplayFrameStream attachment reflects simulator display connectivity without
+    // mutating action-controlled `display_awake` (`CHARTER.md` §3 Actions-Only Mutation).
+    let mut mem_stream = InMemoryDisplayFrameStream::new();
+    broker.attach_display_stream(1, mem_stream.sink())?;
+    let attached_state = broker.display_active_state();
     assert!(
-        !initial.active,
-        "HeadlessVirtual must stay asleep until woken or leased"
+        !attached_state.active,
+        "passive DisplayFrameStream attach must not mutate hw.display_active.active"
     );
-    assert!(initial.terminal_connected);
+    assert!(attached_state.terminal_connected);
+    assert_eq!(broker.status().display_active, attached_state);
+    assert!(broker.sim_status_or_launch(false)?.sim_window_active);
+    let initial_frame = mem_stream
+        .read_latest()?
+        .ok_or("expected initial standby HUD frame on attach")?;
+    assert!(initial_frame.standby_hud);
 
-    let wake_out = headless.dispatch_action("wake", &Map::new())?;
+    let wake_out = broker.dispatch_action("wake", &Map::new())?;
     assert!(wake_out.state_dirty);
-    assert!(headless.display_active_state().active);
+    assert!(broker.display_active_state().active);
 
-    let sleep_out = headless.dispatch_action("sleep", &Map::new())?;
+    let sleep_out = broker.dispatch_action("sleep", &Map::new())?;
     assert!(sleep_out.state_dirty);
-    assert!(!headless.display_active_state().active);
+    assert!(!broker.display_active_state().active);
 
     // Pad key press wakes display automatically.
-    let _ = headless.inject(&InjectBatchParams {
+    let _ = broker.inject(&InjectBatchParams {
         surface: Some("hw".into()),
         events: vec![InjectEvent::HardwareKey {
             key_id: "k1".into(),
@@ -1489,9 +1514,13 @@ fn sim_window_cold_boot_auto_wakes_while_headless_virtual_starts_asleep() -> Tes
         extra: Map::new(),
     })?;
     assert!(
-        headless.display_active_state().active,
+        broker.display_active_state().active,
         "pad key press must auto-wake display_active"
     );
+
+    assert!(broker.detach_display_stream(1));
+    assert!(!broker.display_active_state().terminal_connected);
+    assert!(!broker.sim_status_or_launch(false)?.sim_window_active);
     Ok(())
 }
 
@@ -1527,13 +1556,13 @@ fn sim_window_bridge_true_press_hold_chord_and_atomic_snapshot() -> TestResult {
     );
     assert_eq!(owo_hw_broker::sim_window::map_sim_key_char("x"), None);
 
-    // True press/hold timing with key-repeat deduplication.
+    // True press/hold timing with key-repeat deduplication routed through `hw.inject`
+    // (the exact production delivery path used by `--sim-attach`).
     let clock = Arc::new(ManualClock::new(5_000));
     let mut broker = HwBroker::new(
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: true,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -1541,7 +1570,24 @@ fn sim_window_bridge_true_press_hold_chord_and_atomic_snapshot() -> TestResult {
         },
         Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
     )?;
-    broker.attach_sim_bridge(Arc::clone(&bridge));
+
+    let drain_into_inject =
+        |b: &mut HwBroker, br: &SimWindowBridge| -> Result<Vec<owo_hw_broker::PadKeyEvent>, HwError> {
+            let events = br
+                .drain_key_actions()
+                .into_iter()
+                .map(|a| InjectEvent::HardwareKey {
+                    key_id: a.key.as_str().to_owned(),
+                    pressed: a.pressed,
+                })
+                .collect();
+            let out = b.inject(&InjectBatchParams {
+                surface: Some("hw".into()),
+                events,
+                extra: Map::new(),
+            })?;
+            Ok(out.events_emitted)
+        };
 
     assert!(bridge.push_key_event(PadKey::K2, true));
     assert!(
@@ -1549,7 +1595,7 @@ fn sim_window_bridge_true_press_hold_chord_and_atomic_snapshot() -> TestResult {
         "duplicate press while already held must be deduplicated"
     );
     assert_eq!(bridge.pressed_mask(), PadKey::K2.bit());
-    let (_, down_events) = broker.tick(Duration::ZERO)?;
+    let down_events = drain_into_inject(&mut broker, &bridge)?;
     assert_eq!(down_events.len(), 1);
     assert_eq!(down_events[0].key_id, "k2");
     assert!(down_events[0].pressed);
@@ -1563,7 +1609,7 @@ fn sim_window_bridge_true_press_hold_chord_and_atomic_snapshot() -> TestResult {
         "duplicate release must be deduplicated"
     );
     assert_eq!(bridge.pressed_mask(), 0);
-    let (_, up_events) = broker.tick(Duration::ZERO)?;
+    let up_events = drain_into_inject(&mut broker, &bridge)?;
     assert_eq!(up_events.len(), 1);
     assert_eq!(up_events[0].key_id, "k2");
     assert!(!up_events[0].pressed);
@@ -1575,17 +1621,17 @@ fn sim_window_bridge_true_press_hold_chord_and_atomic_snapshot() -> TestResult {
 
     // Three raw key-down edges within <= 60 ms; GestureEngine classifies the chord.
     assert!(bridge.push_key_event(PadKey::K1, true));
-    let (_, _) = broker.tick(Duration::ZERO)?;
+    let _ = drain_into_inject(&mut broker, &bridge)?;
     let _ = broker.advance_ms(20);
     assert!(bridge.push_key_event(PadKey::K2, true));
-    let (_, _) = broker.tick(Duration::ZERO)?;
+    let _ = drain_into_inject(&mut broker, &bridge)?;
     let _ = broker.advance_ms(20);
     assert!(bridge.push_key_event(PadKey::K3, true));
     assert_eq!(
         bridge.pressed_mask(),
         PadKey::K1.bit() | PadKey::K2.bit() | PadKey::K3.bit()
     );
-    let (_, chord_events) = broker.tick(Duration::ZERO)?;
+    let chord_events = drain_into_inject(&mut broker, &bridge)?;
     assert_eq!(chord_events.len(), 1);
     assert_eq!(chord_events[0].key_id, "k3");
     assert_eq!(chord_events[0].active_keys, vec!["k1", "k2", "k3"]);
@@ -1603,7 +1649,6 @@ fn display_active_semantic_dedup_suppresses_frame_seq_spam() -> TestResult {
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: true,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -1695,13 +1740,12 @@ fn sim_request_params_defaults_launch_true_and_accepts_explicit_false() -> TestR
 }
 
 #[test]
-fn hw_sim_dispatch_defaults_launch_true_without_duplicating_active_sim_bridge() -> TestResult {
+fn hw_sim_dispatch_defaults_launch_true_without_duplicating_active_display_stream() -> TestResult {
     let clock = Arc::new(ManualClock::new(1_000));
-    let mut sim_broker = HwBroker::new(
+    let mut broker = HwBroker::new(
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: true,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -1709,10 +1753,12 @@ fn hw_sim_dispatch_defaults_launch_true_without_duplicating_active_sim_bridge() 
         },
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
-    sim_broker.attach_sim_bridge(Arc::new(SimWindowBridge::new()));
+    let stream = InMemoryDisplayFrameStream::new();
+    broker.attach_display_stream(1, stream.sink())?;
 
-    // Empty `{}` defaults launch=true, yet must NOT spawn a duplicate child when sim_bridge is attached.
-    let sim_out = sim_broker.dispatch_action("sim", &Map::new())?;
+    // Empty `{}` defaults launch=true, yet must NOT spawn a duplicate child when a live
+    // DisplayFrameStream viewer is attached.
+    let sim_out = broker.dispatch_action("sim", &Map::new())?;
     assert_eq!(
         sim_out
             .result
@@ -1726,14 +1772,11 @@ fn hw_sim_dispatch_defaults_launch_true_without_duplicating_active_sim_bridge() 
     );
     assert!(sim_out.result.get("launched_pid").is_none());
 
-    // Status-only query via `{"launch": false}` on a headless broker must not spawn a window.
-    let mut headless = HwBroker::new(
-        HwBrokerConfig::headless_virtual(PathBuf::from("/tmp")),
-        clock,
-    )?;
+    // Detach viewer -> status-only query via `{"launch": false}` reports inactive and spawns nothing.
+    assert!(broker.detach_display_stream(1));
     let mut no_launch = Map::new();
     no_launch.insert("launch".into(), Value::Bool(false));
-    let status_only = headless.dispatch_action("sim", &no_launch)?;
+    let status_only = broker.dispatch_action("sim", &no_launch)?;
     assert_eq!(
         status_only
             .result
@@ -2052,7 +2095,6 @@ fn hw_tone_and_led_dispatch_validate_bounds_honor_tier3_mute_and_emit_zero_input
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: 64 * 1024,
@@ -3032,7 +3074,6 @@ fn virtual_broker(now_ms: u64, budget: usize) -> Result<(HwBroker, Arc<ManualClo
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: budget,
@@ -3524,7 +3565,6 @@ fn tier5_isolated_hub_replays_upload_blit_mute_and_raw_inject() -> TestResult {
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: true,
             owo_home: Some(tmp.clone()),
             socket_path: Some(sock_path.clone()),
             psram_budget_bytes: 256 * 1024,
@@ -3533,8 +3573,6 @@ fn tier5_isolated_hub_replays_upload_blit_mute_and_raw_inject() -> TestResult {
         Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
     )?;
     let _ = broker_inner.advance_ms(300);
-    let sim_bridge = Arc::new(SimWindowBridge::new());
-    broker_inner.attach_sim_bridge(Arc::clone(&sim_bridge));
     let broker_arc = Arc::new(Mutex::new(broker_inner));
     let shutdown = Arc::new(AtomicBool::new(false));
     let svc_sock = sock_path.clone();
@@ -3545,6 +3583,21 @@ fn tier5_isolated_hub_replays_upload_blit_mute_and_raw_inject() -> TestResult {
     });
 
     let mut client = handshake_hw_client(&sock_path)?;
+    let sim_bridge = Arc::new(SimWindowBridge::new_client());
+    let sim_stop = Arc::new(AtomicBool::new(false));
+    let sim_thread = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&sim_bridge);
+        let st = Arc::clone(&sim_stop);
+        thread::spawn(move || run_sim_attach_client_loop(&sock, br, st))
+    };
+    for _ in 0..80 {
+        if sim_bridge.is_available() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(sim_bridge.is_available(), "sim-attach must attach via SHM");
     let pid = std::process::id().max(1);
     let red = rgb8_to_rgb565(255, 0, 0);
     let pixels = vec![red; 16];
@@ -3649,6 +3702,11 @@ fn tier5_isolated_hub_replays_upload_blit_mute_and_raw_inject() -> TestResult {
         .iter()
         .all(|ev| ev.get("chord").is_none() || ev.get("chord") == Some(&Value::Null)));
 
+    let count_before_k3 = broker_arc
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .pad()
+        .events_emitted();
     sim_bridge.push_key_click(PadKey::K3);
     let mut saw_k3 = false;
     for _ in 0..40 {
@@ -3657,13 +3715,16 @@ fn tier5_isolated_hub_replays_upload_blit_mute_and_raw_inject() -> TestResult {
             .map_err(|_| "lock poisoned")?
             .pad()
             .events_emitted();
-        if count >= 1 {
+        if count >= count_before_k3 + 2 {
             saw_k3 = true;
             break;
         }
         thread::sleep(Duration::from_millis(25));
     }
     assert!(saw_k3, "simulator K3 click must reach the pad owner");
+    sim_stop.store(true, Ordering::Release);
+    sim_bridge.request_shutdown();
+    sim_thread.join().map_err(|_| "sim thread panicked")??;
 
     let owo_bin = workspace_owo_bin();
     if owo_bin.exists() {
@@ -3759,7 +3820,6 @@ fn issue_586_hw_broker_reports_input_monitoring_when_auth_is_online() -> TestRes
         HwBrokerConfig {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: Some(tmp.clone()),
             socket_path: Some(sock_path.clone()),
             psram_budget_bytes: 256 * 1024,
@@ -3833,5 +3893,882 @@ fn issue_586_hw_broker_reports_input_monitoring_when_auth_is_online() -> TestRes
         reported,
         "hw-broker must report input_monitoring to authd when auth is online"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Issue #627: DisplayFrameStream SHM zero-copy delivery, 0 Hz idle wakeup ceiling,
+// fail-closed SCM_RIGHTS FD draining, disconnect/reconnect key reset, and 60 fps soak.
+// ---------------------------------------------------------------------------
+
+fn count_tmp_sim_attach_pngs() -> usize {
+    let Ok(entries) = fs::read_dir("/tmp") else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("owo-hw-sim-attach-") && name.ends_with(".png"))
+        })
+        .count()
+}
+
+#[test]
+fn display_frame_stream_shm_delivers_frames_standby_hud_and_zero_tmp_png_or_polls() -> TestResult {
+    let tmp = unique_tmp_dir("shm-ac1")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let sock_path = tmp.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let mut broker_inner = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            owo_home: Some(tmp.clone()),
+            socket_path: Some(sock_path.clone()),
+            psram_budget_bytes: 256 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+    let _ = broker_inner.advance_ms(USB_SETTLE_DELAY_MS + 10);
+    let broker_arc = Arc::new(Mutex::new(broker_inner));
+
+    let broker_wake = WakePipe::new()?;
+    let broker_waker = broker_wake.waker();
+    let broker_wake_fd = broker_wake.read_fd();
+    let broker_stop = Arc::new(AtomicBool::new(false));
+    let broker_thread = {
+        let sock = sock_path.clone();
+        let brk = Arc::clone(&broker_arc);
+        let st = Arc::clone(&broker_stop);
+        thread::spawn(move || run_owod_service_loop_with_wake(&sock, brk, &st, Some(broker_wake_fd)))
+    };
+
+    let mut admin = handshake_hw_client(&sock_path)?;
+    let tmp_pngs_before = count_tmp_sim_attach_pngs();
+
+    let sim_wake = WakePipe::new()?;
+    let sim_waker = sim_wake.waker();
+    let sim_wake_fd = sim_wake.read_fd();
+    let sim_stop = Arc::new(AtomicBool::new(false));
+    let sim_bridge = Arc::new(SimWindowBridge::new_client());
+    let sim_thread = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&sim_bridge);
+        let st = Arc::clone(&sim_stop);
+        thread::spawn(move || {
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd), None)
+        })
+    };
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        let viewers = broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count();
+        if sim_bridge.is_available() && viewers == 1 && sim_bridge.frame_seq() >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sim_bridge.is_available());
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count(),
+        1
+    );
+
+    // `hw.sim` reports sim_window_active == true derived from live DisplayFrameStream viewer.
+    let mut no_launch = Map::new();
+    no_launch.insert("launch".into(), Value::Bool(false));
+    let sim_meta = call_hw_action(&mut admin, "sim", no_launch)?;
+    assert_eq!(
+        sim_meta.get("sim_window_active").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Acquire Tier 0 lease + draw known RGB565 fill + DrawText + Present; verify <50 ms delivery.
+    let pid = std::process::id().max(1);
+    let mut acq = Map::new();
+    acq.insert("tier".into(), json!(0));
+    acq.insert("owner_id".into(), json!("ac1-owner"));
+    acq.insert("owner_pid".into(), json!(pid));
+    acq.insert("pidversion".into(), json!(1));
+    acq.insert("ttl_ms".into(), json!(30_000));
+    let lease = call_hw_action(&mut admin, "lease_acquire", acq)?;
+    let lease_id = lease
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .ok_or("missing lease_id")?
+        .to_owned();
+
+    let coral = rgb8_to_rgb565(240, 96, 64);
+    let expected_coral = owo_hw_broker::rgb565_to_rgba8(coral);
+    let seq_before_draw = sim_bridge.frame_seq();
+    let mut draw_args = Map::new();
+    draw_args.insert("lease_id".into(), json!(lease_id));
+    draw_args.insert(
+        "commands".into(),
+        json!([
+            { "op": "clear", "color_rgb565": coral },
+            { "op": "draw_text", "x": 16, "y": 16, "text": "SHM ZERO COPY", "color_rgb565": 65535, "scale": 2 },
+            { "op": "present" }
+        ]),
+    );
+    let _ = call_hw_action(&mut admin, "draw", draw_args)?;
+    let t0 = std::time::Instant::now();
+    while sim_bridge.frame_seq() == seq_before_draw && t0.elapsed() < Duration::from_millis(500) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let draw_latency = t0.elapsed();
+    let coral_rgba = sim_bridge
+        .snapshot_rgba()
+        .ok_or("expected coral snapshot over SHM")?;
+    assert_eq!(
+        &coral_rgba[0..4],
+        &expected_coral,
+        "expected coral pixel (0,0) over SHM"
+    );
+    assert!(
+        draw_latency < Duration::from_millis(50),
+        "SHM frame delivery latency {draw_latency:?} exceeded 50 ms budget"
+    );
+
+    // Release lease -> standby HUD returns over SHM within <50 ms.
+    let expected_standby = owo_hw_broker::sim_window::render_standby_hud_rgba();
+    let seq_before_rel = sim_bridge.frame_seq();
+    let mut rel = Map::new();
+    rel.insert("lease_id".into(), json!(lease_id));
+    rel.insert("owner_id".into(), json!("ac1-owner"));
+    let _ = call_hw_action(&mut admin, "lease_release", rel)?;
+    let t_rel = std::time::Instant::now();
+    while sim_bridge.frame_seq() == seq_before_rel && t_rel.elapsed() < Duration::from_millis(500) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let release_latency = t_rel.elapsed();
+    let standby_rgba = sim_bridge
+        .snapshot_rgba()
+        .ok_or("expected standby HUD snapshot over SHM")?;
+    assert_eq!(
+        standby_rgba, expected_standby,
+        "lease release must restore standby HUD over SHM"
+    );
+    assert!(
+        release_latency < Duration::from_millis(50),
+        "standby HUD return latency {release_latency:?} exceeded 50 ms budget"
+    );
+
+    // Zero /tmp/owo-hw-sim-attach-*.png files created, zero hw.status / hw.capture poll RPCs!
+    assert_eq!(
+        count_tmp_sim_attach_pngs(),
+        tmp_pngs_before,
+        "DisplayFrameStream SHM must create 0 /tmp/owo-hw-sim-attach-*.png files"
+    );
+    {
+        let guard = broker_arc.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(
+            guard.status_rpc_count(),
+            0,
+            "steady-state --sim-attach must issue 0 hw.status poll RPCs"
+        );
+        assert_eq!(
+            guard.capture_rpc_count(),
+            0,
+            "steady-state --sim-attach must issue 0 hw.capture poll RPCs"
+        );
+    }
+
+    sim_stop.store(true, Ordering::Release);
+    sim_waker.wake()?;
+    sim_thread.join().map_err(|_| "sim thread panicked")??;
+    broker_stop.store(true, Ordering::Release);
+    broker_waker.wake()?;
+    broker_thread
+        .join()
+        .map_err(|_| "broker thread panicked")??;
+    drop(admin);
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn zero_hz_idle_broker_and_sim_attach_wake_strictly_on_draw_and_key() -> TestResult {
+    let tmp = unique_tmp_dir("shm-ac2")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let sock_path = tmp.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let mut broker_inner = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            owo_home: Some(tmp.clone()),
+            socket_path: Some(sock_path.clone()),
+            psram_budget_bytes: 256 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+    let _ = broker_inner.advance_ms(USB_SETTLE_DELAY_MS + 10);
+    let broker_wakeups = broker_inner.session_wakeups_handle();
+    let broker_arc = Arc::new(Mutex::new(broker_inner));
+
+    let broker_wake = WakePipe::new()?;
+    let broker_waker = broker_wake.waker();
+    let broker_wake_fd = broker_wake.read_fd();
+    let broker_stop = Arc::new(AtomicBool::new(false));
+    let broker_thread = {
+        let sock = sock_path.clone();
+        let brk = Arc::clone(&broker_arc);
+        let st = Arc::clone(&broker_stop);
+        thread::spawn(move || run_owod_service_loop_with_wake(&sock, brk, &st, Some(broker_wake_fd)))
+    };
+
+    let mut admin = handshake_hw_client(&sock_path)?;
+    let pid = std::process::id().max(1);
+    let mut acq = Map::new();
+    acq.insert("tier".into(), json!(0));
+    acq.insert("owner_id".into(), json!("ac2-owner"));
+    acq.insert("owner_pid".into(), json!(pid));
+    acq.insert("pidversion".into(), json!(1));
+    acq.insert("ttl_ms".into(), json!(30_000));
+    let lease = call_hw_action(&mut admin, "lease_acquire", acq)?;
+    let lease_id = lease
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .ok_or("missing lease_id")?
+        .to_owned();
+
+    let sim_wake = WakePipe::new()?;
+    let sim_waker = sim_wake.waker();
+    let sim_wake_fd = sim_wake.read_fd();
+    let sim_stop = Arc::new(AtomicBool::new(false));
+    let sim_wakeups = Arc::new(AtomicU64::new(0));
+    let sim_bridge = Arc::new(SimWindowBridge::new_client());
+    let sim_thread = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&sim_bridge);
+        let st = Arc::clone(&sim_stop);
+        let cnt = Arc::clone(&sim_wakeups);
+        thread::spawn(move || {
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd), Some(&cnt))
+        })
+    };
+
+    let attach_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < attach_deadline {
+        if sim_bridge.is_available() && sim_bridge.frame_seq() >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sim_bridge.is_available());
+    // Let initial attach notifications settle cleanly before sampling the 2-second idle window.
+    thread::sleep(Duration::from_millis(80));
+
+    let broker_before = broker_wakeups.load(Ordering::Acquire);
+    let sim_before = sim_wakeups.load(Ordering::Acquire);
+    thread::sleep(Duration::from_secs(2));
+    let broker_after = broker_wakeups.load(Ordering::Acquire);
+    let sim_after = sim_wakeups.load(Ordering::Acquire);
+    assert_eq!(
+        broker_after - broker_before,
+        0,
+        "idle owo-hw-broker reactor must record 0 wakeups over 2-second idle window (before={broker_before}, after={broker_after})"
+    );
+    assert_eq!(
+        sim_after - sim_before,
+        0,
+        "idle --sim-attach reactor must record 0 wakeups over 2-second idle window (before={sim_before}, after={sim_after})"
+    );
+
+    // 1. Single hw.draw wakes --sim-attach within <50 ms.
+    let lime = rgb8_to_rgb565(80, 220, 120);
+    let expected_lime = owo_hw_broker::rgb565_to_rgba8(lime);
+    let seq_before_draw = sim_bridge.frame_seq();
+    let mut draw_args = Map::new();
+    draw_args.insert("lease_id".into(), json!(lease_id));
+    draw_args.insert(
+        "commands".into(),
+        json!([
+            { "op": "clear", "color_rgb565": lime },
+            { "op": "present" }
+        ]),
+    );
+    let _ = call_hw_action(&mut admin, "draw", draw_args)?;
+    let t_draw = std::time::Instant::now();
+    while sim_bridge.frame_seq() == seq_before_draw && t_draw.elapsed() < Duration::from_millis(500)
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let draw_wake_latency = t_draw.elapsed();
+    let lime_rgba = sim_bridge
+        .snapshot_rgba()
+        .ok_or("expected lime snapshot over SHM")?;
+    assert_eq!(
+        &lime_rgba[0..4],
+        &expected_lime,
+        "hw.draw must wake idle --sim-attach over SHM"
+    );
+    assert!(
+        draw_wake_latency < Duration::from_millis(50),
+        "draw wakeup latency {draw_wake_latency:?} exceeded 50 ms budget"
+    );
+
+    // 2. K2 press + release wakes broker within <50 ms.
+    let pad_before = broker_arc
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .pad()
+        .events_emitted();
+    let t_key = std::time::Instant::now();
+    assert!(sim_bridge.push_key_event(PadKey::K2, true));
+    assert!(sim_bridge.push_key_event(PadKey::K2, false));
+    let mut saw_k2 = false;
+    while t_key.elapsed() < Duration::from_millis(250) {
+        let pad_now = broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .pad()
+            .events_emitted();
+        if pad_now >= pad_before + 2 {
+            saw_k2 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(saw_k2, "K2 press/release must wake idle broker immediately");
+    assert!(
+        t_key.elapsed() < Duration::from_millis(50),
+        "K2 key wakeup latency {:?} exceeded 50 ms budget",
+        t_key.elapsed()
+    );
+
+    sim_stop.store(true, Ordering::Release);
+    sim_waker.wake()?;
+    sim_thread.join().map_err(|_| "sim thread panicked")??;
+    broker_stop.store(true, Ordering::Release);
+    broker_waker.wake()?;
+    broker_thread
+        .join()
+        .map_err(|_| "broker thread panicked")??;
+    drop(admin);
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn malformed_and_non_shm_stream_open_drains_fds_and_disconnect_reconnect_resets_keys() -> TestResult {
+    let tmp = unique_tmp_dir("shm-ac4")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let sock_path = tmp.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let mut broker_inner = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            owo_home: Some(tmp.clone()),
+            socket_path: Some(sock_path.clone()),
+            psram_budget_bytes: 256 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+    let _ = broker_inner.advance_ms(USB_SETTLE_DELAY_MS + 10);
+    let broker_arc = Arc::new(Mutex::new(broker_inner));
+
+    let broker_wake = WakePipe::new()?;
+    let broker_waker = broker_wake.waker();
+    let broker_wake_fd = broker_wake.read_fd();
+    let broker_stop = Arc::new(AtomicBool::new(false));
+    let broker_thread = {
+        let sock = sock_path.clone();
+        let brk = Arc::clone(&broker_arc);
+        let st = Arc::clone(&broker_stop);
+        thread::spawn(move || run_owod_service_loop_with_wake(&sock, brk, &st, Some(broker_wake_fd)))
+    };
+
+    let mut admin = handshake_hw_client(&sock_path)?;
+
+    // Attach one legitimate simulator viewer.
+    let sim_wake = WakePipe::new()?;
+    let sim_wake_fd = sim_wake.read_fd();
+    let sim_stop = Arc::new(AtomicBool::new(false));
+    let sim_bridge = Arc::new(SimWindowBridge::new_client());
+    let sim_thread = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&sim_bridge);
+        let st = Arc::clone(&sim_stop);
+        thread::spawn(move || {
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd), None)
+        })
+    };
+    let attach_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < attach_deadline {
+        if sim_bridge.is_available()
+            && broker_arc
+                .lock()
+                .map_err(|_| "lock poisoned")?
+                .display_stream_count()
+                == 1
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sim_bridge.is_available());
+
+    // Hold K1 down in the attached simulator viewer before sending malformed stream.open calls.
+    assert!(sim_bridge.push_key_event(PadKey::K1, true));
+    assert_eq!(sim_bridge.pressed_mask(), PadKey::K1.bit());
+    let key_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < key_deadline {
+        if broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .pad()
+            .events_emitted()
+            >= 1
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Open a separate SCM_RIGHTS-capable client to send malformed/non-shm stream.open requests.
+    let pid = std::process::id().max(1);
+    let mut attacker = owo_ctl::DaemonHost::connect(
+        &sock_path,
+        Duration::from_secs(5),
+        &owo_ctl::PeerAuthPolicy::default(),
+        &HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                service_id: None,
+                version: "2.0.0".to_owned(),
+                pid,
+                instance_id: format!("ac4-probe-{pid}"),
+            },
+            capabilities: vec!["commands".into(), "streams".into()],
+            features: vec![FEATURE_SCM_RIGHTS.into()],
+            required_features: Vec::new(),
+        },
+        owo_ctl::SyncCursor::new(),
+    )?;
+
+    // Acquire a Tier 0 lease so we can verify hw.draw continuity after every rejected stream.open.
+    let mut acq = Map::new();
+    acq.insert("tier".into(), json!(0));
+    acq.insert("owner_id".into(), json!("ac4-owner"));
+    acq.insert("owner_pid".into(), json!(pid));
+    acq.insert("pidversion".into(), json!(1));
+    acq.insert("ttl_ms".into(), json!(30_000));
+    let lease = call_hw_action(&mut admin, "lease_acquire", acq)?;
+    let lease_id = lease
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .ok_or("missing lease_id")?
+        .to_owned();
+
+    let bad_requests = [
+        // 1. Non-shm socketpair stream.open (requires draining S_IFSOCK SCM_RIGHTS FD).
+        (
+            StreamOpenParams {
+                service_id: HW_SERVICE_ID.to_owned(),
+                purpose: DISPLAY_STREAM_PURPOSE.to_owned(),
+                transports: vec![StreamTransport::Fd],
+                fd_kind: Some(StreamFdKind::Socket),
+                max_bytes: None,
+                host_id: None,
+                extra: Map::new(),
+            },
+            Some(StreamFdKind::Socket),
+        ),
+        // 2. Wrong-purpose shm stream.open (requires draining S_IFREG unlinked SHM FD).
+        (
+            StreamOpenParams {
+                service_id: HW_SERVICE_ID.to_owned(),
+                purpose: "hw.wrong_purpose".to_owned(),
+                transports: vec![StreamTransport::Shm],
+                fd_kind: Some(StreamFdKind::Shm),
+                max_bytes: Some(4_096),
+                host_id: None,
+                extra: Map::new(),
+            },
+            Some(StreamFdKind::Shm),
+        ),
+        // 3. Undersized shm stream.open with valid purpose (< 1,080,028 B).
+        (
+            StreamOpenParams {
+                service_id: HW_SERVICE_ID.to_owned(),
+                purpose: DISPLAY_STREAM_PURPOSE.to_owned(),
+                transports: vec![StreamTransport::Shm],
+                fd_kind: Some(StreamFdKind::Shm),
+                max_bytes: Some(256),
+                host_id: None,
+                extra: Map::new(),
+            },
+            Some(StreamFdKind::Shm),
+        ),
+        // 4. Unsupported inband stream.open (no SCM_RIGHTS FD attached).
+        (
+            StreamOpenParams {
+                service_id: HW_SERVICE_ID.to_owned(),
+                purpose: DISPLAY_STREAM_PURPOSE.to_owned(),
+                transports: vec![StreamTransport::Inband],
+                fd_kind: None,
+                max_bytes: None,
+                host_id: None,
+                extra: Map::new(),
+            },
+            None,
+        ),
+    ];
+
+    for (idx, (req, expected_caller_fd)) in bad_requests.into_iter().enumerate() {
+        let req_map: Map<String, Value> = serde_json::from_value(serde_json::to_value(&req)?)?;
+        let _ = attacker.call("stream.open", req_map)?;
+        if let Some(kind) = expected_caller_fd {
+            let raw_fd = attacker.raw_fd().ok_or("missing attacker fd")?;
+            let _ = owo_ctl::drain_stream_fd(raw_fd, kind)?;
+        }
+        // Subsequent hw.status and hw.draw MUST succeed cleanly with zero frame desync!
+        let st = call_hw_action(&mut admin, "status", Map::new())?;
+        assert_eq!(st.get("service_id").and_then(Value::as_str), Some("hw"));
+        let mut draw_args = Map::new();
+        draw_args.insert("lease_id".into(), json!(lease_id));
+        draw_args.insert(
+            "commands".into(),
+            json!([
+                { "op": "clear", "color_rgb565": (idx as u16).saturating_add(10) },
+                { "op": "present" }
+            ]),
+        );
+        let dr = call_hw_action(&mut admin, "draw", draw_args)?;
+        assert_eq!(dr.get("visible").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            broker_arc
+                .lock()
+                .map_err(|_| "lock poisoned")?
+                .display_stream_count(),
+            1,
+            "rejected stream.open #{idx} must not leak viewer slots"
+        );
+    }
+
+    // Abruptly tear down `owod` hub while viewer holds K1 -> viewer clears pressed_mask,
+    // drops queued keys, marks available = false, and broker clears viewers cleanly!
+    drop(attacker);
+    drop(admin);
+    server.stop();
+
+    sim_thread.join().map_err(|_| "sim thread panicked")??;
+    assert!(!sim_bridge.is_available());
+    assert_eq!(sim_bridge.pressed_mask(), 0);
+    assert!(!sim_bridge.has_pending_keys());
+    // Offline key presses are rejected and never queued for replay on reconnect.
+    assert!(!sim_bridge.push_key_event(PadKey::K2, true));
+    assert!(!sim_bridge.has_pending_keys());
+
+    // Restart a fresh `owod` hub on the same socket -> broker & sim-attach reconnect cleanly
+    // without replaying stale offline keys!
+    let pad_before_reconnect = broker_arc
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .pad()
+        .events_emitted();
+    let hub2 = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server2 = HubServer::bind(&sock_path, hub2)?;
+    let mut admin2 = handshake_hw_client(&sock_path)?;
+
+    let sim_wake2 = WakePipe::new()?;
+    let sim_waker2 = sim_wake2.waker();
+    let sim_wake_fd2 = sim_wake2.read_fd();
+    let sim_stop2 = Arc::new(AtomicBool::new(false));
+    let sim_thread2 = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&sim_bridge);
+        let st = Arc::clone(&sim_stop2);
+        thread::spawn(move || {
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(sim_wake_fd2), None)
+        })
+    };
+    let reconn_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < reconn_deadline {
+        if sim_bridge.is_available()
+            && broker_arc
+                .lock()
+                .map_err(|_| "lock poisoned")?
+                .display_stream_count()
+                == 1
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sim_bridge.is_available());
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .pad()
+            .events_emitted(),
+        pad_before_reconnect,
+        "reconnect must not replay stale offline keys"
+    );
+    let _ = call_hw_action(&mut admin2, "status", Map::new())?;
+
+    sim_stop2.store(true, Ordering::Release);
+    sim_waker2.wake()?;
+    sim_thread2.join().map_err(|_| "sim2 thread panicked")??;
+    broker_stop.store(true, Ordering::Release);
+    broker_waker.wake()?;
+    broker_thread
+        .join()
+        .map_err(|_| "broker thread panicked")??;
+    drop(admin2);
+    server2.stop();
+    Ok(())
+}
+
+#[test]
+fn soak_60fps_draw_burst_concurrent_viewers_and_owod_restart_reconnect() -> TestResult {
+    let tmp = unique_tmp_dir("shm-soak")?;
+    let _cleanup = DirCleanup(tmp.clone());
+    let sock_path = tmp.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let mut broker_inner = HwBroker::new(
+        HwBrokerConfig {
+            virtual_pad: true,
+            virtual_terminal: true,
+            owo_home: Some(tmp.clone()),
+            socket_path: Some(sock_path.clone()),
+            psram_budget_bytes: 256 * 1024,
+            live_os_proc_watch: false,
+        },
+        clock,
+    )?;
+    let _ = broker_inner.advance_ms(USB_SETTLE_DELAY_MS + 10);
+    let broker_arc = Arc::new(Mutex::new(broker_inner));
+
+    let broker_wake = WakePipe::new()?;
+    let broker_waker = broker_wake.waker();
+    let broker_wake_fd = broker_wake.read_fd();
+    let broker_stop = Arc::new(AtomicBool::new(false));
+    let broker_thread = {
+        let sock = sock_path.clone();
+        let brk = Arc::clone(&broker_arc);
+        let st = Arc::clone(&broker_stop);
+        thread::spawn(move || run_owod_service_loop_with_wake(&sock, brk, &st, Some(broker_wake_fd)))
+    };
+
+    let mut admin = handshake_hw_client(&sock_path)?;
+    let pid = std::process::id().max(1);
+    let mut acq = Map::new();
+    acq.insert("tier".into(), json!(0));
+    acq.insert("owner_id".into(), json!("soak-owner"));
+    acq.insert("owner_pid".into(), json!(pid));
+    acq.insert("pidversion".into(), json!(1));
+    acq.insert("ttl_ms".into(), json!(30_000));
+    let lease = call_hw_action(&mut admin, "lease_acquire", acq)?;
+    let lease_id = lease
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .ok_or("missing lease_id")?
+        .to_owned();
+
+    // Attach viewer 1 for the entire 60-frame burst.
+    let v1_wake = WakePipe::new()?;
+    let v1_waker = v1_wake.waker();
+    let v1_wake_fd = v1_wake.read_fd();
+    let v1_stop = Arc::new(AtomicBool::new(false));
+    let v1_bridge = Arc::new(SimWindowBridge::new_client());
+    let v1_thread = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&v1_bridge);
+        let st = Arc::clone(&v1_stop);
+        thread::spawn(move || {
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(v1_wake_fd), None)
+        })
+    };
+    let v1_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !v1_bridge.is_available() && std::time::Instant::now() < v1_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(v1_bridge.is_available());
+
+    // Spawn viewer 2 mid-burst and detach it mid-burst to stress concurrent attach/detach.
+    struct SoakViewer {
+        stop: Arc<AtomicBool>,
+        waker: owo_ctl::WakePipeWaker,
+        _wake: WakePipe,
+        bridge: Arc<SimWindowBridge>,
+        handle: thread::JoinHandle<Result<(), HwError>>,
+    }
+    let mut v2_handle: Option<SoakViewer> = None;
+
+    let mut last_color = 0u16;
+    for frame_idx in 0..60u16 {
+        if frame_idx == 15 {
+            let w2 = WakePipe::new()?;
+            let w2_waker = w2.waker();
+            let w2_fd = w2.read_fd();
+            let s2 = Arc::new(AtomicBool::new(false));
+            let b2 = Arc::new(SimWindowBridge::new_client());
+            let sock = sock_path.clone();
+            let b2_bg = Arc::clone(&b2);
+            let s2_bg = Arc::clone(&s2);
+            let h2 = thread::spawn(move || {
+                run_sim_attach_client_loop_with_wake(&sock, b2_bg, &s2_bg, Some(w2_fd), None)
+            });
+            v2_handle = Some(SoakViewer {
+                stop: s2,
+                waker: w2_waker,
+                _wake: w2,
+                bridge: b2,
+                handle: h2,
+            });
+        }
+        if frame_idx == 45 {
+            if let Some(v2) = v2_handle.take() {
+                v2.stop.store(true, Ordering::Release);
+                v2.waker.wake()?;
+                v2.handle.join().map_err(|_| "v2 thread panicked")??;
+                assert!(!v2.bridge.is_available());
+            }
+        }
+
+        let r = ((frame_idx * 4) % 248) as u8;
+        let g = ((frame_idx * 7 + 40) % 248) as u8;
+        let b = ((frame_idx * 11 + 80) % 248) as u8;
+        last_color = rgb8_to_rgb565(r, g, b);
+        let mut draw_args = Map::new();
+        draw_args.insert("lease_id".into(), json!(lease_id));
+        draw_args.insert(
+            "commands".into(),
+            json!([
+                { "op": "clear", "color_rgb565": last_color },
+                { "op": "present" }
+            ]),
+        );
+        let _ = call_hw_action(&mut admin, "draw", draw_args)?;
+
+        // Every sampled frame from viewer 1 must be a completely uniform non-torn solid color!
+        if let Some(rgba) = v1_bridge.snapshot_rgba() {
+            let first = &rgba[0..4];
+            let last = &rgba[rgba.len() - 4..];
+            if rgba != owo_hw_broker::sim_window::render_standby_hud_rgba() {
+                assert_eq!(
+                    first, last,
+                    "seqlock read at burst frame {frame_idx} must never tear between first and last pixel"
+                );
+            }
+        }
+    }
+
+    // Final quiescent frame on viewer 1 must match exact final burst color.
+    let expected_final = owo_hw_broker::rgb565_to_rgba8(last_color);
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut matched_final = false;
+    while std::time::Instant::now() < settle_deadline {
+        if let Some(rgba) = v1_bridge.snapshot_rgba() {
+            if rgba[0..4] == expected_final && rgba[rgba.len() - 4..] == expected_final {
+                matched_final = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matched_final, "viewer 1 must converge to exact final burst frame");
+
+    // Restart `owod` -> verify broker reclaims all SHM viewer mappings and viewer re-attaches cleanly.
+    drop(admin);
+    server.stop();
+    v1_thread.join().map_err(|_| "v1 thread panicked")??;
+    assert!(!v1_bridge.is_available());
+
+    let clear_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < clear_deadline {
+        if broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count()
+            == 0
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count(),
+        0,
+        "hub restart must reclaim all SHM viewer slots cleanly"
+    );
+
+    let hub2 = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server2 = HubServer::bind(&sock_path, hub2)?;
+    let _admin2 = handshake_hw_client(&sock_path)?;
+    let v1_wake2 = WakePipe::new()?;
+    let v1_waker2 = v1_wake2.waker();
+    let v1_wake_fd2 = v1_wake2.read_fd();
+    let v1_stop2 = Arc::new(AtomicBool::new(false));
+    let v1_thread2 = {
+        let sock = sock_path.clone();
+        let br = Arc::clone(&v1_bridge);
+        let st = Arc::clone(&v1_stop2);
+        thread::spawn(move || {
+            run_sim_attach_client_loop_with_wake(&sock, br, &st, Some(v1_wake_fd2), None)
+        })
+    };
+    let reconn_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !v1_bridge.is_available() && std::time::Instant::now() < reconn_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(v1_bridge.is_available());
+    assert_eq!(
+        broker_arc
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .display_stream_count(),
+        1
+    );
+
+    v1_stop2.store(true, Ordering::Release);
+    v1_waker2.wake()?;
+    v1_thread2.join().map_err(|_| "v1 reconn thread panicked")??;
+    drop(v1_waker);
+    drop(v1_wake);
+    broker_stop.store(true, Ordering::Release);
+    broker_waker.wake()?;
+    broker_thread
+        .join()
+        .map_err(|_| "broker thread panicked")??;
+    server2.stop();
     Ok(())
 }
