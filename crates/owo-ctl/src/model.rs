@@ -2615,6 +2615,8 @@ pub struct ConfigSetParams {
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_token: Option<String>,
     #[serde(default, flatten)]
     pub extra: Map<String, Value>,
@@ -2676,6 +2678,9 @@ impl ConfigSetParams {
             && !is_valid_job_id(bid)
         {
             return Err(CtlError::InvalidParams(format!("invalid batch_id '{bid}'")));
+        }
+        if let Some(ref key) = self.idempotency_key {
+            crate::operate::validate_idempotency_key(key)?;
         }
         if let Some(ref token) = self.approval_token
             && !is_valid_approval_id(token)

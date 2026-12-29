@@ -615,6 +615,7 @@ pub struct HwBroker {
     capture_seq: u64,
     status_rpc_count: u64,
     capture_rpc_count: u64,
+    lease_acquire_count: u64,
     last_tone: Option<ToneSnapshot>,
     display_streams: DisplayFrameStreamHub,
     pending_frame_doorbell: Option<(u64, bool)>,
@@ -766,6 +767,7 @@ impl HwBroker {
             capture_seq: 0,
             status_rpc_count: 0,
             capture_rpc_count: 0,
+            lease_acquire_count: 0,
             last_tone: None,
             display_streams: DisplayFrameStreamHub::default(),
             pending_frame_doorbell: None,
@@ -832,6 +834,12 @@ impl HwBroker {
     #[must_use]
     pub const fn capture_rpc_count(&self) -> u64 {
         self.capture_rpc_count
+    }
+
+    /// Total committed `hw.lease_acquire` mutations (new grants and renewals) applied to the lease stack.
+    #[must_use]
+    pub const fn lease_acquire_count(&self) -> u64 {
+        self.lease_acquire_count
     }
 
     fn take_frame_doorbell(&mut self) -> Option<(u64, bool)> {
@@ -1268,6 +1276,7 @@ impl HwBroker {
         let _ = self.sweep_expired_and_apply(now)?;
         let (lease, tr) = self.leases.acquire(params, now)?;
         let _ = self.apply_lease_transition(&tr, now)?;
+        self.lease_acquire_count = self.lease_acquire_count.saturating_add(1);
         Ok((lease, tr))
     }
 

@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_buddyd::{BuddyService, BuddyServiceConfig, run_owod_service_loop as run_buddy_loop};
+use owo_ctl::fuzz::{SplitMix64, shrink_failing_sequence};
 use owo_ctl::{
     AbilityManifest, ClientIdentity, Clock, CommandSpec, CtlClient, Envelope, EventSpec,
     EventSubscribeParams, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams, InjectBatchParams,
@@ -1214,31 +1215,6 @@ fn display_pack_store_serves_both_windowed_and_headless_modes() -> TestResult {
     Ok(())
 }
 
-/// Deterministic SplitMix64 PRNG for seeded Tier 4 stateful fuzzing (zero external deps).
-#[derive(Clone, Debug)]
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-        usize::try_from(self.next_u64() % (bound as u64)).unwrap_or(0)
-    }
-}
-
 /// Stateful operations mixed by the Tier 4 seeded sequence fuzzer across `MuxRuntime`,
 /// `WorkspaceDataEngine<FakeHostProbe, ManualClock>`, `ShmRegion`, `DisplayPackStore`, and
 /// `RecordingHostEffectExecutor`.
@@ -1999,58 +1975,6 @@ fn run_tier4_fuzz_sequence(
         unlock_successes,
         unlock_refusals,
     })
-}
-
-/// Delta-debugger minimal-sequence shrinker (`ddmin` + 1-minimal backward pass).
-/// Reduces any failing `FuzzOp` sequence to a 1-minimal reproducer under `predicate`.
-fn shrink_failing_sequence(
-    initial: &[FuzzOp],
-    mut fails: impl FnMut(&[FuzzOp]) -> bool,
-) -> Vec<FuzzOp> {
-    let mut best = initial.to_vec();
-    if best.len() <= 1 || !fails(&best) {
-        return best;
-    }
-    // Phase 1: coarse chunk removal (halving granularity).
-    let mut chunk = best.len() / 2;
-    while chunk >= 1 {
-        let mut i = 0;
-        let mut shrunk_in_round = false;
-        while i < best.len() && best.len() > 1 {
-            let end = (i + chunk).min(best.len());
-            let mut candidate = Vec::with_capacity(best.len() - (end - i));
-            candidate.extend_from_slice(&best[..i]);
-            candidate.extend_from_slice(&best[end..]);
-            if !candidate.is_empty() && fails(&candidate) {
-                best = candidate;
-                shrunk_in_round = true;
-            } else {
-                i += chunk;
-            }
-        }
-        if !shrunk_in_round {
-            chunk /= 2;
-        }
-    }
-    // Phase 2: 1-minimal pass until fixpoint.
-    loop {
-        let mut removed = false;
-        let mut idx = best.len();
-        while idx > 0 && best.len() > 1 {
-            idx -= 1;
-            let mut candidate = best.clone();
-            candidate.remove(idx);
-            if fails(&candidate) {
-                best = candidate;
-                removed = true;
-                break;
-            }
-        }
-        if !removed {
-            break;
-        }
-    }
-    best
 }
 
 #[test]

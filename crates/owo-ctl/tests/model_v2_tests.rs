@@ -1044,6 +1044,7 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         expected_rev: Some(12),
         batch_id: Some("bat_0123456789abcdef".into()),
         dry_run: false,
+        idempotency_key: None,
         approval_token: None,
         extra: Map::new(),
     };

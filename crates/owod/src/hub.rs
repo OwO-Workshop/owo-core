@@ -24,10 +24,12 @@ use owo_ctl::{
     encode_frame, encode_inband_frame, is_legacy_secret_key, is_valid_service_id,
     parse_wire_header, recv_stream_fd, redact_fields, send_stream_fd,
     validate_peering_notification, validate_product_write_scope, AbilitiesGetParams,
-    BorrowedRawEnvelope, Clock, ComponentListParams, ConfigSetEntry, ConfigSetParams, CtlError, CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams,
+    BorrowedRawEnvelope, CallerIdentity, Clock, ComponentListParams, ConfigSetEntry,
+    ConfigSetParams, CtlError, CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams,
     EventSubscribeParams, FrameDecoder, FrameHeaderKind, HealthReportParams,
     HelloHandshakeOutcome, HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode,
-    InbandFrame, InflightTracker, LogLevel, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
+    IdempotencyAbortGuard, IdempotencyDecision, IdempotencyTable, InbandFrame, InflightTracker,
+    LogLevel, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
     ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams, ResolvedPeerAuth, RpcCancelParams,
     RpcCancelResult, ServerConfig, ServiceCallParams, ServiceHealthStatus, StateDeltaParams,
     StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams, StreamCreditParams,
@@ -1213,6 +1215,7 @@ pub struct MicrokernelHub {
     config_store: Arc<Mutex<ConfigStore>>,
     config_rev: Arc<AtomicU64>,
     approval_store: Arc<Mutex<ApprovalStore>>,
+    config_idempotency: Arc<Mutex<IdempotencyTable>>,
     state_table: StateTable,
     event_bus: EventBus,
     log_store: Arc<LogStore>,
@@ -1307,6 +1310,7 @@ impl MicrokernelHub {
             config_store: Arc::new(Mutex::new(config_store)),
             config_rev: Arc::new(AtomicU64::new(initial_config_rev)),
             approval_store: Arc::new(Mutex::new(ApprovalStore::new(approvals_dir))),
+            config_idempotency: Arc::new(Mutex::new(IdempotencyTable::default())),
             state_table,
             event_bus,
             log_store: Arc::new(log_store),
@@ -1563,18 +1567,14 @@ impl MicrokernelHub {
         });
     }
 
-    fn config_store_handles(
-        &self,
-    ) -> (
-        Arc<Mutex<ConfigStore>>,
-        Arc<AtomicU64>,
-        Arc<Mutex<ApprovalStore>>,
-    ) {
-        (
-            Arc::clone(&self.config_store),
-            Arc::clone(&self.config_rev),
-            Arc::clone(&self.approval_store),
-        )
+    fn config_store_handles(&self) -> ConfigHandles {
+        ConfigHandles {
+            store: Arc::clone(&self.config_store),
+            config_rev: Arc::clone(&self.config_rev),
+            approval_store: Arc::clone(&self.approval_store),
+            idempotency: Arc::clone(&self.config_idempotency),
+            clock: Arc::clone(&self.clock),
+        }
     }
 
     /// Shared [`LogStore`] handle for isolated health and writer-fault tests.
@@ -3413,10 +3413,9 @@ impl MicrokernelHub {
             | "config.workspace_list"
             | "config.workspace_resolve" => {
                 let journal_params = is_journaled_config_mutation(method).then(|| params.clone());
+                let handles = self.config_store_handles();
                 let (out, changed) = execute_config_request(
-                    &self.config_store,
-                    &self.config_rev,
-                    &self.approval_store,
+                    &handles,
                     ConfigCallerCtx {
                         role: ctx.role,
                         service_id: ctx.service_id.as_deref(),
@@ -4006,6 +4005,46 @@ struct ConfigCallerCtx<'a> {
     client_id: &'a str,
 }
 
+#[derive(Clone)]
+struct ConfigHandles {
+    store: Arc<Mutex<ConfigStore>>,
+    config_rev: Arc<AtomicU64>,
+    approval_store: Arc<Mutex<ApprovalStore>>,
+    idempotency: Arc<Mutex<IdempotencyTable>>,
+    clock: Arc<dyn Clock + Send + Sync>,
+}
+
+fn canonical_config_set_idempotency_args(
+    entries: &[ConfigSetEntry],
+    expected_rev: Option<u64>,
+    batch_id: Option<&str>,
+    dry_run: bool,
+) -> Map<String, Value> {
+    let mut sorted: BTreeMap<&str, &Value> = BTreeMap::new();
+    for entry in entries {
+        sorted.insert(entry.key.as_str(), &entry.value);
+    }
+    let entries_arr: Vec<Value> = sorted
+        .into_iter()
+        .map(|(k, v)| {
+            let mut obj = Map::new();
+            obj.insert("key".into(), Value::String(k.to_owned()));
+            obj.insert("value".into(), v.clone());
+            Value::Object(obj)
+        })
+        .collect();
+    let mut args = Map::new();
+    args.insert("entries".into(), Value::Array(entries_arr));
+    if let Some(rev) = expected_rev {
+        args.insert("expected_rev".into(), Value::from(rev));
+    }
+    if let Some(bid) = batch_id {
+        args.insert("batch_id".into(), Value::String(bid.to_owned()));
+    }
+    args.insert("dry_run".into(), Value::Bool(dry_run));
+    args
+}
+
 fn apply_gated_config_entries(
     cfg: &mut ConfigStore,
     approval_store: &Arc<Mutex<ApprovalStore>>,
@@ -4080,12 +4119,10 @@ fn apply_gated_config_entries(
     }
 }
 
-/// Executes a `config.*` request against `store` without requiring a `MicrokernelHub` lock,
+/// Executes a `config.*` request against `handles.store` without requiring a `MicrokernelHub` lock,
 /// keeping `config_rev` synchronized for lock-free `hello_snapshot()` / `health_snapshot()`.
 fn execute_config_request(
-    store: &Arc<Mutex<ConfigStore>>,
-    config_rev: &Arc<AtomicU64>,
-    approval_store: &Arc<Mutex<ApprovalStore>>,
+    handles: &ConfigHandles,
     caller: ConfigCallerCtx<'_>,
     method: &str,
     params: Map<String, Value>,
@@ -4096,6 +4133,97 @@ fn execute_config_request(
         caller_pid,
         client_id,
     } = caller;
+    let store = &handles.store;
+    let config_rev = &handles.config_rev;
+    let approval_store = &handles.approval_store;
+    if method == "config.set" {
+        let parsed: ConfigSetParams = parse_params(params, method)?;
+        parsed.validate()?;
+        let entries = if !parsed.entries.is_empty() {
+            parsed.entries
+        } else if let Some(patch) = parsed.patch.or(parsed.config) {
+            patch
+                .into_iter()
+                .map(|(key, value)| ConfigSetEntry {
+                    key,
+                    value,
+                    extra: Map::new(),
+                })
+                .collect()
+        } else {
+            return Err(CtlError::InvalidParams(
+                "config.set requires entries, patch, or config".into(),
+            ));
+        };
+
+        let mut idem_guard = if let Some(ref ik) = parsed.idempotency_key {
+            let caller_identity = CallerIdentity {
+                pid: Some(caller_pid),
+                service_id: service_id.map(str::to_owned),
+                role: Some(role),
+            };
+            let args_map = canonical_config_set_idempotency_args(
+                &entries,
+                parsed.expected_rev,
+                parsed.batch_id.as_deref(),
+                parsed.dry_run,
+            );
+            let now_ms = handles.clock.now_ms();
+            let decision = {
+                let mut table = handles
+                    .idempotency
+                    .lock()
+                    .map_err(|_| CtlError::LockPoisoned)?;
+                table.begin(&caller_identity, "config.set", ik, &args_map, now_ms)
+            };
+            match decision {
+                IdempotencyDecision::ReplayOk(cached) => return Ok((cached, None)),
+                IdempotencyDecision::ReplayErr(err)
+                | IdempotencyDecision::InFlight(err)
+                | IdempotencyDecision::Conflict(err) => return Err(CtlError::Remote(err)),
+                IdempotencyDecision::Execute(reservation) => Some(IdempotencyAbortGuard::new(
+                    Arc::clone(&handles.idempotency),
+                    Some(reservation),
+                )),
+            }
+        } else {
+            None
+        };
+
+        let actor_id = service_id.unwrap_or(client_id).to_owned();
+        let origin_client_id = parsed.client_id.or_else(|| Some(client_id.to_owned()));
+        let exec_res: Result<(Map<String, Value>, Option<ConfigWriteOutcome>), CtlError> = (|| {
+            let mut cfg = store.lock().map_err(|_| CtlError::LockPoisoned)?;
+            let outcome = apply_gated_config_entries(
+                &mut cfg,
+                approval_store,
+                caller,
+                ConfigWriteRequest {
+                    entries,
+                    actor_id,
+                    origin_client_id,
+                    expected_rev: parsed.expected_rev,
+                    batch_id: parsed.batch_id,
+                    tag: None,
+                    dry_run: parsed.dry_run,
+                },
+                false,
+                parsed.approval_token.as_deref(),
+            )?;
+            config_rev.store(outcome.config_rev, Ordering::Release);
+            let out = config_outcome_to_map(&outcome)?;
+            Ok((out, Some(outcome)))
+        })();
+        if let Some(ref mut guard) = idem_guard {
+            let finish_ms = handles.clock.now_ms();
+            match &exec_res {
+                Ok((out, _)) => guard.complete_ok(out.clone(), finish_ms),
+                Err(err) => guard.complete_err(err.to_error_object(), finish_ms),
+            }
+        }
+        return exec_res;
+    }
+
     let mut cfg = store.lock().map_err(|_| CtlError::LockPoisoned)?;
     match method {
         "config.schema" => {
@@ -4131,47 +4259,6 @@ fn execute_config_request(
                 out.insert("config".into(), Value::Object(map));
             }
             Ok((out, None))
-        }
-        "config.set" => {
-            let parsed: ConfigSetParams = parse_params(params, method)?;
-            parsed.validate()?;
-            let entries = if !parsed.entries.is_empty() {
-                parsed.entries
-            } else if let Some(patch) = parsed.patch.or(parsed.config) {
-                patch
-                    .into_iter()
-                    .map(|(key, value)| ConfigSetEntry {
-                        key,
-                        value,
-                        extra: Map::new(),
-                    })
-                    .collect()
-            } else {
-                return Err(CtlError::InvalidParams(
-                    "config.set requires entries, patch, or config".into(),
-                ));
-            };
-            let actor_id = service_id.unwrap_or(client_id).to_owned();
-            let origin_client_id = parsed.client_id.or_else(|| Some(client_id.to_owned()));
-            let outcome = apply_gated_config_entries(
-                &mut cfg,
-                approval_store,
-                caller,
-                ConfigWriteRequest {
-                    entries,
-                    actor_id,
-                    origin_client_id,
-                    expected_rev: parsed.expected_rev,
-                    batch_id: parsed.batch_id,
-                    tag: None,
-                    dry_run: parsed.dry_run,
-                },
-                false,
-                parsed.approval_token.as_deref(),
-            )?;
-            config_rev.store(outcome.config_rev, Ordering::Release);
-            let out = config_outcome_to_map(&outcome)?;
-            Ok((out, Some(outcome)))
         }
         "config.reload" => {
             let lkg = cfg.write_lkg().map_err(config_err_to_ctl)?;
@@ -4492,9 +4579,7 @@ enum WorkerJob {
         peer_token: usize,
         req_id: u64,
         session_id: String,
-        store: Arc<Mutex<ConfigStore>>,
-        config_rev: Arc<AtomicU64>,
-        approval_store: Arc<Mutex<ApprovalStore>>,
+        handles: ConfigHandles,
         role: PeerRole,
         service_id: Option<String>,
         caller_pid: i32,
@@ -4746,9 +4831,7 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
             peer_token,
             req_id,
             session_id,
-            store,
-            config_rev,
-            approval_store,
+            handles,
             role,
             service_id,
             caller_pid,
@@ -4758,9 +4841,7 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
         } => {
             let journal_params = is_journaled_config_mutation(&method).then(|| params.clone());
             match execute_config_request(
-                &store,
-                &config_rev,
-                &approval_store,
+                &handles,
                 ConfigCallerCtx {
                     role,
                     service_id: service_id.as_deref(),
@@ -6325,14 +6406,12 @@ impl ReactorRuntime {
                     }
                 },
                 _ => {
-                    let (store, config_rev, approval_store) = guard.config_store_handles();
+                    let handles = guard.config_store_handles();
                     WorkerJob::ConfigRpc {
                         peer_token: token,
                         req_id,
                         session_id,
-                        store,
-                        config_rev,
-                        approval_store,
+                        handles,
                         role,
                         service_id,
                         caller_pid,
