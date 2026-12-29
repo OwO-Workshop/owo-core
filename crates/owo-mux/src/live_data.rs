@@ -23,7 +23,7 @@ use owo_ctl::agent_profile::{
 };
 use owo_ctl::{
     aggregate_scope_permission, is_permission_denied_io_error, is_permission_denied_message,
-    ArtifactKind, ArtifactRef, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
+    ArtifactKind, ArtifactRef, TccDrState, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
     TccScopeGate, TccScopePermission,
 };
 use serde_json::{Map, Value};
@@ -288,19 +288,34 @@ pub fn format_tcc_paused_status(
 ) -> String {
     let label = folder.display_name().unwrap_or("Protected folder");
     match reason {
+        TccGateBlockReason::DrUnaudited => format!(
+            "{label} access paused (code signature not yet verified). Press ⌘R to audit & unlock, or open ⌘M Health."
+        ),
         TccGateBlockReason::DrUnstable => format!(
             "{label} access paused (unstable code signature). Open ⌘M Health to re-audit & unlock."
         ),
         TccGateBlockReason::PermissionUnapproved => format!(
             "{label} access paused. Press ⌘R or open ⌘M Health to unlock {label} Access."
         ),
-        _ => format!("{label} access paused. Open ⌘M Health to unlock {label} Access."),
+        TccGateBlockReason::EpermLatched => format!(
+            "{label} access paused (macOS denied access). Open ⌘M Health to unlock {label} Access."
+        ),
+        TccGateBlockReason::PermissionDenied => format!(
+            "{label} access denied in macOS Privacy settings. Open ⌘M Health to unlock {label} Access."
+        ),
+        TccGateBlockReason::PermissionNotDetermined => format!(
+            "{label} access not yet granted. Open ⌘M Health to unlock {label} Access."
+        ),
+        TccGateBlockReason::PermissionRestricted => format!(
+            "{label} access restricted by macOS policy. Open ⌘M Health to inspect permissions."
+        ),
     }
 }
 
 /// Synchronizes a [`TccScopeGate`] with the merged `permissions.local` / service permission rows.
-/// Requires `dev.owo.mux` affirmatively `dr_stable == Some(true)` and zero unstable Mux/bare-daemon
-/// rows, and aggregates per-folder status fail-closed (most-restrictive wins).
+/// Maps tri-state DR status (`Unstable` when `dev.owo.mux` or any bare daemon failed audit,
+/// `Stable` when `dev.owo.mux` is affirmatively `dr_stable == Some(true)`, else `Unaudited`)
+/// and aggregates per-folder status fail-closed (most-restrictive wins).
 pub fn sync_tcc_gate_from_permissions(
     gate: &mut TccScopeGate,
     rows: &[PermissionHealthRow],
@@ -311,7 +326,13 @@ pub fn sync_tcc_gate_from_permissions(
     let own_verified_stable = rows
         .iter()
         .any(|r| r.dr_stable == Some(true) && r.bundle_id == "dev.owo.mux");
-    let dr_ok = !any_unstable && own_verified_stable;
+    let dr_state = if any_unstable {
+        TccDrState::Unstable
+    } else if own_verified_stable {
+        TccDrState::Stable
+    } else {
+        TccDrState::Unaudited
+    };
 
     let mut aggregated: BTreeMap<TccProtectedFolder, (TccScopePermission, bool)> = BTreeMap::new();
     for row in rows {
@@ -335,7 +356,7 @@ pub fn sync_tcc_gate_from_permissions(
         aggregated.insert(folder, next);
     }
 
-    gate.apply_permission_snapshot(dr_ok, &aggregated);
+    gate.apply_permission_snapshot(dr_state, &aggregated);
 }
 
 /// Returns the local machine's short hostname (stripping `.local`), falling back to `"localhost"`.
@@ -4506,10 +4527,10 @@ impl LiveDataPoller {
         }
     }
 
-    /// Updates DR stability on the poller's [`TccScopeGate`].
-    pub fn set_tcc_dr_stable(&self, dr_stable: bool) {
+    /// Updates tri-state DR status on the poller's [`TccScopeGate`].
+    pub fn set_tcc_dr_state(&self, dr_state: TccDrState) {
         if let Ok(mut gate) = self.tcc_gate.lock() {
-            gate.set_dr_stable(dr_stable);
+            gate.set_dr_state(dr_state);
         }
     }
 
@@ -5750,12 +5771,18 @@ mod daemon_health_tests {
         };
 
         poller.set_active_workspace("s1".to_owned(), docs_repo.clone());
-        assert!(wait_for_pause(TccGateBlockReason::DrUnstable));
+        assert!(wait_for_pause(TccGateBlockReason::DrUnaudited));
         assert!(wait_for_metrics_tick());
         assert_eq!(art_calls.load(Ordering::SeqCst), 0);
         assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
 
-        poller.set_tcc_dr_stable(true);
+        poller.set_tcc_dr_state(TccDrState::Unstable);
+        poller.trigger_refresh();
+        assert!(wait_for_pause(TccGateBlockReason::DrUnstable));
+        assert_eq!(art_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
+
+        poller.set_tcc_dr_state(TccDrState::Stable);
         poller.trigger_refresh();
         assert!(wait_for_pause(TccGateBlockReason::PermissionUnapproved));
         assert_eq!(art_calls.load(Ordering::SeqCst), 0);
@@ -5833,18 +5860,24 @@ mod daemon_health_tests {
         let mut gate = TccScopeGate::with_home(Some(fake_home));
         assert_eq!(
             scan_workspace_artifacts_gated(&docs_repo, DEFAULT_ARTIFACTS_DIR, 10, &mut gate),
-            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
         );
         assert_eq!(
             scan_workspace_artifacts_gated(&sym_into_docs, DEFAULT_ARTIFACTS_DIR, 10, &mut gate),
-            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
         );
         assert_eq!(
             fetch_workspace_tickets_gated(&docs_repo, &mut gate),
-            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
         );
         assert_eq!(
             fetch_workspace_tickets_gated(&sym_into_docs, &mut gate),
+            Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
+        );
+
+        gate.set_dr_state(TccDrState::Unstable);
+        assert_eq!(
+            fetch_workspace_tickets_gated(&docs_repo, &mut gate),
             Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
         );
 
@@ -5858,6 +5891,7 @@ mod daemon_health_tests {
             .ok_or("obj")?,
         );
         sync_tcc_gate_from_permissions(&mut gate, &partial_rows);
+        assert_eq!(gate.dr_state(), TccDrState::Unaudited);
         assert!(!gate.dr_stable());
 
         let conflicted_rows = parse_auth_permissions_local(
@@ -5895,6 +5929,13 @@ mod daemon_health_tests {
         let tkts = fetch_workspace_tickets_gated(&docs_repo, &mut gate)
             .map_err(|e| format!("unexpected pause: {e:?}"))?;
         assert_eq!(tkts.tickets.len(), 1);
+        assert!(
+            format_tcc_paused_status(
+                TccProtectedFolder::Documents,
+                TccGateBlockReason::DrUnaudited
+            )
+            .contains("code signature not yet verified")
+        );
         assert!(
             format_tcc_paused_status(TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable)
                 .contains("unstable code signature")

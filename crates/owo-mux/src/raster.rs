@@ -3840,7 +3840,7 @@ mod macos_text {
 
                 let mut pen_x = match item.align {
                     TextAlign::Left | TextAlign::CellGrid(_) => rx,
-                    TextAlign::Center => rx + (rw - total_width) * 0.5,
+                    TextAlign::Center => (rx + (rw - total_width) * 0.5).max(rx),
                     TextAlign::Right => rx + rw - total_width,
                 };
                 let mut scratch = std::mem::take(&mut self.row_scratch);

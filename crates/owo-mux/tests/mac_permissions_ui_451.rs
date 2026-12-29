@@ -520,6 +520,7 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
             owo_authd::MemoryKeychainBackend::new(),
             AuthConfig::default(),
         );
+        owner.set_startup_perm_audit(false);
         owner.perm_report(owo_authd::PermReportRequest {
             host_id: Some("local".into()),
             bundle_id: "dev.owo.speak".into(),
@@ -713,6 +714,7 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
             owo_authd::MemoryKeychainBackend::new(),
             AuthConfig::default(),
         );
+        owner.set_startup_perm_audit(false);
         let audit_calls = Arc::new(AtomicUsize::new(0));
         let audit_stable = Arc::new(AtomicBool::new(false));
         owner.set_bundle_auditor(Box::new(ControlledAuditor {
@@ -739,6 +741,7 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
             Ok(())
         }));
         rt.set_mux_tcc_probe_override(Vec::new());
+        rt.set_auto_perm_audit_fallback(false);
         let shared_rt = Arc::new(Mutex::new(rt));
         let mux_stop = Arc::new(AtomicBool::new(false));
         let mux_sig = Arc::clone(&mux_stop);

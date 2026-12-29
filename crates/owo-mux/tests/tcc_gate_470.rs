@@ -341,6 +341,15 @@ fn ptyd_artifact_list_gates_protected_cwd_syncs_permissions_local_and_preserves_
     );
     assert_eq!(
         paused.get("tcc_reason"),
+        Some(&Value::String("dr_unaudited".into()))
+    );
+    svc.tcc_gate_mut().set_dr_state(owo_ctl::TccDrState::Unstable);
+    let paused_unstable = svc.dispatch_action(
+        "artifact_list",
+        serde_json::from_value(json!({"session_id": "tcc-sess-1"}))?,
+    )?;
+    assert_eq!(
+        paused_unstable.get("tcc_reason"),
         Some(&Value::String("dr_unstable".into()))
     );
     let titles: Vec<String> = paused["files"]
@@ -352,7 +361,7 @@ fn ptyd_artifact_list_gates_protected_cwd_syncs_permissions_local_and_preserves_
     assert_eq!(titles, vec!["global.md"]);
 
     // Sync via production `permissions.local` payload (including EPERM latch -> explicit grant).
-    svc.tcc_gate_mut().set_dr_stable(true);
+    svc.tcc_gate_mut().set_dr_state(owo_ctl::TccDrState::Stable);
     svc.tcc_gate_mut().latch_eperm(TccProtectedFolder::Documents);
     let eperm_paused = svc.dispatch_action(
         "artifact_list",
@@ -450,6 +459,7 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
     let dr_stable_flag = Arc::new(AtomicBool::new(false));
     let (store, _) = AuthStore::open(&tmp.path().join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    owner.set_startup_perm_audit(false);
     owner.set_workspace_helper(helper, Duration::from_secs(2));
     owner.set_workspace_tcc_home_override(Some(fake_home.clone()));
     owner.set_bundle_auditor(Box::new(ConfigurableDrAuditor {
@@ -482,6 +492,7 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
     .with_owo_home(tmp.path().to_owned());
     rt.set_tcc_home_override(Some(fake_home));
     rt.set_mux_tcc_probe_override(Vec::new());
+    rt.set_auto_perm_audit_fallback(false);
     rt.set_permission_url_opener(Arc::new(move |url: &str| {
         if let Ok(mut list) = urls_sink.lock() {
             list.push(url.to_owned());

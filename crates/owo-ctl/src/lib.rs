@@ -244,9 +244,9 @@ pub use stream::{
     set_fd_cloexec, verify_fd_kind, write_inband_frame,
 };
 pub use tcc_gate::{
-    TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate, TccScopePermission,
-    aggregate_scope_permission, is_permission_denied_io_error, is_permission_denied_message,
-    normalize_lexical_path,
+    TccDrState, TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate,
+    TccScopePermission, aggregate_scope_permission, is_permission_denied_io_error,
+    is_permission_denied_message, normalize_lexical_path,
 };
 pub use transport::{
     CtlUnixListener, DEFAULT_LOCK_NAME, DEFAULT_SOCKET_NAME, ServiceInstanceLock, connect_verified,

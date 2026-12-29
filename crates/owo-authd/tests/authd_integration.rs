@@ -5153,3 +5153,248 @@ fn issue_586_resolve_ref_keeps_host_local_stable() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[test]
+fn startup_auto_audits_code_signing_for_stable_and_adhoc_counterexample()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct MockStartupAuditor {
+        stable: bool,
+        fail_with_err: bool,
+    }
+
+    impl owo_authd::BundleAuditor for MockStartupAuditor {
+        fn audit_bundle(
+            &self,
+            bundle_path: &Path,
+            expected_team_id: Option<&str>,
+        ) -> Result<owo_authd::BundleAuditEntry, AuthError> {
+            if self.fail_with_err {
+                return Err(AuthError::InvalidParams("simulated audit error".into()));
+            }
+            let name = bundle_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown");
+            let bundle_id = match name {
+                "OwO Mux.app" => "dev.owo.mux",
+                "owo-authd" => "dev.owo.authd",
+                "OwO Pty.app" => "dev.owo.ptyd",
+                _ => "dev.owo.unknown",
+            };
+            let inspection = if self.stable {
+                owo_authd::BundleSigningInspection {
+                    bundle_id: bundle_id.to_owned(),
+                    signature_valid: true,
+                    validity_status: 0,
+                    is_adhoc: false,
+                    signing_identifier: Some(bundle_id.to_owned()),
+                    team_identifier: Some("TEAM597OK".to_owned()),
+                    cdhash_bytes: Some(vec![0xaa, 0xbb, 0xcc, 0xdd]),
+                    designated_requirement: Some(format!(
+                        "identifier \"{bundle_id}\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM597OK\""
+                    )),
+                }
+            } else {
+                owo_authd::BundleSigningInspection {
+                    bundle_id: bundle_id.to_owned(),
+                    signature_valid: true,
+                    validity_status: 0,
+                    is_adhoc: true,
+                    signing_identifier: Some(bundle_id.to_owned()),
+                    team_identifier: None,
+                    cdhash_bytes: Some(vec![0xde, 0xad, 0xbe, 0xef]),
+                    designated_requirement: Some(format!(
+                        "cdhash H\"deadbeef\" /* {bundle_id} */"
+                    )),
+                }
+            };
+            Ok(owo_authd::evaluate_dr_stability(
+                bundle_path,
+                &inspection,
+                expected_team_id,
+            ))
+        }
+    }
+
+    let tmp = TempDir::new()?;
+    let apps = tmp.path().join("Apps");
+    let libexec = tmp.path().join("libexec");
+    let mux_app = apps.join("OwO Mux.app");
+    let pty_app = apps.join("OwO Pty.app");
+    let authd_bin = libexec.join("owo-authd");
+    fs::create_dir_all(&mux_app)?;
+    fs::create_dir_all(&pty_app)?;
+    fs::create_dir_all(&libexec)?;
+    fs::write(&authd_bin, b"stub")?;
+    let paths = vec![
+        mux_app.to_string_lossy().into_owned(),
+        pty_app.to_string_lossy().into_owned(),
+        authd_bin.to_string_lossy().into_owned(),
+    ];
+
+    {
+        let sock_path = tmp.path().join("owod-stable.sock");
+        let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub-stable")))?;
+        let mut server = HubServer::bind(&sock_path, hub)?;
+        let (store, _) = AuthStore::open(&tmp.path().join("authd-stable.db"))?;
+        let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        svc.set_bundle_auditor(Box::new(MockStartupAuditor {
+            stable: true,
+            fail_with_err: false,
+        }));
+        svc.set_startup_audit_bundle_paths(Some(paths.clone()));
+
+        let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let auth_thread = thread::spawn(move || daemon.run_until(&stop_bg));
+
+        let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-597-stable", None)?;
+        let res = cli.call(
+            "state.get",
+            to_map(json!({
+                "service_id": AUTH_SERVICE_ID,
+                "key": owo_authd::STATE_KEY_PERMISSIONS_LOCAL
+            }))?,
+        )?;
+        let entry = res
+            .get("entries")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .ok_or("missing auth:permissions.local on fresh startup")?;
+        assert_eq!(
+            entry.get("summary_state").and_then(Value::as_str),
+            Some("happy")
+        );
+        let items = entry
+            .get("payload")
+            .and_then(|p| p.get("items"))
+            .and_then(Value::as_array)
+            .ok_or("missing items array")?;
+        for expected_bid in ["dev.owo.mux", "dev.owo.authd", "dev.owo.ptyd"] {
+            assert!(
+                items.iter().any(|item| {
+                    item.get("bundle_id").and_then(Value::as_str) == Some(expected_bid)
+                        && item.get("id").and_then(Value::as_str) == Some("code_signing")
+                        && item.get("dr_stable").and_then(Value::as_bool) == Some(true)
+                        && item
+                            .get("dr_fingerprint")
+                            .and_then(Value::as_str)
+                            .is_some_and(|fp| !fp.is_empty())
+                }),
+                "expected stable code_signing row for {expected_bid} in {items:?}"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        auth_thread.join().map_err(|_| "authd thread panicked")??;
+        server.stop();
+    }
+
+    {
+        let sock_path = tmp.path().join("owod-adhoc.sock");
+        let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub-adhoc")))?;
+        let mut server = HubServer::bind(&sock_path, hub)?;
+        let fake_home = tmp.path().join("home-adhoc");
+        let docs_repo = fake_home.join("Documents").join("repo");
+        fs::create_dir_all(&docs_repo)?;
+        let (store, _) = AuthStore::open(&tmp.path().join("authd-adhoc.db"))?;
+        let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        svc.set_workspace_tcc_home_override(Some(fake_home));
+        svc.set_bundle_auditor(Box::new(MockStartupAuditor {
+            stable: false,
+            fail_with_err: false,
+        }));
+        svc.set_startup_audit_bundle_paths(Some(paths.clone()));
+
+        let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let auth_thread = thread::spawn(move || daemon.run_until(&stop_bg));
+
+        let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-597-adhoc", None)?;
+        let res = cli.call(
+            "state.get",
+            to_map(json!({
+                "service_id": AUTH_SERVICE_ID,
+                "key": owo_authd::STATE_KEY_PERMISSIONS_LOCAL
+            }))?,
+        )?;
+        let entry = res
+            .get("entries")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .ok_or("missing auth:permissions.local for adhoc counterexample")?;
+        assert_eq!(
+            entry.get("summary_state").and_then(Value::as_str),
+            Some("alert")
+        );
+        let bare_warns = entry
+            .get("payload")
+            .and_then(|p| p.get("bare_daemon_warnings"))
+            .and_then(Value::as_array)
+            .ok_or("missing bare_daemon_warnings")?;
+        assert!(bare_warns.iter().any(|v| v == "dev.owo.authd"));
+
+        let ws_res = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": AUTH_SERVICE_ID,
+                "action": "workspace_status",
+                "arguments": { "cwd": docs_repo }
+            }))?,
+        )?;
+        assert_eq!(ws_res.get("tcc_paused"), Some(&Value::Bool(true)));
+        assert_eq!(
+            ws_res.get("tcc_reason"),
+            Some(&Value::String("dr_unstable".into()))
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        auth_thread.join().map_err(|_| "authd thread panicked")??;
+        server.stop();
+    }
+
+    {
+        let sock_path = tmp.path().join("owod-err.sock");
+        let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub-err")))?;
+        let mut server = HubServer::bind(&sock_path, hub)?;
+        let fake_home = tmp.path().join("home-err");
+        let docs_repo = fake_home.join("Documents").join("repo");
+        fs::create_dir_all(&docs_repo)?;
+        let (store, _) = AuthStore::open(&tmp.path().join("authd-err.db"))?;
+        let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        svc.set_workspace_tcc_home_override(Some(fake_home));
+        svc.set_bundle_auditor(Box::new(MockStartupAuditor {
+            stable: false,
+            fail_with_err: true,
+        }));
+        svc.set_startup_audit_bundle_paths(Some(paths));
+
+        let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let auth_thread = thread::spawn(move || daemon.run_until(&stop_bg));
+
+        let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-597-err", None)?;
+        let ws_res = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": AUTH_SERVICE_ID,
+                "action": "workspace_status",
+                "arguments": { "cwd": docs_repo }
+            }))?,
+        )?;
+        assert_eq!(ws_res.get("tcc_paused"), Some(&Value::Bool(true)));
+        assert_eq!(
+            ws_res.get("tcc_reason"),
+            Some(&Value::String("dr_unaudited".into()))
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        auth_thread.join().map_err(|_| "authd thread panicked")??;
+        server.stop();
+    }
+
+    Ok(())
+}
+

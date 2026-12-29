@@ -11,8 +11,8 @@ use owo_ctl::agent_profile::{
 };
 use owo_ctl::{
     aggregate_scope_permission, is_permission_denied_io_error, is_permission_denied_message,
-    normalize_lexical_path, TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate,
-    TccScopePermission,
+    normalize_lexical_path, TccDrState, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
+    TccScopeGate, TccScopePermission,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -287,7 +287,13 @@ impl Workspace {
         let own_verified_stable = rows
             .iter()
             .any(|r| r.dr_stable && r.bundle_id == "dev.owo.authd");
-        let dr_stable = !any_unstable && own_verified_stable;
+        let dr_state = if any_unstable {
+            TccDrState::Unstable
+        } else if own_verified_stable {
+            TccDrState::Stable
+        } else {
+            TccDrState::Unaudited
+        };
 
         let mut aggregated: BTreeMap<TccProtectedFolder, (TccScopePermission, bool)> =
             BTreeMap::new();
@@ -305,7 +311,7 @@ impl Workspace {
             let next = aggregate_scope_permission(aggregated.get(&folder).copied(), perm, false);
             aggregated.insert(folder, next);
         }
-        gate.apply_permission_snapshot(dr_stable, &aggregated);
+        gate.apply_permission_snapshot(dr_state, &aggregated);
     }
 
     fn build_reply(
@@ -672,10 +678,31 @@ mod tests {
             &AuthConfig::default(),
         )?;
         assert_eq!(r1.get("tcc_paused"), Some(&Value::Bool(true)));
-        assert_eq!(r1.get("tcc_reason"), Some(&Value::String("dr_unstable".into())));
+        assert_eq!(
+            r1.get("tcc_reason"),
+            Some(&Value::String("dr_unaudited".into()))
+        );
         assert_eq!(r1.get("refreshing"), Some(&Value::Bool(false)));
         assert!(!calls_file.exists());
         assert_eq!(ws.latched_folder_slugs(), vec!["documents_folder"]);
+
+        ws.tcc_gate
+            .lock()
+            .map_err(|_| "gate lock")?
+            .set_dr_state(TccDrState::Unstable);
+        let r1_unstable = ws.query(
+            Query {
+                cwd: docs_repo.clone(),
+            },
+            true,
+            &AuthConfig::default(),
+        )?;
+        assert_eq!(r1_unstable.get("tcc_paused"), Some(&Value::Bool(true)));
+        assert_eq!(
+            r1_unstable.get("tcc_reason"),
+            Some(&Value::String("dr_unstable".into()))
+        );
+        assert!(!calls_file.exists());
 
         // Symlink outside Documents pointing INTO Documents must also fail closed with 0 spawns.
         let r_sym = ws.query(
@@ -691,7 +718,7 @@ mod tests {
         ws.tcc_gate
             .lock()
             .map_err(|_| "gate lock")?
-            .set_dr_stable(true);
+            .set_dr_state(TccDrState::Stable);
         let r2 = ws.query(
             Query {
                 cwd: docs_repo.clone(),

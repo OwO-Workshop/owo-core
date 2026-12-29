@@ -260,10 +260,42 @@ pub fn aggregate_scope_permission(
     }
 }
 
+/// Designated Requirement (DR) code-signing audit state tracked by [`TccScopeGate`].
+///
+/// Both [`Self::Unaudited`] and [`Self::Unstable`] fail closed on all protected folders so
+/// background scans never probe protected directories without an affirmative stable signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TccDrState {
+    /// No verified code-signing DR audit has been recorded for this bundle yet (fail-closed).
+    #[default]
+    Unaudited,
+    /// Code-signing DR was affirmatively audited stable (`dr_stable == true`).
+    Stable,
+    /// Code-signing DR was audited and found unstable, ad-hoc, or invalid (strictly fail-closed).
+    Unstable,
+}
+
+impl TccDrState {
+    /// Converts tri-state DR status into the wire `Option<bool>` representation
+    /// (`Stable => Some(true)`, `Unstable => Some(false)`, `Unaudited => None`).
+    #[must_use]
+    pub const fn as_option_bool(self) -> Option<bool> {
+        match self {
+            Self::Unaudited => None,
+            Self::Stable => Some(true),
+            Self::Unstable => Some(false),
+        }
+    }
+}
+
 /// Concrete reason why [`TccScopeGate`] blocked background access to a protected folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TccGateBlockReason {
+    /// Code-signing DR has not been audited yet (fail-closed until `auth.perm_audit` confirms stable).
+    DrUnaudited,
+    /// Code-signing DR was audited and failed stability verification (ad-hoc/invalid signature).
     DrUnstable,
     PermissionNotDetermined,
     PermissionDenied,
@@ -277,6 +309,7 @@ impl TccGateBlockReason {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::DrUnaudited => "dr_unaudited",
             Self::DrUnstable => "dr_unstable",
             Self::PermissionNotDetermined => "not_determined",
             Self::PermissionDenied => "denied",
@@ -290,6 +323,7 @@ impl TccGateBlockReason {
     #[must_use]
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "dr_unaudited" => Self::DrUnaudited,
             "dr_unstable" => Self::DrUnstable,
             "not_determined" => Self::PermissionNotDetermined,
             "denied" => Self::PermissionDenied,
@@ -357,19 +391,19 @@ struct ScopeEntry {
 
 /// Per-scope fail-closed macOS TCC circuit breaker shared across background pollers.
 ///
-/// Defaults fail-closed (`dr_stable = false`) for protected folders until DR stability and scope
-/// approval (or explicit user unlock) are confirmed. Unprotected paths (`TccProtectedFolder::None`)
-/// are always allowed.
+/// Defaults fail-closed (`dr_state = TccDrState::Unaudited`) for protected folders until DR
+/// stability and scope approval (or explicit user unlock) are confirmed. Unprotected paths
+/// (`TccProtectedFolder::None`) are always allowed.
 #[derive(Debug, Clone, Default)]
 pub struct TccScopeGate {
     home_override: Option<PathBuf>,
-    dr_stable: bool,
+    dr_state: TccDrState,
     scopes: BTreeMap<TccProtectedFolder, ScopeEntry>,
     paused_observed: BTreeSet<TccProtectedFolder>,
 }
 
 impl TccScopeGate {
-    /// Creates a fail-closed gate (`dr_stable = false`) classifying paths against `$HOME`.
+    /// Creates a fail-closed gate (`dr_state = TccDrState::Unaudited`) classifying paths against `$HOME`.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -389,17 +423,23 @@ impl TccScopeGate {
         self.home_override = home_override;
     }
 
+    /// Returns the tri-state Designated Requirement (DR) audit status.
+    #[must_use]
+    pub const fn dr_state(&self) -> TccDrState {
+        self.dr_state
+    }
+
     /// Returns whether code-signing Designated Requirement (DR) health is currently verified stable.
     #[must_use]
     pub const fn dr_stable(&self) -> bool {
-        self.dr_stable
+        matches!(self.dr_state, TccDrState::Stable)
     }
 
-    /// Updates the Designated Requirement (DR) health flag. Setting `false` immediately fails closed
-    /// on all protected folders (and clears any ephemeral `user_unlocked` permits).
-    pub fn set_dr_stable(&mut self, stable: bool) {
-        self.dr_stable = stable;
-        if !stable {
+    /// Updates the tri-state Designated Requirement (DR) status. Any non-`Stable` state
+    /// (`Unaudited` or `Unstable`) immediately fails closed and clears ephemeral `user_unlocked` permits.
+    pub fn set_dr_state(&mut self, state: TccDrState) {
+        self.dr_state = state;
+        if state != TccDrState::Stable {
             for entry in self.scopes.values_mut() {
                 entry.user_unlocked = false;
             }
@@ -425,11 +465,12 @@ impl TccScopeGate {
         if !folder.is_protected() {
             return;
         }
+        let dr_stable = self.dr_stable();
         let entry = self.scopes.entry(folder).or_default();
         entry.permission = permission;
         match permission {
             TccScopePermission::Granted => {
-                if self.dr_stable && !entry.eperm_latched {
+                if dr_stable && !entry.eperm_latched {
                     self.paused_observed.remove(&folder);
                 }
             }
@@ -442,22 +483,22 @@ impl TccScopeGate {
         }
     }
 
-    /// Applies an aggregated `permissions.local` snapshot (`dr_stable` + per-folder
+    /// Applies an aggregated `permissions.local` snapshot (`dr_state` + per-folder
     /// `(permission, latched)`) without letting stale periodic snapshots clobber an active
     /// explicit `user_unlocked` permit or silently unlatch a live `EPERM`.
     pub fn apply_permission_snapshot(
         &mut self,
-        dr_stable: bool,
+        dr_state: TccDrState,
         scopes: &BTreeMap<TccProtectedFolder, (TccScopePermission, bool)>,
     ) {
-        self.set_dr_stable(dr_stable);
+        self.set_dr_state(dr_state);
         for (&folder, &(perm, latched)) in scopes {
             if !folder.is_protected() {
                 continue;
             }
             let entry = self.scopes.entry(folder).or_default();
             // Preserve an active explicit user unlock while awaiting the follow-up probe/report;
-            // DR drift already cleared `user_unlocked` in `set_dr_stable(false)` above.
+            // non-Stable DR already cleared `user_unlocked` in `set_dr_state` above.
             if entry.user_unlocked {
                 if perm == TccScopePermission::Granted && !latched && !entry.eperm_latched {
                     entry.permission = TccScopePermission::Granted;
@@ -479,11 +520,20 @@ impl TccScopeGate {
         if !folder.is_protected() {
             return TccGateDecision::Allowed;
         }
-        if !self.dr_stable {
-            return TccGateDecision::Paused {
-                folder,
-                reason: TccGateBlockReason::DrUnstable,
-            };
+        match self.dr_state {
+            TccDrState::Unaudited => {
+                return TccGateDecision::Paused {
+                    folder,
+                    reason: TccGateBlockReason::DrUnaudited,
+                };
+            }
+            TccDrState::Unstable => {
+                return TccGateDecision::Paused {
+                    folder,
+                    reason: TccGateBlockReason::DrUnstable,
+                };
+            }
+            TccDrState::Stable => {}
         }
         let entry = self.scopes.get(&folder).copied().unwrap_or_default();
         if entry.eperm_latched {
@@ -584,7 +634,7 @@ impl TccScopeGate {
     /// and no `EPERM` latch is active).
     pub fn observe_success(&mut self, path: &Path) {
         let folder = self.classify_path(path);
-        if !folder.is_protected() || !self.dr_stable {
+        if !folder.is_protected() || !self.dr_stable() {
             return;
         }
         let entry = self.scopes.entry(folder).or_default();
@@ -598,10 +648,10 @@ impl TccScopeGate {
 
     /// Explicitly resets/unlocks `folder` on a user-triggered unlock action.
     ///
-    /// Fails closed (returns `false`) when `dr_stable == false` or `folder == None` so an
-    /// unstable/ad-hoc binary can never bypass the gate.
+    /// Fails closed (returns `false`) when `dr_state != TccDrState::Stable` (`Unaudited` or
+    /// `Unstable`) or `folder == None` so an unaudited or unstable binary can never bypass the gate.
     pub fn unlock_scope(&mut self, folder: TccProtectedFolder) -> bool {
-        if !folder.is_protected() || !self.dr_stable {
+        if !folder.is_protected() || !self.dr_stable() {
             return false;
         }
         let entry = self.scopes.entry(folder).or_default();
@@ -822,19 +872,36 @@ mod tests {
         let tmp_repo = PathBuf::from("/tmp/unprotected-repo");
 
         let mut gate = TccScopeGate::with_home(Some(home));
+        assert_eq!(gate.dr_state(), TccDrState::Unaudited);
+        assert!(!gate.dr_stable());
         assert_eq!(gate.check_path(&tmp_repo), TccGateDecision::Allowed);
 
         assert_eq!(
             gate.gate_path(&docs_repo),
             TccGateDecision::Paused {
                 folder: TccProtectedFolder::Documents,
-                reason: TccGateBlockReason::DrUnstable,
+                reason: TccGateBlockReason::DrUnaudited,
             }
         );
         assert!(!gate.unlock_scope(TccProtectedFolder::Documents));
         assert_eq!(gate.latched_folder_slugs(), vec!["documents_folder"]);
 
-        gate.set_dr_stable(true);
+        gate.set_dr_state(TccDrState::Unstable);
+        assert!(!gate.dr_stable());
+        assert_eq!(
+            gate.check_path(&docs_repo),
+            TccGateDecision::Paused {
+                folder: TccProtectedFolder::Documents,
+                reason: TccGateBlockReason::DrUnstable,
+            }
+        );
+        assert!(!gate.unlock_scope(TccProtectedFolder::Documents));
+
+        assert_eq!(TccDrState::Unaudited.as_option_bool(), None);
+        assert_eq!(TccDrState::Stable.as_option_bool(), Some(true));
+        assert_eq!(TccDrState::Unstable.as_option_bool(), Some(false));
+
+        gate.set_dr_state(TccDrState::Stable);
         assert_eq!(
             gate.check_path(&docs_repo),
             TccGateDecision::Paused {
@@ -889,7 +956,7 @@ mod tests {
             TccProtectedFolder::Documents,
             (TccScopePermission::NotDetermined, true),
         );
-        gate.apply_permission_snapshot(true, &stale_snap);
+        gate.apply_permission_snapshot(TccDrState::Stable, &stale_snap);
         assert_eq!(gate.check_path(&docs_repo), TccGateDecision::Allowed);
 
         // Live EPERM immediately latches closed; stale Granted or observe_success cannot clear it.
@@ -914,7 +981,7 @@ mod tests {
         gate.observe_success(&docs_repo);
         assert!(gate.paused_scopes().is_empty());
 
-        gate.set_dr_stable(false);
+        gate.set_dr_state(TccDrState::Unstable);
         assert_eq!(
             gate.check_path(&docs_repo),
             TccGateDecision::Paused {
@@ -936,6 +1003,15 @@ mod tests {
             assert_eq!(folder.permission_slug(), Some(slug));
             assert_eq!(TccProtectedFolder::from_permission_slug(slug), Some(folder));
         }
+        assert_eq!(
+            TccGateBlockReason::parse(Some("dr_unaudited")),
+            TccGateBlockReason::DrUnaudited
+        );
+        assert_eq!(TccGateBlockReason::DrUnaudited.as_str(), "dr_unaudited");
+        assert_eq!(
+            TccGateBlockReason::parse(Some("dr_unstable")),
+            TccGateBlockReason::DrUnstable
+        );
         assert_eq!(
             TccGateBlockReason::parse(Some("eperm_latched")),
             TccGateBlockReason::EpermLatched

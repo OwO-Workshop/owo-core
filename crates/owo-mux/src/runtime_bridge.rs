@@ -2,7 +2,7 @@
 //! [`FramePacer`], [`BoringShell`], [`HeadlessMuxHost`], live `owo-ptyd` PTYs, and `owod`
 //! `log.subscribe` over `owod.sock` (`OwO-Workshop/owo-core-v2#12`, `#65`, `CHARTER.md` §§5, 9, 10).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -31,8 +31,9 @@ use owo_ctl::{
     ForwardedServiceCall, HelloParams, IdempotencyTable, InjectBatchParams, LayoutRect,
     PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner, ReconnectMachine, RegisterParams,
     RiskTier, RunnerExit, SessionExit, ShmRegion, StateWatchParams, StreamFdKind, SurfaceSpec,
-    SyncCursor, SyncStep, TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate,
-    UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    SyncCursor, SyncStep, TccDrState, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
+    TccScopeGate, UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION,
     PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::Deserialize;
@@ -92,7 +93,7 @@ use crate::render_target::{
     MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene, SlotDescriptor,
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
-use crate::right_panel::{ArtifactEntry, TicketEntry};
+use crate::right_panel::{ArtifactEntry, RightPanelTccCard, TicketEntry};
 use crate::screensaver::{ScreensaverState, ScreensaverStopReason, ScreensaverTrigger};
 use crate::session_ledger::{
     is_valid_session_id, is_workspace_uri, CwdSlot, CwdUpdate, ExplicitUsageOutcome, LayerBOutcome,
@@ -1190,8 +1191,14 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     component_health_meta: BTreeMap<String, ComponentHealthMeta>,
     permissions_by_service: BTreeMap<String, Vec<PermissionHealthRow>>,
     auth_permissions_local: Vec<PermissionHealthRow>,
+    /// True once an `auth:permissions.local` snapshot or `auth.perm_list` reply has been ingested.
+    auth_permissions_local_received: bool,
+    /// When `true`, dispatches one automatic `auth.perm_audit` if `permissions.local` lacks an audited Mux DR row.
+    auto_perm_audit_fallback: bool,
     tcc_gate: TccScopeGate,
     local_tcc_paused_scopes: BTreeMap<TccProtectedFolder, TccGateBlockReason>,
+    /// Protected folder pauses reported by peer daemons (`owo-authd`, `owo-ptyd`) when Mux's local gate is allowed.
+    remote_tcc_paused_scopes: BTreeMap<TccProtectedFolder, TccGateBlockReason>,
     tcc_folder_probe: TccFolderProbe,
     permission_url_opener: Option<LinkOpener>,
     mux_tcc_probe_override: Option<Vec<MuxTccProbeEntry>>,
@@ -1620,8 +1627,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             component_health_meta: BTreeMap::new(),
             permissions_by_service: BTreeMap::new(),
             auth_permissions_local: Vec::new(),
+            auth_permissions_local_received: false,
+            auto_perm_audit_fallback: true,
             tcc_gate: TccScopeGate::new(),
             local_tcc_paused_scopes: BTreeMap::new(),
+            remote_tcc_paused_scopes: BTreeMap::new(),
             tcc_folder_probe: Arc::new(|path: &Path| std::fs::read_dir(path).map(|_| ())),
             permission_url_opener: None,
             mux_tcc_probe_override: None,
@@ -3638,7 +3648,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let active_sid = self.shell.left_rail().active_session_id().to_owned();
             let poller = LiveDataPoller::spawn_with_owo_home(cwd.clone(), self.owo_home.clone());
             poller.set_artifacts_dir(self.artifacts_dir.clone());
-            poller.set_tcc_dr_stable(self.tcc_gate.dr_stable());
+            poller.set_tcc_dr_state(self.tcc_gate.dr_state());
             if !self.auth_permissions_local.is_empty() {
                 poller.sync_tcc_from_permissions(&self.auth_permissions_local);
             }
@@ -3938,6 +3948,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             rp.tickets.clear();
             rp.tickets_updated_unix_ms = None;
             rp.tickets_empty_reason = Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
+            rp.tcc_card = None;
             rp.active_workspace_label = scope_label;
             rp.open_ticket_idx = None;
             self.last_tickets_updated_label = Some(rp.tickets_updated_label());
@@ -3968,12 +3979,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             rp.tickets.clear();
             rp.tickets_updated_unix_ms = None;
             rp.tickets_empty_reason = Some(empty_msg);
+            rp.tcc_card = None;
             rp.active_workspace_label = scope_label;
             rp.open_ticket_idx = None;
             self.last_tickets_updated_label = Some(rp.tickets_updated_label());
         }
 
         self.sync_live_artifacts_for_active_session(true);
+        self.reconcile_right_panel_tcc_state(&BTreeSet::new());
         true
     }
 
@@ -4455,6 +4468,31 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         &self.tcc_gate
     }
 
+    /// Enables or disables the one-shot startup `auth.perm_audit` fallback when
+    /// `auth:permissions.local` arrives without an audited `dev.owo.mux` code-signing row.
+    /// Enabled by default in production; hermetic parity tests isolating manual button clicks
+    /// can disable it explicitly.
+    pub fn set_auto_perm_audit_fallback(&mut self, enabled: bool) {
+        self.auto_perm_audit_fallback = enabled;
+    }
+
+    /// Returns `true` when `auth_permissions_local` already contains an audited DR verdict for
+    /// `dev.owo.mux` (`dr_stable.is_some()` with verified stable, fingerprint, or `code_signing` row).
+    pub(crate) fn has_audited_mux_dr(&self) -> bool {
+        crate::monitor_wire::MonitorSnapshot::has_audited_mux_dr_rows(&self.auth_permissions_local)
+    }
+
+    /// Collects sorted display names of `dev.owo.mux` and bare daemons currently reporting unstable DR.
+    fn unstable_mux_or_daemon_bundle_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for row in &self.shell.monitor_wire().snapshot().permissions {
+            if row.has_unstable_dr() && (row.bundle_id == "dev.owo.mux" || row.is_bare_daemon) {
+                names.insert(row.app_name.clone());
+            }
+        }
+        names.into_iter().collect()
+    }
+
     /// Updates single-owner consolidation flags on the background [`LiveDataPoller`].
     pub(crate) fn set_single_owner_online(&self, auth_online: bool, ptyd_online: bool) {
         if let Some(ref poller) = self.live_poller {
@@ -4480,8 +4518,19 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .and_then(TccProtectedFolder::from_permission_slug)
             .unwrap_or_else(|| self.tcc_gate.classify_path(cwd));
         let reason = TccGateBlockReason::parse(payload.get("tcc_reason").and_then(Value::as_str));
+        if folder.is_protected() {
+            self.remote_tcc_paused_scopes.insert(folder, reason);
+        }
         self.record_tcc_scope_paused(session_id, cwd, folder, reason);
         (folder, reason)
+    }
+
+    /// Clears any peer-reported TCC pause for `cwd`'s protected folder after a non-paused reply.
+    fn clear_remote_tcc_pause_for_path(&mut self, cwd: &Path) {
+        let folder = self.tcc_gate.classify_path(cwd);
+        if folder.is_protected() && self.remote_tcc_paused_scopes.remove(&folder).is_some() {
+            self.reconcile_right_panel_tcc_state(&BTreeSet::new());
+        }
     }
 
     /// Surfaces a paused/latched TCC folder scope into the Right Panel empty reason and `⌘M`
@@ -4505,8 +4554,23 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let msg = format_tcc_paused_status(folder, reason);
         let matches_active_cwd = self.shell.active_session_cwd() == cwd
             || self.effective_tickets_cwd().as_deref() == Some(cwd);
+        let unstable_bundles = if reason == TccGateBlockReason::DrUnstable {
+            self.unstable_mux_or_daemon_bundle_names()
+        } else {
+            Vec::new()
+        };
+        let next_card = RightPanelTccCard {
+            folder,
+            reason,
+            unstable_bundles,
+        };
+        let mut card_changed = false;
         if session_id == self.shell.left_rail().active_session_id() && matches_active_cwd {
             let rp = self.shell.right_panel_mut();
+            if rp.tcc_card.as_ref() != Some(&next_card) {
+                rp.tcc_card = Some(next_card);
+                card_changed = true;
+            }
             if rp.tickets.is_empty() {
                 rp.tickets_empty_reason = Some(msg.clone());
             }
@@ -4514,7 +4578,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 rp.artifact_list_error = Some(msg);
             }
         }
-        if changed {
+        if changed || card_changed {
             self.refresh_monitor_health_and_surfaces();
         }
     }
@@ -4525,6 +4589,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let unlocked = self.tcc_gate.unlock_scope(folder);
         if unlocked {
             self.local_tcc_paused_scopes.remove(&folder);
+            self.remote_tcc_paused_scopes.remove(&folder);
             if let Some(ref poller) = self.live_poller {
                 let _ = poller.unlock_tcc_scope(folder);
             }
@@ -4661,10 +4726,32 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         open_validated_settings_url_with(self.permission_url_opener.as_ref(), raw_url)
     }
 
-    /// Applies an `auth:permissions.local` / `auth.perm_list` / `auth.perm_audit` payload into
-    /// the unified permissions projection and refreshes `⌘M` + Settings surfaces.
+    /// Applies a full `auth:permissions.local` / `auth.perm_list` payload into the unified
+    /// permissions projection and refreshes `⌘M`, Settings, and Right Panel surfaces.
     pub fn apply_auth_permissions_payload(&mut self, payload: &Map<String, Value>) {
         self.auth_permissions_local = parse_auth_permissions_local(payload);
+        self.auth_permissions_local_received = true;
+        self.remote_tcc_paused_scopes.clear();
+        self.refresh_monitor_health_and_surfaces();
+    }
+
+    /// Merges partial audited rows from an `auth.perm_audit` reply into `auth_permissions_local`
+    /// without erasing unrelated bundles or bare-daemon warnings, then refreshes surfaces once.
+    pub fn merge_auth_permissions_items(&mut self, payload: &Map<String, Value>) {
+        let updated = parse_auth_permissions_local(payload);
+        for row in updated {
+            if let Some(existing) = self
+                .auth_permissions_local
+                .iter_mut()
+                .find(|r| r.bundle_id == row.bundle_id && r.id == row.id)
+            {
+                *existing = row;
+            } else {
+                self.auth_permissions_local.push(row);
+            }
+        }
+        self.auth_permissions_local_received = true;
+        self.remote_tcc_paused_scopes.clear();
         self.refresh_monitor_health_and_surfaces();
     }
 
@@ -4754,7 +4841,90 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .active_permission_guide = Some(guide);
     }
 
+    /// Reconciles `RightPanelState::tcc_card`, `tickets_empty_reason`, and `artifact_list_error`
+    /// against the active session's local and peer-daemon TCC gate state, auto-enqueuing one
+    /// workspace refresh only when a folder genuinely transitioned `Paused -> Allowed` locally.
+    fn reconcile_right_panel_tcc_state(
+        &mut self,
+        newly_unlocked_folders: &BTreeSet<TccProtectedFolder>,
+    ) {
+        if !self.shell.is_live_workspace() {
+            return;
+        }
+        let Some(active_cwd) = self.effective_tickets_cwd() else {
+            self.shell.right_panel_mut().tcc_card = None;
+            return;
+        };
+        let folder = self.tcc_gate.classify_path(&active_cwd);
+        if !folder.is_protected() {
+            self.shell.right_panel_mut().tcc_card = None;
+            return;
+        }
+        let effective_pause = match self.tcc_gate.check_folder(folder) {
+            TccGateDecision::Paused { folder, reason } => Some((folder, reason)),
+            TccGateDecision::Allowed => self
+                .remote_tcc_paused_scopes
+                .get(&folder)
+                .copied()
+                .map(|reason| (folder, reason)),
+        };
+        match effective_pause {
+            Some((folder, reason)) => {
+                let unstable_bundles = if reason == TccGateBlockReason::DrUnstable {
+                    self.unstable_mux_or_daemon_bundle_names()
+                } else {
+                    Vec::new()
+                };
+                let msg = format_tcc_paused_status(folder, reason);
+                let rp = self.shell.right_panel_mut();
+                rp.tcc_card = Some(RightPanelTccCard {
+                    folder,
+                    reason,
+                    unstable_bundles,
+                });
+                if rp.tickets.is_empty() {
+                    rp.tickets_empty_reason = Some(msg.clone());
+                }
+                if rp.artifacts.is_empty() {
+                    rp.artifact_list_error = Some(msg);
+                }
+            }
+            None => {
+                let transitioned_allowed = newly_unlocked_folders.contains(&folder);
+                let was_showing_card = self.shell.right_panel().tcc_card.is_some();
+                let rp = self.shell.right_panel_mut();
+                rp.tcc_card = None;
+                if transitioned_allowed || was_showing_card {
+                    if rp.tickets.is_empty() {
+                        rp.tickets_empty_reason = Some("Refreshing issues…".to_owned());
+                    }
+                    rp.artifact_list_error = None;
+                    if transitioned_allowed {
+                        let active_sid = self.shell.left_rail().active_session_id().to_owned();
+                        self.workspace_refresh =
+                            Some((active_sid, active_cwd.to_string_lossy().into_owned()));
+                        self.trigger_live_refresh();
+                    }
+                }
+            }
+        }
+    }
+
     fn refresh_monitor_health_and_surfaces(&mut self) {
+        let mut tracked_folders: BTreeSet<TccProtectedFolder> =
+            self.local_tcc_paused_scopes.keys().copied().collect();
+        if let Some(eff_cwd) = self.effective_tickets_cwd() {
+            let active_folder = self.tcc_gate.classify_path(&eff_cwd);
+            if active_folder.is_protected() {
+                tracked_folders.insert(active_folder);
+            }
+        }
+        let locally_paused_before: BTreeSet<TccProtectedFolder> = tracked_folders
+            .iter()
+            .copied()
+            .filter(|&folder| !self.tcc_gate.check_folder(folder).is_allowed())
+            .collect();
+
         let service_rows: Vec<PermissionHealthRow> = self
             .permissions_by_service
             .values()
@@ -4765,8 +4935,27 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(ref poller) = self.live_poller {
             poller.sync_tcc_from_permissions(&perms);
         }
-        self.local_tcc_paused_scopes
-            .retain(|&folder, _| !self.tcc_gate.check_folder(folder).is_allowed());
+
+        let mut newly_unlocked_folders = BTreeSet::new();
+        let mut next_paused = BTreeMap::new();
+        for &folder in &tracked_folders {
+            match self.tcc_gate.check_folder(folder) {
+                TccGateDecision::Paused { reason, .. } => {
+                    if self.local_tcc_paused_scopes.contains_key(&folder) {
+                        next_paused.insert(folder, reason);
+                    }
+                }
+                TccGateDecision::Allowed => {
+                    if locally_paused_before.contains(&folder) {
+                        newly_unlocked_folders.insert(folder);
+                    } else if let Some(&remote_reason) = self.remote_tcc_paused_scopes.get(&folder)
+                    {
+                        next_paused.insert(folder, remote_reason);
+                    }
+                }
+            }
+        }
+        self.local_tcc_paused_scopes = next_paused;
         for (&folder, &reason) in &self.local_tcc_paused_scopes {
             let Some(slug) = folder.permission_slug() else {
                 continue;
@@ -4778,7 +4967,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if existing.status != "granted"
                     || matches!(
                         reason,
-                        TccGateBlockReason::DrUnstable | TccGateBlockReason::EpermLatched
+                        TccGateBlockReason::DrUnaudited
+                            | TccGateBlockReason::DrUnstable
+                            | TccGateBlockReason::EpermLatched
                     )
                 {
                     existing.latched = true;
@@ -4799,7 +4990,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     required: true,
                     status: "paused".to_owned(),
                     requires_restart: false,
-                    dr_stable: Some(self.tcc_gate.dr_stable()),
+                    dr_stable: self.tcc_gate.dr_state().as_option_bool(),
                     dr_fingerprint: None,
                     settings_url: Some(
                         "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
@@ -4817,8 +5008,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let snap = self.shell.monitor_wire_mut().snapshot_mut();
             let commits = snap.installed_commits.clone();
             reconcile_daemon_versions(&mut snap.daemons, &self.component_health_meta, &commits);
+            snap.dr_state = self.tcc_gate.dr_state();
             snap.permissions = perms;
         }
+        self.reconcile_right_panel_tcc_state(&newly_unlocked_folders);
         self.shell.sync_system_health_surfaces();
     }
 
@@ -4858,7 +5051,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         (auth_online, speak_online, ptyd_online)
     }
 
-    fn apply_workspace_status(
+    /// Applies a workspace status/refresh payload from `owo-authd` into the Right Panel
+    /// tickets, CLI auth providers, quotas, and remote TCC pause state.
+    pub fn apply_workspace_status(
         &mut self,
         sid: String,
         cwd: &str,
@@ -4895,6 +5090,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let _ = self.record_tcc_paused_reply(&sid, Path::new(cwd), data);
             return;
         }
+        self.clear_remote_tcc_pause_for_path(Path::new(cwd));
         let missing_ticket_source = self.tcc_gate.check_path(Path::new(cwd)).is_allowed()
             && !workspace_has_ticket_source(Path::new(cwd));
         let failed = data.get("failed") == Some(&Value::Bool(true));
@@ -6634,9 +6830,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if svc == "auth" && key == "permissions.local" {
                 if removed {
                     self.auth_permissions_local.clear();
+                    self.auth_permissions_local_received = false;
                 } else if let Some(obj) = payload {
                     self.auth_permissions_local = parse_auth_permissions_local(obj);
+                    self.auth_permissions_local_received = true;
                 }
+                self.remote_tcc_paused_scopes.clear();
                 self.refresh_monitor_health_and_surfaces();
             } else if key == "permissions" || key.ends_with(":permissions") {
                 if removed {
@@ -9365,6 +9564,8 @@ struct ConnectedSessionState {
     buddy_online: bool,
     buddy_service_missing: bool,
     mux_perms_bootstrapped: bool,
+    /// True once the one-shot startup `auth.perm_audit` fallback has been dispatched for this `authd` session.
+    mux_dr_audit_fallback_sent: bool,
     prev_wants_buddy_start: bool,
     buddy_start_retry_after: Option<u64>,
     deferred_buddy_asks: Vec<(BuddyShellAction, u64)>,
@@ -9470,6 +9671,7 @@ impl ConnectedSessionState {
             buddy_online: false,
             buddy_service_missing: false,
             mux_perms_bootstrapped: false,
+            mux_dr_audit_fallback_sent: false,
             prev_wants_buddy_start: false,
             buddy_start_retry_after: None,
             deferred_buddy_asks: Vec::new(),
@@ -10818,18 +11020,45 @@ impl ConnectedSessionState {
                 TccGateDecision::Allowed
             };
             if is_live_ws && workspace_refresh.is_some() {
-                if let TccGateDecision::Paused {
-                    folder,
-                    reason: TccGateBlockReason::PermissionUnapproved,
-                } = ws_tcc_decision
-                {
-                    ws_tcc_decision = self.try_cmd_r_tcc_unlock(
-                        stream,
-                        runtime,
-                        &active_ui_id,
-                        effective_ws_cwd,
+                match ws_tcc_decision {
+                    TccGateDecision::Paused {
                         folder,
-                    );
+                        reason: TccGateBlockReason::PermissionUnapproved,
+                    } => {
+                        ws_tcc_decision = self.try_cmd_r_tcc_unlock(
+                            stream,
+                            runtime,
+                            &active_ui_id,
+                            effective_ws_cwd,
+                            folder,
+                        );
+                    }
+                    TccGateDecision::Paused {
+                        folder: _,
+                        reason: TccGateBlockReason::DrUnaudited,
+                    } if !self.flags.cmd_r_audit_pending => {
+                        match send_auth_perm_call(
+                            stream,
+                            &mut self.next_req_id,
+                            &mut self.pending,
+                            self.max_frame_bytes,
+                            "perm_audit",
+                            json!({ "host_id": "local" }),
+                            PendingMuxReq::AuthPermAuditForCmdR {
+                                sid: active_ui_id.clone(),
+                                cwd: effective_ws_cwd.clone(),
+                            },
+                            self.clock_now_ms,
+                        ) {
+                            Ok(()) => self.flags.cmd_r_audit_pending = true,
+                            Err(err) => {
+                                eprintln!(
+                                    "owo-mux cmd+r auth.perm_audit dispatch failed: {err}"
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let TccGateDecision::Paused { folder, reason } = ws_tcc_decision {
@@ -10974,6 +11203,29 @@ impl ConnectedSessionState {
             }
         } else if !self.auth_online {
             self.mux_perms_bootstrapped = false;
+            self.mux_dr_audit_fallback_sent = false;
+        }
+        if self.auth_online && !self.mux_dr_audit_fallback_sent && !self.flags.cmd_r_audit_pending {
+            let needs_fallback = runtime.lock().ok().is_some_and(|g| {
+                g.auth_permissions_local_received
+                    && g.auto_perm_audit_fallback
+                    && !g.has_audited_mux_dr()
+            });
+            if needs_fallback {
+                self.mux_dr_audit_fallback_sent = true;
+                if let Err(err) = send_auth_perm_call(
+                    stream,
+                    &mut self.next_req_id,
+                    &mut self.pending,
+                    self.max_frame_bytes,
+                    "perm_audit",
+                    json!({ "host_id": "local" }),
+                    PendingMuxReq::AuthPermAudit,
+                    self.clock_now_ms,
+                ) {
+                    eprintln!("owo-mux fallback auth.perm_audit dispatch failed: {err}");
+                }
+            }
         }
         if is_live_ws
             && self.auth_online
@@ -12801,6 +13053,38 @@ impl ConnectedSessionState {
                     eprintln!("owo-mux post-perm auth.perm_list dispatch failed: {err}");
                 }
             }
+            PendingMuxReq::AuthPermAuditForCmdR { sid, cwd } => {
+                self.flags.cmd_r_audit_pending = false;
+                let dr_verified = verify_unlock_dr_audit(&result, "dev.owo.mux");
+                if let Ok(mut guard) = runtime.lock() {
+                    guard.merge_auth_permissions_items(&result);
+                    let still_active = guard.shell().left_rail().active_session_id() == sid
+                        && guard
+                            .effective_tickets_cwd()
+                            .is_some_and(|eff| eff == Path::new(&cwd));
+                    if dr_verified.is_ok()
+                        && guard.tcc_gate.dr_state() == TccDrState::Stable
+                        && still_active
+                    {
+                        // Delegate unlock probe + workspace_refresh to the single canonical
+                        // `dispatch_outbound` path on the next loop iteration.
+                        guard.workspace_refresh = Some((sid, cwd));
+                    }
+                    guard.notify_host_wake();
+                }
+                if let Err(err) = send_auth_perm_call(
+                    stream,
+                    &mut self.next_req_id,
+                    &mut self.pending,
+                    self.max_frame_bytes,
+                    "perm_list",
+                    json!({ "host_id": "local" }),
+                    PendingMuxReq::AuthPermList,
+                    self.clock_now_ms,
+                ) {
+                    eprintln!("owo-mux post-cmd+r-audit auth.perm_list dispatch failed: {err}");
+                }
+            }
             PendingMuxReq::AuthPermAuditForUnlock {
                 bundle_id,
                 permission,
@@ -12820,13 +13104,13 @@ impl ConnectedSessionState {
                 }
                 Ok(()) => {
                     if let Ok(mut guard) = runtime.lock() {
-                        guard.apply_auth_permissions_payload(&result);
-                        guard.tcc_gate.set_dr_stable(true);
+                        guard.merge_auth_permissions_items(&result);
+                        guard.tcc_gate.set_dr_state(TccDrState::Stable);
                         if let Some(ref poller) = guard.live_poller {
-                            poller.set_tcc_dr_stable(true);
+                            poller.set_tcc_dr_state(TccDrState::Stable);
                         }
                     }
-                    let _ = send_auth_perm_call(
+                    if let Err(err) = send_auth_perm_call(
                         stream,
                         &mut self.next_req_id,
                         &mut self.pending,
@@ -12835,7 +13119,11 @@ impl ConnectedSessionState {
                         json!({ "host_id": "local" }),
                         PendingMuxReq::AuthPermList,
                         self.clock_now_ms,
-                    );
+                    ) {
+                        eprintln!(
+                            "owo-mux post-unlock-audit auth.perm_list dispatch failed: {err}"
+                        );
+                    }
                     if let Err(err) = send_auth_perm_call(
                         stream,
                         &mut self.next_req_id,
@@ -12895,6 +13183,7 @@ impl ConnectedSessionState {
                     if let Ok(mut guard) = runtime.lock() {
                         guard.permissions_by_service.clear();
                         guard.auth_permissions_local.clear();
+                        guard.auth_permissions_local_received = false;
                         let mut seen_surface_keys = HashSet::new();
                         let mut seen_helper_approvals = false;
                         guard.shell_mut().clear_helper_approval_submitting();
@@ -13050,6 +13339,7 @@ impl ConnectedSessionState {
                                         Some(format_tcc_paused_status(folder, reason));
                                 }
                             } else {
+                                guard.clear_remote_tcc_pause_for_path(Path::new(&cwd));
                                 guard.shell_mut().right_panel_mut().artifact_list_error = None;
                             }
                             guard.sync_live_artifacts();
@@ -14365,6 +14655,13 @@ impl ConnectedSessionState {
                 eprintln!(
                     "owo-mux auth permission RPC '{}' rejected ({}): {}",
                     entry.method, error.code, error.message
+                );
+            }
+            PendingMuxReq::AuthPermAuditForCmdR { .. } => {
+                self.flags.cmd_r_audit_pending = false;
+                eprintln!(
+                    "owo-mux cmd+r auth.perm_audit rejected ({}): {}",
+                    error.code, error.message
                 );
             }
             PendingMuxReq::AuthPermAuditForUnlock {

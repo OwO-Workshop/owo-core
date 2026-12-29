@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use owo_ctl::agent_profile::{OscProgramStatusKind, TokenUsage};
-use owo_ctl::LayoutRect;
+use owo_ctl::{LayoutRect, TccDrState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -22,7 +22,7 @@ use crate::render_target::{
     TextAlign, PIXEL_SCROLLBAR_WIDTH, Z_MODAL, Z_MODAL_SCRIM,
 };
 use crate::right_panel::{
-    contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed,
+    contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed, wrap_text_lines,
 };
 use crate::wire_constellation::{
     append_constellation_section, ConstellationRenderParams, ConstellationState,
@@ -43,6 +43,29 @@ pub enum FleetAttention {
     Ok,
     Warning,
     Critical,
+}
+
+/// Computed wrapped layout for the `⌘M` Health DR warning / audit-pending banner.
+struct MonitorDrBannerLayout {
+    title_lines: Vec<String>,
+    desc_lines: Vec<String>,
+    is_pending: bool,
+    text_w: f64,
+    btn_w: f64,
+    stacked: bool,
+    banner_h: f64,
+}
+
+/// Computed wrapped layout for the `⌘M` Health latched-folder unlock banner.
+struct MonitorLatchBannerLayout {
+    bundle_id: String,
+    perm_id: String,
+    folder_name: String,
+    lines: Vec<String>,
+    text_w: f64,
+    btn_w: f64,
+    stacked: bool,
+    banner_h: f64,
 }
 
 /// Single non-prompting macOS TCC preflight entry self-reported by `OwO Mux` via `auth.perm_report`.
@@ -398,6 +421,8 @@ pub struct MonitorSnapshot {
     pub attention_message: Option<String>,
     pub daemons: Vec<DaemonHealthRow>,
     pub permissions: Vec<PermissionHealthRow>,
+    /// Tri-state code-signing DR audit state mirrored from `MuxRuntime`'s `TccScopeGate`.
+    pub dr_state: TccDrState,
     pub active_permission_guide: Option<PermissionGuideState>,
     pub updater_running: bool,
     pub updater_cutting_edge: bool,
@@ -459,6 +484,7 @@ impl MonitorSnapshot {
                 mk("macros", "owo-macros", 0.3, 19),
             ],
             permissions: Vec::new(),
+            dr_state: TccDrState::Stable,
             active_permission_guide: None,
             updater_running: false,
             updater_cutting_edge: false,
@@ -514,6 +540,7 @@ impl MonitorSnapshot {
                 })
                 .collect(),
             permissions: Vec::new(),
+            dr_state: TccDrState::Unaudited,
             active_permission_guide: None,
             updater_running: false,
             updater_cutting_edge: false,
@@ -668,6 +695,31 @@ impl MonitorSnapshot {
             }
         }
         names.into_iter().collect()
+    }
+
+    /// Returns `true` when `rows` already contain an audited DR verdict (`dr_stable.is_some()`)
+    /// for `dev.owo.mux` via `code_signing`, a DR fingerprint, or an affirmative `dr_stable: true`.
+    pub(crate) fn has_audited_mux_dr_rows(rows: &[PermissionHealthRow]) -> bool {
+        rows.iter().any(|p| {
+            p.bundle_id == "dev.owo.mux"
+                && p.dr_stable.is_some()
+                && (p.dr_stable == Some(true)
+                    || p.dr_fingerprint.is_some()
+                    || p.id == "code_signing")
+        })
+    }
+
+    /// Returns `true` when code-signing DR has not yet been audited for `dev.owo.mux`
+    /// (zero unstable DR rows, zero audited `dev.owo.mux` rows, and `dr_state == Unaudited`).
+    #[must_use]
+    pub fn is_dr_audit_pending(&self) -> bool {
+        if self.unstable_dr_bundle_count() > 0 {
+            return false;
+        }
+        if Self::has_audited_mux_dr_rows(&self.permissions) {
+            return false;
+        }
+        self.dr_state == TccDrState::Unaudited
     }
 
     /// Returns all currently latched/paused macOS TCC folder scope rows.
@@ -1560,8 +1612,12 @@ impl MonitorWireState {
         let modal_w = (viewport_w * 0.94).min(680.0).min(viewport_w);
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
         let max_modal_h = (viewport_h - my - 16.0).max(120.0);
+        let body_w = (modal_w - 28.0).max(60.0);
         let desired_h: f64 = if self.mode == MonitorOverlay::Monitor {
-            let needed = self.monitor_content_total_height(self.snapshot.telemetry_detail_line_count()) + 64.0;
+            let needed = self.monitor_content_total_height(
+                self.snapshot.telemetry_detail_line_count(),
+                body_w,
+            ) + 64.0;
             needed.max(578.0)
         } else {
             (viewport_h * 0.83).max(680.0)
@@ -1783,13 +1839,120 @@ impl MonitorWireState {
         38.0 + rows * 26.0
     }
 
-    fn monitor_permissions_section_height(&self) -> f64 {
+    /// Computes wrapped text lines, button placement, and exact total height for the `⌘M` Health
+    /// unstable-DR or pending-DR-audit banner at content width `bw`.
+    fn monitor_dr_banner_layout(&self, bw: f64) -> Option<MonitorDrBannerLayout> {
+        let app_dr_warns = self.snapshot.app_bundle_dr_warning_names();
+        let daemon_dr_warns = self.snapshot.bare_daemon_dr_warning_names();
+        let is_pending = if !app_dr_warns.is_empty() || !daemon_dr_warns.is_empty() {
+            false
+        } else if self.snapshot.is_dr_audit_pending() {
+            true
+        } else {
+            return None;
+        };
+        let btn_w = 88.0_f64.min((bw - 32.0).max(40.0));
+        let stacked = bw < btn_w + 116.0;
+        let text_w = if stacked {
+            (bw - 32.0).max(40.0)
+        } else {
+            (bw - 36.0 - btn_w).max(80.0)
+        };
+        let title_chars = (text_w / 5.6).floor().max(10.0) as usize;
+        let desc_chars = (text_w / 5.2).floor().max(10.0) as usize;
+        let (title_lines, desc_lines) = if is_pending {
+            (
+                wrap_text_lines("CODE SIGNING AUDIT PENDING", title_chars, 2),
+                wrap_text_lines(
+                    "Initial code-signing verification has not completed yet. Click Audit DR to verify signatures and unlock protected folders.",
+                    desc_chars,
+                    4,
+                ),
+            )
+        } else {
+            let mut headline = String::new();
+            if !daemon_dr_warns.is_empty() {
+                headline.push_str(&format!(
+                    "BARE-DAEMON DR WARNING: {}",
+                    daemon_dr_warns.join(", ")
+                ));
+            }
+            if !app_dr_warns.is_empty() {
+                if !headline.is_empty() {
+                    headline.push_str(" · ");
+                }
+                headline.push_str(&format!("STALE DR: {}", app_dr_warns.join(", ")));
+            }
+            (
+                wrap_text_lines(&headline, title_chars, 4),
+                wrap_text_lines(
+                    "Re-sign with your Apple Team ID before granting so macOS updates keep TCC grants.",
+                    desc_chars,
+                    4,
+                ),
+            )
+        };
+        let text_h = (title_lines.len().max(1) as f64) * 13.0 + (desc_lines.len() as f64) * 12.0;
+        let banner_h = if stacked {
+            (14.0 + text_h + 22.0).max(52.0)
+        } else {
+            (10.0 + text_h).max(34.0)
+        };
+        Some(MonitorDrBannerLayout {
+            title_lines,
+            desc_lines,
+            is_pending,
+            text_w,
+            btn_w,
+            stacked,
+            banner_h,
+        })
+    }
+
+    /// Computes wrapped text lines, button placement, and exact total height for the `⌘M` Health
+    /// latched-folder unlock banner at content width `bw`.
+    fn monitor_latch_banner_layout(&self, bw: f64) -> Option<MonitorLatchBannerLayout> {
+        let latched_rows = self.snapshot.latched_folder_rows();
+        let first_latched = latched_rows.first()?;
+        let folder_name = first_latched.folder_display_name().unwrap_or("Folder");
+        let btn_w = 148.0_f64.min((bw - 32.0).max(40.0));
+        let stacked = bw < btn_w + 116.0;
+        let text_w = if stacked {
+            (bw - 32.0).max(40.0)
+        } else {
+            (bw - 36.0 - btn_w).max(80.0)
+        };
+        let max_chars = (text_w / 5.6).floor().max(10.0) as usize;
+        let text = format!(
+            "Workspace scan paused for {folder_name} ({}) to prevent macOS prompt storms.",
+            first_latched.app_name
+        );
+        let lines = wrap_text_lines(&text, max_chars, 4);
+        let text_h = (lines.len().max(1) as f64) * 13.0;
+        let banner_h = if stacked {
+            (16.0 + text_h + 22.0).max(48.0)
+        } else {
+            (12.0 + text_h).max(30.0)
+        };
+        Some(MonitorLatchBannerLayout {
+            bundle_id: first_latched.bundle_id.clone(),
+            perm_id: first_latched.id.clone(),
+            folder_name: folder_name.to_owned(),
+            lines,
+            text_w,
+            btn_w,
+            stacked,
+            banner_h,
+        })
+    }
+
+    fn monitor_permissions_section_height(&self, bw: f64) -> f64 {
         let mut h = 38.0;
-        if self.snapshot.unstable_dr_bundle_count() > 0 {
-            h += 38.0;
+        if let Some(dr) = self.monitor_dr_banner_layout(bw) {
+            h += dr.banner_h + 4.0;
         }
-        if !self.snapshot.latched_folder_rows().is_empty() {
-            h += 34.0;
+        if let Some(latch) = self.monitor_latch_banner_layout(bw) {
+            h += latch.banner_h + 4.0;
         }
         if self.snapshot.permissions.is_empty() {
             h += 28.0;
@@ -1803,11 +1966,11 @@ impl MonitorWireState {
         h + 6.0
     }
 
-    fn monitor_content_total_height(&self, detail_count: usize) -> f64 {
+    fn monitor_content_total_height(&self, detail_count: usize, bw: f64) -> f64 {
         (194.0 + 10.0)
             + self.monitor_pace_height(detail_count)
             + (self.monitor_fleet_section_height() + 10.0)
-            + self.monitor_permissions_section_height()
+            + self.monitor_permissions_section_height(bw)
     }
 
     fn append_monitor_modal_body(
@@ -1825,16 +1988,21 @@ impl MonitorWireState {
             Vec::new()
         };
         let pace_total = self.monitor_pace_height(detail_lines.len());
-        let total_h = self.monitor_content_total_height(detail_lines.len());
-        let max_scroll = (total_h - view_h).max(0.0);
-        self.monitor_max_scroll.set(max_scroll);
-        let scroll = self.monitor_scroll_offset.clamp(0.0, max_scroll);
-
-        let content_w = if max_scroll > 0.5 {
+        let initial_total_h = self.monitor_content_total_height(detail_lines.len(), bw);
+        let needs_scrollbar = initial_total_h - view_h > 0.5;
+        let content_w = if needs_scrollbar {
             (bw - PIXEL_SCROLLBAR_WIDTH - 6.0).max(80.0)
         } else {
             bw
         };
+        let total_h = if needs_scrollbar {
+            self.monitor_content_total_height(detail_lines.len(), content_w)
+        } else {
+            initial_total_h
+        };
+        let max_scroll = (total_h - view_h).max(0.0);
+        self.monitor_max_scroll.set(max_scroll);
+        let scroll = self.monitor_scroll_offset.clamp(0.0, max_scroll);
 
         let mut cy = body_top - scroll;
         // Section 1: Compute & Memory (skip cleanly when scrolled above the viewport; always advance cy)
@@ -2722,7 +2890,7 @@ impl MonitorWireState {
         sink: &mut ModalSink<'_>,
     ) {
         let t = &sink.theme.tokens;
-        let sec_h = self.monitor_permissions_section_height();
+        let sec_h = self.monitor_permissions_section_height(bw);
         let vis_top = cy.max(min_y);
         let vis_bot = (cy + sec_h).min(max_y);
         if vis_bot - vis_top < 20.0 {
@@ -2773,7 +2941,8 @@ impl MonitorWireState {
                 "monitor_perm_audit",
                 Rect::new(bx + bw - 10.0 - refresh_w - 4.0 - audit_w, hdr_y, audit_w, 18.0),
                 "Audit DR",
-                self.snapshot.unstable_dr_bundle_count() > 0,
+                self.snapshot.unstable_dr_bundle_count() > 0
+                    || self.snapshot.is_dr_audit_pending(),
             );
             append_monitor_action_button(
                 sink,
@@ -2784,15 +2953,18 @@ impl MonitorWireState {
             );
         }
 
-        // Stale-DR and bare-daemon DR warning banner (`auth:permissions.local`).
-        let app_dr_warns = self.snapshot.app_bundle_dr_warning_names();
-        let daemon_dr_warns = self.snapshot.bare_daemon_dr_warning_names();
-        if !app_dr_warns.is_empty() || !daemon_dr_warns.is_empty() {
-            let banner_h = 34.0;
+        if let Some(dr) = self.monitor_dr_banner_layout(bw) {
+            let banner_h = dr.banner_h;
             if row_y >= min_y && row_y + banner_h <= max_y {
+                let border_col = if dr.is_pending { t.warn } else { t.err };
+                let quad_id = if dr.is_pending {
+                    "monitor_perm_dr_pending_banner"
+                } else {
+                    "monitor_perm_dr_banner"
+                };
                 sink.scene.push_quad(
                     SceneQuad::new(
-                        "monitor_perm_dr_banner",
+                        quad_id,
                         "decoration",
                         bx + 10.0,
                         row_y,
@@ -2800,68 +2972,84 @@ impl MonitorWireState {
                         banner_h,
                         daemon_row_bg(sink.theme),
                     )
-                    .with_border(t.err, 1.0)
+                    .with_border(border_col, 1.0)
                     .with_z_layer(Z_MODAL),
                 );
-                let mut headline = String::new();
-                if !daemon_dr_warns.is_empty() {
-                    headline.push_str(&format!(
-                        "BARE-DAEMON DR WARNING: {}",
-                        daemon_dr_warns.join(", ")
-                    ));
+                let mut ty = row_y + 4.0;
+                for (li, line) in dr.title_lines.into_iter().enumerate() {
+                    let id = if li == 0 {
+                        if dr.is_pending {
+                            "monitor_perm_dr_pending_title".to_owned()
+                        } else {
+                            "monitor_perm_dr_banner_title".to_owned()
+                        }
+                    } else {
+                        format!("{quad_id}_title_{li}")
+                    };
+                    sink.scene.push_text(SceneText {
+                        id,
+                        x: bx + 18.0,
+                        y: ty,
+                        width: dr.text_w,
+                        height: 13.0,
+                        text: line,
+                        font_size: 8.5,
+                        bold: true,
+                        color: border_col,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    ty += 13.0;
                 }
-                if !app_dr_warns.is_empty() {
-                    if !headline.is_empty() {
-                        headline.push_str(" · ");
-                    }
-                    headline.push_str(&format!("STALE DR: {}", app_dr_warns.join(", ")));
+                for (li, line) in dr.desc_lines.into_iter().enumerate() {
+                    let id = if li == 0 {
+                        if dr.is_pending {
+                            "monitor_perm_dr_pending_desc".to_owned()
+                        } else {
+                            "monitor_perm_dr_banner_desc".to_owned()
+                        }
+                    } else {
+                        format!("{quad_id}_desc_{li}")
+                    };
+                    sink.scene.push_text(SceneText {
+                        id,
+                        x: bx + 18.0,
+                        y: ty,
+                        width: dr.text_w,
+                        height: 12.0,
+                        text: line,
+                        font_size: 8.0,
+                        bold: false,
+                        color: t.muted,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    ty += 12.0;
                 }
-                let btn_w = 88.0;
-                let text_w = (bw - 36.0 - btn_w).max(80.0);
-                sink.scene.push_text(SceneText {
-                    id: "monitor_perm_dr_banner_title".into(),
-                    x: bx + 18.0,
-                    y: row_y + 3.0,
-                    width: text_w,
-                    height: 14.0,
-                    text: headline,
-                    font_size: 8.5,
-                    bold: true,
-                    color: t.err,
-                    align: TextAlign::Left,
-                    z_layer: Z_MODAL,
-                });
-                sink.scene.push_text(SceneText {
-                    id: "monitor_perm_dr_banner_desc".into(),
-                    x: bx + 18.0,
-                    y: row_y + 17.0,
-                    width: text_w,
-                    height: 14.0,
-                    text: "Re-sign with your Apple Team ID before granting so macOS updates keep TCC grants."
-                        .into(),
-                    font_size: 8.0,
-                    bold: false,
-                    color: t.muted,
-                    align: TextAlign::Left,
-                    z_layer: Z_MODAL,
-                });
+                let btn_rect = if dr.stacked {
+                    Rect::new(bx + 16.0, (ty + 4.0).min(row_y + banner_h - 22.0), dr.btn_w, 18.0)
+                } else {
+                    Rect::new(
+                        bx + bw - 16.0 - dr.btn_w,
+                        row_y + ((banner_h - 18.0) * 0.5).max(4.0),
+                        dr.btn_w,
+                        18.0,
+                    )
+                };
                 append_monitor_action_button(
                     sink,
                     "monitor_perm_audit_banner",
-                    Rect::new(bx + bw - 16.0 - btn_w, row_y + 8.0, btn_w, 18.0),
-                    "Re-Audit DR",
+                    btn_rect,
+                    if dr.is_pending { "Audit DR" } else { "Re-Audit DR" },
                     true,
                 );
             }
             row_y += banner_h + 4.0;
         }
 
-        // Single non-intrusive Unlock `<Folder>` Access banner for latched/paused TCC folder scopes.
-        let latched_rows = self.snapshot.latched_folder_rows();
-        if let Some(first_latched) = latched_rows.first() {
-            let banner_h = 30.0;
+        if let Some(latch) = self.monitor_latch_banner_layout(bw) {
+            let banner_h = latch.banner_h;
             if row_y >= min_y && row_y + banner_h <= max_y {
-                let folder_name = first_latched.folder_display_name().unwrap_or("Folder");
                 sink.scene.push_quad(
                     SceneQuad::new(
                         "monitor_perm_latch_banner",
@@ -2875,32 +3063,47 @@ impl MonitorWireState {
                     .with_border(t.warn, 1.0)
                     .with_z_layer(Z_MODAL),
                 );
-                let btn_label = format!("Unlock {folder_name} Access");
-                let btn_w = 148.0;
-                let text_w = (bw - 36.0 - btn_w).max(80.0);
-                sink.scene.push_text(SceneText {
-                    id: "monitor_perm_latch_banner_txt".into(),
-                    x: bx + 18.0,
-                    y: row_y + 7.0,
-                    width: text_w,
-                    height: 16.0,
-                    text: format!(
-                        "Workspace scan paused for {folder_name} ({}) to prevent macOS prompt storms.",
-                        first_latched.app_name
-                    ),
-                    font_size: 8.5,
-                    bold: true,
-                    color: t.warn,
-                    align: TextAlign::Left,
-                    z_layer: Z_MODAL,
-                });
+                let btn_label = format!("Unlock {} Access", latch.folder_name);
+                let mut ly = row_y + 6.0;
+                for (li, line) in latch.lines.into_iter().enumerate() {
+                    sink.scene.push_text(SceneText {
+                        id: if li == 0 {
+                            "monitor_perm_latch_banner_txt".into()
+                        } else {
+                            format!("monitor_perm_latch_banner_txt_{li}")
+                        },
+                        x: bx + 18.0,
+                        y: ly,
+                        width: latch.text_w,
+                        height: 13.0,
+                        text: line,
+                        font_size: 8.5,
+                        bold: true,
+                        color: t.warn,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    ly += 13.0;
+                }
+                let btn_rect = if latch.stacked {
+                    Rect::new(
+                        bx + 16.0,
+                        (ly + 4.0).min(row_y + banner_h - 22.0),
+                        latch.btn_w,
+                        18.0,
+                    )
+                } else {
+                    Rect::new(
+                        bx + bw - 16.0 - latch.btn_w,
+                        row_y + ((banner_h - 18.0) * 0.5).max(4.0),
+                        latch.btn_w,
+                        18.0,
+                    )
+                };
                 append_monitor_action_button(
                     sink,
-                    &format!(
-                        "monitor_perm_unlock_banner_{}:{}",
-                        first_latched.bundle_id, first_latched.id
-                    ),
-                    Rect::new(bx + bw - 16.0 - btn_w, row_y + 6.0, btn_w, 18.0),
+                    &format!("monitor_perm_unlock_banner_{}:{}", latch.bundle_id, latch.perm_id),
+                    btn_rect,
                     &btn_label,
                     true,
                 );

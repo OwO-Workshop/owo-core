@@ -179,6 +179,7 @@ fn run_parity_case(
             let (store, _) = AuthStore::open(&root.join("authd.db"))?;
             let mut owner =
                 AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+            owner.set_startup_perm_audit(false);
             setup(&root, &mut owner)?;
             let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
             let stop = Arc::new(AtomicBool::new(false));
@@ -305,6 +306,7 @@ pub(super) fn perm_list() -> Result {
         let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&mux_root))?)?;
         let (store, _) = AuthStore::open(&mux_root.join("authd.db"))?;
         let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        owner.set_startup_perm_audit(false);
         owner.perm_report(owo_authd::PermReportRequest {
             host_id: Some("local".into()),
             bundle_id: "dev.owo.speak".into(),
@@ -333,6 +335,7 @@ pub(super) fn perm_list() -> Result {
             Some(mux_root.clone()),
         )?;
         rt.set_mux_tcc_probe_override(Vec::new());
+        rt.set_auto_perm_audit_fallback(false);
         let shared = Arc::new(Mutex::new(rt));
         let mux_stop = Arc::new(AtomicBool::new(false));
         let mux_sig = Arc::clone(&mux_stop);
@@ -488,7 +491,8 @@ pub(super) fn perm_report() -> Result {
         let socket = mux_root.join("owod.sock");
         let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&mux_root))?)?;
         let (store, _) = AuthStore::open(&mux_root.join("authd.db"))?;
-        let owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        owner.set_startup_perm_audit(false);
         let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
         let auth_stop = Arc::new(AtomicBool::new(false));
         let auth_sig = Arc::clone(&auth_stop);
@@ -504,6 +508,7 @@ pub(super) fn perm_report() -> Result {
             permission: "notifications".into(),
             status: "granted".into(),
         }]);
+        rt.set_auto_perm_audit_fallback(false);
         let shared = Arc::new(Mutex::new(rt));
         let mux_stop = Arc::new(AtomicBool::new(false));
         let mux_sig = Arc::clone(&mux_stop);
@@ -642,7 +647,14 @@ pub(super) fn perm_audit() -> Result {
         let socket = mux_root.join("owod.sock");
         let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&mux_root))?)?;
         let (store, _) = AuthStore::open(&mux_root.join("authd.db"))?;
-        let owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        owner.set_startup_perm_audit(false);
+        let mux_audit_calls = Arc::new(AtomicUsize::new(0));
+        owner.set_bundle_auditor(Box::new(CountingFixtureAuditor {
+            calls: Arc::clone(&mux_audit_calls),
+            team_bundle_path: String::new(),
+            fallback: MacOsSecurityAuditor,
+        }));
         let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
         let auth_stop = Arc::new(AtomicBool::new(false));
         let auth_sig = Arc::clone(&auth_stop);
@@ -655,6 +667,7 @@ pub(super) fn perm_audit() -> Result {
             Some(mux_root.clone()),
         )?;
         rt.set_mux_tcc_probe_override(Vec::new());
+        rt.set_auto_perm_audit_fallback(false);
         let shared = Arc::new(Mutex::new(rt));
         let mux_stop = Arc::new(AtomicBool::new(false));
         let mux_sig = Arc::clone(&mux_stop);
@@ -690,6 +703,35 @@ pub(super) fn perm_audit() -> Result {
                     g.shell().monitor_wire().snapshot().unstable_dr_bundle_count() == 1
                 }))
             })?;
+            assert_eq!(mux_audit_calls.load(Ordering::Acquire), 1);
+
+            // Right Panel inline `Re-Audit DR` CTA (`right_tickets_empty_audit`) must route
+            // through the exact same `owod` `auth.perm_audit` owner action (1 additional audit).
+            {
+                let mut g = shared.lock().map_err(|_| "mux rt poisoned")?;
+                g.shell_mut().settings_mut().is_open = false;
+                g.shell_mut().right_panel_mut().tcc_card =
+                    Some(owo_mux::right_panel::RightPanelTccCard {
+                        folder: owo_ctl::TccProtectedFolder::Documents,
+                        reason: owo_ctl::TccGateBlockReason::DrUnstable,
+                        unstable_bundles: vec!["OwO Mux".to_owned()],
+                    });
+                let (_, rects) = g.shell_mut().build_scene(1440, 900, 1.0, 30_200)?;
+                assert!(rects.iter().any(|r| r.id == "right_tickets_empty_audit"));
+                let _ = g.inject(&InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some("right_tickets_empty_audit".into()),
+                        meta: false,
+                    }],
+                    extra: serde_json::Map::new(),
+                })?;
+            }
+            until(|| Ok(mux_audit_calls.load(Ordering::Acquire) == 2))?;
             Ok(())
         })();
         mux_stop.store(true, Ordering::Release);
@@ -806,6 +848,7 @@ pub(super) fn perm_guide() -> Result {
         let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&mux_root))?)?;
         let (store, _) = AuthStore::open(&mux_root.join("authd.db"))?;
         let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        owner.set_startup_perm_audit(false);
         let adhoc_bundle =
             create_adhoc_signed_test_bundle(&mux_root, "OwO Mux.app", "dev.owo.mux")?;
         owner.perm_report(owo_authd::PermReportRequest {
@@ -840,6 +883,7 @@ pub(super) fn perm_guide() -> Result {
             Ok(())
         }));
         rt.set_mux_tcc_probe_override(Vec::new());
+        rt.set_auto_perm_audit_fallback(false);
         let shared = Arc::new(Mutex::new(rt));
         let mux_stop = Arc::new(AtomicBool::new(false));
         let mux_sig = Arc::clone(&mux_stop);

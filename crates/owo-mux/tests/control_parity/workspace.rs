@@ -29,6 +29,7 @@ fn exercise(root: &Path, entry: Entry, refresh: bool) -> Result<Value> {
     let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
     let (store, _) = AuthStore::open(&root.join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    owner.set_startup_perm_audit(false);
     let helper = root.join("probe");
     fs::write(
         &helper,
@@ -229,6 +230,7 @@ fn exercise_open_quota_and_telemetry(root: &Path, entry: Entry) -> Result<Value>
     let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
     let (store, _) = AuthStore::open(&root.join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    owner.set_startup_perm_audit(false);
     let helper = root.join("probe-open");
     let marker = root.join("open-calls");
     fs::write(
@@ -476,6 +478,7 @@ pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
     let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
     let (store, _) = AuthStore::open(&root.join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    owner.set_startup_perm_audit(false);
     let helper = root.join("probe");
     let marker = root.join("calls");
     fs::write(
