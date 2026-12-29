@@ -147,4 +147,106 @@ final class BiomeCatalogTests: XCTestCase {
         XCTAssertNil(catalog.descriptor(for: "bad-contrast"), "low-contrast biome pack must be rejected")
         XCTAssertNil(catalog.descriptor(for: "sym-pack"), "symlinked biome manifest must be rejected")
     }
+
+    func testMuxNestedScanPrecedenceAndFailClosedManifestHardening() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-kit-biome-precedence-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 1. Nested `buddy/products/mux/biomes/<id>/` is discovered (matching Rust depth-2 scan).
+        let muxNestedDir = tmp.appendingPathComponent("buddy/products/mux/biomes/mux-only", isDirectory: true)
+        try FileManager.default.createDirectory(at: muxNestedDir, withIntermediateDirectories: true)
+        try """
+        {
+          "schema": "owo.biome-pack.v2",
+          "id": "mux-only",
+          "name": "Mux Only",
+          "mode": "boring",
+          "chrome_style": "minimal",
+          "show_habitat": false,
+          "palette": {
+            "bg": "#101820", "surface": "#16202a", "chrome": "#1c2834",
+            "border": "#334155", "accent": "#38bdf8", "glow": "#38bdf844",
+            "text": "#f8fafc", "muted": "#94a3b8"
+          }
+        }
+        """.write(to: muxNestedDir.appendingPathComponent("biome.json"), atomically: true, encoding: .utf8)
+
+        // 2. Duplicate custom slug: `packs/biomes/` overrides `buddy/products/mux/` (matching Rust).
+        let muxDupDir = tmp.appendingPathComponent("buddy/products/mux/biomes/dup-pack", isDirectory: true)
+        try FileManager.default.createDirectory(at: muxDupDir, withIntermediateDirectories: true)
+        try """
+        {
+          "schema": "owo.biome-pack.v2",
+          "id": "dup-pack",
+          "name": "From Mux",
+          "mode": "boring",
+          "palette": {
+            "bg": "#111111", "surface": "#181818", "chrome": "#202020",
+            "border": "#333333", "accent": "#ef4444", "glow": "#ef444444",
+            "text": "#ffffff", "muted": "#aaaaaa"
+          }
+        }
+        """.write(to: muxDupDir.appendingPathComponent("biome.json"), atomically: true, encoding: .utf8)
+
+        let packsDupDir = tmp.appendingPathComponent("packs/biomes/dup-pack", isDirectory: true)
+        try FileManager.default.createDirectory(at: packsDupDir, withIntermediateDirectories: true)
+        try """
+        {
+          "schema": "owo.biome-pack.v2",
+          "id": "dup-pack",
+          "name": "From Packs Override",
+          "mode": "boring",
+          "palette": {
+            "bg": "#0a1622", "surface": "#102030", "chrome": "#162a3e",
+            "border": "#2a4a68", "accent": "#22c55e", "glow": "#22c55e44",
+            "text": "#f8fafc", "muted": "#94a3b8"
+          }
+        }
+        """.write(to: packsDupDir.appendingPathComponent("biome.json"), atomically: true, encoding: .utf8)
+
+        let catalog = BiomeCatalog.load(owoHome: tmp)
+        XCTAssertEqual(catalog.descriptor(for: "mux-only")?.name, "Mux Only")
+        let dup = try XCTUnwrap(catalog.descriptor(for: "dup-pack"))
+        XCTAssertEqual(dup.name, "From Packs Override")
+        XCTAssertEqual(dup.palette.accent, BiomeRGBA8(r: 0x22, g: 0xC5, b: 0x5E))
+
+        // 3. Fail-closed manifest hardening: remote URLs, CFBoolean/fractional border_width, non-bool show_habitat.
+        let baseValid = """
+        {
+          "schema": "owo.biome-pack.v2",
+          "id": "hardened-test",
+          "name": "Hardened",
+          "mode": "pixel",
+          "palette": {
+            "bg": "#101018", "surface": "#181824", "chrome": "#202030",
+            "border": "#404060", "accent": "#f59e0b", "glow": "#f59e0b44",
+            "text": "#ffffff", "muted": "#aaaaaa"
+          }
+        }
+        """
+        XCTAssertNotNil(BiomeCatalog.parseBiomeManifestData(Data(baseValid.utf8), expectedDirectoryName: "hardened-test"))
+
+        let badURL = baseValid.replacingOccurrences(of: "\"Hardened\"", with: "\"https://evil.example/x\"")
+        XCTAssertNil(BiomeCatalog.parseBiomeManifestData(Data(badURL.utf8), expectedDirectoryName: "hardened-test"))
+
+        let badBoolWidth = baseValid.replacingOccurrences(
+            of: "\"mode\": \"pixel\",",
+            with: "\"mode\": \"pixel\", \"frame_style\": {\"border_width\": true},"
+        )
+        XCTAssertNil(BiomeCatalog.parseBiomeManifestData(Data(badBoolWidth.utf8), expectedDirectoryName: "hardened-test"))
+
+        let badFloatWidth = baseValid.replacingOccurrences(
+            of: "\"mode\": \"pixel\",",
+            with: "\"mode\": \"pixel\", \"frame_style\": {\"border_width\": 1.9},"
+        )
+        XCTAssertNil(BiomeCatalog.parseBiomeManifestData(Data(badFloatWidth.utf8), expectedDirectoryName: "hardened-test"))
+
+        let badIntHabitat = baseValid.replacingOccurrences(
+            of: "\"mode\": \"pixel\",",
+            with: "\"mode\": \"pixel\", \"show_habitat\": 1,"
+        )
+        XCTAssertNil(BiomeCatalog.parseBiomeManifestData(Data(badIntHabitat.utf8), expectedDirectoryName: "hardened-test"))
+    }
 }

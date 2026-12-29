@@ -1376,17 +1376,18 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         computeSeg.selectedSegment = (viewModel.config.computeMode == .cpuAndGPU) ? 1 : 0
         addRow(title: "Compute Engine", control: computeSeg)
 
-        // 5. Theme (canonical BiomePacks -> global display.biome; restricted to the 4 clean minimal packs under NATIVE_MINIMAL_ONLY)
+        // 5. Theme (canonical + custom BiomePacks -> global display.biome; restricted to minimal packs under NATIVE_MINIMAL_ONLY)
         let biomePopup = NSPopUpButton(frame: NSRect(x: rowW - 186, y: 6, width: 174, height: 26), pullsDown: false)
         biomePopup.target = self
         biomePopup.action = #selector(handleDisplayBiomeChanged(_:))
-        let available = viewModel.availableDisplayBiomes
+        let catalog = SpeakRuntimeConfig.currentCatalog()
+        let available = viewModel.isNativeMinimalOnlyEnforced ? catalog.minimalIDs : catalog.allIDs
         for slug in available {
-            let item = NSMenuItem(title: SpeakRuntimeConfig.displayName(forBiome: slug), action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: catalog.displayName(for: slug), action: nil, keyEquivalent: "")
             item.representedObject = slug
             biomePopup.menu?.addItem(item)
         }
-        let activeSlug = (viewModel.isNativeMinimalOnlyEnforced && SpeakRuntimeConfig.isPixelBiome(viewModel.config.displayBiome))
+        let activeSlug = (viewModel.isNativeMinimalOnlyEnforced && catalog.isPixel(viewModel.config.displayBiome))
             ? viewModel.config.displayPalette
             : viewModel.config.displayBiome
         if let idx = available.firstIndex(of: activeSlug) {

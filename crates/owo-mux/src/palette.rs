@@ -250,19 +250,6 @@ impl PaletteRegistry {
         self.biome_art(id).is_some()
     }
 
-    /// Returns sorted IDs of all biomes with decoded runtime artwork in this registry instance.
-    #[must_use]
-    pub fn loaded_biome_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|e| e.biome_art.is_some())
-            .map(|e| e.id.clone())
-            .collect();
-        ids.sort();
-        ids
-    }
-
     /// Resolves `biome_id` from the unified registry.
     ///
     /// When `biome_id` is missing or not loaded from a valid runtime pack, logs an error once

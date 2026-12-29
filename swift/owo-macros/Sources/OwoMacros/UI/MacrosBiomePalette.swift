@@ -169,18 +169,24 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
     }
 
     /// Resolves the active pack from `display.biome` across canonical and custom `$OWO_HOME/packs/biomes/` packs,
-    /// falling back cleanly to `slate-dark`.
+    /// falling back cleanly to `slate-dark` (zero disk I/O for canonical slugs).
     public static func resolve(
         biome: String?,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> MacrosBiomePalette {
-        MacrosBiomePalette(from: catalog.resolve(biome, allowAliases: true))
+        if let catalog {
+            return MacrosBiomePalette(from: catalog.resolve(biome, allowAliases: true))
+        }
+        if let canonical = BiomeCatalog.canonicalDescriptor(for: biome) {
+            return MacrosBiomePalette(from: canonical)
+        }
+        return MacrosBiomePalette(from: BiomeCatalog.load().resolve(biome, allowAliases: true))
     }
 
     /// Convenience resolver reading directly from `MacroLKGConfig`.
     public static func resolve(
         from config: MacroLKGConfig,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> MacrosBiomePalette {
         resolve(biome: config.displayBiome, catalog: catalog)
     }

@@ -313,3 +313,105 @@ fn custom_rgb_biome_renders_non_fallback_headless_capture_and_preserves_layout_r
     let _ = common::SHIPPED_BIOME_IDS;
     Ok(())
 }
+
+#[test]
+fn isolated_owod_syncs_custom_biome_display_blind_and_pack_rev_hot_reloads_mux() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let tmp = TempDir::new("owod-hot-reload")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let owo_home = tmp.path().join("owo-home");
+    write_custom_sunset_pack(&owo_home, "rgb(28, 16, 36)", 240)?;
+
+    // 1. Launch isolated display-blind `owod` and set `display.biome = "custom-sunset"`.
+    let socket_path = tmp.path().join("owod.sock");
+    let hub = owod::hub::MicrokernelHub::open(owod::hub::HubConfig::in_dir(&hub_root))?;
+    let mut server = owod::hub::HubServer::bind(&socket_path, hub)?;
+
+    let mut client = owo_ctl::CtlClient::connect_with_policy(
+        &socket_path,
+        Duration::from_secs(2),
+        &owo_ctl::PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&owo_ctl::HelloParams {
+        protocol: owo_ctl::PROTOCOL_NAME.to_owned(),
+        protocol_version: owo_ctl::PROTOCOL_VERSION,
+        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
+        spec_version: Some(owo_ctl::PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: owo_ctl::MAX_FRAME_BYTES as u32,
+        role: owo_ctl::PeerRole::Client,
+        client: owo_ctl::ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("tier2-biome-sync-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into(), "config.set".into()],
+        features: vec![owo_ctl::FEATURE_RPC_CANCEL.into()],
+        required_features: Vec::new(),
+    })?;
+
+    let mut set_params = Map::new();
+    set_params.insert(
+        "entries".into(),
+        serde_json::json!([{ "key": "display.biome", "value": "custom-sunset" }]),
+    );
+    let _ = client.call("config.set", set_params)?;
+
+    let mut get_params = Map::new();
+    get_params.insert("keys".into(), serde_json::json!(["display.biome"]));
+    let got = client.call("config.get", get_params)?;
+    let cfg_map = got
+        .get("config")
+        .and_then(Value::as_object)
+        .ok_or("missing config object from owod config.get")?;
+    assert_eq!(
+        cfg_map.get("display.biome").and_then(Value::as_str),
+        Some("custom-sunset"),
+        "display-blind owod must persist custom display.biome slug verbatim in config_kv"
+    );
+
+    // 2. Hydrate MuxRuntime from isolated owod's config map and verify initial RGB.
+    let mut rt = MuxRuntime::new(
+        ManualClock::new(1_000),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+    )?
+    .with_owo_home(owo_home.clone());
+    assert_eq!(rt.apply_config_map(cfg_map)?, ChromeStyle::Pixel);
+    assert_eq!(
+        rt.shell().resolved_theme().tokens.bg,
+        ColorRgba::rgb(28, 16, 36)
+    );
+    let art_rev1 = rt
+        .shell()
+        .biome_art("custom-sunset")
+        .cloned()
+        .ok_or("missing rev1 custom-sunset art")?;
+
+    // 3. Edit custom-sunset/biome.json on disk and hot-reload via `notify_pack_rev(2)`.
+    write_custom_sunset_pack(&owo_home, "rgb(14, 34, 48)", 380)?;
+    rt.notify_pack_rev(2);
+    assert_eq!(
+        rt.shell().resolved_theme().tokens.bg,
+        ColorRgba::rgb(14, 34, 48),
+        "notify_pack_rev(2) must hot-reload updated palette tokens into instance DisplayPackStore"
+    );
+    let art_rev2 = rt
+        .shell()
+        .biome_art("custom-sunset")
+        .cloned()
+        .ok_or("missing rev2 custom-sunset art")?;
+    assert_ne!(
+        art_rev1, art_rev2,
+        "BiomeArtHandle::eq must detect changed runtime artwork after hot-reload"
+    );
+    assert_eq!(biome_poof_duration_ms(Some(&art_rev2)), 380);
+
+    server.stop();
+    Ok(())
+}

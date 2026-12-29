@@ -1041,6 +1041,10 @@ impl StudioControlTransport for OwodStudioClient {
             .and_then(|p| p.get("hearts"))
             .and_then(Value::as_u64)
             .map(|h| h.min(u64::from(HEARTS_MAX)) as u8);
+        let ambient_explicit_habitat_active = ambient_payload
+            .as_ref()
+            .and_then(|p| p.get("habitat_active"))
+            .and_then(Value::as_bool);
         let ambient: Option<AmbientBuddyState> = ambient_payload
             .and_then(|payload| serde_json::from_value(payload).ok());
 
@@ -1115,8 +1119,10 @@ impl StudioControlTransport for OwodStudioClient {
 
         if let Some(amb) = ambient {
             if !saw_habitat_active {
-                snap.habitat_active = amb.habitat_active;
-                saw_habitat_active = true;
+                if let Some(active) = ambient_explicit_habitat_active {
+                    snap.habitat_active = active;
+                    saw_habitat_active = true;
+                }
             }
             if snap.active_biome_palette.is_none() {
                 snap.active_biome_palette = amb.active_biome_palette;
@@ -1132,9 +1138,10 @@ impl StudioControlTransport for OwodStudioClient {
                 snap.stats.hearts = h;
             }
         }
+        let status_biome = snap.display_biome.clone();
         if !saw_habitat_active {
             snap.habitat_active =
-                snap.buddy_enabled && !owo_packs::is_builtin_minimal_biome(&snap.display_biome);
+                snap.buddy_enabled && !is_fallback_minimal_biome(&snap.display_biome);
         }
 
         if let Some(arr) = list.get("buddies").and_then(Value::as_array) {
@@ -1228,7 +1235,9 @@ impl StudioControlTransport for OwodStudioClient {
             }
         }
 
+        let mut cfg_overrode_biome = false;
         if let Some(biome) = cfg_map.get("display.biome").and_then(Value::as_str) {
+            cfg_overrode_biome = !biome.eq_ignore_ascii_case(&status_biome);
             snap.display_biome = biome.to_owned();
         }
         if let Some(audio) = cfg_map.get("display.audio").and_then(Value::as_bool) {
@@ -1236,6 +1245,11 @@ impl StudioControlTransport for OwodStudioClient {
         }
         if let Some(enabled) = cfg_map.get("buddy.enabled").and_then(Value::as_bool) {
             snap.buddy_enabled = enabled;
+        }
+        if !snap.buddy_enabled {
+            snap.habitat_active = false;
+        } else if cfg_overrode_biome || !saw_habitat_active {
+            snap.habitat_active = !is_fallback_minimal_biome(&snap.display_biome);
         }
 
         Ok(snap)
@@ -1336,6 +1350,14 @@ where
         Ok(snap) => StudioSyncOutcome::Connected(Box::new(snap)),
         Err(err) => StudioSyncOutcome::Disconnected(err.to_string()),
     }
+}
+
+fn is_fallback_minimal_biome(slug: &str) -> bool {
+    let trimmed = slug.trim();
+    owo_packs::is_builtin_minimal_biome(trimmed)
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("slate")
+        || trimmed.eq_ignore_ascii_case("slate-enterprise")
 }
 
 /// Pure, testable ViewModel backing `OwO Buddy.app` Studio Window.

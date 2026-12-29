@@ -58,7 +58,7 @@ impl OledBiomePalette {
         Self {
             label,
             bg_rgb: p.bg.to_rgb8(),
-            panel_rgb: p.surface.to_rgb8(),
+            panel_rgb: p.panel.to_rgb8(),
             track_rgb: p.panel2.to_rgb8(),
             border_rgb: p.border.to_rgb8(),
             accent_rgb: p.accent.to_rgb8(),
@@ -86,6 +86,13 @@ pub fn resolve_oled_biome_palette_with_pack(
     loaded_pack: Option<&owo_packs::BiomePack>,
 ) -> OledBiomePalette {
     OledBiomePalette::from_descriptor(&owo_packs::resolve_biome_palette(biome_id, loaded_pack))
+}
+
+/// Cached default `slate-dark` OLED palette for non-drawing deadline queries (zero per-tick alloc).
+#[must_use]
+pub(crate) fn default_oled_palette() -> &'static OledBiomePalette {
+    static DEFAULT: std::sync::OnceLock<OledBiomePalette> = std::sync::OnceLock::new();
+    DEFAULT.get_or_init(|| OledBiomePalette::from_descriptor(&owo_packs::default_biome_descriptor()))
 }
 
 /// Decoded RGBA8 PNG image produced by [`decode_png_rgba8`].

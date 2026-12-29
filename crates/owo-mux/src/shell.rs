@@ -10354,7 +10354,7 @@ impl BoringShell {
                 biome_id: &theme.palette_id,
                 z_layer: z,
             };
-            BuddyCatalog::global().push_buddy_composite(
+            self.pack_store.buddies().push_buddy_composite(
                 scene,
                 "session_drag_ghost_buddy",
                 &sess.buddy_id,

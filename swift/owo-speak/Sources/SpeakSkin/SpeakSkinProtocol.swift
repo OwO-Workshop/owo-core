@@ -104,9 +104,15 @@ public struct SpeakThemeTokens: Sendable, Equatable {
 
     public static func resolve(
         biome rawID: String?,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> SpeakThemeTokens {
-        SpeakThemeTokens(from: catalog.resolve(rawID))
+        if let catalog {
+            return SpeakThemeTokens(from: catalog.resolve(rawID))
+        }
+        if let canonical = BiomeCatalog.canonicalDescriptor(for: rawID) {
+            return SpeakThemeTokens(from: canonical)
+        }
+        return SpeakThemeTokens(from: BiomeCatalog.load().resolve(rawID))
     }
 
     public static func boring(_ palette: SpeakBoringPaletteID) -> SpeakThemeTokens {
@@ -144,7 +150,7 @@ public struct SpeakSkinGuard: Sendable, Equatable {
     }
 
     /// Resolves a requested skin or `BiomePack` slug subject to `NATIVE_MINIMAL_ONLY` and safe fallback rules.
-    public func resolveSkinID(_ requested: String?) -> SpeakSkinID {
+    public func resolveSkinID(_ requested: String?, catalog: BiomeCatalog? = nil) -> SpeakSkinID {
         if isEnforced {
             return .nativeMinimal
         }
@@ -155,7 +161,7 @@ public struct SpeakSkinGuard: Sendable, Equatable {
         if let parsed = SpeakSkinID(rawValue: lower) {
             return parsed
         }
-        return SpeakRuntimeConfig.isPixelBiome(lower) ? .pixelBiome : .nativeMinimal
+        return SpeakRuntimeConfig.isPixelBiome(lower, catalog: catalog) ? .pixelBiome : .nativeMinimal
     }
 }
 
@@ -185,6 +191,7 @@ public struct RGBA8Color: Sendable, Equatable {
     }
 
     public func scaledAlpha(_ factor: Double) -> RGBA8Color {
+        guard factor.isFinite else { return RGBA8Color(r: r, g: g, b: b, a: 0) }
         let clamped = min(max(factor, 0.0), 1.0)
         let scaled = UInt8((Double(a) * clamped).rounded())
         return RGBA8Color(r: r, g: g, b: b, a: scaled)
@@ -1202,6 +1209,25 @@ public struct CameraOverlayBiomeSpec: Sendable, Equatable {
     public static let allFunSpecs: [SpeakBiomeID: CameraOverlayBiomeSpec] = Dictionary(
         uniqueKeysWithValues: SpeakBiomeID.allCases.map { ($0, fun($0)) }
     )
+
+    /// Resolves a camera overlay spec for any canonical or custom user pixel biome descriptor.
+    public static func forDescriptor(_ descriptor: BiomeDescriptor) -> CameraOverlayBiomeSpec {
+        if let builtin = SpeakBiomeID(rawValue: descriptor.id) {
+            return fun(builtin)
+        }
+        let tokens = SpeakThemeTokens(from: descriptor)
+        let rawTag = descriptor.shortLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = String((rawTag.isEmpty ? descriptor.name : rawTag).prefix(10)).uppercased()
+        return CameraOverlayBiomeSpec(
+            biome: .ancientTemple,
+            frameStyle: .sandstoneBrackets,
+            cornerAccent: .templeCarving,
+            borderColor: tokens.borderHi,
+            badgeTag: tag.isEmpty ? "CUSTOM" : tag,
+            idleCornerAlpha: 0.65,
+            activeBadgeColor: tokens.accent
+        )
+    }
 }
 
 /// Enterprise / Boring camera overlay token specification (zero OwO/Buddy/biome chrome, transparent when idle).
@@ -1214,9 +1240,11 @@ public struct CameraOverlayEnterpriseSpec: Sendable, Equatable {
     public let dictatingDotColor: RGBA8Color
     public let idleTransparent: Bool
 
-    public static func boring(_ palette: SpeakBoringPaletteID) -> CameraOverlayEnterpriseSpec {
-        let tokens = SpeakThemeTokens.boring(palette)
-        return CameraOverlayEnterpriseSpec(
+    public static func from(
+        tokens: SpeakThemeTokens,
+        palette: SpeakBoringPaletteID = .slateDark
+    ) -> CameraOverlayEnterpriseSpec {
+        CameraOverlayEnterpriseSpec(
             palette: palette,
             pillFill: tokens.panel.withAlpha(tokens.isLight ? 236 : 224),
             pillBorder: tokens.borderHi.withAlpha(tokens.isLight ? 210 : 195),
@@ -1225,6 +1253,10 @@ public struct CameraOverlayEnterpriseSpec: Sendable, Equatable {
             dictatingDotColor: tokens.accent,
             idleTransparent: true
         )
+    }
+
+    public static func boring(_ palette: SpeakBoringPaletteID) -> CameraOverlayEnterpriseSpec {
+        from(tokens: SpeakThemeTokens.boring(palette), palette: palette)
     }
 
     public static let allBoringSpecs: [SpeakBoringPaletteID: CameraOverlayEnterpriseSpec] = Dictionary(
@@ -2939,11 +2971,11 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
             let g = effectiveGuardLocked()
             let id: SpeakSkinID
             if let explicitSkinOverride {
-                id = g.resolveSkinID(explicitSkinOverride)
+                id = g.resolveSkinID(explicitSkinOverride, catalog: catalog)
             } else if let custom = activeCustomDescriptor {
-                id = custom.isPixel ? g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue) : .nativeMinimal
+                id = custom.isPixel ? g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue, catalog: catalog) : .nativeMinimal
             } else {
-                id = g.resolveSkinID(config.displayBiome)
+                id = g.resolveSkinID(config.displayBiome, catalog: catalog)
             }
             activeSkinID = id
             return (id, activeBiome, activePalette, activeCustomDescriptor, reduceMotion, g)

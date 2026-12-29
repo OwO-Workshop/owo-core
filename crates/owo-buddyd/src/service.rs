@@ -153,7 +153,7 @@ impl PublishedBiomePalette {
             id: desc.id.clone(),
             label: desc.name.to_ascii_uppercase(),
             bg_rgb: to_arr(p.bg),
-            panel_rgb: to_arr(p.surface),
+            panel_rgb: to_arr(p.panel),
             track_rgb: to_arr(p.panel2),
             border_rgb: to_arr(p.border),
             accent_rgb: to_arr(p.accent),
@@ -718,7 +718,11 @@ impl BuddyService {
     ) -> R {
         let frame = self.current_minigame_frame();
         let habitat_active = self.habitat_active();
-        let biome_palette = OledBiomePalette::from_descriptor(&self.active_biome_descriptor());
+        let resolved_palette = habitat_active
+            .then(|| OledBiomePalette::from_descriptor(&self.active_biome_descriptor()));
+        let biome_palette = resolved_palette
+            .as_ref()
+            .unwrap_or_else(|| crate::hw_push::default_oled_palette());
         let now_ms = self.clock.now_ms();
         let view = BuddyHwView {
             habitat_active,
@@ -728,7 +732,7 @@ impl BuddyService {
             pose: &self.pose,
             animation: &self.animation,
             biome_id: &self.display_biome,
-            biome_palette: &biome_palette,
+            biome_palette,
             quip: self.quip.as_deref(),
             stats: self.stats,
             buddy_root: &self.buddy_root,
@@ -1020,8 +1024,7 @@ impl BuddyService {
             clamp_min(100);
         }
         let frame = self.current_minigame_frame();
-        let biome_palette = OledBiomePalette::from_descriptor(&self.active_biome_descriptor());
-        let view = self.hw_view(frame.as_ref(), &biome_palette);
+        let view = self.hw_view(frame.as_ref(), crate::hw_push::default_oled_palette());
         if let Some(hw_deadline) = self.hw.next_deadline_ms(&view) {
             clamp_min(hw_deadline);
         }
@@ -1197,7 +1200,7 @@ impl BuddyService {
             index_blake3: snap.index_blake3.clone(),
             buddy_ids: snap.buddies.keys().take(32).cloned().collect(),
             prop_ids: snap.props.keys().take(16).cloned().collect(),
-            biome_ids: snap.biomes.keys().take(16).cloned().collect(),
+            biome_ids: snap.biomes.keys().take(64).cloned().collect(),
             gear_count: snap.gear.len(),
             audio_pack_count: snap.audio_packs.len(),
             asset_count: snap.assets.len(),

@@ -35,18 +35,6 @@ impl Rgba {
     pub fn to_rgba8(self) -> [u8; 4] {
         [self.r, self.g, self.b, self.alpha_u8()]
     }
-
-    /// Returns `(r, g, b)` 8-bit sRGB channels.
-    #[must_use]
-    pub const fn to_rgb8(self) -> (u8, u8, u8) {
-        (self.r, self.g, self.b)
-    }
-
-    /// Returns `true` when the perceptual ITU-R BT.601 luminance is light (`>= 128`).
-    #[must_use]
-    pub const fn is_light(self) -> bool {
-        (self.r as u32) * 299 + (self.g as u32) * 587 + (self.b as u32) * 114 >= 128_000
-    }
 }
 
 /// Parses `#RRGGBB`, `#RRGGBBAA`, `rgb(r, g, b)`, or `rgba(r, g, b, a)` matching

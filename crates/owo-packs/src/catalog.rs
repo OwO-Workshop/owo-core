@@ -41,11 +41,6 @@ impl Rgba8 {
         (self.r, self.g, self.b)
     }
 
-    #[must_use]
-    pub const fn to_array(self) -> [u8; 4] {
-        [self.r, self.g, self.b, self.a]
-    }
-
     /// Returns `true` when perceptual BT.601 luminance is light (`>= 128`).
     #[must_use]
     pub const fn is_light(self) -> bool {
@@ -316,12 +311,15 @@ pub fn default_biome_descriptor() -> BiomeDescriptor {
 /// 3. Default `slate-dark` fallback descriptor.
 #[must_use]
 pub fn resolve_biome_palette(biome_id: &str, loaded_pack: Option<&BiomePack>) -> BiomeDescriptor {
+    let trimmed = biome_id.trim();
     if let Some(pack) = loaded_pack {
-        if let Ok(desc) = resolve_biome_descriptor(pack) {
-            return desc;
+        if pack.id.eq_ignore_ascii_case(trimmed) {
+            if let Ok(desc) = resolve_biome_descriptor(pack) {
+                return desc;
+            }
         }
     }
-    if let Some(builtin) = builtin_biome_by_id(biome_id) {
+    if let Some(builtin) = builtin_biome_by_id(trimmed) {
         return builtin.clone();
     }
     default_biome_descriptor()

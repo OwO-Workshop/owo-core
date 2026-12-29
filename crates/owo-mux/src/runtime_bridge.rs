@@ -6280,9 +6280,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
             match crate::headless::HeadlessCaptureState::validate_biome(biome) {
                 Ok(norm_biome) => {
-                    self.shell
-                        .pack_store_mut()
-                        .clear_custom_skin_override(&norm_biome);
+                    self.shell.pack_store_mut().clear_custom_skin_override();
                     self.last_synced_skin_key = None;
                     if self.shell.apply_biome_from_config(&norm_biome) {
                         let _ = self.shell.settings_mut().set_value(
@@ -6290,7 +6288,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             Value::String(norm_biome.clone()),
                             now,
                         );
-                        self.shell.pack_store_mut().sync_skin_for_biome(&norm_biome);
                         if self.shell.habitat_active() {
                             let _ = self.bridge.seed_fun_ambient_if_idle();
                         }

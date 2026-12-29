@@ -62,8 +62,7 @@ const VALID_POSES: &[&str] = &[
     "snoozing",
 ];
 
-/// Returns `true` when `slug` matches a canonical minimal biome in `owo-packs` or legacy Boring
-/// alias (matching `owod::config_store::is_minimal_biome_id`).
+/// Returns `true` when `slug` matches a canonical minimal biome in `owo-packs` or a legacy Boring alias.
 #[must_use]
 pub(crate) fn is_minimal_biome_slug(slug: &str) -> bool {
     let trimmed = slug.trim();

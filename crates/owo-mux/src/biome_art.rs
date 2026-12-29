@@ -86,14 +86,14 @@ pub struct DeleteFxRender {
     pub shake_dy: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct DecodedSprite {
     width: u32,
     height: u32,
     rgba: Arc<Vec<u8>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct RuntimeBiomeArt {
     sprites: HashMap<String, DecodedSprite>,
     frame_texture: Option<FrameTextureSpec>,
@@ -119,26 +119,7 @@ pub struct BiomeArtHandle {
 
 impl PartialEq for BiomeArtHandle {
     fn eq(&self, other: &Self) -> bool {
-        if self.id != other.id {
-            return false;
-        }
-        if Arc::ptr_eq(&self.inner, &other.inner) {
-            return true;
-        }
-        self.inner.sprites.len() == other.inner.sprites.len()
-            && self.inner.delete_fx_preset == other.inner.delete_fx_preset
-            && self.inner.biome_auto_hat == other.inner.biome_auto_hat
-            && self.has_top_bar_underlay() == other.has_top_bar_underlay()
-            && self.has_custom_hearts() == other.has_custom_hearts()
-            && self.poof_duration_ms() == other.poof_duration_ms()
-            && self.poof_style() == other.poof_style()
-            && self.inner.sprites.iter().all(|(k, v)| {
-                other
-                    .inner
-                    .sprites
-                    .get(k)
-                    .is_some_and(|ov| ov.width == v.width && ov.height == v.height && ov.rgba.len() == v.rgba.len())
-            })
+        self.id == other.id && (Arc::ptr_eq(&self.inner, &other.inner) || self.inner == other.inner)
     }
 }
 

@@ -1852,5 +1852,10 @@ fn validate_pack_enforces_single_file_buddy_isolation_rules() -> TestResult {
         Err(PackError::PathTraversal { ref path }) if path == "sub/sheet.png"
     ));
 
+    // (e) Relative `.` path against a valid buddy directory resolves its canonical basename cleanly.
+    let dot_path = pincer_src.join(".");
+    let validated_dot = validate_pack(&dot_path, true)?;
+    assert_eq!(validated_dot.kind, PackKind::Buddy);
+
     Ok(())
 }

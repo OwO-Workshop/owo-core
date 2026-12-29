@@ -85,6 +85,90 @@ final class BiomeCatalogParityTests: XCTestCase {
         // Updating display.biome with the custom catalog succeeds while unknown slugs still fail closed.
         let updated = try SpeakRuntimeConfig.defaultConfig.updatingDisplayBiome("custom-sunset", catalog: catalog)
         XCTAssertEqual(updated.displayBiome, "custom-sunset")
+        XCTAssertEqual(updated.skin, "pixel-biome", "SpeakRuntimeConfig.skin must reflect injected custom catalog without disk re-scan")
         XCTAssertThrowsError(try SpeakRuntimeConfig.defaultConfig.updatingDisplayBiome("volcano-lair", catalog: catalog))
+
+        // Custom pixel biome in CameraOverlayCompositor must render its own shortLabel badge & colors (NOT "TEMPLE").
+        let sunsetCamState = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "pixel-biome",
+            biome: "custom-sunset",
+            palette: "slate-dark",
+            elapsedSec: 12,
+            reduceMotion: true
+        )
+        let sunsetCamPrims = CameraOverlayCompositor.overlayPrimitives(
+            for: sunsetCamState,
+            width: 640,
+            height: 360,
+            skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:]),
+            catalog: catalog
+        )
+        let sunsetTexts = sunsetCamPrims.compactMap { prim -> String? in
+            if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
+            return nil
+        }
+        XCTAssertFalse(sunsetTexts.contains("TEMPLE"), "custom pixel biome must not fall back to Ancient Temple tag")
+        XCTAssertTrue(sunsetTexts.contains("CUSTOM SUN"), "custom pixel biome must use its own uppercased label tag, got \(sunsetTexts)")
+
+        // Custom minimal biome pack must render its exact custom tokens in SpeakSkinRegistry & CameraOverlayCompositor.
+        let minimalDir = tmp.appendingPathComponent("packs/biomes/custom-minimal", isDirectory: true)
+        try FileManager.default.createDirectory(at: minimalDir, withIntermediateDirectories: true)
+        try """
+        {
+          "schema": "owo.biome-pack.v2",
+          "id": "custom-minimal",
+          "name": "Custom Minimal",
+          "mode": "boring",
+          "chrome_style": "minimal",
+          "show_habitat": false,
+          "palette": {
+            "bg": "#081c15",
+            "surface": "#1b4332",
+            "panel": "#1b4332",
+            "chrome": "#2d6a4f",
+            "border": "#40916c",
+            "accent": "#95d5b2",
+            "glow": "#95d5b244",
+            "text": "#d8f3dc",
+            "muted": "#b7e4c7"
+          }
+        }
+        """.write(to: minimalDir.appendingPathComponent("biome.json"), atomically: true, encoding: .utf8)
+
+        let catalogWithMin = BiomeCatalog.load(owoHome: tmp)
+        let minConfig = try SpeakRuntimeConfig.defaultConfig.updatingDisplayBiome("custom-minimal", catalog: catalogWithMin)
+        XCTAssertEqual(minConfig.skin, "native-minimal")
+        let reg = SpeakSkinRegistry(initialBiome: "slate-dark")
+        reg.applyConfig(minConfig, catalog: catalogWithMin)
+        XCTAssertEqual(reg.currentSkin.themeTokens.panel, RGBA8Color(r: 0x1B, g: 0x43, b: 0x32))
+
+        let compositor = CameraOverlayCompositor(skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:]))
+        let minCamState = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "native-minimal",
+            biome: "custom-minimal",
+            palette: "custom-minimal",
+            elapsedSec: 5,
+            reduceMotion: true
+        )
+        let slateCamState = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "native-minimal",
+            biome: "slate-dark",
+            palette: "slate-dark",
+            elapsedSec: 5,
+            reduceMotion: true
+        )
+        let minPrims = CameraOverlayCompositor.overlayPrimitives(for: minCamState, width: 640, height: 360, catalog: catalogWithMin)
+        let slatePrims = CameraOverlayCompositor.overlayPrimitives(for: slateCamState, width: 640, height: 360, catalog: catalogWithMin)
+        XCTAssertNotEqual(minPrims, slatePrims, "custom-minimal camera overlay must use its own tokens, not slate-dark")
+        XCTAssertNotNil(compositor.renderOverlayCGImage(state: minCamState, width: 640, height: 360, catalog: catalogWithMin))
     }
 }

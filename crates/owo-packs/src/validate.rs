@@ -212,12 +212,29 @@ fn validate_single_file_buddy_dir_fd(
     }
 
     if check_dir_name {
-        let dir_name = dir
+        // Resolve `.` / `..` relative paths via canonicalize only when `file_name()` is absent.
+        let resolved_dir;
+        let name_source = if dir.file_name().is_some() {
+            dir
+        } else {
+            resolved_dir = std::fs::canonicalize(dir).map_err(|_| PackError::SchemaViolation {
+                field: "buddy.dir".to_owned(),
+                reason: format!(
+                    "buddy directory '{}' has no resolvable directory name",
+                    dir.display()
+                ),
+            })?;
+            resolved_dir.as_path()
+        };
+        let dir_name = name_source
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| PackError::SchemaViolation {
                 field: "buddy.dir".to_owned(),
-                reason: format!("buddy directory '{}' has non-UTF-8 name", dir.display()),
+                reason: format!(
+                    "buddy directory '{}' has non-UTF-8 or missing directory name",
+                    dir.display()
+                ),
             })?;
         if buddy.id != dir_name {
             return Err(PackError::SchemaViolation {

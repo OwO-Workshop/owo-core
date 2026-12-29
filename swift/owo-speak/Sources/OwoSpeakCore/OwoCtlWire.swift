@@ -909,13 +909,12 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let defaultNormalizeContractions = false
     public static let defaultFilterDisfluencies = false
     public static let canonicalMinimalBiomes: [String] = BiomeCatalog.canonicalMinimalIDs
-    private static let canonicalPixelBiomes: [String] = BiomeCatalog.canonicalPixelIDs
     public static let canonicalBiomes: [String] = BiomeCatalog.canonicalIDs
     public static let supportedMinimalBiomes: Set<String> = BiomeCatalog.canonicalMinimalIDSet
     public static let supportedPixelBiomes: Set<String> = BiomeCatalog.canonicalPixelIDSet
     public static let supportedBiomes: Set<String> = BiomeCatalog.canonicalIDSet
     public static let supportedPalettes: Set<String> = BiomeCatalog.canonicalMinimalIDSet
-    public static let defaultConfig = SpeakRuntimeConfig()
+    public static let defaultConfig = SpeakRuntimeConfig(catalog: .shared)
 
     /// Loads the active biome catalog (15 canonical shipped biomes + any custom user packs under `$OWO_HOME/packs/biomes/`).
     public static func currentCatalog(
@@ -925,42 +924,50 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         BiomeCatalog.load(owoHome: owoHome, environment: environment)
     }
 
+    private static func resolveCatalogForLookup(_ raw: String, explicit: BiomeCatalog?) -> BiomeCatalog {
+        if let explicit { return explicit }
+        if BiomeCatalog.canonicalDescriptor(for: raw) != nil {
+            return BiomeCatalog.shared
+        }
+        return BiomeCatalog.load()
+    }
+
     public static func isSupportedBiome(
         _ raw: String,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> Bool {
-        catalog.contains(raw)
+        resolveCatalogForLookup(raw, explicit: catalog).contains(raw)
     }
 
     public static func isMinimalBiome(
         _ raw: String,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> Bool {
-        catalog.isMinimal(raw)
+        resolveCatalogForLookup(raw, explicit: catalog).isMinimal(raw)
     }
 
     public static func isPixelBiome(
         _ raw: String,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> Bool {
-        catalog.isPixel(raw)
+        resolveCatalogForLookup(raw, explicit: catalog).isPixel(raw)
     }
 
     /// Maps any canonical or installed custom `BiomePack` slug to its pill chrome slug
     /// (`"native-minimal"` or `"pixel-biome"`).
     public static func skinSlug(
         forBiome raw: String,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> String {
-        catalog.skinSlug(for: raw)
+        resolveCatalogForLookup(raw, explicit: catalog).skinSlug(for: raw)
     }
 
     /// Human-readable title for a canonical or installed custom `BiomePack` slug (used in Studio Settings).
     public static func displayName(
         forBiome raw: String,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> String {
-        catalog.displayName(for: raw)
+        resolveCatalogForLookup(raw, explicit: catalog).displayName(for: raw)
     }
 
     private static let knownSpeakKeys: [(dotted: String, short: String)] = [
@@ -994,6 +1001,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     /// Opt-in deterministic disfluency filtering (fillers, immediate stutters, simple restarts); defaults to `false`.
     public let filterDisfluencies: Bool
     public let standaloneDirtyKeys: [String]
+    private let resolvedSkinSlug: String
 
     /// Derived post-processing configuration passed to `TranscriptPostProcessor.process`.
     public var postProcessorConfig: TranscriptPostProcessorConfig {
@@ -1005,7 +1013,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
 
     /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement, derived strictly from unified global `display.biome`.
     public var skin: String {
-        Self.skinSlug(forBiome: displayBiome)
+        resolvedSkinSlug
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1043,14 +1051,19 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         normalizeContractions: Bool = SpeakRuntimeConfig.defaultNormalizeContractions,
         filterDisfluencies: Bool = SpeakRuntimeConfig.defaultFilterDisfluencies,
         standaloneDirtyKeys: [String] = [],
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) {
+        let activeCatalog = Self.resolveCatalogForLookup(displayBiome, explicit: catalog)
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
-        let resolvedBiome = Self.normalizeBiome(displayBiome, catalog: catalog)
+        let resolvedBiome = Self.normalizeBiome(displayBiome, catalog: activeCatalog)
         self.displayBiome = resolvedBiome
-        self.displayPalette = catalog.isMinimal(resolvedBiome)
+        self.resolvedSkinSlug = activeCatalog.skinSlug(for: resolvedBiome)
+        let paletteCatalog = activeCatalog.isMinimal(resolvedBiome)
+            ? activeCatalog
+            : Self.resolveCatalogForLookup(displayPalette, explicit: catalog)
+        self.displayPalette = activeCatalog.isMinimal(resolvedBiome)
             ? resolvedBiome
-            : Self.normalizePalette(displayPalette, catalog: catalog)
+            : Self.normalizePalette(displayPalette, catalog: paletteCatalog)
         self.reduceMotion = reduceMotion
         self.encrypt = encrypt
         self.computeUnits = Self.normalizeComputeUnits(computeUnits)
@@ -1068,6 +1081,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     private init(
         skinOverride: String?,
         validatedDisplayBiome: String,
+        validatedSkinSlug: String,
         validatedDisplayPalette: String,
         reduceMotion: Bool,
         encrypt: Bool,
@@ -1084,6 +1098,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     ) {
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
         self.displayBiome = validatedDisplayBiome
+        self.resolvedSkinSlug = validatedSkinSlug
         self.displayPalette = validatedDisplayPalette
         self.reduceMotion = reduceMotion
         self.encrypt = encrypt
@@ -1417,6 +1432,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         return SpeakRuntimeConfig(
             skinOverride: nextSkin,
             validatedDisplayBiome: displayBiome,
+            validatedSkinSlug: resolvedSkinSlug,
             validatedDisplayPalette: displayPalette,
             reduceMotion: reduceMotion,
             encrypt: nextEncrypt,
@@ -1438,16 +1454,18 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public func updatingDisplayBiome(
         _ rawBiome: String,
         skinOverride nextSkinOverride: String? = nil,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) throws -> SpeakRuntimeConfig {
         let lower = rawBiome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard catalog.contains(lower) else {
+        let activeCatalog = Self.resolveCatalogForLookup(lower, explicit: catalog)
+        guard activeCatalog.contains(lower) else {
             throw OwoCtlError.invalidParams("display.biome must be a canonical or installed BiomePack (got '\(rawBiome)')")
         }
         return SpeakRuntimeConfig(
             skinOverride: nextSkinOverride,
             validatedDisplayBiome: lower,
-            validatedDisplayPalette: catalog.isMinimal(lower) ? lower : displayPalette,
+            validatedSkinSlug: activeCatalog.skinSlug(for: lower),
+            validatedDisplayPalette: activeCatalog.isMinimal(lower) ? lower : displayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
             computeUnits: computeUnits,
@@ -1469,6 +1487,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         return SpeakRuntimeConfig(
             skinOverride: nil,
             validatedDisplayBiome: displayBiome,
+            validatedSkinSlug: resolvedSkinSlug,
             validatedDisplayPalette: displayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
@@ -1489,6 +1508,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         SpeakRuntimeConfig(
             skinOverride: skinOverride,
             validatedDisplayBiome: displayBiome,
+            validatedSkinSlug: resolvedSkinSlug,
             validatedDisplayPalette: displayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
@@ -1579,18 +1599,21 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         explicitBiome: String?,
         legacyPalette: String?,
         fallback: String,
-        catalog: BiomeCatalog = BiomeCatalog.load()
+        catalog: BiomeCatalog? = nil
     ) -> String {
         if let explicitBiome {
-            return normalizeBiome(explicitBiome, catalog: catalog)
+            let active = resolveCatalogForLookup(explicitBiome, explicit: catalog)
+            return normalizeBiome(explicitBiome, catalog: active)
         }
         if let legacyPalette {
             let trimmed = legacyPalette.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if catalog.isMinimal(trimmed) {
+            let active = resolveCatalogForLookup(trimmed, explicit: catalog)
+            if active.isMinimal(trimmed) {
                 return trimmed
             }
         }
-        return normalizeBiome(fallback, catalog: catalog)
+        let active = resolveCatalogForLookup(fallback, explicit: catalog)
+        return normalizeBiome(fallback, catalog: active)
     }
 
     private static func normalizeBiome(

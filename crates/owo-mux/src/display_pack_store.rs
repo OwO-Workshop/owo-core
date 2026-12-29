@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::atlas_cache::BuddyCatalog;
 use crate::biome_art::BiomeArtHandle;
 use crate::mux_skin::{MuxSkin, MuxSkinSpec, SkinApplyOutcome};
-use crate::pack_loader::{load_biome_pack_dir, load_runtime_packs, RuntimePackLoadReport};
+use crate::pack_loader::{load_runtime_packs, RuntimePackLoadReport};
 use crate::palette::{PaletteRegistry, ResolvedTheme};
 use crate::render_target::RenderScene;
 use crate::ChromeStyle;
@@ -133,11 +133,6 @@ impl DisplayPackStore {
         report
     }
 
-    /// Validates and loads a single biome pack directory into this instance.
-    pub fn load_biome_pack_dir(&mut self, dir: &Path) -> Result<String, String> {
-        load_biome_pack_dir(dir, &mut self.palettes)
-    }
-
     /// Rebuilds the active [`MuxSkin`] from `biome_id` unless a custom `mux.skin` override is active.
     pub fn sync_skin_for_biome(&mut self, biome_id: &str) {
         if self.custom_skin_override {
@@ -146,10 +141,9 @@ impl DisplayPackStore {
         self.skin = MuxSkin::from_registry(&self.palettes, biome_id);
     }
 
-    /// Clears any custom `mux.skin` override and aligns [`MuxSkin`] with `biome_id`.
-    pub fn clear_custom_skin_override(&mut self, biome_id: &str) {
+    /// Clears any custom `mux.skin` override so the next [`Self::sync_skin_for_biome`] aligns with `display.biome`.
+    pub fn clear_custom_skin_override(&mut self) {
         self.custom_skin_override = false;
-        self.skin = MuxSkin::from_registry(&self.palettes, biome_id);
     }
 
     /// Parses and applies a `mux.skin` JSON document fail-closed against this store's [`PaletteRegistry`].

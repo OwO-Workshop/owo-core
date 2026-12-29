@@ -486,8 +486,15 @@ pub(crate) fn biome_pack_to_descriptor(
     biome: &BiomePack,
     biome_art: Option<BiomeArtHandle>,
 ) -> Result<PaletteDescriptor, PaletteError> {
-    let resolved = owo_packs::resolve_biome_descriptor(biome)
+    let mut resolved = owo_packs::resolve_biome_descriptor(biome)
         .map_err(|e| PaletteError::InvalidHex(e.to_string()))?;
+    // Preserve canonical Variant #16 elevated `panel` tokens when an older pre-#589 minimal
+    // pack on disk omits optional `palette.panel`.
+    if biome.palette.panel.is_none() && owo_packs::is_builtin_minimal_biome(&biome.id) {
+        if let Some(canonical) = owo_packs::builtin_biome_by_id(&biome.id) {
+            resolved.palette.panel = canonical.palette.panel;
+        }
+    }
     Ok(palette_descriptor_from_owo_packs(&resolved, biome_art))
 }
 

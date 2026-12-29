@@ -1177,3 +1177,150 @@ fn summarize_fleet_health_prefers_authd_fleet_health_projection() {
     assert_eq!(summary.version_mismatch_count, 1);
     assert_eq!(summary.permissions_needing_action, 2);
 }
+
+#[test]
+fn studio_palette_and_oled_use_canonical_panel_token_and_mixed_version_habitat_fallback() -> Result<(), Box<dyn std::error::Error>> {
+    // Verify `panel_rgb` on both OledBiomePalette and PublishedBiomePalette matches `p.panel`
+    // (NOT `p.surface`) across all 5 canonical minimal biomes including Variant #16 elevated panels.
+    for desc in owo_packs::builtin_minimal_biomes() {
+        let oled = owo_buddyd::hw_push::OledBiomePalette::from_descriptor(desc);
+        let published = owo_buddyd::PublishedBiomePalette::from_descriptor(desc);
+        let expected_panel = desc.palette.panel.to_rgb8();
+        assert_eq!(oled.panel_rgb, expected_panel, "OLED panel_rgb mismatch for {}", desc.id);
+        assert_eq!(
+            published.panel_rgb,
+            [expected_panel.0, expected_panel.1, expected_panel.2],
+            "PublishedBiomePalette panel_rgb mismatch for {}",
+            desc.id
+        );
+    }
+
+    // Mixed-version backward compat: an older `owo-buddyd` omitting `habitat_active` from
+    // `buddy.status` and `buddy.ambient` must still report Habitat Active for pixel biomes
+    // rather than coercing `#[serde(default)]` `false` as authoritative.
+    let tmp = TempDir::new("mixed-ver-habitat")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let socket_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server = HubServer::bind(&socket_path, hub)?;
+
+    {
+        let mut admin = connect_inspector(&socket_path)?;
+        let mut set_map = Map::new();
+        set_map.insert(
+            "entries".into(),
+            json!([
+                { "key": "display.biome", "value": "ancient-temple" },
+                { "key": "buddy.enabled", "value": true }
+            ]),
+        );
+        let _ = admin.call("config.set", set_map)?;
+    }
+
+    // Publish an older-schema `buddy.ambient` payload that omits `habitat_active` entirely.
+    let old_ambient = json!({
+        "pack_rev": 1,
+        "index_blake3": "0".repeat(64),
+        "display_biome": "ancient-temple",
+        "buddy_enabled": true,
+        "active_buddy_id": "pincer",
+        "active_buddy_label": "Pincer",
+        "pose": "cozy",
+        "animation": "idle",
+        "sleeping": false,
+        "stats": { "happiness": 80, "energy": 80, "focus_xp": 0, "hearts": 3 },
+        "hearts": 3
+    });
+    let mut mock_buddy = CtlClient::connect_with_policy(
+        &socket_path,
+        Duration::from_secs(2),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = mock_buddy.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("buddy".to_owned()),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("legacy-buddy-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into()],
+        features: vec![FEATURE_RPC_CANCEL.into()],
+        required_features: Vec::new(),
+    })?;
+    let reg = owo_ctl::RegisterParams {
+        service_id: BUDDY_SERVICE_ID.to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        abilities: owo_buddyd::build_ability_manifest(),
+        capabilities: vec!["commands".into(), "state".into()],
+        pid,
+        host_id: None,
+        extra: Map::new(),
+    };
+    if let Value::Object(reg_map) = serde_json::to_value(&reg)? {
+        let _ = mock_buddy.call("service.register", reg_map)?;
+    }
+    let mut sp = Map::new();
+    sp.insert("service_id".into(), json!(BUDDY_SERVICE_ID));
+    sp.insert("key".into(), json!("buddy.ambient"));
+    sp.insert("payload".into(), old_ambient);
+    let _ = mock_buddy.call("state.publish", sp)?;
+    let mut mock_stream = mock_buddy.into_inner();
+    mock_stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let responder = thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            if let Ok(owo_ctl::Envelope::Req { id, method, params }) =
+                owo_ctl::read_frame(&mut mock_stream, MAX_FRAME_BYTES)
+            {
+                if method == "service.call" {
+                    let cmd = params
+                        .get("action")
+                        .or_else(|| params.get("command"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let payload = match cmd {
+                        "status" | "buddy.status" => json!({
+                            "display_biome": "ancient-temple",
+                            "buddy_enabled": true,
+                            "active_buddy_id": "pincer"
+                        }),
+                        "list" | "buddy.list" => json!({ "buddies": [] }),
+                        "gear_list" | "buddy.gear_list" => json!({ "gear": [] }),
+                        _ => json!({}),
+                    };
+                    if let Value::Object(result) = payload {
+                        let _ = owo_ctl::write_frame(
+                            &mut mock_stream,
+                            &owo_ctl::Envelope::ResOk { id, result },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    let client = OwodStudioClient::with_timeout(socket_path.clone(), Duration::from_secs(2));
+    let snap = client.fetch_snapshot()?;
+    stop.store(true, Ordering::Release);
+    let _ = responder.join();
+    server.stop();
+
+    assert_eq!(snap.display_biome, "ancient-temple");
+    assert!(
+        snap.habitat_active,
+        "older daemon omitting habitat_active must fall back to true for pixel biome 'ancient-temple'"
+    );
+    Ok(())
+}
