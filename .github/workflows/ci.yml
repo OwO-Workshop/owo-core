@@ -231,7 +231,12 @@ jobs:
         with:
           shared-key: rust-print
 
-      - name: Test owo-printd
+      - name: Build owod and owo for live Tier 5 conformance
+        run: cargo build --locked --bin owod --bin owo
+
+      - name: Test owo-printd (with live owod conformance enforced)
+        env:
+          OWO_REQUIRE_OWOD_CONFORMANCE: "1"
         run: cargo test --locked --all-features -p owo-printd
 
       - name: Clippy owo-printd

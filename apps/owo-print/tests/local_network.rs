@@ -16,13 +16,14 @@ use owo_printd::bambu::MqttSessionError;
 use owo_printd::core::{
     DNS_SERVICE_ERR_POLICY_DENIED, LOCAL_NETWORK_PERMISSION_ID, LOCAL_NETWORK_SETTINGS_PATH,
     LOCAL_NETWORK_SETTINGS_URL, LanGuard, LocalNetworkStatus, MAX_PREFLIGHT_TIMEOUT,
-    NwConnectionState, NwErrorDomain, PRINT_BUNDLE_ID, PermReportDelivery, PrintError,
-    build_auth_perm_report_params, build_auth_perm_report_service_call, clamp_preflight_timeout,
-    classify_nw_transition, is_local_network_denied_errno, is_local_network_denied_io,
-    local_network_denied_message_for_io, preflight_local_network,
-    report_local_network_permission_best_effort, translate_lan_io_error, translate_print_error,
+    NwConnectionState, NwErrorDomain, PRINT_BUNDLE_ID, PrintError, build_auth_perm_report_params,
+    build_auth_perm_report_service_call, clamp_preflight_timeout, classify_nw_transition,
+    is_local_network_denied_errno, is_local_network_denied_io, local_network_denied_message_for_io,
+    preflight_local_network, translate_lan_io_error, translate_print_error,
 };
-use owo_printd::daemon::{read_json_frame, write_json_frame};
+use owo_printd::daemon::{
+    PermReportDelivery, read_json_frame, report_perm_oneshot, write_json_frame,
+};
 use owo_printd::service::ServiceError;
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
@@ -465,6 +466,25 @@ fn auth_perm_report_payload_matches_owo_authd_deny_unknown_fields_schema() {
     assert_eq!(call["params"]["arguments"]["status"], json!("granted"));
 }
 
+fn valid_hello_ok_result() -> Value {
+    json!({
+        "protocol": owo_ctl::PROTOCOL_NAME,
+        "negotiated_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
+        "server_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
+        "server_min_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
+        "daemon_version": "2.0.0",
+        "session_id": "ses_0123456789abcdef",
+        "max_frame_bytes": owo_ctl::MAX_FRAME_BYTES,
+        "ping_interval_ms": 0,
+        "idle_timeout_ms": 45000,
+        "capabilities": [],
+        "snapshot": { "config_rev": 1 },
+        "features": [],
+        "client_id": "cli-perm-test",
+        "hub_epoch": 1
+    })
+}
+
 #[tokio::test]
 async fn report_local_network_permission_delivers_over_owod_and_tolerates_offline_or_unsupported()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -472,7 +492,7 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
     let missing_sock = dir.path().join("missing.sock");
 
     // 1. Offline socket returns SkippedOffline cleanly without erroring.
-    let offline = report_local_network_permission_best_effort(
+    let offline = report_perm_oneshot(
         &missing_sock,
         LocalNetworkStatus::Granted,
         Duration::from_millis(500),
@@ -507,7 +527,7 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
         }
         write_json_frame(
             &mut stream,
-            &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
+            &json!({ "type": "res", "id": hello["id"], "ok": true, "result": valid_hello_ok_result() }),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -548,7 +568,7 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
         Ok(call)
     });
 
-    let delivered = report_local_network_permission_best_effort(
+    let delivered = report_perm_oneshot(
         &ok_sock,
         LocalNetworkStatus::Denied,
         Duration::from_secs(2),
@@ -579,7 +599,7 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
         {
             let _ = write_json_frame(
                 &mut stream,
-                &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
+                &json!({ "type": "res", "id": hello["id"], "ok": true, "result": valid_hello_ok_result() }),
             )
             .await;
             if let Ok(Some(call)) = read_json_frame(&mut stream).await {
@@ -597,7 +617,7 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
         }
     });
 
-    let rejected = report_local_network_permission_best_effort(
+    let rejected = report_perm_oneshot(
         &reject_sock,
         LocalNetworkStatus::NotDetermined,
         Duration::from_secs(2),
@@ -613,7 +633,7 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
     let bad_mode_sock = dir.path().join("owod-bad.sock");
     let _bad_listener = UnixListener::bind(&bad_mode_sock)?;
     fs::set_permissions(&bad_mode_sock, fs::Permissions::from_mode(0o644))?;
-    let refused = report_local_network_permission_best_effort(
+    let refused = report_perm_oneshot(
         &bad_mode_sock,
         LocalNetworkStatus::Granted,
         Duration::from_secs(1),
@@ -621,5 +641,26 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
     .await;
     assert!(matches!(refused, PermReportDelivery::SkippedOffline(_)));
 
+    Ok(())
+}
+
+#[test]
+fn core_local_network_is_pure_and_printd_has_no_blind_200ms_sleep()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ln_src = fs::read_to_string(repo_root().join("src/core/local_network.rs"))?;
+    assert!(
+        !ln_src.contains("crate::daemon"),
+        "core/local_network.rs must not import upward from crate::daemon"
+    );
+    assert!(
+        !ln_src.contains("UnixStream"),
+        "core/local_network.rs must not open UnixStream sockets"
+    );
+
+    let bin_src = fs::read_to_string(repo_root().join("src/bin/owo-printd.rs"))?;
+    assert!(
+        !bin_src.contains("Duration::from_millis(200)"),
+        "bin/owo-printd.rs must not contain blind 200ms startup/permission sleeps"
+    );
     Ok(())
 }

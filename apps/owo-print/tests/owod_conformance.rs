@@ -38,7 +38,7 @@ use owo_printd::core::domain::{
 };
 use owo_printd::core::error::PrintError;
 use owo_printd::daemon::{
-    DaemonConnectOptions, ReconnectConfig, connect_and_run, read_json_frame, write_json_frame,
+    BackoffConfig, DaemonConnectOptions, connect_and_run, read_json_frame, write_json_frame,
 };
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::{
@@ -1073,9 +1073,10 @@ fn spawn_in_process_daemon(
             &sock_path,
             svc,
             DaemonConnectOptions {
-                reconnect: ReconnectConfig {
-                    initial_backoff: Duration::from_millis(25),
-                    max_backoff: Duration::from_millis(100),
+                backoff: BackoffConfig {
+                    initial_ms: 25,
+                    max_ms: 100,
+                    jitter_pct: 0,
                 },
                 shutdown: Some(shutdown_rx),
                 ..DaemonConnectOptions::default()
@@ -2361,6 +2362,99 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
     mcp.close().await?;
     drop(viewer_shm);
     drop(raw_client);
+    let _ = shutdown_tx.send(true);
+    timeout(Duration::from_secs(3), daemon_task).await???;
+    let _ = owod.stop_gracefully().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tier5_multi_printer_state_publish_cli_mcp_parity() -> TestResult {
+    let Some(bins) = require_owod_and_owo_bins()? else {
+        return Ok(());
+    };
+    let owo_home = TempOwoHome::new("multi-state")?;
+    let owod = spawn_real_owod(&bins, &owo_home).await?;
+
+    let models = ModelLibrary::open(owo_home.root().join("products/print/models"))?;
+    let desk = Arc::new(MockPrinterBackend::new(sample_telemetry()));
+    let lab = Arc::new(MockPrinterBackend::new(sample_telemetry()));
+    let mut svc = PrintService::new(models);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-desk".to_owned(),
+        name: "Desk H2C".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&desk) as Arc<dyn PrinterBackend>,
+    });
+    svc.register_printer(PrinterEntry {
+        id: "x1c-lab".to_owned(),
+        name: "Lab X1C".to_owned(),
+        model: "x1c".to_owned(),
+        backend: Arc::clone(&lab) as Arc<dyn PrinterBackend>,
+    });
+    let svc = Arc::new(svc);
+
+    let (shutdown_tx, daemon_task) = spawn_in_process_daemon(owo_home.sock(), Arc::clone(&svc));
+    let _ = wait_for_print_service_online(&bins, &owo_home).await?;
+
+    // Verify both initial per-printer keys plus the default `print.status` alias appear in live owod StateTable.
+    let init_desk = run_owo_cli_json(&bins, &owo_home, &["--state", "print", "print.status.h2c-desk"]).await?;
+    assert_eq!(init_desk["entries"][0]["payload"]["device_id"], json!("h2c-desk"));
+    assert_eq!(init_desk["entries"][0]["payload"]["state"], json!("idle"));
+
+    let init_lab = run_owo_cli_json(&bins, &owo_home, &["--state", "print", "print.status.x1c-lab"]).await?;
+    assert_eq!(init_lab["entries"][0]["payload"]["device_id"], json!("x1c-lab"));
+    assert_eq!(init_lab["entries"][0]["payload"]["state"], json!("idle"));
+
+    // Mutate ONLY secondary printer `x1c-lab` while `h2c-desk` stays idle.
+    let mut printing = sample_telemetry();
+    printing.gcode_state = GcodeState::Running;
+    printing.print_percent = Some(42);
+    lab.push_telemetry(printing);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let cli_lab_state = loop {
+        let state = run_owo_cli_json(&bins, &owo_home, &["--state", "print", "print.status.x1c-lab"]).await?;
+        if state["entries"][0]["payload"]["state"] == json!("printing")
+            && state["entries"][0]["payload"]["progress_pct"] == json!(42)
+        {
+            break state;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for print.status.x1c-lab update: {state}").into());
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+
+    // Confirm MCP `owo_state` sees the exact same per-printer payload while `print.status` and
+    // `print.status.h2c-desk` stay accurately idle for `h2c-desk`.
+    let mut mcp = McpStdioSession::spawn(&bins, &owo_home)?;
+    let _ = mcp.initialize().await?;
+    let mcp_lab_state = extract_mcp_tool_payload(
+        &mcp.call_tool(
+            "owo_state",
+            json!({ "service_id": PRINT_SERVICE_ID, "key": "print.status.x1c-lab" }),
+        )
+        .await?,
+    )?;
+    assert_control_parity(
+        "state.get(print.status.x1c-lab)",
+        &cli_lab_state["entries"][0]["payload"],
+        &mcp_lab_state["entries"][0]["payload"],
+        0,
+        0,
+    )?;
+
+    let cli_default_state =
+        run_owo_cli_json(&bins, &owo_home, &["--state", "print", PRINT_STATUS_STATE_KEY]).await?;
+    assert_eq!(cli_default_state["entries"][0]["payload"]["device_id"], json!("h2c-desk"));
+    assert_eq!(cli_default_state["entries"][0]["payload"]["state"], json!("idle"));
+
+    let cli_desk_state =
+        run_owo_cli_json(&bins, &owo_home, &["--state", "print", "print.status.h2c-desk"]).await?;
+    assert_eq!(cli_desk_state["entries"][0]["payload"]["state"], json!("idle"));
+
+    mcp.close().await?;
     let _ = shutdown_tx.send(true);
     timeout(Duration::from_secs(3), daemon_task).await???;
     let _ = owod.stop_gracefully().await?;

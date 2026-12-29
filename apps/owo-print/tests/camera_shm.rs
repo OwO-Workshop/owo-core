@@ -139,7 +139,10 @@ fn register_camera_printer(
     });
 }
 
-async fn perform_mock_owod_handshake(hub: &mut UnixStream) -> TestResult {
+async fn perform_mock_owod_handshake(
+    hub: &mut UnixStream,
+    expected_printers: usize,
+) -> TestResult {
     let hello = timeout(Duration::from_secs(2), read_json_frame(hub))
         .await??
         .ok_or("missing hello frame")?;
@@ -148,7 +151,27 @@ async fn perform_mock_owod_handshake(hub: &mut UnixStream) -> TestResult {
     let hello_id = hello["id"].as_u64().ok_or("hello missing id")?;
     write_json_frame(
         hub,
-        &json!({ "type": "res", "id": hello_id, "ok": true, "result": { "max_frame_bytes": 262144 } }),
+        &json!({
+            "type": "res",
+            "id": hello_id,
+            "ok": true,
+            "result": {
+                "protocol": owo_ctl::PROTOCOL_NAME,
+                "negotiated_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
+                "server_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
+                "server_min_protocol_version": owo_ctl::PROTOCOL_VERSION_STR,
+                "daemon_version": "2.0.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": owo_ctl::MAX_FRAME_BYTES,
+                "ping_interval_ms": 0,
+                "idle_timeout_ms": 45000,
+                "capabilities": [],
+                "snapshot": { "config_rev": 1 },
+                "features": [],
+                "client_id": "cli-cam-test",
+                "hub_epoch": 1
+            }
+        }),
     )
     .await?;
 
@@ -159,14 +182,26 @@ async fn perform_mock_owod_handshake(hub: &mut UnixStream) -> TestResult {
     let reg_id = reg["id"].as_u64().ok_or("service.register missing id")?;
     write_json_frame(
         hub,
-        &json!({ "type": "res", "id": reg_id, "ok": true, "result": {} }),
+        &json!({
+            "type": "res",
+            "id": reg_id,
+            "ok": true,
+            "result": {
+                "registered": true,
+                "service_id": "print",
+                "registry_rev": 1
+            }
+        }),
     )
     .await?;
 
-    let state = timeout(Duration::from_secs(2), read_json_frame(hub))
-        .await??
-        .ok_or("missing initial state.publish frame")?;
-    assert_eq!(state["method"], json!("state.publish"));
+    // Drain initial default `print.status` plus one `print.status.<device_id>` per printer.
+    for _ in 0..(1 + expected_printers) {
+        let state = timeout(Duration::from_secs(2), read_json_frame(hub))
+            .await??
+            .ok_or("missing initial state.publish frame")?;
+        assert_eq!(state["method"], json!("state.publish"));
+    }
     Ok(())
 }
 
@@ -228,7 +263,7 @@ async fn owod_stream_open_scm_rights_pumps_rgba8_owor_frames_and_cleans_up_on_st
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 1).await?;
 
     // Allocate an unlinked 0600 SHM region (matching owod's ShmRegion::create_unlinked).
     let payload_cap = OWOR_HEADER_BYTES + 64 * 32 * 4 + 1024;
@@ -356,7 +391,7 @@ async fn owod_session_disconnect_cancels_active_camera_pump_and_routes_printer_i
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 2).await?;
 
     let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
     let stream_id: u32 = 19;
@@ -422,7 +457,7 @@ async fn owod_session_protocol_error_cancels_active_camera_pump() -> TestResult 
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 1).await?;
 
     let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
     let stream_id: u32 = 23;
@@ -498,7 +533,7 @@ async fn owod_stream_open_handles_mismatched_tag_non_shm_fd_and_fails_closed_on_
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 1).await?;
 
     // 1. Mismatched 4-byte BE stream_id tag: FD drained cleanly, pump NOT started, framing intact.
     let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
@@ -639,7 +674,7 @@ async fn owod_stream_open_prunes_finished_camera_tasks_across_max_streams() -> T
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 1).await?;
 
     let shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
     for idx in 1..=(MAX_CAMERA_SHM_STREAMS as u32 + 2) {
