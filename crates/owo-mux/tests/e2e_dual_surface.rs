@@ -1326,6 +1326,13 @@ fn generate_fuzz_sequence(rng: &mut SplitMix64, len: usize) -> Vec<FuzzOp> {
     ops
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct FuzzSequenceStats {
+    eperm_latch_hits: usize,
+    unlock_successes: usize,
+    unlock_refusals: usize,
+}
+
 /// Runs a complete stateful fuzz sequence against a fresh isolated `MuxRuntime` +
 /// `WorkspaceDataEngine<FakeHostProbe, ManualClock>` + `ShmRegion` + `DisplayPackStore` and
 /// checks an independent missing/duplicate-action oracle at EVERY step.
@@ -1333,7 +1340,7 @@ fn run_tier4_fuzz_sequence(
     base_dir: &Path,
     ops: &[FuzzOp],
     fault_mode: FuzzFaultMode,
-) -> Result<(), String> {
+) -> Result<FuzzSequenceStats, String> {
     use owo_ctl::{TccDrState, TccProtectedFolder};
     use owo_mux::clock::ManualClock;
     use owo_mux::host_probe::FakeHostProbe;
@@ -1352,19 +1359,6 @@ fn run_tier4_fuzz_sequence(
     let (shm_writer, shm_fd) =
         owo_ctl::ShmRegion::create_unlinked(&shm_dir, 16 * 1024).map_err(|e| e.to_string())?;
 
-    let clock = ManualClock::new(5_000);
-    let target = MetalOffscreenTarget::new().map_err(|e| e.to_string())?;
-    let mut rt = MuxRuntime::new_live(
-        clock.clone(),
-        target,
-        MockAudioBackend::new(),
-        Some(base_dir.to_path_buf()),
-    )
-    .map_err(|e| e.to_string())?
-    .with_owo_home(base_dir.to_path_buf());
-    rt.attach_shm_fd(&shm_fd).map_err(|e| e.to_string())?;
-
-    // Seed 3 deterministic sessions across clean & TCC-protected Documents workspaces.
     let fake_home = PathBuf::from("/fake/fuzz-home");
     let ws_paths = [
         PathBuf::from("/fake/work/alpha"),
@@ -1372,6 +1366,36 @@ fn run_tier4_fuzz_sequence(
         PathBuf::from("/fake/work/beta"),
     ];
     let session_ids = ["sess-0", "sess-1", "sess-2"];
+
+    // Seed a deterministic FakeHostProbe BEFORE constructing MuxRuntime so zero live OS probes occur.
+    let probe = FakeHostProbe::new();
+    probe.set_env("HOME", fake_home.as_os_str());
+    probe.set_unix_now_ms(1_750_000_000_000);
+    probe.add_dir(&ws_paths[0]);
+    probe.add_dir(&ws_paths[1]);
+    probe.add_dir(&ws_paths[2]);
+    probe.add_file(ws_paths[0].join("artifacts/plan.md"), "# Alpha Plan\n", 100);
+    probe.add_file(
+        ws_paths[1].join("artifacts/secret.md"),
+        "# Docs Artifact\n",
+        100,
+    );
+    probe.add_file(ws_paths[2].join("artifacts/notes.md"), "# Beta Notes\n", 100);
+
+    let clock = ManualClock::new(5_000);
+    let target = MetalOffscreenTarget::new().map_err(|e| e.to_string())?;
+    let mut rt = MuxRuntime::new_live_with_probe(
+        clock.clone(),
+        target,
+        MockAudioBackend::new(),
+        Some(base_dir.to_path_buf()),
+        Arc::new(probe.clone()),
+    )
+    .map_err(|e| e.to_string())?
+    .with_owo_home(base_dir.to_path_buf());
+    rt.attach_shm_fd(&shm_fd).map_err(|e| e.to_string())?;
+
+    // Seed 3 deterministic sessions across clean & TCC-protected Documents workspaces.
     let pty_seed = json!({
         "sessions": [
             { "session_id": "sess-0", "title": "alpha", "cwd": ws_paths[0], "live": true },
@@ -1385,23 +1409,6 @@ fn run_tier4_fuzz_sequence(
             .ok_or_else(|| "pty seed object".to_owned())?,
     );
 
-    // Seed a deterministic FakeHostProbe + WorkspaceDataEngine for zero-OS-access TCC & schedule checks.
-    let probe = FakeHostProbe::new();
-    probe.set_env("HOME", fake_home.as_os_str());
-    probe.add_dir(&ws_paths[0]);
-    probe.add_dir(&ws_paths[1]);
-    probe.add_dir(&ws_paths[2]);
-    probe.add_file(
-        ws_paths[0].join("plan.md"),
-        "# Alpha Plan\n",
-        100,
-    );
-    probe.add_file(
-        ws_paths[2].join("notes.md"),
-        "# Beta Notes\n",
-        100,
-    );
-    probe.set_tcc_folder_error(&ws_paths[1], Some(io::ErrorKind::PermissionDenied));
     let mut engine = WorkspaceDataEngine::new(probe.clone(), clock.clone());
     engine.set_tcc_home_override(Some(fake_home.clone()));
     engine.set_tcc_dr_state(TccDrState::Stable);
@@ -1479,6 +1486,9 @@ fn run_tier4_fuzz_sequence(
     let mut expected_artifacts: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut docs_latched = false;
     let mut docs_dr_state = TccDrState::Stable;
+    let mut eperm_latch_hits: usize = 0;
+    let mut unlock_successes: usize = 0;
+    let mut unlock_refusals: usize = 0;
 
     for (step_idx, op) in ops.iter().enumerate() {
         match op {
@@ -1709,11 +1719,21 @@ fn run_tier4_fuzz_sequence(
                 }
                 2 => {
                     docs_dr_state = TccDrState::Stable;
-                    engine.set_tcc_dr_state(docs_dr_state);
+                    let granted = json!({
+                        "items": [
+                            { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                            { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+                        ]
+                    });
+                    let _ = engine.apply_permissions_projection(
+                        granted.as_object().ok_or_else(|| "perm obj".to_owned())?,
+                        true,
+                    );
                 }
                 3 => {
-                    // Latch Documents folder via real EPERM when DR is Stable and folder errors.
-                    probe.set_tcc_folder_error(&ws_paths[1], Some(io::ErrorKind::PermissionDenied));
+                    // Latch Documents folder via REAL EPERM on canonicalize/read_dir when DR is
+                    // Stable and folder permission is granted.
+                    probe.set_path_error(&ws_paths[1], Some(io::ErrorKind::PermissionDenied));
                     let is_latched = matches!(
                         engine.gate_workspace_path(&ws_paths[1]),
                         owo_ctl::TccGateDecision::Paused {
@@ -1722,23 +1742,51 @@ fn run_tier4_fuzz_sequence(
                         }
                     );
                     if docs_dr_state == TccDrState::Stable && !is_latched {
+                        let granted = json!({
+                            "items": [
+                                { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                                { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+                            ]
+                        });
+                        let _ = engine.apply_permissions_projection(
+                            granted.as_object().ok_or_else(|| "perm obj".to_owned())?,
+                            true,
+                        );
                         engine.set_active_workspace("sess-1", ws_paths[1].clone());
                         engine.trigger_refresh();
                         let _ = engine.tick();
-                        docs_latched = matches!(
+                        let now_latched = matches!(
                             engine.gate_workspace_path(&ws_paths[1]),
                             owo_ctl::TccGateDecision::Paused {
                                 reason: owo_ctl::TccGateBlockReason::EpermLatched,
                                 ..
                             }
                         );
+                        if !now_latched {
+                            return Err(format!(
+                                "step {step_idx}: EPERM on Documents under Stable+Granted failed to latch EpermLatched"
+                            ));
+                        }
+                        docs_latched = true;
+                        eperm_latch_hits += 1;
                     }
                 }
                 _ => {
-                    // Explicit user unlock clears the EPERM latch.
-                    probe.set_tcc_folder_error(&ws_paths[1], None);
-                    let _ = engine.unlock_tcc_scope(TccProtectedFolder::Documents);
-                    docs_latched = false;
+                    // Explicit user unlock MUST succeed iff DR is Stable; refuses fail-closed otherwise.
+                    let unlocked = engine.unlock_tcc_scope(TccProtectedFolder::Documents);
+                    let expected_unlocked = docs_dr_state == TccDrState::Stable;
+                    if unlocked != expected_unlocked {
+                        return Err(format!(
+                            "step {step_idx}: unlock_tcc_scope returned {unlocked}, expected {expected_unlocked} (dr={docs_dr_state:?})"
+                        ));
+                    }
+                    if unlocked {
+                        probe.set_path_error(&ws_paths[1], None);
+                        docs_latched = false;
+                        unlock_successes += 1;
+                    } else {
+                        unlock_refusals += 1;
+                    }
                 }
             },
             FuzzOp::TickWorkspaceEngine { advance_ms } => {
@@ -1751,8 +1799,8 @@ fn run_tier4_fuzz_sequence(
                 let blocked_before =
                     docs_latched || docs_dr_state != TccDrState::Stable;
                 let _ = engine.tick();
-                if fault_mode == FuzzFaultMode::ProbeLatchedDocsFolder && blocked_before {
-                    // Deliberate fault for shrinker self-test: poke the latched Documents folder!
+                if fault_mode == FuzzFaultMode::ProbeLatchedDocsFolder && docs_latched {
+                    // Deliberate fault for shrinker self-test: poke the EPERM-latched Documents folder!
                     let _ = owo_mux::host_probe::HostProbePort::read_dir(&probe, &ws_paths[1]);
                 }
                 let docs_probes_after = probe.path_probe_count(&ws_paths[1]);
@@ -1837,24 +1885,41 @@ fn run_tier4_fuzz_sequence(
                     false,
                     json!({ "listening": *listening }).as_object(),
                 );
-                let _ = rt.apply_event(
-                    "buddy.audio.cmd",
-                    json!({ "cmd": { "op": "play_sfx", "slug": "jump", "volume": 0.9 } })
-                        .as_object()
-                        .ok_or_else(|| "audio cmd obj".to_owned())?,
-                );
-                let mut observed_muted = rt
+                let play_payload = serde_json::to_value(owo_ctl::AudioCmd::PlayCue {
+                    cue_id: "minigame.jump".into(),
+                    gain: Some(0.9),
+                    pack_id: None,
+                })
+                .map_err(|e| format!("encode AudioCmd: {e}"))?;
+                let play_map = play_payload
+                    .as_object()
+                    .ok_or_else(|| "audio cmd obj".to_owned())?;
+                let clips_before = rt.audio_engine_mut().backend().enqueued_clips.len();
+                if fault_mode == FuzzFaultMode::DuplicateAudioWhileMuted && *listening {
+                    // REAL leaf-level fault for shrinker self-test: leak an audio clip directly
+                    // into MockAudioBackend while Speak hard-mute is active (final `audio_muted`
+                    // stays `true`, proving the leaf-counter oracle catches silent leaks!).
+                    rt.audio_engine_mut().set_display_audio_enabled(true);
+                    rt.audio_engine_mut().set_speak_listening(false);
+                    let _ = rt.apply_event("buddy.audio.cmd", play_map);
+                    rt.audio_engine_mut().set_speak_listening(true);
+                } else {
+                    let _ = rt.apply_event("buddy.audio.cmd", play_map);
+                }
+                let clips_after = rt.audio_engine_mut().backend().enqueued_clips.len();
+                let observed_muted = rt
                     .status()
                     .get("audio_muted")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if fault_mode == FuzzFaultMode::DuplicateAudioWhileMuted && *listening {
-                    // Deliberate fault for shrinker self-test: pretend audio failed to mute.
-                    observed_muted = false;
-                }
                 if observed_muted != expected_audio_muted {
                     return Err(format!(
                         "step {step_idx}: audio mute oracle mismatch (got {observed_muted}, expected {expected_audio_muted})"
+                    ));
+                }
+                if *listening && clips_after > clips_before {
+                    return Err(format!(
+                        "step {step_idx}: audio backend enqueued clip while Speak muted ({clips_before} -> {clips_after})"
                     ));
                 }
             }
@@ -1929,7 +1994,11 @@ fn run_tier4_fuzz_sequence(
             }
         }
     }
-    Ok(())
+    Ok(FuzzSequenceStats {
+        eperm_latch_hits,
+        unlock_successes,
+        unlock_refusals,
+    })
 }
 
 /// Delta-debugger minimal-sequence shrinker (`ddmin` + 1-minimal backward pass).
@@ -1997,6 +2066,9 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     let sequence_count: usize = 220;
     let mut op_coverage = [0usize; 13];
     let mut total_ops = 0usize;
+    let mut total_eperm_latch_hits = 0usize;
+    let mut total_unlock_successes = 0usize;
+    let mut total_unlock_refusals = 0usize;
 
     for seq_idx in 0..sequence_count {
         let seq_seed = master_rng.next_u64();
@@ -2023,22 +2095,37 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
             total_ops += 1;
         }
 
-        if let Err(err) = run_tier4_fuzz_sequence(tmp.path(), &ops, FuzzFaultMode::None) {
-            let minimal = shrink_failing_sequence(&ops, |cand| {
-                run_tier4_fuzz_sequence(tmp.path(), cand, FuzzFaultMode::None).is_err()
-            });
-            return Err(format!(
-                "Tier 4 seeded fuzzer failed on seq={seq_idx} (base_seed={base_seed:#x}, seq_seed={seq_seed:#x}): {err}\n  original_len={} -> shrunk_len={}\n  minimal_reproducer={minimal:?}",
-                ops.len(),
-                minimal.len()
-            )
-            .into());
+        match run_tier4_fuzz_sequence(tmp.path(), &ops, FuzzFaultMode::None) {
+            Ok(stats) => {
+                total_eperm_latch_hits += stats.eperm_latch_hits;
+                total_unlock_successes += stats.unlock_successes;
+                total_unlock_refusals += stats.unlock_refusals;
+            }
+            Err(err) => {
+                let minimal = shrink_failing_sequence(&ops, |cand| {
+                    run_tier4_fuzz_sequence(tmp.path(), cand, FuzzFaultMode::None).is_err()
+                });
+                return Err(format!(
+                    "Tier 4 seeded fuzzer failed on seq={seq_idx} (base_seed={base_seed:#x}, seq_seed={seq_seed:#x}): {err}\n  original_len={} -> shrunk_len={}\n  minimal_reproducer={minimal:?}",
+                    ops.len(),
+                    minimal.len()
+                )
+                .into());
+            }
         }
     }
 
     assert!(
         total_ops >= 3_000,
         "expected >= 3,000 fuzzed stateful operations, got {total_ops}"
+    );
+    assert!(
+        total_eperm_latch_hits > 0,
+        "Tier 4 fuzzer must exercise real EpermLatched transitions (got 0)"
+    );
+    assert!(
+        total_unlock_successes > 0 && total_unlock_refusals > 0,
+        "Tier 4 fuzzer must exercise both Stable unlock successes ({total_unlock_successes}) and non-Stable fail-closed refusals ({total_unlock_refusals})"
     );
     for (bucket, count) in op_coverage.iter().enumerate() {
         assert!(
@@ -2054,6 +2141,9 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
             "sequences": sequence_count,
             "total_ops": total_ops,
             "op_coverage": op_coverage,
+            "eperm_latch_hits": total_eperm_latch_hits,
+            "unlock_successes": total_unlock_successes,
+            "unlock_refusals": total_unlock_refusals,
             "status": "verified"
         })
     );
@@ -2065,35 +2155,39 @@ fn tier4_fuzzer_shrinker_reduces_seeded_fault_to_minimal_reproducer() -> TestRes
     let tmp = TempDir::new("tier4-shrink")?;
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
 
-    // 1. Seed a 18-step noise sequence containing a TCC-latched probe fault: oracle must catch it
-    //    and delta-shrinker must reduce it to <= 2 ops (`[TccTransition, TickWorkspaceEngine]`).
+    // 1. Seed a 19-step noise sequence containing a REAL EpermLatched probe fault: oracle must
+    //    catch it and delta-shrinker must reduce it to <= 2 ops (`[TccTransition(3), TickWorkspaceEngine]`).
     let mut rng = SplitMix64::new(0xDEAD_BEEF_0604);
     let mut long_tcc_seq = generate_fuzz_sequence(&mut rng, 15);
-    long_tcc_seq.push(FuzzOp::TccTransition { mode: 0 }); // DrUnaudited blocks Documents
+    long_tcc_seq.push(FuzzOp::TccTransition { mode: 2 }); // Stable + Granted
+    long_tcc_seq.push(FuzzOp::TccTransition { mode: 3 }); // Real EPERM -> EpermLatched
     long_tcc_seq.push(FuzzOp::TickWorkspaceEngine { advance_ms: 2_000 });
     long_tcc_seq.push(FuzzOp::SetValidBiome { idx: 1 });
     assert!(
         run_tier4_fuzz_sequence(tmp.path(), &long_tcc_seq, FuzzFaultMode::ProbeLatchedDocsFolder)
             .is_err(),
-        "oracle MUST reject deliberate probe against TCC-blocked Documents folder"
+        "oracle MUST reject deliberate probe against EpermLatched Documents folder"
     );
     let shrunk_tcc = shrink_failing_sequence(&long_tcc_seq, |cand| {
         run_tier4_fuzz_sequence(tmp.path(), cand, FuzzFaultMode::ProbeLatchedDocsFolder).is_err()
     });
     assert!(
         shrunk_tcc.len() <= 2,
-        "shrinker must reduce 18-step TCC fault to <= 2 ops; got len={} ({shrunk_tcc:?})",
+        "shrinker must reduce 19-step EpermLatched fault to <= 2 ops; got len={} ({shrunk_tcc:?})",
         shrunk_tcc.len()
     );
     assert!(
         shrunk_tcc
             .iter()
-            .any(|op| matches!(op, FuzzOp::TickWorkspaceEngine { .. })),
-        "shrunk TCC reproducer must contain TickWorkspaceEngine: {shrunk_tcc:?}"
+            .any(|op| matches!(op, FuzzOp::TccTransition { mode } if mode % 5 == 3))
+            && shrunk_tcc
+                .iter()
+                .any(|op| matches!(op, FuzzOp::TickWorkspaceEngine { .. })),
+        "shrunk EpermLatched reproducer must contain TccTransition(mode=3) and TickWorkspaceEngine: {shrunk_tcc:?}"
     );
 
-    // 2. Seed a 16-step sequence containing a mute-violation fault: shrinker must reduce it to
-    //    a 1-op minimal reproducer (`[SpeakListeningAudio { listening: true }]`).
+    // 2. Seed a 16-step sequence containing a REAL audio-clip leak while muted: shrinker must
+    //    reduce it to the exact 1-op minimal reproducer (`[SpeakListeningAudio { listening: true }]`).
     let mut long_audio_seq = generate_fuzz_sequence(&mut rng, 15);
     long_audio_seq.push(FuzzOp::SpeakListeningAudio { listening: true });
     assert!(
@@ -2103,7 +2197,7 @@ fn tier4_fuzzer_shrinker_reduces_seeded_fault_to_minimal_reproducer() -> TestRes
             FuzzFaultMode::DuplicateAudioWhileMuted
         )
         .is_err(),
-        "oracle MUST reject deliberate audio mute violation"
+        "oracle MUST reject real audio clip enqueued while Speak muted"
     );
     let shrunk_audio = shrink_failing_sequence(&long_audio_seq, |cand| {
         run_tier4_fuzz_sequence(tmp.path(), cand, FuzzFaultMode::DuplicateAudioWhileMuted).is_err()
@@ -2111,7 +2205,7 @@ fn tier4_fuzzer_shrinker_reduces_seeded_fault_to_minimal_reproducer() -> TestRes
     assert_eq!(
         shrunk_audio,
         vec![FuzzOp::SpeakListeningAudio { listening: true }],
-        "shrinker must reduce 16-step audio mute fault to exact 1-op reproducer"
+        "shrinker must reduce 16-step real audio leak fault to exact 1-op reproducer"
     );
     Ok(())
 }

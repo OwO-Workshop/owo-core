@@ -234,8 +234,10 @@ fn exercise_service_entry(
                     None,
                 ))
             })();
-            let _ = fixture.shutdown();
-            outcome
+            let shutdown_res = fixture.shutdown();
+            let outcome = outcome?;
+            shutdown_res?;
+            Ok(outcome)
         }
         Entry::Cli => {
             let mut rpc = RpcClient::connect(&socket, LIMIT)?;
@@ -549,8 +551,9 @@ pub(super) fn buddy_ask_parity() -> Result {
             assert_real_fault_rejected(&baseline, &fault, &["service_id"], "buddy.ask")?;
             Ok(())
         })();
-        let _ = fixture.shutdown();
+        let shutdown_res = fixture.shutdown();
         mux_res?;
+        shutdown_res?;
 
         println!(
             "{}",
@@ -561,8 +564,10 @@ pub(super) fn buddy_ask_parity() -> Result {
 
     buddy_stop.store(true, Ordering::Release);
     launcher_stop.store(true, Ordering::Release);
-    let _ = buddy_thread.join();
-    inner
+    let buddy_res = buddy_thread.join().map_err(|_| "buddy thread panicked")?;
+    inner?;
+    buddy_res?;
+    Ok(())
 }
 
 fn exercise_double_k_tile_entry(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
@@ -810,9 +815,11 @@ fn exercise_double_k_tile_entry(entry: Entry, inject_duplicate_leaf: bool) -> Re
     })();
 
     buddy_stop.store(true, Ordering::Release);
-    let _ = buddy_thread.join();
+    let buddy_res = buddy_thread.join().map_err(|_| "buddy thread panicked")?;
     ptyd_daemon.stop();
-    result
+    let val = result?;
+    buddy_res?;
+    Ok(val)
 }
 
 pub(super) fn double_k_buddy_tile_crud_and_default_parity() -> Result {

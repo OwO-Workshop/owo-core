@@ -218,15 +218,17 @@ fn exercise_prompt_jump(
         screen.resize(28, 6)?;
     }
     assert_eq!(read_scroll(&mut observer)?, 0);
-    let (mut reflow_off, r_reflow) = invoke_jump(&mut observer, "prev", true)?;
+    let (reflow_off, r_reflow) = invoke_jump(&mut observer, "prev", true)?;
     assert!(reflow_off > 0);
 
     if inject_duplicate_leaf {
-        // REAL fixture-level duplicate jump through `owod`: drives a real extra `prev` jump on
-        // the reflowed terminal so `active_session_id`, `no_prompt_offset`, and `selection_revision`
-        // match identically while real `reflow_offset` jumps an extra prompt!
-        let (dup_off, _) = invoke_jump(&mut observer, "prev", true)?;
-        reflow_off = dup_off;
+        // REAL fixture-level duplicate jump bounce (`next` -> `prev`) through `owod`:
+        // ALL final observable fields (`offsets`, `reflow_offset`, `no_prompt_offset`,
+        // `active_session_id`, `selection_revision`) stay IDENTICAL while `owod`'s RPC journal
+        // records 2 extra valid `mux.prompt_jump` dispatches!
+        let _ = invoke_jump(&mut observer, "next", true)?;
+        let (bounced_off, _) = invoke_jump(&mut observer, "prev", true)?;
+        assert_eq!(bounced_off, reflow_off);
     }
 
     // Lock-held timeout check: timed-out prompt_jump must fail with Timeout and zero late mutation.
@@ -286,6 +288,21 @@ fn exercise_prompt_jump(
     let (no_prompt_off, r_none) = invoke_jump(&mut observer, "prev", false)?;
     assert_eq!(no_prompt_off, 0);
 
+    let valid_jump_calls = fixture.hub().count_service_calls_where(
+        "mux",
+        "prompt_jump",
+        if inject_duplicate_leaf { 8 } else { 6 },
+        |args| {
+            let dir_ok = matches!(
+                args.get("direction").and_then(Value::as_str),
+                Some("prev" | "next")
+            );
+            let no_extra = args.get("extra").is_none();
+            let not_stale = args.get("session").and_then(Value::as_str) != Some("stale-session");
+            dir_ok && no_extra && not_stale
+        },
+    )?;
+
     let final_status = read_status(&mut observer)?;
     let trace = json!({
         "offsets": [off1, off2, off3],
@@ -293,6 +310,7 @@ fn exercise_prompt_jump(
         "no_prompt_offset": no_prompt_off,
         "active_session_id": final_status["active_session_id"],
         "selection_revision": final_status["selection_revision"],
+        "valid_jump_calls": valid_jump_calls,
     });
     let rpc_bundle = if matches!(entry, Entry::Simulator) {
         None
@@ -428,14 +446,20 @@ fn exercise_select_output(
         Some(reply)
     };
     if inject_duplicate_leaf {
-        // REAL fixture-level extraneous `mux.select_output` through `owod` right after row-1
-        // selection: latest_text, oversized_truncated, and selection_revision stay identical
-        // while the live terminal selection diverges from block-3 -> block-4 and the comparator
-        // rejects the faulted trace.
+        // REAL fixture-level duplicate `mux.select_output` bounce (`latest` -> `row: 1`) through
+        // `owod`: ALL final observable fields (`latest_text`, `reflowed_row_text`,
+        // `oversized_truncated`, `selection_revision`) stay IDENTICAL while `owod`'s RPC journal
+        // records 2 extra valid `mux.select_output` calls!
         let _ = observer.dispatch_dynamic(
             "mux",
             "select_output",
             serde_json::from_value(json!({"session": "local-1"}))?,
+            None,
+        )?;
+        let _ = observer.dispatch_dynamic(
+            "mux",
+            "select_output",
+            serde_json::from_value(json!({"row": 1, "session": "local-1"}))?,
             None,
         )?;
     }
@@ -565,12 +589,25 @@ fn exercise_select_output(
         true
     };
 
+    let valid_select_calls = fixture.hub().count_service_calls_where(
+        "mux",
+        "select_output",
+        if inject_duplicate_leaf { 7 } else { 5 },
+        |args| {
+            let row_ok = args.get("row").and_then(Value::as_u64).is_none_or(|r| r < 50);
+            let no_unknown = args.get("unknown").is_none();
+            let not_stale = args.get("session").and_then(Value::as_str) != Some("stale-session");
+            row_ok && no_unknown && not_stale
+        },
+    )?;
+
     let final_selection_rev = read_status(&mut observer)?["selection_revision"].clone();
     let trace = json!({
         "latest_text": latest_text,
         "reflowed_row_text": reflowed_row_text,
         "oversized_truncated": oversized_truncated,
         "selection_revision": final_selection_rev,
+        "valid_select_calls": valid_select_calls,
     });
     let rpc_bundle = if matches!(entry, Entry::Simulator) {
         None
@@ -606,13 +643,19 @@ pub(super) fn prompt_jump() -> Result {
         rpc_replies[0], rpc_replies[1],
         "CLI and MCP prompt_jump replies (including prompt_row and errors) must match identically"
     );
-    // Real fixture-level duplicate jump: non-jump fields match identically while real reflow
-    // scroll offset diverges and comparator rejects it.
+    // Real fixture-level duplicate jump bounce: ALL final observable state keys match
+    // identically while `owod` RPC journal records +2 real `mux.prompt_jump` dispatches.
     let (fault, _) = exercise_prompt_jump(Entry::Mcp, true)?;
     assert_real_fault_rejected(
         &traces[0],
         &fault,
-        &["offsets", "no_prompt_offset", "active_session_id", "selection_revision"],
+        &[
+            "offsets",
+            "reflow_offset",
+            "no_prompt_offset",
+            "active_session_id",
+            "selection_revision",
+        ],
         "mux.prompt_jump",
     )?;
     println!(
@@ -647,13 +690,18 @@ pub(super) fn select_output() -> Result {
         rpc_replies[0], rpc_replies[1],
         "CLI and MCP select_output replies (including errors) must match identically"
     );
-    // Real fixture-level extraneous select_output: latest_text, oversized_truncated, and
-    // selection_revision match identically while live selection diverges and comparator rejects it.
+    // Real fixture-level duplicate select_output bounce: ALL final observable state keys match
+    // identically while `owod` RPC journal records +2 real `mux.select_output` dispatches.
     let (fault, _) = exercise_select_output(Entry::Mcp, true)?;
     assert_real_fault_rejected(
         &traces[0],
         &fault,
-        &["latest_text", "oversized_truncated", "selection_revision"],
+        &[
+            "latest_text",
+            "reflowed_row_text",
+            "oversized_truncated",
+            "selection_revision",
+        ],
         "mux.select_output",
     )?;
     println!(

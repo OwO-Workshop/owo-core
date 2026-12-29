@@ -8,11 +8,11 @@
 //! - [`FakeHostProbe`]: deterministic in-memory sim adapter for Tier 1–4 tests with controllable
 //!   `EPERM`/TCC failures, strict fail-closed unseeded mode, and per-probe call counters.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -229,73 +229,6 @@ pub trait HostProbePort: Send + Sync {
 }
 
 impl<P: HostProbePort + ?Sized> HostProbePort for Arc<P> {
-    fn local_hostname(&self) -> String {
-        (**self).local_hostname()
-    }
-    fn env_var_os(&self, key: &str) -> Option<OsString> {
-        (**self).env_var_os(key)
-    }
-    fn unix_now_ms(&self) -> u64 {
-        (**self).unix_now_ms()
-    }
-    fn sample_cpu_ticks(&self) -> Option<Vec<[u32; 4]>> {
-        (**self).sample_cpu_ticks()
-    }
-    fn cpu_cluster_topology(&self) -> (u8, u8) {
-        (**self).cpu_cluster_topology()
-    }
-    fn sample_memory(&self) -> Option<MemorySample> {
-        (**self).sample_memory()
-    }
-    fn statvfs_usage(&self, path: &Path) -> Option<(f32, f32, u8)> {
-        (**self).statvfs_usage(path)
-    }
-    fn sample_pid_rusage(&self, pid: u32) -> Option<HostPidRusage> {
-        (**self).sample_pid_rusage(pid)
-    }
-    fn probe_process_cwd(&self, pid: u32) -> Option<PathBuf> {
-        (**self).probe_process_cwd(pid)
-    }
-    fn inspect_process_runtime_meta(&self, pid: u32) -> ProcessRuntimeMeta {
-        (**self).inspect_process_runtime_meta(pid)
-    }
-    fn sample_descendant_proc_table(&self, root_pids: &[u32]) -> Vec<PsProcEntry> {
-        (**self).sample_descendant_proc_table(root_pids)
-    }
-    fn run_readonly_cli(
-        &self,
-        program: &str,
-        args: &[&str],
-    ) -> Result<HostCliOutput, HostProbeError> {
-        (**self).run_readonly_cli(program, args)
-    }
-    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        (**self).canonicalize(path)
-    }
-    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
-        (**self).read_link(path)
-    }
-    fn symlink_metadata(&self, path: &Path) -> io::Result<HostFileMeta> {
-        (**self).symlink_metadata(path)
-    }
-    fn metadata(&self, path: &Path) -> io::Result<HostFileMeta> {
-        (**self).metadata(path)
-    }
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<HostDirEntry>> {
-        (**self).read_dir(path)
-    }
-    fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        (**self).read_to_string(path)
-    }
-    fn probe_tcc_folder(&self, path: &Path) -> io::Result<()> {
-        (**self).probe_tcc_folder(path)
-    }
-    fn probe_mux_tcc_permissions(&self) -> Vec<MuxTccProbeEntry> {
-        (**self).probe_mux_tcc_permissions()
-    }
-}
-
-impl<P: HostProbePort + ?Sized> HostProbePort for &P {
     fn local_hostname(&self) -> String {
         (**self).local_hostname()
     }
@@ -599,7 +532,7 @@ mod macos_ffi {
                 &raw mut info_cnt,
             )
         };
-        if kr != KERN_SUCCESS || info_ptr.is_null() || num_cpu == 0 {
+        if kr != KERN_SUCCESS || info_ptr.is_null() {
             return None;
         }
         let byte_len = (info_cnt as usize).saturating_mul(size_of::<i32>());
@@ -607,6 +540,9 @@ mod macos_ffi {
             ptr: info_ptr,
             byte_len,
         };
+        if num_cpu == 0 {
+            return None;
+        }
         let expected = (num_cpu as usize).checked_mul(CPU_STATE_MAX)?;
         if (info_cnt as usize) < expected {
             return None;
@@ -1246,12 +1182,11 @@ struct FakeHostProbeInner {
     process_cwd: HashMap<u32, PathBuf>,
     process_meta: HashMap<u32, ProcessRuntimeMeta>,
     descendant_procs: Vec<PsProcEntry>,
+    descendant_procs_seeded: bool,
     cli_responses: BTreeMap<(String, Vec<String>), Result<HostCliOutput, HostProbeError>>,
     cli_program_defaults: BTreeMap<String, Result<HostCliOutput, HostProbeError>>,
     fs_entries: BTreeMap<PathBuf, FakeFsEntry>,
     path_errors: BTreeMap<PathBuf, io::ErrorKind>,
-    tcc_folder_errors: BTreeMap<PathBuf, io::ErrorKind>,
-    mux_tcc_permissions: Vec<MuxTccProbeEntry>,
     counts: FakeHostProbeCounts,
     path_probes: Vec<PathBuf>,
     unseeded_log: Vec<String>,
@@ -1322,15 +1257,6 @@ impl FakeHostProbe {
         })
     }
 
-    /// Resets all recorded probe call counts to zero.
-    pub fn reset_counts(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.counts = FakeHostProbeCounts::default();
-            g.path_probes.clear();
-            g.unseeded_log.clear();
-        }
-    }
-
     /// Returns the list of unseeded operations rejected in strict mode.
     #[must_use]
     pub fn unseeded_log(&self) -> Vec<String> {
@@ -1338,12 +1264,6 @@ impl FakeHostProbe {
             .lock()
             .map(|g| g.unseeded_log.clone())
             .unwrap_or_default()
-    }
-
-    pub fn set_hostname(&self, host: impl Into<String>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.hostname = Some(host.into());
-        }
     }
 
     pub fn set_env(&self, key: impl Into<String>, value: impl AsRef<OsStr>) {
@@ -1398,36 +1318,10 @@ impl FakeHostProbe {
         }
     }
 
-    pub fn set_pid_rusage(&self, pid: u32, rusage: Option<HostPidRusage>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.pid_rusage.remove(&pid);
-            if let Some(r) = rusage {
-                g.pid_rusage_sticky.insert(pid, r);
-            } else {
-                g.pid_rusage_sticky.remove(&pid);
-            }
-        }
-    }
-
-    pub fn set_process_cwd(&self, pid: u32, cwd: Option<PathBuf>) {
-        if let Ok(mut g) = self.inner.lock() {
-            if let Some(p) = cwd {
-                g.process_cwd.insert(pid, p);
-            } else {
-                g.process_cwd.remove(&pid);
-            }
-        }
-    }
-
-    pub fn set_process_runtime_meta(&self, pid: u32, meta: ProcessRuntimeMeta) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.process_meta.insert(pid, meta);
-        }
-    }
-
     pub fn set_descendant_procs(&self, procs: Vec<PsProcEntry>) {
         if let Ok(mut g) = self.inner.lock() {
             g.descendant_procs = procs;
+            g.descendant_procs_seeded = true;
         }
     }
 
@@ -1552,7 +1446,8 @@ impl FakeHostProbe {
     }
 
     /// Injects or clears an OS I/O error (e.g. `io::ErrorKind::PermissionDenied` for `EPERM`)
-    /// for `path` and all descendants.
+    /// Injects or clears an OS I/O error (`PermissionDenied`, `NotFound`, etc.)
+    /// for `path` and all descendants (checked on both lexical and symlink-resolved paths).
     pub fn set_path_error(&self, path: impl Into<PathBuf>, kind: Option<io::ErrorKind>) {
         if let Ok(mut g) = self.inner.lock() {
             let p = path.into();
@@ -1564,41 +1459,62 @@ impl FakeHostProbe {
         }
     }
 
-    /// Injects or clears an OS I/O error specifically on `probe_tcc_folder(path)`.
-    pub fn set_tcc_folder_error(&self, path: impl Into<PathBuf>, kind: Option<io::ErrorKind>) {
-        if let Ok(mut g) = self.inner.lock() {
-            let p = path.into();
-            if let Some(k) = kind {
-                g.tcc_folder_errors.insert(p, k);
-            } else {
-                g.tcc_folder_errors.remove(&p);
+    fn resolve_symlink_chain(inner: &FakeHostProbeInner, path: &Path) -> io::Result<PathBuf> {
+        let mut cur = PathBuf::new();
+        let mut remaining: VecDeque<OsString> = VecDeque::new();
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => remaining.push_back(OsString::from("/")),
+                Component::CurDir => {}
+                Component::ParentDir => remaining.push_back(OsString::from("..")),
+                Component::Normal(seg) => remaining.push_back(seg.to_os_string()),
+                Component::Prefix(p) => remaining.push_back(p.as_os_str().to_os_string()),
             }
         }
-    }
-
-    pub fn set_mux_tcc_permissions(&self, entries: Vec<MuxTccProbeEntry>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.mux_tcc_permissions = entries;
-        }
-    }
-
-    fn resolve_symlink_chain(inner: &FakeHostProbeInner, path: &Path) -> PathBuf {
-        let mut cur = path.to_path_buf();
-        for _ in 0..8 {
+        let mut hops: usize = 0;
+        while let Some(seg) = remaining.pop_front() {
+            if seg == OsStr::new("/") {
+                cur = PathBuf::from("/");
+                continue;
+            }
+            if seg == OsStr::new("..") {
+                cur.pop();
+                continue;
+            }
+            cur.push(&seg);
             if let Some(entry) = inner.fs_entries.get(&cur) {
                 if let Some(ref target) = entry.symlink_target {
-                    cur = if target.is_absolute() {
-                        target.clone()
+                    hops = hops.saturating_add(1);
+                    if hops > 16 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("symlink loop resolving {}", path.display()),
+                        ));
+                    }
+                    let mut target_segs: Vec<OsString> = Vec::new();
+                    for tcomp in target.components() {
+                        match tcomp {
+                            Component::RootDir => target_segs.push(OsString::from("/")),
+                            Component::CurDir => {}
+                            Component::ParentDir => target_segs.push(OsString::from("..")),
+                            Component::Normal(s) => target_segs.push(s.to_os_string()),
+                            Component::Prefix(p) => {
+                                target_segs.push(p.as_os_str().to_os_string());
+                            }
+                        }
+                    }
+                    if target.is_absolute() {
+                        cur = PathBuf::new();
                     } else {
-                        cur.parent()
-                            .map_or_else(|| target.clone(), |p| p.join(target))
-                    };
-                    continue;
+                        cur.pop();
+                    }
+                    for s in target_segs.into_iter().rev() {
+                        remaining.push_front(s);
+                    }
                 }
             }
-            break;
         }
-        cur
+        Ok(cur)
     }
 }
 
@@ -1734,6 +1650,9 @@ impl HostProbePort for FakeHostProbe {
             return Vec::new();
         };
         g.counts.descendant_procs += 1;
+        if !g.descendant_procs_seeded && g.strict_unseeded {
+            g.record_unseeded("sample_descendant_proc_table");
+        }
         g.descendant_procs.clone()
     }
 
@@ -1777,7 +1696,13 @@ impl HostProbePort for FakeHostProbe {
                 format!("injected error on {}", path.display()),
             ));
         }
-        let resolved = Self::resolve_symlink_chain(&g, path);
+        let resolved = Self::resolve_symlink_chain(&g, path)?;
+        if let Some(kind) = g.find_path_error(&resolved) {
+            return Err(io::Error::new(
+                kind,
+                format!("injected error on {}", resolved.display()),
+            ));
+        }
         if g.fs_entries.contains_key(&resolved) {
             return Ok(resolved);
         }
@@ -1799,10 +1724,28 @@ impl HostProbePort for FakeHostProbe {
             return Err(io::Error::other("fake host probe lock poisoned"));
         };
         g.counts.read_link += 1;
+        g.path_probes.push(path.to_path_buf());
+        if let Some(kind) = g.find_path_error(path) {
+            return Err(io::Error::new(
+                kind,
+                format!("injected error on {}", path.display()),
+            ));
+        }
         if let Some(entry) = g.fs_entries.get(path) {
             if let Some(ref target) = entry.symlink_target {
                 return Ok(target.clone());
             }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a symlink: {}", path.display()),
+            ));
+        }
+        if g.strict_unseeded {
+            g.record_unseeded(&format!("read_link({})", path.display()));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unseeded read_link in strict FakeHostProbe",
+            ));
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1815,6 +1758,7 @@ impl HostProbePort for FakeHostProbe {
             return Err(io::Error::other("fake host probe lock poisoned"));
         };
         g.counts.symlink_metadata += 1;
+        g.path_probes.push(path.to_path_buf());
         if let Some(kind) = g.find_path_error(path) {
             return Err(io::Error::new(
                 kind,
@@ -1838,13 +1782,20 @@ impl HostProbePort for FakeHostProbe {
             return Err(io::Error::other("fake host probe lock poisoned"));
         };
         g.counts.metadata += 1;
+        g.path_probes.push(path.to_path_buf());
         if let Some(kind) = g.find_path_error(path) {
             return Err(io::Error::new(
                 kind,
                 format!("injected error on {}", path.display()),
             ));
         }
-        let resolved = Self::resolve_symlink_chain(&g, path);
+        let resolved = Self::resolve_symlink_chain(&g, path)?;
+        if let Some(kind) = g.find_path_error(&resolved) {
+            return Err(io::Error::new(
+                kind,
+                format!("injected error on {}", resolved.display()),
+            ));
+        }
         if let Some(entry) = g.fs_entries.get(&resolved) {
             return Ok(entry.meta);
         }
@@ -1869,7 +1820,13 @@ impl HostProbePort for FakeHostProbe {
                 format!("injected error on {}", path.display()),
             ));
         }
-        let resolved = Self::resolve_symlink_chain(&g, path);
+        let resolved = Self::resolve_symlink_chain(&g, path)?;
+        if let Some(kind) = g.find_path_error(&resolved) {
+            return Err(io::Error::new(
+                kind,
+                format!("injected error on {}", resolved.display()),
+            ));
+        }
         let Some(dir_entry) = g.fs_entries.get(&resolved) else {
             if g.strict_unseeded {
                 g.record_unseeded(&format!("read_dir({})", path.display()));
@@ -1919,7 +1876,13 @@ impl HostProbePort for FakeHostProbe {
                 format!("injected error on {}", path.display()),
             ));
         }
-        let resolved = Self::resolve_symlink_chain(&g, path);
+        let resolved = Self::resolve_symlink_chain(&g, path)?;
+        if let Some(kind) = g.find_path_error(&resolved) {
+            return Err(io::Error::new(
+                kind,
+                format!("injected error on {}", resolved.display()),
+            ));
+        }
         if let Some(entry) = g.fs_entries.get(&resolved) {
             if let Some(ref content) = entry.content {
                 return Ok(content.clone());
@@ -1939,19 +1902,8 @@ impl HostProbePort for FakeHostProbe {
     }
 
     fn probe_tcc_folder(&self, path: &Path) -> io::Result<()> {
-        let explicit_err = {
-            let Ok(mut g) = self.inner.lock() else {
-                return Err(io::Error::other("fake host probe lock poisoned"));
-            };
+        if let Ok(mut g) = self.inner.lock() {
             g.counts.tcc_folder += 1;
-            path.ancestors()
-                .find_map(|a| g.tcc_folder_errors.get(a).copied())
-        };
-        if let Some(kind) = explicit_err {
-            return Err(io::Error::new(
-                kind,
-                format!("injected TCC folder probe error on {}", path.display()),
-            ));
         }
         self.read_dir(path).map(|_| ())
     }
@@ -1961,7 +1913,10 @@ impl HostProbePort for FakeHostProbe {
             return Vec::new();
         };
         g.counts.mux_tcc += 1;
-        g.mux_tcc_permissions.clone()
+        if g.strict_unseeded {
+            g.record_unseeded("probe_mux_tcc_permissions");
+        }
+        Vec::new()
     }
 }
 
@@ -1970,8 +1925,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strict_unseeded_fake_probe_fails_closed_without_host_access() {
+    fn strict_unseeded_fake_probe_fails_closed_without_host_access(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let probe = FakeHostProbe::strict_unseeded();
+        if std::env::var_os("OWO_EXPECT_FAIL_PROOF").is_some() {
+            let _ = probe.run_readonly_cli("git", &["status"])?;
+        }
         assert_eq!(
             probe.run_readonly_cli("git", &["status"]),
             Err(HostProbeError::Unseeded("run_readonly_cli"))
@@ -1984,13 +1943,26 @@ mod tests {
         );
         assert!(probe.sample_cpu_ticks().is_none());
         assert!(probe.sample_memory().is_none());
+        assert_eq!(
+            probe
+                .read_link(Path::new("/tmp/missing"))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert!(probe.sample_descendant_proc_table(&[1]).is_empty());
+        assert!(probe.probe_mux_tcc_permissions().is_empty());
         let counts = probe.counts();
         assert_eq!(counts.cli, 1);
         assert_eq!(counts.read_dir, 1);
         assert_eq!(counts.cpu_ticks, 1);
         assert_eq!(counts.memory, 1);
-        assert_eq!(counts.unseeded_rejections, 4);
-        assert_eq!(probe.unseeded_log().len(), 4);
+        assert_eq!(counts.read_link, 1);
+        assert_eq!(counts.descendant_procs, 1);
+        assert_eq!(counts.mux_tcc, 1);
+        assert_eq!(counts.unseeded_rejections, 7);
+        assert_eq!(probe.unseeded_log().len(), 7);
+        Ok(())
     }
 
     #[test]
@@ -2002,19 +1974,40 @@ mod tests {
         probe.add_symlink("/sim/link", &dir);
 
         assert_eq!(probe.canonicalize(Path::new("/sim/link"))?, dir);
+        // Symlinked ancestor components must resolve cleanly too.
         assert_eq!(
-            probe.read_to_string(&dir.join("artifacts/report.md"))?,
+            probe.canonicalize(Path::new("/sim/link/artifacts/report.md"))?,
+            dir.join("artifacts/report.md")
+        );
+        assert_eq!(
+            probe.read_to_string(Path::new("/sim/link/artifacts/report.md"))?,
             "# Report"
         );
-        let entries = probe.read_dir(&dir.join("artifacts"))?;
+        let entries = probe.read_dir(Path::new("/sim/link/artifacts"))?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name, OsStr::new("report.md"));
 
+        // Path errors on the resolved target must block access through symlinks too.
         probe.set_path_error(&dir, Some(io::ErrorKind::PermissionDenied));
-        let err = probe.read_dir(&dir.join("artifacts"));
+        let err = probe.read_dir(Path::new("/sim/link/artifacts"));
         assert_eq!(
             err.err().map(|e| e.kind()),
             Some(io::ErrorKind::PermissionDenied)
+        );
+        let tcc_err = probe.probe_tcc_folder(Path::new("/sim/link"));
+        assert_eq!(
+            tcc_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert!(probe.path_probe_count(Path::new("/sim/link")) >= 5);
+
+        // Symlink cycles must return an error rather than infinite recursion.
+        probe.add_symlink("/sim/loop_a", "/sim/loop_b");
+        probe.add_symlink("/sim/loop_b", "/sim/loop_a");
+        let loop_err = probe.canonicalize(Path::new("/sim/loop_a"));
+        assert_eq!(
+            loop_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
         );
         Ok(())
     }

@@ -26,12 +26,11 @@ use crate::host_probe::{HostProbePort, LiveMacOsHostProbe};
 use crate::live_data::{
     artifact_entry_from_ref, map_service_health_to_daemons_with_sampler, merge_artifacts,
     merge_auth_providers, merge_permission_health_rows, parse_auth_permissions_local,
-    probe_mux_tcc_permissions_with_probe, reconcile_daemon_versions, reconcile_mux_tcc_revocations,
-    sample_cpu_cores_with_probe, sample_volumes_with_probe, sync_tcc_gate_from_permissions,
+    reconcile_daemon_versions, reconcile_mux_tcc_revocations, sync_tcc_gate_from_permissions,
     workspace_has_ticket_source_with_probe, ComponentHealthMeta, DaemonProcessSampler,
-    LiveDataPoller, LiveDataUpdate, LivePollInputs, LivePollSchedule, LiveWakeCallback,
-    SessionPollTarget, SystemMetricsSnapshot, DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS,
-    GITHUB_ISSUES_INTERVAL, SYSTEM_METRICS_INTERVAL,
+    LiveDataPoller, LiveDataUpdate, LivePollInputs, LivePollSchedule, LivePollerInit,
+    LiveWakeCallback, SessionPollTarget, SystemMetricsSnapshot, DEFAULT_ARTIFACTS_DIR,
+    DEFAULT_MAX_ARTIFACTS, GITHUB_ISSUES_INTERVAL, SYSTEM_METRICS_INTERVAL,
 };
 use crate::monitor_wire::{DaemonHealthRow, MuxTccProbeEntry, PermissionHealthRow};
 use crate::right_panel::{ArtifactEntry, TicketEntry};
@@ -77,16 +76,27 @@ pub struct WorkspacePanelSnapshot {
     pub dr_state: TccDrState,
 }
 
+/// Cooldown between automatic `auth.workspace_refresh` primes per canonical repo root.
+pub(crate) const WORKSPACE_AUTO_PRIME_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Pure in-memory dispatch plan emitted by [`RemoteWorkspacePollState::next_workspace_poll_action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspacePollAction {
+    pub sid: String,
+    pub cwd: String,
+    pub is_refresh: bool,
+}
+
 /// Remote `auth.workspace_status` / `workspace_refresh` poll & auto-prime state owned by
 /// [`WorkspaceDataEngine`] (formerly 6 scattered fields on `ConnectedSessionState`).
 #[derive(Debug, Clone)]
 pub struct RemoteWorkspacePollState {
-    pub last_poll_ms: Option<u64>,
-    pub target: Option<(String, String)>,
-    pub delay: Duration,
-    pub auto_prime: Option<(String, String)>,
-    pub auto_primed: HashMap<PathBuf, u64>,
-    pub tcc_paused_key: Option<(String, String, TccProtectedFolder, TccGateBlockReason)>,
+    last_poll_ms: Option<u64>,
+    target: Option<(String, String)>,
+    delay: Duration,
+    auto_prime: Option<(String, String)>,
+    auto_primed: HashMap<PathBuf, u64>,
+    tcc_paused_key: Option<(String, String, TccProtectedFolder, TccGateBlockReason)>,
 }
 
 impl Default for RemoteWorkspacePollState {
@@ -100,6 +110,17 @@ impl Default for RemoteWorkspacePollState {
             tcc_paused_key: None,
         }
     }
+}
+
+/// Inputs for [`RemoteWorkspacePollState::next_workspace_poll_action`].
+pub(crate) struct WorkspacePollContext<'a> {
+    pub active_ui_id: &'a str,
+    pub effective_ws_cwd: &'a str,
+    pub workspace_refresh: Option<(String, String)>,
+    pub is_live_ws: bool,
+    pub auth_online: bool,
+    pub workspace_pending: bool,
+    pub now_ms: u64,
 }
 
 impl RemoteWorkspacePollState {
@@ -119,6 +140,132 @@ impl RemoteWorkspacePollState {
         self.tcc_paused_key = None;
         self.last_poll_ms = None;
     }
+
+    /// Clears only the paused-banner dedup key (e.g. when leaving a protected workspace).
+    pub(crate) fn clear_tcc_pause_key(&mut self) {
+        self.tcc_paused_key = None;
+    }
+
+    /// Records a remote TCC pause key, returning `true` when it changed (caller should emit UI).
+    pub(crate) fn record_tcc_pause_if_changed(
+        &mut self,
+        sid: &str,
+        cwd: &str,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+    ) -> bool {
+        let key = (sid.to_owned(), cwd.to_owned(), folder, reason);
+        if self.tcc_paused_key.as_ref() != Some(&key) {
+            self.tcc_paused_key = Some(key);
+            return true;
+        }
+        false
+    }
+
+    /// Sets the deduplicated remote TCC pause key unconditionally.
+    pub(crate) fn set_tcc_pause_key(
+        &mut self,
+        sid: &str,
+        cwd: &str,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+    ) {
+        self.tcc_paused_key = Some((sid.to_owned(), cwd.to_owned(), folder, reason));
+    }
+
+    /// Pure in-memory decision for the next remote `auth.workspace_status`/`workspace_refresh` RPC.
+    /// Does zero filesystem I/O so it is safe to run under `Mutex<MuxRuntime>`.
+    pub(crate) fn next_workspace_poll_action(
+        &mut self,
+        ctx: WorkspacePollContext<'_>,
+    ) -> Option<WorkspacePollAction> {
+        self.tcc_paused_key = None;
+        let auto_prime = if ctx.auth_online && !ctx.workspace_pending {
+            self.auto_prime
+                .take()
+                .filter(|(sid, cwd)| sid == ctx.active_ui_id && cwd == ctx.effective_ws_cwd)
+        } else {
+            None
+        };
+        let refresh_req = ctx.workspace_refresh.or(auto_prime);
+        let changed = self
+            .target
+            .as_ref()
+            .is_none_or(|(sid, cwd)| sid != ctx.active_ui_id || cwd != ctx.effective_ws_cwd);
+        let delay_ms = u64::try_from(self.delay.as_millis()).unwrap_or(u64::MAX);
+        let due = ctx.is_live_ws
+            && (refresh_req.is_some()
+                || (ctx.auth_online
+                    && !ctx.workspace_pending
+                    && (changed
+                        || self
+                            .last_poll_ms
+                            .is_none_or(|t| ctx.now_ms.saturating_sub(t) >= delay_ms))));
+        if !due {
+            return None;
+        }
+        let is_refresh = refresh_req.is_some();
+        let (sid, cwd) = refresh_req
+            .unwrap_or_else(|| (ctx.active_ui_id.to_owned(), ctx.effective_ws_cwd.to_owned()));
+        self.target = Some((sid.clone(), cwd.clone()));
+        self.last_poll_ms = Some(ctx.now_ms);
+        Some(WorkspacePollAction {
+            sid,
+            cwd,
+            is_refresh,
+        })
+    }
+
+    /// Records a dispatched `workspace_refresh` canonical key in the bounded auto-prime cooldown map.
+    pub(crate) fn record_auto_primed(&mut self, canonical_key: PathBuf, now_ms: u64) {
+        let cooldown_ms =
+            u64::try_from(WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis()).unwrap_or(u64::MAX);
+        if self.auto_primed.len() >= 64 {
+            self.auto_primed
+                .retain(|_, t| now_ms.saturating_sub(*t) < cooldown_ms);
+        }
+        self.auto_primed.insert(canonical_key, now_ms);
+    }
+
+    /// Removes a canonical key from `auto_primed` when dispatch fails or hits `Conflict`.
+    pub(crate) fn rollback_auto_primed(&mut self, canonical_key: &Path) {
+        self.auto_primed.remove(canonical_key);
+    }
+
+    /// Applies a `workspace_status`/`workspace_refresh` reply: updates poll delay and queues
+    /// `auto_prime` when `auto_prime_canonical_key` is outside cooldown.
+    pub(crate) fn record_workspace_poll_result(
+        &mut self,
+        sid: &str,
+        cwd: &str,
+        next_delay: Duration,
+        auto_prime_canonical_key: Option<&Path>,
+        now_ms: u64,
+    ) {
+        self.delay = next_delay;
+        if let Some(key) = auto_prime_canonical_key {
+            let cooldown_ms =
+                u64::try_from(WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis()).unwrap_or(u64::MAX);
+            let eligible = self
+                .auto_primed
+                .get(key)
+                .is_none_or(|last| now_ms.saturating_sub(*last) >= cooldown_ms);
+            if eligible {
+                self.auto_prime = Some((sid.to_owned(), cwd.to_owned()));
+            }
+        }
+    }
+
+    /// Handles `Conflict` on a refresh RPC: clears `canonical_key` from cooldown and backs off 500ms.
+    pub(crate) fn record_workspace_poll_conflict(&mut self, canonical_key: &Path) {
+        self.auto_primed.remove(canonical_key);
+        self.delay = Duration::from_millis(500);
+    }
+
+    /// Handles non-conflict workspace RPC errors: resets cadence to [`GITHUB_ISSUES_INTERVAL`].
+    pub(crate) fn record_workspace_poll_error(&mut self) {
+        self.delay = GITHUB_ISSUES_INTERVAL;
+    }
 }
 
 /// Single `Clock`-driven owner for workspace telemetry, caches, auth providers, TCC scope gating,
@@ -126,7 +273,6 @@ impl RemoteWorkspacePollState {
 pub struct WorkspaceDataEngine<P: HostProbePort = LiveMacOsHostProbe, C: Clock = UptimeClock> {
     probe: P,
     clock: C,
-    prev_cpu_ticks: Option<Vec<[u32; 4]>>,
     daemon_sampler: DaemonProcessSampler,
     live_poller: Option<LiveDataPoller>,
     sync_schedule: LivePollSchedule,
@@ -168,7 +314,6 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         Self {
             probe,
             clock,
-            prev_cpu_ticks: None,
             daemon_sampler: DaemonProcessSampler::default(),
             live_poller: None,
             sync_schedule: LivePollSchedule::new(SYSTEM_METRICS_INTERVAL, true),
@@ -204,22 +349,10 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         }
     }
 
-    /// Configures a custom metrics sampling interval for [`Self::tick`] (tests / sims).
-    #[must_use]
-    pub fn with_metrics_interval(mut self, interval: Duration) -> Self {
-        self.sync_schedule = LivePollSchedule::new(interval, true);
-        self
-    }
-
-    /// Returns a reference to the underlying [`HostProbePort`].
+    /// Returns a reference to the immutable [`HostProbePort`] bound at construction.
     #[must_use]
     pub fn probe(&self) -> &P {
         &self.probe
-    }
-
-    /// Replaces the [`HostProbePort`] adapter (used by `MuxRuntime::with_host_probe`).
-    pub fn set_probe(&mut self, probe: P) {
-        self.probe = probe;
     }
 
     /// Returns a reference to the underlying [`Clock`].
@@ -228,17 +361,53 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         &self.clock
     }
 
-    /// Updates the active workspace `(session_id, cwd)` and notifies any running background poller.
+    /// Updates the active workspace `(session_id, cwd)`, invalidating stale cached tickets when
+    /// the same session switches directories, and notifies any running background poller.
     pub fn set_active_workspace(&mut self, session_id: impl Into<String>, cwd: PathBuf) {
         let sid = session_id.into();
+        let same_session_cwd_changed =
+            self.active_right_panel_session_id == sid && self.active_right_panel_cwd != cwd;
         let changed =
             self.active_right_panel_session_id != sid || self.active_right_panel_cwd != cwd;
+        if same_session_cwd_changed
+            && self
+                .session_tickets_cache
+                .get(&sid)
+                .is_some_and(|c| c.cwd != cwd)
+        {
+            self.session_tickets_cache.remove(&sid);
+        }
         self.active_right_panel_session_id = sid.clone();
         self.active_right_panel_cwd = cwd.clone();
         if changed {
             if let Some(ref poller) = self.live_poller {
                 poller.set_active_workspace(sid, cwd);
             }
+        }
+    }
+
+    /// Updates only the right-panel scope tracking fields without forwarding to `LiveDataPoller`
+    /// (used for `ExternalApp` sessions without a repo so background scans do not overwrite
+    /// `EXTERNAL_APP_NO_REPO_TICKETS_MSG`).
+    pub(crate) fn set_active_panel_scope_only(
+        &mut self,
+        session_id: impl Into<String>,
+        cwd: PathBuf,
+    ) {
+        let sid = session_id.into();
+        if self.active_right_panel_session_id == sid
+            && self.active_right_panel_cwd != cwd
+            && self
+                .session_tickets_cache
+                .get(&sid)
+                .is_some_and(|c| c.cwd != cwd)
+        {
+            self.session_tickets_cache.remove(&sid);
+        }
+        self.active_right_panel_session_id = sid;
+        self.active_right_panel_cwd = cwd;
+        if let Some(ref poller) = self.live_poller {
+            poller.clear_active_workspace();
         }
     }
 
@@ -352,18 +521,20 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         );
         reconcile_daemon_versions(&mut daemons, &self.component_health_meta, installed_commits);
         let auth_online = daemons.iter().any(|d| d.name == "owo-authd" && d.online);
-        self.authd_online = auth_online;
+        let ptyd_online = daemons.iter().any(|d| d.name == "owo-ptyd" && d.online);
+        self.set_single_owner_online(auth_online, ptyd_online);
         (daemons, speak_online)
     }
 
-    /// Ingests an `auth:permissions.local` full snapshot (`is_full_snapshot = true`) or a partial
-    /// `auth.perm_audit` reply (`is_full_snapshot = false`, preserving unrelated bundle rows per
-    /// `#597`), reconciles [`TccScopeGate`], and returns the merged [`PermissionHealthRow`] list.
-    pub fn apply_permissions_projection(
+    /// Ingests raw rows from `auth:permissions.local` (`is_full_snapshot = true`) or a partial
+    /// `auth.perm_audit` reply (`is_full_snapshot = false`) without running TCC reconciliation
+    /// yet. Callers (such as `MuxRuntime`) then run [`Self::reconcile_tcc_permissions_and_pauses`]
+    /// **once** so `newly_unlocked_folders` transitions (`#597`) are never swallowed.
+    pub(crate) fn ingest_permissions_projection(
         &mut self,
         payload: &Map<String, Value>,
         is_full_snapshot: bool,
-    ) -> Vec<PermissionHealthRow> {
+    ) {
         let parsed = parse_auth_permissions_local(payload);
         if is_full_snapshot {
             self.auth_permissions_local = parsed;
@@ -382,7 +553,25 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         }
         self.auth_permissions_local_received = true;
         self.remote_tcc_paused_scopes.clear();
-        let (merged, _) = self.reconcile_tcc_permissions_and_pauses(None);
+    }
+
+    /// Ingests an `auth:permissions.local` full snapshot (`is_full_snapshot = true`) or a partial
+    /// `auth.perm_audit` reply (`is_full_snapshot = false`, preserving unrelated bundle rows per
+    /// `#597`), reconciles [`TccScopeGate`] once against the active workspace, queues an immediate
+    /// tick on any `Paused -> Allowed` unlock, and returns the merged [`PermissionHealthRow`] list.
+    pub fn apply_permissions_projection(
+        &mut self,
+        payload: &Map<String, Value>,
+        is_full_snapshot: bool,
+    ) -> Vec<PermissionHealthRow> {
+        self.ingest_permissions_projection(payload, is_full_snapshot);
+        let active_cwd = (!self.active_right_panel_cwd.as_os_str().is_empty())
+            .then_some(self.active_right_panel_cwd.clone());
+        let (merged, newly_unlocked) =
+            self.reconcile_tcc_permissions_and_pauses(active_cwd.as_deref());
+        if !newly_unlocked.is_empty() {
+            self.force_next_tick = true;
+        }
         merged
     }
 
@@ -600,12 +789,10 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         out
     }
 
-    /// Samples local host CPU, RAM, and volume metrics once through [`Self::probe`].
+    /// Samples local host CPU, RAM, and volume metrics once through [`Self::probe`], sharing
+    /// `sync_schedule`'s CPU tick baseline so synchronous ticks and ad-hoc samples never drift.
     pub fn sample_local_metrics(&mut self) -> SystemMetricsSnapshot {
-        let cpu = sample_cpu_cores_with_probe(&self.probe, &mut self.prev_cpu_ticks);
-        let memory = self.probe.sample_memory();
-        let volumes = sample_volumes_with_probe(&self.probe);
-        (cpu, memory, volumes)
+        self.sync_schedule.sample_metrics_now(&self.probe)
     }
 
     /// Builds a read-only [`WorkspacePanelSnapshot`] for `session_id` without exposing internal
@@ -740,7 +927,7 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
             return entries.clone();
         }
         reconcile_mux_tcc_revocations(
-            probe_mux_tcc_permissions_with_probe(&self.probe),
+            self.probe.probe_mux_tcc_permissions(),
             &self.auth_permissions_local,
         )
     }
@@ -791,7 +978,8 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
     }
 
     /// Starts the background [`LiveDataPoller`] if not yet running, wiring `probe`, `clock`,
-    /// current workspace, artifacts dir, TCC state, session targets, wake callback, and pause state.
+    /// current workspace, artifacts dir, TCC state, session targets, wake callback, and pause
+    /// state atomically BEFORE spawning the worker thread (zero startup race when paused).
     pub(crate) fn ensure_live_poller_started(
         &mut self,
         probe: Arc<dyn HostProbePort>,
@@ -804,38 +992,31 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         if self.live_poller.is_some() {
             return;
         }
-        let poller = LiveDataPoller::spawn_with_probe_and_clock(
+        let mut init_gate = self.tcc_gate.clone();
+        if !self.auth_permissions_local.is_empty() {
+            sync_tcc_gate_from_permissions(&mut init_gate, &self.auth_permissions_local);
+        }
+        let poller = LiveDataPoller::spawn_with_init(
             probe,
             clock,
-            self.tcc_gate.clone(),
-            true,
-            SYSTEM_METRICS_INTERVAL,
+            LivePollerInit {
+                tcc_gate: init_gate,
+                poll_workspace: true,
+                metrics_interval: SYSTEM_METRICS_INTERVAL,
+                paused,
+                single_owner_online: (self.authd_online, self.ptyd_online),
+                active_workspace: Some((active_sid, cwd)),
+                artifacts_dir: self.artifacts_dir.clone(),
+                session_targets: self.ptyd_session_targets.clone(),
+                wake_callback,
+            },
         );
-        poller.set_artifacts_dir(self.artifacts_dir.clone());
-        poller.set_tcc_dr_state(self.tcc_gate.dr_state());
-        if !self.auth_permissions_local.is_empty() {
-            poller.sync_tcc_from_permissions(&self.auth_permissions_local);
-        }
-        poller.set_single_owner_online(self.authd_online, self.ptyd_online);
-        poller.set_active_workspace(active_sid, cwd);
-        if !self.ptyd_session_targets.is_empty() {
-            poller.set_session_targets(self.ptyd_session_targets.clone());
-        }
-        poller.set_wake_callback(wake_callback);
-        poller.set_paused(paused);
         self.paused = paused;
         self.live_poller = Some(poller);
     }
 
-    /// Replaces any running background [`LiveDataPoller`] with a custom `probe`/`clock` instance.
-    pub(crate) fn replace_live_poller(
-        &mut self,
-        poller: LiveDataPoller,
-        wake_callback: Option<LiveWakeCallback>,
-        paused: bool,
-    ) {
-        poller.set_wake_callback(wake_callback);
-        poller.set_paused(paused);
+    /// Replaces any running background [`LiveDataPoller`] with a pre-configured `probe`/`clock` instance.
+    pub(crate) fn replace_live_poller(&mut self, poller: LiveDataPoller, paused: bool) {
         self.paused = paused;
         self.live_poller = Some(poller);
     }
@@ -908,6 +1089,9 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
 
     pub(crate) fn set_authd_online(&mut self, online: bool) {
         self.authd_online = online;
+        if let Some(ref poller) = self.live_poller {
+            poller.set_single_owner_online(self.authd_online, self.ptyd_online);
+        }
     }
 
     pub(crate) fn component_health_meta(&self) -> &BTreeMap<String, ComponentHealthMeta> {
@@ -968,10 +1152,6 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
 
     pub(crate) fn probed_set_cwds_mut(&mut self) -> &mut HashMap<String, String> {
         &mut self.probed_set_cwds
-    }
-
-    pub(crate) fn remote_poll(&self) -> &RemoteWorkspacePollState {
-        &self.remote_poll
     }
 
     pub(crate) fn remote_poll_mut(&mut self) -> &mut RemoteWorkspacePollState {
@@ -1285,6 +1465,73 @@ mod tests {
         assert_eq!(
             strict.run_readonly_cli("git", &["remote", "get-url", "origin"]),
             Err(HostProbeError::Unseeded("run_readonly_cli"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paused_poller_startup_and_same_session_cwd_invalidation_and_single_reconcile(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Spawning LiveDataPoller already paused executes ZERO probes on startup (#596).
+        let probe = FakeHostProbe::new();
+        let clock = ManualClock::new(10_000);
+        let mut engine = WorkspaceDataEngine::new(
+            Arc::new(probe.clone()) as Arc<dyn HostProbePort>,
+            clock.clone(),
+        );
+        engine.ensure_live_poller_started(
+            Arc::new(probe.clone()),
+            Arc::new(clock.clone()),
+            "local-1".to_owned(),
+            PathBuf::from("/sim/work"),
+            None,
+            true,
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            probe.counts().cpu_ticks,
+            0,
+            "poller started in paused state must execute zero host probes before resume"
+        );
+
+        // 2. Switching CWD for the same session invalidates stale tickets in snapshot_for_panel.
+        let dir_a = PathBuf::from("/sim/work/a");
+        let dir_b = PathBuf::from("/sim/work/b");
+        probe.add_file(
+            dir_a.join("docs/agents/issue-tracker.md"),
+            "- [ ] #11 Dir A\n",
+            1_700_000_000,
+        );
+        probe.add_dir(&dir_b);
+        let mut sync_engine = WorkspaceDataEngine::new(probe.clone(), ManualClock::new(10_000));
+        sync_engine.set_active_workspace("local-1", dir_a);
+        let _ = sync_engine.tick();
+        assert_eq!(sync_engine.snapshot_for_panel("local-1").tickets.len(), 1);
+        sync_engine.set_active_workspace("local-1", dir_b.clone());
+        let snap_b = sync_engine.snapshot_for_panel("local-1");
+        assert_eq!(snap_b.cwd, dir_b);
+        assert!(
+            snap_b.tickets.is_empty(),
+            "stale dir_a tickets must not leak after same-session CWD change"
+        );
+
+        // 3. Ingest + single reconcile preserves newly_unlocked_folders (#597).
+        let fake_home = PathBuf::from("/sim/home");
+        let docs_repo = fake_home.join("Documents/repo");
+        sync_engine.set_tcc_home_override(Some(fake_home));
+        sync_engine.set_active_workspace("local-1", docs_repo.clone());
+        let granted = json!({
+            "items": [
+                { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+            ]
+        });
+        sync_engine.ingest_permissions_projection(granted.as_object().ok_or("obj")?, true);
+        let (_rows, newly_unlocked) =
+            sync_engine.reconcile_tcc_permissions_and_pauses(Some(docs_repo.as_path()));
+        assert!(
+            newly_unlocked.contains(&TccProtectedFolder::Documents),
+            "single reconcile after ingest must report Documents in newly_unlocked_folders"
         );
         Ok(())
     }

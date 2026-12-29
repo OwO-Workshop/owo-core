@@ -153,12 +153,14 @@ fn inject_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     }
 
     assert!(rejected_ok, "invalid surface mux.inject must fail closed");
-    let executed = fixture
-        .host_effects_sink()
-        .lock()
-        .map_err(|_| "sink lock")?
-        .clone();
-    let activations = executed.external_activations();
+    let executed = fixture.host_effects();
+    let activations: Vec<u32> = executed
+        .iter()
+        .filter_map(|e| match e {
+            HostEffect::ActivateExternalApp { pid } => Some(*pid),
+            _ => None,
+        })
+        .collect();
     if !inject_duplicate_leaf {
         assert_eq!(
             activations,
@@ -166,7 +168,7 @@ fn inject_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
             "clicking docked external view must emit exactly 1 ActivateExternalApp effect"
         );
         assert_eq!(
-            executed.executed,
+            executed,
             vec![HostEffect::ActivateExternalApp { pid: EXTERNAL_PID }]
         );
     }

@@ -86,23 +86,15 @@ pub fn until(ready: impl FnMut() -> FixtureResult<bool>) -> FixtureResult {
     until_with(DEFAULT_CONTROL_LIMIT, ready)
 }
 
-/// Canonical entry surfaces for Tier 5 control-plane parity checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SurfaceEntry {
-    Ui,
-    Settings,
-    Keyboard,
-    Simulator,
-    Cli,
-    Mcp,
-}
-
 /// Disposable isolated `owod` microkernel hub bound to a private `0600` Unix socket.
+///
+/// Field drop order is significant: `_server` stops and joins BEFORE `_temp` removes `root` so
+/// SQLite WAL files and `owod.sock` are never unlinked while `HubServer` is still alive.
 pub struct IsolatedHub {
+    _server: Option<HubServer>,
     _temp: Option<FixtureTempDir>,
     root: PathBuf,
     socket: PathBuf,
-    _server: Option<HubServer>,
 }
 
 impl IsolatedHub {
@@ -113,10 +105,10 @@ impl IsolatedHub {
         let socket = root.join("owod.sock");
         let server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
         Ok(Self {
+            _server: Some(server),
             _temp: Some(temp),
             root,
             socket,
-            _server: Some(server),
         })
     }
 
@@ -125,37 +117,23 @@ impl IsolatedHub {
         let socket = root.join("owod.sock");
         let server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
         Ok(Self {
+            _server: Some(server),
             _temp: None,
             root: root.to_path_buf(),
             socket,
-            _server: Some(server),
         })
     }
 
     /// Attaches a lightweight client handle to an already-running isolated hub without re-binding
     /// the Unix socket or taking the `owo.db` writer lock.
     #[must_use]
-    pub fn attach(root: PathBuf, socket: PathBuf) -> Self {
+    fn attach(root: PathBuf, socket: PathBuf) -> Self {
         Self {
+            _server: None,
             _temp: None,
             root,
             socket,
-            _server: None,
         }
-    }
-
-    /// Starts an isolated `owod` hub from a caller-constructed [`MicrokernelHub`].
-    pub fn start_with_hub(prefix: &str, hub: MicrokernelHub) -> FixtureResult<Self> {
-        let temp = FixtureTempDir::new(prefix)?;
-        let root = temp.path().to_path_buf();
-        let socket = root.join("owod.sock");
-        let server = HubServer::bind(&socket, hub)?;
-        Ok(Self {
-            _temp: Some(temp),
-            root,
-            socket,
-            _server: Some(server),
-        })
     }
 
     /// Starts an isolated `owod` hub inside an existing dir from a caller-constructed [`MicrokernelHub`].
@@ -163,27 +141,10 @@ impl IsolatedHub {
         let socket = root.join("owod.sock");
         let server = HubServer::bind(&socket, hub)?;
         Ok(Self {
+            _server: Some(server),
             _temp: None,
             root: root.to_path_buf(),
             socket,
-            _server: Some(server),
-        })
-    }
-
-    /// Starts an isolated `owod` hub with a customized [`HubConfig`].
-    pub fn start_with_config(
-        prefix: &str,
-        cfg_fn: impl FnOnce(&Path) -> HubConfig,
-    ) -> FixtureResult<Self> {
-        let temp = FixtureTempDir::new(prefix)?;
-        let root = temp.path().to_path_buf();
-        let socket = root.join("owod.sock");
-        let server = HubServer::bind(&socket, MicrokernelHub::open(cfg_fn(&root))?)?;
-        Ok(Self {
-            _temp: Some(temp),
-            root,
-            socket,
-            _server: Some(server),
         })
     }
 
@@ -261,6 +222,49 @@ impl IsolatedHub {
         Ok(res.get("seq").and_then(Value::as_u64).unwrap_or(0))
     }
 
+    /// Counts real `service.call` RPC journal records persisted by `owod` for `(service_id, action)`
+    /// whose `arguments` satisfy `pred`, waiting briefly until at least `min_expected` rows flush
+    /// from `LogStore`'s 50ms WAL writer batch.
+    pub fn count_service_calls_where(
+        &self,
+        service_id: &str,
+        action: &str,
+        min_expected: usize,
+        mut pred: impl FnMut(&Value) -> bool,
+    ) -> FixtureResult<usize> {
+        let mut count = 0usize;
+        until(|| {
+            let mut params = Map::new();
+            params.insert("kind".into(), json!("rpc"));
+            params.insert("limit".into(), json!(500));
+            let res = self.call_raw("log.query", params)?;
+            let records = res
+                .get("records")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            count = records
+                .iter()
+                .filter(|rec| {
+                    if rec.get("message").and_then(Value::as_str) != Some("service.call") {
+                        return false;
+                    }
+                    let Some(pr) = rec.get("payload").and_then(|p| p.get("params_redacted")) else {
+                        return false;
+                    };
+                    if pr.get("service_id").and_then(Value::as_str) != Some(service_id)
+                        || pr.get("action").and_then(Value::as_str) != Some(action)
+                    {
+                        return false;
+                    }
+                    let args = pr.get("arguments").unwrap_or(&Value::Null);
+                    pred(args)
+                })
+                .count();
+            Ok(count >= min_expected)
+        })?;
+        Ok(count)
+    }
+
     /// Invokes a service action through the production `owo` CLI parser and dynamic dispatcher.
     pub fn invoke_cli(&self, product: &str, verb: &str, input: Value) -> FixtureResult<Value> {
         invoke_cli_on_socket(&self.socket, product, verb, input)
@@ -269,21 +273,6 @@ impl IsolatedHub {
     /// Invokes a service action through the production `owo mcp` stdio JSON-RPC server.
     pub fn invoke_mcp(&self, product: &str, verb: &str, input: Value) -> FixtureResult<Value> {
         invoke_mcp_on_socket(&self.socket, product, verb, input)
-    }
-
-    /// Invokes `Cli` or `Mcp` through the exact production frontends.
-    pub fn invoke_frontend(
-        &self,
-        entry: SurfaceEntry,
-        product: &str,
-        verb: &str,
-        input: Value,
-    ) -> FixtureResult<Option<Value>> {
-        match entry {
-            SurfaceEntry::Cli => Ok(Some(self.invoke_cli(product, verb, input)?)),
-            SurfaceEntry::Mcp => Ok(Some(self.invoke_mcp(product, verb, input)?)),
-            _ => Err("human action requires its product handler".into()),
-        }
     }
 
     /// Invokes `owo config set <key>=<value>` via the production CLI config executor.
@@ -411,7 +400,6 @@ type RuntimeSetupFn = Box<dyn FnOnce(&mut FixtureRuntime) -> FixtureResult<()>>;
 /// Builder for [`MuxControlFixture`].
 pub struct MuxControlFixtureBuilder {
     prefix: String,
-    existing_root: Option<PathBuf>,
     attach_hub: Option<(PathBuf, PathBuf)>,
     initial_clock_ms: u64,
     staged_packs: bool,
@@ -420,33 +408,26 @@ pub struct MuxControlFixtureBuilder {
     probe: FakeHostProbe,
     use_live_probe: bool,
     caffeine_power: Option<Box<dyn Power>>,
-    wait_ready: bool,
     runtime_setup: Option<RuntimeSetupFn>,
 }
 
 impl MuxControlFixtureBuilder {
     #[must_use]
-    pub fn new(prefix: impl Into<String>) -> Self {
+    fn new(prefix: impl Into<String>) -> Self {
+        let probe = FakeHostProbe::new();
+        probe.set_unix_now_ms(1_750_000_000_000);
         Self {
             prefix: prefix.into(),
-            existing_root: None,
             attach_hub: None,
             initial_clock_ms: 10_000,
             staged_packs: false,
             demo_mode: false,
             initial_cwd: None,
-            probe: FakeHostProbe::new(),
+            probe,
             use_live_probe: false,
             caffeine_power: None,
-            wait_ready: true,
             runtime_setup: None,
         }
-    }
-
-    #[must_use]
-    pub fn in_dir(mut self, root: PathBuf) -> Self {
-        self.existing_root = Some(root);
-        self
     }
 
     /// Attaches `MuxRuntime` to an already-running [`IsolatedHub`] without re-opening `owod`.
@@ -481,13 +462,6 @@ impl MuxControlFixtureBuilder {
     }
 
     #[must_use]
-    pub fn host_probe(mut self, probe: FakeHostProbe) -> Self {
-        self.probe = probe;
-        self.use_live_probe = false;
-        self
-    }
-
-    #[must_use]
     pub fn use_live_host_probe(mut self) -> Self {
         self.use_live_probe = true;
         self
@@ -496,12 +470,6 @@ impl MuxControlFixtureBuilder {
     #[must_use]
     pub fn caffeine_power(mut self, power: Box<dyn Power>) -> Self {
         self.caffeine_power = Some(power);
-        self
-    }
-
-    #[must_use]
-    pub fn wait_ready(mut self, wait: bool) -> Self {
-        self.wait_ready = wait;
         self
     }
 
@@ -517,8 +485,6 @@ impl MuxControlFixtureBuilder {
     pub fn spawn(self) -> FixtureResult<MuxControlFixture> {
         let hub = if let Some((root, socket)) = self.attach_hub {
             IsolatedHub::attach(root, socket)
-        } else if let Some(dir) = self.existing_root {
-            IsolatedHub::start_in_dir(&dir)?
         } else {
             IsolatedHub::start(&self.prefix)?
         };
@@ -527,28 +493,29 @@ impl MuxControlFixtureBuilder {
         }
         let clock = ManualClock::new(self.initial_clock_ms);
         let cwd = self.initial_cwd.unwrap_or_else(|| hub.root().to_path_buf());
-        let mut app = if self.demo_mode {
-            MuxRuntime::new_demo(
-                clock.clone(),
-                SceneRasterTarget::new()?,
-                MockAudioBackend::new(),
-            )?
-        } else {
-            MuxRuntime::new_live(
-                clock.clone(),
-                SceneRasterTarget::new()?,
-                MockAudioBackend::new(),
-                Some(cwd),
-            )?
-        };
-        // Always isolate `owo_home` inside the fixture root so tests never touch live `~/.owo`.
-        app = app.with_owo_home(hub.root().to_path_buf());
         let probe_arc: Arc<dyn HostProbePort> = if self.use_live_probe {
             Arc::new(LiveMacOsHostProbe)
         } else {
             Arc::new(self.probe.clone())
         };
-        app.set_host_probe(probe_arc);
+        let mut app = if self.demo_mode {
+            MuxRuntime::new_demo_with_probe(
+                clock.clone(),
+                SceneRasterTarget::new()?,
+                MockAudioBackend::new(),
+                probe_arc,
+            )?
+        } else {
+            MuxRuntime::new_live_with_probe(
+                clock.clone(),
+                SceneRasterTarget::new()?,
+                MockAudioBackend::new(),
+                Some(cwd),
+                probe_arc,
+            )?
+        };
+        // Always isolate `owo_home` inside the fixture root so tests never touch live `~/.owo`.
+        app = app.with_owo_home(hub.root().to_path_buf());
 
         let host_effects = Arc::new(Mutex::new(RecordingHostEffectExecutor::new()));
         let exec_trait: Arc<Mutex<dyn owo_mux::mux_controller::HostEffectExecutor + Send>> =
@@ -586,7 +553,6 @@ impl MuxControlFixtureBuilder {
             hub,
             runtime,
             clock,
-            probe: self.probe,
             host_effects,
             host_wakes,
             stop,
@@ -594,11 +560,15 @@ impl MuxControlFixtureBuilder {
             caffeine_worker,
         };
 
-        if self.wait_ready {
-            fixture.wait_until_mux_ready()?;
-        }
+        fixture.wait_until_mux_ready()?;
 
         Ok(fixture)
+    }
+}
+
+impl Drop for IsolatedHub {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -611,7 +581,6 @@ pub struct MuxControlFixture {
     hub: IsolatedHub,
     runtime: Arc<Mutex<FixtureRuntime>>,
     clock: ManualClock,
-    probe: FakeHostProbe,
     host_effects: Arc<Mutex<RecordingHostEffectExecutor>>,
     host_wakes: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -625,13 +594,8 @@ impl MuxControlFixture {
         MuxControlFixtureBuilder::new(prefix)
     }
 
-    /// Spawns a default live [`MuxControlFixture`] with [`ManualClock`] and [`FakeHostProbe`].
-    pub fn spawn(prefix: impl Into<String>) -> FixtureResult<Self> {
-        Self::builder(prefix).spawn()
-    }
-
     /// Waits until `mux.status` answers over `owod.sock` (no fixed sleep).
-    pub fn wait_until_mux_ready(&self) -> FixtureResult {
+    fn wait_until_mux_ready(&self) -> FixtureResult {
         let mut observer = self.hub.connect_client()?;
         until(|| {
             Ok(observer
@@ -665,11 +629,6 @@ impl MuxControlFixture {
     }
 
     #[must_use]
-    pub fn probe(&self) -> &FakeHostProbe {
-        &self.probe
-    }
-
-    #[must_use]
     pub fn runtime(&self) -> &Arc<Mutex<FixtureRuntime>> {
         &self.runtime
     }
@@ -688,14 +647,6 @@ impl MuxControlFixture {
     }
 
     #[must_use]
-    pub fn take_host_effects(&self) -> Vec<HostEffect> {
-        self.host_effects
-            .lock()
-            .map(|mut g| std::mem::take(&mut g.executed))
-            .unwrap_or_default()
-    }
-
-    #[must_use]
     pub fn host_wake_count(&self) -> usize {
         self.host_wakes.load(Ordering::SeqCst)
     }
@@ -710,7 +661,7 @@ impl MuxControlFixture {
     }
 
     /// Sends a batch of `InputEvent`s through `mux.inject` over `owod`.
-    pub fn inject_events(&self, events: Value) -> FixtureResult<Value> {
+    fn inject_events(&self, events: Value) -> FixtureResult<Value> {
         let mut args = Map::new();
         args.insert("surface".into(), json!("mux"));
         args.insert("events".into(), events);
@@ -732,18 +683,6 @@ impl MuxControlFixture {
             button: Some("left".into()),
             count: 1,
             target_id: Some(target_id.to_owned()),
-            meta: false,
-        }])
-    }
-
-    /// Clicks an exact `(x, y)` viewport coordinate through `mux.inject`.
-    pub fn click_point(&self, x: f64, y: f64) -> FixtureResult<Value> {
-        self.inject_typed(&[InjectEvent::PointerClick {
-            x,
-            y,
-            button: Some("left".into()),
-            count: 1,
-            target_id: None,
             meta: false,
         }])
     }
@@ -811,6 +750,8 @@ impl MuxControlFixture {
     }
 
     /// Captures a headless PNG screenshot at explicit dimensions through `mux.capture`.
+    /// When `width` or `height` is provided, sets `"scale": 1.0` so pixel dimensions match
+    /// the requested logical size (whereas `capture()` omits `scale` for default Retina `2.0`).
     pub fn capture_sized(
         &self,
         width: Option<u32>,
@@ -893,9 +834,21 @@ pub fn assert_real_fault_rejected(
     same_final_state_keys: &[&str],
     context: &str,
 ) -> FixtureResult {
+    if same_final_state_keys.is_empty() {
+        return Err(format!(
+            "{context}: assert_real_fault_rejected requires at least one final-state key to prove final observable state stayed identical"
+        )
+        .into());
+    }
     for key in same_final_state_keys {
         let base_val = baseline.get(*key);
         let fault_val = fault_injected.get(*key);
+        if base_val.is_none() {
+            return Err(format!(
+                "{context}: final-state key '{key}' is missing from baseline trace: {baseline}"
+            )
+            .into());
+        }
         if base_val != fault_val {
             return Err(format!(
                 "{context}: real fault-injection self-test expected identical final state on key '{key}', got baseline={base_val:?} vs fault={fault_val:?}"
@@ -908,6 +861,9 @@ pub fn assert_real_fault_rejected(
             "{context}: parity checker FAILED TO DETECT real injected duplicate leaf effect! baseline == fault_injected == {baseline}"
         )
         .into());
+    }
+    if std::env::var_os("OWO_EXPECT_FAIL_PROOF").is_some() {
+        assert_parity_traces_match(&[baseline.clone(), fault_injected.clone()], context)?;
     }
     Ok(())
 }

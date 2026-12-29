@@ -191,8 +191,9 @@ fn exercise(root: &Path, entry: Entry, inject_fault_switch: bool) -> Result<Valu
         )?
         .ok_or("missing auth.switch reply")?;
         if inject_fault_switch {
-            // REAL fixture-level extraneous `auth.switch` back to `work` through `owod`:
-            // all pre-switch fields stay identical while `ref_after` and `profiles` diverge.
+            // REAL fixture-level extraneous `auth.switch` bounce (`work` -> `backup`) through
+            // `owod`: ALL final observable fields (`ref_after`, `profiles`, etc.) stay IDENTICAL
+            // while `owod`'s RPC journal records 3 real `auth.switch` calls instead of 1!
             let _ = invoke_frontend(
                 entry,
                 &socket,
@@ -202,6 +203,17 @@ fn exercise(root: &Path, entry: Entry, inject_fault_switch: bool) -> Result<Valu
                     "host_id": "local",
                     "provider": "anthropic",
                     "profile": "work"
+                }),
+            )?;
+            let _ = invoke_frontend(
+                entry,
+                &socket,
+                "auth",
+                "switch",
+                json!({
+                    "host_id": "local",
+                    "provider": "anthropic",
+                    "profile": "backup"
                 }),
             )?;
         }
@@ -263,6 +275,13 @@ fn exercise(root: &Path, entry: Entry, inject_fault_switch: bool) -> Result<Valu
             })
             .collect();
 
+        let switch_calls = hub.count_service_calls_where(
+            "auth",
+            "switch",
+            if inject_fault_switch { 3 } else { 1 },
+            |_| true,
+        )?;
+
         Ok(json!({
             "oauth_rejected_with_fix": oauth_has_three_part_fix,
             "wildcard_rejected": wildcard_rejected,
@@ -273,6 +292,7 @@ fn exercise(root: &Path, entry: Entry, inject_fault_switch: bool) -> Result<Valu
             "ref_bedrock": ref_bedrock,
             "switch_applied": switched["applied"],
             "profiles": profiles_summary,
+            "switch_calls": switch_calls,
         }))
     })();
 
@@ -339,6 +359,7 @@ pub(super) fn replay() -> Result {
             ["anthropic", "model_api", "work", "fresh", false, true],
             ["bedrock", "cloud_auth", "prod", "fresh", true, false],
         ],
+        "switch_calls": 1,
     });
 
     for (entry, label) in [(Entry::Cli, "CLI"), (Entry::Mcp, "MCP")] {
@@ -355,7 +376,17 @@ pub(super) fn replay() -> Result {
     assert_real_fault_rejected(
         &expected,
         &fault,
-        &["ref_before", "ref_bedrock", "switch_applied", "readonly_state_unchanged"],
+        &[
+            "oauth_rejected_with_fix",
+            "wildcard_rejected",
+            "missing_rejected",
+            "readonly_state_unchanged",
+            "ref_before",
+            "ref_after",
+            "ref_bedrock",
+            "switch_applied",
+            "profiles",
+        ],
         "auth.resolve_ref",
     )?;
     println!(

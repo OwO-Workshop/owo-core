@@ -4,8 +4,7 @@ pub mod fixture;
 pub use fixture::{
     assert_parity_traces_match, assert_real_fault_rejected, invoke_cli_on_socket,
     invoke_mcp_on_socket, until, until_with, FixtureResult, FixtureRuntime, FixtureTempDir,
-    IsolatedHub, MuxControlFixture, MuxControlFixtureBuilder, SurfaceEntry,
-    DEFAULT_CONTROL_LIMIT,
+    IsolatedHub, MuxControlFixture, MuxControlFixtureBuilder, DEFAULT_CONTROL_LIMIT,
 };
 
 use std::fs;

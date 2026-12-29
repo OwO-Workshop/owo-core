@@ -260,12 +260,20 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
     );
 
     // Render ⌘M System Health scrolled to the bottom so the Mac Permissions section is visible.
-    let _ = rt.shell_mut().monitor_wire_mut().on_cmd_m(false);
+    let _ = rt.inject(&owo_ctl::InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![owo_ctl::InjectEvent::KeyTap {
+            key: "m".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        }],
+        extra: Default::default(),
+    })?;
     assert_eq!(rt.shell().monitor_wire().mode(), MonitorOverlay::Monitor);
-    let _ = rt.shell_mut().build_scene(1440, 900, 1.0, 10_100)?;
+    let _ = rt.build_scene(1440, 900, 1.0)?;
     let max_off = rt.shell().monitor_wire().max_monitor_scroll_offset();
     let _ = rt.shell_mut().monitor_wire_mut().scroll_monitor_by(max_off);
-    let (mon_scene, mon_rects) = rt.shell_mut().build_scene(1440, 900, 1.0, 10_200)?;
+    let (mon_scene, mon_rects) = rt.build_scene(1440, 900, 1.0)?;
     assert_unique_scene_ids(&mon_scene, &mon_rects, "⌘M Monitor");
 
     assert!(mon_scene
@@ -293,11 +301,32 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
     assert!(mon_rects.iter().any(|r| r.id == "monitor_perm_audit"));
     assert!(mon_rects.iter().any(|r| r.id == "monitor_perm_refresh"));
 
-    // Render Settings -> Auth (`auth.mac_permissions` checklist card).
-    rt.shell_mut().monitor_wire_mut().close();
-    rt.shell_mut().settings_mut().is_open = true;
-    rt.shell_mut().settings_mut().select_category("auth");
-    let (set_scene, set_rects) = rt.shell_mut().build_scene(1440, 900, 1.0, 10_300)?;
+    // Render Settings -> Auth (`auth.mac_permissions` checklist card) via `rt.inject`.
+    let _ = rt.inject(&owo_ctl::InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            owo_ctl::InjectEvent::KeyTap {
+                key: "Escape".into(),
+                modifiers: vec![],
+                count: 1,
+            },
+            owo_ctl::InjectEvent::KeyTap {
+                key: ",".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            },
+            owo_ctl::InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("settings_cat_auth".into()),
+                meta: false,
+            },
+        ],
+        extra: Default::default(),
+    })?;
+    let (set_scene, set_rects) = rt.build_scene(1440, 900, 1.0)?;
     assert_unique_scene_ids(&set_scene, &set_rects, "Settings Auth");
     assert!(set_scene
         .quads
@@ -379,24 +408,10 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
 fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResult {
     let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let opened_cap = Arc::clone(&opened_urls);
-    let fixture = MuxControlFixture::builder("owo-mux-451-live")
-        .clock_ms(20_000)
-        .with_runtime_setup(move |rt| {
-            rt.set_permission_url_opener(Arc::new(move |url| {
-                if let Ok(mut guard) = opened_cap.lock() {
-                    guard.push(url.to_owned());
-                }
-                Ok(())
-            }));
-            rt.set_mux_tcc_probe_override(vec![MuxTccProbeEntry {
-                permission: "notifications".into(),
-                status: "granted".into(),
-            }]);
-            Ok(())
-        })
-        .spawn()?;
-
-    let (store, _) = AuthStore::open(&fixture.root().join("authd.db"))?;
+    // Start IsolatedHub + AuthDaemon BEFORE MuxControlFixture so Mux sees authd online on its
+    // very first startup `service.health` poll (zero 2s polling race under parallel CI).
+    let hub = common::IsolatedHub::start("owo-mux-451-live")?;
+    let (store, _) = AuthStore::open(&hub.root().join("authd.db"))?;
     let mut owner = AuthService::new(
         store,
         owo_authd::MemoryKeychainBackend::new(),
@@ -416,10 +431,28 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
         calls: Arc::clone(&audit_calls),
         stable: Arc::clone(&audit_stable),
     }));
-    let mut daemon = AuthDaemon::connect(fixture.socket(), Duration::from_secs(2), owner)?;
+    let mut daemon = AuthDaemon::connect(hub.socket(), Duration::from_secs(2), owner)?;
     let auth_stop = Arc::new(AtomicBool::new(false));
     let auth_sig = Arc::clone(&auth_stop);
     let auth_h = thread::spawn(move || daemon.run_until(&auth_sig));
+
+    let fixture = MuxControlFixture::builder("owo-mux-451-live")
+        .attach_to_hub(&hub)
+        .clock_ms(20_000)
+        .with_runtime_setup(move |rt| {
+            rt.set_permission_url_opener(Arc::new(move |url| {
+                if let Ok(mut guard) = opened_cap.lock() {
+                    guard.push(url.to_owned());
+                }
+                Ok(())
+            }));
+            rt.set_mux_tcc_probe_override(vec![MuxTccProbeEntry {
+                permission: "notifications".into(),
+                status: "granted".into(),
+            }]);
+            Ok(())
+        })
+        .spawn()?;
 
     let shared_rt = Arc::clone(fixture.runtime());
 
@@ -530,9 +563,10 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
         "expected live permissions.local update to flip microphone row + walkthrough to granted"
     );
 
+    let shutdown_res = fixture.shutdown();
     auth_stop.store(true, Ordering::Release);
-    let _ = auth_h.join();
-    fixture.shutdown()?;
+    auth_h.join().map_err(|_| "authd thread panicked")??;
+    shutdown_res?;
     Ok(())
 }
 
@@ -541,7 +575,31 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
     let _env_lock = ENV_LOCK.lock().map_err(|_| "env lock poisoned")?;
     let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let opened_cap = Arc::clone(&opened_urls);
+    // Start IsolatedHub + AuthDaemon BEFORE MuxControlFixture to avoid startup polling race.
+    let hub = common::IsolatedHub::start("owo-mux-451-unlock")?;
+    let apps_dir = hub.root().join("Apps");
+    fs::create_dir_all(apps_dir.join("OwO Mux.app"))?;
+
+    let (store, _) = AuthStore::open(&hub.root().join("authd.db"))?;
+    let mut owner = AuthService::new(
+        store,
+        owo_authd::MemoryKeychainBackend::new(),
+        AuthConfig::default(),
+    );
+    owner.set_startup_perm_audit(false);
+    let audit_calls = Arc::new(AtomicUsize::new(0));
+    let audit_stable = Arc::new(AtomicBool::new(false));
+    owner.set_bundle_auditor(Box::new(ControlledAuditor {
+        calls: Arc::clone(&audit_calls),
+        stable: Arc::clone(&audit_stable),
+    }));
+    let mut daemon = AuthDaemon::connect(hub.socket(), Duration::from_secs(2), owner)?;
+    let auth_stop = Arc::new(AtomicBool::new(false));
+    let auth_sig = Arc::clone(&auth_stop);
+    let auth_h = thread::spawn(move || daemon.run_until(&auth_sig));
+
     let fixture = MuxControlFixture::builder("owo-mux-451-unlock")
+        .attach_to_hub(&hub)
         .clock_ms(30_000)
         .with_runtime_setup(move |rt| {
             rt.set_permission_url_opener(Arc::new(move |url| {
@@ -555,27 +613,6 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
             Ok(())
         })
         .spawn()?;
-
-    let apps_dir = fixture.root().join("Apps");
-    fs::create_dir_all(apps_dir.join("OwO Mux.app"))?;
-
-    let (store, _) = AuthStore::open(&fixture.root().join("authd.db"))?;
-    let mut owner = AuthService::new(
-        store,
-        owo_authd::MemoryKeychainBackend::new(),
-        AuthConfig::default(),
-    );
-    owner.set_startup_perm_audit(false);
-    let audit_calls = Arc::new(AtomicUsize::new(0));
-    let audit_stable = Arc::new(AtomicBool::new(false));
-    owner.set_bundle_auditor(Box::new(ControlledAuditor {
-        calls: Arc::clone(&audit_calls),
-        stable: Arc::clone(&audit_stable),
-    }));
-    let mut daemon = AuthDaemon::connect(fixture.socket(), Duration::from_secs(2), owner)?;
-    let auth_stop = Arc::new(AtomicBool::new(false));
-    let auth_sig = Arc::clone(&auth_stop);
-    let auth_h = thread::spawn(move || daemon.run_until(&auth_sig));
 
     let shared_rt = Arc::clone(fixture.runtime());
 
@@ -821,8 +858,9 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
         );
     }
 
+    let shutdown_res = fixture.shutdown();
     auth_stop.store(true, Ordering::Release);
-    let _ = auth_h.join();
-    fixture.shutdown()?;
+    auth_h.join().map_err(|_| "authd thread panicked")??;
+    shutdown_res?;
     Ok(())
 }

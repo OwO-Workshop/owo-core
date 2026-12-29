@@ -2333,15 +2333,6 @@ pub(crate) fn reconcile_mux_tcc_revocations(
     current
 }
 
-/// Performs strictly read-only, non-prompting macOS TCC preflight checks for `OwO Mux`
-/// (`dev.owo.mux`) through [`HostProbePort`].
-#[must_use]
-pub(crate) fn probe_mux_tcc_permissions_with_probe<P: HostProbePort + ?Sized>(
-    probe: &P,
-) -> Vec<MuxTccProbeEntry> {
-    probe.probe_mux_tcc_permissions()
-}
-
 /// Fail-closed verifier for pre-unlock `auth.perm_audit` responses: returns `Ok(())` ONLY when
 /// `target_bundle_id` is affirmatively audited with `dr_stable == true` AND zero unstable
 /// target/bare-daemon bundles are reported.
@@ -3674,6 +3665,18 @@ impl LivePollSchedule {
         }
     }
 
+    /// Samples host CPU, RAM, and volume metrics immediately through `probe`, sharing this
+    /// schedule's `prev_cpu_ticks` baseline.
+    pub fn sample_metrics_now<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+    ) -> SystemMetricsSnapshot {
+        let cpu = sample_cpu_cores_with_probe(probe, &mut self.prev_cpu_ticks);
+        let memory = probe.sample_memory();
+        let volumes = sample_volumes_with_probe(probe);
+        (cpu, memory, volumes)
+    }
+
     /// Samples host CPU, RAM, and volume metrics when due at `now_ms` (or on `force_refresh`).
     pub fn tick_metrics<P: HostProbePort + ?Sized>(
         &mut self,
@@ -3688,9 +3691,7 @@ impl LivePollSchedule {
         if !due {
             return None;
         }
-        let cpu = sample_cpu_cores_with_probe(probe, &mut self.prev_cpu_ticks);
-        let memory = probe.sample_memory();
-        let volumes = sample_volumes_with_probe(probe);
+        let (cpu, memory, volumes) = self.sample_metrics_now(probe);
         self.last_metrics_ms = Some(now_ms);
         Some(LiveDataUpdate::SystemMetrics {
             cpu,
@@ -3745,6 +3746,25 @@ impl LivePollSchedule {
         None
     }
 
+    fn is_still_paused_for(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        tcc_gate: &TccScopeGate,
+    ) -> bool {
+        self.last_paused_key.as_ref().is_some_and(|(s, c, folder, _)| {
+            s == session_id && c == cwd && !tcc_gate.check_folder(*folder).is_allowed()
+        })
+    }
+
+    pub(crate) fn record_artifacts_completed_ms(&mut self, done_ms: u64) {
+        self.last_artifacts_ms = Some(done_ms);
+    }
+
+    pub(crate) fn record_tickets_completed_ms(&mut self, done_ms: u64) {
+        self.last_tickets_ms = Some(done_ms);
+    }
+
     /// Polls workspace artifacts when due at `now_ms` (gated by `tcc_gate` and `ptyd_owner_online`).
     pub fn tick_workspace_artifacts<P: HostProbePort + ?Sized>(
         &mut self,
@@ -3761,7 +3781,9 @@ impl LivePollSchedule {
         if let TccGateDecision::Paused { folder, reason } = tcc_gate.gate_path(cwd) {
             return self.emit_tcc_paused_dedup(session_id, cwd, folder, reason);
         }
-        self.last_paused_key = None;
+        if !force_refresh && self.is_still_paused_for(session_id, cwd, tcc_gate) {
+            return None;
+        }
         if inputs.ptyd_owner_online {
             return None;
         }
@@ -3789,6 +3811,7 @@ impl LivePollSchedule {
         ) {
             Ok(files) => {
                 tcc_gate.observe_success(cwd);
+                self.last_paused_key = None;
                 self.last_artifacts_key = Some(art_key);
                 self.last_artifacts_ms = Some(now_ms);
                 Some(LiveDataUpdate::SessionArtifacts {
@@ -3822,6 +3845,9 @@ impl LivePollSchedule {
         if !tcc_gate.check_path(cwd).is_allowed() {
             return None;
         }
+        if !force_refresh && self.is_still_paused_for(session_id, cwd, tcc_gate) {
+            return None;
+        }
         let interval_ms = u64::try_from(GITHUB_ISSUES_INTERVAL.as_millis()).unwrap_or(u64::MAX);
         let tkt_key = (session_id.to_owned(), cwd.to_path_buf());
         let due = force_refresh
@@ -3835,6 +3861,7 @@ impl LivePollSchedule {
         match fetch_workspace_tickets_with_probe(probe, cwd, Some(tcc_gate)) {
             Ok(refresh) => {
                 tcc_gate.observe_success(cwd);
+                self.last_paused_key = None;
                 self.last_tickets_key = Some(tkt_key);
                 self.last_tickets_ms = Some(now_ms);
                 Some(LiveDataUpdate::SessionGithubIssues {
@@ -3872,15 +3899,17 @@ impl LivePollSchedule {
             force_refresh,
             inputs.session_targets,
         ));
-        if let Some(art) =
-            self.tick_workspace_artifacts(probe, now_ms, force_refresh, inputs, tcc_gate)
-        {
-            updates.push(art);
+        let art = self.tick_workspace_artifacts(probe, now_ms, force_refresh, inputs, tcc_gate);
+        let art_paused = matches!(art, Some(LiveDataUpdate::TccScopePaused { .. }));
+        if let Some(upd) = art {
+            updates.push(upd);
         }
-        if let Some(tkt) =
-            self.tick_workspace_tickets(probe, now_ms, force_refresh, inputs, tcc_gate)
-        {
-            updates.push(tkt);
+        if !art_paused {
+            if let Some(tkt) =
+                self.tick_workspace_tickets(probe, now_ms, force_refresh, inputs, tcc_gate)
+            {
+                updates.push(tkt);
+            }
         }
         updates
     }
@@ -3904,19 +3933,42 @@ struct PollerSharedState {
     signal: (Mutex<PollerSignal>, Condvar),
 }
 
+/// Initial state applied to [`LiveDataPoller`] atomically before the worker thread starts,
+/// eliminating startup races when a window starts paused/occluded (`#596`) or with pre-synced
+/// TCC/owner state (`#597`).
+pub(crate) struct LivePollerInit {
+    pub tcc_gate: TccScopeGate,
+    pub poll_workspace: bool,
+    pub metrics_interval: Duration,
+    pub paused: bool,
+    pub single_owner_online: (bool, bool),
+    pub active_workspace: Option<(String, PathBuf)>,
+    pub artifacts_dir: String,
+    pub session_targets: Vec<SessionPollTarget>,
+    pub wake_callback: Option<LiveWakeCallback>,
+}
+
 impl PollerSharedState {
-    fn new(initial_tcc_gate: TccScopeGate) -> Self {
+    fn from_init(init: LivePollerInit) -> Self {
+        let artifacts_dir = {
+            let trimmed = init.artifacts_dir.trim();
+            if trimmed.is_empty() {
+                DEFAULT_ARTIFACTS_DIR.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
         Self {
-            session_targets: Mutex::new(Vec::new()),
-            active_workspace: Mutex::new(None),
-            artifacts_dir: Mutex::new(DEFAULT_ARTIFACTS_DIR.to_owned()),
-            tcc_gate: Mutex::new(initial_tcc_gate),
-            single_owner_online: Mutex::new((false, false)),
-            wake_callback: Mutex::new(None),
+            session_targets: Mutex::new(init.session_targets),
+            active_workspace: Mutex::new(init.active_workspace),
+            artifacts_dir: Mutex::new(artifacts_dir),
+            tcc_gate: Mutex::new(init.tcc_gate),
+            single_owner_online: Mutex::new(init.single_owner_online),
+            wake_callback: Mutex::new(init.wake_callback),
             signal: (
                 Mutex::new(PollerSignal {
                     shutdown: false,
-                    paused: false,
+                    paused: init.paused,
                     refresh_gen: 0,
                 }),
                 Condvar::new(),
@@ -3954,12 +4006,6 @@ impl LiveDataPoller {
         )
     }
 
-    /// Compatibility entry point.
-    #[must_use]
-    pub fn spawn_with_owo_home(_initial_cwd: PathBuf, _owo_home: Option<PathBuf>) -> Self {
-        Self::spawn(_initial_cwd)
-    }
-
     /// Spawns the background sampler with an explicit [`HostProbePort`], [`Clock`], initial
     /// [`TccScopeGate`], workspace polling toggle, and metrics cadence.
     #[must_use]
@@ -3970,10 +4016,34 @@ impl LiveDataPoller {
         poll_workspace: bool,
         metrics_interval: Duration,
     ) -> Self {
+        Self::spawn_with_init(
+            probe,
+            clock,
+            LivePollerInit {
+                tcc_gate: initial_tcc_gate,
+                poll_workspace,
+                metrics_interval,
+                paused: false,
+                single_owner_online: (false, false),
+                active_workspace: None,
+                artifacts_dir: DEFAULT_ARTIFACTS_DIR.to_owned(),
+                session_targets: Vec::new(),
+                wake_callback: None,
+            },
+        )
+    }
+
+    /// Spawns the background sampler with all initial state populated before the thread starts.
+    #[must_use]
+    pub(crate) fn spawn_with_init(
+        probe: Arc<dyn HostProbePort>,
+        clock: Arc<dyn Clock + Send + Sync>,
+        init: LivePollerInit,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(PollerSharedState::new(initial_tcc_gate));
+        let schedule = LivePollSchedule::new(init.metrics_interval, init.poll_workspace);
+        let shared = Arc::new(PollerSharedState::from_init(init));
         let worker_shared = Arc::clone(&shared);
-        let schedule = LivePollSchedule::new(metrics_interval, poll_workspace);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
             .spawn(move || {
@@ -4046,6 +4116,14 @@ impl LiveDataPoller {
                 drop(guard);
                 self.trigger_refresh();
             }
+        }
+    }
+
+    /// Clears the poller's active workspace (e.g. when switching to an `ExternalApp` without a
+    /// repo) so background scans do not overwrite `EXTERNAL_APP_NO_REPO_TICKETS_MSG`.
+    pub fn clear_active_workspace(&self) {
+        if let Ok(mut guard) = self.shared.active_workspace.lock() {
+            *guard = None;
         }
     }
 
@@ -4259,6 +4337,10 @@ fn run_live_data_loop(
                     &poll_inputs,
                     &mut local_gate,
                 );
+                if matches!(art_upd, Some(LiveDataUpdate::SessionArtifacts { .. })) {
+                    schedule.record_artifacts_completed_ms(clock.now_ms());
+                }
+                let art_paused = matches!(art_upd, Some(LiveDataUpdate::TccScopePaused { .. }));
                 sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &art_upd);
                 if let Some(upd) = art_upd {
                     if tx.send(upd).is_err() {
@@ -4270,21 +4352,26 @@ fn run_live_data_loop(
                     break;
                 }
 
-                let mut ticket_gate = shared
-                    .tcc_gate
-                    .lock()
-                    .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
-                let tkt_upd = schedule.tick_workspace_tickets(
-                    &probe,
-                    clock.now_ms(),
-                    force_refresh,
-                    &poll_inputs,
-                    &mut ticket_gate,
-                );
-                sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &tkt_upd);
-                if let Some(upd) = tkt_upd {
-                    if tx.send(upd).is_err() {
-                        break;
+                if !art_paused {
+                    let mut ticket_gate = shared
+                        .tcc_gate
+                        .lock()
+                        .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
+                    let tkt_upd = schedule.tick_workspace_tickets(
+                        &probe,
+                        clock.now_ms(),
+                        force_refresh,
+                        &poll_inputs,
+                        &mut ticket_gate,
+                    );
+                    if matches!(tkt_upd, Some(LiveDataUpdate::SessionGithubIssues { .. })) {
+                        schedule.record_tickets_completed_ms(clock.now_ms());
+                    }
+                    sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &tkt_upd);
+                    if let Some(upd) = tkt_upd {
+                        if tx.send(upd).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -6266,6 +6353,43 @@ mod daemon_health_tests {
         assert_eq!(entries[0].duration_label, "2.4s");
         assert_eq!(entries[0].time_label, "recent");
 
+        let speak_epoch = serde_json::json!({
+            "records": [
+                { "id": "epoch-2m", "text": "two minutes ago", "created_at_ms": now_ms - 120_000, "duration_ms": 3100 },
+                { "id": "epoch-future", "text": "future clock skew", "created_at_ms": now_ms + 30_000, "duration_ms": 900 }
+            ]
+        });
+        let epoch_entries = map_speak_dictations(speak_epoch.as_object().ok_or("epoch")?, now_ms);
+        assert_eq!(epoch_entries.len(), 2);
+        assert_eq!(epoch_entries[0].id, "epoch-future");
+        assert_eq!(epoch_entries[0].time_label, "just now");
+        assert_eq!(epoch_entries[1].id, "epoch-2m");
+        assert_eq!(epoch_entries[1].time_label, "2m");
+        assert_eq!(epoch_entries[1].duration_label, "3.1s");
+
+        let legacy_dictations = serde_json::json!({
+            "dictations": [
+                { "id": "dict-1", "text": "legacy dictations payload", "created_at_unix_ms": now_ms - 3_600_000, "duration_ms": 1500 }
+            ]
+        });
+        let legacy_dict_entries =
+            map_speak_dictations(legacy_dictations.as_object().ok_or("dictations")?, now_ms);
+        assert_eq!(legacy_dict_entries.len(), 1);
+        assert_eq!(legacy_dict_entries[0].time_label, "1h");
+        assert_eq!(legacy_dict_entries[0].duration_label, "1.5s");
+
+        let legacy_items = serde_json::json!({
+            "items": [
+                { "id": "item-1", "transcript": "legacy transcript key", "ts_ms": now_ms - 180_000, "duration_secs": 4.2 }
+            ]
+        });
+        let legacy_item_entries =
+            map_speak_dictations(legacy_items.as_object().ok_or("items")?, now_ms);
+        assert_eq!(legacy_item_entries.len(), 1);
+        assert_eq!(legacy_item_entries[0].text, "legacy transcript key");
+        assert_eq!(legacy_item_entries[0].time_label, "3m");
+        assert_eq!(legacy_item_entries[0].duration_label, "4.2s");
+
         let legacy = serde_json::json!({
             "dictations": null,
             "entries": [{ "id": "entry-a", "text": "first", "time_label": "5m" }]
@@ -6273,6 +6397,73 @@ mod daemon_health_tests {
         let legacy_entries = map_speak_dictations(legacy.as_object().ok_or("legacy")?, now_ms);
         assert_eq!(legacy_entries.len(), 1);
         assert_eq!(legacy_entries[0].time_label, "5m");
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_protected_workspace_does_not_flood_or_recanonicalize_at_10hz(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = FakeHostProbe::new();
+        let fake_home = PathBuf::from("/sim/home");
+        let docs_repo = fake_home.join("Documents/secret-repo");
+        let link_ws = PathBuf::from("/tmp/link-to-docs");
+        probe.add_dir(docs_repo.join(".git"));
+        probe.add_file(docs_repo.join("artifacts/plan.md"), "# Plan", 1_700_000_000);
+        probe.add_symlink(&link_ws, &docs_repo);
+
+        let mut gate = TccScopeGate::new();
+        gate.set_home_override(Some(fake_home));
+        let mut schedule = LivePollSchedule::new(SYSTEM_METRICS_INTERVAL, true);
+        let inputs = LivePollInputs {
+            session_targets: &[],
+            active_workspace: Some(("local-1", link_ws.as_path())),
+            artifacts_dir: DEFAULT_ARTIFACTS_DIR,
+            auth_owner_online: false,
+            ptyd_owner_online: false,
+        };
+
+        // First tick resolves symlink -> discovers Documents is DrUnaudited -> emits ONE pause.
+        let first = schedule.tick(&probe, 1_000, false, &inputs, &mut gate);
+        let paused_first = first
+            .iter()
+            .filter(|u| matches!(u, LiveDataUpdate::TccScopePaused { .. }))
+            .count();
+        assert_eq!(paused_first, 1);
+        let canon_after_first = probe.counts().canonicalize;
+        assert_eq!(
+            canon_after_first, 1,
+            "first tick should canonicalize symlink once (and skip duplicate ticket probe)"
+        );
+
+        // Next 20 ticks (10 Hz for 2s) must emit ZERO duplicate pauses and ZERO extra canonicalize.
+        for i in 1..=20u64 {
+            let updates = schedule.tick(&probe, 1_000 + i * 100, false, &inputs, &mut gate);
+            assert!(
+                updates
+                    .iter()
+                    .all(|u| !matches!(u, LiveDataUpdate::TccScopePaused { .. })),
+                "symlinked protected workspace must not flood TccScopePaused on tick {i}"
+            );
+        }
+        assert_eq!(
+            probe.counts().canonicalize,
+            canon_after_first,
+            "paused symlinked workspace must not call canonicalize at 10 Hz"
+        );
+
+        // Once Documents transitions to Allowed (Stable + Granted), the very next tick resumes!
+        gate.set_dr_state(TccDrState::Stable);
+        gate.set_scope_permission(
+            TccProtectedFolder::Documents,
+            owo_ctl::TccScopePermission::Granted,
+        );
+        let unlocked = schedule.tick(&probe, 4_000, false, &inputs, &mut gate);
+        assert!(
+            unlocked
+                .iter()
+                .any(|u| matches!(u, LiveDataUpdate::SessionArtifacts { files, .. } if files.len() == 1)),
+            "symlinked workspace should resume automatically once Documents is Allowed: {unlocked:?}"
+        );
         Ok(())
     }
 

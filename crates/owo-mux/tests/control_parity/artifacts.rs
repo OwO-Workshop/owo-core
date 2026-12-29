@@ -241,10 +241,11 @@ fn exercise(
         } else {
             fs::write(files.join("fresh.txt"), "created after the first request")?;
             if human {
-                // Closing and reopening Right Panel onto Files tab must re-fetch without manual ⌘R.
-                mux.lock().map_err(|_| "mux lock")?.shell_mut().right_panel_mut().is_open = false;
-                thread::sleep(Duration::from_millis(40));
-                mux.lock().map_err(|_| "mux lock")?.shell_mut().right_panel_mut().is_open = true;
+                // Closing and reopening Right Panel via Cmd+B through `mux.inject` must re-fetch
+                // the Files tab without manual ⌘R or internal `.shell_mut()` poking.
+                fixture.press_key("b", true, false)?;
+                until(|| Ok(!mux.lock().map_err(|_| "mux lock")?.shell().right_panel().is_open))?;
+                fixture.press_key("b", true, false)?;
                 until(|| Ok(rows(&fixture)?.first().is_some_and(|e| e.title == "fresh.txt")))?;
             } else {
                 let reply = front("artifact_list", json!({"session_id":"local-1"}))?;
@@ -439,14 +440,23 @@ fn exercise_set_cwd(entry: Entry, root: &Path, inject_fault_cwd: bool) -> Result
         assert!(invalid_rejected, "invalid relative cwd must fail closed");
 
         if inject_fault_cwd {
-            // REAL fixture-level extraneous `ptyd.session_set_cwd` reverting back to dir_a:
-            // `invalid_rejected` stays identical while `cwd_matches` and `has_repo_b` diverge.
+            // REAL fixture-level extraneous `ptyd.session_set_cwd` bounce (dir_a -> dir_b_str):
+            // ALL final observable state (`cwd_matches`, `has_repo_b`, `invalid_rejected`) stays
+            // identical while `owod`'s RPC journal records 3 real applied `session_set_cwd` calls
+            // instead of 1!
             let _ = invoke_frontend(
                 Entry::Cli,
                 &socket,
                 "ptyd",
                 "session_set_cwd",
                 json!({"session_id": "local-1", "cwd": dir_a}),
+            )?;
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "ptyd",
+                "session_set_cwd",
+                json!({"session_id": "local-1", "cwd": dir_b_str}),
             )?;
         }
 
@@ -464,17 +474,26 @@ fn exercise_set_cwd(entry: Entry, root: &Path, inject_fault_cwd: bool) -> Result
         let has_repo_b = arts["files"]
             .as_array()
             .is_some_and(|arr| arr.iter().any(|item| item["title"] == "repo-b.md"));
-        if !inject_fault_cwd {
-            assert!(
-                has_repo_b,
-                "artifact_list must see repo-b.md after cwd update: {arts:?}"
-            );
-        }
+        assert!(
+            has_repo_b,
+            "artifact_list must see repo-b.md after cwd update: {arts:?}"
+        );
+        let applied_cwd_calls = fixture.hub().count_service_calls_where(
+            "ptyd",
+            "session_set_cwd",
+            if inject_fault_cwd { 3 } else { 1 },
+            |args| {
+                args.get("cwd")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.starts_with('/'))
+            },
+        )?;
 
         Ok(json!({
             "cwd_matches": observed_cwd == dir_b_str,
             "has_repo_b": has_repo_b,
-            "invalid_rejected": invalid_rejected
+            "invalid_rejected": invalid_rejected,
+            "applied_cwd_calls": applied_cwd_calls,
         }))
     })();
 
@@ -505,7 +524,7 @@ pub(super) fn set_cwd() -> Result {
     assert_real_fault_rejected(
         &traces[0],
         &fault,
-        &["invalid_rejected"],
+        &["cwd_matches", "has_repo_b", "invalid_rejected"],
         "ptyd.session_set_cwd",
     )?;
     println!(

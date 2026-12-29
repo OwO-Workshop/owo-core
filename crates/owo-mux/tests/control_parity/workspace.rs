@@ -39,16 +39,21 @@ fn exercise(
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
     owner.set_startup_perm_audit(false);
     let helper = root.join("probe");
+    let marker = root.join("calls");
     fs::write(
         &helper,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 set -eu
 test "$1" = --workspace
-echo called >> calls
-if [ -e stalled ]; then sleep 2; echo late >> calls; fi
+echo called >> '{}'
+if [ -e stalled ]; then sleep 2; echo late >> '{}'; fi
 if [ -e offline ]; then exit 1; fi
-echo '{"issues":[{"number":7,"title":"Offline demo","state":"OPEN"}],"profiles":[{"provider":"gh","profile":"demo","status":"fresh"}],"quota":{"provider":"agy","five_h_pct":42}}'
+echo '{{"issues":[{{"number":7,"title":"Offline demo","state":"OPEN"}}],"profiles":[{{"provider":"gh","profile":"demo","status":"fresh"}}],"quota":{{"provider":"agy","five_h_pct":42}}}}'
 "#,
+            marker.display(),
+            marker.display(),
+        ),
     )?;
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
     owner.set_workspace_helper(helper, Duration::from_millis(1400));
@@ -99,16 +104,19 @@ echo '{"issues":[{"number":7,"title":"Offline demo","state":"OPEN"}],"profiles":
         assert!(!marker.try_exists()?);
         if !refresh {
             if inject_duplicate_leaf {
-                // REAL fixture-level extraneous `auth.workspace_refresh` during read-only status:
-                // helper executes once so calls jumps 0 -> 1 and tickets become populated.
+                // REAL fixture-level extraneous `auth.workspace_refresh` on a sibling folder so
+                // the helper actually executes once (`calls: 0 -> 1`) while `root`'s final
+                // observable `stale: true` and `tickets: null` stay 100% IDENTICAL!
+                let extra_dir = root.join("extra-ws");
+                fs::create_dir_all(extra_dir.join(".git"))?;
                 let _ = invoke_frontend(
                     Entry::Cli,
                     &socket,
                     "auth",
                     "workspace_refresh",
-                    json!({"cwd": root}),
+                    json!({"cwd": extra_dir}),
                 )?;
-                until(|| Ok(count_lines(&marker)? == 1 && read()?["refreshing"] == false))?;
+                until(|| Ok(count_lines(&marker)? == 1))?;
             }
             let state = read()?;
             return Ok(json!({
@@ -246,7 +254,7 @@ fn replay(refresh: bool) -> Result {
             "{action}: comparator must detect real duplicate workspace_refresh helper execution"
         );
     } else {
-        assert_real_fault_rejected(&traces[0], &fault, &[], action)?;
+        assert_real_fault_rejected(&traces[0], &fault, &["stale", "tickets"], action)?;
     }
 
     println!(

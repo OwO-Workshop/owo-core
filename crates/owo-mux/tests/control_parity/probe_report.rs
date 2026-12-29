@@ -98,12 +98,18 @@ fn exercise(root: &Path, entry: Option<Entry>, inject_fault_report: bool) -> Res
             json!({"provider":"anthropic","profile":"work","status":"expiring"}),
         )?;
         if inject_fault_report {
-            // REAL fixture-level extraneous `auth.probe_report` flipping anthropic/work -> fresh
-            // through `owod`: gh profiles stay identical while anthropic status diverges.
+            // REAL fixture-level extraneous `auth.probe_report` bounce (`fresh` -> `expiring`)
+            // through `owod`: ALL final observable profiles (`gh` + `anthropic`) stay IDENTICAL
+            // while `owod`'s RPC journal records 8 real `auth.probe_report` calls instead of 6!
             let _ = report(
                 entry,
                 &socket,
                 json!({"provider":"anthropic","profile":"work","status":"fresh"}),
+            )?;
+            let _ = report(
+                entry,
+                &socket,
+                json!({"provider":"anthropic","profile":"work","status":"expiring"}),
             )?;
         }
         let model_api_rejected = report(
@@ -151,6 +157,12 @@ fn exercise(root: &Path, entry: Option<Entry>, inject_fault_report: bool) -> Res
                 ])
             })
             .collect();
+        let probe_report_calls = hub.count_service_calls_where(
+            "auth",
+            "probe_report",
+            if inject_fault_report { 8 } else { 6 },
+            |_| true,
+        )?;
         Ok(json!({
             "accepted_error": accepted,
             "switched_error": switched,
@@ -160,6 +172,7 @@ fn exercise(root: &Path, entry: Option<Entry>, inject_fault_report: bool) -> Res
             "rejected_not_found": rejected.is_some_and(|e| e.to_lowercase().contains("not found")),
             "gh": gh,
             "anthropic": anthropic,
+            "probe_report_calls": probe_report_calls,
         }))
     })();
     stop.store(true, Ordering::SeqCst);
@@ -337,6 +350,7 @@ pub(super) fn replay() -> Result {
         "anthropic": [
             ["work", "model_api", "expiring", true, true]
         ],
+        "probe_report_calls": 6,
     });
     for (entry, label) in [
         (None, "owo-auth-probe"),
@@ -356,7 +370,16 @@ pub(super) fn replay() -> Result {
     assert_real_fault_rejected(
         &expected,
         &fault,
-        &["gh", "accepted_error", "switched_error"],
+        &[
+            "accepted_error",
+            "switched_error",
+            "single_fail_error",
+            "model_api_update_error",
+            "model_api_rejected_not_found",
+            "rejected_not_found",
+            "gh",
+            "anthropic",
+        ],
         "auth.probe_report",
     )?;
     println!(

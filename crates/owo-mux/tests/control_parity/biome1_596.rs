@@ -236,21 +236,32 @@ fn run_entry_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     let bad = invalid_low_contrast_palette();
     let rejected = match entry {
         Entry::Settings => {
-            let mut guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-            let ui_rev_before = guard.shell().settings().config_rev();
-            guard
-                .shell_mut()
-                .settings_mut()
-                .set_custom_palette_draft_token("bg", "#111111");
-            guard
-                .shell_mut()
-                .settings_mut()
-                .set_custom_palette_draft_token("text", "#222222");
-            let res = guard
-                .shell_mut()
-                .settings_mut()
-                .apply_custom_palette_draft(20_200);
-            res.is_err() && guard.shell().settings().config_rev() == ui_rev_before
+            let _ = fixture.click_target("top_bar_palette_picker")?;
+            let _ = fixture.click_target("palette_scheme_customize")?;
+            let ui_rev_before = {
+                let mut guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+                let rev = guard.shell().settings().config_rev();
+                guard
+                    .shell_mut()
+                    .settings_mut()
+                    .set_custom_palette_draft_token("bg", "#111111");
+                guard
+                    .shell_mut()
+                    .settings_mut()
+                    .set_custom_palette_draft_token("text", "#222222");
+                rev
+            };
+            let _ = fixture.click_target("settings_custom_palette_apply")?;
+            let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+            let err_shown = guard
+                .shell()
+                .settings()
+                .custom_palette_error()
+                .is_some();
+            let rev_unchanged = guard.shell().settings().config_rev() == ui_rev_before;
+            drop(guard);
+            let _ = fixture.click_target("settings_close")?;
+            err_shown && rev_unchanged
         }
         Entry::Cli => hub.config_set("display.custom_palette", bad).is_err(),
         Entry::Mcp => {

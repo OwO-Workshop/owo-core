@@ -970,17 +970,34 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Constructs a minimal runtime backed by [`BoringShell`]'s single [`crate::display_pack_store::DisplayPackStore`]
     /// and a disposed [`MuxAudioEngine`].
     pub fn new(clock: C, target: T, audio_backend: B) -> Result<Self, RenderError> {
-        Self::from_shell(clock, target, audio_backend, BoringShell::new())
+        Self::from_shell(
+            clock,
+            target,
+            audio_backend,
+            BoringShell::new(),
+            Arc::new(LiveMacOsHostProbe),
+        )
     }
 
     /// Constructs a runtime pre-seeded with the full Variant `#16` showcase workspace
     /// (`OWO` 5 sessions + `REMOTE` `prod-api` DISCONNECTED, demo terminal & 6-gauge telemetry).
     pub fn new_demo(clock: C, target: T, audio_backend: B) -> Result<Self, RenderError> {
+        Self::new_demo_with_probe(clock, target, audio_backend, Arc::new(LiveMacOsHostProbe))
+    }
+
+    /// Constructs a demo runtime wired to an explicit [`HostProbePort`] from line 1 (tests/sims).
+    pub fn new_demo_with_probe(
+        clock: C,
+        target: T,
+        audio_backend: B,
+        probe: Arc<dyn HostProbePort>,
+    ) -> Result<Self, RenderError> {
         Self::from_shell(
             clock,
             target,
             audio_backend,
             BoringShell::with_v16_demo_workspace(),
+            probe,
         )
     }
 
@@ -992,11 +1009,30 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         audio_backend: B,
         cwd: Option<PathBuf>,
     ) -> Result<Self, RenderError> {
+        Self::new_live_with_probe(
+            clock,
+            target,
+            audio_backend,
+            cwd,
+            Arc::new(LiveMacOsHostProbe),
+        )
+    }
+
+    /// Constructs a live runtime bound immutably to `probe` before any startup workspace probes
+    /// or `LiveDataPoller` threads can run (prevents post-start probe mismatch and live FS leaks).
+    pub fn new_live_with_probe(
+        clock: C,
+        target: T,
+        audio_backend: B,
+        cwd: Option<PathBuf>,
+        probe: Arc<dyn HostProbePort>,
+    ) -> Result<Self, RenderError> {
         Self::from_shell(
             clock,
             target,
             audio_backend,
             BoringShell::with_v16_live_workspace(cwd, None),
+            probe,
         )
     }
 
@@ -1005,6 +1041,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         target: T,
         audio_backend: B,
         mut shell: BoringShell,
+        probe: Arc<dyn HostProbePort>,
     ) -> Result<Self, RenderError> {
         let shared_clock = Arc::new(clock);
         let clock_init_ms = shared_clock.now_ms();
@@ -1017,10 +1054,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let initial_active_cwd = shell.active_session_cwd().to_path_buf();
         let effect_outbox = Arc::new(Mutex::new(MuxOutbox::default()));
         shell.bind_effect_outbox(Arc::clone(&effect_outbox));
-        let mut workspace = WorkspaceDataEngine::new(
-            Arc::new(LiveMacOsHostProbe) as Arc<dyn HostProbePort>,
-            ArcClock(Arc::clone(&shared_clock)),
-        );
+        let mut workspace = WorkspaceDataEngine::new(probe, ArcClock(Arc::clone(&shared_clock)));
         workspace.set_active_workspace(initial_active_sid.clone(), initial_active_cwd.clone());
         let mut runtime = Self {
             clock: shared_clock,
@@ -1137,18 +1171,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.last_loaded_pack_rev = Some(self.shell.pack_rev());
         self.sync_runtime_side_effects();
         Some(report)
-    }
-
-    /// Replaces the [`HostProbePort`] adapter backing this runtime's [`WorkspaceDataEngine`].
-    #[must_use]
-    pub fn with_host_probe(mut self, probe: Arc<dyn HostProbePort>) -> Self {
-        self.workspace.set_probe(probe);
-        self
-    }
-
-    /// Replaces the [`HostProbePort`] adapter in place (tests / deterministic fixtures).
-    pub fn set_host_probe(&mut self, probe: Arc<dyn HostProbePort>) {
-        self.workspace.set_probe(probe);
     }
 
     /// Read-only view of the encapsulated [`WorkspaceDataEngine`].
@@ -3023,17 +3045,24 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     ) where
         C: Send + Sync + 'static,
     {
-        self.workspace.set_probe(Arc::clone(&probe));
-        let poller = LiveDataPoller::spawn_with_probe_and_clock(
-            probe,
-            Arc::clone(&self.clock) as Arc<dyn Clock + Send + Sync>,
-            self.workspace.tcc_gate().clone(),
-            poll_workspace,
-            metrics_interval,
-        );
         let wake = self.host_wake.clone();
         let paused = self.pacer.is_occluded() || self.screensaver.is_display_blocked();
-        self.workspace.replace_live_poller(poller, wake, paused);
+        let poller = LiveDataPoller::spawn_with_init(
+            probe,
+            Arc::clone(&self.clock) as Arc<dyn Clock + Send + Sync>,
+            crate::live_data::LivePollerInit {
+                tcc_gate: self.workspace.tcc_gate().clone(),
+                poll_workspace,
+                metrics_interval,
+                paused,
+                single_owner_online: (self.workspace.authd_online(), false),
+                active_workspace: None,
+                artifacts_dir: self.workspace.artifacts_dir().to_owned(),
+                session_targets: Vec::new(),
+                wake_callback: wake,
+            },
+        );
+        self.workspace.replace_live_poller(poller, paused);
     }
 
     /// Bind terminal activation to the window's own Control hub. Headless by default.
@@ -3292,7 +3321,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .set_active_workspace(active_sid.clone(), eff_cwd.clone());
         } else {
             self.workspace
-                .set_active_workspace(active_sid.clone(), effective_panel_cwd.clone());
+                .set_active_panel_scope_only(active_sid.clone(), effective_panel_cwd.clone());
         }
         let live_ids: std::collections::HashSet<&str> = self
             .shell
@@ -4062,16 +4091,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Applies a full `auth:permissions.local` / `auth.perm_list` payload into the unified
-    /// permissions projection and refreshes `⌘M`, Settings, and Right Panel surfaces.
+    /// permissions projection and reconciles `⌘M`, Settings, and Right Panel surfaces once.
     pub fn apply_auth_permissions_payload(&mut self, payload: &Map<String, Value>) {
-        let _ = self.workspace.apply_permissions_projection(payload, true);
+        self.workspace.ingest_permissions_projection(payload, true);
         self.refresh_monitor_health_and_surfaces();
     }
 
     /// Merges partial audited rows from an `auth.perm_audit` reply into `auth_permissions_local`
-    /// without erasing unrelated bundles or bare-daemon warnings, then refreshes surfaces once.
+    /// without erasing unrelated bundles or bare-daemon warnings, then reconciles surfaces once.
     pub fn merge_auth_permissions_items(&mut self, payload: &Map<String, Value>) {
-        let _ = self.workspace.apply_permissions_projection(payload, false);
+        self.workspace.ingest_permissions_projection(payload, false);
         self.refresh_monitor_health_and_surfaces();
     }
 
@@ -4307,7 +4336,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Some("OwO Auth unavailable. Retry with ⌘R.".to_owned());
             return;
         };
-        self.apply_cli_auth_providers(map_auth_list_to_providers(data, current_unix_ms()));
+        let now_unix_ms = self.workspace.probe().unix_now_ms();
+        self.apply_cli_auth_providers(map_auth_list_to_providers(data, now_unix_ms));
         if let Some(items) = data.get("quotas").and_then(Value::as_array) {
             for value in items {
                 match serde_json::from_value::<ProviderQuotaReading>(value.clone()) {
@@ -4382,8 +4412,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Applies a live `owo-authd` `auth.list` payload into the Top Bar & Fleet Auth popover.
     pub fn apply_auth_list(&mut self, auth_map: &Map<String, Value>) {
         self.workspace.set_authd_online(true);
-        *self.workspace.authd_providers_mut() =
-            map_auth_list_to_providers(auth_map, current_unix_ms());
+        let now_unix_ms = self.workspace.probe().unix_now_ms();
+        *self.workspace.authd_providers_mut() = map_auth_list_to_providers(auth_map, now_unix_ms);
         if let Some(arr) = auth_map.get("enabled_providers").and_then(Value::as_array) {
             self.shell
                 .settings_mut()
@@ -4498,7 +4528,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Applies a live `owo-speak` `speak.dictation_list` payload into the Right Panel Speak tab.
     pub fn apply_speak_dictations(&mut self, speak_map: &Map<String, Value>) {
-        let dictations = map_speak_dictations(speak_map, current_unix_ms());
+        let dictations = map_speak_dictations(speak_map, self.workspace.probe().unix_now_ms());
         let rp = self.shell.right_panel_mut();
         rp.speak_online = true;
         rp.dictations = dictations;
@@ -6146,7 +6176,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         entry.live_state_artifacts.remove(&state_key);
                     }
                 } else {
-                    let ts = current_unix_ms();
+                    let ts = self.workspace.probe().unix_now_ms();
                     self.workspace
                         .artifacts_cache_mut()
                         .entry(target_sid.clone())
@@ -6338,7 +6368,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         seven_d_resets_at_unix_ms: None,
                         five_h_reset_label: None,
                         seven_d_reset_label: None,
-                        updated_unix_ms: current_unix_ms(),
+                        updated_unix_ms: self.workspace.probe().unix_now_ms(),
                     },
                     false,
                 );
@@ -6404,7 +6434,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| active_sid.clone(), ToOwned::to_owned);
-                let ts = current_unix_ms();
+                let ts = self.workspace.probe().unix_now_ms();
                 let cache = self
                     .workspace
                     .artifacts_cache_mut()
@@ -8503,8 +8533,6 @@ fn parse_pending_handoff_from_authd(
     })
 }
 
-const WORKSPACE_AUTO_PRIME_COOLDOWN: Duration = Duration::from_secs(60);
-
 fn fail_closed_mux_gate_decision(cwd: &Path) -> TccGateDecision {
     let folder = TccProtectedFolder::classify(cwd);
     if folder.is_protected() {
@@ -8517,29 +8545,28 @@ fn fail_closed_mux_gate_decision(cwd: &Path) -> TccGateDecision {
     }
 }
 
-fn canonical_workspace_key(cwd: &Path) -> PathBuf {
-    std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+fn canonical_workspace_key(probe: &dyn HostProbePort, cwd: &Path) -> PathBuf {
+    probe.canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
-fn should_auto_prime_workspace(
+/// Evaluates whether a stale `auth.workspace_status` reply should trigger an automatic
+/// `workspace_refresh` prime, performing all [`HostProbePort`] filesystem checks strictly
+/// OUTSIDE `Mutex<MuxRuntime>`. Returns `Some(canonical_key)` when eligible.
+fn auto_prime_candidate_key(
+    probe: &dyn HostProbePort,
     result: &Map<String, Value>,
     cwd: &Path,
-    primed: &HashMap<PathBuf, u64>,
-    now_ms: u64,
-) -> bool {
+) -> Option<PathBuf> {
     if result.get("refreshing") == Some(&Value::Bool(true))
         || result.get("failed") == Some(&Value::Bool(true))
         || result.get("stale") != Some(&Value::Bool(true))
     {
-        return false;
+        return None;
     }
-    if !workspace_has_ticket_source_with_probe(&LiveMacOsHostProbe, cwd) {
-        return false;
+    if !workspace_has_ticket_source_with_probe(probe, cwd) {
+        return None;
     }
-    let key = canonical_workspace_key(cwd);
-    primed.get(&key).is_none_or(|last| {
-        now_ms.saturating_sub(*last) >= WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis() as u64
-    })
+    Some(canonical_workspace_key(probe, cwd))
 }
 
 struct ConnectedMuxHub {
@@ -9189,6 +9216,7 @@ impl ConnectedSessionState {
                 .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?;
             guard.shell.session_control = crate::shell::SessionControl::Connected(sender);
             guard.set_hub_connected();
+            guard.workspace_mut().remote_poll_mut().reset();
         }
         let session_control_guard = SessionControlGuard {
             runtime: Arc::clone(runtime),
@@ -9202,7 +9230,6 @@ impl ConnectedSessionState {
                 .lock()
                 .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
             guard.catch_up_live_clock();
-            guard.workspace_mut().remote_poll_mut().reset();
             guard.workspace_mut().clear_permissions_for_resync();
             let mut seen_surface_keys = HashSet::new();
             let mut seen_helper_approvals = false;
@@ -9474,12 +9501,12 @@ impl ConnectedSessionState {
                 return TccGateDecision::Allowed;
             }
             if let Ok(mut guard) = runtime.lock() {
-                guard.workspace_mut().remote_poll_mut().tcc_paused_key = Some((
-                    active_ui_id.to_owned(),
-                    effective_ws_cwd.to_owned(),
+                guard.workspace_mut().remote_poll_mut().set_tcc_pause_key(
+                    active_ui_id,
+                    effective_ws_cwd,
                     folder,
                     TccGateBlockReason::EpermLatched,
-                ));
+                );
             }
             return TccGateDecision::Paused {
                 folder,
@@ -10286,15 +10313,17 @@ impl ConnectedSessionState {
                 }
             }
             if let TccGateDecision::Paused { folder, reason } = ws_tcc_decision {
-                let key = (
-                    active_ui_id.clone(),
-                    effective_ws_cwd.to_owned(),
-                    folder,
-                    reason,
-                );
                 if let Ok(mut guard) = runtime.lock() {
-                    if guard.workspace().remote_poll().tcc_paused_key.as_ref() != Some(&key) {
-                        guard.workspace_mut().remote_poll_mut().tcc_paused_key = Some(key);
+                    if guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .record_tcc_pause_if_changed(
+                            &active_ui_id,
+                            effective_ws_cwd,
+                            folder,
+                            reason,
+                        )
+                    {
                         guard.record_tcc_scope_paused(
                             &active_ui_id,
                             Path::new(effective_ws_cwd),
@@ -10306,56 +10335,40 @@ impl ConnectedSessionState {
                 }
             } else {
                 let dispatch_plan = if let Ok(mut guard) = runtime.lock() {
-                    let rp = guard.workspace_mut().remote_poll_mut();
-                    rp.tcc_paused_key = None;
-                    let auto_prime = if self.auth_online && !self.flags.workspace_pending {
-                        rp.auto_prime
-                            .take()
-                            .filter(|(sid, cwd)| sid == &active_ui_id && cwd == effective_ws_cwd)
-                    } else {
-                        None
-                    };
-                    let refresh_req = workspace_refresh.or(auto_prime);
-                    let changed = rp
-                        .target
-                        .as_ref()
-                        .is_none_or(|(sid, cwd)| sid != &active_ui_id || cwd != effective_ws_cwd);
-                    let due = is_live_ws
-                        && (refresh_req.is_some()
-                            || (self.auth_online
-                                && !self.flags.workspace_pending
-                                && (changed
-                                    || rp.last_poll_ms.is_none_or(|t| {
-                                        now_inst.saturating_sub(t)
-                                            >= u64::try_from(rp.delay.as_millis())
-                                                .unwrap_or(u64::MAX)
-                                    }))));
-                    if due {
-                        let is_refresh = refresh_req.is_some();
-                        let (sid, cwd) = refresh_req
-                            .unwrap_or_else(|| (active_ui_id.clone(), effective_ws_cwd.clone()));
-                        let canonical_key = canonical_workspace_key(Path::new(&cwd));
-                        if is_refresh {
-                            if rp.auto_primed.len() >= 64 {
-                                rp.auto_primed.retain(|_, t| {
-                                    now_inst.saturating_sub(*t)
-                                        < u64::try_from(WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis())
-                                            .unwrap_or(u64::MAX)
-                                });
-                            }
-                            rp.auto_primed.insert(canonical_key.clone(), now_inst);
-                        }
-                        rp.target = Some((sid.clone(), cwd.clone()));
-                        rp.last_poll_ms = Some(now_inst);
-                        Some((sid, cwd, is_refresh, canonical_key))
-                    } else {
-                        None
-                    }
+                    let probe = Arc::clone(guard.workspace().probe());
+                    guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .next_workspace_poll_action(
+                            crate::workspace_data_engine::WorkspacePollContext {
+                                active_ui_id: &active_ui_id,
+                                effective_ws_cwd,
+                                workspace_refresh,
+                                is_live_ws,
+                                auth_online: self.auth_online,
+                                workspace_pending: self.flags.workspace_pending,
+                                now_ms: now_inst,
+                            },
+                        )
+                        .map(|plan| (plan, probe))
                 } else {
                     None
                 };
-                if let Some((sid, cwd, is_refresh, canonical_key)) = dispatch_plan {
-                    let action = if is_refresh {
+                if let Some((plan, probe)) = dispatch_plan {
+                    let canonical_key = if plan.is_refresh {
+                        // Canonicalize via HostProbePort strictly OUTSIDE `runtime.lock()`.
+                        let key = canonical_workspace_key(probe.as_ref(), Path::new(&plan.cwd));
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard
+                                .workspace_mut()
+                                .remote_poll_mut()
+                                .record_auto_primed(key.clone(), now_inst);
+                        }
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    let action = if plan.is_refresh {
                         "workspace_refresh"
                     } else {
                         "workspace_status"
@@ -10363,7 +10376,7 @@ impl ConnectedSessionState {
                     let mut params = Map::new();
                     params.insert("service_id".into(), json!("auth"));
                     params.insert("action".into(), json!(action));
-                    params.insert("arguments".into(), json!({"cwd": cwd}));
+                    params.insert("arguments".into(), json!({"cwd": plan.cwd}));
                     match send_req(
                         stream,
                         &mut self.next_req_id,
@@ -10372,22 +10385,21 @@ impl ConnectedSessionState {
                         "service.call",
                         params,
                         PendingMuxReq::Workspace {
-                            sid,
-                            cwd,
-                            is_refresh,
+                            sid: plan.sid,
+                            cwd: plan.cwd,
+                            is_refresh: plan.is_refresh,
                         },
                         self.clock_now_ms,
                     ) {
                         Ok(()) => self.flags.workspace_pending = true,
                         Err(err) => {
                             self.flags.workspace_pending = false;
-                            if is_refresh {
+                            if let Some(ref key) = canonical_key {
                                 if let Ok(mut guard) = runtime.lock() {
                                     guard
                                         .workspace_mut()
                                         .remote_poll_mut()
-                                        .auto_primed
-                                        .remove(&canonical_key);
+                                        .rollback_auto_primed(key);
                                 }
                             }
                             eprintln!("owo-mux auth.{action} dispatch failed: {err}");
@@ -10397,7 +10409,10 @@ impl ConnectedSessionState {
             }
         } else {
             if let Ok(mut guard) = runtime.lock() {
-                guard.workspace_mut().remote_poll_mut().tcc_paused_key = None;
+                guard
+                    .workspace_mut()
+                    .remote_poll_mut()
+                    .clear_tcc_pause_key();
                 if is_live_ws
                     && guard.shell().right_panel().tickets.is_empty()
                     && guard.shell().right_panel().tickets_empty_reason.as_deref()
@@ -12705,22 +12720,34 @@ impl ConnectedSessionState {
                 } else {
                     crate::live_data::GITHUB_ISSUES_INTERVAL
                 };
+                // Probe ticket-source / canonical path strictly OUTSIDE `runtime.lock()`.
+                let maybe_probe = if !is_refresh
+                    && result.get("tcc_paused") != Some(&Value::Bool(true))
+                {
+                    runtime.lock().ok().and_then(|guard| {
+                        guard
+                            .tcc_gate()
+                            .check_path(Path::new(&cwd))
+                            .is_allowed()
+                            .then(|| Arc::clone(guard.workspace().probe()))
+                    })
+                } else {
+                    None
+                };
+                let auto_prime_key = maybe_probe
+                    .as_deref()
+                    .and_then(|probe| auto_prime_candidate_key(probe, &result, Path::new(&cwd)));
                 if let Ok(mut guard) = runtime.lock() {
-                    let tcc_allowed = guard.tcc_gate().check_path(Path::new(&cwd)).is_allowed();
-                    let should_prime = !is_refresh
-                        && tcc_allowed
-                        && result.get("tcc_paused") != Some(&Value::Bool(true))
-                        && should_auto_prime_workspace(
-                            &result,
-                            Path::new(&cwd),
-                            &guard.workspace().remote_poll().auto_primed,
+                    guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .record_workspace_poll_result(
+                            &sid,
+                            &cwd,
+                            next_delay,
+                            auto_prime_key.as_deref(),
                             self.clock_now_ms,
                         );
-                    let rp = guard.workspace_mut().remote_poll_mut();
-                    rp.delay = next_delay;
-                    if should_prime {
-                        rp.auto_prime = Some((sid.clone(), cwd.clone()));
-                    }
                     guard.apply_workspace_status(sid, &cwd, Some(&result));
                     guard.notify_host_wake();
                 }
@@ -13575,15 +13602,24 @@ impl ConnectedSessionState {
             } => {
                 self.flags.workspace_pending = false;
                 if is_refresh && error.code == ErrorCode::Conflict {
-                    if let Ok(mut guard) = runtime.lock() {
-                        let rp = guard.workspace_mut().remote_poll_mut();
-                        rp.auto_primed
-                            .remove(&canonical_workspace_key(Path::new(&cwd)));
-                        rp.delay = Duration::from_millis(500);
+                    let probe = runtime
+                        .lock()
+                        .ok()
+                        .map(|guard| Arc::clone(guard.workspace().probe()));
+                    if let Some(probe) = probe {
+                        let key = canonical_workspace_key(probe.as_ref(), Path::new(&cwd));
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard
+                                .workspace_mut()
+                                .remote_poll_mut()
+                                .record_workspace_poll_conflict(&key);
+                        }
                     }
                 } else if let Ok(mut guard) = runtime.lock() {
-                    guard.workspace_mut().remote_poll_mut().delay =
-                        crate::live_data::GITHUB_ISSUES_INTERVAL;
+                    guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .record_workspace_poll_error();
                     guard.apply_workspace_status(sid, &cwd, None);
                     guard.notify_host_wake();
                 }
@@ -16607,36 +16643,28 @@ mod tests {
         }))?;
 
         let now = 1_000_u64;
+        let check = |res: &Map<String, Value>,
+                     cwd: &Path,
+                     primed: &HashMap<PathBuf, u64>,
+                     now_ms: u64| {
+            let Some(key) = auto_prime_candidate_key(&LiveMacOsHostProbe, res, cwd) else {
+                return false;
+            };
+            primed.get(&key).is_none_or(|last| {
+                now_ms.saturating_sub(*last)
+                    >= crate::workspace_data_engine::WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis() as u64
+            })
+        };
         let mut primed = HashMap::new();
-        assert!(should_auto_prime_workspace(
-            &unprimed, &git_repo, &primed, now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &unprimed, &non_git, &primed, now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &refreshing,
-            &git_repo,
-            &primed,
-            now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &failed, &git_repo, &primed, now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &fresh, &git_repo, &primed, now
-        ));
+        assert!(check(&unprimed, &git_repo, &primed, now));
+        assert!(!check(&unprimed, &non_git, &primed, now));
+        assert!(!check(&refreshing, &git_repo, &primed, now));
+        assert!(!check(&failed, &git_repo, &primed, now));
+        assert!(!check(&fresh, &git_repo, &primed, now));
 
-        primed.insert(canonical_workspace_key(&git_repo), now);
-        assert!(!should_auto_prime_workspace(
-            &unprimed, &git_repo, &primed, now
-        ));
-        assert!(should_auto_prime_workspace(
-            &unprimed,
-            &git_repo,
-            &primed,
-            now + 60_000
-        ));
+        primed.insert(canonical_workspace_key(&LiveMacOsHostProbe, &git_repo), now);
+        assert!(!check(&unprimed, &git_repo, &primed, now));
+        assert!(check(&unprimed, &git_repo, &primed, now + 60_000));
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
@@ -21335,20 +21363,13 @@ mod tests {
 
         // 2. Local-ticket non-git directory DOES auto-prime, while plain non-git dir does not.
         let unprimed_map: Map<String, Value> = serde_json::from_value(unprimed)?;
-        let primed = HashMap::new();
-        let now = 1_000_u64;
-        assert!(should_auto_prime_workspace(
+        assert!(auto_prime_candidate_key(
+            &LiveMacOsHostProbe,
             &unprimed_map,
-            &local_tickets_dir,
-            &primed,
-            now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &unprimed_map,
-            &plain_dir,
-            &primed,
-            now
-        ));
+            &local_tickets_dir
+        )
+        .is_some());
+        assert!(auto_prime_candidate_key(&LiveMacOsHostProbe, &unprimed_map, &plain_dir).is_none());
 
         // 3. ExternalApp with no prior valid PTY workspace CWD shows "Select a repo shell to view tickets."
         //    and skips workspace polling.
@@ -21401,6 +21422,43 @@ mod tests {
         assert_eq!(rt.shell().right_panel().tickets[0].id, "#572");
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_auth_permissions_payload_unlock_enqueues_workspace_refresh_once(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = crate::host_probe::FakeHostProbe::new();
+        let fake_home = PathBuf::from("/sim/home");
+        let docs_repo = fake_home.join("Documents/repo");
+        probe.add_dir(docs_repo.join(".git"));
+        let mut rt = MuxRuntime::new_live_with_probe(
+            ManualClock::new(10_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(docs_repo.clone()),
+            Arc::new(probe),
+        )?;
+        rt.set_tcc_home_override(Some(fake_home));
+        rt.workspace_refresh = None;
+        rt.refresh_request = None;
+
+        let granted = json!({
+            "items": [
+                { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+            ]
+        });
+        rt.apply_auth_permissions_payload(granted.as_object().ok_or("obj")?);
+        assert!(
+            rt.shell().right_panel().tcc_card.is_none(),
+            "TCC card must clear once Documents transitions Paused -> Allowed"
+        );
+        assert_eq!(
+            rt.workspace_refresh.as_ref().map(|(_, cwd)| cwd.as_str()),
+            Some("/sim/home/Documents/repo"),
+            "#597 regression: apply_auth_permissions_payload must preserve newly_unlocked_folders and enqueue workspace_refresh"
+        );
         Ok(())
     }
 }

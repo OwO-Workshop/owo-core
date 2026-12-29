@@ -44,7 +44,6 @@ fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
 #[test]
 fn mux_auth_popover_clicks_enqueue_real_auth_rpcs_and_apply_authd_responses(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let clock = ManualClock::new(1_000);
     let mut rt = MuxRuntime::new(
         ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
@@ -87,9 +86,7 @@ fn mux_auth_popover_clicks_enqueue_real_auth_rpcs_and_apply_authd_responses(
     assert!(rt.shell().top_bar().auth_online);
 
     // 1. Open Auth popover -> enqueues live `auth.probe`.
-    let _ = rt
-        .shell_mut()
-        .inject_batch(&batch(vec![click_target("top_bar_auth")]), &clock)?;
+    let _ = rt.inject(&batch(vec![click_target("top_bar_auth")]))?;
     assert_eq!(
         rt.shell_mut().take_auth_actions(),
         vec![AuthShellAction::Probe {
@@ -100,13 +97,10 @@ fn mux_auth_popover_clicks_enqueue_real_auth_rpcs_and_apply_authd_responses(
 
     // 2. Clicking `auth_profile_claude_team-pro` enqueues `auth.switch` (`require_immediate: false`)
     // without fabricating a local `PendingHandoff`.
-    let _ = rt.shell_mut().inject_batch(
-        &batch(vec![
-            click_target("auth_tab_claude"),
-            click_target("auth_profile_claude_team-pro"),
-        ]),
-        &clock,
-    )?;
+    let _ = rt.inject(&batch(vec![
+        click_target("auth_tab_claude"),
+        click_target("auth_profile_claude_team-pro"),
+    ]))?;
     assert!(
         rt.shell().top_bar().pending_handoff.is_none(),
         "live mode must wait for owo-authd auth.switch response instead of fabricating handoff"
@@ -157,9 +151,7 @@ fn mux_auth_popover_clicks_enqueue_real_auth_rpcs_and_apply_authd_responses(
     assert_eq!(pending.handoff_id.as_deref(), Some("hnd_42_1"));
 
     // 4. Clicking `auth_handoff_confirm` enqueues `auth.switch_confirm` with exact `handoff_id` + `approve: true`.
-    let _ = rt
-        .shell_mut()
-        .inject_batch(&batch(vec![click_target("auth_handoff_confirm")]), &clock)?;
+    let _ = rt.inject(&batch(vec![click_target("auth_handoff_confirm")]))?;
     let confirm_actions = rt.shell_mut().take_auth_actions();
     assert_eq!(
         confirm_actions,
@@ -181,9 +173,7 @@ fn mux_auth_popover_clicks_enqueue_real_auth_rpcs_and_apply_authd_responses(
 
     // 5. Clicking `auth_handoff_cancel` enqueues `auth.switch_confirm` with `approve: false`.
     rt.apply_auth_switch_result(switch_reply.as_object().ok_or("switch_reply")?);
-    let _ = rt
-        .shell_mut()
-        .inject_batch(&batch(vec![click_target("auth_handoff_cancel")]), &clock)?;
+    let _ = rt.inject(&batch(vec![click_target("auth_handoff_cancel")]))?;
     assert_eq!(
         rt.shell_mut().take_auth_actions(),
         vec![AuthShellAction::SwitchConfirm {
@@ -193,9 +183,7 @@ fn mux_auth_popover_clicks_enqueue_real_auth_rpcs_and_apply_authd_responses(
     );
 
     // 6. Clicking `auth_action_relogin` enqueues `auth.login` + `auth.probe`, and `auth_action_expire` enqueues `auth.logout`.
-    let _ = rt
-        .shell_mut()
-        .inject_batch(&batch(vec![click_target("auth_action_relogin")]), &clock)?;
+    let _ = rt.inject(&batch(vec![click_target("auth_action_relogin")]))?;
     assert_eq!(
         rt.shell_mut().take_auth_actions(),
         vec![
@@ -209,9 +197,7 @@ fn mux_auth_popover_clicks_enqueue_real_auth_rpcs_and_apply_authd_responses(
             },
         ]
     );
-    let _ = rt
-        .shell_mut()
-        .inject_batch(&batch(vec![click_target("auth_action_expire")]), &clock)?;
+    let _ = rt.inject(&batch(vec![click_target("auth_action_expire")]))?;
     assert_eq!(
         rt.shell_mut().take_auth_actions(),
         vec![AuthShellAction::Logout {

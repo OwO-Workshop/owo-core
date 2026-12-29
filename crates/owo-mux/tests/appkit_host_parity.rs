@@ -550,8 +550,16 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
 
     // Sub-pixel trackpad inertia tails must NOT cause runaway scrolling in discrete Settings modal.
     assert!(rt.shell_mut().on_window_focus());
-    rt.shell_mut().settings_mut().is_open = true;
-    rt.shell_mut().settings_mut().set_scroll_offset(0);
+    let _ = rt.inject(&owo_ctl::InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![owo_ctl::InjectEvent::KeyTap {
+            key: ",".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        }],
+        extra: Default::default(),
+    })?;
+    assert!(rt.shell().settings().is_open);
     for _ in 0..10 {
         let _ = rt.inject_window_scroll(720.0, 450.0, 0.0, -0.005, 1_440, 900)?;
     }

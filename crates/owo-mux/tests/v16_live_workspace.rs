@@ -1399,8 +1399,7 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
     fs::write(artifacts_dir.join("ignored.rs"), "// not an artifact\n")?;
 
     // The viewer's default poller must not scan. A real owner supplies files instead.
-    let default_poller =
-        LiveDataPoller::spawn_with_owo_home(workspace_cwd.clone(), Some(owo_home.clone()));
+    let default_poller = LiveDataPoller::spawn(workspace_cwd.clone());
     let poller_deadline = Instant::now() + Duration::from_secs(2);
     let mut running = false;
     while !running && Instant::now() < poller_deadline {
