@@ -227,42 +227,6 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
     }
 
     func testGlobalConfigFileAndOwodThemeEventHydration() throws {
-        let root = try makeTempDir(prefix: "owo-theme-cfg")
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let globalDir = root.appendingPathComponent("global", isDirectory: true)
-        try FileManager.default.createDirectory(at: globalDir, withIntermediateDirectories: true)
-        let globalConfigURL = globalDir.appendingPathComponent("config.json", isDirectory: false)
-        let json = """
-        {
-          "appearance": {
-            "mode": "boring",
-            "biome": "sakura-shrine",
-            "palette": "paper-light"
-          }
-        }
-        """
-        try Data(json.utf8).write(to: globalConfigURL)
-
-        let vault = MacroVault(directoryURL: root.appendingPathComponent("products/macros", isDirectory: true))
-        XCTAssertEqual(vault.loadGlobalDisplayConfig(environment: [:]), "sakura-shrine")
-
-        // Legacy global/config.json lacking display.biome gracefully falls back to palette.
-        let legacyGlobalJson = """
-        {
-          "display": {
-            "mode": "boring",
-            "palette": "nord-clean"
-          }
-        }
-        """
-        try Data(legacyGlobalJson.utf8).write(to: globalConfigURL)
-        XCTAssertEqual(vault.loadGlobalDisplayConfig(environment: [:]), "nord-clean")
-
-        // Mode-only global/config.json returns nil so LKG default is preserved.
-        try Data(#"{"display":{"mode":"boring"}}"#.utf8).write(to: globalConfigURL)
-        XCTAssertNil(vault.loadGlobalDisplayConfig(environment: [:]))
-
         // Verify owod config.get parsing with display.biome authoritative over legacy display.mode / display.palette.
         let parsed = MacroLKGConfig.parse(fromConfigResult: [
             "config_rev": .int(9),

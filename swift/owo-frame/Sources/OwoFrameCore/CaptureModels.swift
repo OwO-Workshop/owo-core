@@ -2,6 +2,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 
 /// Supported capture targets for `frame.screenshot`.
 public enum ScreenshotTarget: String, Codable, Sendable, CaseIterable, Equatable, Hashable {
@@ -171,7 +172,7 @@ public enum FrameCaptureMath {
     }
 }
 
-/// Secure `0700` directory + atomic `0600` `O_NOFOLLOW` file storage for screenshot captures.
+/// Secure `0700` directory + atomic `0600` `O_NOFOLLOW` file storage for screenshot captures via `OwoKit.SafeFileStore`.
 public enum FrameCaptureStorage {
     /// Resolves `~/.owo/global/captures` via `$OWO_HOME/global/captures` -> `$HOME/.owo/global/captures`.
     public static func defaultCaptureDirectory(
@@ -209,90 +210,14 @@ public enum FrameCaptureStorage {
             throw FrameError.invalidArguments("Invalid capture filename '\(filename)'")
         }
 
-        let dirPath = directory.standardizedFileURL.path
-        try ensureSocketDir(dirPath)
-
-        // Verify directory itself is not a symlink and enforce 0700.
-        var dirStat = Darwin.stat()
-        guard Darwin.lstat(dirPath, &dirStat) == 0 else {
-            let code = errno
-            throw FrameError.captureFailed("lstat failed on capture dir: \(String(cString: Darwin.strerror(code)))")
-        }
-        guard (dirStat.st_mode & S_IFMT) == S_IFDIR else {
-            throw FrameError.captureFailed("capture directory path is not a regular directory")
-        }
-        let expectedUid = Darwin.geteuid()
-        guard dirStat.st_uid == expectedUid else {
-            throw FrameError.captureFailed("capture directory owner uid \(dirStat.st_uid) does not match \(expectedUid)")
-        }
-        if (dirStat.st_mode & 0o777) != 0o700 {
-            _ = Darwin.chmod(dirPath, mode_t(0o700))
-        }
-
         let finalURL = directory.appendingPathComponent(filename, isDirectory: false)
-        let tmpName = ".tmp-\(UUID().uuidString.lowercased()).png"
-        let tmpURL = directory.appendingPathComponent(tmpName, isDirectory: false)
-
-        let fd = Darwin.open(
-            tmpURL.path,
-            O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
-            mode_t(0o600)
-        )
-        guard fd >= 0 else {
-            let code = errno
-            throw FrameError.captureFailed("open failed for capture file: \(String(cString: Darwin.strerror(code)))")
-        }
-
-        var cleanupTmp = true
-        defer {
-            if cleanupTmp {
-                _ = Darwin.unlink(tmpURL.path)
-            }
-        }
-
         do {
-            guard Darwin.fchmod(fd, mode_t(0o600)) == 0 else {
-                let code = errno
-                _ = Darwin.close(fd)
-                throw FrameError.captureFailed("fchmod 0600 failed: \(String(cString: Darwin.strerror(code)))")
-            }
-
-            try data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < raw.count {
-                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                    if n < 0 {
-                        let code = errno
-                        if code == EINTR { continue }
-                        throw FrameError.captureFailed("write failed: \(String(cString: Darwin.strerror(code)))")
-                    }
-                    written += n
-                }
-            }
-
-            guard Darwin.close(fd) == 0 else {
-                let code = errno
-                throw FrameError.captureFailed("close failed: \(String(cString: Darwin.strerror(code)))")
-            }
+            try SafeFileStore.atomicWrite0600(data: data, to: finalURL, ensureSecureParent: true)
+        } catch let error as OwoCtlError {
+            throw FrameError.captureFailed(error.description)
         } catch {
-            _ = Darwin.close(fd)
-            throw error
+            throw FrameError.captureFailed(String(describing: error))
         }
-
-        // Refuse to overwrite a symlink at finalPath.
-        var finalStat = Darwin.stat()
-        if Darwin.lstat(finalURL.path, &finalStat) == 0 {
-            if (finalStat.st_mode & S_IFMT) == S_IFLNK {
-                throw FrameError.captureFailed("refusing to overwrite symlink at capture destination")
-            }
-        }
-
-        guard Darwin.rename(tmpURL.path, finalURL.path) == 0 else {
-            let code = errno
-            throw FrameError.captureFailed("atomic rename failed: \(String(cString: Darwin.strerror(code)))")
-        }
-        cleanupTmp = false
         return finalURL
     }
 }

@@ -442,7 +442,11 @@ final class ControlParityTests: XCTestCase {
 
     private struct ParityOutcome: Equatable {
         let bindingsAfterUpsert: [MacroBinding]
+        let macrosFileMode0600: Bool
         let triggerKeystrokes: [String]
+        let injectKeystrokes: [String]
+        let pausedInjectAddedZero: Bool
+        let rejectedInjectPreservedCount: Bool
         let pausedWhenSetTrue: Bool
         let pausedWhenSetFalse: Bool
         let chordWindowAfterAccept: UInt64
@@ -1083,6 +1087,12 @@ final class ControlParityTests: XCTestCase {
         XCTAssertTrue(sawBinding, "[\(surface)] Studio render state did not project upserted binding")
         let createdId = try XCTUnwrap(store.renderState.macrosTab.rows.first?.id)
         let persistedAfterUpsert = try XCTUnwrap(try vault.loadBindings())
+        var macrosStat = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(vault.macrosFileURL.path, &macrosStat), 0)
+        let macrosFileMode0600 = (UInt32(macrosStat.st_mode) & 0o777) == 0o600
+            && (macrosStat.st_mode & S_IFMT) == S_IFREG
+            && macrosStat.st_uid == Darwin.geteuid()
+        XCTAssertTrue(macrosFileMode0600, "[\(surface)] macros.json must persist as a user-owned 0600 regular file")
         // Normalize generated id when comparing across Studio vs explicit-id CLI/MCP payloads.
         let bindingsAfterUpsert = persistedAfterUpsert.map { b in
             MacroBinding(
@@ -1143,6 +1153,140 @@ final class ControlParityTests: XCTestCase {
         let sawPausedFalse = await waitUntil(timeoutSec: 3.0) { !store.renderState.chrome.isDockPauseActive }
         XCTAssertTrue(sawPausedFalse, "[\(surface)] Studio did not project paused=false")
         let pausedWhenSetFalse = store.renderState.chrome.isDockPauseActive
+
+        // Step C1: macros.inject fires the bound shortcut once; pause and a rejected batch add zero effects.
+        // Studio has no inject button; the Studio surface still calls the same owner action Studio uses for Control.
+        let injectPayload: [String: Any] = [
+            "events": [
+                ["kind": "key_tap", "key": "f18", "modifiers": ["cmd"], "count": 1],
+            ],
+        ]
+        let injectJSON = String(decoding: try JSONSerialization.data(withJSONObject: injectPayload), as: UTF8.self)
+        let beforeInject = executor.snapshotKeystrokes().count
+        switch surface {
+        case "studio":
+            _ = try await callMacrosControl(
+                ServiceCallParams(
+                    serviceId: "macros",
+                    action: "inject",
+                    arguments: [
+                        "events": .array([
+                            .object([
+                                "kind": .string("key_tap"),
+                                "key": .string("f18"),
+                                "modifiers": .array([.string("cmd")]),
+                                "count": .int(1),
+                            ]),
+                        ]),
+                    ]
+                ),
+                socketPath: sockPath
+            )
+        case "cli":
+            let r = try runProcess(
+                executable: owoBin,
+                arguments: ["macros", "inject", "--json", injectJSON],
+                environment: cliEnv
+            )
+            XCTAssertEqual(r.exitCode, 0, "cli inject failed: \(r.stderr)")
+        case "mcp":
+            let (isErr, _) = try callMcpTool(
+                owoBin: owoBin,
+                env: cliEnv,
+                name: "owo_macros_inject",
+                arguments: injectPayload
+            )
+            XCTAssertFalse(isErr, "mcp inject failed")
+        default:
+            XCTFail("unknown surface \(surface)")
+        }
+        let injectedOnce = await waitUntil(timeoutSec: 3.0) {
+            executor.snapshotKeystrokes().count == beforeInject + 1
+        }
+        XCTAssertTrue(injectedOnce, "[\(surface)] inject did not execute once")
+        let injectKeystrokes = Array(executor.snapshotKeystrokes().map(\.key).suffix(1))
+
+        try await setPaused(true)
+        let pausedAgain = await waitUntil(timeoutSec: 3.0) { store.renderState.chrome.isDockPauseActive }
+        XCTAssertTrue(pausedAgain, "[\(surface)] Studio did not project paused=true before paused inject")
+        let beforePausedInject = executor.snapshotKeystrokes().count
+        switch surface {
+        case "studio":
+            _ = try await callMacrosControl(
+                ServiceCallParams(
+                    serviceId: "macros",
+                    action: "inject",
+                    arguments: [
+                        "events": .array([
+                            .object([
+                                "kind": .string("key_tap"),
+                                "key": .string("f18"),
+                                "modifiers": .array([.string("cmd")]),
+                                "count": .int(1),
+                            ]),
+                        ]),
+                    ]
+                ),
+                socketPath: sockPath
+            )
+        case "cli":
+            let r = try runProcess(
+                executable: owoBin,
+                arguments: ["macros", "inject", "--json", injectJSON],
+                environment: cliEnv
+            )
+            XCTAssertEqual(r.exitCode, 0, "cli paused inject failed: \(r.stderr)")
+        case "mcp":
+            let (isErr, _) = try callMcpTool(
+                owoBin: owoBin,
+                env: cliEnv,
+                name: "owo_macros_inject",
+                arguments: injectPayload
+            )
+            XCTAssertFalse(isErr, "mcp paused inject failed")
+        default:
+            break
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let pausedInjectAddedZero = executor.snapshotKeystrokes().count == beforePausedInject
+        XCTAssertTrue(pausedInjectAddedZero, "[\(surface)] paused inject must fire nothing")
+        try await setPaused(false)
+        let resumedAfterInject = await waitUntil(timeoutSec: 3.0) { !store.renderState.chrome.isDockPauseActive }
+        XCTAssertTrue(resumedAfterInject, "[\(surface)] Studio did not project paused=false after inject")
+
+        let beforeRejectedInject = executor.snapshotKeystrokes().count
+        switch surface {
+        case "studio":
+            do {
+                _ = try await callMacrosControl(
+                    ServiceCallParams(serviceId: "macros", action: "inject", arguments: ["events": .array([])]),
+                    socketPath: sockPath
+                )
+                XCTFail("[\(surface)] empty inject batch must be rejected")
+            } catch {
+                // Expected fail-closed rejection.
+            }
+        case "cli":
+            let r = try runProcess(
+                executable: owoBin,
+                arguments: ["macros", "inject", "--json", "{\"events\":[]}"],
+                environment: cliEnv
+            )
+            XCTAssertNotEqual(r.exitCode, 0, "cli empty inject must fail")
+        case "mcp":
+            let (isErr, _) = try callMcpTool(
+                owoBin: owoBin,
+                env: cliEnv,
+                name: "owo_macros_inject",
+                arguments: ["events": []]
+            )
+            XCTAssertTrue(isErr, "mcp empty inject must fail")
+        default:
+            break
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let rejectedInjectPreservedCount = executor.snapshotKeystrokes().count == beforeRejectedInject
+        XCTAssertTrue(rejectedInjectPreservedCount, "[\(surface)] rejected inject must add zero effects")
 
         // Step C2 (Studio Tier 2): capture_start / capture_stop round-trip over isolated owod Unix socket.
         if surface == "studio" {
@@ -1256,7 +1400,11 @@ final class ControlParityTests: XCTestCase {
 
         return ParityOutcome(
             bindingsAfterUpsert: bindingsAfterUpsert,
+            macrosFileMode0600: macrosFileMode0600,
             triggerKeystrokes: triggerKeystrokes,
+            injectKeystrokes: injectKeystrokes,
+            pausedInjectAddedZero: pausedInjectAddedZero,
+            rejectedInjectPreservedCount: rejectedInjectPreservedCount,
             pausedWhenSetTrue: pausedWhenSetTrue,
             pausedWhenSetFalse: pausedWhenSetFalse,
             chordWindowAfterAccept: store.renderState.settingsTab.chordWindowMs,
@@ -1300,6 +1448,10 @@ final class ControlParityTests: XCTestCase {
         let mcp = try await runParityScenario(surface: "mcp", owodBin: owodBin, owoBin: owoBin, authdBin: authdBin)
 
         XCTAssertEqual(studio.triggerKeystrokes, ["return"])
+        XCTAssertTrue(studio.macrosFileMode0600)
+        XCTAssertEqual(studio.injectKeystrokes, ["return"])
+        XCTAssertTrue(studio.pausedInjectAddedZero)
+        XCTAssertTrue(studio.rejectedInjectPreservedCount)
         XCTAssertTrue(studio.pausedWhenSetTrue)
         XCTAssertFalse(studio.pausedWhenSetFalse)
         XCTAssertEqual(studio.chordWindowAfterAccept, 120)

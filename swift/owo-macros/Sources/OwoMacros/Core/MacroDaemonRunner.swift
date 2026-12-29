@@ -1035,11 +1035,7 @@ public enum MacroDaemonRunner {
         let initialBindings: [MacroBinding]
         do {
             if let vault {
-                var loadedLKG = try vault.loadLKGConfig() ?? .default
-                if let globalBiome = vault.loadGlobalDisplayConfig() {
-                    loadedLKG = loadedLKG.withDisplayTheme(biome: globalBiome)
-                }
-                initialLKG = loadedLKG
+                initialLKG = try vault.loadLKGConfig() ?? .default
                 if seedWootingDefaultsIfMissing {
                     initialBindings = try vault.loadOrSeedDefaultBindings()
                 } else {

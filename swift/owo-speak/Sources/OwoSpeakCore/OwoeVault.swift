@@ -1,6 +1,8 @@
 import CryptoKit
 import Darwin
 import Foundation
+import OwoCtlSwift
+import OwoKit
 import Security
 
 /// Typed errors for `.owoe` encryption and local `0600` vault storage.
@@ -725,50 +727,16 @@ public final class SpeakVault: @unchecked Sendable {
         }
     }
 
-    /// Atomic `0600` file writer refusing symlinks on both destination and temp files.
+    /// Atomic `0600` file writer refusing symlinks on both destination and temp files via `OwoKit.SafeFileStore`.
     public static func atomicWrite0600(data: Data, to destination: URL, ensureSecureParent: Bool = true) throws {
-        let parent = destination.deletingLastPathComponent()
-        if ensureSecureParent {
-            try SpeakPathPolicy.ensureSecureDirectory(parent.path)
-        } else {
-            try SpeakPathPolicy.refuseSymlinksOnAncestors(destination.path)
-        }
-
-        var existing = Darwin.stat()
-        if Darwin.lstat(destination.path, &existing) == 0, (existing.st_mode & S_IFMT) == S_IFLNK {
-            throw OwoeVaultError.symlinkRefused(destination.path)
-        }
-
-        // Keep temp filename strictly under NAME_MAX regardless of destination basename length.
-        let tmpURL = parent.appendingPathComponent(".tmp-\(UUID().uuidString.lowercased())", isDirectory: false)
-        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw OwoeVaultError.ioError(context: "open tmp \(tmpURL.path)", code: errno)
-        }
-
-        var closed = false
         do {
-            guard Darwin.fchmod(fd, 0o600) == 0 else {
-                throw OwoeVaultError.ioError(context: "fchmod 0600 \(tmpURL.path)", code: errno)
-            }
-            try SpeakPathPolicy.writeAllFD(fd, data: data)
-            guard Darwin.fsync(fd) == 0 else {
-                throw OwoeVaultError.ioError(context: "fsync \(tmpURL.path)", code: errno)
-            }
-            closed = true
-            guard Darwin.close(fd) == 0 else {
-                throw OwoeVaultError.ioError(context: "close \(tmpURL.path)", code: errno)
-            }
+            try SafeFileStore.atomicWrite0600(
+                data: data,
+                to: destination,
+                ensureSecureParent: ensureSecureParent
+            )
         } catch {
-            if !closed { _ = Darwin.close(fd) }
-            _ = Darwin.unlink(tmpURL.path)
-            throw error
-        }
-
-        guard Darwin.rename(tmpURL.path, destination.path) == 0 else {
-            let code = errno
-            _ = Darwin.unlink(tmpURL.path)
-            throw OwoeVaultError.ioError(context: "rename \(destination.path)", code: code)
+            throw mapSafeFileStoreError(error, path: destination.path)
         }
     }
 
@@ -778,68 +746,37 @@ public final class SpeakVault: @unchecked Sendable {
         requirePrivateOwnerOnly: Bool = false
     ) throws -> Data {
         do {
-            try SpeakPathPolicy.refuseSymlinksOnAncestors(url.path)
-        } catch OwoCtlError.symlinkRefused(let p) {
-            throw OwoeVaultError.symlinkRefused(p)
-        }
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            if errno == ELOOP {
-                throw OwoeVaultError.symlinkRefused(url.path)
+            guard let data = try SafeFileStore.read0600NoFollow(
+                at: url,
+                maxBytes: maxBytes,
+                requirePrivateOwnerOnly: requirePrivateOwnerOnly
+            ) else {
+                throw OwoeVaultError.ioError(context: "open \(url.path)", code: ENOENT)
             }
-            throw OwoeVaultError.ioError(context: "open \(url.path)", code: errno)
+            return data
+        } catch {
+            throw mapSafeFileStoreError(error, path: url.path)
         }
-        defer { _ = Darwin.close(fd) }
+    }
 
-        var st = Darwin.stat()
-        guard Darwin.fstat(fd, &st) == 0 else {
-            throw OwoeVaultError.ioError(context: "fstat \(url.path)", code: errno)
+    private static func mapSafeFileStoreError(_ error: Error, path: String) -> Error {
+        if let vaultError = error as? OwoeVaultError {
+            return vaultError
         }
-        guard (st.st_mode & S_IFMT) == S_IFREG else {
-            throw OwoeVaultError.symlinkRefused(url.path)
+        guard let ctl = error as? OwoCtlError else {
+            return error
         }
-        if requirePrivateOwnerOnly {
-            let expectedUID = Darwin.geteuid()
-            let mode = UInt32(st.st_mode & 0o7777)
-            guard st.st_uid == expectedUID else {
-                throw OwoCtlError.insecurePermissions(
-                    path: url.path,
-                    mode: mode,
-                    uid: st.st_uid,
-                    expectedUid: expectedUID,
-                    reason: "file is not owned by current effective user"
-                )
-            }
-            guard (mode & 0o7077) == 0 else {
-                throw OwoCtlError.insecurePermissions(
-                    path: url.path,
-                    mode: mode,
-                    uid: st.st_uid,
-                    expectedUid: expectedUID,
-                    reason: "file exposes special, group, or world permission bits (must be 0600)"
-                )
-            }
+        switch ctl {
+        case .symlinkRefused(let refused):
+            return OwoeVaultError.symlinkRefused(refused)
+        case .ioError(_, let code, _):
+            return OwoeVaultError.ioError(context: path, code: code)
+        case .frameTooLarge:
+            return OwoeVaultError.ioError(context: "file size out of range", code: EFBIG)
+        case .invalidPath:
+            return OwoeVaultError.symlinkRefused(path)
+        default:
+            return ctl
         }
-        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else {
-            throw OwoeVaultError.ioError(context: "file size out of range", code: EFBIG)
-        }
-
-        var result = Data(capacity: Int(st.st_size))
-        var chunk = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let n = chunk.withUnsafeMutableBytes { buf in
-                Darwin.read(fd, buf.baseAddress, buf.count)
-            }
-            if n < 0 {
-                if errno == EINTR { continue }
-                throw OwoeVaultError.ioError(context: "read \(url.path)", code: errno)
-            }
-            if n == 0 { break }
-            if result.count + n > maxBytes {
-                throw OwoeVaultError.ioError(context: "file grew beyond limit", code: EFBIG)
-            }
-            result.append(contentsOf: chunk.prefix(n))
-        }
-        return result
     }
 }

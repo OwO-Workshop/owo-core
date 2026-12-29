@@ -103,9 +103,6 @@ public final class KeybindCaptureController: @unchecked Sendable {
     /// Intercepts an incoming `UnifiedInputEvent` when press-to-record is active.
     /// Returns `true` if the event was consumed by capture (suppressing normal macro dispatch).
     public func intercept(_ event: UnifiedInputEvent) -> Bool {
-        var callback: CaptureHandler?
-        var capturedTrigger: KeybindTrigger?
-
         lock.lock()
         guard active else {
             lock.unlock()
@@ -161,14 +158,10 @@ public final class KeybindCaptureController: @unchecked Sendable {
         active = false
         startedAtMs = nil
         deadlineMs = nil
-        callback = onCaptured
+        let callback = onCaptured
         onCaptured = nil
-        capturedTrigger = trigger
         lock.unlock()
-
-        if let callback, let capturedTrigger {
-            callback(capturedTrigger)
-        }
+        callback?(trigger)
         return true
     }
 }

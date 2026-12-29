@@ -70,11 +70,11 @@ public final class InstanceLock: @unchecked Sendable {
         expectedUid: uid_t
     ) throws -> InstanceLock {
         let lockPath = lockURL.path
-        try validateLockPath(lockPath)
+        try SafePathPolicy.validateSafePath(lockPath)
         try refuseSymlinksOnAncestors(lockPath)
 
-        let collapsed = collapseRepeatedSlashes(lockPath)
-        let parentPath = parentDirectory(of: collapsed)
+        let collapsed = SafePathPolicy.collapseRepeatedSlashes(lockPath)
+        let parentPath = SafePathPolicy.parentDirectory(of: collapsed)
         let leafName = (collapsed as NSString).lastPathComponent
         guard !leafName.isEmpty, leafName != "/", leafName != ".", leafName != ".." else {
             throw OwoCtlError.invalidPath(path: lockPath, reason: "lockfile path must end in a regular file name")
@@ -179,20 +179,7 @@ public final class InstanceLock: @unchecked Sendable {
 
     /// Refuses symlinks on `path` and every existing ancestor, permitting only macOS `/tmp` and `/var`.
     public static func refuseSymlinksOnAncestors(_ path: String) throws {
-        var current = collapseRepeatedSlashes(path)
-        var visited = Set<String>()
-        while !current.isEmpty && current != "/" && !visited.contains(current) {
-            visited.insert(current)
-            var st = Darwin.stat()
-            if Darwin.lstat(current, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-                if current != "/tmp" && current != "/var" {
-                    throw OwoCtlError.symlinkRefused(current)
-                }
-            }
-            let parent = (current as NSString).deletingLastPathComponent
-            if parent == current { break }
-            current = parent
-        }
+        try SafePathPolicy.refuseSymlinksOnAncestors(path)
     }
 
     private init(fd: Int32, lockURL: URL) {
@@ -225,37 +212,6 @@ public final class InstanceLock: @unchecked Sendable {
     }
 
     // MARK: - Private Helpers
-
-    private static func validateLockPath(_ path: String) throws {
-        let bytes = Array(path.utf8)
-        if bytes.isEmpty {
-            throw OwoCtlError.invalidPath(path: "", reason: "lockfile path is empty")
-        }
-        if bytes.contains(where: { $0 == 0 || $0 < 0x20 }) {
-            throw OwoCtlError.invalidPath(path: path, reason: "lockfile path contains NUL or control bytes")
-        }
-        for component in path.split(separator: "/") where component == ".." {
-            throw OwoCtlError.invalidPath(path: path, reason: "lockfile path contains disallowed '..' traversal")
-        }
-    }
-
-    private static func collapseRepeatedSlashes(_ path: String) -> String {
-        guard path.contains("//") || (path.count > 1 && path.hasSuffix("/")) else {
-            return path
-        }
-        let isAbsolute = path.hasPrefix("/")
-        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
-        if parts.isEmpty {
-            return isAbsolute ? "/" : ""
-        }
-        let joined = parts.joined(separator: "/")
-        return isAbsolute ? "/" + joined : joined
-    }
-
-    private static func parentDirectory(of collapsedPath: String) -> String {
-        let parent = (collapsedPath as NSString).deletingLastPathComponent
-        return parent.isEmpty ? "." : parent
-    }
 
     private static func writePid(fd: Int32, pid: Int32, lockPath: String) throws {
         if Darwin.ftruncate(fd, 0) != 0 {
