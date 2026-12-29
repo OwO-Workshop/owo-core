@@ -1,18 +1,25 @@
-//! Pure headless-testable state, layout, pixel-head menu-bar glyph renderer, and
-//! `owod.sock` Control-plane client backing `OwO Buddy.app` Studio UI.
+//! Pure headless-testable state, layout, pixel-head menu-bar glyph renderer, and persistent
+//! background [`StudioControlSession`] backing `OwO Buddy.app` Studio UI.
 //!
 //! Every read and mutation routes strictly through `owod.sock` (`service.call("buddy", ...)`,
-//! `state.get`, `config.get`, `config.set`) with zero GUI-only backdoors (Tier 5 parity).
+//! `state.get`, `state.watch`, `events.subscribe`, `config.get`, `config.set`) on one persistent
+//! background `AF_UNIX` session with zero main-thread blocking and zero GUI-only backdoors
+//! (Tier 5 parity).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, ServiceCallParams,
-    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    drain_wake_fd, wait_ready, ClientIdentity, CtlError, DaemonHost, ErrorCode, FdPoller,
+    HelloParams, HostEvent, PeerAuthPolicy, PeerRole, PollEvent, PollInterest, ServiceCallParams,
+    SyncCursor, WakePipe, WakePipeWaker, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -33,11 +40,23 @@ pub const WINDOW_LEVEL_NORMAL: i64 = 0;
 /// Canonical `NSWindowLevel` for pinned floating Studio windows (`NSFloatingWindowLevel`).
 pub const WINDOW_LEVEL_FLOATING: i64 = 3;
 
-/// Default connect/RPC timeout for interactive Studio UI Control mutations against `owod.sock`.
-const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default RPC timeout for interactive Studio UI Control mutations against `owod.sock`.
+pub const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Short bounded timeout for background polling so unreachable/wedged sockets never stall shutdown.
+/// Short bounded timeout for initial connect/handshake so unreachable or wedged sockets never stall shutdown.
 pub const STUDIO_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Default reconnect backoff when `owod` or `buddy` is offline.
+pub const STUDIO_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Maximum queued Studio intents waiting on the background session worker.
+pub const MAX_STUDIO_COMMAND_QUEUE: usize = 64;
+
+/// Bounded wait polls (`40 × 25 ms = 1 s`) for an embedded `BuddyService` to register after spawn.
+const EMBEDDED_REGISTER_POLL_ATTEMPTS: usize = 40;
+
+/// Delay between embedded `BuddyService` registration checks.
+const EMBEDDED_REGISTER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Minimal 3-tab navigation matching `OwO Speak` and `OwO Macros` Variant C Studio Window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -829,7 +848,27 @@ fn commits_match(a: &str, b: &str) -> bool {
     a_chars[..min_len] == b_chars[..min_len]
 }
 
+/// Saved configuration projection returned by `owod` `config.get`, stored separately from live
+/// running [`BuddyStudioSnapshot`] fields so saved-vs-running drift remains visible.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SavedStudioConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_biome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buddy_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain: Option<BrainKind>,
+}
+
 /// Read-only Studio UI snapshot projected exclusively from `owod` Control responses.
+///
+/// Running behavior fields (`display_biome`, `buddy_enabled`, `display_audio`, `habitat_active`,
+/// `brain`) come exclusively from live `buddy.status` / `buddy.ambient`; saved `owod` config lives
+/// separately in [`Self::saved_config`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuddyStudioSnapshot {
     pub connected: bool,
@@ -860,6 +899,8 @@ pub struct BuddyStudioSnapshot {
     pub pack_rev: u64,
     #[serde(default)]
     pub fleet_health: FleetHealthSummary,
+    #[serde(default)]
+    pub saved_config: SavedStudioConfig,
 }
 
 impl Default for BuddyStudioSnapshot {
@@ -890,431 +931,443 @@ impl Default for BuddyStudioSnapshot {
             available_biomes: Vec::new(),
             pack_rev: 0,
             fleet_health: FleetHealthSummary::default(),
+            saved_config: SavedStudioConfig::default(),
         }
     }
 }
 
-/// Control-plane transport seam used by [`BuddyStudioViewModel`].
-pub trait StudioControlTransport {
-    fn is_buddy_registered(&self) -> Result<bool, BuddyError>;
-    fn fetch_snapshot(&self) -> Result<BuddyStudioSnapshot, BuddyError>;
-    fn select_buddy(&self, buddy_id: &str) -> Result<(), BuddyError>;
-    fn equip_gear(&self, slot: &str, gear_id: Option<&str>) -> Result<(), BuddyError>;
-    fn set_brain(&self, brain: BrainKind) -> Result<(), BuddyError>;
-    fn send_care(&self, action: CareAction) -> Result<(), BuddyError>;
-    fn pack_reload(&self) -> Result<(), BuddyError>;
-    fn set_config(&self, key: &str, value: Value) -> Result<(), BuddyError>;
-}
-
-/// Outbound-only `owod.sock` Control-plane client for `OwO Buddy.app`.
-#[derive(Debug, Clone)]
-pub struct OwodStudioClient {
-    socket_path: PathBuf,
-    timeout: Duration,
-}
-
-impl OwodStudioClient {
+impl BuddyStudioSnapshot {
+    /// Returns `true` when any saved `owod` setting differs from the live running `BuddyService`
+    /// state reported by `buddy.status`.
     #[must_use]
-    pub fn new(socket_path: PathBuf) -> Self {
-        Self::with_timeout(socket_path, STUDIO_RPC_TIMEOUT)
-    }
-
-    #[must_use]
-    pub fn with_timeout(socket_path: PathBuf, timeout: Duration) -> Self {
-        Self {
-            socket_path,
-            timeout: timeout.max(Duration::from_millis(50)),
-        }
-    }
-
-    #[must_use]
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    fn connect(&self) -> Result<CtlClient<UnixStream>, BuddyError> {
-        let mut client = CtlClient::connect_with_policy(
-            &self.socket_path,
-            self.timeout,
-            &PeerAuthPolicy::default(),
-        )?;
-        let pid = std::process::id().max(1);
-        let _ = client.handshake(&HelloParams {
-            protocol: PROTOCOL_NAME.to_owned(),
-            protocol_version: PROTOCOL_VERSION,
-            min_protocol_version: MIN_PROTOCOL_VERSION,
-            spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-            max_frame_bytes: MAX_FRAME_BYTES as u32,
-            role: PeerRole::Client,
-            client: ClientIdentity {
-                service_id: None,
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                pid,
-                instance_id: format!("owo-buddy-app-{pid}"),
-            },
-            capabilities: vec![
-                "commands".into(),
-                "state".into(),
-                "events".into(),
-                "config.set".into(),
-            ],
-            features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
-            required_features: Vec::new(),
-        })?;
-        Ok(client)
-    }
-
-    fn call_buddy(
-        client: &mut CtlClient<UnixStream>,
-        action: &str,
-        arguments: Map<String, Value>,
-        timeout: Duration,
-    ) -> Result<Map<String, Value>, BuddyError> {
-        let timeout_ms = u64::try_from(timeout.as_millis())
-            .unwrap_or(3_000)
-            .clamp(100, 30_000);
-        let params = ServiceCallParams {
-            service_id: BUDDY_SERVICE_ID.to_owned(),
-            action: action.to_owned(),
-            arguments,
-            timeout_ms: Some(timeout_ms),
-            call_stack: Vec::new(),
-            deadline_unix_ms: None,
-            idempotency_key: None,
-            target_host: None,
-            approval_token: None,
-        };
-        let map = match serde_json::to_value(&params)
-            .map_err(|err| BuddyError::json("serialize service.call", err))?
-        {
-            Value::Object(m) => m,
-            _ => {
-                return Err(BuddyError::InvalidParams(
-                    "service.call params must serialize as JSON object".into(),
-                ));
-            }
-        };
-        Ok(client.call("service.call", map)?)
+    pub fn has_saved_running_drift(&self) -> bool {
+        self.saved_config
+            .display_biome
+            .as_deref()
+            .is_some_and(|saved| !saved.eq_ignore_ascii_case(&self.display_biome))
+            || self
+                .saved_config
+                .buddy_enabled
+                .is_some_and(|saved| saved != self.buddy_enabled)
+            || self
+                .saved_config
+                .display_audio
+                .is_some_and(|saved| saved != self.display_audio)
+            || self
+                .saved_config
+                .brain
+                .is_some_and(|saved| saved != self.brain)
     }
 }
 
-impl StudioControlTransport for OwodStudioClient {
-    fn is_buddy_registered(&self) -> Result<bool, BuddyError> {
-        let mut client = self.connect()?;
-        let res = client.call("service.discover", Map::new())?;
-        let found = res
-            .get("products")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().any(|entry| {
-                    entry.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID)
-                })
-            });
-        Ok(found)
+/// Typed user intent enqueued non-blockingly onto [`StudioControlSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StudioCommand {
+    Refresh,
+    SelectBuddy(String),
+    EquipGear {
+        slot: String,
+        gear_id: Option<String>,
+    },
+    SetBrain(BrainKind),
+    Care(CareAction),
+    PackReload,
+    SetConfigBatch(Vec<(String, Value)>),
+    SetMinimalFocusMode,
+}
+
+impl StudioCommand {
+    /// Builds an explicit single-key `buddy.enabled` config batch intent.
+    #[must_use]
+    pub fn set_buddy_enabled(enabled: bool) -> Self {
+        Self::SetConfigBatch(vec![("buddy.enabled".to_owned(), Value::Bool(enabled))])
     }
 
-    fn fetch_snapshot(&self) -> Result<BuddyStudioSnapshot, BuddyError> {
-        let mut client = self.connect()?;
-        let status = Self::call_buddy(&mut client, "status", Map::new(), self.timeout)?;
-        let list = Self::call_buddy(&mut client, "list", Map::new(), self.timeout)?;
-        let cfg = client.call("config.get", Map::new())?;
-        let cfg_map = cfg.get("config").and_then(Value::as_object).ok_or_else(|| {
-            BuddyError::InvalidParams("config.get response missing 'config' object".into())
-        })?;
+    /// Builds an explicit single-key `display.audio` config batch intent.
+    #[must_use]
+    pub fn set_display_audio(enabled: bool) -> Self {
+        Self::SetConfigBatch(vec![("display.audio".to_owned(), Value::Bool(enabled))])
+    }
 
-        let health_res = client.call("service.health", Map::new()).ok();
-        let all_state_entries: Vec<Value> = client
-            .call("state.get", Map::new())
-            .ok()
-            .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        let ambient_payload = all_state_entries
-            .iter()
-            .find(|entry| {
-                entry.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID)
-                    && entry.get("key").and_then(Value::as_str) == Some(STATE_KEY_AMBIENT)
-            })
-            .and_then(|e| e.get("payload"))
-            .cloned();
-        let ambient_explicit_hearts = ambient_payload
-            .as_ref()
-            .and_then(|p| p.get("hearts"))
-            .and_then(Value::as_u64)
-            .map(|h| h.min(u64::from(HEARTS_MAX)) as u8);
-        let ambient_explicit_habitat_active = ambient_payload
-            .as_ref()
-            .and_then(|p| p.get("habitat_active"))
-            .and_then(Value::as_bool);
-        let ambient: Option<AmbientBuddyState> = ambient_payload
-            .and_then(|payload| serde_json::from_value(payload).ok());
+    /// Builds an explicit single-key `display.biome` config batch intent.
+    #[must_use]
+    pub fn set_display_biome(biome: impl Into<String>) -> Self {
+        Self::SetConfigBatch(vec![(
+            "display.biome".to_owned(),
+            Value::String(biome.into()),
+        )])
+    }
 
-        let mut snap = BuddyStudioSnapshot {
-            connected: true,
-            fleet_health: summarize_fleet_health(health_res.as_ref(), &all_state_entries),
-            ..BuddyStudioSnapshot::default()
-        };
-
-        if let Some(biome) = status.get("display_biome").and_then(Value::as_str) {
-            snap.display_biome = biome.to_owned();
-        }
-        if let Some(enabled) = status.get("buddy_enabled").and_then(Value::as_bool) {
-            snap.buddy_enabled = enabled;
-        }
-        let mut saw_habitat_active = false;
-        if let Some(active) = status.get("habitat_active").and_then(Value::as_bool) {
-            snap.habitat_active = active;
-            saw_habitat_active = true;
-        }
-        if let Some(pal_val) = status.get("active_biome_palette") {
-            if let Ok(parsed) = serde_json::from_value::<PublishedBiomePalette>(pal_val.clone()) {
-                snap.active_biome_palette = Some(parsed);
-            }
-        }
-        if let Some(audio) = status
-            .get("audio")
-            .and_then(|a| a.get("display_audio_enabled"))
-            .and_then(Value::as_bool)
-        {
-            snap.display_audio = audio;
-        }
-        if let Some(id) = status.get("active_buddy_id").and_then(Value::as_str) {
-            snap.active_buddy_id = id.to_owned();
-        }
-        if let Some(brain_val) = status.get("brain").and_then(Value::as_str) {
-            if let Ok(parsed) = BrainKind::parse(brain_val) {
-                snap.brain = parsed;
-            }
-        }
-        if let Some(loaded) = status.get("model_loaded").and_then(Value::as_bool) {
-            snap.model_loaded = loaded;
-        }
-        snap.model_name = status
-            .get("model_name")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        if let Some(dev) = status.get("inference_device").and_then(Value::as_str) {
-            snap.inference_device = dev.to_owned();
-        }
-        snap.fallback_reason = status
-            .get("fallback_reason")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        if let Some(stats_val) = status.get("stats") {
-            if let Ok(parsed_stats) = serde_json::from_value::<TamagotchiStats>(stats_val.clone()) {
-                snap.stats = parsed_stats;
-            }
-        }
-        if let Some(hearts) = status.get("hearts").and_then(Value::as_u64) {
-            snap.stats.hearts = hearts.min(u64::from(HEARTS_MAX)) as u8;
-        }
-        if let Some(pack_idx) = status.get("pack_index") {
-            if let Some(rev) = pack_idx.get("pack_rev").and_then(Value::as_u64) {
-                snap.pack_rev = rev;
-            }
-            if let Some(biomes) = pack_idx.get("biome_ids").and_then(Value::as_array) {
-                snap.available_biomes =
-                    resolve_available_biomes(biomes.iter().filter_map(Value::as_str));
-            }
-        }
-
-        if let Some(amb) = ambient {
-            if !saw_habitat_active {
-                if let Some(active) = ambient_explicit_habitat_active {
-                    snap.habitat_active = active;
-                    saw_habitat_active = true;
+    /// Returns optimistic pending status text shown while this command executes off the UI thread.
+    #[must_use]
+    pub fn pending_feedback(&self) -> Option<String> {
+        match self {
+            Self::Refresh => None,
+            Self::SelectBuddy(id) => Some(format!("Selecting {id}…")),
+            Self::EquipGear { slot, gear_id } => Some(match gear_id {
+                Some(id) => format!("Equipping {id} ({slot})…"),
+                None => format!("Clearing {slot}…"),
+            }),
+            Self::SetBrain(brain) => Some(format!("Switching brain to {}…", brain.as_str())),
+            Self::Care(action) => Some(
+                match action {
+                    CareAction::Pet => "Petting buddy…",
+                    CareAction::Feed => "Feeding buddy…",
+                    CareAction::Play => "Playing with buddy…",
+                    CareAction::Nap => "Tucking buddy in…",
+                    CareAction::Wake => "Waking buddy up…",
+                }
+                .to_owned(),
+            ),
+            Self::PackReload => Some("Reloading ~/.owo/buddy packs…".to_owned()),
+            Self::SetConfigBatch(entries) => {
+                if entries.len() == 1 {
+                    match (entries[0].0.as_str(), &entries[0].1) {
+                        ("buddy.enabled", Value::Bool(true)) => Some("Enabling buddy…".to_owned()),
+                        ("buddy.enabled", Value::Bool(false)) => Some("Hiding buddy…".to_owned()),
+                        ("display.audio", Value::Bool(true)) => {
+                            Some("Enabling buddy audio…".to_owned())
+                        }
+                        ("display.audio", Value::Bool(false)) => {
+                            Some("Muting buddy audio…".to_owned())
+                        }
+                        ("display.biome", Value::String(biome)) => {
+                            Some(format!("Switching biome to {biome}…"))
+                        }
+                        (key, _) => Some(format!("Updating {key}…")),
+                    }
+                } else {
+                    Some("Updating settings…".to_owned())
                 }
             }
-            if snap.active_biome_palette.is_none() {
-                snap.active_biome_palette = amb.active_biome_palette;
+            Self::SetMinimalFocusMode => Some("Switching to minimal clean focus…".to_owned()),
+        }
+    }
+
+    /// Returns completion feedback shown once this command commits on `owod`.
+    #[must_use]
+    pub fn completed_feedback(&self) -> Option<String> {
+        match self {
+            Self::Refresh => None,
+            Self::SelectBuddy(id) => Some(format!("Selected {id}")),
+            Self::EquipGear { slot, gear_id } => Some(match gear_id {
+                Some(id) => format!("Equipped {id} ({slot})"),
+                None => format!("Cleared {slot}"),
+            }),
+            Self::SetBrain(brain) => Some(format!("Brain: {}", brain.as_str())),
+            Self::Care(action) => Some(
+                match action {
+                    CareAction::Pet => "Petted buddy",
+                    CareAction::Feed => "Fed buddy",
+                    CareAction::Play => "Played with buddy",
+                    CareAction::Nap => "Tucked buddy in",
+                    CareAction::Wake => "Woke buddy up",
+                }
+                .to_owned(),
+            ),
+            Self::PackReload => Some("Reloaded ~/.owo/buddy packs".to_owned()),
+            Self::SetConfigBatch(entries) => {
+                if entries.len() == 1 {
+                    match (entries[0].0.as_str(), &entries[0].1) {
+                        ("buddy.enabled", Value::Bool(true)) => Some("Buddy enabled".to_owned()),
+                        ("buddy.enabled", Value::Bool(false)) => Some("Buddy hidden".to_owned()),
+                        ("display.audio", Value::Bool(true)) => Some("Buddy audio on".to_owned()),
+                        ("display.audio", Value::Bool(false)) => {
+                            Some("Buddy audio muted".to_owned())
+                        }
+                        ("display.biome", Value::String(biome)) => Some(format!("Biome: {biome}")),
+                        (key, _) => Some(format!("Updated {key}")),
+                    }
+                } else {
+                    Some(format!("Updated {} settings", entries.len()))
+                }
             }
-            snap.active_buddy_label = amb.active_buddy_label;
-            snap.pose = amb.pose;
-            snap.animation = amb.animation;
-            snap.quip = amb.quip;
-            snap.marker = amb.marker;
-            snap.sleeping = amb.sleeping;
-            snap.stats = amb.stats;
-            if let Some(h) = ambient_explicit_hearts {
-                snap.stats.hearts = h;
+            Self::SetMinimalFocusMode => {
+                Some("Minimal clean focus (slate-dark, Buddy hidden; Helper online)".to_owned())
             }
         }
-        let status_biome = snap.display_biome.clone();
+    }
+}
+
+/// Canonical atomic multi-key entries for `SetMinimalFocusMode`.
+#[must_use]
+pub fn minimal_focus_config_entries() -> Vec<(String, Value)> {
+    vec![
+        (
+            "display.biome".to_owned(),
+            Value::String(DEFAULT_STUDIO_BIOME.to_owned()),
+        ),
+        ("buddy.enabled".to_owned(), Value::Bool(false)),
+    ]
+}
+
+/// Validates and serializes a single atomic `config.set` batch payload (`PROG-064`).
+pub fn build_config_set_batch_params(
+    entries: &[(String, Value)],
+) -> Result<Map<String, Value>, BuddyError> {
+    if entries.is_empty() {
+        return Err(BuddyError::InvalidParams(
+            "config.set batch requires at least one entry".into(),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut wire_entries = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(BuddyError::InvalidParams(
+                "config.set entry key must not be empty".into(),
+            ));
+        }
+        if !seen.insert(trimmed) {
+            return Err(BuddyError::InvalidParams(format!(
+                "duplicate config.set key '{trimmed}' in batch"
+            )));
+        }
+        wire_entries.push(json!({ "key": trimmed, "value": value }));
+    }
+    let mut params = Map::new();
+    params.insert("entries".into(), Value::Array(wire_entries));
+    Ok(params)
+}
+
+/// Projects live `buddy.status`, `buddy.list`, `config.get`, `service.health`, and `state.get`
+/// responses into a [`BuddyStudioSnapshot`] without overwriting running fields with saved config.
+#[must_use]
+pub fn project_studio_snapshot(
+    status: &Map<String, Value>,
+    list: &Map<String, Value>,
+    cfg_res: Option<&Map<String, Value>>,
+    health_res: Option<&Map<String, Value>>,
+    all_state_entries: &[Value],
+) -> BuddyStudioSnapshot {
+    let ambient_payload = all_state_entries
+        .iter()
+        .find(|entry| {
+            entry.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID)
+                && entry.get("key").and_then(Value::as_str) == Some(STATE_KEY_AMBIENT)
+        })
+        .and_then(|e| e.get("payload"))
+        .cloned();
+    let ambient_explicit_hearts = ambient_payload
+        .as_ref()
+        .and_then(|p| p.get("hearts"))
+        .and_then(Value::as_u64)
+        .map(|h| h.min(u64::from(HEARTS_MAX)) as u8);
+    let ambient_explicit_habitat_active = ambient_payload
+        .as_ref()
+        .and_then(|p| p.get("habitat_active"))
+        .and_then(Value::as_bool);
+    let ambient: Option<AmbientBuddyState> =
+        ambient_payload.and_then(|payload| serde_json::from_value(payload).ok());
+
+    let mut snap = BuddyStudioSnapshot {
+        connected: true,
+        fleet_health: summarize_fleet_health(health_res, all_state_entries),
+        ..BuddyStudioSnapshot::default()
+    };
+
+    if let Some(biome) = status.get("display_biome").and_then(Value::as_str) {
+        snap.display_biome = biome.to_owned();
+    }
+    if let Some(enabled) = status.get("buddy_enabled").and_then(Value::as_bool) {
+        snap.buddy_enabled = enabled;
+    }
+    let mut saw_habitat_active = false;
+    if let Some(active) = status.get("habitat_active").and_then(Value::as_bool) {
+        snap.habitat_active = active;
+        saw_habitat_active = true;
+    }
+    if let Some(pal_val) = status.get("active_biome_palette") {
+        if let Ok(parsed) = serde_json::from_value::<PublishedBiomePalette>(pal_val.clone()) {
+            snap.active_biome_palette = Some(parsed);
+        }
+    }
+    if let Some(audio) = status
+        .get("audio")
+        .and_then(|a| a.get("display_audio_enabled"))
+        .and_then(Value::as_bool)
+    {
+        snap.display_audio = audio;
+    }
+    if let Some(id) = status.get("active_buddy_id").and_then(Value::as_str) {
+        snap.active_buddy_id = id.to_owned();
+    }
+    if let Some(brain_val) = status.get("brain").and_then(Value::as_str) {
+        if let Ok(parsed) = BrainKind::parse(brain_val) {
+            snap.brain = parsed;
+        }
+    }
+    if let Some(loaded) = status.get("model_loaded").and_then(Value::as_bool) {
+        snap.model_loaded = loaded;
+    }
+    snap.model_name = status
+        .get("model_name")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    if let Some(dev) = status.get("inference_device").and_then(Value::as_str) {
+        snap.inference_device = dev.to_owned();
+    }
+    snap.fallback_reason = status
+        .get("fallback_reason")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    if let Some(stats_val) = status.get("stats") {
+        if let Ok(parsed_stats) = serde_json::from_value::<TamagotchiStats>(stats_val.clone()) {
+            snap.stats = parsed_stats;
+        }
+    }
+    if let Some(hearts) = status.get("hearts").and_then(Value::as_u64) {
+        snap.stats.hearts = hearts.min(u64::from(HEARTS_MAX)) as u8;
+    }
+    if let Some(pack_idx) = status.get("pack_index") {
+        if let Some(rev) = pack_idx.get("pack_rev").and_then(Value::as_u64) {
+            snap.pack_rev = rev;
+        }
+        if let Some(biomes) = pack_idx.get("biome_ids").and_then(Value::as_array) {
+            snap.available_biomes =
+                resolve_available_biomes(biomes.iter().filter_map(Value::as_str));
+        }
+    }
+
+    if let Some(amb) = ambient {
         if !saw_habitat_active {
-            snap.habitat_active =
-                snap.buddy_enabled && !is_fallback_minimal_biome(&snap.display_biome);
+            if let Some(active) = ambient_explicit_habitat_active {
+                snap.habitat_active = active;
+                saw_habitat_active = true;
+            }
         }
+        if snap.active_biome_palette.is_none() {
+            snap.active_biome_palette = amb.active_biome_palette;
+        }
+        snap.active_buddy_label = amb.active_buddy_label;
+        snap.pose = amb.pose;
+        snap.animation = amb.animation;
+        snap.quip = amb.quip;
+        snap.marker = amb.marker;
+        snap.sleeping = amb.sleeping;
+        snap.stats = amb.stats;
+        if let Some(h) = ambient_explicit_hearts {
+            snap.stats.hearts = h;
+        }
+    }
+    if !saw_habitat_active {
+        snap.habitat_active =
+            snap.buddy_enabled && !is_fallback_minimal_biome(&snap.display_biome);
+    }
 
-        if let Some(arr) = list.get("buddies").and_then(Value::as_array) {
-            for entry in arr {
-                let id = entry
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if id.is_empty() {
-                    continue;
-                }
-                let label = entry
+    if let Some(arr) = list.get("buddies").and_then(Value::as_array) {
+        for entry in arr {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if id.is_empty() {
+                continue;
+            }
+            let label = entry
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_owned();
+            let trait_label = entry
+                .get("trait")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let bio = entry
+                .get("bio")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let active = entry
+                .get("active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let stats = entry
+                .get("stats")
+                .and_then(|v| serde_json::from_value::<TamagotchiStats>(v.clone()).ok())
+                .unwrap_or_default();
+            let equipped_gear = entry
+                .get("equipped_gear")
+                .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+                .unwrap_or_default();
+            if active {
+                snap.active_buddy_label.clone_from(&label);
+            }
+            snap.buddies.push(BuddyListItem {
+                id,
+                label,
+                trait_label,
+                bio,
+                active,
+                stats,
+                equipped_gear,
+            });
+        }
+    }
+
+    if let Some(eq) = list.get("equipped_gear") {
+        if let Ok(parsed) = serde_json::from_value::<BTreeMap<String, String>>(eq.clone()) {
+            snap.equipped_gear = parsed;
+        }
+    }
+
+    if let Some(arr) = list.get("gear").and_then(Value::as_array) {
+        for entry in arr {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if id.is_empty() {
+                continue;
+            }
+            snap.gear.push(GearPackItem {
+                id: id.clone(),
+                label: entry
                     .get("label")
                     .and_then(Value::as_str)
                     .unwrap_or(&id)
-                    .to_owned();
-                let trait_label = entry
-                    .get("trait")
+                    .to_owned(),
+                slot: entry
+                    .get("slot")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let bio = entry
-                    .get("bio")
+                    .unwrap_or("hat")
+                    .to_owned(),
+                socket: entry
+                    .get("socket")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let active = entry
-                    .get("active")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let stats = entry
-                    .get("stats")
-                    .and_then(|v| serde_json::from_value::<TamagotchiStats>(v.clone()).ok())
-                    .unwrap_or_default();
-                let equipped_gear = entry
-                    .get("equipped_gear")
-                    .and_then(|v| {
-                        serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok()
-                    })
-                    .unwrap_or_default();
-                if active {
-                    snap.active_buddy_label.clone_from(&label);
-                }
-                snap.buddies.push(BuddyListItem {
-                    id,
-                    label,
-                    trait_label,
-                    bio,
-                    active,
-                    stats,
-                    equipped_gear,
-                });
-            }
+                    .unwrap_or("head_top")
+                    .to_owned(),
+            });
         }
-
-        if let Some(eq) = list.get("equipped_gear") {
-            if let Ok(parsed) = serde_json::from_value::<BTreeMap<String, String>>(eq.clone()) {
-                snap.equipped_gear = parsed;
-            }
-        }
-
-        if let Some(arr) = list.get("gear").and_then(Value::as_array) {
-            for entry in arr {
-                let id = entry
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if id.is_empty() {
-                    continue;
-                }
-                snap.gear.push(GearPackItem {
-                    id: id.clone(),
-                    label: entry
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&id)
-                        .to_owned(),
-                    slot: entry
-                        .get("slot")
-                        .and_then(Value::as_str)
-                        .unwrap_or("hat")
-                        .to_owned(),
-                    socket: entry
-                        .get("socket")
-                        .and_then(Value::as_str)
-                        .unwrap_or("head_top")
-                        .to_owned(),
-                });
-            }
-        }
-
-        let mut cfg_overrode_biome = false;
-        if let Some(biome) = cfg_map.get("display.biome").and_then(Value::as_str) {
-            cfg_overrode_biome = !biome.eq_ignore_ascii_case(&status_biome);
-            snap.display_biome = biome.to_owned();
-        }
-        if let Some(audio) = cfg_map.get("display.audio").and_then(Value::as_bool) {
-            snap.display_audio = audio;
-        }
-        if let Some(enabled) = cfg_map.get("buddy.enabled").and_then(Value::as_bool) {
-            snap.buddy_enabled = enabled;
-        }
-        if !snap.buddy_enabled {
-            snap.habitat_active = false;
-        } else if cfg_overrode_biome || !saw_habitat_active {
-            snap.habitat_active = !is_fallback_minimal_biome(&snap.display_biome);
-        }
-
-        Ok(snap)
     }
 
-    fn select_buddy(&self, buddy_id: &str) -> Result<(), BuddyError> {
-        let mut client = self.connect()?;
-        let mut args = Map::new();
-        args.insert("buddy_id".into(), Value::String(buddy_id.to_owned()));
-        let _ = Self::call_buddy(&mut client, "select", args, self.timeout)?;
-        Ok(())
+    // Record saved `owod` config separately without clobbering running `buddy.status` values.
+    if let Some(cfg) = cfg_res {
+        snap.saved_config.config_rev = cfg.get("config_rev").and_then(Value::as_u64);
+        if let Some(cfg_map) = cfg.get("config").and_then(Value::as_object) {
+            snap.saved_config.display_biome = cfg_map
+                .get("display.biome")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            snap.saved_config.buddy_enabled =
+                cfg_map.get("buddy.enabled").and_then(Value::as_bool);
+            snap.saved_config.display_audio =
+                cfg_map.get("display.audio").and_then(Value::as_bool);
+            snap.saved_config.brain = cfg_map
+                .get("buddy.brain")
+                .and_then(Value::as_str)
+                .and_then(|s| BrainKind::parse(s).ok());
+        }
     }
 
-    fn equip_gear(&self, slot: &str, gear_id: Option<&str>) -> Result<(), BuddyError> {
-        let mut client = self.connect()?;
-        let mut args = Map::new();
-        args.insert("slot".into(), Value::String(slot.to_owned()));
-        args.insert(
-            "gear_id".into(),
-            gear_id.map_or(Value::Null, |id| Value::String(id.to_owned())),
-        );
-        let _ = Self::call_buddy(&mut client, "equip", args, self.timeout)?;
-        Ok(())
-    }
-
-    fn set_brain(&self, brain: BrainKind) -> Result<(), BuddyError> {
-        let mut client = self.connect()?;
-        let mut args = Map::new();
-        args.insert("brain".into(), Value::String(brain.as_str().to_owned()));
-        let _ = Self::call_buddy(&mut client, "set_brain", args, self.timeout)?;
-        let mut cfg = Map::new();
-        cfg.insert(
-            "entries".into(),
-            json!([{ "key": "buddy.brain", "value": brain.as_str() }]),
-        );
-        let _ = client.call("config.set", cfg)?;
-        Ok(())
-    }
-
-    fn send_care(&self, action: CareAction) -> Result<(), BuddyError> {
-        let mut client = self.connect()?;
-        let action_val = serde_json::to_value(action)
-            .map_err(|err| BuddyError::json("serialize CareAction", err))?;
-        let mut args = Map::new();
-        args.insert("action".into(), action_val);
-        let _ = Self::call_buddy(&mut client, "care", args, self.timeout)?;
-        Ok(())
-    }
-
-    fn pack_reload(&self) -> Result<(), BuddyError> {
-        let mut client = self.connect()?;
-        let _ = Self::call_buddy(&mut client, "pack_reload", Map::new(), self.timeout)?;
-        Ok(())
-    }
-
-    fn set_config(&self, key: &str, value: Value) -> Result<(), BuddyError> {
-        let mut client = self.connect()?;
-        let mut cfg = Map::new();
-        cfg.insert("entries".into(), json!([{ "key": key, "value": value }]));
-        let _ = client.call("config.set", cfg)?;
-        Ok(())
-    }
+    snap
 }
 
-/// Result of one background sync/reconnect poll against `owod`.
+/// Result of one background sync/reconnect step against `owod`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StudioSyncOutcome {
     /// Successfully synced live `BuddyService` + `owod` snapshot.
@@ -1323,33 +1376,1004 @@ pub enum StudioSyncOutcome {
     Disconnected(String),
 }
 
-/// Executes one sync/reconnect step off the UI thread.
-///
-/// `ensure_embedded_service` is called whenever `owod` is reachable and no `service_id = "buddy"`
-/// provider is currently registered (e.g. after `owod`/`owo-buddyd` restarts).
-pub fn step_studio_sync<F>(
-    transport: &dyn StudioControlTransport,
-    mut ensure_embedded_service: F,
-) -> StudioSyncOutcome
-where
-    F: FnMut() -> bool,
-{
-    match transport.is_buddy_registered() {
-        Ok(true) => {}
-        Ok(false) => {
-            if !ensure_embedded_service() {
-                return StudioSyncOutcome::Disconnected(
-                    "buddy service is not yet registered on owod".to_owned(),
-                );
-            }
+/// Versioned update published by [`StudioControlSession`] back to the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudioSessionUpdate {
+    pub revision: u64,
+    pub completed_command_id: u64,
+    pub outcome: StudioSyncOutcome,
+    pub feedback: Option<String>,
+    pub command_error: Option<String>,
+}
+
+/// Callback invoked off the UI thread whenever [`StudioControlSession`] publishes a fresh update.
+pub type SessionWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Optional callback invoked on the background worker thread when `owod` is reachable but
+/// `service_id = "buddy"` is not yet registered.
+pub type EnsureEmbeddedServiceFn = Box<dyn FnMut(&AtomicBool) -> bool + Send>;
+
+/// Configuration for launching a persistent background [`StudioControlSession`].
+pub struct StudioSessionConfig {
+    pub socket_path: PathBuf,
+    pub connect_timeout: Duration,
+    pub rpc_timeout: Duration,
+    pub reconnect_backoff: Duration,
+    pub on_update: Option<SessionWakeCallback>,
+    pub ensure_embedded_service: Option<EnsureEmbeddedServiceFn>,
+}
+
+impl StudioSessionConfig {
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            connect_timeout: STUDIO_POLL_TIMEOUT,
+            rpc_timeout: STUDIO_RPC_TIMEOUT,
+            reconnect_backoff: STUDIO_RECONNECT_BACKOFF,
+            on_update: None,
+            ensure_embedded_service: None,
         }
-        Err(err) => return StudioSyncOutcome::Disconnected(err.to_string()),
     }
 
-    match transport.fetch_snapshot() {
-        Ok(snap) => StudioSyncOutcome::Connected(Box::new(snap)),
-        Err(err) => StudioSyncOutcome::Disconnected(err.to_string()),
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, rpc_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout.max(Duration::from_millis(50));
+        self.rpc_timeout = rpc_timeout.max(Duration::from_millis(50));
+        self
     }
+
+    #[must_use]
+    pub fn with_reconnect_backoff(mut self, reconnect_backoff: Duration) -> Self {
+        self.reconnect_backoff = reconnect_backoff.max(Duration::from_millis(20));
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_update(mut self, on_update: SessionWakeCallback) -> Self {
+        self.on_update = Some(on_update);
+        self
+    }
+
+    #[must_use]
+    pub fn with_ensure_embedded_service(mut self, ensure: EnsureEmbeddedServiceFn) -> Self {
+        self.ensure_embedded_service = Some(ensure);
+        self
+    }
+}
+
+struct StudioSessionState {
+    next_command_id: u64,
+    queue: VecDeque<(u64, StudioCommand)>,
+    revision: u64,
+    completed_command_id: u64,
+    latest: Option<StudioSessionUpdate>,
+}
+
+struct StudioSessionShared {
+    state: Mutex<StudioSessionState>,
+    condvar: Condvar,
+    shutdown: Arc<AtomicBool>,
+    connect_count: Arc<AtomicU64>,
+    wake_waker: WakePipeWaker,
+    on_update: Option<SessionWakeCallback>,
+}
+
+impl StudioSessionShared {
+    fn publish(
+        &self,
+        completed_command_id: u64,
+        outcome: StudioSyncOutcome,
+        feedback: Option<String>,
+        command_error: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.revision = guard.revision.saturating_add(1);
+            guard.completed_command_id = guard.completed_command_id.max(completed_command_id);
+            let update = StudioSessionUpdate {
+                revision: guard.revision,
+                completed_command_id: guard.completed_command_id,
+                outcome,
+                feedback,
+                command_error,
+            };
+            guard.latest = Some(update);
+            self.condvar.notify_all();
+        }
+        if let Some(ref cb) = self.on_update {
+            cb();
+        }
+    }
+
+    fn pop_command(&self) -> Option<(u64, StudioCommand)> {
+        self.state.lock().ok()?.queue.pop_front()
+    }
+
+    fn has_queued_commands(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| !g.queue.is_empty())
+            .unwrap_or(false)
+    }
+}
+
+/// Persistent background `owod.sock` control session for `OwO Buddy.app` Studio UI and headless tests.
+///
+/// Owns a single reused full-duplex [`DaemonHost`] on one background thread driven by [`FdPoller`]
+/// and [`WakePipe`]: `0 Hz` idle wakeups when connected, reactive `state.watch` + `events.subscribe`,
+/// FIFO serialized mutations, and strictly non-blocking [`Self::enqueue`] on the caller thread.
+pub struct StudioControlSession {
+    shared: Arc<StudioSessionShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl StudioControlSession {
+    /// Spawns the persistent background worker thread immediately without touching `owod.sock` on
+    /// the caller thread.
+    pub fn start(config: StudioSessionConfig) -> Result<Self, BuddyError> {
+        let wake_pipe = WakePipe::new()?;
+        let wake_waker = wake_pipe.waker();
+        let shared = Arc::new(StudioSessionShared {
+            state: Mutex::new(StudioSessionState {
+                next_command_id: 1,
+                queue: VecDeque::new(),
+                revision: 0,
+                completed_command_id: 0,
+                latest: None,
+            }),
+            condvar: Condvar::new(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            connect_count: Arc::new(AtomicU64::new(0)),
+            wake_waker,
+            on_update: config.on_update,
+        });
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("owo-buddy-studio-session".to_owned())
+            .spawn(move || {
+                run_studio_session_worker(
+                    config.socket_path,
+                    config.connect_timeout,
+                    config.rpc_timeout,
+                    config.reconnect_backoff,
+                    config.ensure_embedded_service,
+                    wake_pipe,
+                    worker_shared,
+                );
+            })
+            .map_err(|err| BuddyError::io("spawn studio session worker", err))?;
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    /// Enqueues a typed [`StudioCommand`] without blocking on socket I/O.
+    ///
+    /// Returns the monotonic command ID assigned to this intent. Fails closed with
+    /// [`BuddyError::Conflict`] if the session is shutting down or the bounded queue is full.
+    pub fn enqueue(&self, cmd: StudioCommand) -> Result<u64, BuddyError> {
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            return Err(BuddyError::Conflict(
+                "studio control session is shutting down".into(),
+            ));
+        }
+        let cmd_id = {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| BuddyError::LockPoisoned)?;
+            if guard.queue.len() >= MAX_STUDIO_COMMAND_QUEUE {
+                return Err(BuddyError::Conflict(format!(
+                    "studio command queue full (max {MAX_STUDIO_COMMAND_QUEUE})"
+                )));
+            }
+            let id = guard.next_command_id;
+            guard.next_command_id = id.saturating_add(1);
+            guard.queue.push_back((id, cmd));
+            id
+        };
+        let _ = self.shared.wake_waker.wake();
+        Ok(cmd_id)
+    }
+
+    /// Returns the latest update if its monotonic revision exceeds `last_seen_rev`.
+    pub fn take_update(&self, last_seen_rev: &mut u64) -> Option<StudioSessionUpdate> {
+        let guard = self.shared.state.lock().ok()?;
+        if guard.revision <= *last_seen_rev {
+            return None;
+        }
+        *last_seen_rev = guard.revision;
+        guard.latest.clone()
+    }
+
+    /// Returns the most recently published update, if any.
+    #[must_use]
+    pub fn latest_update(&self) -> Option<StudioSessionUpdate> {
+        self.shared.state.lock().ok()?.latest.clone()
+    }
+
+    /// Waits on the session condvar until `completed_command_id >= cmd_id` or `timeout` elapses.
+    pub fn wait_for_command(
+        &self,
+        cmd_id: u64,
+        timeout: Duration,
+    ) -> Result<StudioSessionUpdate, BuddyError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| BuddyError::LockPoisoned)?;
+        loop {
+            if guard.completed_command_id >= cmd_id {
+                if let Some(ref latest) = guard.latest {
+                    return Ok(latest.clone());
+                }
+            }
+            if self.shared.shutdown.load(Ordering::Acquire) {
+                return Err(BuddyError::Conflict(
+                    "studio control session shut down before command completed".into(),
+                ));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(BuddyError::Ctl(CtlError::io(
+                    "wait_for_command timeout",
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out waiting for studio command #{cmd_id}"),
+                    ),
+                )));
+            };
+            let (next_guard, _) = self
+                .shared
+                .condvar
+                .wait_timeout(guard, remaining)
+                .map_err(|_| BuddyError::LockPoisoned)?;
+            guard = next_guard;
+        }
+    }
+
+    /// Waits on the session condvar for any update with `revision > *last_seen_rev`.
+    pub fn wait_for_update(
+        &self,
+        last_seen_rev: &mut u64,
+        timeout: Duration,
+    ) -> Option<StudioSessionUpdate> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.shared.state.lock().ok()?;
+        loop {
+            if guard.revision > *last_seen_rev {
+                *last_seen_rev = guard.revision;
+                return guard.latest.clone();
+            }
+            if self.shared.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let (next_guard, _) = self.shared.condvar.wait_timeout(guard, remaining).ok()?;
+            guard = next_guard;
+        }
+    }
+
+    /// Returns the total count of persistent `owod.sock` connections established by this session.
+    #[must_use]
+    pub fn connect_count(&self) -> u64 {
+        self.shared.connect_count.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once shutdown has been requested.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shared.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Signals the background worker thread to stop promptly.
+    pub fn shutdown(&self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        let _ = self.shared.wake_waker.wake();
+        self.shared.condvar.notify_all();
+    }
+}
+
+impl Drop for StudioControlSession {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct PersistentStudioConn {
+    host: DaemonHost<UnixStream>,
+    stream_fd: RawFd,
+    buddy_registered: bool,
+}
+
+enum StreamDrainOutcome {
+    Idle,
+    EventsSeen,
+    Exited,
+}
+
+fn connect_persistent_session(
+    socket_path: &Path,
+    connect_timeout: Duration,
+    rpc_timeout: Duration,
+) -> Result<PersistentStudioConn, BuddyError> {
+    let pid = std::process::id().max(1);
+    let hello = HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("owo-buddy-studio-{pid}"),
+        },
+        capabilities: vec![
+            "commands".into(),
+            "state".into(),
+            "events".into(),
+            "config.set".into(),
+        ],
+        features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
+        required_features: Vec::new(),
+    };
+    let mut host = DaemonHost::connect(
+        socket_path,
+        connect_timeout,
+        &PeerAuthPolicy::default(),
+        &hello,
+        SyncCursor::new(),
+    )?;
+    host.set_drain_unexpected_stream_fds(true);
+    let _ = host.call("state.watch", Map::new())?;
+    let mut ev_params = Map::new();
+    ev_params.insert("topics".into(), json!(["buddy.*", "config.changed"]));
+    let _ = host.call("events.subscribe", ev_params)?;
+    host.stream_mut()
+        .set_read_timeout(Some(rpc_timeout))
+        .map_err(|err| BuddyError::io("set studio rpc read_timeout", err))?;
+    host.stream_mut()
+        .set_write_timeout(Some(rpc_timeout))
+        .map_err(|err| BuddyError::io("set studio rpc write_timeout", err))?;
+    let stream_fd = host.raw_fd().ok_or_else(|| {
+        BuddyError::Ctl(CtlError::InvalidFrame(
+            "studio control host missing raw fd".into(),
+        ))
+    })?;
+    Ok(PersistentStudioConn {
+        host,
+        stream_fd,
+        buddy_registered: false,
+    })
+}
+
+fn call_buddy_on_host(
+    host: &mut DaemonHost<UnixStream>,
+    action: &str,
+    arguments: Map<String, Value>,
+    timeout: Duration,
+) -> Result<Map<String, Value>, BuddyError> {
+    let timeout_ms = u64::try_from(timeout.as_millis())
+        .unwrap_or(3_000)
+        .clamp(100, 30_000);
+    let params = ServiceCallParams {
+        service_id: BUDDY_SERVICE_ID.to_owned(),
+        action: action.to_owned(),
+        arguments,
+        timeout_ms: Some(timeout_ms),
+        call_stack: Vec::new(),
+        deadline_unix_ms: None,
+        idempotency_key: None,
+        target_host: None,
+        approval_token: None,
+    };
+    let map = match serde_json::to_value(&params)
+        .map_err(|err| BuddyError::json("serialize service.call", err))?
+    {
+        Value::Object(m) => m,
+        _ => {
+            return Err(BuddyError::InvalidParams(
+                "service.call params must serialize as JSON object".into(),
+            ));
+        }
+    };
+    Ok(host.call("service.call", map)?)
+}
+
+fn is_buddy_registered_on_host(host: &mut DaemonHost<UnixStream>) -> Result<bool, BuddyError> {
+    let res = host.call("service.discover", Map::new())?;
+    let found = res
+        .get("products")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|entry| {
+                entry.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID)
+            })
+        });
+    Ok(found)
+}
+
+fn fetch_snapshot_on_host(
+    host: &mut DaemonHost<UnixStream>,
+    rpc_timeout: Duration,
+) -> Result<BuddyStudioSnapshot, BuddyError> {
+    let status = call_buddy_on_host(host, "status", Map::new(), rpc_timeout)?;
+    let list = call_buddy_on_host(host, "list", Map::new(), rpc_timeout)?;
+    let cfg_res = host.call("config.get", Map::new())?;
+    let health_res = host.call("service.health", Map::new()).ok();
+    let all_state_entries: Vec<Value> = host
+        .call("state.get", Map::new())
+        .ok()
+        .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    Ok(project_studio_snapshot(
+        &status,
+        &list,
+        Some(&cfg_res),
+        health_res.as_ref(),
+        &all_state_entries,
+    ))
+}
+
+fn execute_studio_command_on_host(
+    host: &mut DaemonHost<UnixStream>,
+    cmd: &StudioCommand,
+    rpc_timeout: Duration,
+) -> Result<(), BuddyError> {
+    match cmd {
+        StudioCommand::Refresh => Ok(()),
+        StudioCommand::SelectBuddy(buddy_id) => {
+            let mut args = Map::new();
+            args.insert("buddy_id".into(), Value::String(buddy_id.clone()));
+            let _ = call_buddy_on_host(host, "select", args, rpc_timeout)?;
+            Ok(())
+        }
+        StudioCommand::EquipGear { slot, gear_id } => {
+            let mut args = Map::new();
+            args.insert("slot".into(), Value::String(slot.clone()));
+            args.insert(
+                "gear_id".into(),
+                gear_id
+                    .as_ref()
+                    .map_or(Value::Null, |id| Value::String(id.clone())),
+            );
+            let _ = call_buddy_on_host(host, "equip", args, rpc_timeout)?;
+            Ok(())
+        }
+        StudioCommand::SetBrain(brain) => {
+            // Single-owner convergence: `BuddyService::action_set_brain` owns persisting
+            // `buddy.brain` to both `buddy.db` and `owod` `config_kv`.
+            let mut args = Map::new();
+            args.insert("brain".into(), Value::String(brain.as_str().to_owned()));
+            let _ = call_buddy_on_host(host, "set_brain", args, rpc_timeout)?;
+            Ok(())
+        }
+        StudioCommand::Care(action) => {
+            let action_val = serde_json::to_value(action)
+                .map_err(|err| BuddyError::json("serialize CareAction", err))?;
+            let mut args = Map::new();
+            args.insert("action".into(), action_val);
+            let _ = call_buddy_on_host(host, "care", args, rpc_timeout)?;
+            Ok(())
+        }
+        StudioCommand::PackReload => {
+            let _ = call_buddy_on_host(host, "pack_reload", Map::new(), rpc_timeout)?;
+            Ok(())
+        }
+        StudioCommand::SetConfigBatch(entries) => {
+            let cfg = build_config_set_batch_params(entries)?;
+            let _ = host.call("config.set", cfg)?;
+            Ok(())
+        }
+        StudioCommand::SetMinimalFocusMode => {
+            let cfg = build_config_set_batch_params(&minimal_focus_config_entries())?;
+            let _ = host.call("config.set", cfg)?;
+            Ok(())
+        }
+    }
+}
+
+fn is_transport_disconnect_error(err: &BuddyError) -> bool {
+    match err {
+        BuddyError::Ctl(ctl) => {
+            ctl.is_peer_closed()
+                || owo_ctl::is_security_error(ctl)
+                || matches!(ctl, CtlError::Io { .. } | CtlError::InvalidFrame(_))
+        }
+        BuddyError::Io { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_buddy_unavailable_error(err: &BuddyError) -> bool {
+    match err {
+        BuddyError::Ctl(CtlError::Remote(obj)) => matches!(obj.code, ErrorCode::Unavailable),
+        _ => false,
+    }
+}
+
+fn drain_buffered_or_readable_events(
+    host: &mut DaemonHost<UnixStream>,
+    stream_fd: RawFd,
+    read_one_from_wire: bool,
+) -> StreamDrainOutcome {
+    let mut saw_notify = false;
+    let mut force_first = read_one_from_wire;
+    loop {
+        if !force_first && !host.has_pending() {
+            match wait_ready(stream_fd, PollInterest::Readable, Duration::ZERO) {
+                Ok(ready) if ready.readable => {}
+                Ok(ready) if ready.hangup => {
+                    return StreamDrainOutcome::Exited;
+                }
+                _ => break,
+            }
+        }
+        force_first = false;
+        match host.next_event() {
+            Ok(HostEvent::Exit(_)) => return StreamDrainOutcome::Exited,
+            Ok(HostEvent::Notify { .. }) => saw_notify = true,
+            Ok(_) => {}
+            Err(_) => return StreamDrainOutcome::Exited,
+        }
+    }
+    if saw_notify {
+        StreamDrainOutcome::EventsSeen
+    } else {
+        StreamDrainOutcome::Idle
+    }
+}
+
+fn teardown_conn(poller: &mut FdPoller, conn: &mut Option<PersistentStudioConn>) {
+    if let Some(old) = conn.take() {
+        let _ = poller.deregister(old.stream_fd);
+    }
+}
+
+fn wait_wake_or_backoff(
+    poller: &mut FdPoller,
+    events: &mut Vec<PollEvent>,
+    wake_fd: RawFd,
+    tok_wake: usize,
+    backoff: Duration,
+) {
+    if poller.wait(events, Some(backoff)).is_ok() {
+        for ev in events.iter() {
+            if ev.token == tok_wake {
+                let _ = drain_wake_fd(wake_fd);
+            }
+        }
+    }
+}
+
+fn run_studio_session_worker(
+    socket_path: PathBuf,
+    connect_timeout: Duration,
+    rpc_timeout: Duration,
+    reconnect_backoff: Duration,
+    mut ensure_embedded_service: Option<EnsureEmbeddedServiceFn>,
+    wake_pipe: WakePipe,
+    shared: Arc<StudioSessionShared>,
+) {
+    const TOK_WAKE: usize = 1;
+    const TOK_STREAM: usize = 2;
+
+    let Ok(mut poller) = FdPoller::new() else {
+        shared.publish(
+            0,
+            StudioSyncOutcome::Disconnected("failed to create studio FdPoller".into()),
+            None,
+            Some("failed to create studio FdPoller".into()),
+        );
+        return;
+    };
+    let wake_fd = wake_pipe.read_fd();
+    if poller.register_read(wake_fd, TOK_WAKE).is_err() {
+        return;
+    }
+
+    let mut conn: Option<PersistentStudioConn> = None;
+    let mut initial_sync_done = false;
+    let mut dirty_from_watch = false;
+    let mut completed_cmd_id: u64 = 0;
+    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
+
+    while !shared.shutdown.load(Ordering::Acquire) {
+        let next_cmd = shared.pop_command();
+
+        if conn.is_none() {
+            match connect_persistent_session(&socket_path, connect_timeout, rpc_timeout) {
+                Ok(new_conn) => {
+                    if poller.register_read(new_conn.stream_fd, TOK_STREAM).is_err() {
+                        if let Some((cmd_id, _)) = next_cmd {
+                            completed_cmd_id = completed_cmd_id.max(cmd_id);
+                        }
+                        shared.publish(
+                            completed_cmd_id,
+                            StudioSyncOutcome::Disconnected(
+                                "failed to register studio socket on FdPoller".into(),
+                            ),
+                            None,
+                            None,
+                        );
+                        wait_wake_or_backoff(
+                            &mut poller,
+                            &mut events,
+                            wake_fd,
+                            TOK_WAKE,
+                            reconnect_backoff,
+                        );
+                        continue;
+                    }
+                    shared.connect_count.fetch_add(1, Ordering::AcqRel);
+                    conn = Some(new_conn);
+                    initial_sync_done = false;
+                    dirty_from_watch = false;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let cmd_err = next_cmd.as_ref().map(|_| msg.clone());
+                    if let Some((cmd_id, _)) = next_cmd {
+                        completed_cmd_id = completed_cmd_id.max(cmd_id);
+                    }
+                    shared.publish(
+                        completed_cmd_id,
+                        StudioSyncOutcome::Disconnected(msg),
+                        None,
+                        cmd_err,
+                    );
+                    if shared.has_queued_commands() {
+                        continue;
+                    }
+                    if !shared.shutdown.load(Ordering::Acquire) {
+                        wait_wake_or_backoff(
+                            &mut poller,
+                            &mut events,
+                            wake_fd,
+                            TOK_WAKE,
+                            reconnect_backoff,
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Ensure `service_id = "buddy"` is registered on the live persistent connection.
+        let mut need_backoff_wait = false;
+        let mut dropped_conn = false;
+        if let Some(active) = conn.as_mut() {
+            if !active.buddy_registered {
+                match is_buddy_registered_on_host(&mut active.host) {
+                    Ok(true) => {
+                        active.buddy_registered = true;
+                    }
+                    Ok(false) => {
+                        let spawned = ensure_embedded_service
+                            .as_mut()
+                            .is_some_and(|f| f(&shared.shutdown));
+                        if spawned {
+                            for _ in 0..EMBEDDED_REGISTER_POLL_ATTEMPTS {
+                                if shared.shutdown.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                match is_buddy_registered_on_host(&mut active.host) {
+                                    Ok(true) => {
+                                        active.buddy_registered = true;
+                                        break;
+                                    }
+                                    Ok(false) => {
+                                        thread::sleep(EMBEDDED_REGISTER_POLL_INTERVAL);
+                                    }
+                                    Err(err) => {
+                                        dropped_conn = true;
+                                        let msg = err.to_string();
+                                        let cmd_err = next_cmd.as_ref().map(|_| msg.clone());
+                                        if let Some((cmd_id, _)) = next_cmd {
+                                            completed_cmd_id = completed_cmd_id.max(cmd_id);
+                                        }
+                                        shared.publish(
+                                            completed_cmd_id,
+                                            StudioSyncOutcome::Disconnected(msg),
+                                            None,
+                                            cmd_err,
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !dropped_conn && !active.buddy_registered {
+                            let msg = "buddy service is not yet registered on owod".to_owned();
+                            let cmd_err = next_cmd.as_ref().map(|_| msg.clone());
+                            if let Some((cmd_id, _)) = next_cmd {
+                                completed_cmd_id = completed_cmd_id.max(cmd_id);
+                            }
+                            shared.publish(
+                                completed_cmd_id,
+                                StudioSyncOutcome::Disconnected(msg),
+                                None,
+                                cmd_err,
+                            );
+                            need_backoff_wait = true;
+                        }
+                    }
+                    Err(err) => {
+                        dropped_conn = true;
+                        let msg = err.to_string();
+                        let cmd_err = next_cmd.as_ref().map(|_| msg.clone());
+                        if let Some((cmd_id, _)) = next_cmd {
+                            completed_cmd_id = completed_cmd_id.max(cmd_id);
+                        }
+                        shared.publish(
+                            completed_cmd_id,
+                            StudioSyncOutcome::Disconnected(msg),
+                            None,
+                            cmd_err,
+                        );
+                    }
+                }
+            }
+        }
+        if dropped_conn {
+            teardown_conn(&mut poller, &mut conn);
+            if !shared.shutdown.load(Ordering::Acquire) && !shared.has_queued_commands() {
+                wait_wake_or_backoff(
+                    &mut poller,
+                    &mut events,
+                    wake_fd,
+                    TOK_WAKE,
+                    reconnect_backoff,
+                );
+            }
+            continue;
+        }
+        if need_backoff_wait {
+            if !shared.shutdown.load(Ordering::Acquire) && !shared.has_queued_commands() {
+                let _ = poller.wait(&mut events, Some(reconnect_backoff));
+                let mut stream_exited = false;
+                for ev in &events {
+                    if ev.token == TOK_WAKE {
+                        let _ = drain_wake_fd(wake_fd);
+                    } else if ev.token == TOK_STREAM {
+                        if let Some(active) = conn.as_mut() {
+                            if matches!(
+                                drain_buffered_or_readable_events(
+                                    &mut active.host,
+                                    active.stream_fd,
+                                    ev.readable,
+                                ),
+                                StreamDrainOutcome::Exited
+                            ) {
+                                stream_exited = true;
+                            }
+                        }
+                    }
+                }
+                if stream_exited {
+                    teardown_conn(&mut poller, &mut conn);
+                }
+            }
+            continue;
+        }
+
+        // Execute queued command or pending snapshot refresh on the single persistent connection.
+        let mut disconnect_after_step = false;
+        if let Some(active) = conn.as_mut() {
+            if let Some((cmd_id, cmd)) = next_cmd {
+                completed_cmd_id = completed_cmd_id.max(cmd_id);
+                let exec_res = execute_studio_command_on_host(&mut active.host, &cmd, rpc_timeout);
+                match exec_res {
+                    Ok(()) => {
+                        // Drain notifications buffered during the mutation RPC itself before
+                        // fetching the snapshot; any notification arriving DURING the read-only
+                        // `fetch_snapshot_on_host` below represents a newer state change and marks
+                        // `dirty_from_watch = true` so async `config.set -> buddy` updates never get lost.
+                        let pre_drain = drain_buffered_or_readable_events(
+                            &mut active.host,
+                            active.stream_fd,
+                            false,
+                        );
+                        if matches!(pre_drain, StreamDrainOutcome::Exited) {
+                            disconnect_after_step = true;
+                            shared.publish(
+                                completed_cmd_id,
+                                StudioSyncOutcome::Disconnected("owod connection closed".into()),
+                                None,
+                                Some("owod connection closed".into()),
+                            );
+                        } else {
+                            match fetch_snapshot_on_host(&mut active.host, rpc_timeout) {
+                                Ok(snap) => {
+                                    initial_sync_done = true;
+                                    match drain_buffered_or_readable_events(
+                                        &mut active.host,
+                                        active.stream_fd,
+                                        false,
+                                    ) {
+                                        StreamDrainOutcome::Idle => dirty_from_watch = false,
+                                        StreamDrainOutcome::EventsSeen => dirty_from_watch = true,
+                                        StreamDrainOutcome::Exited => {
+                                            dirty_from_watch = false;
+                                            disconnect_after_step = true;
+                                        }
+                                    }
+                                    shared.publish(
+                                        completed_cmd_id,
+                                        StudioSyncOutcome::Connected(Box::new(snap)),
+                                        cmd.completed_feedback(),
+                                        None,
+                                    );
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    if is_transport_disconnect_error(&err) {
+                                        disconnect_after_step = true;
+                                    } else if is_buddy_unavailable_error(&err) {
+                                        active.buddy_registered = false;
+                                    }
+                                    shared.publish(
+                                        completed_cmd_id,
+                                        StudioSyncOutcome::Disconnected(msg.clone()),
+                                        None,
+                                        Some(msg),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if is_transport_disconnect_error(&err) {
+                            disconnect_after_step = true;
+                            shared.publish(
+                                completed_cmd_id,
+                                StudioSyncOutcome::Disconnected(msg.clone()),
+                                None,
+                                Some(msg),
+                            );
+                        } else if is_buddy_unavailable_error(&err) {
+                            active.buddy_registered = false;
+                            shared.publish(
+                                completed_cmd_id,
+                                StudioSyncOutcome::Disconnected(msg.clone()),
+                                None,
+                                Some(msg),
+                            );
+                        } else {
+                            // Domain/validation error on a healthy connection: keep the persistent
+                            // socket alive and surface the error without claiming disconnect.
+                            match fetch_snapshot_on_host(&mut active.host, rpc_timeout) {
+                                Ok(snap) => {
+                                    initial_sync_done = true;
+                                    shared.publish(
+                                        completed_cmd_id,
+                                        StudioSyncOutcome::Connected(Box::new(snap)),
+                                        None,
+                                        Some(msg),
+                                    );
+                                }
+                                Err(fetch_err) => {
+                                    if is_transport_disconnect_error(&fetch_err) {
+                                        disconnect_after_step = true;
+                                    } else if is_buddy_unavailable_error(&fetch_err) {
+                                        active.buddy_registered = false;
+                                    }
+                                    shared.publish(
+                                        completed_cmd_id,
+                                        StudioSyncOutcome::Disconnected(fetch_err.to_string()),
+                                        None,
+                                        Some(msg),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !initial_sync_done || dirty_from_watch {
+                match fetch_snapshot_on_host(&mut active.host, rpc_timeout) {
+                    Ok(snap) => {
+                        initial_sync_done = true;
+                        match drain_buffered_or_readable_events(
+                            &mut active.host,
+                            active.stream_fd,
+                            false,
+                        ) {
+                            StreamDrainOutcome::Idle => dirty_from_watch = false,
+                            StreamDrainOutcome::EventsSeen => dirty_from_watch = true,
+                            StreamDrainOutcome::Exited => {
+                                dirty_from_watch = false;
+                                disconnect_after_step = true;
+                            }
+                        }
+                        shared.publish(
+                            completed_cmd_id,
+                            StudioSyncOutcome::Connected(Box::new(snap)),
+                            None,
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if is_transport_disconnect_error(&err) {
+                            disconnect_after_step = true;
+                        } else if is_buddy_unavailable_error(&err) {
+                            active.buddy_registered = false;
+                        }
+                        shared.publish(
+                            completed_cmd_id,
+                            StudioSyncOutcome::Disconnected(msg),
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        if disconnect_after_step {
+            teardown_conn(&mut poller, &mut conn);
+            continue;
+        }
+
+        if dirty_from_watch
+            || !initial_sync_done
+            || shared.has_queued_commands()
+            || shared.shutdown.load(Ordering::Acquire)
+        {
+            continue;
+        }
+
+        // Idle wait: `None` (0 Hz idle CPU) when connected with `buddy` online; bounded backoff otherwise.
+        let wait_timeout = match conn.as_ref() {
+            Some(c) if c.buddy_registered => None,
+            _ => Some(reconnect_backoff),
+        };
+        if poller.wait(&mut events, wait_timeout).is_err() {
+            continue;
+        }
+        let mut stream_disconnected = false;
+        for ev in &events {
+            if ev.token == TOK_WAKE {
+                let _ = drain_wake_fd(wake_fd);
+            } else if ev.token == TOK_STREAM {
+                if ev.hangup && !ev.readable {
+                    stream_disconnected = true;
+                } else if let Some(active) = conn.as_mut() {
+                    match drain_buffered_or_readable_events(
+                        &mut active.host,
+                        active.stream_fd,
+                        ev.readable,
+                    ) {
+                        StreamDrainOutcome::Idle => {}
+                        StreamDrainOutcome::EventsSeen => dirty_from_watch = true,
+                        StreamDrainOutcome::Exited => stream_disconnected = true,
+                    }
+                }
+            }
+        }
+        if stream_disconnected {
+            teardown_conn(&mut poller, &mut conn);
+            shared.publish(
+                completed_cmd_id,
+                StudioSyncOutcome::Disconnected("owod connection closed".into()),
+                None,
+                None,
+            );
+        }
+    }
+
+    teardown_conn(&mut poller, &mut conn);
+    let _ = poller.deregister(wake_fd);
+    drop(ensure_embedded_service);
 }
 
 fn is_fallback_minimal_biome(slug: &str) -> bool {
@@ -1372,6 +2396,7 @@ pub struct BuddyStudioViewModel {
     pub last_feedback: Option<String>,
     pub last_error: Option<String>,
     pub buddy_root_display: String,
+    pub pending_command_id: Option<u64>,
 }
 
 impl BuddyStudioViewModel {
@@ -1387,7 +2412,13 @@ impl BuddyStudioViewModel {
             last_feedback: None,
             last_error: None,
             buddy_root_display,
+            pending_command_id: None,
         }
+    }
+
+    #[must_use]
+    pub const fn is_mutation_pending(&self) -> bool {
+        self.pending_command_id.is_some()
     }
 
     #[must_use]
@@ -1451,7 +2482,13 @@ impl BuddyStudioViewModel {
         }
         match self.connection_state {
             StudioConnectionState::Connecting => "Connecting to owod…",
-            StudioConnectionState::Connected => "Synced via owod",
+            StudioConnectionState::Connected => {
+                if self.snapshot.has_saved_running_drift() {
+                    "Syncing saved settings…"
+                } else {
+                    "Synced via owod"
+                }
+            }
             StudioConnectionState::Disconnected => "Disconnected from owod (retrying…)",
         }
     }
@@ -1592,26 +2629,97 @@ impl BuddyStudioViewModel {
         }
     }
 
-    /// Switches to minimal clean focus (`display.biome = "slate-dark"`, `buddy.enabled = false`)
-    /// via `owod` `config.set` while keeping the Helper brain and Studio UI online.
-    pub fn set_minimal_focus_mode(
+    /// Builds an explicit `buddy.enabled` toggle intent, guarded against stale flips while a
+    /// prior mutation is still in flight.
+    #[must_use]
+    pub fn next_toggle_enabled_command(&self) -> Option<StudioCommand> {
+        if self.connection_state != StudioConnectionState::Connected || self.is_mutation_pending() {
+            return None;
+        }
+        Some(StudioCommand::set_buddy_enabled(
+            !self.snapshot.buddy_enabled,
+        ))
+    }
+
+    /// Builds an explicit `display.audio` toggle intent, guarded against stale flips while a
+    /// prior mutation is still in flight.
+    #[must_use]
+    pub fn next_toggle_audio_command(&self) -> Option<StudioCommand> {
+        if self.connection_state != StudioConnectionState::Connected || self.is_mutation_pending() {
+            return None;
+        }
+        Some(StudioCommand::set_display_audio(
+            !self.snapshot.display_audio,
+        ))
+    }
+
+    /// Builds an explicit next-biome intent, guarded against stale cycling while a prior
+    /// mutation is still in flight.
+    #[must_use]
+    pub fn next_cycle_biome_command(&self) -> Option<StudioCommand> {
+        if self.connection_state != StudioConnectionState::Connected || self.is_mutation_pending() {
+            return None;
+        }
+        let biomes = &self.snapshot.available_biomes;
+        if biomes.is_empty() {
+            return None;
+        }
+        let cur_idx = biomes
+            .iter()
+            .position(|b| b == &self.snapshot.display_biome)
+            .unwrap_or(0);
+        let next_biome = biomes[(cur_idx + 1) % biomes.len()].clone();
+        Some(StudioCommand::set_display_biome(next_biome))
+    }
+
+    /// Builds an explicit equip/unequip intent for gear row `index`, guarded against stale flips
+    /// while a prior mutation is still in flight.
+    #[must_use]
+    pub fn next_toggle_gear_command(&self, index: usize) -> Option<StudioCommand> {
+        if self.connection_state != StudioConnectionState::Connected || self.is_mutation_pending() {
+            return None;
+        }
+        let gear = self.snapshot.gear.get(index)?;
+        let equipped = self
+            .snapshot
+            .equipped_gear
+            .get(&gear.slot)
+            .is_some_and(|cur| cur == &gear.id);
+        let gear_id = if equipped {
+            None
+        } else {
+            Some(gear.id.clone())
+        };
+        Some(StudioCommand::EquipGear {
+            slot: gear.slot.clone(),
+            gear_id,
+        })
+    }
+
+    /// Records optimistic pending state for an already-enqueued command ID.
+    pub fn begin_pending_command(&mut self, cmd_id: u64, cmd: &StudioCommand) {
+        if !matches!(cmd, StudioCommand::Refresh) {
+            self.pending_command_id = Some(cmd_id);
+        }
+        if let Some(fb) = cmd.pending_feedback() {
+            self.last_feedback = Some(fb);
+        }
+        if self.connection_state == StudioConnectionState::Connected {
+            self.last_error = None;
+        }
+    }
+
+    /// Enqueues `cmd` non-blockingly onto `session` and updates optimistic pending UI feedback.
+    pub fn dispatch_command(
         &mut self,
-        transport: &dyn StudioControlTransport,
-    ) -> Result<(), BuddyError> {
-        transport
-            .set_config(
-                "display.biome",
-                Value::String(DEFAULT_STUDIO_BIOME.to_owned()),
-            )
-            .map_err(|e| self.record_transport_error(e))?;
-        transport
-            .set_config("buddy.enabled", Value::Bool(false))
-            .map_err(|e| self.record_transport_error(e))?;
-        self.snapshot.display_biome = DEFAULT_STUDIO_BIOME.to_owned();
-        self.snapshot.buddy_enabled = false;
-        self.last_feedback =
-            Some("Minimal clean focus (slate-dark, Buddy hidden; Helper online)".to_owned());
-        self.refresh(transport)
+        session: &StudioControlSession,
+        cmd: StudioCommand,
+    ) -> Result<u64, BuddyError> {
+        let cmd_id = session.enqueue(cmd.clone()).inspect_err(|err| {
+            self.last_error = Some(err.to_string());
+        })?;
+        self.begin_pending_command(cmd_id, &cmd);
+        Ok(cmd_id)
     }
 
     /// Applies one background sync outcome without self-exiting on minimal biomes.
@@ -1631,135 +2739,23 @@ impl BuddyStudioViewModel {
         }
     }
 
-    fn record_transport_error(&mut self, err: BuddyError) -> BuddyError {
-        self.snapshot.connected = false;
-        self.connection_state = StudioConnectionState::Disconnected;
-        self.last_error = Some(err.to_string());
-        err
-    }
-
-    pub fn refresh(&mut self, transport: &dyn StudioControlTransport) -> Result<(), BuddyError> {
-        match transport.fetch_snapshot() {
-            Ok(snap) => {
-                self.snapshot = snap;
-                self.snapshot.connected = true;
-                self.connection_state = StudioConnectionState::Connected;
-                self.last_error = None;
-                Ok(())
-            }
-            Err(err) => Err(self.record_transport_error(err)),
+    /// Applies one versioned [`StudioSessionUpdate`] from [`StudioControlSession`].
+    pub fn apply_session_update(&mut self, update: StudioSessionUpdate) {
+        if self
+            .pending_command_id
+            .is_some_and(|pending| update.completed_command_id >= pending)
+        {
+            self.pending_command_id = None;
         }
-    }
-
-    pub fn select_buddy(
-        &mut self,
-        transport: &dyn StudioControlTransport,
-        buddy_id: &str,
-    ) -> Result<(), BuddyError> {
-        transport
-            .select_buddy(buddy_id)
-            .map_err(|e| self.record_transport_error(e))?;
-        self.last_feedback = Some(format!("Selected {buddy_id}"));
-        self.refresh(transport)
-    }
-
-    pub fn equip_gear(
-        &mut self,
-        transport: &dyn StudioControlTransport,
-        slot: &str,
-        gear_id: Option<&str>,
-    ) -> Result<(), BuddyError> {
-        transport
-            .equip_gear(slot, gear_id)
-            .map_err(|e| self.record_transport_error(e))?;
-        self.last_feedback = Some(match gear_id {
-            Some(id) => format!("Equipped {id} ({slot})"),
-            None => format!("Cleared {slot}"),
-        });
-        self.refresh(transport)
-    }
-
-    pub fn set_brain(
-        &mut self,
-        transport: &dyn StudioControlTransport,
-        brain: BrainKind,
-    ) -> Result<(), BuddyError> {
-        transport
-            .set_brain(brain)
-            .map_err(|e| self.record_transport_error(e))?;
-        self.last_feedback = Some(format!("Brain: {}", brain.as_str()));
-        self.refresh(transport)
-    }
-
-    pub fn care(
-        &mut self,
-        transport: &dyn StudioControlTransport,
-        action: CareAction,
-    ) -> Result<(), BuddyError> {
-        transport
-            .send_care(action)
-            .map_err(|e| self.record_transport_error(e))?;
-        let label = match action {
-            CareAction::Pet => "Petted buddy",
-            CareAction::Feed => "Fed buddy",
-            CareAction::Play => "Played with buddy",
-            CareAction::Nap => "Tucked buddy in",
-            CareAction::Wake => "Woke buddy up",
-        };
-        self.last_feedback = Some(label.to_owned());
-        self.refresh(transport)
-    }
-
-    pub fn pack_reload(&mut self, transport: &dyn StudioControlTransport) -> Result<(), BuddyError> {
-        transport
-            .pack_reload()
-            .map_err(|e| self.record_transport_error(e))?;
-        self.last_feedback = Some("Reloaded ~/.owo/buddy packs".to_owned());
-        self.refresh(transport)
-    }
-
-    pub fn set_buddy_enabled(
-        &mut self,
-        transport: &dyn StudioControlTransport,
-        enabled: bool,
-    ) -> Result<(), BuddyError> {
-        transport
-            .set_config("buddy.enabled", Value::Bool(enabled))
-            .map_err(|e| self.record_transport_error(e))?;
-        self.last_feedback = Some(if enabled {
-            "Buddy enabled".to_owned()
-        } else {
-            "Buddy hidden".to_owned()
-        });
-        self.refresh(transport)
-    }
-
-    pub fn set_display_audio(
-        &mut self,
-        transport: &dyn StudioControlTransport,
-        enabled: bool,
-    ) -> Result<(), BuddyError> {
-        transport
-            .set_config("display.audio", Value::Bool(enabled))
-            .map_err(|e| self.record_transport_error(e))?;
-        self.last_feedback = Some(if enabled {
-            "Buddy audio on".to_owned()
-        } else {
-            "Buddy audio muted".to_owned()
-        });
-        self.refresh(transport)
-    }
-
-    pub fn set_display_biome(
-        &mut self,
-        transport: &dyn StudioControlTransport,
-        biome: &str,
-    ) -> Result<(), BuddyError> {
-        transport
-            .set_config("display.biome", Value::String(biome.to_owned()))
-            .map_err(|e| self.record_transport_error(e))?;
-        self.last_feedback = Some(format!("Biome: {biome}"));
-        self.refresh(transport)
+        self.apply_sync_outcome(update.outcome);
+        if let Some(err) = update.command_error {
+            self.last_error = Some(err);
+        } else if self.connection_state == StudioConnectionState::Connected {
+            self.last_error = None;
+            if let Some(fb) = update.feedback {
+                self.last_feedback = Some(fb);
+            }
+        }
     }
 }
 
@@ -1776,4 +2772,174 @@ pub fn display_buddy_root(path: &Path) -> String {
         }
     }
     path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_config_batch_serialization_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+        // Minimal focus batch serializes both keys into one atomic `entries` array.
+        let entries = minimal_focus_config_entries();
+        let params = build_config_set_batch_params(&entries)?;
+        assert_eq!(
+            params["entries"],
+            json!([
+                { "key": "display.biome", "value": "slate-dark" },
+                { "key": "buddy.enabled", "value": false }
+            ])
+        );
+
+        // Empty batch, empty key, and duplicate keys fail closed before sending (`PROG-064`).
+        assert!(matches!(
+            build_config_set_batch_params(&[]).err(),
+            Some(BuddyError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            build_config_set_batch_params(&[("   ".into(), json!(true))]).err(),
+            Some(BuddyError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            build_config_set_batch_params(&[
+                ("display.biome".into(), json!("space")),
+                ("display.biome".into(), json!("slate-dark")),
+            ])
+            .err(),
+            Some(BuddyError::InvalidParams(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn project_studio_snapshot_preserves_running_state_and_surfaces_saved_drift() {
+        let status: Map<String, Value> = match json!({
+            "display_biome": "ancient-temple",
+            "buddy_enabled": true,
+            "habitat_active": true,
+            "audio": { "display_audio_enabled": false },
+            "active_buddy_id": "pincer",
+            "brain": "code"
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let list: Map<String, Value> = match json!({ "buddies": [], "gear": [] }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let cfg_res: Map<String, Value> = match json!({
+            "config_rev": 7,
+            "config": {
+                "display.biome": "space",
+                "buddy.enabled": false,
+                "display.audio": true,
+                "buddy.brain": "off"
+            }
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+
+        let snap = project_studio_snapshot(&status, &list, Some(&cfg_res), None, &[]);
+        // Live running fields come strictly from `buddy.status`, NEVER overwritten by `config.get`.
+        assert_eq!(snap.display_biome, "ancient-temple");
+        assert!(snap.buddy_enabled);
+        assert!(snap.habitat_active);
+        assert!(!snap.display_audio);
+        assert_eq!(snap.brain, BrainKind::Code);
+        // Saved config fields preserve `owod`'s saved values separately and report drift honestly.
+        assert_eq!(snap.saved_config.config_rev, Some(7));
+        assert_eq!(snap.saved_config.display_biome.as_deref(), Some("space"));
+        assert_eq!(snap.saved_config.buddy_enabled, Some(false));
+        assert_eq!(snap.saved_config.display_audio, Some(true));
+        assert_eq!(snap.saved_config.brain, Some(BrainKind::Off));
+        assert!(snap.has_saved_running_drift());
+
+        let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".into());
+        vm.apply_sync_outcome(StudioSyncOutcome::Connected(Box::new(snap)));
+        assert_eq!(vm.header_feedback_text(), "Syncing saved settings…");
+
+        // Once saved and running converge, drift clears.
+        vm.snapshot.display_biome = "space".into();
+        vm.snapshot.buddy_enabled = false;
+        vm.snapshot.display_audio = true;
+        vm.snapshot.brain = BrainKind::Off;
+        assert!(!vm.snapshot.has_saved_running_drift());
+        assert_eq!(vm.header_feedback_text(), "Synced via owod");
+    }
+
+    #[test]
+    fn view_model_guards_stale_toggle_flips_while_mutation_in_flight() {
+        let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".into());
+        let mut snap = BuddyStudioSnapshot {
+            connected: true,
+            display_biome: "ancient-temple".into(),
+            buddy_enabled: true,
+            display_audio: false,
+            available_biomes: vec!["ancient-temple".into(), "space".into()],
+            gear: vec![GearPackItem {
+                id: "wizard-hat".into(),
+                label: "Wizard Hat".into(),
+                slot: "hat".into(),
+                socket: "head_top".into(),
+            }],
+            ..BuddyStudioSnapshot::default()
+        };
+        vm.apply_sync_outcome(StudioSyncOutcome::Connected(Box::new(snap.clone())));
+
+        let cmd1 = vm.next_toggle_enabled_command();
+        assert_eq!(cmd1, Some(StudioCommand::set_buddy_enabled(false)));
+
+        // While cmd #1 is in flight, relative toggles/cycles refuse to compute against stale state.
+        if let Some(ref c) = cmd1 {
+            vm.begin_pending_command(1, c);
+        }
+        assert!(vm.is_mutation_pending());
+        assert_eq!(vm.next_toggle_enabled_command(), None);
+        assert_eq!(vm.next_toggle_audio_command(), None);
+        assert_eq!(vm.next_cycle_biome_command(), None);
+        assert_eq!(vm.next_toggle_gear_command(0), None);
+
+        // An earlier update (`completed_command_id = 0`) does NOT release the guard.
+        vm.apply_session_update(StudioSessionUpdate {
+            revision: 2,
+            completed_command_id: 0,
+            outcome: StudioSyncOutcome::Connected(Box::new(snap.clone())),
+            feedback: None,
+            command_error: None,
+        });
+        assert!(vm.is_mutation_pending());
+        assert_eq!(vm.next_toggle_enabled_command(), None);
+
+        // Once cmd #1 completes with the updated snapshot, toggles unlock with fresh target state.
+        snap.buddy_enabled = false;
+        vm.apply_session_update(StudioSessionUpdate {
+            revision: 3,
+            completed_command_id: 1,
+            outcome: StudioSyncOutcome::Connected(Box::new(snap)),
+            feedback: Some("Buddy hidden".into()),
+            command_error: None,
+        });
+        assert!(!vm.is_mutation_pending());
+        assert_eq!(
+            vm.next_toggle_enabled_command(),
+            Some(StudioCommand::set_buddy_enabled(true))
+        );
+        assert_eq!(
+            vm.next_toggle_audio_command(),
+            Some(StudioCommand::set_display_audio(true))
+        );
+        assert_eq!(
+            vm.next_cycle_biome_command(),
+            Some(StudioCommand::set_display_biome("space"))
+        );
+        assert_eq!(
+            vm.next_toggle_gear_command(0),
+            Some(StudioCommand::EquipGear {
+                slot: "hat".into(),
+                gear_id: Some("wizard-hat".into()),
+            })
+        );
+    }
 }

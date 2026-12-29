@@ -4136,3 +4136,207 @@ fn same_millisecond_care_is_not_overwritten_by_stale_ambient_llm_rewrite(
 
     Ok(())
 }
+
+#[test]
+fn action_set_brain_converges_hub_config_kv_and_survives_restart(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("sb609");
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    let _ = write_pincer_buddy(&buddy_root, 1)?;
+
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut hub_server = HubServer::bind(&sock_path, hub)?;
+
+    let connect_client = |instance: &str| -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
+        let mut client = CtlClient::connect_with_policy(
+            &sock_path,
+            Duration::from_secs(5),
+            &PeerAuthPolicy::default(),
+        )?;
+        let pid = std::process::id().max(1);
+        let _ = client.handshake(&HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                service_id: None,
+                version: "2.0.0".into(),
+                pid,
+                instance_id: format!("{instance}-{pid}"),
+            },
+            capabilities: vec!["commands".into(), "state".into(), "config.set".into()],
+            features: Vec::new(),
+            required_features: Vec::new(),
+        })?;
+        Ok(client)
+    };
+
+    let call_buddy = |client: &mut CtlClient<UnixStream>,
+                      action: &str,
+                      arguments: Map<String, Value>|
+     -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+        let params = ServiceCallParams {
+            service_id: BUDDY_SERVICE_ID.to_owned(),
+            action: action.to_owned(),
+            arguments,
+            timeout_ms: Some(2_000),
+            call_stack: Vec::new(),
+            deadline_unix_ms: None,
+            idempotency_key: None,
+            target_host: None,
+            approval_token: None,
+        };
+        let Value::Object(map) = serde_json::to_value(&params)? else {
+            return Err("ServiceCallParams must serialize to object".into());
+        };
+        Ok(client.call("service.call", map)?)
+    };
+
+    // 1. Seed hub `config_kv["buddy.brain"] = "code"`.
+    {
+        let mut admin = connect_client("seed-609")?;
+        let mut set_map = Map::new();
+        set_map.insert(
+            "entries".into(),
+            json!([
+                { "key": "buddy.brain", "value": "code" }
+            ]),
+        );
+        let _ = admin.call("config.set", set_map)?;
+    }
+
+    type BuddyLoopHandle = (
+        Arc<AtomicBool>,
+        thread::JoinHandle<Result<DaemonExitReason, BuddyError>>,
+    );
+    let spawn_buddy = |root: &Path| -> Result<BuddyLoopHandle, Box<dyn std::error::Error>> {
+        let cfg = BuddyServiceConfig::new(root.to_path_buf());
+        let (svc, _) = BuddyService::new_manual(cfg, Arc::new(owo_ctl::UptimeClock::new()))?;
+        let shared = Arc::new(Mutex::new(svc));
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = sock_path.clone();
+        let st = Arc::clone(&stop);
+        let handle = thread::spawn(move || run_owod_service_loop(&s, shared, st));
+        Ok((stop, handle))
+    };
+
+    // 2. Start BuddyService #1 and invoke ONLY `buddy.set_brain` (`{"brain":"off"}`).
+    let (stop1, handle1) = spawn_buddy(&buddy_root)?;
+    let mut client = connect_client("caller-609")?;
+    let mut ready = false;
+    for _ in 0..80 {
+        if call_buddy(&mut client, "status", Map::new()).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready, "BuddyService #1 did not register");
+
+    let mut set_args = Map::new();
+    set_args.insert("brain".into(), json!("off"));
+    let reply = call_buddy(&mut client, "set_brain", set_args)?;
+    assert_eq!(reply.get("brain"), Some(&json!("off")));
+
+    // Immediately after one `buddy.set_brain` RPC: hub config_kv, buddy.status, and buddy.db MUST agree.
+    let cfg_after = client.call("config.get", Map::new())?;
+    assert_eq!(
+        cfg_after["config"]["buddy.brain"],
+        json!("off"),
+        "owner-side action_set_brain must persist buddy.brain to hub config_kv"
+    );
+    let status1 = call_buddy(&mut client, "status", Map::new())?;
+    assert_eq!(status1["brain"], json!("off"));
+    {
+        let db = BuddyDb::open_readonly(&buddy_root.join(BUDDY_DB_FILENAME))?;
+        assert_eq!(db.kv_get("buddy.brain")?, Some(json!("off")));
+    }
+
+    // 2b. Rapid sequential switches (`off` -> `code` -> `off`) converge without stale `config.get` echo reverts.
+    let mut code_args = Map::new();
+    code_args.insert("brain".into(), json!("code"));
+    let _ = call_buddy(&mut client, "set_brain", code_args)?;
+    let mut off_again = Map::new();
+    off_again.insert("brain".into(), json!("off"));
+    let _ = call_buddy(&mut client, "set_brain", off_again)?;
+    thread::sleep(Duration::from_millis(60));
+    let status_after_rapid = call_buddy(&mut client, "status", Map::new())?;
+    assert_eq!(status_after_rapid["brain"], json!("off"));
+    let cfg_after_rapid = client.call("config.get", Map::new())?;
+    assert_eq!(cfg_after_rapid["config"]["buddy.brain"], json!("off"));
+
+    // 2c. Capability isolation: even with `"config.set"` advertised on product role `"buddy"`,
+    // `owod` strictly confines writes to `buddy.*` and forbids `display.*`.
+    {
+        let mut prod_probe = CtlClient::connect_with_policy(
+            &sock_path,
+            Duration::from_secs(5),
+            &PeerAuthPolicy::default(),
+        )?;
+        let pid = std::process::id().max(1);
+        let _ = prod_probe.handshake(&HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Product,
+            client: ClientIdentity {
+                service_id: Some(BUDDY_SERVICE_ID.to_owned()),
+                version: "2.0.0".into(),
+                pid,
+                instance_id: format!("buddy-scope-probe-{pid}"),
+            },
+            capabilities: vec!["config.set".into()],
+            features: Vec::new(),
+            required_features: Vec::new(),
+        })?;
+        let mut forbidden = Map::new();
+        forbidden.insert(
+            "entries".into(),
+            json!([{ "key": "display.biome", "value": "space" }]),
+        );
+        let err = prod_probe.call("config.set", forbidden).err();
+        assert!(
+            matches!(
+                err,
+                Some(owo_ctl::CtlError::Remote(ref obj)) if obj.code == owo_ctl::ErrorCode::Forbidden
+            ),
+            "product role 'buddy' must be forbidden from writing display.*, got {err:?}"
+        );
+    }
+
+    // 3. Restart BuddyService #2 against the SAME hub + buddy.db: brain MUST remain "off".
+    stop1.store(true, Ordering::Release);
+    let _ = handle1.join();
+
+    let (stop2, handle2) = spawn_buddy(&buddy_root)?;
+    let mut ready2 = false;
+    for _ in 0..80 {
+        if let Ok(st) = call_buddy(&mut client, "status", Map::new()) {
+            if st.get("service_id") == Some(&json!("buddy")) {
+                ready2 = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready2, "BuddyService #2 did not register after restart");
+    let status2 = call_buddy(&mut client, "status", Map::new())?;
+    assert_eq!(
+        status2["brain"],
+        json!("off"),
+        "restarting BuddyService must preserve brain == off without reverting to stale config_kv"
+    );
+
+    stop2.store(true, Ordering::Release);
+    let _ = handle2.join();
+    hub_server.stop();
+    Ok(())
+}

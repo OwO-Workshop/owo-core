@@ -22,7 +22,8 @@ use owo_buddyd::hw_push::{
 use owo_buddyd::{
     compute_hw_asset_blake3, rgb8_to_rgb565, run_owod_service_loop, BuddyDb, BuddyEffects,
     BuddyService, BuddyServiceConfig, BuddyStudioViewModel, CareAction, HwIntent, HwReply,
-    OwodStudioClient, BUDDY_DB_FILENAME, CRABBY_JUMP_ID, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE,
+    StudioCommand, StudioControlSession, StudioSessionConfig, StudioSyncOutcome,
+    BUDDY_DB_FILENAME, CRABBY_JUMP_ID, HW_TIER_AMBIENT, HW_TIER_INTERACTIVE,
 };
 use owo_ctl::{
     read_frame, wait_ready, write_frame, AbilityManifest, ClientIdentity, Clock, CtlClient,
@@ -1659,18 +1660,33 @@ fn studio_care_and_select_share_buddy_owner_on_isolated_hub() -> TestResult {
     };
 
     let registered_deadline = Instant::now() + Duration::from_secs(3);
-    let transport = OwodStudioClient::new(sock_path.clone());
+    let session = StudioControlSession::start(
+        StudioSessionConfig::new(sock_path.clone())
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
+            .with_reconnect_backoff(Duration::from_millis(50)),
+    )?;
     let mut studio = BuddyStudioViewModel::new("studio-fixture".to_owned());
+    let mut rev = 0;
     while Instant::now() < registered_deadline {
-        if studio.refresh(&transport).is_ok() {
-            break;
+        if let Some(update) = session.wait_for_update(&mut rev, Duration::from_millis(100)) {
+            let connected = matches!(update.outcome, StudioSyncOutcome::Connected(_));
+            studio.apply_session_update(update);
+            if connected {
+                break;
+            }
         }
-        thread::sleep(Duration::from_millis(20));
     }
-    studio.care(&transport, CareAction::Pet)?;
+    assert!(studio.snapshot.connected, "studio session did not connect");
+    let care_id = studio.dispatch_command(&session, StudioCommand::Care(CareAction::Pet))?;
+    let care_upd = session.wait_for_command(care_id, Duration::from_secs(3))?;
+    studio.apply_session_update(care_upd);
     assert_eq!(studio.snapshot.stats.hearts, 3);
-    studio.select_buddy(&transport, "koko")?;
+    let sel_id = studio.dispatch_command(&session, StudioCommand::SelectBuddy("koko".into()))?;
+    let sel_upd = session.wait_for_command(sel_id, Duration::from_secs(3))?;
+    studio.apply_session_update(sel_upd);
     assert_eq!(studio.snapshot.active_buddy_id, "koko");
+    assert_eq!(session.connect_count(), 1);
+    drop(session);
 
     let draw_deadline = Instant::now() + Duration::from_secs(3);
     let mut saw_draw = false;
