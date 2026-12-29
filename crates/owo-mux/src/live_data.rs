@@ -4422,6 +4422,7 @@ impl LiveDataPoller {
         )
     }
 
+    // Keep probe closures explicit until #604 collapses LiveDataPoller behind HostProbePort.
     #[allow(clippy::too_many_arguments)]
     fn spawn_internal(
         sample_metrics: MetricsProbe,
