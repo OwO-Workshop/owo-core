@@ -9,14 +9,17 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
+pub use owo_ctl::model::{
+    AbilityManifest, CommandSpec, EventSpec, Reversibility, RiskTier, SurfaceSpec,
+};
+
 use crate::core::backend::{CameraShmSession, PrinterBackend};
 use crate::core::domain::{
-    AmsMapping, AmsSlotRef, LightMode, PrinterCommand, PrinterModel, PrinterTelemetry,
-    ProjectFileRequest, SpeedProfile, UploadTarget,
+    AmsMapping, AmsSlotRef, LightMode, MAX_TELEMETRY_AGE, PrinterCommand, PrinterModel,
+    PrinterTelemetry, ProjectFileRequest, SpeedProfile, UploadTarget,
 };
 use crate::core::error::PrintError;
 use crate::core::safety::TempCaps;
@@ -41,8 +44,14 @@ pub const PRINT_SERVICE_ID: &str = "print";
 /// Maximum concurrent `stream.open` SHM camera feeds owned by one `PrintService`.
 pub const MAX_CAMERA_SHM_STREAMS: usize = 16;
 
-/// Canonical `owod` `StateTable` key for live printer status.
+/// Canonical `owod` `StateTable` key for the default printer status alias.
 pub const PRINT_STATUS_STATE_KEY: &str = "print.status";
+
+/// Builds the canonical per-printer `StateTable` key (`print.status.<device_id>`).
+#[must_use]
+pub fn print_status_state_key(device_id: &str) -> String {
+    format!("{PRINT_STATUS_STATE_KEY}.{device_id}")
+}
 
 /// Maximum serialized JSON byte size for `print.status` (`4 KiB`, matching `owo-ctl` / `owo-mux`).
 pub const PRINT_STATE_MAX_BYTES: usize = owo_ctl::MAX_STATE_PAYLOAD_BYTES;
@@ -69,44 +78,6 @@ pub const PRINT_TOOL_NAMES: [&str; 13] = [
     "print.set_speed",
     "print.control_aux",
 ];
-
-/// Wire-compatible `CommandSpec` for `owod` `service.register`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandSpec {
-    pub name: String,
-    pub description: String,
-    pub input_schema: Map<String, Value>,
-    pub output_schema: Map<String, Value>,
-    pub risk_tier: String,
-    pub requires_approval: bool,
-}
-
-/// Wire-compatible `EventSpec` for `owod` `service.register`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventSpec {
-    pub topic: String,
-    pub description: String,
-}
-
-/// Wire-compatible `SurfaceSpec` for `owod` `service.register`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SurfaceSpec {
-    pub surface: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    pub title: String,
-    pub description: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub route_params: Vec<String>,
-}
-
-/// Wire-compatible `AbilityManifest` registered with `owod`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AbilityManifest {
-    pub commands: Vec<CommandSpec>,
-    pub events: Vec<EventSpec>,
-    pub surfaces: Vec<SurfaceSpec>,
-}
 
 fn empty_object_schema() -> Map<String, Value> {
     let mut map = Map::new();
@@ -137,20 +108,28 @@ fn cmd(
     name: &str,
     description: &str,
     input_schema: Map<String, Value>,
-    risk_tier: &str,
+    risk_tier: RiskTier,
     requires_approval: bool,
+    idempotent: bool,
+    reversibility: Option<Reversibility>,
 ) -> CommandSpec {
     CommandSpec {
         name: name.to_owned(),
         description: description.to_owned(),
         input_schema,
         output_schema: empty_object_schema(),
-        risk_tier: risk_tier.to_owned(),
+        risk_tier,
         requires_approval,
+        async_job: false,
+        idempotent,
+        deprecated: false,
+        since_version: None,
+        reversibility,
+        extra: Map::new(),
     }
 }
 
-/// Builds the lean 13-tool `AbilityManifest` for `owo-printd`.
+/// Builds the canonical lean 13-tool `owo_ctl::model::AbilityManifest` for `owo-printd`.
 #[must_use]
 pub fn print_ability_manifest() -> AbilityManifest {
     let commands = vec![
@@ -158,36 +137,46 @@ pub fn print_ability_manifest() -> AbilityManifest {
             "print.list_printers",
             "List configured LAN 3D printers and their connection status.",
             empty_object_schema(),
-            "read_only",
+            RiskTier::ReadOnly,
             false,
+            true,
+            None,
         ),
         cmd(
             "print.get_status",
             "Get live printer telemetry, temperatures, active job, and loaded AMS trays.",
             object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
-            "read_only",
+            RiskTier::ReadOnly,
             false,
+            true,
+            None,
         ),
         cmd(
             "print.get_camera_frame",
             "Get metadata for the latest local printer bed camera frame.",
             object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
-            "read_only",
+            RiskTier::ReadOnly,
             false,
+            true,
+            None,
         ),
         cmd(
             "print.list_models",
             "List local 3D models (.stl, .3mf, .step) with optional case-insensitive token query.",
             object_schema(json!({ "query": { "type": "string" } }), &[]),
-            "read_only",
+            RiskTier::ReadOnly,
             false,
+            true,
+            None,
         ),
         cmd(
             "print.list_profiles",
             "List available local slicer machine, process, and filament preset profiles.",
             empty_object_schema(),
-            "read_only",
+            RiskTier::ReadOnly,
             false,
+            true,
+            None,
         ),
         cmd(
             "print.slice",
@@ -204,8 +193,10 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 }),
                 &["model"],
             ),
-            "write",
+            RiskTier::Write,
             false,
+            false,
+            Some(Reversibility::Reversible),
         ),
         cmd(
             "print.start_job",
@@ -221,29 +212,37 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 }),
                 &["file"],
             ),
-            "physical",
+            RiskTier::Physical,
             true,
+            false,
+            Some(Reversibility::Compensatable),
         ),
         cmd(
             "print.pause_job",
             "Pause the currently running print job.",
             object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
-            "write",
+            RiskTier::Write,
             false,
+            true,
+            Some(Reversibility::Reversible),
         ),
         cmd(
             "print.resume_job",
             "Resume a paused print job.",
             object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
-            "write",
+            RiskTier::Write,
             false,
+            true,
+            Some(Reversibility::Reversible),
         ),
         cmd(
             "print.cancel_job",
             "Cancel and stop the active print job.",
             object_schema(json!({ "printer_id": { "type": "string" } }), &[]),
-            "physical",
+            RiskTier::Physical,
             true,
+            true,
+            Some(Reversibility::Irreversible),
         ),
         cmd(
             "print.set_temperatures",
@@ -258,8 +257,10 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 }),
                 &[],
             ),
-            "physical",
+            RiskTier::Physical,
             false,
+            true,
+            Some(Reversibility::Reversible),
         ),
         cmd(
             "print.set_speed",
@@ -271,8 +272,10 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 }),
                 &["speed"],
             ),
-            "write",
+            RiskTier::Write,
             false,
+            true,
+            Some(Reversibility::Reversible),
         ),
         cmd(
             "print.control_aux",
@@ -284,8 +287,10 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 }),
                 &[],
             ),
-            "write",
+            RiskTier::Write,
             false,
+            true,
+            Some(Reversibility::Reversible),
         ),
     ];
 
@@ -293,7 +298,9 @@ pub fn print_ability_manifest() -> AbilityManifest {
         commands,
         events: vec![EventSpec {
             topic: PRINT_STATUS_STATE_KEY.to_owned(),
-            description: "Live read-only printer telemetry and AMS state snapshot.".to_owned(),
+            description: "Printer coarse state and fault transition events.".to_owned(),
+            payload_schema: None,
+            extra: Map::new(),
         }],
         surfaces: vec![SurfaceSpec {
             surface: "print".to_owned(),
@@ -301,7 +308,12 @@ pub fn print_ability_manifest() -> AbilityManifest {
             title: "Print".to_owned(),
             description: "Read-only printer camera viewport and telemetry strip.".to_owned(),
             route_params: vec!["device_id".to_owned()],
+            supports_capture: false,
+            supports_inject: false,
+            extra: Map::new(),
         }],
+        macro_layers: Vec::new(),
+        extra: Map::new(),
     }
 }
 
@@ -444,7 +456,17 @@ pub fn build_print_view_state_payload(
         map.insert("hms_alerts".to_owned(), Value::Array(alerts));
     }
 
-    owo_ctl::PrintStatusProjection::from_map(&map).to_map()
+    let mut out = owo_ctl::PrintStatusProjection::from_map(&map).to_map();
+    if let Some(age) = t.age() {
+        // Keep `state.publish` payloads deterministic across idle MQTT heartbeats (`StateEntry.updated_at_unix_ms`
+        // already timestamps each snapshot in `owod`).
+        out.insert(
+            "telemetry_stale".to_owned(),
+            Value::Bool(age > MAX_TELEMETRY_AGE),
+        );
+        owo_ctl::shed_print_status_budget(&mut out);
+    }
+    out
 }
 
 fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
@@ -476,16 +498,22 @@ pub enum ServiceError {
 }
 
 impl ServiceError {
+    /// Returns the canonical `owo-ctl` [`owo_ctl::error::ErrorCode`] for this error.
+    #[must_use]
+    pub const fn error_code(&self) -> owo_ctl::error::ErrorCode {
+        match self {
+            Self::InvalidParams(_) => owo_ctl::error::ErrorCode::InvalidParams,
+            Self::MethodNotFound(_) => owo_ctl::error::ErrorCode::MethodNotFound,
+            Self::NotFound(_) => owo_ctl::error::ErrorCode::Unavailable,
+            Self::PolicyDenied(_) => owo_ctl::error::ErrorCode::PolicyDenied,
+            Self::Failed(_) => owo_ctl::error::ErrorCode::InternalError,
+        }
+    }
+
     /// Returns the canonical `owo-ctl` `SCREAMING_SNAKE_CASE` `ErrorCode` wire string.
     #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::InvalidParams(_) => "INVALID_PARAMS",
-            Self::MethodNotFound(_) => "METHOD_NOT_FOUND",
-            Self::NotFound(_) => "UNAVAILABLE",
-            Self::PolicyDenied(_) => "POLICY_DENIED",
-            Self::Failed(_) => "INTERNAL_ERROR",
-        }
+    pub const fn code(&self) -> &'static str {
+        self.error_code().as_str()
     }
 
     /// Maps a backend [`crate::core::error::PrintError`] into a wire [`ServiceError`], preserving
@@ -795,32 +823,58 @@ impl Drop for PrintService {
 }
 
 impl PrintService {
-    /// Returns a live telemetry watch receiver for the default (or first) registered printer.
+    /// Returns the default (or first) registered printer ID.
     #[must_use]
-    pub fn default_telemetry_receiver(
-        &self,
-    ) -> Option<tokio::sync::watch::Receiver<Option<PrinterTelemetry>>> {
+    pub fn default_printer_id(&self) -> Option<&str> {
         self.default_printer_id
             .as_deref()
-            .and_then(|id| self.printers.get(id))
-            .or_else(|| self.printers.values().next())
-            .map(|entry| entry.backend.telemetry_receiver())
+            .filter(|id| self.printers.contains_key(*id))
+            .or_else(|| self.printers.keys().next().map(String::as_str))
     }
 
-    /// Returns the compact `print.status` payload for the default (or first) printer.
+    /// Returns live `(printer_id, display_name, telemetry_rx)` entries for every registered
+    /// printer in deterministic order (default printer first).
     #[must_use]
-    pub fn current_status_payload(&self) -> Map<String, Value> {
-        if let Some(entry) = self
-            .default_printer_id
-            .as_deref()
-            .and_then(|id| self.printers.get(id))
-            .or_else(|| self.printers.values().next())
+    pub fn telemetry_receivers(
+        &self,
+    ) -> Vec<(
+        String,
+        String,
+        tokio::sync::watch::Receiver<Option<PrinterTelemetry>>,
+    )> {
+        let mut out = Vec::with_capacity(self.printers.len());
+        let default_id = self.default_printer_id();
+        if let Some(id) = default_id
+            && let Some(entry) = self.printers.get(id)
         {
-            let telemetry = entry.backend.telemetry_receiver().borrow().clone();
-            build_print_view_state_payload(&entry.id, &entry.name, telemetry.as_ref())
-        } else {
-            build_print_view_state_payload("default", "Printer", None)
+            out.push((
+                entry.id.clone(),
+                entry.name.clone(),
+                entry.backend.telemetry_receiver(),
+            ));
         }
+        for (id, entry) in &self.printers {
+            if default_id != Some(id.as_str()) {
+                out.push((
+                    entry.id.clone(),
+                    entry.name.clone(),
+                    entry.backend.telemetry_receiver(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Returns the compact `print.status` payload and current telemetry snapshot for a printer.
+    #[must_use]
+    pub fn status_snapshot_for_printer(
+        &self,
+        printer_id: &str,
+    ) -> Option<(Map<String, Value>, Option<PrinterTelemetry>)> {
+        let entry = self.printers.get(printer_id)?;
+        let telemetry = entry.backend.telemetry_receiver().borrow().clone();
+        let payload = build_print_view_state_payload(&entry.id, &entry.name, telemetry.as_ref());
+        Some((payload, telemetry))
     }
 
     fn resolve_printer(&self, args: &Map<String, Value>) -> Result<&PrinterEntry, ServiceError> {
@@ -841,7 +895,7 @@ impl PrintService {
             "get_camera_frame" => self.call_get_camera_frame(args),
             "list_models" => self.call_list_models(args),
             "list_profiles" => self.call_list_profiles(),
-            "slice" => self.call_slice(args),
+            "slice" => self.call_slice(args).await,
             "start_job" => self.call_start_job(args).await,
             "pause_job" => {
                 self.call_simple_cmd(args, PrinterCommand::Pause, "paused")
@@ -993,16 +1047,16 @@ impl PrintService {
             .or_else(|| self.printers.values().next()))
     }
 
-    fn resolve_slice_presets(
-        &self,
+    fn resolve_slice_presets_for(
+        profiles_dir: Option<&Path>,
         model: &PrinterModel,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ServiceError> {
         if !matches!(model, PrinterModel::H2C) {
             return Ok((Vec::new(), Vec::new()));
         }
-        let seeded = if let Some(ref dir) = self.profiles_dir {
+        let seeded = if let Some(dir) = profiles_dir {
             let root = if dir.file_name() == Some(OsStr::new("h2c")) {
-                dir.clone()
+                dir.to_path_buf()
             } else {
                 dir.join("h2c")
             };
@@ -1013,10 +1067,11 @@ impl PrintService {
         Ok((vec![seeded.machine, seeded.process], vec![seeded.filament]))
     }
 
-    fn call_slice(&self, args: &Map<String, Value>) -> Result<Map<String, Value>, ServiceError> {
+    async fn call_slice(&self, args: &Map<String, Value>) -> Result<Map<String, Value>, ServiceError> {
         let slicer = self
             .slicer
             .as_ref()
+            .map(Arc::clone)
             .ok_or_else(|| ServiceError::Failed("no slicer backend configured".to_owned()))?;
         let model_arg = args
             .get("model")
@@ -1025,36 +1080,11 @@ impl PrintService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 ServiceError::InvalidParams("missing required 'model' argument".to_owned())
-            })?;
+            })?
+            .to_owned();
 
-        // Resolve either an existing path or a query/name in the local model library.
-        let model_path = {
-            let candidate = PathBuf::from(model_arg);
-            if candidate.is_file() {
-                candidate
-            } else {
-                let matches = self
-                    .models
-                    .list_models(Some(model_arg))
-                    .map_err(|e| ServiceError::Failed(e.to_string()))?;
-                matches.into_iter().next().map(|m| m.path).ok_or_else(|| {
-                    ServiceError::NotFound(format!("no local model matches '{model_arg}'"))
-                })?
-            }
-        };
-
-        // Optional per-part filament overrides staged into a private 0700 StagingDir via model_settings.rs.
+        // Parse and validate pure arguments and telemetry before offloading blocking FS/ZIP/slicer work.
         let part_filaments = parse_part_filaments(args)?;
-        let staged_model = if part_filaments.is_empty() {
-            None
-        } else {
-            Some(stage_part_filaments_3mf(&model_path, &part_filaments)?)
-        };
-        let effective_model_path = staged_model
-            .as_ref()
-            .map_or_else(|| model_path.clone(), |(_, path)| path.clone());
-
-        // Optional color hint resolved against the printer's loaded AMS/external trays.
         let color_hint = args
             .get("color")
             .and_then(Value::as_str)
@@ -1066,6 +1096,22 @@ impl PrintService {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let use_ams_hint = parse_optional_bool(args, "use_ams")?;
+
+        let raw_output_path = match args.get("output_path") {
+            None | Some(Value::Null) => None,
+            Some(raw_out) => {
+                let out_str = raw_out
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ServiceError::InvalidParams(
+                            "'output_path' must be a non-empty string".to_owned(),
+                        )
+                    })?;
+                Some(out_str.to_owned())
+            }
+        };
 
         let target_printer = if color_hint.is_some() {
             Some(self.resolve_printer(args)?)
@@ -1111,44 +1157,67 @@ impl PrintService {
                 })
         };
 
-        let output_path = match args.get("output_path") {
-            None | Some(Value::Null) => {
-                let stem = model_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sliced");
-                let temp_dir = std::env::var_os("DARWIN_USER_TEMP_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir);
-                unique_slice_output_path(&temp_dir, stem)
-                    .map_err(|e| ServiceError::Failed(e.to_string()))?
-            }
-            Some(raw_out) => {
-                let out_str = raw_out
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ServiceError::InvalidParams(
-                            "'output_path' must be a non-empty string".to_owned(),
-                        )
-                    })?;
-                canonicalize_output_path(Path::new(out_str))
-                    .map_err(|e| ServiceError::InvalidParams(e.to_string()))?
-            }
-        };
+        // Offload all blocking FS, 3MF ZIP re-staging, preset seeding, and slicer subprocess work
+        // to the blocking pool while keeping `StagingDir` alive until `slicer.slice` returns.
+        let models = self.models.clone();
+        let profiles_dir = self.profiles_dir.clone();
+        let slice_model = target_model.clone();
+        let mut slice_out = tokio::task::spawn_blocking(move || -> Result<_, ServiceError> {
+            let model_path = {
+                let candidate = PathBuf::from(&model_arg);
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    let matches = models
+                        .list_models(Some(&model_arg))
+                        .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    matches.into_iter().next().map(|m| m.path).ok_or_else(|| {
+                        ServiceError::NotFound(format!("no local model matches '{model_arg}'"))
+                    })?
+                }
+            };
 
-        let (settings_files, filament_files) = self.resolve_slice_presets(&target_model)?;
-        let mut req = SliceRequest::new(vec![effective_model_path], output_path);
-        req.settings_files = settings_files;
-        req.filament_files = filament_files;
-        req.arrange = Some(true);
-        req.ensure_on_bed = true;
+            let staged_model = if part_filaments.is_empty() {
+                None
+            } else {
+                Some(stage_part_filaments_3mf(&model_path, &part_filaments)?)
+            };
+            let effective_model_path = staged_model
+                .as_ref()
+                .map_or_else(|| model_path.clone(), |(_, path)| path.clone());
 
-        let mut slice_out = slicer
-            .slice(&req)
-            .map_err(|e| ServiceError::Failed(e.to_string()))?;
+            let output_path = match raw_output_path {
+                None => {
+                    let stem = model_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("sliced");
+                    let temp_dir = std::env::var_os("DARWIN_USER_TEMP_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(std::env::temp_dir);
+                    unique_slice_output_path(&temp_dir, stem)
+                        .map_err(|e| ServiceError::Failed(e.to_string()))?
+                }
+                Some(ref out_str) => canonicalize_output_path(Path::new(out_str))
+                    .map_err(|e| ServiceError::InvalidParams(e.to_string()))?,
+            };
+
+            let (settings_files, filament_files) =
+                Self::resolve_slice_presets_for(profiles_dir.as_deref(), &slice_model)?;
+            let mut req = SliceRequest::new(vec![effective_model_path], output_path);
+            req.settings_files = settings_files;
+            req.filament_files = filament_files;
+            req.arrange = Some(true);
+            req.ensure_on_bed = true;
+
+            let _staged_guard = staged_model;
+            slicer
+                .slice(&req)
+                .map_err(|e| ServiceError::Failed(e.to_string()))
+        })
+        .await
+        .map_err(|e| ServiceError::Failed(format!("slice task failed: {e}")))??;
 
         let slot_plan = match (live_telemetry.as_ref(), slice_out.manifest.plates.first()) {
             (Some(telem), Some(plate)) => plan_vortek_slots_for_plate(
@@ -1642,56 +1711,105 @@ mod tests {
     }
 
     #[test]
-    fn ability_manifest_matches_owod_v2_contracts() -> Result<(), serde_json::Error> {
-        let manifest = print_ability_manifest();
+    fn ability_manifest_matches_owod_v2_contracts() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest: owo_ctl::model::AbilityManifest = print_ability_manifest();
+        manifest.validate()?;
 
         assert_eq!(manifest.surfaces.len(), 1);
         let surf = &manifest.surfaces[0];
         assert_eq!(surf.surface, "print");
         assert_eq!(surf.path.as_deref(), Some("view"));
-        // Verify surface ID satisfies owod `^[a-z0-9][a-z0-9_-]{0,31}$`.
-        let surf_bytes = surf.surface.as_bytes();
-        assert!(
-            !surf_bytes.is_empty()
-                && surf_bytes.len() <= 32
-                && (surf_bytes[0].is_ascii_lowercase() || surf_bytes[0].is_ascii_digit())
-                && surf_bytes[1..].iter().all(|&b| b.is_ascii_lowercase()
-                    || b.is_ascii_digit()
-                    || b == b'_'
-                    || b == b'-')
-        );
 
         for cmd in &manifest.commands {
-            assert!(
-                matches!(
-                    cmd.risk_tier.as_str(),
-                    "read_only" | "write" | "privileged" | "physical"
-                ),
-                "unexpected risk_tier '{}' on {}",
-                cmd.risk_tier,
-                cmd.name
-            );
-            if matches!(
-                cmd.name.as_str(),
+            match cmd.name.as_str() {
                 "print.list_printers"
-                    | "print.get_status"
-                    | "print.get_camera_frame"
-                    | "print.list_models"
-                    | "print.list_profiles"
-            ) {
-                assert_eq!(cmd.risk_tier, "read_only");
-            }
-            if matches!(
-                cmd.name.as_str(),
-                "print.start_job" | "print.cancel_job" | "print.set_temperatures"
-            ) {
-                assert_eq!(cmd.risk_tier, "physical");
+                | "print.get_status"
+                | "print.get_camera_frame"
+                | "print.list_models"
+                | "print.list_profiles" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::ReadOnly);
+                    assert!(cmd.idempotent);
+                    assert_eq!(cmd.reversibility, None);
+                }
+                "print.slice" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Write);
+                    assert!(!cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Reversible));
+                }
+                "print.start_job" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Physical);
+                    assert!(cmd.requires_approval);
+                    assert!(!cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Compensatable));
+                }
+                "print.cancel_job" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Physical);
+                    assert!(cmd.requires_approval);
+                    assert!(cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Irreversible));
+                }
+                "print.set_temperatures" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Physical);
+                    assert!(!cmd.requires_approval);
+                    assert!(cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Reversible));
+                }
+                "print.pause_job"
+                | "print.resume_job"
+                | "print.set_speed"
+                | "print.control_aux" => {
+                    assert_eq!(cmd.risk_tier, RiskTier::Write);
+                    assert!(cmd.idempotent);
+                    assert_eq!(cmd.reversibility, Some(Reversibility::Reversible));
+                }
+                other => return Err(format!("unexpected command '{other}'").into()),
             }
         }
 
         let json_val = serde_json::to_value(&manifest)?;
         assert_eq!(json_val["surfaces"][0]["surface"], json!("print"));
         assert_eq!(json_val["surfaces"][0]["path"], json!("view"));
+        Ok(())
+    }
+
+    #[test]
+    fn print_view_state_payload_surfaces_telemetry_freshness_and_staleness()
+    -> Result<(), serde_json::Error> {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let mut fresh = PrinterTelemetry {
+            gcode_state: GcodeState::Running,
+            print_percent: Some(50),
+            ..PrinterTelemetry::default()
+        };
+        fresh.stamp_received();
+        let fresh_payload = build_print_view_state_payload("h2c", "H2C", Some(&fresh));
+        assert_eq!(fresh_payload.get("telemetry_stale"), Some(&json!(false)));
+        assert!(
+            fresh_payload.get("telemetry_updated_at_unix_ms").is_none(),
+            "changing per-tick timestamp must not be embedded in state.publish payloads"
+        );
+        assert!(serde_json::to_vec(&fresh_payload)?.len() <= PRINT_STATE_MAX_BYTES);
+
+        // Two consecutive heartbeats with identical fields must produce identical maps for dedup.
+        let mut fresh2 = fresh.clone();
+        fresh2.received_at_unix_ms = fresh.received_at_unix_ms.map(|ts| ts.saturating_add(1_000));
+        let fresh_payload2 = build_print_view_state_payload("h2c", "H2C", Some(&fresh2));
+        assert_eq!(fresh_payload, fresh_payload2);
+
+        let stale_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_sub(MAX_TELEMETRY_AGE + Duration::from_secs(15));
+        let stale = PrinterTelemetry {
+            gcode_state: GcodeState::Running,
+            received_at: Instant::now().checked_sub(MAX_TELEMETRY_AGE + Duration::from_secs(15)),
+            received_at_unix_ms: Some(u64::try_from(stale_ts.as_millis()).unwrap_or(0)),
+            ..PrinterTelemetry::default()
+        };
+        let stale_payload = build_print_view_state_payload("h2c", "H2C", Some(&stale));
+        assert_eq!(stale_payload.get("telemetry_stale"), Some(&json!(true)));
+        assert!(serde_json::to_vec(&stale_payload)?.len() <= PRINT_STATE_MAX_BYTES);
         Ok(())
     }
 

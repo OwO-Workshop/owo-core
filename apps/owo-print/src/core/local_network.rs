@@ -2,31 +2,24 @@
 
 //! macOS 15 Sequoia Local Network consent preflight (`Network.framework` `NWConnection`),
 //! `EHOSTUNREACH`/`ENETUNREACH`/`EPERM` translation into actionable [`PrintError::LocalNetworkDenied`],
-//! and best-effort `auth.perm_report` reporting over `owod.sock`.
+//! and pure `auth.perm_report` wire parameter builders.
 
 use std::io;
-use std::path::Path;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
-
-use serde_json::{Value, json};
-use tokio::net::UnixStream;
+use owo_ctl::tcc_gate::permissions::{
+    CANONICAL_PRINT_BUNDLE_ID, LEGACY_PRINT_BUNDLE_ID, auth_perm_report_args,
+};
+use serde_json::{Map, Value, json};
 
 use crate::core::error::PrintError;
 use crate::core::lan_guard::LanSocketAddr;
-use crate::daemon::{
-    MAX_FRAME_BYTES, OWO_CTL_PROTOCOL, OWO_CTL_VERSION, connect_verified_async,
-    default_peer_auth_policy_async, read_json_frame, reverify_post_hello_peer_async,
-    write_json_frame,
-};
 
 /// Canonical macOS bundle identifier for `OwO Print.app` packaging / LaunchAgent identity.
-pub const PRINT_BUNDLE_ID: &str = "dev.owo.printd";
+pub const PRINT_BUNDLE_ID: &str = LEGACY_PRINT_BUNDLE_ID;
 
 /// Canonical `auth.perm_report` bundle identifier (`dev.owo.printd` remains a packaging alias).
-pub const PRINT_AUTH_BUNDLE_ID: &str = "dev.owo.print";
+pub const PRINT_AUTH_BUNDLE_ID: &str = CANONICAL_PRINT_BUNDLE_ID;
 
 /// Canonical permission identifier in `owo-authd` (`auth.perm_report`).
 pub const LOCAL_NETWORK_PERMISSION_ID: &str = "local_network";
@@ -49,7 +42,8 @@ pub const MAX_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Local Network privacy blocks a LAN connection.
 pub const DNS_SERVICE_ERR_POLICY_DENIED: i32 = -65_570;
 
-const PERM_REPORT_SERVICE_CALL_TIMEOUT_MS: u64 = 2_000;
+/// Default `service.call` timeout in milliseconds for `auth.perm_report`.
+pub const PERM_REPORT_SERVICE_CALL_TIMEOUT_MS: u64 = 2_000;
 
 /// Normalized macOS TCC permission status matching `owo-authd`'s `TccStatus` wire enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,17 +76,6 @@ pub struct LocalNetworkPreflightReport {
     pub target: String,
     pub detail: String,
     pub elapsed_ms: u64,
-}
-
-/// Outcome of a best-effort `auth.perm_report` call over `owod.sock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PermReportDelivery {
-    /// `owod` routed `auth.perm_report` to `owo-authd` and returned `ok: true`.
-    Reported,
-    /// `owod.sock` was offline, unreachable, or timed out (non-fatal).
-    SkippedOffline(String),
-    /// `owod` or `auth` rejected the call (e.g., `owo-authd` offline or pre-`#447`).
-    UnsupportedOrRejected(String),
 }
 
 /// Platform-independent representation of a `Network.framework` `nw_connection_state_t` update
@@ -231,199 +214,32 @@ pub fn clamp_preflight_timeout(timeout: Duration) -> Duration {
     }
 }
 
-/// Builds the `arguments` object for `auth.perm_report`, strictly matching `owo-core#447`'s
-/// `#[serde(deny_unknown_fields)]` `PermReportRequest` contract.
+/// Builds the `arguments` object for `auth.perm_report`, delegating to `owo-ctl`'s shared
+/// canonical `#586` permission payload helper (`#[serde(deny_unknown_fields)]` compatible).
 #[must_use]
 pub fn build_auth_perm_report_params(status: LocalNetworkStatus) -> Value {
-    json!({
-        "host_id": "local",
-        "bundle_id": PRINT_AUTH_BUNDLE_ID,
-        "permission": LOCAL_NETWORK_PERMISSION_ID,
-        "status": status.as_str(),
-    })
-}
-
-/// Builds the complete `owod` v2 `service.call` request frame for `auth.perm_report`.
-#[must_use]
-pub fn build_auth_perm_report_service_call(req_id: u64, status: LocalNetworkStatus) -> Value {
-    build_auth_perm_report_service_call_with_timeout(
-        req_id,
-        status,
-        PERM_REPORT_SERVICE_CALL_TIMEOUT_MS,
+    auth_perm_report_args(
+        PRINT_AUTH_BUNDLE_ID,
+        LOCAL_NETWORK_PERMISSION_ID,
+        status.as_str(),
     )
 }
 
-fn build_auth_perm_report_service_call_with_timeout(
-    req_id: u64,
+/// Builds the `service.call` `params` map for `auth.perm_report`.
+#[must_use]
+pub fn build_auth_perm_report_service_call_params(
     status: LocalNetworkStatus,
     timeout_ms: u64,
-) -> Value {
-    json!({
-        "type": "req",
-        "id": req_id,
-        "method": "service.call",
-        "params": {
-            "service_id": "auth",
-            "action": "perm_report",
-            "arguments": build_auth_perm_report_params(status),
-            "timeout_ms": timeout_ms.clamp(100, PERM_REPORT_SERVICE_CALL_TIMEOUT_MS),
-        },
-    })
-}
-
-fn daemon_ln_status_tx() -> &'static watch::Sender<Option<LocalNetworkStatus>> {
-    static TX: OnceLock<watch::Sender<Option<LocalNetworkStatus>>> = OnceLock::new();
-    TX.get_or_init(|| watch::channel(None).0)
-}
-
-/// Records the latest Local Network status for the primary `owo-printd` daemon session.
-pub fn publish_daemon_local_network_status(status: LocalNetworkStatus) {
-    let _ = daemon_ln_status_tx().send(Some(status));
-}
-
-/// Subscribes to Local Network status updates consumed by the primary daemon session.
-#[must_use]
-pub fn subscribe_daemon_local_network_status() -> watch::Receiver<Option<LocalNetworkStatus>> {
-    daemon_ln_status_tx().subscribe()
-}
-
-/// Best-effort outbound `AF_UNIX` report of `dev.owo.print`'s `local_network` permission status
-/// to `owo-authd` via `owod.sock` (`service.call` -> `service_id: "auth"`, `action: "perm_report"`).
-///
-/// Used by one-shot CLI paths (`--doctor`, onboard) that have no live daemon session.
-/// Always bounded by `timeout` (clamped `<= 3s`) and never returns an error that blocks startup or
-/// `--doctor` if `owod` or `owo-authd` is offline or predates `owo-core#447`.
-pub async fn report_local_network_permission_best_effort(
-    socket_path: &Path,
-    status: LocalNetworkStatus,
-    timeout: Duration,
-) -> PermReportDelivery {
-    let bounded = clamp_preflight_timeout(timeout);
-    let call_timeout_ms =
-        u64::try_from(bounded.as_millis()).unwrap_or(PERM_REPORT_SERVICE_CALL_TIMEOUT_MS);
-    match tokio::time::timeout(
-        bounded,
-        send_perm_report_once(socket_path, status, call_timeout_ms),
-    )
-    .await
-    {
-        Ok(delivery) => delivery,
-        Err(_) => PermReportDelivery::SkippedOffline(format!(
-            "timed out after {}ms talking to {}",
-            bounded.as_millis(),
-            socket_path.display()
-        )),
-    }
-}
-
-async fn send_perm_report_once(
-    socket_path: &Path,
-    status: LocalNetworkStatus,
-    call_timeout_ms: u64,
-) -> PermReportDelivery {
-    let policy = match default_peer_auth_policy_async().await {
-        Ok(p) => p,
-        Err(err) => {
-            return PermReportDelivery::SkippedOffline(format!(
-                "peer-auth policy unavailable for {}: {err}",
-                socket_path.display()
-            ));
-        }
-    };
-    let (mut stream, peer) = match connect_verified_async(socket_path, &policy).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            return PermReportDelivery::SkippedOffline(format!(
-                "unable to connect to {}: {err}",
-                socket_path.display()
-            ));
-        }
-    };
-
-    let pid = std::process::id();
-    let hello = json!({
-        "type": "req",
-        "id": 1,
-        "method": "hello",
-        "params": {
-            "protocol": OWO_CTL_PROTOCOL,
-            "protocol_version": OWO_CTL_VERSION,
-            "min_protocol_version": OWO_CTL_VERSION,
-            "max_frame_bytes": MAX_FRAME_BYTES,
-            "role": "client",
-            "client": {
-                "service_id": "print",
-                "version": env!("CARGO_PKG_VERSION"),
-                "pid": pid,
-                "instance_id": format!("print-perm-{pid}"),
-            },
-            "capabilities": ["commands"],
-        },
-    });
-    if let Err(err) = write_json_frame(&mut stream, &hello).await {
-        return PermReportDelivery::SkippedOffline(format!("failed to send hello: {err}"));
-    }
-
-    match read_response_for_id(&mut stream, 1).await {
-        Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {}
-        Ok(resp) => {
-            return PermReportDelivery::UnsupportedOrRejected(format!(
-                "owod rejected hello: {resp}"
-            ));
-        }
-        Err(msg) => return PermReportDelivery::SkippedOffline(msg),
-    }
-
-    if let Err(err) = reverify_post_hello_peer_async(&stream, &peer, &policy).await {
-        return PermReportDelivery::SkippedOffline(format!(
-            "post-hello peer re-verification failed on {}: {err}",
-            socket_path.display()
-        ));
-    }
-
-    let call = build_auth_perm_report_service_call_with_timeout(3, status, call_timeout_ms);
-    if let Err(err) = write_json_frame(&mut stream, &call).await {
-        return PermReportDelivery::SkippedOffline(format!(
-            "failed to send auth.perm_report: {err}"
-        ));
-    }
-
-    match read_response_for_id(&mut stream, 3).await {
-        Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
-            PermReportDelivery::Reported
-        }
-        Ok(resp) => PermReportDelivery::UnsupportedOrRejected(format!(
-            "auth.perm_report rejected or unavailable: {resp}"
-        )),
-        Err(msg) => PermReportDelivery::SkippedOffline(msg),
-    }
-}
-
-async fn read_response_for_id(stream: &mut UnixStream, expected_id: u64) -> Result<Value, String> {
-    for _ in 0..8 {
-        let frame = read_json_frame(stream)
-            .await
-            .map_err(|err| format!("read error on owod.sock: {err}"))?
-            .ok_or_else(|| "unexpected EOF on owod.sock".to_owned())?;
-        match frame.get("type").and_then(Value::as_str) {
-            Some("ping") => {
-                let ts_ms = frame.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
-                write_json_frame(stream, &json!({ "type": "pong", "ts_ms": ts_ms }))
-                    .await
-                    .map_err(|err| format!("failed to send pong on owod.sock: {err}"))?;
-            }
-            Some("notify") => {}
-            Some("res") if frame.get("id").and_then(Value::as_u64) == Some(expected_id) => {
-                return Ok(frame);
-            }
-            _ => {
-                return Err(format!("unexpected frame waiting for id={expected_id}: {frame}"));
-            }
-        }
-    }
-    Err(format!(
-        "exceeded frame limit waiting for response id={expected_id}"
-    ))
+) -> Map<String, Value> {
+    let mut params = Map::new();
+    params.insert("service_id".to_owned(), Value::String("auth".to_owned()));
+    params.insert("action".to_owned(), Value::String("perm_report".to_owned()));
+    params.insert("arguments".to_owned(), build_auth_perm_report_params(status));
+    params.insert(
+        "timeout_ms".to_owned(),
+        json!(timeout_ms.clamp(100, PERM_REPORT_SERVICE_CALL_TIMEOUT_MS)),
+    );
+    params
 }
 
 /// Runs a bounded macOS `Network.framework` (`NWConnection`) Local Network consent preflight

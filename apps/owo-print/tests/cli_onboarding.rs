@@ -10,13 +10,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod common;
+
+use common::{accept_mock_owod_handshake, read_json_frame, write_json_frame};
 use owo_printd::core::config::{
     FleetConfig, PrinterBackendKind, PrinterProfile, check_printer_credentials,
     onboard_printer_profile,
 };
 use owo_printd::core::credentials::{AccessCode, CredentialStore, InMemoryCredentialStore};
 use owo_printd::core::{LanGuard, PrintError, PrinterId, PrinterModel};
-use owo_printd::daemon::{read_json_frame, write_json_frame};
 use owo_printd::models::ModelLibrary;
 use owo_printd::slicer::{EMBEDDED_H2C_MACHINE_PRESET, seed_h2c_presets};
 use serde_json::{Value, json};
@@ -91,25 +93,15 @@ fn create_fake_slicer_bin(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Err
     Ok(bin)
 }
 
-async fn complete_handshake(server: &mut UnixStream) -> Result<Value, Box<dyn std::error::Error>> {
-    let hello = read_json_frame(server).await?.ok_or("missing hello")?;
-    write_json_frame(
-        server,
-        &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    let reg = read_json_frame(server)
-        .await?
-        .ok_or("missing service.register")?;
-    write_json_frame(
-        server,
-        &json!({ "type": "res", "id": reg["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    read_json_frame(server)
-        .await?
+async fn complete_handshake(
+    server: &mut UnixStream,
+    expected_printers: usize,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let (_, pubs) = accept_mock_owod_handshake(server, expected_printers, 1)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    pubs.into_iter()
+        .next()
         .ok_or_else(|| "missing initial state.publish".into())
 }
 
@@ -423,7 +415,7 @@ async fn tier2_daemon_startup_expands_owo_home_seeds_h2c_presets_and_runs_with_z
     );
 
     let (mut server, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
-    let _state_pub = complete_handshake(&mut server).await?;
+    let _state_pub = complete_handshake(&mut server, 0).await?;
 
     write_json_frame(
         &mut server,
@@ -560,7 +552,7 @@ async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_preserve
     );
 
     let (mut server, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
-    let state_pub = complete_handshake(&mut server).await?;
+    let state_pub = complete_handshake(&mut server, 2).await?;
     assert_eq!(state_pub["params"]["payload"]["device_id"], json!("h2c-main"));
     assert_eq!(state_pub["params"]["payload"]["state"], json!("offline"));
 
@@ -578,9 +570,26 @@ async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_preserve
         }),
     )
     .await?;
-    let printers_resp = read_json_frame(&mut server)
-        .await?
-        .ok_or("missing list_printers response")?;
+    // Startup preflight may send an over-session auth.perm_report req concurrently; answer it and wait for id=10.
+    let printers_resp = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = read_json_frame(&mut server)
+                .await?
+                .ok_or("missing list_printers response")?;
+            if frame["type"] == json!("req") && frame["method"] == json!("service.call") {
+                write_json_frame(
+                    &mut server,
+                    &json!({ "type": "res", "id": frame["id"], "ok": true, "result": {} }),
+                )
+                .await?;
+                continue;
+            }
+            if frame["type"] == json!("res") && frame["id"] == json!(10) {
+                return Ok::<Value, Box<dyn std::error::Error>>(frame);
+            }
+        }
+    })
+    .await??;
     assert_eq!(printers_resp["ok"], json!(true));
     assert_eq!(
         printers_resp["result"]["printers"]

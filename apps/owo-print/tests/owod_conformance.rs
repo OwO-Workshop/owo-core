@@ -30,15 +30,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use async_trait::async_trait;
+use common::{read_json_frame, write_json_frame};
 use owo_printd::core::backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 use owo_printd::core::domain::{
     AmsUnit, CameraFrame, CameraFrameFormat, FilamentTray, GcodeState, NozzleState, PrinterCommand,
     PrinterTelemetry, UploadTarget, UploadedProjectFile,
 };
 use owo_printd::core::error::PrintError;
+use owo_printd::core::local_network::{LocalNetworkStatus, PRINT_AUTH_BUNDLE_ID};
 use owo_printd::daemon::{
-    DaemonConnectOptions, ReconnectConfig, connect_and_run, read_json_frame, write_json_frame,
+    BackoffConfig, DaemonConnectOptions, PermReportHandle, connect_and_run,
 };
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::{
@@ -1066,6 +1070,17 @@ fn spawn_in_process_daemon(
     watch::Sender<bool>,
     JoinHandle<Result<(), owo_printd::daemon::DaemonError>>,
 ) {
+    spawn_in_process_daemon_with_perms(sock, svc, None)
+}
+
+fn spawn_in_process_daemon_with_perms(
+    sock: &Path,
+    svc: Arc<PrintService>,
+    perm_reports: Option<PermReportHandle>,
+) -> (
+    watch::Sender<bool>,
+    JoinHandle<Result<(), owo_printd::daemon::DaemonError>>,
+) {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sock_path = sock.to_path_buf();
     let handle = tokio::spawn(async move {
@@ -1073,17 +1088,140 @@ fn spawn_in_process_daemon(
             &sock_path,
             svc,
             DaemonConnectOptions {
-                reconnect: ReconnectConfig {
-                    initial_backoff: Duration::from_millis(25),
-                    max_backoff: Duration::from_millis(100),
+                backoff: BackoffConfig {
+                    initial_ms: 25,
+                    max_ms: 100,
+                    jitter_pct: 0,
                 },
                 shutdown: Some(shutdown_rx),
+                perm_reports,
                 ..DaemonConnectOptions::default()
             },
         )
         .await
     });
     (shutdown_tx, handle)
+}
+
+/// Registers an in-process mock `auth` product on real `owod` to capture `auth.perm_report` calls
+/// routed from `owo-printd`'s single `PrintControlSession`.
+async fn spawn_mock_auth_service(
+    sock: &Path,
+) -> TestResult<(mpsc::UnboundedReceiver<Value>, JoinHandle<()>)> {
+    let mut stream = UnixStream::connect(sock).await?;
+    let pid = std::process::id();
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "type": "req",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "protocol": "owo-ctl",
+                "protocol_version": "2.0.0",
+                "min_protocol_version": "2.0.0",
+                "max_frame_bytes": 262_144,
+                "role": "product",
+                "client": {
+                    "name": "mock-auth",
+                    "version": "2.0.0",
+                    "pid": pid,
+                    "instance_id": format!("mock-auth-{pid}-{seq}"),
+                },
+                "features": [],
+                "capabilities": ["service.register", "commands"],
+            }
+        }),
+    )
+    .await?;
+    let hello_res = read_json_frame(&mut stream)
+        .await?
+        .ok_or("EOF waiting for mock auth hello")?;
+    if hello_res.get("ok") != Some(&Value::Bool(true)) {
+        return Err(format!("mock auth hello failed: {hello_res}").into());
+    }
+
+    let mut input_schema = serde_json::Map::new();
+    input_schema.insert("type".to_owned(), Value::String("object".to_owned()));
+    input_schema.insert("properties".to_owned(), Value::Object(serde_json::Map::new()));
+    let register_params = owo_ctl::model::RegisterParams {
+        service_id: "auth".to_owned(),
+        version: "2.0.0".to_owned(),
+        pid,
+        host_id: None,
+        capabilities: vec!["commands".to_owned()],
+        abilities: owo_ctl::model::AbilityManifest {
+            commands: vec![owo_ctl::model::CommandSpec {
+                name: "auth.perm_report".to_owned(),
+                description: "Record permission status".to_owned(),
+                input_schema: input_schema.clone(),
+                output_schema: input_schema,
+                risk_tier: owo_ctl::model::RiskTier::Write,
+                requires_approval: false,
+                async_job: false,
+                idempotent: true,
+                deprecated: false,
+                since_version: None,
+                reversibility: Some(owo_ctl::model::Reversibility::Reversible),
+                extra: serde_json::Map::new(),
+            }],
+            events: Vec::new(),
+            surfaces: Vec::new(),
+            macro_layers: Vec::new(),
+            extra: serde_json::Map::new(),
+        },
+        extra: serde_json::Map::new(),
+    };
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "type": "req",
+            "id": 3,
+            "method": "service.register",
+            "params": serde_json::to_value(&register_params)?,
+        }),
+    )
+    .await?;
+    let reg_res = read_json_frame(&mut stream)
+        .await?
+        .ok_or("EOF waiting for mock auth register")?;
+    if reg_res.get("ok") != Some(&Value::Bool(true)) {
+        return Err(format!("mock auth register failed: {reg_res}").into());
+    }
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_json_frame(&mut stream).await {
+            match frame.get("type").and_then(Value::as_str) {
+                Some("ping") => {
+                    let ts_ms = frame.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
+                    let _ = write_json_frame(
+                        &mut stream,
+                        &json!({ "type": "pong", "ts_ms": ts_ms }),
+                    )
+                    .await;
+                }
+                Some("req") if frame.get("method").and_then(Value::as_str) == Some("service.call") => {
+                    let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                    let _ = tx.send(params);
+                    let _ = write_json_frame(
+                        &mut stream,
+                        &json!({
+                            "type": "res",
+                            "id": id,
+                            "ok": true,
+                            "result": { "recorded": true },
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+    Ok((rx, task))
 }
 
 /// Deterministic mock printer backend for in-process `PrintService` parity & telemetry tests.
@@ -1445,6 +1583,8 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
         let approval = cmd["requires_approval"]
             .as_bool()
             .ok_or_else(|| format!("command '{name}' missing boolean requires_approval"))?;
+        let idempotent = cmd.get("idempotent").and_then(Value::as_bool).unwrap_or(false);
+        let reversibility = cmd.get("reversibility").and_then(Value::as_str);
         if matches!(
             name,
             "print.list_printers"
@@ -1455,9 +1595,17 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
         ) {
             assert_eq!(risk, "read_only", "{name} must be read_only");
             assert!(!approval, "{name} must not require approval");
-        } else if matches!(name, "print.start_job" | "print.cancel_job") {
+            assert!(idempotent, "{name} must advertise idempotent=true");
+        } else if name == "print.start_job" {
             assert_eq!(risk, "physical", "{name} must be physical");
             assert!(approval, "{name} must advertise requires_approval=true");
+            assert!(!idempotent, "{name} must not be idempotent");
+            assert_eq!(reversibility, Some("compensatable"));
+        } else if name == "print.cancel_job" {
+            assert_eq!(risk, "physical", "{name} must be physical");
+            assert!(approval, "{name} must advertise requires_approval=true");
+            assert!(idempotent, "{name} must be idempotent");
+            assert_eq!(reversibility, Some("irreversible"));
         } else if name == "print.set_temperatures" {
             // `src/service.rs` enforces hardware `TempCaps` in-process and marks `set_temperatures`
             // `physical` with `requires_approval: false`.
@@ -1466,9 +1614,18 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
                 !approval,
                 "{name} must match service manifest requires_approval=false"
             );
+            assert!(idempotent, "{name} must be idempotent");
+            assert_eq!(reversibility, Some("reversible"));
+        } else if name == "print.slice" {
+            assert_eq!(risk, "write", "{name} must be write");
+            assert!(!approval, "{name} must not require approval");
+            assert!(!idempotent, "{name} must not be idempotent");
+            assert_eq!(reversibility, Some("reversible"));
         } else {
             assert_eq!(risk, "write", "{name} must be write");
             assert!(!approval, "{name} must not require approval");
+            assert!(idempotent, "{name} must be idempotent");
+            assert_eq!(reversibility, Some("reversible"));
         }
     }
     let surfaces = print_prod["abilities"]["surfaces"]
@@ -2361,6 +2518,172 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
     mcp.close().await?;
     drop(viewer_shm);
     drop(raw_client);
+    let _ = shutdown_tx.send(true);
+    timeout(Duration::from_secs(3), daemon_task).await???;
+    let _ = owod.stop_gracefully().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tier5_multi_printer_state_publish_cli_mcp_parity() -> TestResult {
+    let Some(bins) = require_owod_and_owo_bins()? else {
+        return Ok(());
+    };
+    let owo_home = TempOwoHome::new("multi-state")?;
+    let owod = spawn_real_owod(&bins, &owo_home).await?;
+
+    let models = ModelLibrary::open(owo_home.root().join("products/print/models"))?;
+    let desk = Arc::new(MockPrinterBackend::new(sample_telemetry()));
+    let lab = Arc::new(MockPrinterBackend::new(sample_telemetry()));
+    let mut svc = PrintService::new(models);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-desk".to_owned(),
+        name: "Desk H2C".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&desk) as Arc<dyn PrinterBackend>,
+    });
+    svc.register_printer(PrinterEntry {
+        id: "x1c-lab".to_owned(),
+        name: "Lab X1C".to_owned(),
+        model: "x1c".to_owned(),
+        backend: Arc::clone(&lab) as Arc<dyn PrinterBackend>,
+    });
+    let svc = Arc::new(svc);
+
+    let (mut auth_perm_rx, auth_task) = spawn_mock_auth_service(owo_home.sock()).await?;
+    let perm_handle = PermReportHandle::new();
+    perm_handle.report(LocalNetworkStatus::Denied);
+
+    let (shutdown_tx, daemon_task) =
+        spawn_in_process_daemon_with_perms(owo_home.sock(), Arc::clone(&svc), Some(perm_handle.clone()));
+    let _ = wait_for_print_service_online(&bins, &owo_home).await?;
+
+    // Verify real `owod` routes `auth.perm_report` (`denied` -> `granted`) over `owo-printd`'s
+    // single `PrintControlSession` without opening any second socket.
+    let first_perm = timeout(Duration::from_secs(3), auth_perm_rx.recv())
+        .await?
+        .ok_or("mock auth closed before first perm_report")?;
+    assert_eq!(first_perm["action"], json!("perm_report"));
+    assert_eq!(first_perm["arguments"]["bundle_id"], json!(PRINT_AUTH_BUNDLE_ID));
+    assert_eq!(first_perm["arguments"]["permission"], json!("local_network"));
+    assert_eq!(first_perm["arguments"]["status"], json!("denied"));
+
+    perm_handle.report(LocalNetworkStatus::Granted);
+    let second_perm = timeout(Duration::from_secs(3), auth_perm_rx.recv())
+        .await?
+        .ok_or("mock auth closed before second perm_report")?;
+    assert_eq!(second_perm["action"], json!("perm_report"));
+    assert_eq!(second_perm["arguments"]["bundle_id"], json!(PRINT_AUTH_BUNDLE_ID));
+    assert_eq!(second_perm["arguments"]["status"], json!("granted"));
+
+    // Poll until both initial per-printer StateTable keys appear (avoiding register vs publish race).
+    let init_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let init_desk =
+            run_owo_cli_json(&bins, &owo_home, &["--state", "print", "print.status.h2c-desk"])
+                .await?;
+        let init_lab =
+            run_owo_cli_json(&bins, &owo_home, &["--state", "print", "print.status.x1c-lab"])
+                .await?;
+        let desk_ok = init_desk["entries"][0]["payload"]["device_id"] == json!("h2c-desk")
+            && init_desk["entries"][0]["payload"]["state"] == json!("idle");
+        let lab_ok = init_lab["entries"][0]["payload"]["device_id"] == json!("x1c-lab")
+            && init_lab["entries"][0]["payload"]["state"] == json!("idle");
+        if desk_ok && lab_ok {
+            break;
+        }
+        if Instant::now() >= init_deadline {
+            return Err(format!(
+                "timed out waiting for initial multi-printer StateTable entries: desk={init_desk} lab={init_lab}"
+            )
+            .into());
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // Subscribe to live `events.subscribe(["print.status"])` on real `owod` before mutating `x1c-lab`.
+    let mut event_sub = OwodRawClient::connect(owo_home.sock(), "print-event-sub").await?;
+    let sub_res = event_sub
+        .request("events.subscribe", json!({ "topics": [PRINT_STATUS_STATE_KEY] }))
+        .await?;
+    assert_eq!(sub_res["ok"], json!(true), "events.subscribe failed: {sub_res}");
+
+    // Mutate ONLY secondary printer `x1c-lab` while `h2c-desk` stays idle.
+    let mut printing = sample_telemetry();
+    printing.gcode_state = GcodeState::Running;
+    printing.print_percent = Some(42);
+    lab.push_telemetry(printing);
+
+    // Verify real `owod` delivers the `events.emit` transition notification for `x1c-lab`.
+    let event_deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_live_event = false;
+    while Instant::now() < event_deadline {
+        let remaining = event_deadline.saturating_duration_since(Instant::now());
+        match timeout(remaining, read_json_frame(&mut event_sub.stream)).await {
+            Ok(Ok(Some(frame)))
+                if frame["type"] == json!("notify")
+                    && frame["params"]["topic"] == json!(PRINT_STATUS_STATE_KEY)
+                    && frame["params"]["payload"]["device_id"] == json!("x1c-lab") =>
+            {
+                assert_eq!(frame["params"]["payload"]["previous_state"], json!("idle"));
+                assert_eq!(frame["params"]["payload"]["state"], json!("printing"));
+                saw_live_event = true;
+                break;
+            }
+            Ok(Ok(Some(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_live_event,
+        "expected live owod events.emit notification on topic print.status for x1c-lab"
+    );
+    drop(event_sub);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let cli_lab_state = loop {
+        let state = run_owo_cli_json(&bins, &owo_home, &["--state", "print", "print.status.x1c-lab"]).await?;
+        if state["entries"][0]["payload"]["state"] == json!("printing")
+            && state["entries"][0]["payload"]["progress_pct"] == json!(42)
+        {
+            break state;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for print.status.x1c-lab update: {state}").into());
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+
+    // Confirm MCP `owo_state` sees the exact same per-printer payload while `print.status` and
+    // `print.status.h2c-desk` stay accurately idle for `h2c-desk`.
+    let mut mcp = McpStdioSession::spawn(&bins, &owo_home)?;
+    let _ = mcp.initialize().await?;
+    let mcp_lab_state = extract_mcp_tool_payload(
+        &mcp.call_tool(
+            "owo_state",
+            json!({ "service_id": PRINT_SERVICE_ID, "key": "print.status.x1c-lab" }),
+        )
+        .await?,
+    )?;
+    assert_control_parity(
+        "state.get(print.status.x1c-lab)",
+        &cli_lab_state["entries"][0]["payload"],
+        &mcp_lab_state["entries"][0]["payload"],
+        0,
+        0,
+    )?;
+
+    let cli_default_state =
+        run_owo_cli_json(&bins, &owo_home, &["--state", "print", PRINT_STATUS_STATE_KEY]).await?;
+    assert_eq!(cli_default_state["entries"][0]["payload"]["device_id"], json!("h2c-desk"));
+    assert_eq!(cli_default_state["entries"][0]["payload"]["state"], json!("idle"));
+
+    let cli_desk_state =
+        run_owo_cli_json(&bins, &owo_home, &["--state", "print", "print.status.h2c-desk"]).await?;
+    assert_eq!(cli_desk_state["entries"][0]["payload"]["state"], json!("idle"));
+
+    mcp.close().await?;
+    auth_task.abort();
     let _ = shutdown_tx.send(true);
     timeout(Duration::from_secs(3), daemon_task).await???;
     let _ = owod.stop_gracefully().await?;

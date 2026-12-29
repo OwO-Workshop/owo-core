@@ -33,15 +33,14 @@ use owo_printd::core::credentials::{
     AccessCode, CredentialStore, DEFAULT_KEYCHAIN_SERVICE, validate_keychain_account,
     validate_printer_serial,
 };
-use owo_printd::core::local_network::publish_daemon_local_network_status;
 use owo_printd::core::{
     DEFAULT_PREFLIGHT_TIMEOUT, LanGuard, LanSocketAddr, LocalNetworkStatus, PrintError,
     PrinterBackend, PrinterId, PrinterModel, preflight_local_network,
-    preflight_local_network_blocking, report_local_network_permission_best_effort,
-    translate_print_error,
+    preflight_local_network_blocking, translate_print_error,
 };
 use owo_printd::daemon::{
-    DaemonConnectOptions, connect_and_run, default_peer_auth_policy, resolve_socket_path,
+    DaemonConnectOptions, PermReportHandle, connect_and_run, default_peer_auth_policy,
+    report_perm_oneshot, resolve_socket_path,
 };
 use owo_printd::models::{ModelLibrary, STARTER_BENCHY_FILENAME, default_models_dir};
 use owo_printd::service::{PrintService, PrinterEntry};
@@ -991,7 +990,7 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
                 if matches!(err, PrintError::LocalNetworkDenied(_))
                     && let Ok(sock) = resolve_effective_socket(None)
                 {
-                    let _ = rt.block_on(report_local_network_permission_best_effort(
+                    let _ = rt.block_on(report_perm_oneshot(
                         &sock,
                         LocalNetworkStatus::Denied,
                         Duration::from_secs(1),
@@ -1072,6 +1071,7 @@ async fn connect_printer_resilient(
     printer_id: String,
     target_addr: String,
     backend: Arc<BambuLanBackend>,
+    perm_reports: PermReportHandle,
 ) {
     // Retry initial connection until BambuMqttClient's internal event loop owns ongoing reconnects.
     let mut err_rx = backend.error_receiver();
@@ -1081,17 +1081,16 @@ async fn connect_printer_resilient(
     loop {
         match backend.connect().await {
             Ok(()) => {
-                if reported_denied {
-                    reported_denied = false;
-                    publish_daemon_local_network_status(LocalNetworkStatus::Granted);
-                }
+                reported_denied = false;
+                // Always clear any prior preflight Denied/NotDetermined status once LAN MQTT connects.
+                perm_reports.report(LocalNetworkStatus::Granted);
                 break;
             }
             Err(err) => {
                 let translated = translate_print_error(err, &target_addr);
                 if matches!(translated, PrintError::LocalNetworkDenied(_)) && !reported_denied {
                     reported_denied = true;
-                    publish_daemon_local_network_status(LocalNetworkStatus::Denied);
+                    perm_reports.report(LocalNetworkStatus::Denied);
                 }
                 eprintln!(
                     "owo-printd: printer '{printer_id}' offline ({translated}); retrying in {}s",
@@ -1111,7 +1110,7 @@ async fn connect_printer_resilient(
             eprintln!("owo-printd: printer '{printer_id}' session error: {session_err:?}");
             if matches!(session_err, MqttSessionError::LocalNetworkDenied(_)) && !reported_denied {
                 reported_denied = true;
-                publish_daemon_local_network_status(LocalNetworkStatus::Denied);
+                perm_reports.report(LocalNetworkStatus::Denied);
             }
             if matches!(session_err, MqttSessionError::TlsPinMismatch { .. }) {
                 return;
@@ -1129,7 +1128,7 @@ async fn connect_printer_resilient(
                 }
                 if telemetry_rx.borrow_and_update().is_some() {
                     reported_denied = false;
-                    publish_daemon_local_network_status(LocalNetworkStatus::Granted);
+                    perm_reports.report(LocalNetworkStatus::Granted);
                 }
             }
         }
@@ -1229,7 +1228,7 @@ fn main() -> ExitCode {
                 .enable_all()
                 .build()
         {
-            let _ = rt.block_on(report_local_network_permission_best_effort(
+            let _ = rt.block_on(report_perm_oneshot(
                 &socket_path,
                 ln_status,
                 Duration::from_secs(1),
@@ -1362,11 +1361,15 @@ fn main() -> ExitCode {
         }
     };
 
+    let connect_timeout = Duration::from_millis(config.daemon.connect_timeout_ms);
+    let perm_reports = PermReportHandle::new();
+
     let exit_res = rt.block_on(async {
         // Coordinate bounded Sequoia Local Network preflight before spawning printer connect loops
         // inside one background task so `connect_and_run` registers with `owod` immediately while
         // preventing startup `auth.perm_report` status races.
         let startup_backends = configured_backends.clone();
+        let startup_perm_reports = perm_reports.clone();
         let startup_task = (!startup_backends.is_empty()).then(|| {
             tokio::spawn(async move {
                 if let Some(addr) = first_lan_target {
@@ -1377,7 +1380,7 @@ fn main() -> ExitCode {
                             PrintError::LocalNetworkDenied(report.detail.clone())
                         );
                     }
-                    publish_daemon_local_network_status(report.status);
+                    startup_perm_reports.report(report.status);
                 }
 
                 let mut connect_tasks = JoinSet::new();
@@ -1386,14 +1389,23 @@ fn main() -> ExitCode {
                         id,
                         target_addr,
                         backend,
+                        startup_perm_reports.clone(),
                     ));
                 }
                 while connect_tasks.join_next().await.is_some() {}
             })
         });
 
-        let daemon_res =
-            connect_and_run(&socket_path, service, DaemonConnectOptions::default()).await;
+        let daemon_res = connect_and_run(
+            &socket_path,
+            service,
+            DaemonConnectOptions {
+                connect_timeout,
+                perm_reports: Some(perm_reports),
+                ..DaemonConnectOptions::default()
+            },
+        )
+        .await;
 
         if let Some(handle) = startup_task {
             handle.abort();

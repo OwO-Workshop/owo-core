@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+mod common;
+
 use async_trait::async_trait;
+use common::{accept_mock_owod_handshake, read_json_frame, write_json_frame};
 use owo_printd::bambu::camera::{
     DEFAULT_RTSP_KEEPALIVE_SECS, FFMPEG_STDERR_TAIL_MAX_BYTES, StderrTailBuffer,
     format_rtsp_session_request, keepalive_interval, parse_rtsp_session_header,
@@ -19,9 +22,7 @@ use owo_printd::core::domain::{
     PrinterCommand, PrinterTelemetry, UploadTarget, UploadedProjectFile,
 };
 use owo_printd::core::{CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
-use owo_printd::daemon::{
-    MAX_CAMERA_SHM_STREAMS, read_json_frame, run_daemon_session, write_json_frame,
-};
+use owo_printd::daemon::{MAX_CAMERA_SHM_STREAMS, run_daemon_session};
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::{PrintService, PrinterEntry};
 use owo_printd::shm_camera::{
@@ -139,34 +140,16 @@ fn register_camera_printer(
     });
 }
 
-async fn perform_mock_owod_handshake(hub: &mut UnixStream) -> TestResult {
-    let hello = timeout(Duration::from_secs(2), read_json_frame(hub))
-        .await??
-        .ok_or("missing hello frame")?;
-    assert_eq!(hello["method"], json!("hello"));
+async fn perform_mock_owod_handshake(
+    hub: &mut UnixStream,
+    expected_printers: usize,
+) -> TestResult {
+    let (hello, _) = timeout(
+        Duration::from_secs(2),
+        accept_mock_owod_handshake(hub, expected_printers, 1),
+    )
+    .await??;
     assert_eq!(hello["params"]["features"], json!(["scm_rights"]));
-    let hello_id = hello["id"].as_u64().ok_or("hello missing id")?;
-    write_json_frame(
-        hub,
-        &json!({ "type": "res", "id": hello_id, "ok": true, "result": { "max_frame_bytes": 262144 } }),
-    )
-    .await?;
-
-    let reg = timeout(Duration::from_secs(2), read_json_frame(hub))
-        .await??
-        .ok_or("missing service.register frame")?;
-    assert_eq!(reg["method"], json!("service.register"));
-    let reg_id = reg["id"].as_u64().ok_or("service.register missing id")?;
-    write_json_frame(
-        hub,
-        &json!({ "type": "res", "id": reg_id, "ok": true, "result": {} }),
-    )
-    .await?;
-
-    let state = timeout(Duration::from_secs(2), read_json_frame(hub))
-        .await??
-        .ok_or("missing initial state.publish frame")?;
-    assert_eq!(state["method"], json!("state.publish"));
     Ok(())
 }
 
@@ -228,7 +211,7 @@ async fn owod_stream_open_scm_rights_pumps_rgba8_owor_frames_and_cleans_up_on_st
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 1).await?;
 
     // Allocate an unlinked 0600 SHM region (matching owod's ShmRegion::create_unlinked).
     let payload_cap = OWOR_HEADER_BYTES + 64 * 32 * 4 + 1024;
@@ -356,7 +339,7 @@ async fn owod_session_disconnect_cancels_active_camera_pump_and_routes_printer_i
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 2).await?;
 
     let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
     let stream_id: u32 = 19;
@@ -422,7 +405,7 @@ async fn owod_session_protocol_error_cancels_active_camera_pump() -> TestResult 
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 1).await?;
 
     let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
     let stream_id: u32 = 23;
@@ -498,7 +481,7 @@ async fn owod_stream_open_handles_mismatched_tag_non_shm_fd_and_fails_closed_on_
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 1).await?;
 
     // 1. Mismatched 4-byte BE stream_id tag: FD drained cleanly, pump NOT started, framing intact.
     let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
@@ -639,7 +622,7 @@ async fn owod_stream_open_prunes_finished_camera_tasks_across_max_streams() -> T
         async move { run_daemon_session(daemon_sock, svc).await }
     });
 
-    perform_mock_owod_handshake(&mut hub).await?;
+    perform_mock_owod_handshake(&mut hub, 1).await?;
 
     let shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
     for idx in 1..=(MAX_CAMERA_SHM_STREAMS as u32 + 2) {

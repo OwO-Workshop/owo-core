@@ -17,7 +17,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod common;
+
 use async_trait::async_trait;
+use common::{
+    accept_mock_owod_handshake, read_json_frame, valid_hello_ok_result, write_json_frame,
+};
+use owo_printd::core::LocalNetworkStatus;
 use owo_printd::core::backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 use owo_printd::core::domain::{
     GcodeState, HmsAlert, HmsSeverity, PrinterCommand, PrinterTelemetry, UploadTarget,
@@ -25,11 +31,10 @@ use owo_printd::core::domain::{
 };
 use owo_printd::core::error::PrintError;
 use owo_printd::daemon::{
-    DaemonConnectOptions, ReconnectConfig, connect_and_run, read_json_frame, run_daemon_session,
-    write_json_frame,
+    BackoffConfig, DaemonConnectOptions, PermReportHandle, connect_and_run, run_daemon_session,
 };
 use owo_printd::models::ModelLibrary;
-use owo_printd::service::{PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, PrinterEntry};
+use owo_printd::service::{PRINT_STATUS_STATE_KEY, PrintService, PrinterEntry};
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
@@ -167,40 +172,20 @@ impl PrinterBackend for WatchOnlyBackend {
     }
 }
 
-/// Minimal 3-frame `owod` socket handshake acceptor for offline disconnect/SIGTERM fault tests.
+async fn accept_minimal_handshake_with_printers(
+    server: &mut UnixStream,
+    expected_printers: usize,
+    hub_epoch: u64,
+) -> Result<(Value, Vec<Value>), Box<dyn std::error::Error>> {
+    accept_mock_owod_handshake(server, expected_printers, hub_epoch)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e })
+}
+
 async fn accept_minimal_handshake(
     server: &mut UnixStream,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let hello = read_json_frame(server)
-        .await?
-        .ok_or("missing hello frame")?;
-    assert_eq!(hello.get("method"), Some(&json!("hello")));
-    assert_eq!(hello["params"]["role"], json!("product"));
-    assert_eq!(
-        hello["params"]["client"]["service_id"],
-        json!(PRINT_SERVICE_ID)
-    );
-    write_json_frame(
-        server,
-        &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    let reg = read_json_frame(server)
-        .await?
-        .ok_or("missing service.register frame")?;
-    assert_eq!(reg.get("method"), Some(&json!("service.register")));
-    write_json_frame(
-        server,
-        &json!({ "type": "res", "id": reg["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    let state_pub = read_json_frame(server)
-        .await?
-        .ok_or("missing initial state.publish frame")?;
-    assert_eq!(state_pub.get("method"), Some(&json!("state.publish")));
-    assert_eq!(state_pub["params"]["key"], json!(PRINT_STATUS_STATE_KEY));
+    let (hello, _) = accept_minimal_handshake_with_printers(server, 0, 1).await?;
     Ok(hello)
 }
 
@@ -220,16 +205,17 @@ async fn daemon_reconnects_after_owod_socket_drop() -> Result<(), Box<dyn std::e
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sock_clone = sock_path.clone();
     let svc_clone = Arc::clone(&svc);
-    let cfg = ReconnectConfig {
-        initial_backoff: Duration::from_millis(50),
-        max_backoff: Duration::from_millis(200),
+    let cfg = BackoffConfig {
+        initial_ms: 50,
+        max_ms: 200,
+        jitter_pct: 0,
     };
     let daemon_task = tokio::spawn(async move {
         connect_and_run(
             &sock_clone,
             svc_clone,
             DaemonConnectOptions {
-                reconnect: cfg,
+                backoff: cfg,
                 shutdown: Some(shutdown_rx),
                 ..DaemonConnectOptions::default()
             },
@@ -332,20 +318,53 @@ async fn offline_session_publishes_reactive_state_and_frames_errors()
     let (mut server, client) = UnixStream::pair()?;
     let session = tokio::spawn(run_daemon_session(client, Arc::clone(&svc)));
 
-    let _ = accept_minimal_handshake(&mut server).await?;
+    let (_, _) = accept_minimal_handshake_with_printers(&mut server, 1, 1).await?;
 
-    // 1. Reactive state.publish on backend telemetry change.
+    // 1. Reactive state.publish (`print.status.h2c-offline` + `print.status` alias) + `events.emit` on backend telemetry change.
     backend.push_telemetry(PrinterTelemetry {
         gcode_state: GcodeState::Running,
         print_percent: Some(55),
         ..PrinterTelemetry::default()
     });
-    let reactive = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut server))
+    let reactive_per_device =
+        tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut server))
+            .await??
+            .ok_or("missing reactive per-device state.publish frame")?;
+    assert_eq!(reactive_per_device["method"], json!("state.publish"));
+    assert_eq!(
+        reactive_per_device["params"]["key"],
+        json!("print.status.h2c-offline")
+    );
+    assert_eq!(
+        reactive_per_device["params"]["payload"]["state"],
+        json!("printing")
+    );
+    assert_eq!(
+        reactive_per_device["params"]["payload"]["progress_pct"],
+        json!(55)
+    );
+
+    let reactive_alias = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut server))
         .await??
-        .ok_or("missing reactive state.publish frame")?;
-    assert_eq!(reactive["method"], json!("state.publish"));
-    assert_eq!(reactive["params"]["payload"]["state"], json!("printing"));
-    assert_eq!(reactive["params"]["payload"]["progress_pct"], json!(55));
+        .ok_or("missing reactive default state.publish frame")?;
+    assert_eq!(reactive_alias["method"], json!("state.publish"));
+    assert_eq!(reactive_alias["params"]["key"], json!(PRINT_STATUS_STATE_KEY));
+    assert_eq!(reactive_alias["params"]["payload"]["state"], json!("printing"));
+
+    let transition_event =
+        tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut server))
+            .await??
+            .ok_or("missing transition events.emit frame")?;
+    assert_eq!(transition_event["method"], json!("events.emit"));
+    assert_eq!(transition_event["params"]["topic"], json!(PRINT_STATUS_STATE_KEY));
+    assert_eq!(
+        transition_event["params"]["payload"]["previous_state"],
+        json!("idle")
+    );
+    assert_eq!(
+        transition_event["params"]["payload"]["state"],
+        json!("printing")
+    );
 
     // 2. Service error framing (`SCREAMING_SNAKE_CASE` INVALID_PARAMS).
     write_json_frame(
@@ -453,9 +472,10 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
     fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
     let models = ModelLibrary::open(base.path().join("models"))?;
     let svc = Arc::new(PrintService::new(models));
-    let cfg = ReconnectConfig {
-        initial_backoff: Duration::from_secs(30),
-        max_backoff: Duration::from_secs(60),
+    let cfg = BackoffConfig {
+        initial_ms: 30_000,
+        max_ms: 60_000,
+        jitter_pct: 0,
     };
 
     // 1. World/group-accessible parent directory (0755) must halt immediately, not connect or retry.
@@ -472,7 +492,7 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
             &bad_dir_sock,
             Arc::clone(&svc),
             DaemonConnectOptions {
-                reconnect: cfg,
+                backoff: cfg,
                 shutdown: Some(rx1),
                 ..DaemonConnectOptions::default()
             },
@@ -498,7 +518,7 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
             &bad_sock,
             Arc::clone(&svc),
             DaemonConnectOptions {
-                reconnect: cfg,
+                backoff: cfg,
                 shutdown: Some(rx2),
                 ..DaemonConnectOptions::default()
             },
@@ -523,7 +543,7 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
             &sym_sock,
             Arc::clone(&svc),
             DaemonConnectOptions {
-                reconnect: cfg,
+                backoff: cfg,
                 shutdown: Some(rx3),
                 ..DaemonConnectOptions::default()
             },
@@ -546,7 +566,7 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
             &sym_dir_sock,
             Arc::clone(&svc),
             DaemonConnectOptions {
-                reconnect: cfg,
+                backoff: cfg,
                 shutdown: Some(rx4),
                 ..DaemonConnectOptions::default()
             },
@@ -571,9 +591,10 @@ async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
             &real_sock,
             Arc::clone(&svc),
             DaemonConnectOptions {
-                reconnect: cfg,
+                backoff: cfg,
                 peer_auth: Some(untrusted_policy),
                 shutdown: Some(rx5),
+                ..DaemonConnectOptions::default()
             },
         ),
     )
@@ -671,9 +692,10 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
     fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
     let models = ModelLibrary::open(base.path().join("models"))?;
     let svc = Arc::new(PrintService::new(models));
-    let cfg = ReconnectConfig {
-        initial_backoff: Duration::from_secs(30),
-        max_backoff: Duration::from_secs(60),
+    let cfg = BackoffConfig {
+        initial_ms: 30_000,
+        max_ms: 60_000,
+        jitter_pct: 0,
     };
 
     // 1. Invalid path (`..` traversal) fails immediately before entering reconnect loop.
@@ -684,7 +706,7 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
             Path::new("/tmp/../etc/owod.sock"),
             Arc::clone(&svc),
             DaemonConnectOptions {
-                reconnect: cfg,
+                backoff: cfg,
                 shutdown: Some(rx_inv),
                 ..DaemonConnectOptions::default()
             },
@@ -721,7 +743,7 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
                 &sock_path,
                 Arc::clone(&svc),
                 DaemonConnectOptions {
-                    reconnect: cfg,
+                    backoff: cfg,
                     shutdown: Some(rx),
                     ..DaemonConnectOptions::default()
                 },
@@ -745,7 +767,12 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
         {
             let _ = write_json_frame(
                 &mut conn,
-                &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
+                &json!({
+                    "type": "res",
+                    "id": hello["id"],
+                    "ok": true,
+                    "result": valid_hello_ok_result(1)
+                }),
             )
             .await;
             if let Ok(Some(reg)) = read_json_frame(&mut conn).await {
@@ -769,7 +796,7 @@ async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_confl
             &conflict_sock,
             svc,
             DaemonConnectOptions {
-                reconnect: cfg,
+                backoff: cfg,
                 shutdown: Some(rx_c),
                 ..DaemonConnectOptions::default()
             },
@@ -812,25 +839,9 @@ async fn get_status_and_state_publish_surface_print_error_and_hms_alerts()
     let (mut hub, daemon_sock) = UnixStream::pair()?;
     let daemon = tokio::spawn(run_daemon_session(daemon_sock, Arc::new(service)));
 
-    // Complete hello + service.register handshake and verify initial state.publish frame.
-    let hello = read_json_frame(&mut hub).await?.ok_or("missing hello")?;
-    write_json_frame(
-        &mut hub,
-        &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-    let reg = read_json_frame(&mut hub)
-        .await?
-        .ok_or("missing service.register")?;
-    write_json_frame(
-        &mut hub,
-        &json!({ "type": "res", "id": reg["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    let initial_pub = read_json_frame(&mut hub)
-        .await?
-        .ok_or("missing initial state.publish")?;
+    // Complete hello + service.register handshake and verify initial state.publish frames.
+    let (_, initial_pubs) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+    let initial_pub = &initial_pubs[0];
     assert_eq!(initial_pub["method"], json!("state.publish"));
     assert_eq!(initial_pub["params"]["key"], json!(PRINT_STATUS_STATE_KEY));
     let init_payload = &initial_pub["params"]["payload"];
@@ -844,6 +855,10 @@ async fn get_status_and_state_publish_surface_print_error_and_hms_alerts()
     assert_eq!(
         init_payload["hms_alerts"][0]["message"],
         json!("Build plate mismatch")
+    );
+    assert_eq!(
+        initial_pubs[1]["params"]["key"],
+        json!("print.status.h2c-main")
     );
 
     // Invoke print.get_status via service.call over the live daemon session.
@@ -867,7 +882,7 @@ async fn get_status_and_state_publish_surface_print_error_and_hms_alerts()
         json!("0500-0500-0002-0051")
     );
 
-    // Clearing print_error to 0 and hms_alerts to empty emits a reactive state.publish without them.
+    // Clearing print_error to 0 and hms_alerts to empty emits reactive per-device + default state.publish + events.emit.
     backend.push_telemetry(PrinterTelemetry {
         gcode_state: GcodeState::Running,
         print_error: Some(0),
@@ -885,5 +900,830 @@ async fn get_status_and_state_publish_surface_print_error_and_hms_alerts()
 
     drop(hub);
     tokio::time::timeout(Duration::from_secs(2), daemon).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_printer_publishes_per_device_status_without_default_change()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = TempDirGuard::new("opd-multi-pub")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let desk = Arc::new(WatchOnlyBackend::new(PrinterTelemetry {
+        gcode_state: GcodeState::Idle,
+        ..PrinterTelemetry::default()
+    }));
+    let lab = Arc::new(WatchOnlyBackend::new(PrinterTelemetry {
+        gcode_state: GcodeState::Idle,
+        ..PrinterTelemetry::default()
+    }));
+
+    let mut svc = PrintService::new(models);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-desk".to_owned(),
+        name: "Desk H2C".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&desk) as Arc<dyn PrinterBackend>,
+    });
+    svc.register_printer(PrinterEntry {
+        id: "x1c-lab".to_owned(),
+        name: "Lab X1C".to_owned(),
+        model: "x1c".to_owned(),
+        backend: Arc::clone(&lab) as Arc<dyn PrinterBackend>,
+    });
+
+    let (mut hub, client) = UnixStream::pair()?;
+    let session = tokio::spawn(run_daemon_session(client, Arc::new(svc)));
+
+    // Complete handshake and verify initial default + both per-printer state.publish frames.
+    let (_, initial_pubs) = accept_minimal_handshake_with_printers(&mut hub, 2, 1).await?;
+    let initial_keys: Vec<&str> = initial_pubs
+        .iter()
+        .filter_map(|f| f["params"]["key"].as_str())
+        .collect();
+    assert_eq!(
+        initial_keys,
+        vec![
+            PRINT_STATUS_STATE_KEY,
+            "print.status.h2c-desk",
+            "print.status.x1c-lab"
+        ]
+    );
+
+    // Update ONLY secondary printer x1c-lab while h2c-desk stays idle.
+    lab.push_telemetry(PrinterTelemetry {
+        gcode_state: GcodeState::Running,
+        print_percent: Some(42),
+        ..PrinterTelemetry::default()
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    let mut saw_x1c_publish = false;
+    let mut saw_transition_event = false;
+    while tokio::time::Instant::now() < deadline && !(saw_x1c_publish && saw_transition_event) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, read_json_frame(&mut hub)).await {
+            Ok(Ok(Some(frame))) if frame["method"] == json!("state.publish") => {
+                assert_ne!(
+                    frame["params"]["key"],
+                    json!(PRINT_STATUS_STATE_KEY),
+                    "secondary printer update must not overwrite default print.status alias"
+                );
+                assert_eq!(frame["params"]["key"], json!("print.status.x1c-lab"));
+                assert_eq!(frame["params"]["payload"]["state"], json!("printing"));
+                assert_eq!(frame["params"]["payload"]["progress_pct"], json!(42));
+                saw_x1c_publish = true;
+            }
+            Ok(Ok(Some(frame))) if frame["method"] == json!("events.emit") => {
+                assert_eq!(frame["params"]["topic"], json!(PRINT_STATUS_STATE_KEY));
+                assert_eq!(frame["params"]["payload"]["device_id"], json!("x1c-lab"));
+                assert_eq!(frame["params"]["payload"]["previous_state"], json!("idle"));
+                assert_eq!(frame["params"]["payload"]["state"], json!("printing"));
+                saw_transition_event = true;
+            }
+            Ok(Ok(Some(_))) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_x1c_publish,
+        "secondary printer x1c-lab update must publish print.status.x1c-lab within 150ms"
+    );
+    assert!(
+        saw_transition_event,
+        "secondary printer coarse state transition must emit events.emit"
+    );
+
+    drop(hub);
+    tokio::time::timeout(Duration::from_secs(2), session).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_socket_perm_report_delivers_transitions_and_replays_after_reconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = TempDirGuard::new("opd-perm-replay")?;
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
+    let sock_path = base.path().join("owod.sock");
+    let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let svc = Arc::new(PrintService::new(models));
+    let perm_reports = PermReportHandle::new();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let sock_clone = sock_path.clone();
+    let perm_clone = perm_reports.clone();
+    let daemon_task = tokio::spawn(async move {
+        connect_and_run(
+            &sock_clone,
+            svc,
+            DaemonConnectOptions {
+                backoff: BackoffConfig {
+                    initial_ms: 40,
+                    max_ms: 100,
+                    jitter_pct: 0,
+                },
+                shutdown: Some(shutdown_rx),
+                perm_reports: Some(perm_clone),
+                ..DaemonConnectOptions::default()
+            },
+        )
+        .await
+    });
+
+    // Epoch 1: single AF_UNIX connection delivers `denied`, then `granted` (even when `granted`
+    // arrives while `denied` is still in flight!).
+    let (mut conn1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+    let (hello1, _) = accept_minimal_handshake_with_printers(&mut conn1, 0, 1).await?;
+    assert_eq!(hello1["params"]["role"], json!("product"));
+
+    perm_reports.report(LocalNetworkStatus::Denied);
+    let denied_req = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut conn1))
+        .await??
+        .ok_or("missing denied auth.perm_report")?;
+    assert_eq!(denied_req["method"], json!("service.call"));
+    assert_eq!(denied_req["params"]["service_id"], json!("auth"));
+    assert_eq!(denied_req["params"]["action"], json!("perm_report"));
+    assert_eq!(
+        denied_req["params"]["arguments"]["bundle_id"],
+        json!("dev.owo.print")
+    );
+    assert_eq!(
+        denied_req["params"]["arguments"]["status"],
+        json!("denied")
+    );
+
+    // Report `Granted` BEFORE replying to `denied` so the in-flight flush path is exercised!
+    perm_reports.report(LocalNetworkStatus::Granted);
+    write_json_frame(
+        &mut conn1,
+        &json!({ "type": "res", "id": denied_req["id"], "ok": true, "result": {} }),
+    )
+    .await?;
+
+    let granted_req = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut conn1))
+        .await??
+        .ok_or("missing granted auth.perm_report after in-flight transition")?;
+    assert_eq!(
+        granted_req["params"]["arguments"]["status"],
+        json!("granted")
+    );
+    write_json_frame(
+        &mut conn1,
+        &json!({ "type": "res", "id": granted_req["id"], "ok": true, "result": {} }),
+    )
+    .await?;
+
+    // Strictly zero auxiliary second connections opened during epoch 1.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err(),
+        "daemon must not open any auxiliary print-perm-<pid> socket"
+    );
+
+    // Simulate owod restart (`hub_epoch` 1 -> 2): drop epoch-1 socket.
+    drop(conn1);
+
+    // Epoch 2: daemon reconnects once and automatically replays latched `granted` status!
+    let (mut conn2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+    let (hello2, _) = accept_minimal_handshake_with_printers(&mut conn2, 0, 2).await?;
+    assert_eq!(hello2["params"]["role"], json!("product"));
+
+    let replayed_req = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut conn2))
+        .await??
+        .ok_or("missing replayed auth.perm_report after owod reconnect")?;
+    assert_eq!(replayed_req["method"], json!("service.call"));
+    assert_eq!(replayed_req["params"]["service_id"], json!("auth"));
+    assert_eq!(replayed_req["params"]["action"], json!("perm_report"));
+    assert_eq!(
+        replayed_req["params"]["arguments"]["status"],
+        json!("granted")
+    );
+    write_json_frame(
+        &mut conn2,
+        &json!({ "type": "res", "id": replayed_req["id"], "ok": true, "result": {} }),
+    )
+    .await?;
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), daemon_task).await???;
+    Ok(())
+}
+
+#[test]
+fn control_loop_stays_responsive_during_blocking_slice_and_slow_ftps_upload()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_printd::slicer::{
+        ModelInfo, SliceOutput, SliceRequest, SlicedArchiveManifest, SlicerBackend, SlicerError,
+        SlicerKind, SlicerProbe,
+    };
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    struct BlockingSlicerBackend {
+        sleep_duration: Duration,
+        entered: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    }
+
+    impl SlicerBackend for BlockingSlicerBackend {
+        fn probe(&self) -> Result<SlicerProbe, SlicerError> {
+            Ok(SlicerProbe {
+                kind: SlicerKind::OrcaSlicer,
+                binary_path: PathBuf::from("/usr/bin/true"),
+                version: "2.3.0-blocking-test".to_owned(),
+            })
+        }
+
+        fn slice(&self, req: &SliceRequest) -> Result<SliceOutput, SlicerError> {
+            self.entered.store(true, Ordering::SeqCst);
+            std::thread::sleep(self.sleep_duration);
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(SliceOutput {
+                output_path: req.output_path.clone(),
+                duration_ms: u64::try_from(self.sleep_duration.as_millis()).unwrap_or(0),
+                slicer_kind: SlicerKind::OrcaSlicer,
+                manifest: SlicedArchiveManifest::default(),
+            })
+        }
+
+        fn inspect_model(&self, path: &Path) -> Result<ModelInfo, SlicerError> {
+            Ok(ModelInfo {
+                input_path: path.to_path_buf(),
+                raw_output: String::new(),
+                bounding_box_mm: None,
+                volume_cm3: None,
+                triangle_count: None,
+                manifold: None,
+            })
+        }
+    }
+
+    struct SlowUploadBackend {
+        telem_tx: watch::Sender<Option<PrinterTelemetry>>,
+        upload_delay: Duration,
+        upload_entered: Arc<AtomicBool>,
+        upload_finished: Arc<AtomicBool>,
+        cancels: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl PrinterBackend for SlowUploadBackend {
+        async fn connect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
+            self.telem_tx.subscribe()
+        }
+        async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError> {
+            if matches!(cmd, PrinterCommand::Stop) {
+                self.cancels.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        async fn upload_3mf(
+            &self,
+            _file: File,
+            target: UploadTarget,
+            _plate_index: u32,
+            _on_progress: ProgressCallback,
+        ) -> Result<UploadedProjectFile, PrintError> {
+            self.upload_entered.store(true, Ordering::SeqCst);
+            tokio::time::sleep(self.upload_delay).await;
+            self.upload_finished.store(true, Ordering::SeqCst);
+            Ok(UploadedProjectFile {
+                remote_path: format!("/{}", target.remote_filename),
+                project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+                bytes_written: 128,
+                sha256_hex: "0".repeat(64),
+            })
+        }
+        async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(rx)
+        }
+    }
+
+    let base = TempDirGuard::new("opd-hol")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let job_file = base.path().join("slow-job.gcode.3mf");
+    {
+        let file = File::create(&job_file)?;
+        let mut zip = ZipWriter::new(file);
+        zip.start_file(
+            "Metadata/plate_1.gcode",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )?;
+        zip.write_all(b"M104 S210\nG28\nG1 X10 Y10 F1200\nM104 S0\n")?;
+        zip.finish()?;
+    }
+
+    let (telem_tx, _) = watch::channel(Some(PrinterTelemetry {
+        gcode_state: GcodeState::Idle,
+        ..PrinterTelemetry::default()
+    }));
+    let slice_entered = Arc::new(AtomicBool::new(false));
+    let slice_finished = Arc::new(AtomicBool::new(false));
+    let upload_entered = Arc::new(AtomicBool::new(false));
+    let upload_finished = Arc::new(AtomicBool::new(false));
+    let cancels = Arc::new(AtomicU64::new(0));
+
+    let backend = Arc::new(SlowUploadBackend {
+        telem_tx,
+        upload_delay: Duration::from_secs(2),
+        upload_entered: Arc::clone(&upload_entered),
+        upload_finished: Arc::clone(&upload_finished),
+        cancels: Arc::clone(&cancels),
+    });
+    let mut svc = PrintService::new(models);
+    svc.set_slicer(Arc::new(BlockingSlicerBackend {
+        sleep_duration: Duration::from_secs(2),
+        entered: Arc::clone(&slice_entered),
+        finished: Arc::clone(&slice_finished),
+    }));
+    svc.register_printer(PrinterEntry {
+        id: "h2c-hol".to_owned(),
+        name: "H2C HOL".to_owned(),
+        model: "h2c".to_owned(),
+        backend: backend as Arc<dyn PrinterBackend>,
+    });
+    let svc = Arc::new(svc);
+
+    type DaemonThreadPair = (
+        std::os::unix::net::UnixStream,
+        std::thread::JoinHandle<Result<(), String>>,
+    );
+
+    // Helper: spawns `run_daemon_session` on its OWN dedicated `current_thread` Tokio runtime
+    // (identical to `owo-printd`'s production runtime) so the mock hub thread measures real wall
+    // latency independently without sharing the daemon's event-loop thread.
+    let spawn_single_thread_daemon =
+        |svc: Arc<PrintService>| -> Result<DaemonThreadPair, Box<dyn std::error::Error>> {
+        let (hub_std, daemon_std) = std::os::unix::net::UnixStream::pair()?;
+        hub_std.set_nonblocking(true)?;
+        daemon_std.set_nonblocking(true)?;
+        let handle = std::thread::spawn(move || -> Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let res = rt.block_on(async move {
+                let daemon_stream = UnixStream::from_std(daemon_std).map_err(|e| e.to_string())?;
+                run_daemon_session(daemon_stream, svc)
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+            rt.shutdown_timeout(Duration::from_millis(150));
+            res
+        });
+        Ok((hub_std, handle))
+    };
+
+    let hub_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    // Subcase A: 2s synchronous print.slice on `current_thread` runtime must NOT stall ping/pong,
+    // print.cancel_job, or lifecycle.quit.
+    {
+        let (hub_std, daemon_thread) = spawn_single_thread_daemon(Arc::clone(&svc))?;
+        hub_rt.block_on(async {
+            let mut hub = UnixStream::from_std(hub_std)?;
+            let (_, _) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+
+            write_json_frame(
+                &mut hub,
+                &json!({
+                    "type": "req",
+                    "id": 10,
+                    "method": "service.call",
+                    "params": { "action": "print.slice", "arguments": { "model": "3DBenchy.stl" } }
+                }),
+            )
+            .await?;
+
+            let enter_deadline = Instant::now() + Duration::from_secs(1);
+            while !slice_entered.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < enter_deadline,
+                    "print.slice never entered BlockingSlicerBackend::slice"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                !slice_finished.load(Ordering::SeqCst),
+                "slice finished before responsiveness probe started"
+            );
+
+            let probe_started = Instant::now();
+            write_json_frame(&mut hub, &json!({ "type": "ping", "ts_ms": 9001 })).await?;
+            write_json_frame(
+                &mut hub,
+                &json!({
+                    "type": "req",
+                    "id": 12,
+                    "method": "service.call",
+                    "params": { "action": "print.cancel_job", "arguments": { "printer_id": "h2c-hol" } }
+                }),
+            )
+            .await?;
+
+            let mut got_pong = false;
+            let mut got_cancel = false;
+            while !(got_pong && got_cancel) {
+                let frame =
+                    tokio::time::timeout(Duration::from_millis(200), read_json_frame(&mut hub))
+                        .await
+                        .map_err(|_| "ping/cancel_job stalled behind blocking print.slice")??
+                        .ok_or("EOF waiting for ping/cancel_job")?;
+                if frame["type"] == json!("pong") && frame["ts_ms"] == json!(9001) {
+                    got_pong = true;
+                } else if frame["type"] == json!("res") && frame["id"] == json!(12) {
+                    assert_eq!(frame["ok"], json!(true));
+                    got_cancel = true;
+                }
+            }
+            assert!(
+                probe_started.elapsed() < Duration::from_millis(200),
+                "ping + cancel_job took {:?} during 2s slice",
+                probe_started.elapsed()
+            );
+            assert!(
+                !slice_finished.load(Ordering::SeqCst),
+                "ping + cancel_job must complete while 2s slice is still in flight"
+            );
+
+            let quit_started = Instant::now();
+            write_json_frame(
+                &mut hub,
+                &json!({ "type": "notify", "method": "lifecycle.quit", "params": {} }),
+            )
+            .await?;
+            // Wait for daemon socket EOF (proving session exited cleanly without waiting for 2s slice).
+            let eof = tokio::time::timeout(Duration::from_millis(200), read_json_frame(&mut hub))
+                .await
+                .map_err(|_| "lifecycle.quit waited for blocking print.slice")??;
+            assert!(eof.is_none(), "expected clean EOF after lifecycle.quit");
+            assert!(quit_started.elapsed() < Duration::from_millis(200));
+            assert!(
+                !slice_finished.load(Ordering::SeqCst),
+                "lifecycle.quit must exit before 2s slice finishes"
+            );
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+        daemon_thread
+            .join()
+            .map_err(|_| "daemon thread panicked")??;
+    }
+
+    // Subcase B: 2s async FTPS upload inside print.start_job must NOT stall ping/pong or print.get_status.
+    {
+        let (hub_std, daemon_thread) = spawn_single_thread_daemon(Arc::clone(&svc))?;
+        hub_rt.block_on(async {
+            let mut hub = UnixStream::from_std(hub_std)?;
+            let (_, _) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+
+            write_json_frame(
+                &mut hub,
+                &json!({
+                    "type": "req",
+                    "id": 20,
+                    "method": "service.call",
+                    "params": {
+                        "action": "print.start_job",
+                        "arguments": {
+                            "printer_id": "h2c-hol",
+                            "file": job_file.to_string_lossy(),
+                            "use_ams": false
+                        }
+                    }
+                }),
+            )
+            .await?;
+
+            let enter_deadline = Instant::now() + Duration::from_secs(1);
+            while !upload_entered.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < enter_deadline,
+                    "print.start_job never entered SlowUploadBackend::upload_3mf"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!upload_finished.load(Ordering::SeqCst));
+
+            let probe_started = Instant::now();
+            write_json_frame(&mut hub, &json!({ "type": "ping", "ts_ms": 9002 })).await?;
+            write_json_frame(
+                &mut hub,
+                &json!({
+                    "type": "req",
+                    "id": 22,
+                    "method": "service.call",
+                    "params": { "action": "print.get_status", "arguments": { "printer_id": "h2c-hol" } }
+                }),
+            )
+            .await?;
+
+            let mut got_pong = false;
+            let mut got_status = false;
+            while !(got_pong && got_status) {
+                let frame =
+                    tokio::time::timeout(Duration::from_millis(200), read_json_frame(&mut hub))
+                        .await
+                        .map_err(|_| "ping/get_status stalled behind slow FTPS start_job")??
+                        .ok_or("EOF waiting for ping/get_status")?;
+                if frame["type"] == json!("pong") && frame["ts_ms"] == json!(9002) {
+                    got_pong = true;
+                } else if frame["type"] == json!("res") && frame["id"] == json!(22) {
+                    assert_eq!(frame["ok"], json!(true));
+                    got_status = true;
+                }
+            }
+            assert!(
+                probe_started.elapsed() < Duration::from_millis(200),
+                "ping + get_status took {:?} during 2s FTPS upload",
+                probe_started.elapsed()
+            );
+            assert!(
+                !upload_finished.load(Ordering::SeqCst),
+                "ping + get_status must complete while 2s FTPS upload is still in flight"
+            );
+
+            write_json_frame(
+                &mut hub,
+                &json!({ "type": "notify", "method": "lifecycle.quit", "params": {} }),
+            )
+            .await?;
+            let eof = tokio::time::timeout(Duration::from_millis(200), read_json_frame(&mut hub))
+                .await
+                .map_err(|_| "lifecycle.quit waited for slow FTPS start_job")??;
+            assert!(eof.is_none());
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+        daemon_thread
+            .join()
+            .map_err(|_| "daemon thread panicked")??;
+    }
+
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+
+    // Subcase C: Immediately after Subcase B aborted mid-upload on `lifecycle.quit`, the
+    // per-printer `StartJobReservations` lock must already be released (never left wedged).
+    let (hub_std, daemon_thread) = spawn_single_thread_daemon(Arc::clone(&svc))?;
+    hub_rt.block_on(async {
+        let mut hub = UnixStream::from_std(hub_std)?;
+        let (_, _) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+        write_json_frame(
+            &mut hub,
+            &json!({
+                "type": "req",
+                "id": 30,
+                "method": "service.call",
+                "params": {
+                    "action": "print.start_job",
+                    "arguments": {
+                        "printer_id": "h2c-hol",
+                        "file": "ftp:///sdcard/quick-check.gcode.3mf",
+                        "use_ams": false
+                    }
+                }
+            }),
+        )
+        .await?;
+        let resp = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub))
+            .await??
+            .ok_or("missing post-abort start_job response")?;
+        assert_eq!(
+            resp["ok"],
+            json!(true),
+            "StartJobReservations must be released deterministically after prior session abort: {resp}"
+        );
+        write_json_frame(
+            &mut hub,
+            &json!({ "type": "notify", "method": "lifecycle.quit", "params": {} }),
+        )
+        .await?;
+        let _ = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub)).await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    daemon_thread
+        .join()
+        .map_err(|_| "daemon thread panicked")??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_stamped_heartbeats_emit_zero_duplicate_state_publishes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = TempDirGuard::new("opd-dedup-hb")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let mut initial = PrinterTelemetry {
+        gcode_state: GcodeState::Idle,
+        bed_temp_c: Some(25.0),
+        ..PrinterTelemetry::default()
+    };
+    initial.stamp_received();
+    let backend = Arc::new(WatchOnlyBackend::new(initial.clone()));
+    let mut svc = PrintService::new(models);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-idle".to_owned(),
+        name: "Idle H2C".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&backend) as Arc<dyn PrinterBackend>,
+    });
+
+    let (mut hub, client) = UnixStream::pair()?;
+    let session = tokio::spawn(run_daemon_session(client, Arc::new(svc)));
+    let (_, initial_pubs) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+    assert_eq!(
+        initial_pubs[0]["params"]["payload"]["telemetry_stale"],
+        json!(false)
+    );
+
+    // Push two consecutive stamped heartbeats with identical projected fields (simulating 1-2 Hz idle MQTT).
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut hb = initial.clone();
+        hb.stamp_received();
+        backend.push_telemetry(hb);
+    }
+
+    // Send a ping barrier; the very next frame MUST be the pong with zero duplicate state.publish frames ahead of it.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    write_json_frame(&mut hub, &json!({ "type": "ping", "ts_ms": 7777 })).await?;
+    let next = tokio::time::timeout(Duration::from_secs(1), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing pong")?;
+    assert_eq!(
+        next,
+        json!({ "type": "pong", "ts_ms": 7777 }),
+        "idle stamped heartbeats must not emit duplicate state.publish frames, saw: {next}"
+    );
+
+    drop(hub);
+    tokio::time::timeout(Duration::from_secs(2), session).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn max_inflight_requests_returns_too_many_inflight_and_recovers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::sync::Notify;
+
+    struct BarrierBackend {
+        telem_tx: watch::Sender<Option<PrinterTelemetry>>,
+        entered: Arc<AtomicU64>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl PrinterBackend for BarrierBackend {
+        async fn connect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), PrintError> {
+            Ok(())
+        }
+        fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
+            self.telem_tx.subscribe()
+        }
+        async fn send_command(&self, _cmd: PrinterCommand) -> Result<(), PrintError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            self.release.notified().await;
+            Ok(())
+        }
+        async fn upload_3mf(
+            &self,
+            _file: File,
+            target: UploadTarget,
+            _plate_index: u32,
+            _on_progress: ProgressCallback,
+        ) -> Result<UploadedProjectFile, PrintError> {
+            Ok(UploadedProjectFile {
+                remote_path: format!("/{}", target.remote_filename),
+                project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+                bytes_written: 0,
+                sha256_hex: "0".repeat(64),
+            })
+        }
+        async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(rx)
+        }
+    }
+
+    let base = TempDirGuard::new("opd-max-inflight")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let (telem_tx, _) = watch::channel(Some(PrinterTelemetry {
+        gcode_state: GcodeState::Idle,
+        ..PrinterTelemetry::default()
+    }));
+    let entered = Arc::new(AtomicU64::new(0));
+    let release = Arc::new(Notify::new());
+    let backend = Arc::new(BarrierBackend {
+        telem_tx,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let mut svc = PrintService::new(models);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-cap".to_owned(),
+        name: "H2C Cap".to_owned(),
+        model: "h2c".to_owned(),
+        backend: backend as Arc<dyn PrinterBackend>,
+    });
+
+    let (mut hub, client) = UnixStream::pair()?;
+    let session = tokio::spawn(run_daemon_session(client, Arc::new(svc)));
+    let (_, _) = accept_minimal_handshake_with_printers(&mut hub, 1, 1).await?;
+
+    let limit = owo_ctl::MAX_INFLIGHT_REQUESTS;
+    for i in 0..limit {
+        let req_id = u64::try_from(100 + i * 2)?;
+        write_json_frame(
+            &mut hub,
+            &json!({
+                "type": "req",
+                "id": req_id,
+                "method": "service.call",
+                "params": { "action": "print.pause_job", "arguments": { "printer_id": "h2c-cap" } }
+            }),
+        )
+        .await?;
+    }
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while entered.load(Ordering::SeqCst) < u64::try_from(limit)? {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "all {limit} requests must occupy permits concurrently"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Request #(limit + 1) must be rejected immediately with TOO_MANY_INFLIGHT while ping still works.
+    let overflow_id = u64::try_from(100 + limit * 2)?;
+    write_json_frame(
+        &mut hub,
+        &json!({
+            "type": "req",
+            "id": overflow_id,
+            "method": "service.call",
+            "params": { "action": "print.pause_job", "arguments": { "printer_id": "h2c-cap" } }
+        }),
+    )
+    .await?;
+    write_json_frame(&mut hub, &json!({ "type": "ping", "ts_ms": 4242 })).await?;
+
+    let overflow_res = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing TOO_MANY_INFLIGHT reply")?;
+    assert_eq!(overflow_res["id"], json!(overflow_id));
+    assert_eq!(overflow_res["ok"], json!(false));
+    assert_eq!(overflow_res["error"]["code"], json!("TOO_MANY_INFLIGHT"));
+
+    let pong = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing pong at inflight saturation")?;
+    assert_eq!(pong, json!({ "type": "pong", "ts_ms": 4242 }));
+
+    // Release all 32 tasks, drain all 32 OK replies, then confirm permit recovery on a new call.
+    release.notify_waiters();
+    for _ in 0..limit {
+        let ok_res = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut hub))
+            .await??
+            .ok_or("missing drained inflight reply")?;
+        assert_eq!(ok_res["ok"], json!(true));
+    }
+
+    let recovery_id = overflow_id + 2;
+    write_json_frame(
+        &mut hub,
+        &json!({
+            "type": "req",
+            "id": recovery_id,
+            "method": "service.call",
+            "params": { "action": "print.get_status", "arguments": { "printer_id": "h2c-cap" } }
+        }),
+    )
+    .await?;
+    let recovered = tokio::time::timeout(Duration::from_millis(500), read_json_frame(&mut hub))
+        .await??
+        .ok_or("missing permit recovery reply")?;
+    assert_eq!(recovered["id"], json!(recovery_id));
+    assert_eq!(recovered["ok"], json!(true));
+
+    drop(hub);
+    tokio::time::timeout(Duration::from_secs(2), session).await???;
     Ok(())
 }
