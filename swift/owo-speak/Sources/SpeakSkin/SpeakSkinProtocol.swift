@@ -1476,6 +1476,14 @@ public protocol SpeakSkin: Sendable {
 public extension SpeakSkin {
     var reduceMotion: Bool { false }
     var isLightAppearance: Bool { false }
+    var chromeStyle: String { id == .pixelBiome ? "pixel" : "minimal" }
+    var slotMode: String { id == .pixelBiome ? "habitat" : "metrics" }
+    var colorSchemeSlug: String? {
+        if let minimal = self as? NativeMinimalSkin {
+            return minimal.customDescriptor?.colorScheme ?? minimal.palette.rawValue
+        }
+        return nil
+    }
     var themeTokens: SpeakThemeTokens { .boring(.slateDark) }
     var visualSpec: SpeakBiomeVisualSpec { .boring(.slateDark) }
 
@@ -2982,7 +2990,7 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
                 if lowerScheme == BiomeCatalog.customColorSchemeID,
                    let rawCustom = config.displayCustomPalette
                 {
-                    let customAny = Self.jsonObjectToAny(rawCustom)
+                    let customAny = BiomeCatalog.jsonObjectToAny(rawCustom)
                     let resolvedCustom = catalog.resolve(
                         biome: BiomeCatalog.defaultBiomeID,
                         colorScheme: BiomeCatalog.customColorSchemeID,
@@ -2990,10 +2998,11 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
                     )
                     if resolvedCustom.colorScheme == BiomeCatalog.customColorSchemeID {
                         activeCustomDescriptor = resolvedCustom
+                        activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
                     } else {
                         activeCustomDescriptor = nil
+                        activePalette = .slateDark
                     }
-                    activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
                 } else if let builtIn = SpeakBoringPaletteID(rawValue: lowerScheme) {
                     activePalette = builtIn
                     activeCustomDescriptor = nil
@@ -3047,28 +3056,6 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
 
     private func effectiveGuardLocked() -> SpeakSkinGuard {
         SpeakSkinGuard(runtimeNativeMinimalOnly: skinGuard.runtimeNativeMinimalOnly || configNativeMinimalOnly, environment: [:])
-    }
-
-    private static func jsonObjectToAny(_ map: [String: JSONValue]) -> [String: Any] {
-        var out: [String: Any] = [:]
-        out.reserveCapacity(map.count)
-        for (k, v) in map {
-            out[k] = jsonValueToAny(v)
-        }
-        return out
-    }
-
-    private static func jsonValueToAny(_ value: JSONValue) -> Any {
-        switch value {
-        case .null: return NSNull()
-        case .bool(let b): return b
-        case .int(let i): return i
-        case .uint(let u): return u
-        case .double(let d): return d
-        case .string(let s): return s
-        case .array(let arr): return arr.map(jsonValueToAny)
-        case .object(let obj): return jsonObjectToAny(obj)
-        }
     }
 
     public static func makeSkin(

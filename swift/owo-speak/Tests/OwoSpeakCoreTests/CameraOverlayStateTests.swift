@@ -40,6 +40,20 @@ final class CameraOverlayStateTests: XCTestCase {
         let decoded = try CameraOverlayState.decodeValidated(from: data)
         XCTAssertEqual(decoded, state)
 
+        // Biome #1 with `"custom"` color scheme palette validates and round-trips cleanly (`#596` BR-4).
+        let customState = CameraOverlayState(
+            enabled: true,
+            recording: false,
+            meeting: false,
+            skin: "native-minimal",
+            biome: "minimal",
+            palette: "custom",
+            elapsedSec: 42,
+            reduceMotion: false
+        )
+        let customRT = try CameraOverlayState.decodeValidated(from: try customState.encodeValidated())
+        XCTAssertEqual(customRT, customState)
+
         // All 15 canonical BiomePack slugs (5 minimal + 10 pixel) round-trip within <= 512 B.
         for slug in SpeakRuntimeConfig.supportedBiomes {
             let expectedSkin = SpeakRuntimeConfig.skinSlug(forBiome: slug)

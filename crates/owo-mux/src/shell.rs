@@ -2517,15 +2517,18 @@ impl BoringShell {
         true
     }
 
-    /// Selects a Biome #1 color scheme AND records `display.biome` + `display.color_scheme` in Settings.
+    /// Selects a Biome #1 color scheme AND records `display.biome` + `display.color_scheme`
+    /// atomically in Settings (single Undo entry).
     pub fn select_color_scheme_recorded(&mut self, scheme_id: &str, ts_ms: u64) -> bool {
         if self.select_color_scheme(scheme_id) {
-            let _ = self
-                .settings
-                .set_value("display.biome", json!(DEFAULT_BIOME), ts_ms);
-            let _ = self.settings.set_value(
-                "display.color_scheme",
-                json!(self.active_color_scheme.clone()),
+            let _ = self.settings.set_values_atomic(
+                &[
+                    ("display.biome", json!(DEFAULT_BIOME)),
+                    (
+                        "display.color_scheme",
+                        json!(self.active_color_scheme.clone()),
+                    ),
+                ],
                 ts_ms,
             );
             true
@@ -2573,19 +2576,12 @@ impl BoringShell {
 
     fn select_biome_inner(&mut self, id: &str, emit_buddy_event: bool) -> bool {
         let trimmed = id.trim();
-        let (canonical_id, inferred_scheme) = if let Some(alias_scheme) =
-            owo_packs::resolve_legacy_minimal_alias(trimmed)
+        let (canonical_id, inferred_scheme) = if let Some(specific_scheme) =
+            owo_packs::resolve_legacy_minimal_scheme_override(trimmed)
         {
-            if trimmed.eq_ignore_ascii_case(DEFAULT_BIOME)
-                || trimmed.eq_ignore_ascii_case("classic")
-                || trimmed.eq_ignore_ascii_case("default")
-                || trimmed.eq_ignore_ascii_case("boring")
-                || trimmed.eq_ignore_ascii_case("clean-studio")
-            {
-                (DEFAULT_BIOME, None)
-            } else {
-                (DEFAULT_BIOME, Some(alias_scheme.to_owned()))
-            }
+            (DEFAULT_BIOME, Some(specific_scheme.to_owned()))
+        } else if owo_packs::is_builtin_minimal_biome(trimmed) {
+            (DEFAULT_BIOME, None)
         } else if self.pack_store.palettes().get(trimmed).is_none()
             && self
                 .pack_store
@@ -2679,8 +2675,17 @@ impl BoringShell {
         if let Some((slug, payload)) = self.settings.take_pending_save_custom_palette() {
             match self.persist_custom_color_scheme_file(&slug, &payload) {
                 Ok(saved_id) => {
+                    let now_ms = self.last_shell_now_ms;
                     let _ = self.select_color_scheme(&saved_id);
-                    self.settings.set_color_scheme_silently(&saved_id);
+                    // Atomically switch Settings to Biome #1 + saved preset so saving from a pixel
+                    // biome never snaps back to the pixel biome on the next sync line.
+                    let _ = self.settings.set_values_atomic(
+                        &[
+                            ("display.biome", json!(DEFAULT_BIOME)),
+                            ("display.color_scheme", json!(saved_id.clone())),
+                        ],
+                        now_ms,
+                    );
                     self.settings
                         .set_custom_palette_save_notice(Some(format!("Saved preset '{saved_id}'")));
                 }
@@ -6513,48 +6518,115 @@ impl BoringShell {
         slug: &str,
         payload: &Value,
     ) -> Result<String, String> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
         let raw_json =
             serde_json::to_string_pretty(payload).map_err(|e| format!("encode JSON: {e}"))?;
         let preset = owo_packs::parse_named_custom_palette_json(&raw_json)
             .map_err(|e| e.to_three_part_message())?;
+        if preset.id != slug.trim().to_ascii_lowercase() {
+            return Err(format!(
+                "palette payload id '{}' does not match requested slug '{slug}'",
+                preset.id
+            ));
+        }
+
         let owo_home = resolve_owo_home(self.last_pack_owo_home.as_deref())
             .map_err(|e| format!("resolve OWO_HOME: {e}"))?;
-        let palettes_dir = owo_home.join("global").join("palettes");
-        std::fs::create_dir_all(&palettes_dir).map_err(|e| format!("create palettes dir: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&palettes_dir, std::fs::Permissions::from_mode(0o700));
-        }
+        let global_dir = owo_home.join("global");
+        let palettes_dir = global_dir.join("palettes");
+
+        let ensure_private_real_dir = |dir: &Path| -> Result<(), String> {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "refusing symlink or non-directory at '{}'",
+                            dir.display()
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(dir)
+                        .map_err(|e| format!("create dir '{}': {e}", dir.display()))?;
+                }
+                Err(err) => {
+                    return Err(format!("stat '{}': {err}", dir.display()));
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("chmod 0700 '{}': {e}", dir.display()))?;
+            }
+            Ok(())
+        };
+
+        ensure_private_real_dir(&owo_home)?;
+        ensure_private_real_dir(&global_dir)?;
+        ensure_private_real_dir(&palettes_dir)?;
+
         let target = palettes_dir.join(format!("{}.json", preset.id));
-        let tmp = palettes_dir.join(format!(".{}.{}.tmp", preset.id, std::process::id()));
-        {
-            use std::io::Write;
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(format!(
+                    "refusing symlink or non-file target '{}'",
+                    target.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("stat target '{}': {err}", target.display())),
+        }
+
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = palettes_dir.join(format!(".{}.{}.{seq}.tmp", preset.id, std::process::id()));
+        let write_result: Result<(), String> = (|| {
             #[cfg(unix)]
             let mut file = {
                 use std::os::unix::fs::OpenOptionsExt;
                 std::fs::OpenOptions::new()
                     .write(true)
-                    .create(true)
-                    .truncate(true)
+                    .create_new(true)
                     .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(&tmp)
                     .map_err(|e| format!("create temp palette: {e}"))?
             };
             #[cfg(not(unix))]
-            let mut file = std::fs::File::create(&tmp)
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
                 .map_err(|e| format!("create temp palette: {e}"))?;
             file.write_all(raw_json.as_bytes())
                 .map_err(|e| format!("write palette: {e}"))?;
             file.sync_all().map_err(|e| format!("fsync palette: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
         }
-        std::fs::rename(&tmp, &target).map_err(|e| format!("rename palette: {e}"))?;
+
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("rename palette: {err}"));
+        }
+        #[cfg(unix)]
+        if let Ok(dir_file) = std::fs::File::open(&palettes_dir) {
+            let _ = dir_file.sync_all();
+        }
+
         let saved_id = preset.id.clone();
         self.pack_store.palettes_mut().register_color_scheme(preset);
         self.settings
             .sync_available_color_schemes(self.pack_store.color_schemes());
         self.top_bar.sync_biomes(self.pack_store.palettes());
-        let _ = slug;
         Ok(saved_id)
     }
 
@@ -14939,6 +15011,7 @@ impl BoringShell {
         h.bytes(self.active_biome_id.as_bytes());
         h.bytes(self.active_color_scheme.as_bytes());
         h.u64(u64::from(self.active_custom_palette.is_some()));
+        h.u64(self.pack_store.color_schemes().len() as u64);
         h.u64(u64::from(self.live_workspace));
         match &self.active_overlay {
             ActiveOverlay::None => h.u64(0),
@@ -18892,16 +18965,40 @@ impl BoringShell {
             return Some(format!("nav:{dir}->auth_arm"));
         }
 
-        // 3. Biome / Palette Popover
+        // 3. Biome / Palette Popover (Biome #1 is full-width at index 0; pixel grid starts at index 1 in 2 columns).
         if self.top_bar.palette_popover_open {
             let cur_id = self.active_biome_id.clone();
+            self.top_bar.sync_biomes(self.pack_store.palettes());
+            let cur_idx = self
+                .top_bar
+                .palette_focused_idx
+                .unwrap_or_else(|| {
+                    self.top_bar
+                        .available_biomes()
+                        .iter()
+                        .position(|o| o.id == cur_id)
+                        .unwrap_or(0)
+                });
             let step = match dir {
-                "up" => -2,
-                "down" => 2,
+                "up" => {
+                    if cur_idx == 1 || cur_idx == 2 {
+                        -(cur_idx as isize)
+                    } else if cur_idx == 0 {
+                        -1
+                    } else {
+                        -2
+                    }
+                }
+                "down" => {
+                    if cur_idx == 0 {
+                        1
+                    } else {
+                        2
+                    }
+                }
                 "left" => -1,
                 _ => 1,
             };
-            self.top_bar.sync_biomes(self.pack_store.palettes());
             let idx = self.top_bar.step_palette_focus(&cur_id, step);
             return Some(format!("nav:{dir}->palette_popover:{idx}"));
         }

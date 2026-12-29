@@ -3,7 +3,7 @@
   "service_id": "stats",
   "version": "2.0.0",
   "name": "OwO Stats Card",
-  "description": "Tiny (< 1 MB RSS) Zone B1 daemon owning the Tier 0 fallback Boring stats card surface, gated strictly on hw.display_active.",
+  "description": "Tiny (< 1 MB RSS) Zone B1 daemon owning the Tier 0 fallback System Metrics card surface, gated strictly on hw.display_active.",
   "transport": "owod",
   "executable_rel": "libexec/owo-stats",
   "launch": {

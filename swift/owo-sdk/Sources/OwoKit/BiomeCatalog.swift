@@ -1,6 +1,7 @@
 import CoreFoundation
 import Darwin
 import Foundation
+import OwoCtlSwift
 
 /// 8-bit sRGBA color token shared across OwO Swift surfaces (`OwoKit.BiomeCatalog`).
 public struct BiomeRGBA8: Sendable, Equatable, Hashable, Codable {
@@ -344,15 +345,23 @@ public struct BiomeCatalog: Sendable, Equatable {
     public static let fallbackWarn = BiomeRGBA8(r: 0xF5, g: 0x9E, b: 0x0B)
     public static let fallbackErr = BiomeRGBA8(r: 0xF8, g: 0x71, b: 0x71)
     private static let maxManifestBytes = 512 * 1024
+    private static let maxCustomPaletteBytes = 16 * 1024
     private static let minWcagContrast = 4.5
     private static let forbiddenURLSchemes = [
         "http://", "https://", "ftp://", "ws://", "wss://", "file://", "data:", "javascript:",
+        "vbscript:",
+    ]
+    private static let allowedCustomPaletteMetaKeys: Set<String> = [
+        "id", "name", "label", "short_label", "tag",
     ]
     private static let allowedCustomPaletteTokenKeys: Set<String> = [
         "bg", "surface", "panel", "panel2", "panel_2", "chrome", "term_bg",
         "border", "border_hi", "text", "muted", "accent", "accent2", "accent_2",
         "ok", "warn", "err", "idle", "swatch", "glow",
     ]
+    private static let allowedCustomPaletteTopKeys: Set<String> = allowedCustomPaletteMetaKeys
+        .union(allowedCustomPaletteTokenKeys)
+        .union(["base", "border_width", "tokens"])
     private static let diskCache = BiomeCatalogCache()
 
     public static let canonicalAll: [BiomeDescriptor] = canonicalMinimal + canonicalPixel
@@ -707,15 +716,143 @@ public struct BiomeCatalog: Sendable, Equatable {
         return Self.resolveAlias(cleaned) ?? Self.defaultBiomeID
     }
 
+    /// Converts a wire `[String: JSONValue]` map to Foundation `[String: Any]` for
+    /// `validateCustomPalette` / `resolve(biome:colorScheme:customPalette:)` across Swift products.
+    public static func jsonObjectToAny(_ dict: [String: JSONValue]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        out.reserveCapacity(dict.count)
+        for (k, v) in dict {
+            out[k] = jsonValueToAny(v)
+        }
+        return out
+    }
+
+    private static func jsonValueToAny(_ value: JSONValue) -> Any {
+        switch value {
+        case .null: return NSNull()
+        case .bool(let b): return b
+        case .int(let i): return i
+        case .uint(let u): return u
+        case .double(let d): return d
+        case .string(let s): return s
+        case .array(let arr): return arr.map(jsonValueToAny)
+        case .object(let obj): return jsonObjectToAny(obj)
+        }
+    }
+
+    /// Exact Rust `owo_packs::check_rgba_wcag_aa` parity check:
+    /// dual underlays (`BLACK`/`WHITE` when `bg.a < 255`), compositing translucent surfaces/accent
+    /// over `eff_bg`, and checking `text` >= 4.5:1 + `max(contrast(BLACK, accent), contrast(WHITE, accent)) >= 4.5`.
+    private static func checkPaletteWCAGAA(
+        text: BiomeRGBA8,
+        bg: BiomeRGBA8,
+        surface: BiomeRGBA8,
+        chrome: BiomeRGBA8,
+        panel: BiomeRGBA8? = nil,
+        termBg: BiomeRGBA8? = nil,
+        accent: BiomeRGBA8? = nil
+    ) -> Bool {
+        let black = (0.0, 0.0, 0.0)
+        let white = (1.0, 1.0, 1.0)
+        func toFloats(_ c: BiomeRGBA8) -> (Double, Double, Double, Double) {
+            (Double(c.r) / 255.0, Double(c.g) / 255.0, Double(c.b) / 255.0, Double(c.a) / 255.0)
+        }
+        func composite(_ fg: (Double, Double, Double, Double), over bg: (Double, Double, Double)) -> (Double, Double, Double) {
+            let a = fg.3
+            let inv = 1.0 - a
+            return (fg.0 * a + bg.0 * inv, fg.1 * a + bg.1 * inv, fg.2 * a + bg.2 * inv)
+        }
+        func relLum(_ rgb: (Double, Double, Double)) -> Double {
+            func lin(_ s: Double) -> Double {
+                s <= 0.04045 ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * lin(rgb.0) + 0.7152 * lin(rgb.1) + 0.0722 * lin(rgb.2)
+        }
+        func contrast(_ fg: (Double, Double, Double, Double), on backdrop: (Double, Double, Double)) -> Double {
+            let effFg = composite(fg, over: backdrop)
+            let l1 = relLum(effFg)
+            let l2 = relLum(backdrop)
+            let hi = max(l1, l2)
+            let lo = min(l1, l2)
+            return (hi + 0.05) / (lo + 0.05)
+        }
+
+        let bgF = toFloats(bg)
+        let textF = toFloats(text)
+        let surfaceF = toFloats(surface)
+        let chromeF = toFloats(chrome)
+        let panelF = panel.map(toFloats)
+        let termBgF = termBg.map(toFloats)
+        let accentF = accent.map(toFloats)
+
+        let underlays: [(Double, Double, Double)] = bg.a < 255 ? [black, white] : [black]
+        for underlay in underlays {
+            let effBg = composite(bgF, over: underlay)
+            let effSurface = composite(surfaceF, over: effBg)
+            let effChrome = composite(chromeF, over: effBg)
+            if contrast(textF, on: effBg) < minWcagContrast { return false }
+            if contrast(textF, on: effSurface) < minWcagContrast { return false }
+            if contrast(textF, on: effChrome) < minWcagContrast { return false }
+            if let pf = panelF {
+                let effPanel = composite(pf, over: effBg)
+                if contrast(textF, on: effPanel) < minWcagContrast { return false }
+            }
+            if let tf = termBgF {
+                let effTerm = composite(tf, over: effBg)
+                if contrast(textF, on: effTerm) < minWcagContrast { return false }
+            }
+            if let af = accentF {
+                let effAccent = composite(af, over: effBg)
+                let bestInk = max(
+                    contrast((0.0, 0.0, 0.0, 1.0), on: effAccent),
+                    contrast((1.0, 1.0, 1.0, 1.0), on: effAccent)
+                )
+                if bestInk < minWcagContrast { return false }
+            }
+        }
+        return true
+    }
+
     /// Fail-closed validator for `display.custom_palette` JSON objects matching Rust
     /// `owo_packs::validate_custom_palette_value` (CSS color syntax, zero URLs, WCAG 2.1 AA >= 4.5:1).
     public static func validateCustomPalette(_ root: [String: Any]) -> BiomePaletteTokens? {
+        guard JSONSerialization.isValidJSONObject(root),
+              let encoded = try? JSONSerialization.data(withJSONObject: root, options: []),
+              encoded.count <= maxCustomPaletteBytes
+        else {
+            return nil
+        }
         guard !containsForbiddenURL(root) else { return nil }
-        let tokensObj = (root["tokens"] as? [String: Any]) ?? root
+
+        for key in root.keys {
+            guard allowedCustomPaletteTopKeys.contains(key) else { return nil }
+            if allowedCustomPaletteMetaKeys.contains(key) {
+                guard let s = root[key] as? String,
+                      !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      s.utf8.count <= 64
+                else {
+                    return nil
+                }
+            }
+        }
+
+        let tokensObj: [String: Any]
+        if let rawTokens = root["tokens"] {
+            guard let nested = rawTokens as? [String: Any] else { return nil }
+            for key in root.keys where allowedCustomPaletteTokenKeys.contains(key) {
+                return nil
+            }
+            for key in nested.keys where !allowedCustomPaletteTokenKeys.contains(key) {
+                return nil
+            }
+            tokensObj = nested
+        } else {
+            tokensObj = root
+        }
 
         var basePalette = canonicalColorScheme(for: defaultColorSchemeID)?.palette
             ?? canonicalMinimal[0].palette
-        if let rawBase = root["base"], !(rawBase is NSNull) {
+        if let rawBase = root["base"] {
             guard let baseID = rawBase as? String,
                   let preset = canonicalColorScheme(for: baseID)
             else {
@@ -725,7 +862,7 @@ public struct BiomeCatalog: Sendable, Equatable {
         }
 
         var borderPx = basePalette.borderPx
-        if let rawBW = root["border_width"], !(rawBW is NSNull) {
+        if let rawBW = root["border_width"] {
             guard let bw = exactJSONInt(rawBW), (1...4).contains(bw) else { return nil }
             borderPx = Double(bw)
         }
@@ -734,15 +871,20 @@ public struct BiomeCatalog: Sendable, Equatable {
         guard hasAnyToken || root["base"] != nil else { return nil }
 
         func readOpt(_ keys: [String]) -> (present: Bool, color: BiomeRGBA8?) {
+            var present = false
+            var chosen: BiomeRGBA8?
             for k in keys {
-                if let val = tokensObj[k], !(val is NSNull) {
+                if let val = tokensObj[k] {
+                    present = true
                     guard let raw = val as? String, let parsed = BiomeRGBA8.parse(raw) else {
                         return (true, nil)
                     }
-                    return (true, parsed)
+                    if chosen == nil {
+                        chosen = parsed
+                    }
                 }
             }
-            return (false, nil)
+            return (present, chosen)
         }
 
         let bgRes = readOpt(["bg"])
@@ -824,14 +966,16 @@ public struct BiomeCatalog: Sendable, Equatable {
                 : basePalette.glow
         )
 
-        // Fail-closed WCAG 2.1 AA (>= 4.5:1) check across all core surfaces & accent ink.
-        guard text.wcagContrast(with: bg) >= minWcagContrast,
-              text.wcagContrast(with: surface) >= minWcagContrast,
-              text.wcagContrast(with: chrome) >= minWcagContrast,
-              text.wcagContrast(with: panel) >= minWcagContrast,
-              text.wcagContrast(with: termBg) >= minWcagContrast,
-              accent.contrastingInk.wcagContrast(with: accent) >= minWcagContrast
-        else {
+        // Fail-closed WCAG 2.1 AA (>= 4.5:1) check matching Rust `owo_packs::check_rgba_wcag_aa`.
+        guard checkPaletteWCAGAA(
+            text: text,
+            bg: bg,
+            surface: surface,
+            chrome: chrome,
+            panel: panel,
+            termBg: termBg,
+            accent: accent
+        ) else {
             return nil
         }
 
@@ -860,14 +1004,19 @@ public struct BiomeCatalog: Sendable, Equatable {
     }
 
     public static func parseNamedCustomPaletteData(_ data: Data) -> BiomeColorSchemePreset? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data, options: []),
+        guard data.count <= maxCustomPaletteBytes,
+              let obj = try? JSONSerialization.jsonObject(with: data, options: []),
               let root = obj as? [String: Any],
               let rawID = root["id"] as? String
         else {
             return nil
         }
         let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard isValidColorSchemeSlug(id), let palette = validateCustomPalette(root) else {
+        guard isValidColorSchemeSlug(id),
+              id != customColorSchemeID,
+              !canonicalColorSchemeIDSet.contains(id),
+              let palette = validateCustomPalette(root)
+        else {
             return nil
         }
         let name = (root["name"] as? String ?? root["label"] as? String)?
@@ -932,8 +1081,8 @@ public struct BiomeCatalog: Sendable, Equatable {
             }
             for dir in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 let dirName = dir.lastPathComponent
-                // Canonical IDs stay compiled-in authoritative; skip before touching `biome.json`.
-                if canonicalIDSet.contains(dirName) || dirName == "biomes" {
+                // Canonical biome IDs and retired pre-#596 minimal preset IDs stay compiled-in authoritative.
+                if canonicalIDSet.contains(dirName) || canonicalColorSchemeIDSet.contains(dirName) || dirName == "biomes" {
                     continue
                 }
                 guard isValidBiomeSlug(dirName), isSafeRealDirectory(dir) else { continue }
@@ -955,7 +1104,7 @@ public struct BiomeCatalog: Sendable, Equatable {
                 guard fileURL.pathExtension.lowercased() == "json" else { continue }
                 if let data = try? SafeFileStore.read0600NoFollow(
                     at: fileURL,
-                    maxBytes: 256 * 1024,
+                    maxBytes: maxCustomPaletteBytes,
                     requirePrivateOwnerOnly: false
                 ),
                    let preset = parseNamedCustomPaletteData(data)
@@ -1051,30 +1200,43 @@ public struct BiomeCatalog: Sendable, Equatable {
             else {
                 return nil
             }
+            if let mode, (mode == "boring") != (parsed == .minimal) {
+                return nil
+            }
             chromeStyle = parsed
         } else {
+            guard let mode else { return nil }
             chromeStyle = (mode == "boring") ? .minimal : .pixel
         }
 
-        let showHabitat: Bool
-        if let rawHabVal = root["show_habitat"], !(rawHabVal is NSNull) {
-            guard let b = exactJSONBool(rawHabVal) else { return nil }
-            showHabitat = b
-        } else {
-            showHabitat = (chromeStyle == .pixel)
-        }
-
-        let slotMode: BiomeSlotMode
+        let explicitSlotMode: BiomeSlotMode?
         if let rawSlotVal = root["slot_mode"], !(rawSlotVal is NSNull) {
             guard let rawSlot = rawSlotVal as? String,
                   let parsedSlot = BiomeSlotMode(rawValue: rawSlot)
             else {
                 return nil
             }
-            if (parsedSlot == .habitat) != showHabitat {
+            explicitSlotMode = parsedSlot
+        } else {
+            explicitSlotMode = nil
+        }
+
+        let showHabitat: Bool
+        if let rawHabVal = root["show_habitat"], !(rawHabVal is NSNull) {
+            guard let b = exactJSONBool(rawHabVal) else { return nil }
+            showHabitat = b
+        } else if let explicitSlotMode {
+            showHabitat = (explicitSlotMode == .habitat)
+        } else {
+            showHabitat = (chromeStyle == .pixel)
+        }
+
+        let slotMode: BiomeSlotMode
+        if let explicitSlotMode {
+            if (explicitSlotMode == .habitat) != showHabitat {
                 return nil
             }
-            slotMode = parsedSlot
+            slotMode = explicitSlotMode
         } else {
             slotMode = showHabitat ? .habitat : .metrics
         }
@@ -1109,10 +1271,13 @@ public struct BiomeCatalog: Sendable, Equatable {
             else {
                 return nil
             }
-            guard text.wcagContrast(with: bg) >= minWcagContrast,
-                  text.wcagContrast(with: surface) >= minWcagContrast,
-                  text.wcagContrast(with: panel) >= minWcagContrast
-            else {
+            guard checkPaletteWCAGAA(
+                text: text,
+                bg: bg,
+                surface: surface,
+                chrome: chrome,
+                panel: panel
+            ) else {
                 return nil
             }
             return BiomePaletteTokens(
@@ -1159,11 +1324,14 @@ public struct BiomeCatalog: Sendable, Equatable {
         }
 
         var parsedSchemes: [BiomeColorSchemePreset] = []
+        var seenSchemeIDs = Set<String>()
         if let rawSchemesVal = root["color_schemes"], !(rawSchemesVal is NSNull) {
             guard let rawSchemes = rawSchemesVal as? [[String: Any]] else { return nil }
             for rawScheme in rawSchemes {
                 guard let sid = rawScheme["id"] as? String,
                       isValidColorSchemeSlug(sid),
+                      sid != customColorSchemeID,
+                      seenSchemeIDs.insert(sid).inserted,
                       let sname = rawScheme["name"] as? String,
                       !sname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       let spDict = rawScheme["palette"] as? [String: Any]
@@ -1192,7 +1360,12 @@ public struct BiomeCatalog: Sendable, Equatable {
 
         let defaultScheme: String?
         if let rawDef = root["default_color_scheme"], !(rawDef is NSNull) {
-            guard let ds = rawDef as? String, isValidColorSchemeSlug(ds) else { return nil }
+            guard let ds = rawDef as? String,
+                  isValidColorSchemeSlug(ds),
+                  seenSchemeIDs.contains(ds)
+            else {
+                return nil
+            }
             defaultScheme = ds
         } else {
             defaultScheme = parsedSchemes.first?.id

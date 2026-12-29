@@ -786,9 +786,11 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertNil(unknownCfg.skinOverride)
         XCTAssertEqual(unknownCfg.skin, "native-minimal")
 
-        // 4b. updatingDisplayBiome validates all 14 packs, clears skinOverride, and rejects unknown slugs fail-closed.
+        // 4b. updatingDisplayBiome canonicalizes Biome #1 presets to display.biome="minimal" + display.color_scheme="<preset>",
+        //     clears skinOverride, and rejects unknown slugs fail-closed.
         let switchedToMinimal = try overrideCfg.updatingDisplayBiome("  NORD-CLEAN  ")
-        XCTAssertEqual(switchedToMinimal.displayBiome, "nord-clean")
+        XCTAssertEqual(switchedToMinimal.displayBiome, "minimal")
+        XCTAssertEqual(switchedToMinimal.displayColorScheme, "nord-clean")
         XCTAssertEqual(switchedToMinimal.displayPalette, "nord-clean")
         XCTAssertEqual(switchedToMinimal.skin, "native-minimal")
         XCTAssertNil(switchedToMinimal.skinOverride)

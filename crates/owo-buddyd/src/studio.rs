@@ -508,24 +508,38 @@ impl BuddyStudioPalette {
     /// custom palettes, and custom user biome packs never degrade.
     #[must_use]
     pub fn for_snapshot(snapshot: &BuddyStudioSnapshot) -> Self {
+        let desired_scheme = snapshot
+            .saved_config
+            .display_color_scheme
+            .as_deref()
+            .or(snapshot.display_color_scheme.as_deref());
         if let Some(ref published) = snapshot.active_biome_palette {
             let matches_biome = published.id.eq_ignore_ascii_case(snapshot.display_biome.trim())
                 || (owo_packs::is_builtin_minimal_biome(&published.id)
                     && owo_packs::is_builtin_minimal_biome(&snapshot.display_biome));
-            if matches_biome {
+            let matches_scheme = !owo_packs::is_builtin_minimal_biome(&snapshot.display_biome)
+                || desired_scheme.is_none()
+                || snapshot.display_color_scheme.as_deref().is_some_and(|live| {
+                    desired_scheme.is_some_and(|want| live.eq_ignore_ascii_case(want))
+                });
+            if matches_biome && matches_scheme {
                 return Self::from_published(published);
             }
         }
+        let named_schemes = std::env::var("OWO_HOME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".owo")))
+            .map(|h| owo_packs::load_custom_color_schemes_for_owo_home(&h))
+            .unwrap_or_default();
         Self::from_descriptor(&owo_packs::resolve_biome_with_scheme(
             &snapshot.display_biome,
-            snapshot
-                .saved_config
-                .display_color_scheme
-                .as_deref()
-                .or(snapshot.display_color_scheme.as_deref()),
+            desired_scheme,
             snapshot.saved_config.display_custom_palette.as_ref(),
             None,
-            &[],
+            &named_schemes,
         ))
     }
 

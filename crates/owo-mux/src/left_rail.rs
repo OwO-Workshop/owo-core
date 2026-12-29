@@ -4232,26 +4232,32 @@ impl LeftRailState {
         } else {
             format!("{}%", metrics.cpu_pct)
         };
-        let ram_val = if metrics.ram_total_gb > 0.0 {
+        let ram_val = if metrics.ram_total_gb.is_finite()
+            && metrics.ram_used_gb.is_finite()
+            && metrics.ram_total_gb > 0.0
+        {
             format!(
                 "{:.0}/{:.0}G {}%",
                 metrics.ram_used_gb.max(0.0),
                 metrics.ram_total_gb,
                 metrics.ram_pct
             )
-        } else if metrics.is_live_sampled {
+        } else if metrics.is_live_sampled && metrics.ram_pct > 0 {
             format!("{}%", metrics.ram_pct)
         } else {
             "—".to_owned()
         };
-        let ssd_val = if metrics.ssd_total_gb > 0.0 {
+        let ssd_val = if metrics.ssd_total_gb.is_finite()
+            && metrics.ssd_used_gb.is_finite()
+            && metrics.ssd_total_gb > 0.0
+        {
             format!(
                 "{:.0}/{:.0}G {}%",
                 metrics.ssd_used_gb.max(0.0),
                 metrics.ssd_total_gb,
                 metrics.ssd_pct
             )
-        } else if metrics.is_live_sampled {
+        } else if metrics.is_live_sampled && metrics.ssd_pct > 0 {
             format!("{}%", metrics.ssd_pct)
         } else {
             "—".to_owned()

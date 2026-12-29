@@ -34,7 +34,8 @@ impl Default for DisplayPackStore {
 }
 
 impl DisplayPackStore {
-    /// Creates an empty instance-local store seeded with the 5 canonical minimal biomes from `owo-packs`.
+    /// Creates an empty instance-local store seeded with Biome #1 (`minimal` + 5 built-in color
+    /// schemes) and the 10 canonical pixel biomes from `owo-packs`.
     #[must_use]
     pub fn new() -> Self {
         Self {

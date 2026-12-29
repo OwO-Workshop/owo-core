@@ -321,5 +321,20 @@ final class BiomeCatalogTests: XCTestCase {
         XCTAssertEqual(ocean.id, "minimal")
         XCTAssertEqual(ocean.colorScheme, "ocean-mono")
         XCTAssertEqual(ocean.palette.bg, BiomeRGBA8(r: 0x08, g: 0x12, b: 0x1E))
+
+        // Rust/Swift WCAG & schema parity (`#596` Step 4 catches):
+        // 1. Mid-luminance accent `#c06000` (4.91:1 vs #000000) MUST pass just like Rust `owo-packs`.
+        let amberAccent = BiomeCatalog.validateCustomPalette([
+            "bg": "#0b1020",
+            "text": "#f8fafc",
+            "accent": "#c06000",
+        ])
+        XCTAssertNotNil(amberAccent, "accent #c06000 must pass WCAG AA against #000000 matching Rust")
+        // 2. Unknown key, NSNull color, mixed top-level + tokens, and reserved/canonical disk IDs fail closed.
+        XCTAssertNil(BiomeCatalog.validateCustomPalette(["bg": "#0b1020", "bogus": "#ffffff"]))
+        XCTAssertNil(BiomeCatalog.validateCustomPalette(["bg": NSNull(), "text": "#ffffff"]))
+        XCTAssertNil(BiomeCatalog.validateCustomPalette(["bg": "#0b1020", "tokens": ["text": "#ffffff"]]))
+        XCTAssertNil(BiomeCatalog.parseNamedCustomPaletteData(Data(##"{"id":"slate-dark","bg":"#0b1020","text":"#f8fafc"}"##.utf8)))
+        XCTAssertNil(BiomeCatalog.parseNamedCustomPaletteData(Data(##"{"id":"custom","bg":"#0b1020","text":"#f8fafc"}"##.utf8)))
     }
 }

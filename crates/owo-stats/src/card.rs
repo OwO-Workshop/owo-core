@@ -58,19 +58,28 @@ impl StatsCardPalette {
         }
     }
 
-    /// Resolves RGB565 card colors from `(display.biome, display.color_scheme, display.custom_palette)`.
+    /// Resolves RGB565 card colors from `(display.biome, display.color_scheme, display.custom_palette)`
+    /// plus any saved `$OWO_HOME/global/palettes/*.json` user presets.
     #[must_use]
     pub fn resolve(
         biome_id: &str,
         color_scheme: Option<&str>,
         custom_palette: Option<&serde_json::Value>,
     ) -> Self {
+        let named_schemes = std::env::var("OWO_HOME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".owo")))
+            .map(|h| owo_packs::load_custom_color_schemes_for_owo_home(&h))
+            .unwrap_or_default();
         let desc = owo_packs::resolve_biome_with_scheme(
             biome_id,
             color_scheme,
             custom_palette,
             None,
-            &[],
+            &named_schemes,
         );
         Self::from_resolved_palette(&desc.palette)
     }

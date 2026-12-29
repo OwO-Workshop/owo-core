@@ -493,7 +493,8 @@ plan AS (
         CASE
             WHEN biome_str IN (
                 'slate-dark', 'graphite', 'paper-light', 'nord-clean', 'high-contrast',
-                'default', 'slate', 'slate-enterprise', 'clean-studio', 'boring', 'classic'
+                'default', 'slate', 'slate-enterprise', 'clean-studio', 'boring', 'classic',
+                'mono', 'neutral', 'light', 'paper', 'nord', 'arctic', 'hc', 'wcag', 'aaa', 'contrast'
             ) THEN 'minimal'
             ELSE NULL
         END AS target_biome,
@@ -504,6 +505,18 @@ plan AS (
             WHEN biome_str IN ('default', 'slate', 'slate-enterprise', 'clean-studio', 'boring', 'classic')
                  AND (scheme_str IS NULL OR scheme_str = '')
             THEN 'slate-dark'
+            WHEN biome_str IN ('mono', 'neutral')
+                 AND (scheme_str IS NULL OR scheme_str = '')
+            THEN 'graphite'
+            WHEN biome_str IN ('light', 'paper')
+                 AND (scheme_str IS NULL OR scheme_str = '')
+            THEN 'paper-light'
+            WHEN biome_str IN ('nord', 'arctic')
+                 AND (scheme_str IS NULL OR scheme_str = '')
+            THEN 'nord-clean'
+            WHEN biome_str IN ('hc', 'wcag', 'aaa', 'contrast')
+                 AND (scheme_str IS NULL OR scheme_str = '')
+            THEN 'high-contrast'
             ELSE NULL
         END AS target_scheme
     FROM parsed

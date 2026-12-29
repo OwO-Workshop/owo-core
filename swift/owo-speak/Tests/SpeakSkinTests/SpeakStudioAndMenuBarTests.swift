@@ -494,7 +494,10 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(lkg.encrypt)
         XCTAssertTrue(stack.vault.isEncryptionEnabled)
         XCTAssertEqual(lkg.computeUnits, "cpuAndGPU")
-        XCTAssertEqual(lkg.displayBiome, SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "graphite" : "cyber-arcade")
+        XCTAssertEqual(lkg.displayBiome, SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "minimal" : "cyber-arcade")
+        if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertEqual(lkg.displayColorScheme, "graphite")
+        }
         XCTAssertNil(lkg.skinOverride)
         XCTAssertEqual(
             Set(lkg.standaloneDirtyKeys),
@@ -512,7 +515,8 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalColorSchemes)
         XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
         XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
-        XCTAssertEqual(stack.dispatcher.latestConfig.displayBiome, "nord-clean")
+        XCTAssertEqual(stack.dispatcher.latestConfig.displayBiome, "minimal")
+        XCTAssertEqual(stack.dispatcher.latestConfig.displayColorScheme, "nord-clean")
         XCTAssertEqual(stack.registry.currentPalette, .nordClean)
 
         // Studio Settings Theme NSPopUpButton updates on same-family minimal biome switch (nord-clean -> paper-light)
@@ -554,7 +558,8 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         if let action = updatedPopup.action {
             _ = updatedPopup.target?.perform(action, with: updatedPopup)
         }
-        XCTAssertEqual(popupVM.config.displayBiome, "paper-light")
+        XCTAssertEqual(popupVM.config.displayBiome, "minimal")
+        XCTAssertEqual(popupVM.config.displayColorScheme, "paper-light")
         XCTAssertEqual(updatedPopup.selectedItem?.representedObject as? String, "paper-light")
     }
 

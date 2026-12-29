@@ -4329,6 +4329,8 @@ struct PollerSignal {
     refresh_gen: u64,
 }
 
+pub type LiveWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Background live-data poller for host metrics, local agent-session telemetry, workspace
 /// artifacts (configurable `mux.artifacts_dir`), and workspace tickets (local or GitHub)
 /// without ever stalling the render loop.
@@ -4339,6 +4341,7 @@ pub struct LiveDataPoller {
     artifacts_dir: Arc<Mutex<String>>,
     tcc_gate: Arc<Mutex<TccScopeGate>>,
     single_owner_online: Arc<Mutex<(bool, bool)>>,
+    wake_callback: Arc<Mutex<Option<LiveWakeCallback>>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
@@ -4360,6 +4363,16 @@ impl LiveDataPoller {
     /// Spawns the background sampler with an injected host-metrics probe (used by tests).
     #[must_use]
     pub fn spawn_with_metrics_probe(sample_metrics: MetricsProbe) -> Self {
+        Self::spawn_with_metrics_probe_and_interval(sample_metrics, SYSTEM_METRICS_INTERVAL)
+    }
+
+    /// Spawns the background sampler with an injected host-metrics probe and custom metrics
+    /// cadence (used by tests to prove pause/wake behavior across multiple intervals quickly).
+    #[must_use]
+    pub fn spawn_with_metrics_probe_and_interval(
+        sample_metrics: MetricsProbe,
+        metrics_interval: Duration,
+    ) -> Self {
         Self::spawn_internal(
             sample_metrics,
             Box::new(|_| Vec::new()),
@@ -4367,6 +4380,7 @@ impl LiveDataPoller {
             Box::new(fetch_workspace_tickets_gated),
             TccScopeGate::new(),
             false,
+            metrics_interval,
         )
     }
 
@@ -4385,6 +4399,7 @@ impl LiveDataPoller {
             probe_tickets,
             tcc_gate,
             true,
+            SYSTEM_METRICS_INTERVAL,
         )
     }
 
@@ -4403,9 +4418,11 @@ impl LiveDataPoller {
             Box::new(fetch_workspace_tickets_gated),
             TccScopeGate::new(),
             true,
+            SYSTEM_METRICS_INTERVAL,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_internal(
         sample_metrics: MetricsProbe,
         probe_agent_telemetry: AgentTelemetryProbe,
@@ -4413,6 +4430,7 @@ impl LiveDataPoller {
         probe_tickets: WorkspaceTicketsProbe,
         initial_tcc_gate: TccScopeGate,
         poll_workspace: bool,
+        metrics_interval: Duration,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let session_targets = Arc::new(Mutex::new(Vec::new()));
@@ -4420,6 +4438,7 @@ impl LiveDataPoller {
         let artifacts_dir = Arc::new(Mutex::new(DEFAULT_ARTIFACTS_DIR.to_owned()));
         let tcc_gate = Arc::new(Mutex::new(initial_tcc_gate));
         let single_owner_online = Arc::new(Mutex::new((false, false)));
+        let wake_callback: Arc<Mutex<Option<LiveWakeCallback>>> = Arc::new(Mutex::new(None));
         let signal = Arc::new((
             Mutex::new(PollerSignal {
                 shutdown: false,
@@ -4434,6 +4453,7 @@ impl LiveDataPoller {
         let worker_artifacts_dir = Arc::clone(&artifacts_dir);
         let worker_tcc_gate = Arc::clone(&tcc_gate);
         let worker_owners = Arc::clone(&single_owner_online);
+        let worker_wake = Arc::clone(&wake_callback);
         let worker_sig = Arc::clone(&signal);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
@@ -4445,12 +4465,14 @@ impl LiveDataPoller {
                     worker_artifacts_dir,
                     worker_tcc_gate,
                     worker_owners,
+                    worker_wake,
                     worker_sig,
                     sample_metrics,
                     probe_agent_telemetry,
                     probe_artifacts,
                     probe_tickets,
                     poll_workspace,
+                    metrics_interval,
                 );
             })
             .ok();
@@ -4462,8 +4484,17 @@ impl LiveDataPoller {
             artifacts_dir,
             tcc_gate,
             single_owner_online,
+            wake_callback,
             signal,
             handle,
+        }
+    }
+
+    /// Registers a coalesced host wake callback invoked whenever a fresh live metrics update is
+    /// enqueued so a visible parked Biome #1 window repaints immediately (`#596`).
+    pub fn set_wake_callback(&self, callback: Option<LiveWakeCallback>) {
+        if let Ok(mut guard) = self.wake_callback.lock() {
+            *guard = callback;
         }
     }
 
@@ -4660,12 +4691,14 @@ fn run_live_data_loop(
     artifacts_dir: Arc<Mutex<String>>,
     tcc_gate: Arc<Mutex<TccScopeGate>>,
     single_owner_online: Arc<Mutex<(bool, bool)>>,
+    wake_callback: Arc<Mutex<Option<LiveWakeCallback>>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     mut sample_metrics: MetricsProbe,
     mut probe_agent_telemetry: AgentTelemetryProbe,
     mut probe_artifacts: WorkspaceArtifactsProbe,
     mut probe_tickets: WorkspaceTicketsProbe,
     poll_workspace: bool,
+    metrics_interval: Duration,
 ) {
     let mut last_metrics_at: Option<Instant> = None;
     let mut last_agent_telemetry_at: Option<Instant> = None;
@@ -4699,8 +4732,7 @@ fn run_live_data_loop(
 
         let now = Instant::now();
         let need_metrics = force_refresh
-            || last_metrics_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= SYSTEM_METRICS_INTERVAL);
+            || last_metrics_at.is_none_or(|t| now.saturating_duration_since(t) >= metrics_interval);
         if need_metrics {
             let (cpu, memory, volumes) = sample_metrics();
             if tx
@@ -4712,6 +4744,9 @@ fn run_live_data_loop(
                 .is_err()
             {
                 break;
+            }
+            if let Some(cb) = wake_callback.lock().ok().and_then(|g| g.clone()) {
+                cb();
             }
             last_metrics_at = Some(Instant::now());
         }
@@ -6316,22 +6351,31 @@ mod daemon_health_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let sample_calls = Arc::new(AtomicUsize::new(0));
+        let wake_calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&sample_calls);
-        let poller = LiveDataPoller::spawn_with_metrics_probe(Box::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            (
-                Some(CpuSample {
-                    overall_pct: 25,
-                    per_core: vec![25, 25],
-                    p_core_count: 1,
-                    e_core_count: 1,
-                    p_core_pct: Some(30),
-                    e_core_pct: Some(20),
-                }),
-                None,
-                None,
-            )
-        }));
+        let wake_counter = Arc::clone(&wake_calls);
+        // Use a 50ms test interval so pausing for 260ms spans >5 poll periods while staying fast.
+        let poller = LiveDataPoller::spawn_with_metrics_probe_and_interval(
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    Some(CpuSample {
+                        overall_pct: 25,
+                        per_core: vec![25, 25],
+                        p_core_count: 1,
+                        e_core_count: 1,
+                        p_core_pct: Some(30),
+                        e_core_pct: Some(20),
+                    }),
+                    None,
+                    None,
+                )
+            }),
+            Duration::from_millis(50),
+        );
+        poller.set_wake_callback(Some(Arc::new(move || {
+            wake_counter.fetch_add(1, Ordering::SeqCst);
+        })));
 
         // Wait for initial sample to land.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -6341,26 +6385,33 @@ mod daemon_health_tests {
         assert!(sample_calls.load(Ordering::SeqCst) >= 1);
         let _ = poller.drain_updates();
 
-        // Pause poller (`window occluded / minimized`): must park with zero wakeups / polls.
+        // Pause poller (`window occluded / minimized`): must park across >5 poll intervals with zero wakeups.
         poller.set_paused(true);
         assert!(poller.is_paused());
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(30));
         let count_while_paused = sample_calls.load(Ordering::SeqCst);
+        let wakes_while_paused = wake_calls.load(Ordering::SeqCst);
         // Triggering refresh while paused must NOT wake sampling until resumed.
         poller.trigger_refresh();
-        thread::sleep(Duration::from_millis(350));
+        thread::sleep(Duration::from_millis(260));
         assert_eq!(
             sample_calls.load(Ordering::SeqCst),
             count_while_paused,
-            "paused LiveDataPoller must execute zero sample_metrics polls while window is occluded"
+            "paused LiveDataPoller must execute zero sample_metrics polls across >5 intervals while occluded"
+        );
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            wakes_while_paused,
+            "paused LiveDataPoller must trigger zero host wakes while occluded"
         );
         assert!(poller.drain_updates().is_empty());
 
-        // Resume poller (`window revealed`): must immediately wake and deliver a fresh sample.
+        // Resume poller (`window revealed`): must immediately wake, sample fresh metrics, and notify host wake.
         poller.set_paused(false);
         assert!(!poller.is_paused());
         let resume_deadline = Instant::now() + Duration::from_secs(2);
-        while sample_calls.load(Ordering::SeqCst) == count_while_paused
+        while (sample_calls.load(Ordering::SeqCst) == count_while_paused
+            || wake_calls.load(Ordering::SeqCst) == wakes_while_paused)
             && Instant::now() < resume_deadline
         {
             thread::sleep(Duration::from_millis(10));
@@ -6368,6 +6419,10 @@ mod daemon_health_tests {
         assert!(
             sample_calls.load(Ordering::SeqCst) > count_while_paused,
             "resuming LiveDataPoller must immediately sample fresh host metrics"
+        );
+        assert!(
+            wake_calls.load(Ordering::SeqCst) > wakes_while_paused,
+            "fresh live metrics must invoke host wake callback so parked Biome #1 repaints"
         );
         Ok(())
     }

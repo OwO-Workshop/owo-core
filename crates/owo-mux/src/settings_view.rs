@@ -1238,10 +1238,17 @@ impl SettingsViewState {
     }
 
     /// Validates the Build-Your-Own draft fail-closed via [`owo_packs::validate_custom_palette_value`]
-    /// and commits `display.custom_palette`, `display.color_scheme = "custom"`, and
-    /// `display.biome = "minimal"` into Settings history. Low-contrast or malformed hex leaves
+    /// and atomically commits `display.biome = "minimal"`, `display.color_scheme = "custom"`, and
+    /// `display.custom_palette` under a single Undo revision. Low-contrast or malformed hex leaves
     /// `config_rev` strictly unchanged and surfaces a 3-part `Error/Cause/Fix` inline notice.
     pub fn apply_custom_palette_draft(&mut self, ts_ms: u64) -> Result<u64, SettingsError> {
+        if self
+            .active_edit
+            .as_ref()
+            .is_some_and(|d| d.key.starts_with("display.custom_palette."))
+        {
+            self.commit_active_edit(ts_ms)?;
+        }
         let draft_val = self.custom_palette_draft_value();
         if let Err(err) = owo_packs::validate_custom_palette_value(&draft_val) {
             let msg = err.to_three_part_message();
@@ -1251,17 +1258,21 @@ impl SettingsViewState {
         }
         self.custom_palette_error = None;
         self.custom_palette_save_notice = None;
-        let _ = self.set_value("display.biome", json!(DEFAULT_BIOME), ts_ms)?;
-        let _ = self.set_value(
-            "display.color_scheme",
-            json!(owo_packs::CUSTOM_COLOR_SCHEME_ID),
+        self.set_values_atomic(
+            &[
+                ("display.biome", json!(DEFAULT_BIOME)),
+                (
+                    "display.color_scheme",
+                    json!(owo_packs::CUSTOM_COLOR_SCHEME_ID),
+                ),
+                ("display.custom_palette", draft_val),
+            ],
             ts_ms,
-        )?;
-        self.set_value("display.custom_palette", draft_val, ts_ms)
+        )
     }
 
-    /// Resets the Build-Your-Own draft to the active preset (or `slate-dark`) and clears
-    /// `display.custom_palette` back to `null`.
+    /// Resets the Build-Your-Own draft to the active preset (or `slate-dark`) and atomically clears
+    /// `display.custom_palette` back to `null` under a single Undo revision.
     pub fn reset_custom_palette_draft(&mut self, ts_ms: u64) {
         self.active_edit = None;
         self.custom_palette_error = None;
@@ -1278,9 +1289,16 @@ impl SettingsViewState {
             .map(|s| s.palette)
             .unwrap_or_else(|| owo_packs::default_biome_descriptor().palette);
         self.custom_palette_draft = draft_from_resolved_palette(&palette);
-        let _ = self.set_value("display.custom_palette", Value::Null, ts_ms);
         if self.display_color_scheme() == owo_packs::CUSTOM_COLOR_SCHEME_ID {
-            let _ = self.set_value("display.color_scheme", json!(fallback_scheme), ts_ms);
+            let _ = self.set_values_atomic(
+                &[
+                    ("display.custom_palette", Value::Null),
+                    ("display.color_scheme", json!(fallback_scheme)),
+                ],
+                ts_ms,
+            );
+        } else {
+            let _ = self.set_value("display.custom_palette", Value::Null, ts_ms);
         }
     }
 
@@ -1854,7 +1872,6 @@ impl SettingsViewState {
                 return self.cycle_biome(ts_ms).is_ok();
             }
             "settings_custom_palette_apply" => {
-                self.active_edit = None;
                 return self.apply_custom_palette_draft(ts_ms).is_ok();
             }
             "settings_custom_palette_reset" => {
@@ -1862,14 +1879,34 @@ impl SettingsViewState {
                 return true;
             }
             "settings_custom_palette_save" => {
+                if self
+                    .active_edit
+                    .as_ref()
+                    .is_some_and(|d| d.key.starts_with("display.custom_palette."))
+                    && self.commit_active_edit(ts_ms).is_err()
+                {
+                    return false;
+                }
                 self.active_edit = None;
                 let draft_val = self.custom_palette_draft_value();
                 match owo_packs::validate_custom_palette_value(&draft_val) {
                     Ok(_) => {
-                        let slug = format!("custom-{}", (ts_ms % 900_000).saturating_add(100));
+                        let mut ordinal = 1usize;
+                        let slug = loop {
+                            let candidate = format!("custom-{ordinal}");
+                            if !self
+                                .available_color_schemes
+                                .iter()
+                                .any(|s| s.id.eq_ignore_ascii_case(&candidate))
+                            {
+                                break candidate;
+                            }
+                            ordinal = ordinal.saturating_add(1);
+                        };
                         let mut save_obj = draft_val.as_object().cloned().unwrap_or_default();
                         save_obj.insert("id".into(), json!(slug));
-                        save_obj.insert("name".into(), json!("Custom Scheme"));
+                        save_obj.insert("name".into(), json!(format!("Custom {ordinal}")));
+                        save_obj.insert("short_label".into(), json!(format!("Custom {ordinal}")));
                         save_obj.insert("tag".into(), json!("SAVED CUSTOM"));
                         self.custom_palette_error = None;
                         self.custom_palette_save_notice = Some(format!("Saved preset '{slug}'"));
@@ -1893,7 +1930,6 @@ impl SettingsViewState {
             self.active_edit = None;
             let norm = scheme_id.trim().to_ascii_lowercase();
             if owo_packs::is_valid_color_scheme_slug(&norm) {
-                let _ = self.set_value("display.biome", json!(DEFAULT_BIOME), ts_ms);
                 if let Some(preset) = self
                     .available_color_schemes
                     .iter()
@@ -1903,7 +1939,13 @@ impl SettingsViewState {
                     self.custom_palette_error = None;
                 }
                 return self
-                    .set_value("display.color_scheme", json!(norm), ts_ms)
+                    .set_values_atomic(
+                        &[
+                            ("display.biome", json!(DEFAULT_BIOME)),
+                            ("display.color_scheme", json!(norm)),
+                        ],
+                        ts_ms,
+                    )
                     .is_ok();
             }
             return false;
@@ -2451,29 +2493,107 @@ impl SettingsViewState {
         Ok(self.config_rev)
     }
 
-    /// Undoes the most recent config write and restores the previous value, advancing
-    /// `config_rev` monotonically per `CHARTER.md` §7.
+    /// Atomically validates and applies multiple setting updates under a single `config_rev`
+    /// so a single Undo restores the whole batch cleanly (`#596`).
+    pub fn set_values_atomic(
+        &mut self,
+        updates: &[(&str, Value)],
+        ts_ms: u64,
+    ) -> Result<u64, SettingsError> {
+        if updates.is_empty() {
+            return Ok(self.config_rev);
+        }
+        let mut normalized: Vec<(String, Value)> = Vec::with_capacity(updates.len());
+        for (key, raw_value) in updates {
+            let Some(entry) = self.entries.iter().find(|e| e.key == *key) else {
+                return Err(SettingsError::NotFound((*key).to_owned()));
+            };
+            if entry.read_only || entry.widget == SettingWidget::ReadOnly {
+                return Err(SettingsError::ReadOnly((*key).to_owned()));
+            }
+            if entry.secret || entry.widget == SettingWidget::Secret {
+                match raw_value {
+                    Value::Null => {}
+                    Value::String(s) if is_valid_secret_ref(s) => {}
+                    _ => return Err(SettingsError::RawSecretRejected((*key).to_owned())),
+                }
+            }
+            let value = if *key == crate::screensaver::KEY_IDLE_MINUTES {
+                match crate::screensaver::IdleMinutes::from_json_value(raw_value) {
+                    Some(parsed) => Value::String(parsed.as_str().to_owned()),
+                    None => raw_value.clone(),
+                }
+            } else {
+                raw_value.clone()
+            };
+            validate_entry_value(entry, &value)?;
+            let value = if *key == "mux.font_family" {
+                match value.as_str() {
+                    Some(fam) => Value::String(normalize_terminal_font_family(fam)),
+                    None => Value::String(DEFAULT_TERMINAL_FONT_FAMILY.to_owned()),
+                }
+            } else if *key == "mux.font_size" {
+                let clamped = value
+                    .as_f64()
+                    .map_or(DEFAULT_TERMINAL_FONT_SIZE, clamp_terminal_font_size);
+                json!(clamped)
+            } else {
+                value
+            };
+            normalized.push(((*key).to_owned(), value));
+        }
+
+        self.config_rev = self.config_rev.saturating_add(1);
+        let batch_rev = self.config_rev;
+        for (key, value) in normalized {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+                let old_value = std::mem::replace(&mut entry.current_value, value.clone());
+                self.history.push(ConfigHistoryEntry {
+                    rev: batch_rev,
+                    key,
+                    old_value,
+                    new_value: value,
+                    ts_ms,
+                });
+            }
+        }
+        Ok(batch_rev)
+    }
+
+    /// Undoes the most recent config write (or atomic batch sharing the same `rev`) and restores
+    /// previous values, advancing `config_rev` monotonically per `CHARTER.md` §7.
     pub fn undo_last(&mut self) -> Option<ConfigHistoryEntry> {
         self.active_edit = None;
         let last = self.history.pop()?;
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == last.key) {
-            if last.key == crate::caffeine::KEY {
-                if let Some(request) = &self.caffeine_request {
-                    if request.send(last.old_value.clone()).is_err() {
-                        entry.description = "Control unavailable. Reopen Mux and retry.".into();
-                        self.history.push(last);
-                        return None;
+        let target_rev = last.rev;
+        let mut batch = vec![last];
+        while self.history.last().is_some_and(|h| h.rev == target_rev) {
+            if let Some(item) = self.history.pop() {
+                batch.push(item);
+            }
+        }
+        for (idx, item) in batch.iter().enumerate() {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.key == item.key) {
+                if item.key == crate::caffeine::KEY {
+                    if let Some(request) = &self.caffeine_request {
+                        if request.send(item.old_value.clone()).is_err() {
+                            entry.description = "Control unavailable. Reopen Mux and retry.".into();
+                            for rollback in batch.into_iter().skip(idx).rev() {
+                                self.history.push(rollback);
+                            }
+                            return None;
+                        }
                     }
                 }
+                entry.current_value = item.old_value.clone();
             }
-            entry.current_value = last.old_value.clone();
-        }
-        if last.key == "mux.session_presets" {
-            self.custom_session_presets = parse_presets_json(&last.old_value);
-            self.rebuild_default_preset_options();
+            if item.key == "mux.session_presets" {
+                self.custom_session_presets = parse_presets_json(&item.old_value);
+                self.rebuild_default_preset_options();
+            }
         }
         self.config_rev = self.config_rev.saturating_add(1);
-        Some(last)
+        batch.into_iter().next()
     }
 
     pub(crate) fn show_caffeine(&mut self, mode: crate::caffeine::Mode, description: String) {
@@ -3261,7 +3381,15 @@ impl SettingsViewState {
             } else if e.key == "auth.mac_permissions" {
                 self.mac_permissions_card_height(visible_h)
             } else if e.key == "display.color_scheme" {
-                108.0
+                let extra_custom = usize::from(
+                    self.display_custom_palette().is_some()
+                        || self
+                            .display_color_scheme()
+                            .eq_ignore_ascii_case(owo_packs::CUSTOM_COLOR_SCHEME_ID),
+                );
+                let pill_count = self.available_color_schemes.len().saturating_add(extra_custom);
+                let rows = pill_count.div_ceil(5).clamp(1, 3);
+                76.0 + (rows as f64) * 32.0
             } else if e.key == "display.custom_palette" {
                 196.0
             } else if e.key == "mux.session_presets" {
@@ -4106,14 +4234,19 @@ impl SettingsViewState {
                 }
                 let gap = 6.0;
                 let inner_w = (rect.width - 22.0).max(60.0);
-                let cols = pills.len().clamp(1, 6);
-                let pill_w = ((inner_w - gap * ((cols - 1) as f64)) / (cols as f64)).clamp(52.0, 118.0);
+                let cols_per_row = 5usize;
+                let pill_w = ((inner_w - gap * ((cols_per_row - 1) as f64))
+                    / (cols_per_row as f64))
+                    .clamp(52.0, 118.0);
                 let pill_h = 26.0;
-                let py = rect.y + 62.0;
-                for (idx, (sid, lbl, bg_sw, acc_sw)) in pills.into_iter().take(6).enumerate() {
-                    let px = rect.x + 11.0 + (idx as f64) * (pill_w + gap);
-                    if px + pill_w > rect.right() - 8.0 {
-                        break;
+                let row_step = 32.0;
+                for (idx, (sid, lbl, bg_sw, acc_sw)) in pills.into_iter().take(15).enumerate() {
+                    let row = idx / cols_per_row;
+                    let col = idx % cols_per_row;
+                    let px = rect.x + 11.0 + (col as f64) * (pill_w + gap);
+                    let py = rect.y + 62.0 + (row as f64) * row_step;
+                    if px + pill_w > rect.right() - 8.0 || py + pill_h > rect.bottom() - 4.0 {
+                        continue;
                     }
                     let selected = active_scheme.eq_ignore_ascii_case(&sid);
                     let pid = format!("settings_color_scheme_{sid}");
@@ -4169,13 +4302,28 @@ impl SettingsViewState {
                 let wcag_res = owo_packs::validate_custom_palette_value(&draft_val);
                 let (badge_text, badge_col) = match &wcag_res {
                     Ok(pal) => {
-                        let ratio = owo_packs::wcag_contrast_rgba8(
-                            [pal.text.r, pal.text.g, pal.text.b, pal.text.a],
+                        let txt = [pal.text.r, pal.text.g, pal.text.b, pal.text.a];
+                        let accent = [pal.accent.r, pal.accent.g, pal.accent.b, pal.accent.a];
+                        let min_ratio = [
                             [pal.bg.r, pal.bg.g, pal.bg.b, pal.bg.a],
-                        );
-                        (format!("WCAG AA PASS {ratio:.1}:1"), t.ok)
+                            [pal.surface.r, pal.surface.g, pal.surface.b, pal.surface.a],
+                            [pal.chrome.r, pal.chrome.g, pal.chrome.b, pal.chrome.a],
+                            [pal.panel.r, pal.panel.g, pal.panel.b, pal.panel.a],
+                            [pal.term_bg.r, pal.term_bg.g, pal.term_bg.b, pal.term_bg.a],
+                        ]
+                        .into_iter()
+                        .map(|bg| owo_packs::wcag_contrast_rgba8(txt, bg))
+                        .chain(std::iter::once(
+                            owo_packs::wcag_contrast_rgba8([0, 0, 0, 255], accent)
+                                .max(owo_packs::wcag_contrast_rgba8([255, 255, 255, 255], accent)),
+                        ))
+                        .fold(f64::INFINITY, f64::min);
+                        (format!("WCAG AA PASS {min_ratio:.1}:1"), t.ok)
                     }
-                    Err(_) => ("WCAG AA FAIL (< 4.5:1)".to_owned(), t.err),
+                    Err(owo_packs::PackError::LowContrast { .. }) => {
+                        ("WCAG AA FAIL (< 4.5:1)".to_owned(), t.err)
+                    }
+                    Err(_) => ("INVALID COLOR".to_owned(), t.err),
                 };
                 let badge_w = 138.0_f64.min((rect.width - 24.0).max(80.0));
                 let badge_x = (rect.right() - 11.0 - badge_w).max(rect.x + 11.0);

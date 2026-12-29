@@ -1294,39 +1294,49 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.screensaver_status()
     }
 
-    /// Immediately releases `PreventUserIdleDisplaySleep` on macOS `com.apple.screenIsLocked`.
+    /// Immediately releases `PreventUserIdleDisplaySleep` on macOS `com.apple.screenIsLocked`
+    /// and parks background `LiveDataPoller` sampling.
     pub fn on_screen_locked(&mut self) {
         let now_ms = self.clock.now_ms();
         let phase_changed = self.screensaver.on_screen_locked(now_ms);
         let power_changed = self.refresh_caffeine();
+        self.sync_live_poller_pause();
         if phase_changed || power_changed {
             self.notify_host_wake();
         }
     }
 
-    /// Clears `com.apple.screenIsLocked` and starts a fresh idle window.
+    /// Clears `com.apple.screenIsLocked`, resumes `LiveDataPoller` if the window is visible,
+    /// and starts a fresh idle window.
     pub fn on_screen_unlocked(&mut self) {
         let now_ms = self.clock.now_ms();
-        if self.screensaver.on_screen_unlocked(now_ms) {
+        let unlocked = self.screensaver.on_screen_unlocked(now_ms);
+        self.sync_live_poller_pause();
+        if unlocked {
             let _ = self.refresh_caffeine();
             self.notify_host_wake();
         }
     }
 
-    /// Immediately releases `PreventUserIdleDisplaySleep` on macOS display/system sleep.
+    /// Immediately releases `PreventUserIdleDisplaySleep` on macOS display/system sleep
+    /// and parks background `LiveDataPoller` sampling.
     pub fn on_display_slept(&mut self) {
         let now_ms = self.clock.now_ms();
         let phase_changed = self.screensaver.on_display_slept(now_ms);
         let power_changed = self.refresh_caffeine();
+        self.sync_live_poller_pause();
         if phase_changed || power_changed {
             self.notify_host_wake();
         }
     }
 
-    /// Clears display/system sleep latch without clearing an active `com.apple.screenIsLocked` latch.
+    /// Clears display/system sleep latch without clearing an active `com.apple.screenIsLocked`
+    /// latch and resumes `LiveDataPoller` when both visible and unlocked.
     pub fn on_display_woke(&mut self) {
         let now_ms = self.clock.now_ms();
-        if self.screensaver.on_display_woke(now_ms) {
+        let woke = self.screensaver.on_display_woke(now_ms);
+        self.sync_live_poller_pause();
+        if woke {
             let _ = self.refresh_caffeine();
             self.notify_host_wake();
         }
@@ -3637,13 +3647,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if !self.ptyd_session_targets.is_empty() {
                 poller.set_session_targets(self.ptyd_session_targets.clone());
             }
+            poller.set_wake_callback(self.host_wake.clone());
+            poller.set_paused(self.pacer.is_occluded() || self.screensaver.is_display_blocked());
             self.live_poller = Some(poller);
         }
     }
 
     /// Starts (or replaces) the background [`LiveDataPoller`] with an explicit metrics probe (tests).
     pub fn start_live_poller_with_metrics_probe(&mut self, sample_metrics: MetricsProbe) {
-        self.live_poller = Some(LiveDataPoller::spawn_with_metrics_probe(sample_metrics));
+        let poller = LiveDataPoller::spawn_with_metrics_probe(sample_metrics);
+        poller.set_wake_callback(self.host_wake.clone());
+        poller.set_paused(self.pacer.is_occluded() || self.screensaver.is_display_blocked());
+        self.live_poller = Some(poller);
     }
 
     /// Bind terminal activation to the window's own Control hub. Headless by default.
@@ -4557,11 +4572,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Updates window occlusion/hidden state on both the frame pacer and the background
     /// [`LiveDataPoller`] so minimized/hidden Mux burns `0.0%` idle CPU (`#596`).
+    fn sync_live_poller_pause(&self) {
+        if let Some(ref poller) = self.live_poller {
+            poller.set_paused(self.pacer.is_occluded() || self.screensaver.is_display_blocked());
+        }
+    }
+
     pub fn set_window_occluded(&mut self, occluded: bool) {
         self.pacer.set_occluded(occluded);
-        if let Some(ref poller) = self.live_poller {
-            poller.set_paused(occluded);
-        }
+        self.sync_live_poller_pause();
     }
 
     fn apply_system_metrics(
@@ -7039,6 +7058,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Registers a coalesced host wake callback invoked whenever background `owod`, PTY attach,
     /// or `caffeine` updates mutate runtime state while the window may be parked (`#350`).
     pub fn set_host_wake_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(ref poller) = self.live_poller {
+            poller.set_wake_callback(Some(Arc::clone(&callback)));
+        }
         self.host_wake = Some(callback);
     }
 
@@ -12641,6 +12663,20 @@ impl ConnectedSessionState {
                                 .shell_mut()
                                 .settings_mut()
                                 .reset_omitted_generic_defaults(&live);
+                            if !live.contains_key("display.color_scheme") {
+                                let inferred = live
+                                    .get("display.biome")
+                                    .and_then(Value::as_str)
+                                    .and_then(owo_packs::resolve_legacy_minimal_scheme_override)
+                                    .unwrap_or(owo_packs::DEFAULT_COLOR_SCHEME_ID);
+                                live.insert(
+                                    "display.color_scheme".into(),
+                                    Value::String(inferred.to_owned()),
+                                );
+                            }
+                            if !live.contains_key("display.custom_palette") {
+                                live.insert("display.custom_palette".into(), Value::Null);
+                            }
                         }
                         match guard.apply_config_map_with_rev(&live, rev) {
                             Ok(_) => {

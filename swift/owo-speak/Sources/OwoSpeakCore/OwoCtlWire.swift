@@ -528,6 +528,9 @@ public struct CaptureResult: Sendable, Equatable, Codable {
     public let sha256: String
     public let skin: String
     public let displayMode: String
+    public let chromeStyle: String?
+    public let slotMode: String?
+    public let colorScheme: String?
     public let renderMs: UInt64
     public let layoutRects: [LayoutRect]?
 
@@ -535,6 +538,9 @@ public struct CaptureResult: Sendable, Equatable, Codable {
         case pngPath = "png_path"
         case width, height, scale, sha256, skin
         case displayMode = "display_mode"
+        case chromeStyle = "chrome_style"
+        case slotMode = "slot_mode"
+        case colorScheme = "color_scheme"
         case renderMs = "render_ms"
         case layoutRects = "layout_rects"
     }
@@ -547,6 +553,9 @@ public struct CaptureResult: Sendable, Equatable, Codable {
         sha256: String,
         skin: String,
         displayMode: String,
+        chromeStyle: String? = nil,
+        slotMode: String? = nil,
+        colorScheme: String? = nil,
         renderMs: UInt64,
         layoutRects: [LayoutRect]?
     ) {
@@ -557,6 +566,9 @@ public struct CaptureResult: Sendable, Equatable, Codable {
         self.sha256 = sha256
         self.skin = skin
         self.displayMode = displayMode
+        self.chromeStyle = chromeStyle
+        self.slotMode = slotMode
+        self.colorScheme = colorScheme
         self.renderMs = renderMs
         self.layoutRects = layoutRects
     }
@@ -1311,11 +1323,28 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         let effectiveDisplayPalette = explicitBiomeInvalid
             ? Self.defaultDisplayPalette
             : (rawDisplayPalette ?? defaults.displayPalette)
-        let effectiveDisplayColorScheme: String? = rawDisplayColorScheme ?? (
-            rawDisplayBiome == nil
-                ? defaults.displayColorScheme
-                : (explicitBiomeInvalid ? Self.defaultDisplayColorScheme : nil)
-        )
+        let isAuthoritativeConfigSnapshot = result["config"]?.objectValue != nil
+        let effectiveDisplayColorScheme: String?
+        if let rawDisplayColorScheme {
+            effectiveDisplayColorScheme = rawDisplayColorScheme
+        } else if explicitBiomeInvalid {
+            effectiveDisplayColorScheme = Self.defaultDisplayColorScheme
+        } else if isAuthoritativeConfigSnapshot {
+            effectiveDisplayColorScheme = (rawDisplayBiome == nil)
+                ? Self.defaultDisplayColorScheme
+                : nil
+        } else {
+            effectiveDisplayColorScheme = (rawDisplayBiome == nil) ? defaults.displayColorScheme : nil
+        }
+        let rawCustomEntry = lookupDisplay("display.custom_palette", shortKey: "custom_palette")
+        let effectiveCustomPalette: [String: JSONValue]?
+        if let rawDisplayCustomPalette {
+            effectiveCustomPalette = rawDisplayCustomPalette
+        } else if rawCustomEntry == .null || isAuthoritativeConfigSnapshot {
+            effectiveCustomPalette = nil
+        } else {
+            effectiveCustomPalette = defaults.displayCustomPalette
+        }
         let reduceMotion = lookupDisplay("display.reduce_motion", shortKey: "reduce_motion")?.boolValue
             ?? root["accessibility.reduce_motion"]?.boolValue
             ?? nestedAccessibility?["reduce_motion"]?.boolValue
@@ -1342,7 +1371,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             skinOverride: skinOverride,
             displayBiome: displayBiome,
             displayColorScheme: effectiveDisplayColorScheme,
-            displayCustomPalette: rawDisplayCustomPalette ?? (lookupDisplay("display.custom_palette", shortKey: "custom_palette") == .null ? nil : defaults.displayCustomPalette),
+            displayCustomPalette: effectiveCustomPalette,
             displayPalette: effectiveDisplayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
@@ -1510,8 +1539,10 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         )
     }
 
-    /// Returns a validated copy with global `display.biome` updated across all canonical and
-    /// installed custom `BiomePack`s and legacy `speak.skin` cleared (`nil`) unless specified.
+    /// Returns a validated copy with global `display.biome` / `display.color_scheme` updated across
+    /// Biome #1 color schemes and canonical/installed `BiomePack`s, clearing legacy `speak.skin` (`nil`)
+    /// unless specified. Selecting a Biome #1 color scheme preset canonicalizes `displayBiome` to
+    /// `"minimal"` and sets `displayColorScheme` to that preset so all fleet products converge.
     public func updatingDisplayBiome(
         _ rawBiome: String,
         skinOverride nextSkinOverride: String? = nil,
@@ -1522,16 +1553,16 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         guard activeCatalog.contains(lower) else {
             throw OwoCtlError.invalidParams("display.biome must be a canonical or installed BiomePack (got '\(rawBiome)')")
         }
-        let nextScheme = activeCatalog.isMinimal(lower)
-            ? (lower == BiomeCatalog.defaultBiomeID ? displayColorScheme : lower)
-            : displayColorScheme
+        let isColorSchemePreset = activeCatalog.colorScheme(for: lower) != nil
+        let canonicalBiome = isColorSchemePreset ? BiomeCatalog.defaultBiomeID : lower
+        let nextScheme = isColorSchemePreset ? lower : displayColorScheme
         return SpeakRuntimeConfig(
             skinOverride: nextSkinOverride,
-            validatedDisplayBiome: lower,
+            validatedDisplayBiome: canonicalBiome,
             validatedDisplayColorScheme: nextScheme,
             validatedDisplayCustomPalette: displayCustomPalette,
-            validatedSkinSlug: activeCatalog.skinSlug(for: lower),
-            validatedDisplayPalette: activeCatalog.isMinimal(lower) ? nextScheme : displayPalette,
+            validatedSkinSlug: activeCatalog.skinSlug(for: canonicalBiome),
+            validatedDisplayPalette: activeCatalog.isMinimal(canonicalBiome) ? nextScheme : displayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
             computeUnits: computeUnits,

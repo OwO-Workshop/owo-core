@@ -752,10 +752,14 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertTrue(globalWrites.items.isEmpty)
             XCTAssertEqual(dispatcher.latestConfig.displayBiome, "slate-dark")
             XCTAssertNil(dispatcher.latestConfig.skinOverride)
-            // Switching among the 4 clean minimal packs remains allowed under -DNATIVE_MINIMAL_ONLY.
+            // Switching among Biome #1 color schemes remains allowed under -DNATIVE_MINIMAL_ONLY and writes canonical minimal + scheme.
             XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
-            XCTAssertEqual(globalWrites.items, [SpeakConfigEntry(key: "display.biome", value: .string("nord-clean"))])
-            XCTAssertEqual(dispatcher.latestConfig.displayBiome, "nord-clean")
+            XCTAssertEqual(globalWrites.items, [
+                SpeakConfigEntry(key: "display.biome", value: .string("minimal")),
+                SpeakConfigEntry(key: "display.color_scheme", value: .string("nord-clean")),
+            ])
+            XCTAssertEqual(dispatcher.latestConfig.displayBiome, "minimal")
+            XCTAssertEqual(dispatcher.latestConfig.displayColorScheme, "nord-clean")
             XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
             XCTAssertEqual(registry.currentPalette, .nordClean)
         } else {
@@ -782,15 +786,23 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertTrue(speakWrites.items.isEmpty)
         }
 
-        // `speak.skin_set` accepts all 4 minimal packs directly.
+        // `speak.skin_set` accepts Biome #1 color schemes directly and writes canonical display.biome="minimal" + display.color_scheme.
         let setPaperReply = try dispatcher.dispatchRequest(
             method: "speak.skin_set",
             params: ["skin": .string("paper-light")]
         )
         XCTAssertEqual(setPaperReply["skin"]?.stringValue, "native-minimal")
-        XCTAssertEqual(setPaperReply["display_biome"]?.stringValue, "paper-light")
-        XCTAssertEqual(globalWrites.items.last, SpeakConfigEntry(key: "display.biome", value: .string("paper-light")))
-        XCTAssertEqual(dispatcher.latestConfig.displayBiome, "paper-light")
+        XCTAssertEqual(setPaperReply["display_biome"]?.stringValue, "minimal")
+        XCTAssertEqual(setPaperReply["display_color_scheme"]?.stringValue, "paper-light")
+        XCTAssertEqual(
+            Array(globalWrites.items.suffix(2)),
+            [
+                SpeakConfigEntry(key: "display.biome", value: .string("minimal")),
+                SpeakConfigEntry(key: "display.color_scheme", value: .string("paper-light")),
+            ]
+        )
+        XCTAssertEqual(dispatcher.latestConfig.displayBiome, "minimal")
+        XCTAssertEqual(dispatcher.latestConfig.displayColorScheme, "paper-light")
         XCTAssertEqual(registry.currentPalette, .paperLight)
 
         // `speak.skin_set` with a pixel biome or `"pixel-biome"` writes global `display.biome` (unless compile-time NATIVE_MINIMAL_ONLY).
@@ -800,7 +812,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
             XCTAssertEqual(setPixelReply["skin"]?.stringValue, "native-minimal")
-            XCTAssertEqual(dispatcher.latestConfig.displayBiome, "paper-light")
+            XCTAssertEqual(dispatcher.latestConfig.displayBiome, "minimal")
+            XCTAssertEqual(dispatcher.latestConfig.displayColorScheme, "paper-light")
         } else {
             XCTAssertEqual(setPixelReply["skin"]?.stringValue, "pixel-biome")
             XCTAssertEqual(setPixelReply["display_biome"]?.stringValue, "sakura-shrine")
@@ -864,15 +877,20 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(enforcedWrites.items.isEmpty, "nativeMinimalOnly must never write a pixel biome")
         XCTAssertEqual(enforcedDispatcher.latestConfig.displayBiome, "slate-dark")
 
-        // Switching to another clean minimal pack under nativeMinimalOnly MUST succeed.
+        // Switching to another Biome #1 color scheme under nativeMinimalOnly MUST succeed and write canonical minimal + scheme.
         let enforcedMinimalReply = try enforcedDispatcher.dispatchRequest(
             method: "speak.skin_set",
             params: ["skin": .string("nord-clean")]
         )
         XCTAssertEqual(enforcedMinimalReply["skin"]?.stringValue, "native-minimal")
-        XCTAssertEqual(enforcedMinimalReply["display_biome"]?.stringValue, "nord-clean")
-        XCTAssertEqual(enforcedWrites.items, [SpeakConfigEntry(key: "display.biome", value: .string("nord-clean"))])
-        XCTAssertEqual(enforcedDispatcher.latestConfig.displayBiome, "nord-clean")
+        XCTAssertEqual(enforcedMinimalReply["display_biome"]?.stringValue, "minimal")
+        XCTAssertEqual(enforcedMinimalReply["display_color_scheme"]?.stringValue, "nord-clean")
+        XCTAssertEqual(enforcedWrites.items, [
+            SpeakConfigEntry(key: "display.biome", value: .string("minimal")),
+            SpeakConfigEntry(key: "display.color_scheme", value: .string("nord-clean")),
+        ])
+        XCTAssertEqual(enforcedDispatcher.latestConfig.displayBiome, "minimal")
+        XCTAssertEqual(enforcedDispatcher.latestConfig.displayColorScheme, "nord-clean")
         XCTAssertEqual(enforcedRegistry.currentPalette, .nordClean)
 
         // Direct `applyGlobalDisplayBiome("cyber-arcade")` also respects `nativeMinimalOnly` (and init syncs `initialConfig.nativeMinimalOnly`).

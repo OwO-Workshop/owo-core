@@ -112,14 +112,19 @@ public extension OwoSpeakRPCTransport {
         return try sendRequest(method: "config.set", params: ["entries": .array(wireEntries)])
     }
 
-    /// Writes `speak.*` or global `display.biome` config entries via `config.set` on a `role=client` session.
+    /// Writes `speak.*` or global `display.biome` / `display.color_scheme` / `display.custom_palette`
+    /// config entries via `config.set` on a `role=client` session.
     @discardableResult
     func setGlobalConfigEntries(_ entries: [SpeakConfigEntry]) throws -> [String: JSONValue] {
         guard !entries.isEmpty else {
             throw OwoCtlError.invalidParams("config.set requires at least one entry")
         }
         for entry in entries {
-            guard entry.key.hasPrefix("speak.") || entry.key == "display.biome" else {
+            guard entry.key.hasPrefix("speak.")
+                || entry.key == "display.biome"
+                || entry.key == "display.color_scheme"
+                || entry.key == "display.custom_palette"
+            else {
                 throw OwoCtlError.invalidParams("unsupported global config.set key '\(entry.key)'")
             }
         }

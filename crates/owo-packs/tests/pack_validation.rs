@@ -1909,6 +1909,37 @@ fn biome1_custom_palette_validates_wcag_aa_and_rejects_low_contrast_or_invalid_h
         Err(PackError::UnknownField { ref field, .. }) if field == "bogus_token"
     ));
 
+    // Counterexample: mixing top-level color keys with nested `tokens` rejected fail-closed.
+    let mixed_tokens = serde_json::json!({
+        "bg": "not-a-color",
+        "tokens": { "bg": "#10141c", "text": "#f8fafc" }
+    });
+    assert!(matches!(
+        owo_packs::validate_custom_palette_value(&mixed_tokens),
+        Err(PackError::SchemaViolation { .. })
+    ));
+
+    // Counterexample: disk palette cannot shadow reserved `custom` or canonical preset IDs.
+    assert!(owo_packs::parse_named_custom_palette_json(
+        r##"{"id":"slate-dark","bg":"#0b1020","text":"#f8fafc"}"##
+    )
+    .is_err());
+    assert!(owo_packs::parse_named_custom_palette_json(
+        r##"{"id":"custom","bg":"#0b1020","text":"#f8fafc"}"##
+    )
+    .is_err());
+
+    // Explicit `color_scheme` wins over legacy minimal biome ID (matches Swift OwoKit).
+    let resolved_override = owo_packs::resolve_biome_with_scheme(
+        "paper-light",
+        Some("nord-clean"),
+        None,
+        None,
+        &[],
+    );
+    assert_eq!(resolved_override.id, "minimal");
+    assert_eq!(resolved_override.color_scheme.as_deref(), Some("nord-clean"));
+
     // Contradictory slot_mode + show_habitat fails closed.
     let bad_slot = r##"{
         "schema": "owo.biome-pack.v2",

@@ -178,7 +178,7 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
         customPalette: [String: JSONValue]? = nil,
         catalog: BiomeCatalog? = nil
     ) -> MacrosBiomePalette {
-        let customAny = customPalette.map(Self.jsonObjectToAny)
+        let customAny = customPalette.map(BiomeCatalog.jsonObjectToAny)
         if let catalog {
             return MacrosBiomePalette(
                 from: catalog.resolve(
@@ -212,28 +212,6 @@ public struct MacrosBiomePalette: Sendable, Equatable, Hashable {
                 allowAliases: true
             )
         )
-    }
-
-    private static func jsonObjectToAny(_ map: [String: JSONValue]) -> [String: Any] {
-        var out: [String: Any] = [:]
-        out.reserveCapacity(map.count)
-        for (k, v) in map {
-            out[k] = jsonValueToAny(v)
-        }
-        return out
-    }
-
-    private static func jsonValueToAny(_ value: JSONValue) -> Any {
-        switch value {
-        case .null: return NSNull()
-        case .bool(let b): return b
-        case .int(let i): return i
-        case .uint(let u): return u
-        case .double(let d): return d
-        case .string(let s): return s
-        case .array(let arr): return arr.map(jsonValueToAny)
-        case .object(let obj): return jsonObjectToAny(obj)
-        }
     }
 
     /// Convenience resolver reading directly from `MacroLKGConfig`.

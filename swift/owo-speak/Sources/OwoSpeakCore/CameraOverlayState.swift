@@ -128,7 +128,9 @@ public struct CameraOverlayState: Sendable, Equatable, Hashable, Codable {
         guard SpeakRuntimeConfig.isSupportedBiome(biome) else {
             throw OwoCtlError.invalidParams("unsupported camera overlay biome '\(biome)'")
         }
-        guard SpeakRuntimeConfig.isMinimalBiome(palette) else {
+        guard palette == BiomeCatalog.customColorSchemeID
+            || SpeakRuntimeConfig.isMinimalBiome(palette)
+        else {
             throw OwoCtlError.invalidParams("unsupported camera overlay palette '\(palette)'")
         }
     }

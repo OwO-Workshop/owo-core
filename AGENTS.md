@@ -4,7 +4,7 @@ This repository is the unified Rust Cargo workspace for **The OwO Line v2 ("Play
 
 ## Before Making Any Change
 
-1. Read [`CHARTER.md`](CHARTER.md) (Tenets, Six Pillars, 5-Primitive Microkernel, `~/.owo/` layout, HFT budgets, and pure display-only Fun/Boring isolation).
+1. Read [`CHARTER.md`](CHARTER.md) (Tenets, Six Pillars, 5-Primitive Microkernel, `~/.owo/` layout, HFT budgets, and unified Biome #1 Minimal + Habitat Biomes with display-blind `owod`/`owo-ctl`).
 2. **Figma-First Rule:** Consult Figma Master File `bf6tRtZXkCbFK4kNMfH9gc` before changing any UI token, chrome, layout, icon, or buddy asset in `crates/owo-mux` or `spec/`.
 3. **Zero Personal/Machine Paths (`ADR-0002`):** Never commit personal usernames, home directory paths, volume paths, or hardcoded package-manager prefixes into any tracked file.
 4. **Hard Architecture Boundaries:**

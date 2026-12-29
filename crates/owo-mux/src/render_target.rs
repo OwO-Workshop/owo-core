@@ -1523,20 +1523,6 @@ impl RenderScene {
         }
     }
 
-    /// Sets the active `268×92` left-rail slot mode (`metrics` or `habitat`).
-    #[must_use]
-    pub const fn with_slot_mode(mut self, slot_mode: owo_packs::SlotMode) -> Self {
-        self.slot_mode = slot_mode;
-        self
-    }
-
-    /// Sets the active Biome #1 color scheme slug (`slate-dark`, `custom`, etc.).
-    #[must_use]
-    pub fn with_color_scheme(mut self, color_scheme: Option<String>) -> Self {
-        self.color_scheme = color_scheme;
-        self
-    }
-
     /// Sets the configured terminal monospace font family for `CellGrid` text runs.
     #[must_use]
     pub fn with_terminal_font_family(mut self, family: impl Into<String>) -> Self {

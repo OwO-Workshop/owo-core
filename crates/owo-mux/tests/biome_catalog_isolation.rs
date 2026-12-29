@@ -597,11 +597,27 @@ fn ticket_596_biome1_color_scheme_builder_metrics_strip_and_layout_invariant() -
         ColorRgba::rgb(0x38, 0xbd, 0xf8)
     );
 
-    // Save Preset -> writes 0600 file into temp `$OWO_HOME/global/palettes/` and registers it.
+    // 6. Single Undo after Apply atomically restores previous biome + color_scheme + custom_palette.
+    assert!(shell.settings_mut().undo_last().is_some());
+    shell.sync_shell_from_settings();
+    assert_eq!(shell.active_biome_id(), "minimal");
+    assert_eq!(shell.active_color_scheme(), "slate-dark");
+    assert!(shell.settings().display_custom_palette().is_none());
+
+    // 7. Save Preset while on a pixel biome switches cleanly to Biome #1 + saved preset (never snaps back),
+    //    writes 0600 file into temp `$OWO_HOME/global/palettes/`, and registers it.
+    assert!(shell.select_biome_recorded("cyber-arcade", 52_500));
+    assert_eq!(shell.active_biome_id(), "cyber-arcade");
     assert!(shell
         .settings_mut()
         .apply_click("settings_custom_palette_save", 53_000));
     shell.sync_shell_from_settings();
+    assert_eq!(
+        shell.active_biome_id(),
+        "minimal",
+        "Save Preset from pixel biome must switch to Biome #1 instead of snapping back"
+    );
+    assert_eq!(shell.active_color_scheme(), "custom-1");
     let saved_files: Vec<_> = fs::read_dir(tmp.path().join("global").join("palettes"))?
         .flatten()
         .collect();

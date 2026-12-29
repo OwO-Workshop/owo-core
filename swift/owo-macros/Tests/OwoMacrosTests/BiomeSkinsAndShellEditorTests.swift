@@ -158,6 +158,23 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
             ]),
         ])
         XCTAssertEqual(MacrosBiomePalette.resolve(from: badCustomCfg), .slateDark)
+
+        // Step 4 regression: MacroLKGConfig copy helpers and legacy pre-#596 LKG upgrade must preserve
+        // displayColorScheme and displayCustomPalette without silently downgrading to slate-dark.
+        let bumped = customCfg.withConfigRev(99)
+        XCTAssertEqual(bumped.displayColorScheme, "custom")
+        XCTAssertNotNil(bumped.displayCustomPalette)
+        let cleared = bumped.withStandaloneDirtyKeys(["macros.hold_threshold_ms"]).clearingStandaloneDirtyKeys()
+        XCTAssertEqual(cleared.displayColorScheme, "custom")
+        XCTAssertNotNil(cleared.displayCustomPalette)
+        let legacyPaperLKG = try? JSONDecoder().decode(
+            MacroLKGConfig.self,
+            from: Data(#"{"config_rev":12,"display_biome":"paper-light"}"#.utf8)
+        )
+        XCTAssertEqual(legacyPaperLKG?.displayColorScheme, "paper-light")
+        if let legacyPaperLKG {
+            XCTAssertEqual(MacrosBiomePalette.resolve(from: legacyPaperLKG), MacrosBiomePalette.pack(.paperLight))
+        }
     }
 
     @MainActor

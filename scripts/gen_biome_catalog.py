@@ -3,8 +3,9 @@
 
 Single source of truth: spec/packs/biomes/*/biome.json (excluding test fixture starter-temple).
 Outputs:
-  1. swift/owo-sdk/Sources/OwoKit/BiomeCatalog.generated.swift (canonical 15-biome data tables only;
-     all Swift types, color parsing, and disk loading live in hand-authored BiomeCatalog.swift)
+  1. swift/owo-sdk/Sources/OwoKit/BiomeCatalog.generated.swift (canonical 11-biome + 5 color-scheme
+     data tables only; all Swift types, color parsing, and disk loading live in hand-authored
+     BiomeCatalog.swift)
   2. Generated canonical allowlist block in swift/owo-speak/Sources/OwoSpeakCameraExtension/main.swift
 
 Usage:
@@ -227,17 +228,18 @@ def resolve_manifest(path: Path) -> dict[str, Any]:
     if chrome_style not in ("minimal", "pixel"):
         raise CodegenError(f"{path}: invalid chrome_style {chrome_style!r}")
 
+    slot_mode = raw.get("slot_mode")
+    if slot_mode is not None and slot_mode not in ("metrics", "habitat"):
+        raise CodegenError(f"{path}: invalid slot_mode {slot_mode!r}")
+
     show_habitat = raw.get("show_habitat")
     if show_habitat is None:
-        show_habitat = chrome_style == "pixel"
+        show_habitat = (slot_mode == "habitat") if slot_mode is not None else (chrome_style == "pixel")
     if not isinstance(show_habitat, bool):
         raise CodegenError(f"{path}: show_habitat must be boolean")
 
-    slot_mode = raw.get("slot_mode")
     if slot_mode is None:
         slot_mode = "habitat" if show_habitat else "metrics"
-    if slot_mode not in ("metrics", "habitat"):
-        raise CodegenError(f"{path}: invalid slot_mode {slot_mode!r}")
     if (slot_mode == "habitat") != show_habitat:
         raise CodegenError(
             f"{path}: slot_mode {slot_mode!r} contradicts show_habitat={show_habitat}"

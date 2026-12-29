@@ -6,6 +6,8 @@
 //! WCAG 2.1 AA custom palette validation shared by `owod`, `owo-mux`, `owo-buddyd`, `owo-stats`,
 //! and `owo-cli`.
 
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,7 @@ use serde_json::Value;
 
 use crate::color::{check_rgba_wcag_aa, parse_color, Rgba};
 use crate::error::PackError;
+use crate::fs_safe::{open_dir_nofollow, read_rel_file_nofollow};
 use crate::model::{BiomeMode, BiomePack, ChromeStyle, PackManifest, Palette, SlotMode};
 use crate::validate::{is_ascii_slug, parse_manifest_str, scan_json_for_remote_urls};
 
@@ -399,21 +402,47 @@ pub fn builtin_biome_by_id(id: &str) -> Option<&'static BiomeDescriptor> {
         .find(|d| d.id.eq_ignore_ascii_case(norm))
 }
 
-/// Maps Biome #1 and legacy minimal biome slugs to their corresponding built-in color scheme
-/// preset ID (`Some("slate-dark" | "graphite" | "paper-light" | "nord-clean" | "high-contrast")`).
+/// Returns `true` iff `id` matches one of the 5 built-in Biome #1 color scheme presets.
 #[must_use]
-pub fn resolve_legacy_minimal_alias(raw: &str) -> Option<&'static str> {
+pub fn is_canonical_color_scheme_id(id: &str) -> bool {
+    builtin_color_scheme_by_id(id).is_some()
+}
+
+/// Maps specific legacy minimal preset slugs (`slate-dark`, `graphite`, `paper-light`,
+/// `nord-clean`, `high-contrast`, `mono`, `light`, `nord`, `hc`, ...) to their built-in Biome #1
+/// color scheme preset ID.
+///
+/// Unlike [`resolve_legacy_minimal_alias`], returns `None` for generic Biome #1 identifiers
+/// (`minimal`, `classic`, `default`, `boring`, `clean-studio`) so callers applying a partial
+/// `display.biome = "minimal"` update never clobber an active `display.color_scheme`.
+#[must_use]
+pub fn resolve_legacy_minimal_scheme_override(raw: &str) -> Option<&'static str> {
     let norm = raw.trim().to_ascii_lowercase();
     if let Some(preset) = builtin_color_scheme_by_id(&norm) {
         return Some(preset.id.as_str());
     }
     match norm.as_str() {
-        "minimal" | "classic" | "default" | "boring" | "clean-studio" | "slate"
-        | "slate-enterprise" => Some(DEFAULT_COLOR_SCHEME_ID),
+        "slate" | "slate-enterprise" => Some(DEFAULT_COLOR_SCHEME_ID),
         "mono" | "neutral" => Some("graphite"),
         "light" | "paper" => Some("paper-light"),
         "nord" | "arctic" => Some("nord-clean"),
         "hc" | "wcag" | "aaa" | "contrast" => Some("high-contrast"),
+        _ => None,
+    }
+}
+
+/// Maps Biome #1 and legacy minimal biome slugs to their corresponding built-in color scheme
+/// preset ID (`Some("slate-dark" | "graphite" | "paper-light" | "nord-clean" | "high-contrast")`).
+#[must_use]
+pub fn resolve_legacy_minimal_alias(raw: &str) -> Option<&'static str> {
+    if let Some(specific) = resolve_legacy_minimal_scheme_override(raw) {
+        return Some(specific);
+    }
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "minimal" | "classic" | "default" | "boring" | "clean-studio" => {
+            Some(DEFAULT_COLOR_SCHEME_ID)
+        }
         _ => None,
     }
 }
@@ -573,6 +602,8 @@ pub fn validate_custom_palette_value(value: &Value) -> Result<ResolvedBiomePalet
         "glow",
     ];
 
+    const ALLOWED_META_KEYS: &[&str] = &["id", "name", "label", "short_label", "tag"];
+
     for key in obj.keys() {
         if !ALLOWED_TOP_KEYS.contains(&key.as_str()) {
             return Err(PackError::UnknownField {
@@ -580,8 +611,30 @@ pub fn validate_custom_palette_value(value: &Value) -> Result<ResolvedBiomePalet
                 field: key.clone(),
             });
         }
+        if ALLOWED_META_KEYS.contains(&key.as_str()) {
+            match obj.get(key) {
+                Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 64 => {}
+                _ => {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("display.custom_palette.{key}"),
+                        reason: "must be a non-empty string (<= 64 bytes)".to_owned(),
+                    });
+                }
+            }
+        }
     }
     if obj.contains_key("tokens") {
+        // Refuse mixing top-level color tokens with a nested `tokens` map so no unvalidated
+        // sibling color key can be smuggled alongside `tokens`.
+        for key in obj.keys() {
+            if ALLOWED_TOKEN_KEYS.contains(&key.as_str()) {
+                return Err(PackError::SchemaViolation {
+                    field: format!("display.custom_palette.{key}"),
+                    reason: "cannot mix top-level color tokens with nested 'tokens' object"
+                        .to_owned(),
+                });
+            }
+        }
         for key in tokens_obj.keys() {
             if !ALLOWED_TOKEN_KEYS.contains(&key.as_str()) {
                 return Err(PackError::UnknownField {
@@ -636,16 +689,20 @@ pub fn validate_custom_palette_value(value: &Value) -> Result<ResolvedBiomePalet
     };
 
     let read_opt_color = |keys: &[&str]| -> Result<Option<Rgba>, PackError> {
+        let mut chosen: Option<Rgba> = None;
         for &k in keys {
             if let Some(v) = tokens_obj.get(k) {
                 let raw = v.as_str().ok_or_else(|| PackError::InvalidColor {
                     field: format!("palette.{k}"),
                     value: v.to_string(),
                 })?;
-                return parse_color(&format!("palette.{k}"), raw).map(Some);
+                let parsed = parse_color(&format!("palette.{k}"), raw)?;
+                if chosen.is_none() {
+                    chosen = Some(parsed);
+                }
             }
         }
-        Ok(None)
+        Ok(chosen)
     };
 
     let has_any_token = ALLOWED_TOKEN_KEYS.iter().any(|k| tokens_obj.contains_key(*k));
@@ -808,6 +865,12 @@ pub fn parse_named_custom_palette_json(raw_json: &str) -> Result<ColorSchemePres
             reason: "must match ^[a-z0-9][a-z0-9_-]{1,31}$".to_owned(),
         });
     }
+    if id == CUSTOM_COLOR_SCHEME_ID || is_canonical_color_scheme_id(&id) {
+        return Err(PackError::SchemaViolation {
+            field: "custom_palette.id".to_owned(),
+            reason: format!("cannot shadow reserved or canonical color scheme '{id}'"),
+        });
+    }
     let name = obj
         .get("name")
         .or_else(|| obj.get("label"))
@@ -839,6 +902,60 @@ pub fn parse_named_custom_palette_json(raw_json: &str) -> Result<ColorSchemePres
         tag,
         palette,
     })
+}
+
+/// Fail-closed, symlink-safe loader for saved user color schemes under `palettes_dir`
+/// (typically `$OWO_HOME/global/palettes/*.json`).
+///
+/// Silently skips missing directories, symlinks, oversized files (`> 16 KiB`), and invalid
+/// palettes; returns validated user schemes sorted by ID.
+#[must_use]
+pub fn load_custom_color_schemes_from_dir(palettes_dir: &Path) -> Vec<ColorSchemePreset> {
+    let Ok(dir_fd) = open_dir_nofollow(palettes_dir) else {
+        return Vec::new();
+    };
+    let Ok(read_dir) = std::fs::read_dir(palettes_dir) else {
+        return Vec::new();
+    };
+    let mut filenames: Vec<String> = read_dir
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            !name.starts_with('.')
+                && Path::new(name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    filenames.sort();
+
+    let mut out: Vec<ColorSchemePreset> = Vec::new();
+    for file_name in filenames {
+        let Ok(bytes) = read_rel_file_nofollow(
+            dir_fd.as_raw_fd(),
+            &file_name,
+            MAX_CUSTOM_PALETTE_JSON_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if let Ok(preset) = parse_named_custom_palette_json(raw) {
+            if !out.iter().any(|existing| existing.id == preset.id) {
+                out.push(preset);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Convenience wrapper reading saved user color schemes from `<owo_home>/global/palettes`.
+#[must_use]
+pub fn load_custom_color_schemes_for_owo_home(owo_home: &Path) -> Vec<ColorSchemePreset> {
+    load_custom_color_schemes_from_dir(&owo_home.join("global").join("palettes"))
 }
 
 /// Applies a Biome #1 color scheme (`slate-dark`, `graphite`, `paper-light`, `nord-clean`,
@@ -935,16 +1052,8 @@ pub fn resolve_biome_with_scheme(
     }
 
     if let Some(legacy_scheme) = resolve_legacy_minimal_alias(trimmed) {
-        let effective_scheme = if trimmed.eq_ignore_ascii_case("default")
-            || trimmed.eq_ignore_ascii_case("boring")
-            || trimmed.eq_ignore_ascii_case("clean-studio")
-            || trimmed.eq_ignore_ascii_case("slate")
-            || trimmed.eq_ignore_ascii_case("slate-enterprise")
-        {
-            color_scheme.unwrap_or(legacy_scheme)
-        } else {
-            legacy_scheme
-        };
+        let explicit = color_scheme.map(str::trim).filter(|s| !s.is_empty());
+        let effective_scheme = explicit.unwrap_or(legacy_scheme);
         return resolve_minimal_biome_with_scheme(
             Some(effective_scheme),
             custom_palette,

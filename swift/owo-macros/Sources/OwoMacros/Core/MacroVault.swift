@@ -140,7 +140,7 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             holdThresholdMs: hold,
             seizeWootingUwU: seize,
             displayBiome: biome,
-            displayColorScheme: decodedScheme ?? Self.defaultDisplayColorScheme,
+            displayColorScheme: decodedScheme,
             displayCustomPalette: decodedCustom,
             configRev: rev,
             standaloneDirtyKeys: dirty
@@ -162,6 +162,8 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             holdThresholdMs: holdThresholdMs,
             seizeWootingUwU: seizeWootingUwU,
             displayBiome: displayBiome,
+            displayColorScheme: displayColorScheme,
+            displayCustomPalette: displayCustomPalette,
             configRev: max(configRev, rev),
             standaloneDirtyKeys: standaloneDirtyKeys
         )
@@ -174,6 +176,8 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             holdThresholdMs: holdThresholdMs,
             seizeWootingUwU: seizeWootingUwU,
             displayBiome: displayBiome,
+            displayColorScheme: displayColorScheme,
+            displayCustomPalette: displayCustomPalette,
             configRev: configRev,
             standaloneDirtyKeys: []
         )
@@ -186,21 +190,32 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             holdThresholdMs: holdThresholdMs,
             seizeWootingUwU: seizeWootingUwU,
             displayBiome: displayBiome,
+            displayColorScheme: displayColorScheme,
+            displayCustomPalette: displayCustomPalette,
             configRev: configRev,
             standaloneDirtyKeys: keys
         )
     }
 
-    public func withDisplayTheme(biome: String?) -> MacroLKGConfig {
+    public func withDisplayTheme(
+        biome: String?,
+        colorScheme: String? = nil,
+        customPalette: [String: JSONValue]? = nil
+    ) -> MacroLKGConfig {
         guard let biome = Self.nonEmptyTrimmed(biome) else {
             return self
         }
+        let nextScheme = colorScheme
+            ?? ((biome != BiomeCatalog.defaultBiomeID) ? BiomeCatalog.resolveLegacyMinimalAlias(biome) : nil)
+            ?? displayColorScheme
         return MacroLKGConfig(
             chordWindowMs: chordWindowMs,
             doubleTapWindowMs: doubleTapWindowMs,
             holdThresholdMs: holdThresholdMs,
             seizeWootingUwU: seizeWootingUwU,
             displayBiome: biome,
+            displayColorScheme: nextScheme,
+            displayCustomPalette: customPalette ?? displayCustomPalette,
             configRev: configRev,
             standaloneDirtyKeys: standaloneDirtyKeys
         )

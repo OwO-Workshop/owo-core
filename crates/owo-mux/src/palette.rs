@@ -335,26 +335,18 @@ impl PaletteRegistry {
             || owo_packs::resolve_legacy_minimal_alias(trimmed).is_some()
             || (self.get(trimmed).is_none() && self.get_color_scheme(trimmed).is_some())
         {
-            let effective_scheme = if let Some(alias_scheme) =
-                owo_packs::resolve_legacy_minimal_alias(trimmed)
-            {
-                if trimmed.eq_ignore_ascii_case(DEFAULT_BIOME)
-                    || trimmed.eq_ignore_ascii_case("classic")
-                    || trimmed.eq_ignore_ascii_case("default")
-                    || trimmed.eq_ignore_ascii_case("boring")
-                    || trimmed.eq_ignore_ascii_case("clean-studio")
-                {
-                    color_scheme.unwrap_or(alias_scheme)
-                } else {
-                    alias_scheme
-                }
+            let explicit_scheme = color_scheme.map(str::trim).filter(|s| !s.is_empty());
+            let effective_scheme = if let Some(explicit) = explicit_scheme {
+                explicit
+            } else if let Some(alias_scheme) = owo_packs::resolve_legacy_minimal_alias(trimmed) {
+                alias_scheme
             } else if !trimmed.is_empty()
                 && !trimmed.eq_ignore_ascii_case(DEFAULT_BIOME)
                 && self.get_color_scheme(trimmed).is_some()
             {
                 trimmed
             } else {
-                color_scheme.unwrap_or(DEFAULT_COLOR_SCHEME)
+                DEFAULT_COLOR_SCHEME
             };
 
             let desc = owo_packs::resolve_minimal_biome_with_scheme(

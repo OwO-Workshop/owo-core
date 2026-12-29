@@ -2253,7 +2253,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(healedWrites.items, ["speak.skin=auto"])
         XCTAssertNil(stack.dispatcher.latestConfig.skinOverride)
         _ = try stack.dispatcher.applyGlobalDisplayBiome("paper-light")
-        XCTAssertEqual(outboundWrites.items, ["display.biome=paper-light"])
+        XCTAssertEqual(outboundWrites.items, ["display.biome=minimal", "display.color_scheme=paper-light"])
 
         // Round 3: detach + reconnect fails closed on transport EOF during heal (does NOT return a dead inbound socket).
         stack.detachSessions()
