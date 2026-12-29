@@ -169,4 +169,85 @@ final class OperatePrimitivesTests: XCTestCase {
         XCTAssertNil(cursor.lastSeenSeq)
         XCTAssertNil(cursor.sinceSeqForEpoch(4))
     }
+
+    func testRatchetOperateReviewFixesTtlNonAsciiCrossPidInFlightAndApprovalStore() throws {
+        // F-18: reject non-ASCII & BiDi U+202E in validateKey.
+        XCTAssertThrowsError(try OwoIdempotency.validateKey("ik_bad_\u{202E}1"))
+        XCTAssertThrowsError(try OwoIdempotency.validateKey("ik_café"))
+
+        // Ponytail #11: runCall respects injected nowMonoMs on completion so TTL expires cleanly.
+        let table = IdempotencyTable(capacity: 2, ttlMs: 1_000)
+        var calls = 0
+        let c1 = try ForwardedServiceCall.fromParamsMap([
+            "service_id": .string("macros"),
+            "action": .string("set_paused"),
+            "arguments": .object(["paused": .bool(true)]),
+            "idempotency_key": .string("ik_ttl_1"),
+            "caller_pid": .int(1001),
+            "caller_role": .string("client"),
+        ])
+        _ = table.runCall(c1, nowMonoMs: 100) { _ in
+            calls += 1
+            return .success(["n": .int(Int64(calls))])
+        }
+        XCTAssertEqual(calls, 1)
+
+        // F-08: distinct caller_pid with same role=client deduplicates within TTL.
+        let c1OtherPid = try ForwardedServiceCall.fromParamsMap([
+            "service_id": .string("macros"),
+            "action": .string("set_paused"),
+            "arguments": .object(["paused": .bool(true)]),
+            "idempotency_key": .string("ik_ttl_1"),
+            "caller_pid": .int(2002),
+            "caller_role": .string("client"),
+        ])
+        let replay = table.runCall(c1OtherPid, nowMonoMs: 200) { _ in
+            calls += 1
+            return .success(["n": .int(Int64(calls))])
+        }
+        XCTAssertEqual(try replay.get()["n"]?.intValue, 1)
+        XCTAssertEqual(calls, 1)
+
+        // Past TTL (nowMonoMs = 2_000 > 100 + 1_000) re-executes cleanly.
+        let afterTtl = table.runCall(c1, nowMonoMs: 2_000) { _ in
+            calls += 1
+            return .success(["n": .int(Int64(calls))])
+        }
+        XCTAssertEqual(try afterTtl.get()["n"]?.intValue, 2)
+        XCTAssertEqual(calls, 2)
+
+        // F-13: InFlight reservations are never evicted even when capacity is full.
+        let cap1 = IdempotencyTable(capacity: 1, ttlMs: 60_000)
+        let r1 = cap1.begin(caller: OwoCallerIdentity(role: .client), action: "a", idempotencyKey: "k1", arguments: [:], nowMonoMs: 10)
+        guard case .execute(let res1) = r1 else { return XCTFail("expected execute r1") }
+        let r2 = cap1.begin(caller: OwoCallerIdentity(role: .client), action: "a", idempotencyKey: "k2", arguments: [:], nowMonoMs: 20)
+        guard case .execute(let res2) = r2 else { return XCTFail("expected execute r2") }
+        let dup1 = cap1.begin(caller: OwoCallerIdentity(role: .client), action: "a", idempotencyKey: "k1", arguments: [:], nowMonoMs: 30)
+        guard case .inFlight = dup1 else { return XCTFail("k1 must remain inFlight, never evicted") }
+        cap1.abort(res1)
+        cap1.abort(res2)
+
+        // H5 / M4: unrelated rev never clears active error, and ANSI CSI is stripped.
+        var tracker = ConfigApplyTracker()
+        _ = tracker.recordApplied(rev: 5)
+        _ = tracker.recordApplyError(attemptedRev: 6, errorMessage: "\u{1B}[31mbad\u{1B}[0m cfg")
+        XCTAssertEqual(tracker.configApplyError, "bad cfg")
+        XCTAssertFalse(tracker.recordUnrelatedRevIfClean(rev: 7))
+        XCTAssertEqual(tracker.appliedConfigRev, 5)
+        XCTAssertEqual(tracker.configApplyError, "bad cfg")
+
+        // BR-04: OwoApprovalStore transitions pending -> approved atomically under 0700/0600.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("owo-apr-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let aprId = "apr_0123456789abcdef0123456789abcdef"
+        let recURL = tmpDir.appendingPathComponent("\(aprId).json")
+        let pendingJSON = #"{"approval_id":"apr_0123456789abcdef0123456789abcdef","status":"pending"}"#
+        try Data(pendingJSON.utf8).write(to: recURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: recURL.path)
+        try OwoApprovalStore.approvePendingRecord(approvalsDir: tmpDir, approvalId: aprId)
+        let updated = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: recURL))
+        XCTAssertEqual(updated["status"]?.stringValue, "approved")
+    }
 }

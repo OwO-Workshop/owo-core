@@ -180,7 +180,8 @@ public final class FrameActionRouter: @unchecked Sendable {
     public func dispatch(
         action: String,
         arguments: [String: JSONValue] = [:],
-        triggerPermissionPromptIfDenied: Bool = true
+        triggerPermissionPromptIfDenied: Bool = true,
+        approvalToken: String? = nil
     ) throws -> [String: JSONValue] {
         let wireAction: String
         switch action {
@@ -198,7 +199,8 @@ public final class FrameActionRouter: @unchecked Sendable {
                 let call = ServiceCallParams(
                     serviceId: FrameController.canonicalServiceId,
                     action: wireAction,
-                    arguments: arguments
+                    arguments: arguments,
+                    approvalToken: approvalToken
                 ).withAutoIdempotencyKey(prefix: "frame")
                 return try controlCaller(call)
             } else {
@@ -594,7 +596,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
                         configPayload = nil
                     }
                     if let rev = configPayload?["config_rev"]?.uintValue {
-                        _ = try? host.publishConfigApplied(
+                        _ = try? host.publishUnrelatedConfigRevIfClean(
                             serviceId: FrameController.canonicalServiceId,
                             rev: rev
                         )
@@ -748,9 +750,6 @@ public final class FrameDaemonSession: @unchecked Sendable {
                 do {
                     guard call.serviceId == FrameController.canonicalServiceId else {
                         throw FrameError.invalidArguments("Unexpected target service_id '\(call.serviceId)'")
-                    }
-                    guard !call.action.isEmpty, !call.action.contains(".") else {
-                        throw FrameError.invalidArguments("Invalid action '\(call.action)'")
                     }
                     return .success(try controller.handleServiceCall(action: call.action, arguments: call.arguments))
                 } catch {

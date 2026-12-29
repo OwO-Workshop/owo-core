@@ -149,7 +149,11 @@ async fn perform_mock_owod_handshake(
         accept_mock_owod_handshake(hub, expected_printers, 1),
     )
     .await??;
-    assert_eq!(hello["params"]["features"], json!(["scm_rights"]));
+    let feats = hello["params"]["features"]
+        .as_array()
+        .ok_or("missing features array")?;
+    assert!(feats.contains(&json!("scm_rights")));
+    assert!(feats.contains(&json!("caller_identity")));
     Ok(())
 }
 

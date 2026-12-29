@@ -7,22 +7,25 @@
 //! - Hardened `0700`/`0600` `O_NOFOLLOW` Pillar 5 single-use `ApprovalRecord` persistence
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::clock::Clock;
 use crate::error::{CtlError, ErrorCode, ErrorObject, ErrorReason, is_valid_approval_id};
 use crate::hash::{bytes_to_lower_hex, sha256_hex};
-use crate::model::{
-    ConfigSetEntry, PeerRole, StatePublishParams, is_valid_service_id, validate_call_stack,
-};
-use crate::sqlite_fs::{ensure_dir_0700, open_regular_nofollow, write_atomic_0600};
+use crate::model::{ConfigSetEntry, PeerRole, StatePublishParams, is_valid_service_id};
+use crate::sqlite_fs::{ensure_dir_0700, write_atomic_0600_external};
 
 /// Default maximum retained entries in [`IdempotencyTable`].
 pub const DEFAULT_IDEMPOTENCY_CAPACITY: usize = 1_024;
@@ -182,11 +185,11 @@ pub fn generate_idempotency_key(prefix: &str) -> String {
     }
 }
 
-/// Validates a wire `idempotency_key` (`1..=128` printable ASCII bytes, no control chars).
+/// Validates a wire `idempotency_key` (`1..=128` printable ASCII bytes `0x20..=0x7E`).
 pub fn validate_idempotency_key(key: &str) -> Result<(), CtlError> {
     if key.is_empty()
         || key.len() > MAX_IDEMPOTENCY_KEY_LEN
-        || key.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || key.bytes().any(|b| !(0x20..=0x7e).contains(&b))
     {
         return Err(CtlError::InvalidParams(
             "invalid idempotency_key: expected 1..=128 printable ASCII bytes".into(),
@@ -211,8 +214,9 @@ pub struct CallerIdentity {
 }
 
 impl CallerIdentity {
-    /// Returns a stable canonical string keying `(role, service_id, pid)` across reconnects
-    /// from the same caller process while isolating distinct processes and services.
+    /// Returns a stable canonical string keying `(role, service_id)` so retries across
+    /// one-shot CLI invocations or restarted product daemons deduplicate and conflict-check
+    /// cleanly while isolating client vs product namespaces.
     #[must_use]
     pub fn canonical_key(&self) -> String {
         let role = match self.role {
@@ -221,8 +225,7 @@ impl CallerIdentity {
             None => "unknown",
         };
         let svc = self.service_id.as_deref().unwrap_or("-");
-        let pid = self.pid.unwrap_or(0);
-        format!("{role}:{svc}:{pid}")
+        format!("{role}:{svc}")
     }
 }
 
@@ -320,11 +323,6 @@ impl ForwardedServiceCall {
             service_id: self.caller_service_id.clone(),
             role: self.caller_role,
         }
-    }
-
-    /// Validates `call_stack` for re-forwarding to a downstream `target_service`.
-    pub fn next_call_stack_for(&self, target_service: &str) -> Result<Vec<String>, CtlError> {
-        validate_call_stack(&self.call_stack, target_service)
     }
 }
 
@@ -433,11 +431,12 @@ impl IdempotencyTable {
         self.order.retain(|k| self.entries.contains_key(k));
     }
 
-    fn evict_one_if_full(&mut self) {
+    /// Evicts the oldest completed entry when at capacity. Never evicts an `InFlight` reservation;
+    /// returns `false` if every retained entry is currently `InFlight`.
+    fn evict_one_if_full(&mut self) -> bool {
         if self.entries.len() < self.capacity {
-            return;
+            return true;
         }
-        // Prefer evicting the oldest completed entry so in-flight reservations stay protected.
         if let Some(pos) = self.order.iter().position(|k| {
             self.entries
                 .get(k)
@@ -445,11 +444,9 @@ impl IdempotencyTable {
         }) && let Some(victim) = self.order.remove(pos)
         {
             self.entries.remove(&victim);
-            return;
+            return true;
         }
-        if let Some(victim) = self.order.pop_front() {
-            self.entries.remove(&victim);
-        }
+        false
     }
 
     /// Evaluates `(caller, action, idempotency_key, arguments)` at monotonic time `now_mono_ms`.
@@ -510,7 +507,15 @@ impl IdempotencyTable {
             };
         }
 
-        self.evict_one_if_full();
+        if !self.evict_one_if_full() {
+            return IdempotencyDecision::InFlight(
+                ErrorObject::new(
+                    ErrorCode::TooManyInflight,
+                    format!("idempotency table saturated with in-flight calls while starting '{action}'"),
+                )
+                .with_retryable(true),
+            );
+        }
         self.entries.insert(
             key.clone(),
             IdempotencyEntry {
@@ -536,8 +541,7 @@ impl IdempotencyTable {
         if let Some(entry) = self.entries.get_mut(&reservation.key) {
             entry.inserted_at_ms = now_mono_ms;
             entry.state = IdempotencyEntryState::CompletedOk(result);
-        } else {
-            self.evict_one_if_full();
+        } else if self.evict_one_if_full() {
             self.entries.insert(
                 reservation.key.clone(),
                 IdempotencyEntry {
@@ -550,16 +554,21 @@ impl IdempotencyTable {
         }
     }
 
-    /// Settles a failed execution: retryable or `ApprovalRequired` pre-commit rejections abort the
-    /// reservation so a subsequent approved/recovered attempt can proceed; deterministic terminal
-    /// errors are cached for replay consistency.
+    /// Settles a failed execution: retryable, `ApprovalRequired`, `Timeout`, or `Unavailable`
+    /// rejections abort the reservation so a subsequent approved/recovered attempt can proceed;
+    /// deterministic terminal errors are cached for replay consistency.
     pub fn complete_err(
         &mut self,
         reservation: IdempotencyReservation,
         error: ErrorObject,
         now_mono_ms: u64,
     ) {
-        if error.retryable || error.code == ErrorCode::ApprovalRequired {
+        if error.retryable
+            || matches!(
+                error.code,
+                ErrorCode::ApprovalRequired | ErrorCode::Timeout | ErrorCode::Unavailable
+            )
+        {
             self.abort(reservation);
             return;
         }
@@ -587,27 +596,121 @@ impl IdempotencyTable {
     where
         F: FnOnce(&ForwardedServiceCall) -> Result<Map<String, Value>, ErrorObject>,
     {
+        self.run_call_with_timestamps(call, now_mono_ms, || now_mono_ms, handler)
+    }
+
+    /// Executes `handler` with idempotency deduplication, sampling `clock` both at reservation
+    /// start and at completion so long-running actions get their full TTL after finishing.
+    pub fn run_call_with_clock<C, F>(
+        &mut self,
+        call: &ForwardedServiceCall,
+        clock: &C,
+        handler: F,
+    ) -> Result<Map<String, Value>, ErrorObject>
+    where
+        C: Clock,
+        F: FnOnce(&ForwardedServiceCall) -> Result<Map<String, Value>, ErrorObject>,
+    {
+        let start_ms = clock.now_ms();
+        self.run_call_with_timestamps(call, start_ms, || clock.now_ms(), handler)
+    }
+
+    fn run_call_with_timestamps<T, F>(
+        &mut self,
+        call: &ForwardedServiceCall,
+        start_ms: u64,
+        finish_ms: T,
+        handler: F,
+    ) -> Result<Map<String, Value>, ErrorObject>
+    where
+        T: FnOnce() -> u64,
+        F: FnOnce(&ForwardedServiceCall) -> Result<Map<String, Value>, ErrorObject>,
+    {
         let Some(key) = call.idempotency_key.as_deref() else {
             return handler(call);
         };
         let caller = call.caller_identity();
-        match self.begin(&caller, &call.action, key, &call.arguments, now_mono_ms) {
+        match self.begin(&caller, &call.action, key, &call.arguments, start_ms) {
             IdempotencyDecision::ReplayOk(res) => Ok(res),
             IdempotencyDecision::ReplayErr(err)
             | IdempotencyDecision::InFlight(err)
             | IdempotencyDecision::Conflict(err) => Err(err),
             IdempotencyDecision::Execute(reservation) => match handler(call) {
                 Ok(res) => {
-                    self.complete_ok(reservation, res.clone(), now_mono_ms);
+                    self.complete_ok(reservation, res.clone(), finish_ms());
                     Ok(res)
                 }
                 Err(err) => {
-                    self.complete_err(reservation, err.clone(), now_mono_ms);
+                    self.complete_err(reservation, err.clone(), finish_ms());
                     Err(err)
                 }
             },
         }
     }
+}
+
+/// RAII drop guard releasing an async task's `InFlight` [`IdempotencyReservation`] if the task is
+/// cancelled or panics before calling [`Self::complete_ok`] or [`Self::complete_err`].
+pub struct IdempotencyAbortGuard {
+    table: Arc<Mutex<IdempotencyTable>>,
+    reservation: Option<IdempotencyReservation>,
+}
+
+impl IdempotencyAbortGuard {
+    /// Wraps `reservation` so dropping the guard aborts it unless explicitly settled.
+    #[must_use]
+    pub const fn new(
+        table: Arc<Mutex<IdempotencyTable>>,
+        reservation: Option<IdempotencyReservation>,
+    ) -> Self {
+        Self { table, reservation }
+    }
+
+    /// Commits a successful result and disarms the drop guard.
+    pub fn complete_ok(&mut self, result: Map<String, Value>, now_mono_ms: u64) {
+        if let Some(tok) = self.reservation.take()
+            && let Ok(mut guard) = self.table.lock()
+        {
+            guard.complete_ok(tok, result, now_mono_ms);
+        }
+    }
+
+    /// Commits an error result (or aborts if retryable/transient) and disarms the drop guard.
+    pub fn complete_err(&mut self, err: ErrorObject, now_mono_ms: u64) {
+        if let Some(tok) = self.reservation.take()
+            && let Ok(mut guard) = self.table.lock()
+        {
+            guard.complete_err(tok, err, now_mono_ms);
+        }
+    }
+}
+
+impl Drop for IdempotencyAbortGuard {
+    fn drop(&mut self) {
+        if let Some(tok) = self.reservation.take()
+            && let Ok(mut guard) = self.table.lock()
+        {
+            guard.abort(tok);
+        }
+    }
+}
+
+/// Extracts the `config.changed` payload map from either a direct `"config.changed"` notify or
+/// an `"event.emit"` / `"events.emit"` envelope wrapping `topic == "config.changed"`.
+#[must_use]
+pub fn extract_config_changed_payload<'a>(
+    method: &str,
+    params: &'a Map<String, Value>,
+) -> Option<&'a Map<String, Value>> {
+    if method == "config.changed" {
+        return Some(params);
+    }
+    if matches!(method, "event.emit" | "events.emit")
+        && params.get("topic").and_then(Value::as_str) == Some("config.changed")
+    {
+        return params.get("payload").and_then(Value::as_object);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +769,15 @@ impl ConfigApplyTracker {
         self.failed_config_rev = None;
         self.config_apply_error = None;
         self.payload_map()
+    }
+
+    /// Advances `applied_config_rev` for an unrelated `config.changed` bump ONLY when no apply
+    /// error is active; returns `None` while `config_apply_error` is set so drift stays visible.
+    pub fn record_unrelated_rev_if_clean(&mut self, rev: u64) -> Option<Map<String, Value>> {
+        if self.config_apply_error.is_some() {
+            return None;
+        }
+        Some(self.record_applied(rev))
     }
 
     /// Records a failed runtime configuration apply WITHOUT advancing `applied_config_rev`,
@@ -857,33 +969,146 @@ pub fn approvals_dir_for_owo_home(owo_home: &Path) -> PathBuf {
     owo_home.join("global").join(APPROVALS_DIR_NAME)
 }
 
-/// Resolves the default approvals directory from `$OWO_HOME` or `$HOME/.owo`.
-pub fn resolve_default_approvals_dir() -> Result<PathBuf, CtlError> {
-    if let Some(raw) = std::env::var_os("OWO_HOME").filter(|v| !v.is_empty()) {
-        return Ok(approvals_dir_for_owo_home(Path::new(&raw)));
+/// Opens `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and verifies UID + `0700`
+/// mode on the opened descriptor (`fstat`), closing directory-swap TOCTOU races.
+fn open_verified_approvals_dir_fd(dir: &Path) -> Result<Option<(OwnedFd, u32)>, CtlError> {
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
+        path: dir.display().to_string(),
+        reason: "approvals directory path contains interior NUL".into(),
+    })?;
+    // SAFETY: `c_dir` is NUL-terminated; `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` refuses symlinks.
+    let raw_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err(CtlError::SymlinkRefused(dir.to_path_buf())),
+            Some(libc::ENOTDIR) => {
+                if std::fs::symlink_metadata(dir)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    Err(CtlError::SymlinkRefused(dir.to_path_buf()))
+                } else {
+                    Err(CtlError::InvalidPath {
+                        path: dir.display().to_string(),
+                        reason: "approvals path is not a directory".into(),
+                    })
+                }
+            }
+            _ => Err(CtlError::io(format!("open '{}'", dir.display()), err)),
+        };
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Ok(approvals_dir_for_owo_home(&PathBuf::from(home).join(".owo")));
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is valid and `st` is writable.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(CtlError::io(
+            format!("fstat '{}'", dir.display()),
+            std::io::Error::last_os_error(),
+        ));
     }
-    Err(CtlError::InvalidPath {
-        path: String::new(),
-        reason: "neither OWO_HOME nor HOME is set".into(),
-    })
+    // SAFETY: `geteuid` is an infallible POSIX getter.
+    let expected_uid = unsafe { libc::geteuid() };
+    let dir_mode = u32::from(st.st_mode) & 0o7777;
+    if st.st_uid != expected_uid || (dir_mode & 0o077) != 0 {
+        return Err(CtlError::InsecurePermissions {
+            path: dir.to_path_buf(),
+            mode: dir_mode,
+            uid: st.st_uid,
+            expected_uid,
+            reason: "approvals directory must be owned by current UID with mode 0700".into(),
+        });
+    }
+    Ok(Some((fd, expected_uid)))
+}
+
+struct ApprovalsDirLock {
+    _file: File,
+}
+
+fn lock_approvals_dir(dir: &Path) -> Result<ApprovalsDirLock, CtlError> {
+    ensure_dir_0700(dir)?;
+    let Some((dir_fd, _)) = open_verified_approvals_dir_fd(dir)? else {
+        return Err(CtlError::InvalidPath {
+            path: dir.display().to_string(),
+            reason: "approvals directory vanished after creation".into(),
+        });
+    };
+    let c_lock = CString::new(".approvals.lock").map_err(|_| CtlError::InvalidParams("lock".into()))?;
+    // SAFETY: `dir_fd` is verified `0700` `O_DIRECTORY|O_NOFOLLOW`; `O_NOFOLLOW` refuses symlinked lockfile.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_lock.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(CtlError::SymlinkRefused(dir.join(".approvals.lock")));
+        }
+        return Err(CtlError::io("openat(.approvals.lock)", err));
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
+    // SAFETY: `flock(LOCK_EX)` serializes concurrent approve/deny transitions on this directory.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(CtlError::io(
+            "flock(.approvals.lock)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(ApprovalsDirLock { _file: file })
 }
 
 /// Persists `record` atomically (`0700` dir, `0600` file, `O_NOFOLLOW`) inside `dir`.
 pub fn write_approval_record(dir: &Path, record: &ApprovalRecord) -> Result<PathBuf, CtlError> {
     record.validate()?;
-    ensure_dir_0700(dir)?;
+    if open_verified_approvals_dir_fd(dir)?.is_none() {
+        ensure_dir_0700(dir)?;
+    }
     let path = dir.join(format!("{}.json", record.approval_id));
     let bytes = serde_json::to_vec_pretty(record)
         .map_err(|err| CtlError::InvalidFrame(format!("serialize approval record: {err}")))?;
-    write_atomic_0600(&path, &bytes, "approval")?;
+    write_atomic_0600_external(&path, &bytes, "approval")?;
     Ok(path)
 }
 
-/// Reads and verifies an [`ApprovalRecord`] from `dir/<approval_id>.json` fail-closed (`0700` dir,
-/// `O_NOFOLLOW`, owner-UID match, mode `0600`, max 16 KiB).
+/// Removes an expired or consumed `<approval_id>.json` file via verified `dirfd` + `unlinkat`.
+pub fn remove_approval_record(dir: &Path, approval_id: &str) -> Result<(), CtlError> {
+    if !is_valid_approval_id(approval_id) {
+        return Err(CtlError::InvalidParams(format!(
+            "invalid approval_id '{approval_id}'"
+        )));
+    }
+    let Some((dir_fd, _)) = open_verified_approvals_dir_fd(dir)? else {
+        return Ok(());
+    };
+    let name = format!("{approval_id}.json");
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        CtlError::InvalidParams(format!("invalid approval filename for '{approval_id}'"))
+    })?;
+    // SAFETY: `dir_fd` is verified `0700` `O_DIRECTORY|O_NOFOLLOW`; `c_name` is a flat filename.
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return Err(CtlError::io(format!("unlinkat '{name}'"), err));
+        }
+    }
+    Ok(())
+}
+
+/// Reads and verifies an [`ApprovalRecord`] from `dir/<approval_id>.json` fail-closed (`0700` dir
+/// via `O_DIRECTORY|O_NOFOLLOW` `dirfd` + `openat(..., O_NOFOLLOW)`, owner-UID match, mode `0600`,
+/// bounded `16 KiB` read).
 pub fn read_approval_record(
     dir: &Path,
     approval_id: &str,
@@ -893,44 +1118,42 @@ pub fn read_approval_record(
             "invalid approval_id '{approval_id}'"
         )));
     }
-    let dir_meta = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(CtlError::io(format!("lstat '{}'", dir.display()), err)),
+    let Some((dir_fd, expected_uid)) = open_verified_approvals_dir_fd(dir)? else {
+        return Ok(None);
     };
-    if dir_meta.file_type().is_symlink() {
-        return Err(CtlError::SymlinkRefused(dir.to_path_buf()));
-    }
-    if !dir_meta.is_dir() {
-        return Err(CtlError::InvalidPath {
-            path: dir.display().to_string(),
-            reason: "approvals path is not a directory".into(),
-        });
-    }
-    // SAFETY: `geteuid` is an infallible POSIX getter.
-    let expected_uid = unsafe { libc::geteuid() };
-    let dir_mode = dir_meta.mode() & 0o7777;
-    if dir_meta.uid() != expected_uid || (dir_mode & 0o077) != 0 {
-        return Err(CtlError::InsecurePermissions {
-            path: dir.to_path_buf(),
-            mode: dir_mode,
-            uid: dir_meta.uid(),
-            expected_uid,
-            reason: "approvals directory must be owned by current UID with mode 0700".into(),
-        });
-    }
 
-    let path = dir.join(format!("{approval_id}.json"));
-    let mut file = match open_regular_nofollow(&path) {
-        Ok(f) => f,
-        Err(CtlError::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(err) => return Err(err),
+    let filename = format!("{approval_id}.json");
+    let c_name = CString::new(filename.as_bytes()).map_err(|_| {
+        CtlError::InvalidParams(format!("invalid approval filename for '{approval_id}'"))
+    })?;
+    let path = dir.join(&filename);
+    // SAFETY: `dir_fd` is verified `O_DIRECTORY|O_NOFOLLOW`; `O_NOFOLLOW` rejects symlinks.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
     };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err(CtlError::SymlinkRefused(path)),
+            _ => Err(CtlError::io(format!("openat '{}'", path.display()), err)),
+        };
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned descriptor.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
     let meta = file
         .metadata()
         .map_err(|err| CtlError::io(format!("fstat '{}'", path.display()), err))?;
+    if !meta.file_type().is_file() {
+        return Err(CtlError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "approval record must be a regular file".into(),
+        });
+    }
     let file_mode = meta.mode() & 0o7777;
     if meta.uid() != expected_uid || (file_mode & 0o077) != 0 {
         return Err(CtlError::InsecurePermissions {
@@ -947,8 +1170,14 @@ pub fn read_approval_record(
         )));
     }
     let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
+    file.take((MAX_APPROVAL_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
         .map_err(|err| CtlError::io(format!("read '{}'", path.display()), err))?;
+    if raw.len() > MAX_APPROVAL_FILE_BYTES {
+        return Err(CtlError::InvalidFrame(format!(
+            "approval record exceeds {MAX_APPROVAL_FILE_BYTES} bytes"
+        )));
+    }
     let record: ApprovalRecord = serde_json::from_slice(&raw)
         .map_err(|err| CtlError::InvalidFrame(format!("malformed approval record: {err}")))?;
     record.validate()?;
@@ -960,7 +1189,7 @@ pub fn read_approval_record(
     Ok(Some(record))
 }
 
-/// Transitions a `Pending` approval file in `dir` to `Approved` atomically (`0600`).
+/// Transitions a `Pending` approval file in `dir` to `Approved` atomically (`0600`, `flock`).
 ///
 /// When `bind_pid == Some(false)` (or when `bind_pid.is_none()` for a `PeerRole::Client` whose
 /// originating one-shot CLI process has already exited), clears `caller_pid` so the next CLI
@@ -971,6 +1200,7 @@ pub fn approve_pending_record(
     approval_id: &str,
     bind_pid: Option<bool>,
 ) -> Result<ApprovalRecord, CtlError> {
+    let _guard = lock_approvals_dir(dir)?;
     let Some(mut record) = read_approval_record(dir, approval_id)? else {
         return Err(CtlError::stream(
             ErrorCode::InvalidParams,
@@ -1011,8 +1241,9 @@ pub fn approve_pending_record(
     Ok(record)
 }
 
-/// Transitions a `Pending` approval file in `dir` to `Denied` atomically (`0600`).
+/// Transitions a `Pending` approval file in `dir` to `Denied` atomically (`0600`, `flock`).
 pub fn deny_pending_record(dir: &Path, approval_id: &str) -> Result<ApprovalRecord, CtlError> {
+    let _guard = lock_approvals_dir(dir)?;
     let Some(mut record) = read_approval_record(dir, approval_id)? else {
         return Err(CtlError::stream(
             ErrorCode::InvalidParams,

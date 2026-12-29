@@ -21,6 +21,10 @@ public let FEATURE_INBAND_STREAMS = "inband_streams"
 /// Canonical feature name advertising idempotent `rpc.cancel`.
 public let FEATURE_RPC_CANCEL = "rpc_cancel"
 
+/// Canonical feature name opting into uniform kernel-verified caller metadata
+/// (`caller_pid`, `caller_role`, `caller_service_id`) on forwarded `service.call` frames.
+public let FEATURE_CALLER_IDENTITY = "caller_identity"
+
 // MARK: - Boundary Validators
 
 /// Validates `^[a-z0-9][a-z0-9-]{0,31}$` (bans `_` to prevent MCP namespace collisions).
@@ -300,7 +304,7 @@ public struct HelloParams: Codable, Sendable, Equatable {
         role: PeerRole,
         client: ClientIdentity,
         capabilities: [String] = [],
-        features: [String] = [FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL],
+        features: [String] = [FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_CALLER_IDENTITY],
         requiredFeatures: [String] = []
     ) {
         self.protocolName = protocolName

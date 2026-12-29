@@ -337,10 +337,10 @@ public final class OwodProductLink: @unchecked Sendable {
     private var registerResult: RegisterResult?
     private var lastMuted: Bool?
     private var appliedConfigRev: UInt64 = 0
+    private var pendingFetchedConfigRev: UInt64?
     private var configApplyTracker = ConfigApplyTracker()
     private var syncCursor = SyncCursor()
     private let idempotencyTable: IdempotencyTable
-    private var lastIdempotencyResults: [String: [String: JSONValue]] = [:]
     private var _onQuit: (@Sendable () -> Void)?
 
     public let resolvedSocketPath: String
@@ -470,20 +470,8 @@ public final class OwodProductLink: @unchecked Sendable {
 
     public func callAsUIClient(_ request: ServiceCallParams) throws -> [String: JSONValue] {
         let keyed = request.withAutoIdempotencyKey(prefix: "speak-ui")
-        if let key = keyed.idempotencyKey, let cached = lock.withLock({ lastIdempotencyResults[key] }) {
-            return cached
-        }
         let client = try ensureUIClient(timeoutMs: keyed.timeoutMs ?? 5_000)
-        let result = try client.callService(keyed)
-        if let key = keyed.idempotencyKey {
-            lock.withLock {
-                lastIdempotencyResults[key] = result
-                if lastIdempotencyResults.count > 256, let oldest = lastIdempotencyResults.keys.first {
-                    lastIdempotencyResults.removeValue(forKey: oldest)
-                }
-            }
-        }
-        return result
+        return try client.callService(keyed)
     }
 
     @discardableResult
@@ -548,35 +536,49 @@ public final class OwodProductLink: @unchecked Sendable {
                 }
                 return
             case .notify(let method, _, _, let params, let sync):
+                let notifyRev = params["payload"]?.objectValue?["config_rev"]?.uintValue
+                    ?? params["config_rev"]?.uintValue
                 if method == "stream.open" {
                     handleIncomingStreamOpen(params: params, host: host)
                 } else if sync == .resyncRequired {
                     do {
                         _ = try dispatcher.refreshRuntimeConfig()
                         host.clearCursorResync()
-                        if let rev = params["config_rev"]?.uintValue {
-                            lock.withLock { appliedConfigRev = max(appliedConfigRev, rev) }
+                        lock.withLock {
+                            let nextRev = max(pendingFetchedConfigRev ?? 0, notifyRev ?? 0)
+                            pendingFetchedConfigRev = nil
+                            if nextRev > 0 {
+                                appliedConfigRev = max(appliedConfigRev, nextRev)
+                            }
                         }
                         publishAppliedConfigRev()
                     } catch {
-                        publishAppliedConfigError(
-                            attemptedRev: params["config_rev"]?.uintValue,
-                            error: error
-                        )
+                        let attempted = lock.withLock { () -> UInt64? in
+                            let r = pendingFetchedConfigRev ?? notifyRev
+                            pendingFetchedConfigRev = nil
+                            return r
+                        }
+                        publishAppliedConfigError(attemptedRev: attempted, error: error)
                         dispatcher.onConfigRefreshError?(error)
                     }
                 } else if SpeakServiceDispatcher.isConfigChangedNotification(method: method, params: params) {
                     do {
                         _ = try dispatcher.refreshRuntimeConfig()
-                        if let rev = params["config_rev"]?.uintValue {
-                            lock.withLock { appliedConfigRev = max(appliedConfigRev, rev) }
+                        lock.withLock {
+                            let nextRev = max(pendingFetchedConfigRev ?? 0, notifyRev ?? 0)
+                            pendingFetchedConfigRev = nil
+                            if nextRev > 0 {
+                                appliedConfigRev = max(appliedConfigRev, nextRev)
+                            }
                         }
                         publishAppliedConfigRev()
                     } catch {
-                        publishAppliedConfigError(
-                            attemptedRev: params["config_rev"]?.uintValue,
-                            error: error
-                        )
+                        let attempted = lock.withLock { () -> UInt64? in
+                            let r = pendingFetchedConfigRev ?? notifyRev
+                            pendingFetchedConfigRev = nil
+                            return r
+                        }
+                        publishAppliedConfigError(attemptedRev: attempted, error: error)
                         dispatcher.onConfigRefreshError?(error)
                     }
                 }
@@ -592,7 +594,9 @@ public final class OwodProductLink: @unchecked Sendable {
                         try host.replyErr(id: id, error: ErrorObject(code: .internalError, message: String(describing: error), retryable: false))
                     }
                 } else if method == "service.call" {
+                    var executed = false
                     let outcome = host.dispatchServiceCall(params: params) { _ in
+                        executed = true
                         do {
                             let result = try dispatcher.dispatchRequest(
                                 method: method,
@@ -616,7 +620,7 @@ public final class OwodProductLink: @unchecked Sendable {
                     switch outcome {
                     case .success(let result):
                         try host.replyOk(id: id, result: result)
-                        if Self.isQuitRequest(method: method, params: params, result: result) {
+                        if executed && Self.isQuitRequest(method: method, params: params, result: result) {
                             triggerQuit()
                             return
                         }
@@ -1012,15 +1016,8 @@ public final class OwodProductLink: @unchecked Sendable {
         if let expectedRev, expectedRev > 0 {
             params["expected_rev"] = .uint(expectedRev)
         }
-        do {
-            return try host.call(method: "config.set", params: params)
-        } catch OwoCtlError.remoteError(let errObj) where errObj.code == .conflict && expectedRev != nil {
-            if let currentRev = errObj.data?["current_rev"]?.uintValue {
-                params["expected_rev"] = .uint(currentRev)
-                return try host.call(method: "config.set", params: params)
-            }
-            throw OwoCtlError.remoteError(errObj)
-        }
+        // Surface CAS CONFLICT instead of blindly overwriting with stale entries (`Ponytail #9`).
+        return try host.call(method: "config.set", params: params)
     }
 
     private func attach(_ connected: ConnectedProduct) {
@@ -1218,9 +1215,9 @@ extension OwodProductLink: SpeakControlPlanePort {
             throw OwoCtlError.ioError(context: "config.get", code: ENOTCONN, message: "owod disconnected")
         }
         let raw = try host.call(method: "config.get", params: ["file": .string("config")])
-        if let rev = raw["config_rev"]?.uintValue {
-            lock.withLock { appliedConfigRev = rev }
-        }
+        // Record fetched rev as pending only; advance `appliedConfigRev` strictly AFTER
+        // `refreshRuntimeConfig()` succeeds (`H3` / `F-16` / `Ponytail #10`).
+        lock.withLock { pendingFetchedConfigRev = raw["config_rev"]?.uintValue }
         return SpeakRuntimeConfig.parse(fromConfigResult: raw)
     }
 

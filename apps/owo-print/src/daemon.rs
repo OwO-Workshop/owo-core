@@ -655,40 +655,19 @@ async fn dispatch_service_call(
         None
     };
 
-    struct AbortIdemOnDrop {
-        table: Arc<Mutex<IdempotencyTable>>,
-        token: Option<IdempotencyReservation>,
-    }
-    impl Drop for AbortIdemOnDrop {
-        fn drop(&mut self) {
-            if let Some(tok) = self.token.take() {
-                let mut guard = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.abort(tok);
-            }
-        }
-    }
-    let mut abort_guard = AbortIdemOnDrop {
-        table: Arc::clone(idempotency),
-        token,
-    };
+    let mut abort_guard = owo_ctl::IdempotencyAbortGuard::new(Arc::clone(idempotency), token);
 
     let outcome = service.handle_call(&call.action, &call.arguments).await;
     let done_ms = clock.now_ms();
-    let tok_opt = abort_guard.token.take();
-    let mut guard = idempotency.lock().unwrap_or_else(PoisonError::into_inner);
     match outcome {
         Ok(result) => {
-            if let Some(tok) = tok_opt {
-                guard.complete_ok(tok, result.clone(), done_ms);
-            }
+            abort_guard.complete_ok(result.clone(), done_ms);
             Envelope::ResOk { id, result }
         }
         Err(err) => {
             let msg = err.to_string();
             let err_obj = ErrorObject::new(err.error_code(), truncate_error_message(&msg));
-            if let Some(tok) = tok_opt {
-                guard.complete_err(tok, err_obj.clone(), done_ms);
-            }
+            abort_guard.complete_err(err_obj.clone(), done_ms);
             Envelope::ResErr { id, error: err_obj }
         }
     }
@@ -1313,11 +1292,24 @@ impl PrintControlSession {
                 ..
             } => {
                 let sync = cursor.observe_notify(&method, seq, &params);
-                if matches!(sync, SyncStep::ResyncRequired) && method != "stream.open" {
-                    if self.send_config_get().await? {
+                if matches!(sync, SyncStep::Stale)
+                    && !matches!(method.as_str(), "stream.open" | "hub.draining" | "lifecycle.quit")
+                {
+                    return Ok(None);
+                }
+                if matches!(sync, SyncStep::ResyncRequired)
+                    && method != "stream.open"
+                    && self.send_config_get().await?
+                {
+                    return Ok(Some(SessionExit::Disconnected));
+                }
+                if let Some(payload) = owo_ctl::extract_config_changed_payload(&method, &params) {
+                    if let Some(rev) = payload.get("config_rev").and_then(Value::as_u64)
+                        && self.publish_unrelated_config_rev_if_clean(rev).await?
+                    {
                         return Ok(Some(SessionExit::Disconnected));
                     }
-                    cursor.clear_resync();
+                    return Ok(None);
                 }
                 match method.as_str() {
                     "stream.open" => {
@@ -1331,26 +1323,6 @@ impl PrintControlSession {
                             .and_then(|v| u32::try_from(v).ok())
                         {
                             self.service.close_camera_stream(stream_id);
-                        }
-                    }
-                    "config.changed" => {
-                        if let Some(rev) = params.get("config_rev").and_then(Value::as_u64)
-                            && self.publish_applied_config_rev(rev).await?
-                        {
-                            return Ok(Some(SessionExit::Disconnected));
-                        }
-                    }
-                    "event.emit" | "events.emit"
-                        if params.get("topic").and_then(Value::as_str)
-                            == Some("config.changed") =>
-                    {
-                        if let Some(rev) = params
-                            .get("payload")
-                            .and_then(|p| p.get("config_rev"))
-                            .and_then(Value::as_u64)
-                            && self.publish_applied_config_rev(rev).await?
-                        {
-                            return Ok(Some(SessionExit::Disconnected));
                         }
                     }
                     "hub.draining" => {
@@ -1433,8 +1405,28 @@ impl PrintControlSession {
                             if self.send_config_get().await? {
                                 return Ok(Some(SessionExit::Disconnected));
                             }
-                            cursor.clear_resync();
                         } else {
+                            if let Some(replayed) =
+                                res.get("replayed_events").and_then(Value::as_array)
+                            {
+                                let max_replayed_rev = replayed
+                                    .iter()
+                                    .filter(|ev| {
+                                        ev.get("topic").and_then(Value::as_str)
+                                            == Some("config.changed")
+                                    })
+                                    .filter_map(|ev| {
+                                        ev.get("payload")
+                                            .and_then(|p| p.get("config_rev"))
+                                            .and_then(Value::as_u64)
+                                    })
+                                    .max();
+                                if let Some(rev) = max_replayed_rev
+                                    && self.publish_unrelated_config_rev_if_clean(rev).await?
+                                {
+                                    return Ok(Some(SessionExit::Disconnected));
+                                }
+                            }
                             cursor.observe_snapshot(epoch.or_else(|| cursor.hub_epoch()), seq);
                         }
                     }
@@ -1442,6 +1434,14 @@ impl PrintControlSession {
                 }
                 if self.pending_config_get_id == Some(id) {
                     self.pending_config_get_id = None;
+                    if let Some(err) = err_opt {
+                        let _ = self.config_tracker.record_apply_error(None, &err.message);
+                        if self.publish_config_tracker_state().await? {
+                            return Ok(Some(SessionExit::Disconnected));
+                        }
+                        return Ok(None);
+                    }
+                    cursor.clear_resync();
                     if let Some(rev) = res_opt
                         .as_ref()
                         .and_then(|r| r.get("config_rev"))
@@ -1470,8 +1470,7 @@ impl PrintControlSession {
         Ok(None)
     }
 
-    async fn publish_applied_config_rev(&mut self, rev: u64) -> Result<bool, DaemonError> {
-        let _ = self.config_tracker.record_applied(rev);
+    async fn publish_config_tracker_state(&mut self) -> Result<bool, DaemonError> {
         let pub_params = self.config_tracker.state_publish_params(PRINT_SERVICE_ID)?;
         let Value::Object(map) = serde_json::to_value(pub_params)? else {
             return Err(DaemonError::Protocol(
@@ -1487,6 +1486,21 @@ impl PrintControlSession {
         write_result_or_disconnected(
             write_envelope_async(&mut self.stream, &env, self.max_frame_bytes).await,
         )
+    }
+
+    async fn publish_applied_config_rev(&mut self, rev: u64) -> Result<bool, DaemonError> {
+        let _ = self.config_tracker.record_applied(rev);
+        self.publish_config_tracker_state().await
+    }
+
+    async fn publish_unrelated_config_rev_if_clean(
+        &mut self,
+        rev: u64,
+    ) -> Result<bool, DaemonError> {
+        if self.config_tracker.record_unrelated_rev_if_clean(rev).is_some() {
+            return self.publish_config_tracker_state().await;
+        }
+        Ok(false)
     }
 
     async fn send_config_subscribe(&mut self, cursor: &SyncCursor) -> Result<bool, DaemonError> {
@@ -2256,7 +2270,10 @@ mod tests {
         assert_eq!(hello_json["client"]["service_id"], json!(PRINT_SERVICE_ID));
         assert_eq!(hello_json["client"]["pid"], json!(4242));
         assert_eq!(hello_json["client"]["instance_id"], json!("print-4242-1"));
-        assert_eq!(hello_json["features"], json!(["scm_rights"]));
+        assert_eq!(
+            hello_json["features"],
+            json!(["scm_rights", "caller_identity"])
+        );
         assert_eq!(
             hello_json["capabilities"],
             json!(["commands", "events.emit", "state.publish"])

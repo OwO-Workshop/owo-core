@@ -663,7 +663,12 @@ impl Updater {
         }
         let mut status = self
             .status(host, setting.map(|want| (want, deadline)))
-            .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))?;
+            .map_err(|e| match e.downcast_ref::<CtlError>() {
+                Some(CtlError::Remote(obj)) if obj.code == ErrorCode::Conflict => {
+                    obj.clone().with_retryable(true)
+                }
+                _ => ErrorObject::new(ErrorCode::InvalidParams, e.to_string()),
+            })?;
         if call.action == "check" {
             if status["cutting-edge"] != true {
                 return Err(ErrorObject::new(
@@ -885,32 +890,23 @@ impl Updater {
                                 published = self.status(host, None)?;
                                 Self::publish(host, &published)?;
                                 host.cursor_mut().clear_resync();
-                            } else {
-                                let cfg_payload = if method == "config.changed" {
-                                    Some(&params)
-                                } else if matches!(method.as_str(), "event.emit" | "events.emit")
-                                    && params.get("topic").and_then(Value::as_str)
-                                        == Some("config.changed")
+                            } else if let Some(payload) =
+                                owo_ctl::extract_config_changed_payload(&method, &params)
+                            {
+                                let touches_key = payload
+                                    .get("changed_keys")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|keys| {
+                                        keys.iter().any(|k| k.as_str() == Some(KEY))
+                                    });
+                                if touches_key {
+                                    published = self.status(host, None)?;
+                                    Self::publish(host, &published)?;
+                                } else if let Some(rev) =
+                                    payload.get("config_rev").and_then(Value::as_u64)
                                 {
-                                    params.get("payload").and_then(Value::as_object)
-                                } else {
-                                    None
-                                };
-                                if let Some(payload) = cfg_payload {
-                                    let touches_key = payload
-                                        .get("changed_keys")
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|keys| {
-                                            keys.iter().any(|k| k.as_str() == Some(KEY))
-                                        });
-                                    if touches_key {
-                                        published = self.status(host, None)?;
-                                        Self::publish(host, &published)?;
-                                    } else if let Some(rev) =
-                                        payload.get("config_rev").and_then(Value::as_u64)
-                                    {
-                                        let _ = host.publish_config_applied("updater", rev);
-                                    }
+                                    let _ =
+                                        host.publish_unrelated_config_rev_if_clean("updater", rev);
                                 }
                             }
                             Ok(StepAction::Continue)

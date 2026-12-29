@@ -131,6 +131,18 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         )
     }
 
+    public func withConfigRev(_ rev: UInt64) -> MacroLKGConfig {
+        MacroLKGConfig(
+            chordWindowMs: chordWindowMs,
+            doubleTapWindowMs: doubleTapWindowMs,
+            holdThresholdMs: holdThresholdMs,
+            seizeWootingUwU: seizeWootingUwU,
+            displayBiome: displayBiome,
+            configRev: max(configRev, rev),
+            standaloneDirtyKeys: standaloneDirtyKeys
+        )
+    }
+
     public func clearingStandaloneDirtyKeys() -> MacroLKGConfig {
         MacroLKGConfig(
             chordWindowMs: chordWindowMs,

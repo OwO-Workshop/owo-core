@@ -24,8 +24,7 @@ use owo_ctl::{
     encode_frame, encode_inband_frame, is_legacy_secret_key, is_valid_service_id,
     parse_wire_header, recv_stream_fd, redact_fields, send_stream_fd,
     validate_peering_notification, validate_product_write_scope, AbilitiesGetParams,
-    ApprovalRecord, BorrowedRawEnvelope, Clock, ComponentListParams, ConfigSetEntry,
-    ConfigSetParams, CtlError, CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams,
+    BorrowedRawEnvelope, Clock, ComponentListParams, ConfigSetEntry, ConfigSetParams, CtlError, CtlUnixListener, Envelope, ErrorCode, ErrorObject, EventEmitParams,
     EventSubscribeParams, FrameDecoder, FrameHeaderKind, HealthReportParams,
     HelloHandshakeOutcome, HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode,
     InbandFrame, InflightTracker, LogLevel, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
@@ -33,7 +32,8 @@ use owo_ctl::{
     RpcCancelResult, ServerConfig, ServiceCallParams, ServiceHealthStatus, StateDeltaParams,
     StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams, StreamCreditParams,
     StreamFdKind, StreamOpenNotify, StreamOpenParams, StreamTransport, UptimeClock, VerifiedPeer,
-    APPROVALS_DIR_NAME, APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS, FRAME_HEADER_LEN,
+    APPROVALS_DIR_NAME, APP_NAP_PING_INTERVAL_MS, FEATURE_CALLER_IDENTITY, FEATURE_SCM_RIGHTS,
+    FRAME_HEADER_LEN,
     HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, REDACTED,
 };
 use serde::{Deserialize, Serialize};
@@ -871,8 +871,10 @@ struct ForwardedCallParams<'a> {
     target_host: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval_token: Option<&'a str>,
-    caller_pid: i32,
-    caller_role: PeerRole,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_pid: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_role: Option<PeerRole>,
     #[serde(skip_serializing_if = "Option::is_none")]
     caller_service_id: Option<&'a str>,
 }
@@ -984,6 +986,8 @@ struct ConfigRollbackWireParams {
     rev: Option<u64>,
     #[serde(default)]
     tag: Option<String>,
+    #[serde(default)]
+    approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1012,6 +1016,8 @@ struct ConfigUndoWireParams {
     batch_id: Option<String>,
     #[serde(default)]
     actor_id: Option<String>,
+    #[serde(default)]
+    approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1025,6 +1031,8 @@ struct ConfigImportBatchWireParams {
     tag: Option<String>,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    approval_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1569,34 +1577,6 @@ impl MicrokernelHub {
         )
     }
 
-    /// Returns the hardened Pillar 5 approvals directory for this hub instance.
-    #[must_use]
-    pub fn approvals_dir(&self) -> PathBuf {
-        self.config.approvals_dir()
-    }
-
-    /// Inserts an explicit single-use Pillar 5 [`ApprovalRecord`] into the hub's approval store.
-    pub fn grant_approval(&self, record: ApprovalRecord) -> Result<(), CtlError> {
-        let mut store = self
-            .approval_store
-            .lock()
-            .map_err(|_| CtlError::LockPoisoned)?;
-        store.insert_record(record)
-    }
-
-    /// Approves a `Pending` Pillar 5 challenge in the hub's approval store.
-    pub fn approve_pending(
-        &self,
-        approval_id: &str,
-        bind_pid: Option<bool>,
-    ) -> Result<ApprovalRecord, CtlError> {
-        let mut store = self
-            .approval_store
-            .lock()
-            .map_err(|_| CtlError::LockPoisoned)?;
-        store.approve_pending(approval_id, bind_pid, now_unix_ms())
-    }
-
     /// Shared [`LogStore`] handle for isolated health and writer-fault tests.
     #[must_use]
     pub fn log_store_handle(&self) -> Arc<LogStore> {
@@ -1987,9 +1967,11 @@ impl MicrokernelHub {
             self.clock.now_ms(),
         )?;
 
-        // Enforce single-use Pillar 5 approval binding ONLY on approval-gated actions or when an
-        // explicit `approval_token` is supplied, preserving zero-parse `&RawValue` on the hot path.
-        if routing.requires_approval || header.approval_token.is_some() {
+        // Enforce single-use Pillar 5 approval binding ONLY on approval-gated actions (passing
+        // through downstream policy tokens when `requires_approval == false`, preserving both
+        // zero-parse `&RawValue` hot path and external policy engines like `owo-harness-mcp`).
+        // Split verify vs consume so FrameTooLarge/serialization errors never burn a valid token.
+        let pending_approval = if routing.requires_approval {
             let digest = match canonical_raw_args_digest(raw_args.get()) {
                 Ok(d) => d,
                 Err(err) => {
@@ -2013,15 +1995,20 @@ impl MicrokernelHub {
                     action_or_keys: &routing.action,
                     canonical_args_digest: &digest,
                     approval_token: header.approval_token.as_deref(),
-                    required: routing.requires_approval,
+                    required: true,
                     now_unix_ms: now_unix,
                 })
             };
-            if let Err(err) = check_res {
-                self.registry.release_half_open_probe(&routing.service_id);
-                return Err(err);
+            match check_res {
+                Ok(verified) => verified,
+                Err(err) => {
+                    self.registry.release_half_open_probe(&routing.service_id);
+                    return Err(err);
+                }
             }
-        }
+        } else {
+            None
+        };
 
         let target_req_id = match alloc_target_req_id(&routing) {
             Ok(id) => id,
@@ -2029,6 +2016,26 @@ impl MicrokernelHub {
                 self.registry.release_half_open_probe(&routing.service_id);
                 return Err(err);
             }
+        };
+
+        let (stamped_pid, stamped_role, stamped_svc) = if routing.caller_identity_enabled {
+            (
+                Some(ctx.owner.pid),
+                Some(ctx.role),
+                ctx.service_id.as_deref(),
+            )
+        } else {
+            let legacy_forward_pid = crate::kernel_policy::resolve_call_policy(
+                &self.registry,
+                &routing.service_id,
+                &routing.action,
+            )
+            .forward_caller_pid;
+            (
+                legacy_forward_pid.then_some(ctx.owner.pid),
+                None,
+                None,
+            )
         };
 
         let forwarded = ForwardedCallEnvelope {
@@ -2045,9 +2052,9 @@ impl MicrokernelHub {
                 idempotency_key: header.idempotency_key.as_deref(),
                 target_host: header.target_host.as_deref(),
                 approval_token: header.approval_token.as_deref(),
-                caller_pid: ctx.owner.pid,
-                caller_role: ctx.role,
-                caller_service_id: ctx.service_id.as_deref(),
+                caller_pid: stamped_pid,
+                caller_role: stamped_role,
+                caller_service_id: stamped_svc,
             },
         };
         let mut wire_frame = Vec::with_capacity(estimated_len.saturating_add(96));
@@ -2078,6 +2085,23 @@ impl MicrokernelHub {
             }
         };
         wire_frame[..4].copy_from_slice(&len_u32.to_be_bytes());
+
+        if let Some(verified) = pending_approval {
+            let consume_res = {
+                let mut store = match self.approval_store.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        self.registry.release_half_open_probe(&routing.service_id);
+                        return Err(CtlError::LockPoisoned);
+                    }
+                };
+                store.consume(verified)
+            };
+            if let Err(err) = consume_res {
+                self.registry.release_half_open_probe(&routing.service_id);
+                return Err(err);
+            }
+        }
 
         Ok(ForwardedRawCall {
             routing,
@@ -2395,31 +2419,18 @@ impl MicrokernelHub {
         let timeout_ms = parsed.timeout_ms.unwrap_or(30_000);
         if let Some(svc) = self.registry.get(&parsed.service_id) {
             if svc.online {
-                let requires_approval = if svc.abilities.commands.is_empty() {
-                    false
-                } else {
-                    let Some(spec) = crate::registry::find_advertised_command(
-                        &svc.abilities.commands,
-                        &parsed.service_id,
-                        &parsed.action,
-                    ) else {
-                        return Err(CtlError::stream(
-                            ErrorCode::MethodNotFound,
-                            format!(
-                                "action '{}' is not advertised in '{}' AbilityManifest",
-                                parsed.action, parsed.service_id
-                            ),
-                        ));
-                    };
-                    spec.requires_approval
-                };
-                if requires_approval || parsed.approval_token.is_some() {
+                let requires_approval = crate::registry::check_advertised_command_approval(
+                    &svc.abilities.commands,
+                    &parsed.service_id,
+                    &parsed.action,
+                )?;
+                if requires_approval {
                     let digest = canonical_args_digest(&parsed.arguments);
                     let mut store = self
                         .approval_store
                         .lock()
                         .map_err(|_| CtlError::LockPoisoned)?;
-                    store.verify_or_challenge(&ApprovalCheckRequest {
+                    if let Some(verified) = store.verify_or_challenge(&ApprovalCheckRequest {
                         caller_role: ctx.role,
                         caller_service_id: ctx.service_id.as_deref(),
                         caller_pid: ctx.owner.pid,
@@ -2427,9 +2438,11 @@ impl MicrokernelHub {
                         action_or_keys: &parsed.action,
                         canonical_args_digest: &digest,
                         approval_token: parsed.approval_token.as_deref(),
-                        required: requires_approval,
+                        required: true,
                         now_unix_ms: now_unix_ms(),
-                    })?;
+                    })? {
+                        store.consume(verified)?;
+                    }
                 }
                 let target_session_id = svc.session_id.clone();
                 let deadline = self.clock.now_ms().saturating_add(timeout_ms);
@@ -3192,6 +3205,10 @@ impl MicrokernelHub {
                     self.config.server.enforce_team_id_for_owo,
                     now_mono,
                 )?;
+                self.registry.set_caller_identity_enabled(
+                    &res.service_id,
+                    ctx.has_feature(FEATURE_CALLER_IDENTITY),
+                );
                 let alive = self.proc_watcher.watch(ctx.owner)?;
                 if !alive && self.enforce_live_pid_watch {
                     let _ = self.cleanup_owner(ctx.owner);
@@ -3989,6 +4006,80 @@ struct ConfigCallerCtx<'a> {
     client_id: &'a str,
 }
 
+fn apply_gated_config_entries(
+    cfg: &mut ConfigStore,
+    approval_store: &Arc<Mutex<ApprovalStore>>,
+    caller: ConfigCallerCtx<'_>,
+    req: ConfigWriteRequest,
+    is_import_batch: bool,
+    approval_token: Option<&str>,
+) -> Result<ConfigWriteOutcome, CtlError> {
+    for entry in &req.entries {
+        validate_product_write_scope(caller.role, caller.service_id, None, Some(&entry.key))?;
+    }
+
+    // Pre-validate schema, secrets, duplicate keys, expected_rev CAS, and batch_id via dry_run
+    // before touching Pillar 5 approvals so invalid writes or stale CAS conflicts never burn a
+    // single-use approval token.
+    let precheck = cfg
+        .set_batch(ConfigWriteRequest {
+            dry_run: true,
+            ..req.clone()
+        })
+        .map_err(config_err_to_ctl)?;
+
+    if req.dry_run {
+        return Ok(precheck);
+    }
+
+    let requires_approval = req
+        .entries
+        .iter()
+        .any(|e| cfg.schema().key_requires_approval(&e.key));
+    let verified = if requires_approval {
+        let (keys_csv, digest) = canonical_config_entries_binding(&req.entries);
+        let mut approvals = approval_store.lock().map_err(|_| CtlError::LockPoisoned)?;
+        approvals.verify_or_challenge(&ApprovalCheckRequest {
+            caller_role: caller.role,
+            caller_service_id: caller.service_id,
+            caller_pid: caller.caller_pid,
+            target_service: "config",
+            action_or_keys: &keys_csv,
+            canonical_args_digest: &digest,
+            approval_token,
+            required: true,
+            now_unix_ms: now_unix_ms(),
+        })?
+    } else {
+        None
+    };
+
+    if precheck.no_op {
+        return Ok(precheck);
+    }
+
+    // Consume fail-closed BEFORE committing SQLite so an unwritable approvals dir cannot commit
+    // a privileged write while leaving the token unconsumed on disk.
+    if let Some(v) = verified {
+        let mut approvals = approval_store.lock().map_err(|_| CtlError::LockPoisoned)?;
+        approvals.consume(v)?;
+    }
+
+    if is_import_batch {
+        cfg.import_batch(
+            req.entries,
+            req.actor_id,
+            req.origin_client_id,
+            req.expected_rev,
+            req.batch_id,
+            req.tag,
+        )
+        .map_err(config_err_to_ctl)
+    } else {
+        cfg.set_batch(req).map_err(config_err_to_ctl)
+    }
+}
+
 /// Executes a `config.*` request against `store` without requiring a `MicrokernelHub` lock,
 /// keeping `config_rev` synchronized for lock-free `hello_snapshot()` / `health_snapshot()`.
 fn execute_config_request(
@@ -4060,31 +4151,13 @@ fn execute_config_request(
                     "config.set requires entries, patch, or config".into(),
                 ));
             };
-            for entry in &entries {
-                validate_product_write_scope(role, service_id, None, Some(&entry.key))?;
-            }
-            let requires_approval = entries
-                .iter()
-                .any(|entry| cfg.schema().key_requires_approval(&entry.key));
-            if requires_approval || parsed.approval_token.is_some() {
-                let (keys_csv, digest) = canonical_config_entries_binding(&entries);
-                let mut approvals = approval_store.lock().map_err(|_| CtlError::LockPoisoned)?;
-                approvals.verify_or_challenge(&ApprovalCheckRequest {
-                    caller_role: role,
-                    caller_service_id: service_id,
-                    caller_pid,
-                    target_service: "config",
-                    action_or_keys: &keys_csv,
-                    canonical_args_digest: &digest,
-                    approval_token: parsed.approval_token.as_deref(),
-                    required: requires_approval,
-                    now_unix_ms: now_unix_ms(),
-                })?;
-            }
             let actor_id = service_id.unwrap_or(client_id).to_owned();
             let origin_client_id = parsed.client_id.or_else(|| Some(client_id.to_owned()));
-            let outcome = cfg
-                .set_batch(ConfigWriteRequest {
+            let outcome = apply_gated_config_entries(
+                &mut cfg,
+                approval_store,
+                caller,
+                ConfigWriteRequest {
                     entries,
                     actor_id,
                     origin_client_id,
@@ -4092,8 +4165,10 @@ fn execute_config_request(
                     batch_id: parsed.batch_id,
                     tag: None,
                     dry_run: parsed.dry_run,
-                })
-                .map_err(config_err_to_ctl)?;
+                },
+                false,
+                parsed.approval_token.as_deref(),
+            )?;
             config_rev.store(outcome.config_rev, Ordering::Release);
             let out = config_outcome_to_map(&outcome)?;
             Ok((out, Some(outcome)))
@@ -4129,31 +4204,23 @@ fn execute_config_request(
         }
         "config.import_batch" => {
             let parsed: ConfigImportBatchWireParams = parse_params(params, method)?;
-            for entry in &parsed.entries {
-                validate_product_write_scope(role, service_id, None, Some(&entry.key))?;
-            }
             let actor_id = service_id.unwrap_or(client_id).to_owned();
-            let outcome = if parsed.dry_run {
-                cfg.set_batch(ConfigWriteRequest {
+            let outcome = apply_gated_config_entries(
+                &mut cfg,
+                approval_store,
+                caller,
+                ConfigWriteRequest {
                     entries: parsed.entries,
                     actor_id,
                     origin_client_id: Some(client_id.to_owned()),
                     expected_rev: parsed.expected_rev,
                     batch_id: parsed.batch_id,
                     tag: parsed.tag,
-                    dry_run: true,
-                })
-            } else {
-                cfg.import_batch(
-                    parsed.entries,
-                    actor_id,
-                    Some(client_id.to_owned()),
-                    parsed.expected_rev,
-                    parsed.batch_id,
-                    parsed.tag,
-                )
-            }
-            .map_err(config_err_to_ctl)?;
+                    dry_run: parsed.dry_run,
+                },
+                true,
+                parsed.approval_token.as_deref(),
+            )?;
             config_rev.store(outcome.config_rev, Ordering::Release);
             let out = config_outcome_to_map(&outcome)?;
             Ok((out, Some(outcome)))
@@ -4184,6 +4251,62 @@ fn execute_config_request(
         "config.undo" => {
             forbid_product_global_config(role, method)?;
             let parsed: ConfigUndoWireParams = parse_params(params, method)?;
+            let rows = cfg
+                .history(&ConfigHistoryFilter::default())
+                .map_err(config_err_to_ctl)?;
+            let latest_rev = cfg.current_rev().map_err(config_err_to_ctl)?;
+            let touches_privileged = if let Some(rev) = parsed.rev {
+                rows.iter()
+                    .any(|r| r.rev == rev && cfg.schema().key_requires_approval(&r.key))
+            } else if let Some(ref bid) = parsed.batch_id {
+                rows.iter().any(|r| {
+                    r.batch_id == *bid && cfg.schema().key_requires_approval(&r.key)
+                })
+            } else if let Some(ref target_actor) = parsed.actor_id {
+                let actor_rev = rows
+                    .iter()
+                    .filter(|r| r.actor_id == *target_actor)
+                    .map(|r| r.rev)
+                    .max();
+                actor_rev.is_some_and(|ar| {
+                    rows.iter()
+                        .any(|r| r.rev == ar && cfg.schema().key_requires_approval(&r.key))
+                })
+            } else {
+                rows.iter()
+                    .any(|r| r.rev == latest_rev && cfg.schema().key_requires_approval(&r.key))
+            };
+            let verified = if touches_privileged {
+                let mut bind_args = Map::new();
+                if let Some(rev) = parsed.rev {
+                    bind_args.insert("rev".into(), Value::from(rev));
+                }
+                if let Some(ref bid) = parsed.batch_id {
+                    bind_args.insert("batch_id".into(), Value::String(bid.clone()));
+                }
+                if let Some(ref a) = parsed.actor_id {
+                    bind_args.insert("actor_id".into(), Value::String(a.clone()));
+                }
+                let digest = canonical_args_digest(&bind_args);
+                let mut approvals = approval_store.lock().map_err(|_| CtlError::LockPoisoned)?;
+                approvals.verify_or_challenge(&ApprovalCheckRequest {
+                    caller_role: role,
+                    caller_service_id: service_id,
+                    caller_pid,
+                    target_service: "config",
+                    action_or_keys: "undo",
+                    canonical_args_digest: &digest,
+                    approval_token: parsed.approval_token.as_deref(),
+                    required: true,
+                    now_unix_ms: now_unix_ms(),
+                })?
+            } else {
+                None
+            };
+            if let Some(v) = verified {
+                let mut approvals = approval_store.lock().map_err(|_| CtlError::LockPoisoned)?;
+                approvals.consume(v)?;
+            }
             let actor = service_id.unwrap_or(client_id).to_owned();
             let origin = Some(client_id.to_owned());
             let outcome = if let Some(rev) = parsed.rev {
@@ -4193,8 +4316,7 @@ fn execute_config_request(
             } else if let Some(ref target_actor) = parsed.actor_id {
                 cfg.undo_last_by_actor(target_actor, &actor, origin)
             } else {
-                let latest = cfg.current_rev().map_err(config_err_to_ctl)?;
-                cfg.undo_rev(latest, &actor, origin)
+                cfg.undo_rev(latest_rev, &actor, origin)
             }
             .map_err(config_err_to_ctl)?;
             config_rev.store(outcome.config_rev, Ordering::Release);
@@ -4204,6 +4326,42 @@ fn execute_config_request(
         "config.rollback" => {
             forbid_product_global_config(role, method)?;
             let parsed: ConfigRollbackWireParams = parse_params(params, method)?;
+            let rows = cfg
+                .history(&ConfigHistoryFilter::default())
+                .map_err(config_err_to_ctl)?;
+            let touches_privileged = if let Some(rev) = parsed.rev {
+                rows.iter()
+                    .any(|r| r.rev > rev && cfg.schema().key_requires_approval(&r.key))
+            } else if parsed.tag.is_some() {
+                rows.iter()
+                    .any(|r| cfg.schema().key_requires_approval(&r.key))
+            } else {
+                false
+            };
+            let verified = if touches_privileged {
+                let mut bind_args = Map::new();
+                if let Some(rev) = parsed.rev {
+                    bind_args.insert("rev".into(), Value::from(rev));
+                }
+                if let Some(ref tag) = parsed.tag {
+                    bind_args.insert("tag".into(), Value::String(tag.clone()));
+                }
+                let digest = canonical_args_digest(&bind_args);
+                let mut approvals = approval_store.lock().map_err(|_| CtlError::LockPoisoned)?;
+                approvals.verify_or_challenge(&ApprovalCheckRequest {
+                    caller_role: role,
+                    caller_service_id: service_id,
+                    caller_pid,
+                    target_service: "config",
+                    action_or_keys: "rollback",
+                    canonical_args_digest: &digest,
+                    approval_token: parsed.approval_token.as_deref(),
+                    required: true,
+                    now_unix_ms: now_unix_ms(),
+                })?
+            } else {
+                None
+            };
             let actor = service_id.unwrap_or(client_id).to_owned();
             let origin = Some(client_id.to_owned());
             let outcome = if let Some(ref tag) = parsed.tag {
@@ -4216,6 +4374,10 @@ fn execute_config_request(
                 ));
             }
             .map_err(config_err_to_ctl)?;
+            if let Some(v) = verified {
+                let mut approvals = approval_store.lock().map_err(|_| CtlError::LockPoisoned)?;
+                approvals.consume(v)?;
+            }
             config_rev.store(outcome.config_rev, Ordering::Release);
             let out = config_outcome_to_map(&outcome)?;
             Ok((out, Some(outcome)))

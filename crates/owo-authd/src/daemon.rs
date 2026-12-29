@@ -120,8 +120,14 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         timeout: Duration,
         service: AuthService<K>,
     ) -> Result<Self, AuthError> {
-        Self::connect_returning_service(socket_path, timeout, service, SyncCursor::new())
-            .map_err(|boxed| boxed.1)
+        Self::connect_returning_service(
+            socket_path,
+            timeout,
+            service,
+            SyncCursor::new(),
+            owo_ctl::IdempotencyTable::default(),
+        )
+        .map_err(|boxed| boxed.2)
     }
 
     /// Enables running the Zone B2 probe helper (`owo-auth-probe --once`) at daemon startup
@@ -147,11 +153,14 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         self.service
     }
 
-    /// Consumes the live session and returns both the owned [`AuthService`] and [`SyncCursor`]
-    /// so reconnect loops can resume transition streams without missing gaps.
+    /// Consumes the live session and returns the owned [`AuthService`], [`SyncCursor`], and
+    /// [`owo_ctl::IdempotencyTable`] so reconnect loops preserve transition state and dedup.
     #[must_use]
-    fn into_service_and_cursor(self) -> (AuthService<K>, SyncCursor) {
-        (self.service, self.host.cursor().clone())
+    fn into_service_cursor_and_idempotency(
+        self,
+    ) -> (AuthService<K>, SyncCursor, owo_ctl::IdempotencyTable) {
+        let (cursor, idem) = self.host.into_cursor_and_idempotency();
+        (self.service, cursor, idem)
     }
 
     /// Number of reactor wait returns observed in the most recent [`Self::run_session`] /
@@ -244,6 +253,8 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             std::cell::RefCell::new(Some(service));
         let cursor_slot: std::cell::RefCell<SyncCursor> =
             std::cell::RefCell::new(SyncCursor::new());
+        let idempotency_slot: std::cell::RefCell<owo_ctl::IdempotencyTable> =
+            std::cell::RefCell::new(owo_ctl::IdempotencyTable::default());
         let fatal_error: std::cell::RefCell<Option<AuthError>> = std::cell::RefCell::new(None);
         let mut last_logged_err: Option<String> = None;
         let mut runner = ProductDaemonRunner::new_uptime(
@@ -262,11 +273,13 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                     return Ok(None);
                 };
                 let cursor = cursor_slot.borrow().clone();
+                let idem = std::mem::take(&mut *idempotency_slot.borrow_mut());
                 match Self::connect_returning_service(
                     socket_path,
                     Duration::from_secs(2),
                     svc,
                     cursor,
+                    idem,
                 ) {
                     Ok(mut daemon) => {
                         last_logged_err = None;
@@ -276,8 +289,9 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                         Ok(Some(daemon))
                     }
                     Err(boxed) => {
-                        let (svc_back, err) = *boxed;
+                        let (svc_back, idem_back, err) = *boxed;
                         *service_slot.borrow_mut() = Some(svc_back);
+                        *idempotency_slot.borrow_mut() = idem_back;
                         match err {
                             AuthError::Ctl(ctl_err) => {
                                 let msg = ctl_err.to_string();
@@ -310,9 +324,10 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                         SessionExit::Shutdown
                     }
                 };
-                let (svc, cursor) = daemon.into_service_and_cursor();
+                let (svc, cursor, idem) = daemon.into_service_cursor_and_idempotency();
                 *service_slot.borrow_mut() = Some(svc);
                 *cursor_slot.borrow_mut() = cursor;
+                *idempotency_slot.borrow_mut() = idem;
                 outcome
             },
         );
@@ -336,7 +351,8 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         timeout: Duration,
         mut service: AuthService<K>,
         cursor: SyncCursor,
-    ) -> Result<Self, Box<(AuthService<K>, AuthError)>> {
+        idempotency: owo_ctl::IdempotencyTable,
+    ) -> Result<Self, Box<(AuthService<K>, owo_ctl::IdempotencyTable, AuthError)>> {
         let hello = HelloParams::product(
             AUTH_SERVICE_ID,
             env!("CARGO_PKG_VERSION"),
@@ -350,28 +366,35 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             &hello,
             cursor,
         ) {
-            Ok(h) => h,
-            Err(err) => return Err(Box::new((service, AuthError::Ctl(err)))),
+            Ok(h) => h.with_idempotency(idempotency),
+            Err(err) => return Err(Box::new((service, idempotency, AuthError::Ctl(err)))),
         };
         host.set_drain_unexpected_stream_fds(true);
-        let mut applied_rev = match sync_config_from_hub(&mut host, &mut service, false) {
-            Ok(rev) => rev,
-            Err(err) => return Err(Box::new((service, err))),
-        };
+        // Subscribe BEFORE initial config.get so writes committed during handshake are never missed.
         let sub_res = match host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
             Ok(sub) => sub,
-            Err(err) => return Err(Box::new((service, AuthError::Ctl(err)))),
+            Err(err) => {
+                let (_, idem) = host.into_cursor_and_idempotency();
+                return Err(Box::new((service, idem, AuthError::Ctl(err))));
+            }
         };
-        if sub_res.resync_required {
-            applied_rev = match sync_config_from_hub(&mut host, &mut service, true) {
+        let applied_rev =
+            match sync_config_from_hub(&mut host, &mut service, sub_res.resync_required) {
                 Ok(rev) => rev,
-                Err(err) => return Err(Box::new((service, err))),
+                Err(err) => {
+                    let (_, idem) = host.into_cursor_and_idempotency();
+                    return Err(Box::new((service, idem, err)));
+                }
             };
+        if sub_res.resync_required {
             host.cursor_mut().clear_resync();
         }
         let abilities = match auth_ability_manifest() {
             Ok(a) => a,
-            Err(err) => return Err(Box::new((service, err))),
+            Err(err) => {
+                let (_, idem) = host.into_cursor_and_idempotency();
+                return Err(Box::new((service, idem, err)));
+            }
         };
         let reg = RegisterParams {
             service_id: AUTH_SERVICE_ID.to_owned(),
@@ -383,7 +406,8 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             extra: Map::new(),
         };
         if let Err(err) = host.register(&reg) {
-            return Err(Box::new((service, AuthError::Ctl(err))));
+            let (_, idem) = host.into_cursor_and_idempotency();
+            return Err(Box::new((service, idem, AuthError::Ctl(err))));
         }
 
         let mut daemon = Self {
@@ -397,7 +421,8 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         };
         daemon.refresh_fleet_health_inputs();
         if let Err(err) = daemon.publish_state_snapshots() {
-            return Err(Box::new((daemon.into_service(), err)));
+            let (svc, _, idem) = daemon.into_service_cursor_and_idempotency();
+            return Err(Box::new((svc, idem, err)));
         }
         let _ = daemon
             .host
@@ -636,8 +661,12 @@ fn handle_host_event<K: KeychainBackend>(
                             refresh_fleet_health_inputs_on(host, service);
                             let _ = publish_fleet_health_snapshot_on(host, service);
                         }
-                        if let Some(rev) = config_rev {
-                            let _ = host.publish_config_applied(AUTH_SERVICE_ID, rev);
+                        // Publish applied_config_rev only once all in-flight config.get refreshes
+                        // for this change batch have succeeded (`F-15`).
+                        if pending_config_gets.is_empty() {
+                            if let Some(rev) = config_rev {
+                                let _ = host.publish_config_applied(AUTH_SERVICE_ID, rev);
+                            }
                         }
                     }
                     Err(err) => {
@@ -650,8 +679,10 @@ fn handle_host_event<K: KeychainBackend>(
                 }
             }
         }
-        HostEvent::Response(Envelope::ResErr { id, .. }) => {
-            let _ = pending_config_gets.remove(&id);
+        HostEvent::Response(Envelope::ResErr { id, error }) => {
+            if pending_config_gets.remove(&id).is_some() {
+                let _ = host.publish_config_apply_error(AUTH_SERVICE_ID, None, &error.message);
+            }
             let _ = pending_handoff_calls.remove(&id);
         }
         HostEvent::Response(_) | HostEvent::StreamOpen(_) => {}
@@ -679,14 +710,8 @@ fn handle_host_event<K: KeychainBackend>(
                         );
                     }
                 }
-            } else if method == "config.changed" {
-                handle_config_changed_on(host, pending_config_gets, &params)?;
-            } else if matches!(method.as_str(), "event.emit" | "events.emit")
-                && params.get("topic").and_then(Value::as_str) == Some("config.changed")
-            {
-                if let Some(payload) = params.get("payload").and_then(Value::as_object) {
-                    handle_config_changed_on(host, pending_config_gets, payload)?;
-                }
+            } else if let Some(payload) = owo_ctl::extract_config_changed_payload(&method, &params) {
+                handle_config_changed_on(host, pending_config_gets, payload)?;
             }
         }
         HostEvent::Request { id, method, params } => {
@@ -781,7 +806,7 @@ fn handle_config_changed_on(
     }
     if !refresh_enabled && !refresh_confirm {
         if let Some(rev) = params.get("config_rev").and_then(Value::as_u64) {
-            let _ = host.publish_config_applied(AUTH_SERVICE_ID, rev);
+            let _ = host.publish_unrelated_config_rev_if_clean(AUTH_SERVICE_ID, rev);
         }
     }
     Ok(())

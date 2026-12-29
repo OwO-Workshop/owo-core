@@ -2040,24 +2040,36 @@ pub fn run_owod_service_loop_with_wake(
     .with_socket_path(socket_path);
 
     let cursor_slot = std::cell::RefCell::new(SyncCursor::new());
+    let idempotency_slot = std::cell::RefCell::new(owo_ctl::IdempotencyTable::default());
     let exit = runner.run(
         shutdown,
-        || match connect_hw_session(socket_path, &broker, cursor_slot.borrow().clone()) {
-            Ok(session) => {
-                last_logged_err = None;
-                Ok(Some(session))
-            }
-            Err(HwError::Ctl(err)) => {
-                let msg = err.to_string();
-                if last_logged_err.as_deref() != Some(msg.as_str()) {
-                    eprintln!("owo-hw-broker: hub connect/register failed (will retry): {msg}");
-                    last_logged_err = Some(msg);
+        || {
+            let idem = std::mem::take(&mut *idempotency_slot.borrow_mut());
+            match connect_hw_session(socket_path, &broker, cursor_slot.borrow().clone(), idem) {
+                Ok(session) => {
+                    last_logged_err = None;
+                    Ok(Some(session))
                 }
-                Err(err)
-            }
-            Err(err) => {
-                *fatal_error.borrow_mut() = Some(err);
-                Ok(None)
+                Err(boxed) => {
+                    let (err, idem_back) = *boxed;
+                    *idempotency_slot.borrow_mut() = idem_back;
+                    match err {
+                        HwError::Ctl(err) => {
+                            let msg = err.to_string();
+                            if last_logged_err.as_deref() != Some(msg.as_str()) {
+                                eprintln!(
+                                    "owo-hw-broker: hub connect/register failed (will retry): {msg}"
+                                );
+                                last_logged_err = Some(msg);
+                            }
+                            Err(err)
+                        }
+                        err => {
+                            *fatal_error.borrow_mut() = Some(err);
+                            Ok(None)
+                        }
+                    }
+                }
             }
         },
         |maybe_session| {
@@ -2075,7 +2087,9 @@ pub fn run_owod_service_loop_with_wake(
                         SessionExit::Shutdown
                     }
                 };
-            *cursor_slot.borrow_mut() = host.cursor().clone();
+            let (cursor, idem) = host.into_cursor_and_idempotency();
+            *cursor_slot.borrow_mut() = cursor;
+            *idempotency_slot.borrow_mut() = idem;
             outcome
         },
     );
@@ -2254,10 +2268,29 @@ fn discover_auth_online(host: &mut DaemonHost<std::os::unix::net::UnixStream>) -
         })
 }
 
+type HwSessionConnectResult = Result<
+    (DaemonHost<std::os::unix::net::UnixStream>, PublishedHwState),
+    Box<(HwError, owo_ctl::IdempotencyTable)>,
+>;
+
 fn connect_hw_session(
     socket_path: &Path,
     broker: &Arc<Mutex<HwBroker>>,
     cursor: SyncCursor,
+    idempotency: owo_ctl::IdempotencyTable,
+) -> HwSessionConnectResult {
+    let mut idem_opt = Some(idempotency);
+    match connect_hw_session_inner(socket_path, broker, cursor, &mut idem_opt) {
+        Ok(pair) => Ok(pair),
+        Err(err) => Err(Box::new((err, idem_opt.unwrap_or_default()))),
+    }
+}
+
+fn connect_hw_session_inner(
+    socket_path: &Path,
+    broker: &Arc<Mutex<HwBroker>>,
+    cursor: SyncCursor,
+    idem_opt: &mut Option<owo_ctl::IdempotencyTable>,
 ) -> Result<(DaemonHost<std::os::unix::net::UnixStream>, PublishedHwState), HwError> {
     let pid = std::process::id().max(1);
     let hello = HelloParams::product(
@@ -2287,6 +2320,9 @@ fn connect_hw_session(
         &hello,
         cursor,
     )?;
+    if let Some(idem) = idem_opt.take() {
+        host = host.with_idempotency(idem);
+    }
     let mut applied_config_rev = host.hello().snapshot.config_rev;
     if let Ok(sub_out) = host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
         if sub_out.resync_required {
@@ -2524,19 +2560,11 @@ fn serve_hw_session(
                             let _ = host.publish_config_applied(HW_SERVICE_ID, rev);
                         }
                     }
-                } else if method == "config.changed" {
-                    if let Some(rev) = params.get("config_rev").and_then(Value::as_u64) {
-                        let _ = host.publish_config_applied(HW_SERVICE_ID, rev);
-                    }
-                } else if matches!(method.as_str(), "event.emit" | "events.emit")
-                    && params.get("topic").and_then(Value::as_str) == Some("config.changed")
+                } else if let Some(payload) =
+                    owo_ctl::extract_config_changed_payload(&method, &params)
                 {
-                    if let Some(rev) = params
-                        .get("payload")
-                        .and_then(|p| p.get("config_rev"))
-                        .and_then(Value::as_u64)
-                    {
-                        let _ = host.publish_config_applied(HW_SERVICE_ID, rev);
+                    if let Some(rev) = payload.get("config_rev").and_then(Value::as_u64) {
+                        let _ = host.publish_unrelated_config_rev_if_clean(HW_SERVICE_ID, rev);
                     }
                 } else if method == METHOD_STREAM_CLOSE {
                     if let Some(stream_id) = params
@@ -3038,7 +3066,40 @@ pub fn run_sim_attach_client_loop_with_wake(
                     Ok(StepAction::Continue)
                 }
                 HostEvent::Response(_) => Ok(StepAction::Continue),
-                HostEvent::Notify { method, params, .. } => {
+                HostEvent::Notify {
+                    method,
+                    params,
+                    sync,
+                    ..
+                } => {
+                    if matches!(sync, SyncStep::ResyncRequired) {
+                        if let Ok(snap) = host.resync_state_and_config(&[(
+                            Some(HW_SERVICE_ID.to_owned()),
+                            Some(STATE_KEY_DISPLAY_ACTIVE.to_owned()),
+                        )]) {
+                            let hw_present = snap.state_entries.iter().any(|e| {
+                                e.service_id == HW_SERVICE_ID && e.key == STATE_KEY_DISPLAY_ACTIVE
+                            });
+                            if !hw_present {
+                                if let Some((sid, _)) = active_stream.take() {
+                                    let _ = send_stream_close(host, sid, "hw_offline_resync");
+                                }
+                                inflight_inject_id = None;
+                                bridge.set_available(false);
+                            } else if active_stream.is_none() {
+                                if let StreamAttachOutcome::Attached(pair) =
+                                    try_open_display_stream(host, &bridge)?
+                                {
+                                    active_stream = Some(pair);
+                                }
+                            } else if let Some((_, ref mut source)) = active_stream {
+                                if let Ok(Some(frame)) = source.read_latest() {
+                                    bridge.publish_rgba_arc(frame.rgba);
+                                }
+                            }
+                        }
+                        return Ok(StepAction::Continue);
+                    }
                     let is_frame_wake = method == "event.lagged"
                         || ((method == "event.emit" || method == "events.emit")
                             && params.get("topic").and_then(Value::as_str)

@@ -7,15 +7,21 @@
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use owo_ctl::{
-    ApprovalRecord, ApprovalStatus, CallerIdentity, ConfigApplyTracker, ConfigSetEntry, CtlError,
-    ErrorCode, ErrorObject, ForwardedServiceCall, IdempotencyDecision, IdempotencyTable, PeerRole,
-    ServiceCallParams, SyncCursor, SyncStep, applied_config_state_key, approve_pending_record,
-    canonical_args_digest, canonical_config_entries_binding, deny_pending_record,
-    generate_idempotency_key, mint_approval_id, read_approval_record, write_approval_record,
+    ApprovalRecord, ApprovalStatus, CallerIdentity, CallerOrigin, ConfigApplyTracker,
+    ConfigSetEntry, CtlClient, CtlError, DaemonHost, Envelope, ErrorCode, ErrorObject,
+    ForwardedServiceCall, HelloParams, HostEvent, IdempotencyAbortGuard, IdempotencyDecision,
+    IdempotencyTable, PeerRole, ServiceCallParams, SyncCursor, SyncStep, VerifiedPeer,
+    applied_config_state_key, approve_pending_record, canonical_args_digest,
+    canonical_config_entries_binding, deny_pending_record, generate_idempotency_key,
+    mint_approval_id, read_approval_record, read_frame, remove_approval_record,
+    validate_idempotency_key, write_approval_record, write_frame,
 };
 use serde_json::{Map, Value, json};
 
@@ -395,5 +401,247 @@ fn approval_record_disk_roundtrip_symlink_refusal_and_binding_checks() -> TestRe
         read_approval_record(&link_dir, &apr_id),
         Err(CtlError::SymlinkRefused(_))
     ));
+    remove_approval_record(&approvals_dir, &apr_id)?;
+    assert!(read_approval_record(&approvals_dir, &apr_id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn ratchet_idempotency_key_rejects_non_ascii_bidi_and_preserves_inflight_and_cross_pid()
+-> TestResult {
+    // F-18: reject non-ASCII / Unicode BiDi U+202E in idempotency_key.
+    assert!(validate_idempotency_key("good-key_1").is_ok());
+    assert!(validate_idempotency_key("bad\u{202E}key").is_err());
+    assert!(validate_idempotency_key("caf\u{00E9}").is_err());
+    assert!(validate_idempotency_key("ctrl\nkey").is_err());
+
+    // F-08: distinct CLI PIDs share the same client namespace so CLI retries deduplicate & conflict.
+    let mut table = IdempotencyTable::new(1, 10_000);
+    let cli_pid1 = CallerIdentity {
+        pid: Some(1001),
+        service_id: None,
+        role: Some(PeerRole::Client),
+    };
+    let cli_pid2 = CallerIdentity {
+        pid: Some(2002),
+        service_id: None,
+        role: Some(PeerRole::Client),
+    };
+    let args1 = json_obj(json!({ "x": 1 }))?;
+    let args2 = json_obj(json!({ "x": 2 }))?;
+
+    let tok = match table.begin(&cli_pid1, "do_thing", "cli-retry-key", &args1, 10) {
+        IdempotencyDecision::Execute(t) => t,
+        other => return Err(format!("expected Execute, got {other:?}").into()),
+    };
+    // F-13: saturated InFlight table MUST NOT evict the active reservation.
+    let saturated = table.begin(&cli_pid1, "other", "k2", &args1, 11);
+    assert!(matches!(saturated, IdempotencyDecision::InFlight(_)));
+    // F-13: Timeout/Unavailable aborts the reservation so caller can retry cleanly.
+    table.complete_err(tok, ErrorObject::new(ErrorCode::Timeout, "timed out"), 12);
+    assert!(table.is_empty());
+
+    let tok2 = match table.begin(&cli_pid1, "do_thing", "cli-retry-key", &args1, 20) {
+        IdempotencyDecision::Execute(t) => t,
+        other => return Err(format!("expected Execute after abort, got {other:?}").into()),
+    };
+    table.complete_ok(tok2, json_obj(json!({ "ok": true }))?, 25);
+    assert!(matches!(
+        table.begin(&cli_pid2, "do_thing", "cli-retry-key", &args1, 30),
+        IdempotencyDecision::ReplayOk(_)
+    ));
+    assert!(matches!(
+        table.begin(&cli_pid2, "do_thing", "cli-retry-key", &args2, 31),
+        IdempotencyDecision::Conflict(_)
+    ));
+
+    // F-09 / Ponytail #16: IdempotencyAbortGuard releases reservation on drop.
+    let shared = Arc::new(Mutex::new(IdempotencyTable::new(4, 10_000)));
+    {
+        let mut g = shared.lock().map_err(|_| "lock poisoned")?;
+        let tok3 = match g.begin(&cli_pid1, "async_op", "k-drop", &args1, 50) {
+            IdempotencyDecision::Execute(t) => t,
+            other => return Err(format!("expected Execute, got {other:?}").into()),
+        };
+        drop(g);
+        let _abort_guard = IdempotencyAbortGuard::new(Arc::clone(&shared), Some(tok3));
+    }
+    let mut g = shared.lock().map_err(|_| "lock poisoned")?;
+    assert!(matches!(
+        g.begin(&cli_pid1, "async_op", "k-drop", &args1, 55),
+        IdempotencyDecision::Execute(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn ratchet_unrelated_config_rev_preserves_active_apply_error() {
+    let mut tracker = ConfigApplyTracker::new();
+    let _ = tracker.record_applied(4);
+    let _ = tracker.record_apply_error(Some(5), "invalid setting");
+    // Unrelated rev 6 MUST NOT clear active error or advance applied_config_rev.
+    assert!(tracker.record_unrelated_rev_if_clean(6).is_none());
+    assert_eq!(tracker.applied_config_rev(), Some(4));
+    assert_eq!(tracker.config_apply_error(), Some("invalid setting"));
+    assert_eq!(tracker.failed_config_rev(), Some(5));
+    // Explicit successful apply clears the error and advances rev.
+    let _ = tracker.record_applied(6);
+    assert_eq!(tracker.applied_config_rev(), Some(6));
+    assert_eq!(tracker.config_apply_error(), None);
+    assert!(tracker.record_unrelated_rev_if_clean(7).is_some());
+    assert_eq!(tracker.applied_config_rev(), Some(7));
+}
+
+#[test]
+fn ratchet_daemon_host_replayed_events_epoch_rollover_resync_and_stale_drop() -> TestResult {
+    let (client_sock, mut server_sock) = UnixStream::pair()?;
+    let server = thread::spawn(move || -> Result<(), CtlError> {
+        // 1. hello (epoch 2)
+        let Envelope::Req { id: hid, .. } = read_frame(&mut server_sock, 65_536)? else {
+            return Err(CtlError::InvalidFrame("expected hello".into()));
+        };
+        let hmap = json_obj(json!({
+            "protocol": "owo-ctl",
+            "negotiated_protocol_version": "2.0.0",
+            "server_protocol_version": "2.0.0",
+            "server_min_protocol_version": "2.0.0",
+            "daemon_version": "2.0.0",
+            "session_id": "ses_0123456789abcdef",
+            "max_frame_bytes": 65536,
+            "ping_interval_ms": 0,
+            "idle_timeout_ms": 45000,
+            "capabilities": [],
+            "snapshot": { "config_rev": 1 },
+            "features": [],
+            "client_id": "cli_test",
+            "hub_epoch": 2
+        }))
+        .unwrap_or_default();
+        write_frame(&mut server_sock, &Envelope::ResOk { id: hid, result: hmap }, 65_536)?;
+
+        // 2. resync_state_and_config -> state.watch (returns epoch 2, seq 5) + config.get
+        let Envelope::Req { id: wid, method, .. } = read_frame(&mut server_sock, 65_536)? else {
+            return Err(CtlError::InvalidFrame("expected state.watch".into()));
+        };
+        assert_eq!(method, "state.watch");
+        write_frame(
+            &mut server_sock,
+            &Envelope::ResOk {
+                id: wid,
+                result: json_obj(json!({
+                    "subscribed": true,
+                    "snapshot": [],
+                    "hub_epoch": 2,
+                    "seq": 5
+                }))
+                .unwrap_or_default(),
+            },
+            65_536,
+        )?;
+        let Envelope::Req { id: gid, method, .. } = read_frame(&mut server_sock, 65_536)? else {
+            return Err(CtlError::InvalidFrame("expected config.get".into()));
+        };
+        assert_eq!(method, "config.get");
+        write_frame(
+            &mut server_sock,
+            &Envelope::ResOk {
+                id: gid,
+                result: json_obj(json!({ "config_rev": 9, "config": {} })).unwrap_or_default(),
+            },
+            65_536,
+        )?;
+
+        // 3. events.subscribe returning in-window replayed_events (seq 6)
+        let Envelope::Req { id: sid, method, .. } = read_frame(&mut server_sock, 65_536)? else {
+            return Err(CtlError::InvalidFrame("expected events.subscribe".into()));
+        };
+        assert_eq!(method, "events.subscribe");
+        write_frame(
+            &mut server_sock,
+            &Envelope::ResOk {
+                id: sid,
+                result: json_obj(json!({
+                    "subscribed": ["config.changed"],
+                    "hub_epoch": 2,
+                    "seq": 6,
+                    "replayed_events": [{
+                        "topic": "config.changed",
+                        "source_service": "owod",
+                        "seq": 6,
+                        "hub_epoch": 2,
+                        "payload": { "config_rev": 10, "changed_keys": ["theme.preset"] }
+                    }]
+                }))
+                .unwrap_or_default(),
+            },
+            65_536,
+        )?;
+
+        // 4. Push stale seq 4 (must be dropped) followed by fresh seq 7 (must be delivered).
+        write_frame(
+            &mut server_sock,
+            &Envelope::Notify {
+                method: "event.emit".into(),
+                seq: Some(4),
+                ts_ms: None,
+                params: json_obj(json!({ "topic": "config.changed", "hub_epoch": 2, "payload": { "config_rev": 1 } }))
+                    .unwrap_or_default(),
+            },
+            65_536,
+        )?;
+        write_frame(
+            &mut server_sock,
+            &Envelope::Notify {
+                method: "event.emit".into(),
+                seq: Some(7),
+                ts_ms: None,
+                params: json_obj(json!({ "topic": "config.changed", "hub_epoch": 2, "payload": { "config_rev": 11 } }))
+                    .unwrap_or_default(),
+            },
+            65_536,
+        )?;
+        Ok(())
+    });
+
+    // Prior cursor was on epoch 1 at seq 500 -> rollover to epoch 2 MUST NOT pin last_seen_seq=500!
+    let mut old_cursor = SyncCursor::from_hello(Some(1));
+    let _ = old_cursor.observe_notify("state.delta", Some(500), &Map::new());
+    let peer = VerifiedPeer {
+        euid: 501,
+        egid: 20,
+        pid: 100,
+        pidversion: 1,
+        audit_token: [0; 8],
+        code_signing: None,
+        origin: CallerOrigin::LocalCli,
+    };
+    let client = CtlClient::from_stream(client_sock, peer);
+    let hello = HelloParams::product("demo", "2.0.0", &["state"], &[]);
+    let mut host = DaemonHost::from_client(client, &hello, old_cursor)?;
+    assert!(host.cursor().needs_resync());
+
+    let snap = host.resync_state_and_config(&[(None, None)])?;
+    assert_eq!(snap.config_rev, Some(9));
+    assert_eq!(host.cursor().hub_epoch(), Some(2));
+    assert_eq!(host.cursor().last_seen_seq(), Some(5));
+
+    let _ = host.subscribe_events_with_cursor(vec!["config.changed".into()])?;
+    // First event delivered is the replayed seq 6 event!
+    match host.next_event()? {
+        HostEvent::Notify { seq, params, .. } => {
+            assert_eq!(seq, Some(6));
+            assert_eq!(params["payload"]["config_rev"], json!(10));
+        }
+        other => return Err(format!("expected replayed seq 6 notify, got {other:?}").into()),
+    }
+    // Next event skips stale seq 4 and delivers fresh seq 7!
+    match host.next_event()? {
+        HostEvent::Notify { seq, params, .. } => {
+            assert_eq!(seq, Some(7));
+            assert_eq!(params["payload"]["config_rev"], json!(11));
+        }
+        other => return Err(format!("expected seq 7 notify, got {other:?}").into()),
+    }
+    server.join().map_err(|_| "server panicked")??;
     Ok(())
 }

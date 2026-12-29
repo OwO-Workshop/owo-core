@@ -2721,25 +2721,37 @@ pub fn run_owod_service_loop_with_wake(
     .with_socket_path(socket_path);
 
     let cursor_slot = std::cell::RefCell::new(SyncCursor::new());
+    let idempotency_slot = std::cell::RefCell::new(owo_ctl::IdempotencyTable::default());
     let runner_exit = runner.run(
         shutdown,
-        || match connect_buddy_session(socket_path, &service, cursor_slot.borrow().clone()) {
-            Ok(live) => {
-                last_logged_err = None;
-                Ok(Some(live))
-            }
-            Err(BuddyError::Ctl(err)) => {
-                let msg = err.to_string();
-                if last_logged_err.as_deref() != Some(msg.as_str()) {
-                    eprintln!("owo-buddyd: hub connect/register failed (will retry): {msg}");
-                    last_logged_err = Some(msg);
+        || {
+            let idem = std::mem::take(&mut *idempotency_slot.borrow_mut());
+            match connect_buddy_session(socket_path, &service, cursor_slot.borrow().clone(), idem) {
+                Ok(live) => {
+                    last_logged_err = None;
+                    Ok(Some(live))
                 }
-                Err(err)
-            }
-            Err(err) => {
-                *fatal_error.borrow_mut() = Some(err);
-                // Exit via Shutdown branch below once `fatal_error` is recorded.
-                Ok(None)
+                Err(boxed) => {
+                    let (err, idem_back) = *boxed;
+                    *idempotency_slot.borrow_mut() = idem_back;
+                    match err {
+                        BuddyError::Ctl(err) => {
+                            let msg = err.to_string();
+                            if last_logged_err.as_deref() != Some(msg.as_str()) {
+                                eprintln!(
+                                    "owo-buddyd: hub connect/register failed (will retry): {msg}"
+                                );
+                                last_logged_err = Some(msg);
+                            }
+                            Err(err)
+                        }
+                        err => {
+                            *fatal_error.borrow_mut() = Some(err);
+                            // Exit via Shutdown branch below once `fatal_error` is recorded.
+                            Ok(None)
+                        }
+                    }
+                }
             }
         },
         |session| match session {
@@ -2755,7 +2767,9 @@ pub fn run_owod_service_loop_with_wake(
                     &mut reason_out,
                     &mut fatal_out,
                 );
-                *cursor_slot.borrow_mut() = live.host.cursor().clone();
+                let (cursor, idem) = live.host.into_cursor_and_idempotency();
+                *cursor_slot.borrow_mut() = cursor;
+                *idempotency_slot.borrow_mut() = idem;
                 exit_reason.set(reason_out);
                 if let Some(err) = fatal_out {
                     *fatal_error.borrow_mut() = Some(err);
@@ -2802,6 +2816,20 @@ fn connect_buddy_session(
     socket_path: &Path,
     service: &Arc<Mutex<BuddyService>>,
     cursor: SyncCursor,
+    idempotency: owo_ctl::IdempotencyTable,
+) -> Result<BuddyLiveSession, Box<(BuddyError, owo_ctl::IdempotencyTable)>> {
+    let mut idempotency_opt = Some(idempotency);
+    match connect_buddy_session_inner(socket_path, service, cursor, &mut idempotency_opt) {
+        Ok(live) => Ok(live),
+        Err(err) => Err(Box::new((err, idempotency_opt.unwrap_or_default()))),
+    }
+}
+
+fn connect_buddy_session_inner(
+    socket_path: &Path,
+    service: &Arc<Mutex<BuddyService>>,
+    cursor: SyncCursor,
+    idempotency_opt: &mut Option<owo_ctl::IdempotencyTable>,
 ) -> Result<BuddyLiveSession, BuddyError> {
     let pid = std::process::id().max(1);
     let hello = HelloParams::product(
@@ -2817,13 +2845,25 @@ fn connect_buddy_session(
         &hello,
         cursor,
     )?;
+    if let Some(idem) = idempotency_opt.take() {
+        host = host.with_idempotency(idem);
+    }
     let self_client_id = host
         .hello()
         .client_id
         .clone()
         .unwrap_or_else(|| hello.client.instance_id.clone());
 
-    // 1. Fetch initial config before registering so biome / buddy.enabled / brain are live,
+    // 1. Subscribe to `config.changed`, `speak.*`, `mux.*`, and `pty.*` BEFORE initial
+    //    `config.get` so writes committed during handshake are never missed (`F-15`).
+    let ev_sub_out = host.subscribe_events_with_cursor(vec![
+        "config.changed".to_owned(),
+        "speak.*".to_owned(),
+        "mux.*".to_owned(),
+        "pty.*".to_owned(),
+    ])?;
+
+    // 2. Fetch initial config before registering so biome / buddy.enabled / brain are live,
     //    preserving any HW lease release / audio stop effects on reconnect.
     let mut startup_hw_effects = BuddyEffects::default();
     let cfg_res = host.call("config.get", Map::new())?;
@@ -2840,21 +2880,13 @@ fn connect_buddy_session(
         startup_hw_effects.audio_cmds.extend(cfg_eff.audio_cmds);
     }
 
-    // 2. Subscribe to `log.subscribe` with explicit self-log suppression (`exclude_service: "buddy"`).
+    // 3. Subscribe to `log.subscribe` with explicit self-log suppression (`exclude_service: "buddy"`).
     let mut log_sub = Map::new();
     log_sub.insert(
         "exclude_service".into(),
         Value::String(BUDDY_SERVICE_ID.to_owned()),
     );
     let _ = host.call("log.subscribe", log_sub)?;
-
-    // 3. Subscribe to `config.changed`, `speak.*`, `mux.*`, and `pty.*` events with cursor tracking.
-    let ev_sub_out = host.subscribe_events_with_cursor(vec![
-        "config.changed".to_owned(),
-        "speak.*".to_owned(),
-        "mux.*".to_owned(),
-        "pty.*".to_owned(),
-    ])?;
 
     // 4. Issue additive targeted `state.watch` filters for `hw` and `speak` via cursor and apply any
     // pre-existing `hw.display_active` or `speak.*` entries from the initial snapshots.
@@ -3352,12 +3384,20 @@ fn serve_buddy_session_inner(
                                 Err(owo_ctl::CtlError::Remote(err_obj))
                                     if err_obj.code == ErrorCode::Conflict && attempt == 0 =>
                                 {
-                                    // Refresh rev from structured Conflict `data.current_rev` and retry once.
-                                    attempted_rev = err_obj
+                                    // Only retry when Conflict supplies a concrete `current_rev`;
+                                    // never fall back to unguarded `expected_rev: None` (`Ponytail #9`).
+                                    let Some(cur_rev) = err_obj
                                         .data
                                         .as_ref()
                                         .and_then(|d| d.get("current_rev"))
-                                        .and_then(Value::as_u64);
+                                        .and_then(Value::as_u64)
+                                    else {
+                                        config_set_res = Some(Err(owo_ctl::CtlError::Remote(
+                                            err_obj.with_retryable(true),
+                                        )));
+                                        break;
+                                    };
+                                    attempted_rev = Some(cur_rev);
                                     need_config_resync = true;
                                 }
                                 Err(err) => {

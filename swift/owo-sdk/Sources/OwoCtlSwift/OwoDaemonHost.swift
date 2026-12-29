@@ -63,14 +63,22 @@ public final class OwoDaemonHost: @unchecked Sendable {
     public private(set) var hello: HelloResult
     public private(set) var registration: RegisterResult?
     public let idempotency: IdempotencyTable
-    public private(set) var wakeups: UInt64 = 0
-    public private(set) var lastHubDrainingReconnectMs: UInt64 = defaultDrainReconnectMs
 
     private let ioLock = NSLock()
+    private var _wakeups: UInt64 = 0
+    private var _lastHubDrainingReconnectMs: UInt64 = defaultDrainReconnectMs
     private var _cursor: SyncCursor
     private var _configTracker = ConfigApplyTracker()
     private var pending: [OwoDaemonHostEvent] = []
     private var closed = false
+
+    public var wakeups: UInt64 {
+        ioLock.withLock { _wakeups }
+    }
+
+    public var lastHubDrainingReconnectMs: UInt64 {
+        ioLock.withLock { _lastHubDrainingReconnectMs }
+    }
 
     public var cursor: SyncCursor {
         ioLock.withLock { _cursor }
@@ -207,6 +215,23 @@ public final class OwoDaemonHost: @unchecked Sendable {
         return try publishState(params)
     }
 
+    /// Publishes `<service_id>.applied_config` for an unrelated config revision ONLY when no
+    /// `config_apply_error` is active (`H5` / `Ponytail #8`), preventing unrelated config bumps
+    /// from masking live config drift.
+    @discardableResult
+    public func publishUnrelatedConfigRevIfClean(
+        serviceId: String,
+        rev: UInt64,
+        hostId: String? = nil
+    ) throws -> [String: JSONValue]? {
+        let params: StatePublishParams? = try ioLock.withLock {
+            guard _configTracker.recordUnrelatedRevIfClean(rev: rev) else { return nil }
+            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
+        }
+        guard let params else { return nil }
+        return try publishState(params)
+    }
+
     /// Publishes `<service_id>.applied_config` with `config_apply_error` and optional
     /// `failed_config_rev` WITHOUT advancing `applied_config_rev` so drift remains visible.
     @discardableResult
@@ -288,6 +313,21 @@ public final class OwoDaemonHost: @unchecked Sendable {
             if resyncRequired {
                 _cursor.markResyncRequired()
             } else {
+                // Deliver in-window replayed events as inbound notifications BEFORE advancing
+                // cursor past them (`F-05`).
+                if let replayed = raw["replayed_events"]?.arrayValue {
+                    for item in replayed {
+                        if let evObj = item.objectValue {
+                            pending.append(.notify(
+                                method: "event.emit",
+                                seq: evObj["seq"]?.uintValue,
+                                tsMs: evObj["ts_ms"]?.uintValue,
+                                params: evObj,
+                                sync: .accepted
+                            ))
+                        }
+                    }
+                }
                 _cursor.observeSnapshot(hubEpoch: parsed.hubEpoch ?? activeEpoch, seq: parsed.seq)
             }
             return EventSubscribeSyncOutcome(result: parsed, resyncRequired: resyncRequired)
@@ -361,7 +401,8 @@ public final class OwoDaemonHost: @unchecked Sendable {
     }
 
     /// Executes full transition-gap recovery: full-snapshot `state.watch` (`since_seq: nil`) for
-    /// each filter in `watchFilters` plus `config.get`, clearing `cursor.resyncRequired`.
+    /// each filter in `watchFilters` plus `config.get`, clearing `cursor.resyncRequired` only after
+    /// both snapshots succeed and without poisoning `lastSeenSeq` across `hub_epoch` rollovers (`F-06`).
     public func resyncStateAndConfig(
         watchFilters: [(serviceId: String?, key: String?)] = []
     ) throws -> ResyncSnapshot {
@@ -369,7 +410,7 @@ public final class OwoDaemonHost: @unchecked Sendable {
             let activeEpoch = _cursor.hubEpoch ?? hello.hubEpoch
             var entries: [StateEntry] = []
             var latestEpoch = activeEpoch
-            var latestSeq = _cursor.lastSeenSeq
+            var latestSeq: UInt64? = nil
 
             for filter in watchFilters {
                 let watch = StateWatchParams(
@@ -386,7 +427,10 @@ public final class OwoDaemonHost: @unchecked Sendable {
                 drainClientBuffersLocked()
                 let parsed = try decodeFromJSONObject(StateWatchResult.self, from: raw)
                 if let ep = parsed.hubEpoch, ep > 0 {
-                    latestEpoch = ep
+                    if latestEpoch != ep {
+                        latestEpoch = ep
+                        latestSeq = nil
+                    }
                 }
                 if let seq = parsed.seq, seq > 0 {
                     latestSeq = latestSeq.map { max($0, seq) } ?? seq
@@ -394,17 +438,10 @@ public final class OwoDaemonHost: @unchecked Sendable {
                 entries.append(contentsOf: parsed.snapshot)
             }
 
-            var configObj: [String: JSONValue]? = nil
-            var configRev: UInt64? = nil
-            do {
-                let cfgRes = try client.sendRequest(method: "config.get", params: [:])
-                drainClientBuffersLocked()
-                configRev = cfgRes["config_rev"]?.uintValue ?? cfgRes["generation"]?.uintValue
-                configObj = cfgRes["config"]?.objectValue
-            } catch OwoCtlError.remoteError {
-                configObj = nil
-                configRev = nil
-            }
+            let cfgRes = try client.sendRequest(method: "config.get", params: [:])
+            drainClientBuffersLocked()
+            let configRev = cfgRes["config_rev"]?.uintValue ?? cfgRes["generation"]?.uintValue
+            let configObj = cfgRes["config"]?.objectValue
 
             _cursor.observeSnapshot(hubEpoch: latestEpoch, seq: latestSeq)
             return ResyncSnapshot(
@@ -424,7 +461,7 @@ public final class OwoDaemonHost: @unchecked Sendable {
 
         let poll = try pollSocketOrWake(timeoutMs: timeoutMs, wakeFd: wakeFd)
         guard poll.socketReady || poll.wakeReady else { return nil }
-        ioLock.withLock { wakeups &+= 1 }
+        ioLock.withLock { _wakeups &+= 1 }
         guard poll.socketReady else { return nil }
 
         return try ioLock.withLock {
@@ -464,13 +501,16 @@ public final class OwoDaemonHost: @unchecked Sendable {
         case .control(.req(let id, let method, let params)):
             return .request(id: id, method: method, params: params)
         case .control(.notify(let method, let seq, let tsMs, let params)):
-            let sync = _cursor.observeNotify(method: method, seq: seq, params: params)
             if method == "lifecycle.quit" {
                 return .exit(reason: "lifecycle.quit")
             }
             if method == "hub.draining" {
-                lastHubDrainingReconnectMs = parseHubDrainingReconnectMs(params)
+                _lastHubDrainingReconnectMs = parseHubDrainingReconnectMs(params)
                 return .exit(reason: "hub.draining")
+            }
+            let sync = _cursor.observeNotify(method: method, seq: seq, params: params)
+            if sync == .stale && method != "stream.open" {
+                return nil
             }
             return .notify(method: method, seq: seq, tsMs: tsMs, params: params, sync: sync)
         }

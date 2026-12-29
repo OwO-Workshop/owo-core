@@ -21,18 +21,11 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 use crate::client::SyncCursor;
-use crate::clock::{Clock, UptimeClock};
 use crate::codec::{check_json_depth, validate_frame_len};
 use crate::error::{CtlError, ErrorCode, ErrorObject};
-use crate::host::{
-    EventSubscribeSyncOutcome, HostEvent, ResyncSnapshot, StateWatchSyncOutcome,
-};
+use crate::host::HostEvent;
 use crate::io_poll::DirWatcher;
-use crate::model::{
-    Envelope, EventSubscribeParams, EventSubscribeResult, HelloParams, HelloResult, RegisterParams,
-    RegisterResult, ServiceCallParams, StateWatchParams, StateWatchResult, StreamOpenNotify,
-};
-use crate::operate::{ConfigApplyTracker, ForwardedServiceCall, IdempotencyTable};
+use crate::model::{Envelope, HelloParams, HelloResult, RegisterParams, RegisterResult, StreamOpenNotify};
 use crate::peer::{
     PeerAuthPolicy, VerifiedPeer, is_launchd_socket_activation_peer, verify_client_peer_with_policy,
 };
@@ -597,9 +590,6 @@ pub struct TokioDaemonHost {
     pending_inbound: VecDeque<Envelope>,
     pending_exit: Option<SessionExit>,
     drain_unexpected_stream_fds: bool,
-    idempotency: IdempotencyTable,
-    config_tracker: ConfigApplyTracker,
-    clock: UptimeClock,
 }
 
 impl TokioDaemonHost {
@@ -701,9 +691,6 @@ impl TokioDaemonHost {
             pending_inbound: VecDeque::new(),
             pending_exit: None,
             drain_unexpected_stream_fds: true,
-            idempotency: IdempotencyTable::default(),
-            config_tracker: ConfigApplyTracker::new(),
-            clock: UptimeClock,
         })
     }
 
@@ -745,280 +732,6 @@ impl TokioDaemonHost {
     /// Returns a mutable borrow of the owned [`SyncCursor`].
     pub fn cursor_mut(&mut self) -> &mut SyncCursor {
         &mut self.cursor
-    }
-
-    /// Borrows the embedded owner-side [`IdempotencyTable`].
-    #[must_use]
-    pub const fn idempotency(&self) -> &IdempotencyTable {
-        &self.idempotency
-    }
-
-    /// Mutably borrows the embedded owner-side [`IdempotencyTable`].
-    pub fn idempotency_mut(&mut self) -> &mut IdempotencyTable {
-        &mut self.idempotency
-    }
-
-    /// Borrows the embedded [`ConfigApplyTracker`].
-    #[must_use]
-    pub const fn config_tracker(&self) -> &ConfigApplyTracker {
-        &self.config_tracker
-    }
-
-    /// Mutably borrows the embedded [`ConfigApplyTracker`].
-    pub fn config_tracker_mut(&mut self) -> &mut ConfigApplyTracker {
-        &mut self.config_tracker
-    }
-
-    /// Parses an inbound `service.call` and dispatches it synchronously through the embedded
-    /// [`IdempotencyTable`].
-    pub fn dispatch_service_call<F>(
-        &mut self,
-        params: Map<String, Value>,
-        handler: F,
-    ) -> Result<Map<String, Value>, ErrorObject>
-    where
-        F: FnOnce(&ForwardedServiceCall) -> Result<Map<String, Value>, ErrorObject>,
-    {
-        let call = ForwardedServiceCall::from_params_map(params)
-            .map_err(|err| err.to_error_object())?;
-        let now_ms = self.clock.now_ms();
-        self.idempotency.run_call(&call, now_ms, handler)
-    }
-
-    /// Issues an outbound `service.call`, auto-generating a fresh `idempotency_key` when `None`.
-    pub async fn call_service_with_idempotency(
-        &mut self,
-        params: ServiceCallParams,
-        key_prefix: &str,
-    ) -> Result<Map<String, Value>, CtlError> {
-        let keyed = params.with_auto_idempotency_key(key_prefix);
-        keyed.validate()?;
-        let val = serde_json::to_value(&keyed)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize service.call: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "service.call params did not serialize to object".into(),
-            ));
-        };
-        self.call("service.call", map).await
-    }
-
-    /// Publishes `<service_id>.applied_config` AFTER successfully applying config revision `rev`.
-    pub async fn publish_config_applied(
-        &mut self,
-        service_id: &str,
-        rev: u64,
-    ) -> Result<(), CtlError> {
-        let _ = self.config_tracker.record_applied(rev);
-        let pub_params = self.config_tracker.state_publish_params(service_id)?;
-        let val = serde_json::to_value(&pub_params)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize state.publish: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "state.publish params did not serialize to object".into(),
-            ));
-        };
-        self.send_notify("state.publish", map).await
-    }
-
-    /// Publishes `<service_id>.applied_config` with `config_apply_error` while retaining the prior
-    /// `applied_config_rev` unchanged.
-    pub async fn publish_config_apply_error(
-        &mut self,
-        service_id: &str,
-        attempted_rev: Option<u64>,
-        error_msg: &str,
-    ) -> Result<(), CtlError> {
-        let _ = self
-            .config_tracker
-            .record_apply_error(attempted_rev, error_msg);
-        let pub_params = self.config_tracker.state_publish_params(service_id)?;
-        let val = serde_json::to_value(&pub_params)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize state.publish: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "state.publish params did not serialize to object".into(),
-            ));
-        };
-        self.send_notify("state.publish", map).await
-    }
-
-    /// Executes `state.watch` carrying `(hub_epoch, since_seq)` from [`Self::cursor`], automatically
-    /// performing a full snapshot watch (`since_seq: None`) when `resync_required: true` is returned.
-    pub async fn watch_state_with_cursor(
-        &mut self,
-        service_id: Option<String>,
-        key: Option<String>,
-        host_id: Option<String>,
-    ) -> Result<StateWatchSyncOutcome, CtlError> {
-        let active_epoch = self.cursor.hub_epoch().or(self.hello.hub_epoch);
-        let since_seq = self.cursor.since_seq_for_epoch(active_epoch);
-        let watch = StateWatchParams {
-            service_id: service_id.clone(),
-            key: key.clone(),
-            host_id: host_id.clone(),
-            hub_epoch: since_seq.and(active_epoch),
-            since_seq,
-        };
-        watch.validate()?;
-        let val = serde_json::to_value(&watch)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize state.watch: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "state.watch params did not serialize to object".into(),
-            ));
-        };
-        let raw = self.call("state.watch", map).await?;
-        let resync_required = raw
-            .get("resync_required")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let parsed: StateWatchResult = serde_json::from_value(Value::Object(raw))
-            .map_err(|err| CtlError::InvalidFrame(format!("invalid state.watch result: {err}")))?;
-
-        if resync_required && since_seq.is_some() {
-            let full = StateWatchParams {
-                service_id,
-                key,
-                host_id,
-                hub_epoch: None,
-                since_seq: None,
-            };
-            let full_val = serde_json::to_value(&full)
-                .map_err(|err| CtlError::InvalidFrame(format!("serialize state.watch: {err}")))?;
-            let Value::Object(full_map) = full_val else {
-                return Err(CtlError::InvalidFrame(
-                    "state.watch params did not serialize to object".into(),
-                ));
-            };
-            let full_raw = self.call("state.watch", full_map).await?;
-            let full_parsed: StateWatchResult = serde_json::from_value(Value::Object(full_raw))
-                .map_err(|err| {
-                    CtlError::InvalidFrame(format!("invalid state.watch resync result: {err}"))
-                })?;
-            self.cursor
-                .observe_snapshot(full_parsed.hub_epoch.or(active_epoch), full_parsed.seq);
-            return Ok(StateWatchSyncOutcome {
-                result: full_parsed,
-                resync_required: true,
-                did_resync: true,
-            });
-        }
-
-        self.cursor
-            .observe_snapshot(parsed.hub_epoch.or(active_epoch), parsed.seq);
-        Ok(StateWatchSyncOutcome {
-            result: parsed,
-            resync_required,
-            did_resync: resync_required,
-        })
-    }
-
-    /// Executes `events.subscribe` carrying `(hub_epoch, since_seq)` from [`Self::cursor`].
-    pub async fn subscribe_events_with_cursor(
-        &mut self,
-        topics: Vec<String>,
-    ) -> Result<EventSubscribeSyncOutcome, CtlError> {
-        let active_epoch = self.cursor.hub_epoch().or(self.hello.hub_epoch);
-        let since_seq = self.cursor.since_seq_for_epoch(active_epoch);
-        let sub = EventSubscribeParams {
-            topics,
-            hub_epoch: since_seq.and(active_epoch),
-            since_seq,
-            extra: Map::new(),
-        };
-        sub.validate()?;
-        let val = serde_json::to_value(&sub)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize events.subscribe: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "events.subscribe params did not serialize to object".into(),
-            ));
-        };
-        let raw = self.call("events.subscribe", map).await?;
-        let resync_required = raw
-            .get("resync_required")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let parsed: EventSubscribeResult = serde_json::from_value(Value::Object(raw))
-            .map_err(|err| {
-                CtlError::InvalidFrame(format!("invalid events.subscribe result: {err}"))
-            })?;
-        if resync_required {
-            self.cursor.mark_resync_required();
-        } else {
-            self.cursor
-                .observe_snapshot(parsed.hub_epoch.or(active_epoch), parsed.seq);
-        }
-        Ok(EventSubscribeSyncOutcome {
-            result: parsed,
-            resync_required,
-        })
-    }
-
-    /// Performs full transition-gap recovery (`state.watch` with `since_seq: None` + `config.get`)
-    /// and clears `cursor.resync_required`.
-    pub async fn resync_state_and_config(
-        &mut self,
-        watch_filters: &[(Option<String>, Option<String>)],
-    ) -> Result<ResyncSnapshot, CtlError> {
-        let active_epoch = self.cursor.hub_epoch().or(self.hello.hub_epoch);
-        let mut state_entries = Vec::new();
-        let mut latest_epoch = active_epoch;
-        let mut latest_seq = self.cursor.last_seen_seq();
-
-        for (svc, key) in watch_filters {
-            let watch = StateWatchParams {
-                service_id: svc.clone(),
-                key: key.clone(),
-                host_id: None,
-                hub_epoch: None,
-                since_seq: None,
-            };
-            watch.validate()?;
-            let val = serde_json::to_value(&watch)
-                .map_err(|err| CtlError::InvalidFrame(format!("serialize state.watch: {err}")))?;
-            let Value::Object(map) = val else {
-                return Err(CtlError::InvalidFrame(
-                    "state.watch params did not serialize to object".into(),
-                ));
-            };
-            let raw = self.call("state.watch", map).await?;
-            let parsed: StateWatchResult = serde_json::from_value(Value::Object(raw))
-                .map_err(|err| {
-                    CtlError::InvalidFrame(format!("invalid state.watch resync result: {err}"))
-                })?;
-            if let Some(ep) = parsed.hub_epoch.filter(|&e| e > 0) {
-                latest_epoch = Some(ep);
-            }
-            if let Some(seq) = parsed.seq.filter(|&s| s > 0) {
-                latest_seq = Some(latest_seq.map_or(seq, |prev| prev.max(seq)));
-            }
-            state_entries.extend(parsed.snapshot);
-        }
-
-        let (config, config_rev) = match self.call("config.get", Map::new()).await {
-            Ok(cfg_res) => {
-                let rev = cfg_res
-                    .get("config_rev")
-                    .and_then(Value::as_u64)
-                    .or_else(|| cfg_res.get("generation").and_then(Value::as_u64));
-                let cfg_map = cfg_res
-                    .get("config")
-                    .and_then(Value::as_object)
-                    .cloned();
-                (cfg_map, rev)
-            }
-            Err(CtlError::Remote(_)) => (None, None),
-            Err(err) => return Err(err),
-        };
-
-        self.cursor.observe_snapshot(latest_epoch, latest_seq);
-        Ok(ResyncSnapshot {
-            state_entries,
-            config,
-            config_rev,
-        })
     }
 
     /// Consumes the host and returns its updated [`SyncCursor`] for reconnect continuity.

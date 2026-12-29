@@ -133,11 +133,11 @@ public enum OwoIdempotency {
         return String(key.prefix(MAX_IDEMPOTENCY_KEY_LEN))
     }
 
-    /// Validates a wire `idempotency_key` (`1..=128` printable ASCII bytes, no control chars).
+    /// Validates a wire `idempotency_key` (`1..=128` printable ASCII bytes, no control or non-ASCII bytes).
     public static func validateKey(_ key: String) throws {
         let utf8 = key.utf8
         if utf8.isEmpty || utf8.count > MAX_IDEMPOTENCY_KEY_LEN
-            || utf8.contains(where: { $0 < 0x20 || $0 == 0x7F })
+            || utf8.contains(where: { $0 < 0x20 || $0 > 0x7E })
         {
             throw OwoCtlError.invalidParams(
                 "invalid idempotency_key: expected 1..=128 printable ASCII bytes"
@@ -166,7 +166,8 @@ public struct OwoCallerIdentity: Codable, Sendable, Equatable, Hashable {
         self.role = role
     }
 
-    /// Returns a stable canonical string keying `(role, service_id, pid)` across reconnects.
+    /// Returns a stable canonical string keying `(role, service_id)` across reconnects and
+    /// cross-process same-UID CLI retries (omitting ephemeral OS PID, `F-08`).
     public func canonicalKey() -> String {
         let roleText: String
         switch role {
@@ -175,8 +176,7 @@ public struct OwoCallerIdentity: Codable, Sendable, Equatable, Hashable {
         case nil: roleText = "unknown"
         }
         let svc = serviceId ?? "-"
-        let pidVal = pid ?? 0
-        return "\(roleText):\(svc):\(pidVal)"
+        return "\(roleText):\(svc)"
     }
 }
 
@@ -453,7 +453,11 @@ public final class IdempotencyTable: @unchecked Sendable {
         error: ErrorObject,
         nowMonoMs: UInt64
     ) {
-        if error.retryable || error.code == .approvalRequired {
+        if error.retryable
+            || error.code == .approvalRequired
+            || error.code == .timeout
+            || error.code == .unavailable
+        {
             abort(reservation)
             return
         }
@@ -497,13 +501,12 @@ public final class IdempotencyTable: @unchecked Sendable {
             return .failure(err)
         case .execute(let reservation):
             let outcome = handler(call)
-            let doneMs = monotonicUptimeMs()
             switch outcome {
             case .success(let res):
-                completeOk(reservation, result: res, nowMonoMs: doneMs)
+                completeOk(reservation, result: res, nowMonoMs: nowMonoMs)
                 return .success(res)
             case .failure(let err):
-                completeErr(reservation, error: err, nowMonoMs: doneMs)
+                completeErr(reservation, error: err, nowMonoMs: nowMonoMs)
                 return .failure(err)
             }
         }
@@ -535,12 +538,8 @@ public final class IdempotencyTable: @unchecked Sendable {
         }) {
             let victim = order.remove(at: idx)
             entries.removeValue(forKey: victim)
-            return
         }
-        if !order.isEmpty {
-            let victim = order.removeFirst()
-            entries.removeValue(forKey: victim)
-        }
+        // Never evict active `.inFlight` reservations (`F-13`).
     }
 }
 
@@ -575,6 +574,19 @@ public struct ConfigApplyTracker: Sendable, Equatable {
         failedConfigRev = nil
         configApplyError = nil
         return payloadMap()
+    }
+
+    /// Advances `appliedConfigRev` for an unrelated config change ONLY when no
+    /// `configApplyError` is active (`H5` / `Ponytail #8`), returning `true` if updated.
+    @discardableResult
+    public mutating func recordUnrelatedRevIfClean(rev: UInt64) -> Bool {
+        guard configApplyError == nil else { return false }
+        if let prev = appliedConfigRev {
+            appliedConfigRev = max(prev, rev)
+        } else {
+            appliedConfigRev = rev
+        }
+        return true
     }
 
     @discardableResult
@@ -621,14 +633,215 @@ public struct ConfigApplyTracker: Sendable, Equatable {
     private static func sanitizeSingleLineError(_ raw: String, maxBytes: Int) -> String {
         var result = String()
         var byteCount = 0
-        for scalar in raw.unicodeScalars {
-            let mapped: UnicodeScalar = (scalar.value < 0x20 || scalar.value == 0x7F) ? " " : scalar
+        let scalars = Array(raw.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            // Strip ANSI CSI (`ESC [ ... final`) and OSC (`ESC ] ... BEL/ST`) escape sequences.
+            if s.value == 0x1B, i + 1 < scalars.count {
+                let next = scalars[i + 1].value
+                if next == 0x5B { // CSI '['
+                    i += 2
+                    while i < scalars.count && !(0x40...0x7E).contains(scalars[i].value) {
+                        i += 1
+                    }
+                    if i < scalars.count { i += 1 }
+                    continue
+                } else if next == 0x5D { // OSC ']'
+                    i += 2
+                    while i < scalars.count {
+                        if scalars[i].value == 0x07 {
+                            i += 1
+                            break
+                        }
+                        if scalars[i].value == 0x1B, i + 1 < scalars.count, scalars[i + 1].value == 0x5C {
+                            i += 2
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+            }
+            let mapped: UnicodeScalar = (s.value < 0x20 || s.value == 0x7F) ? " " : s
             let scalarLen = mapped.utf8.count
             if byteCount + scalarLen > maxBytes { break }
             result.unicodeScalars.append(mapped)
             byteCount += scalarLen
+            i += 1
         }
         let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "config apply failed" : trimmed
+    }
+}
+
+// MARK: - Hardened Pillar 5 Local Approval Store (`BR-04`)
+
+/// Hardened (`0700` dir, `0600` file, `O_NOFOLLOW`, `dirfd`+`openat`+`renameat`) local owner
+/// Pillar 5 approval store matching `owo_ctl::approve_pending_record`.
+public enum OwoApprovalStore {
+    private static let maxRecordBytes = 16 * 1024
+
+    /// Derives `<hub_root>/approvals` from a connected `owod.sock` path (`<home>/global/run/owod.sock`
+    /// -> `<home>/global/approvals`; isolated temp hub `<dir>/owod.sock` -> `<dir>/approvals`).
+    public static func approvalsDir(forSocketPath socketPath: String?) -> URL {
+        if let socketPath, !socketPath.isEmpty {
+            let sockURL = URL(fileURLWithPath: socketPath, isDirectory: false)
+            let parent = sockURL.deletingLastPathComponent()
+            if parent.lastPathComponent == "run" {
+                return parent.deletingLastPathComponent().appendingPathComponent("approvals", isDirectory: true)
+            }
+            return parent.appendingPathComponent("approvals", isDirectory: true)
+        }
+        let env = ProcessInfo.processInfo.environment
+        if let owoHome = env["OWO_HOME"], !owoHome.isEmpty {
+            return URL(fileURLWithPath: owoHome, isDirectory: true)
+                .appendingPathComponent("global/approvals", isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".owo/global/approvals", isDirectory: true)
+    }
+
+    /// Transitions a `pending` Pillar 5 approval record `<approvalsDir>/<approvalId>.json` to
+    /// `approved` using `O_DIRECTORY | O_NOFOLLOW` `dirfd`, `openat`, and atomic `renameat`.
+    public static func approvePendingRecord(
+        approvalsDir: URL,
+        approvalId: String
+    ) throws {
+        guard isValidApprovalId(approvalId) else {
+            throw OwoCtlError.invalidParams("invalid approval_id '\(approvalId)'")
+        }
+        let dirFd = Darwin.open(
+            approvalsDir.path,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        )
+        guard dirFd >= 0 else {
+            throw OwoCtlError.ioError(
+                context: "open approvals dir",
+                code: errno,
+                message: String(cString: strerror(errno))
+            )
+        }
+        defer { Darwin.close(dirFd) }
+
+        var dirStat = stat()
+        guard Darwin.fstat(dirFd, &dirStat) == 0 else {
+            throw OwoCtlError.ioError(
+                context: "fstat approvals dir",
+                code: errno,
+                message: String(cString: strerror(errno))
+            )
+        }
+        let uid = Darwin.geteuid()
+        guard dirStat.st_uid == uid, (dirStat.st_mode & 0o077) == 0 else {
+            throw OwoCtlError.peerAuth("approvals directory must be owned by current UID with mode 0700")
+        }
+
+        let filename = "\(approvalId).json"
+        let fileFd = Darwin.openat(dirFd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fileFd >= 0 else {
+            throw OwoCtlError.ioError(
+                context: "openat approval record",
+                code: errno,
+                message: String(cString: strerror(errno))
+            )
+        }
+        defer { Darwin.close(fileFd) }
+
+        var fileStat = stat()
+        guard Darwin.fstat(fileFd, &fileStat) == 0 else {
+            throw OwoCtlError.ioError(
+                context: "fstat approval record",
+                code: errno,
+                message: String(cString: strerror(errno))
+            )
+        }
+        guard (fileStat.st_mode & S_IFMT) == S_IFREG,
+              fileStat.st_uid == uid,
+              (fileStat.st_mode & 0o077) == 0,
+              fileStat.st_size <= maxRecordBytes
+        else {
+            throw OwoCtlError.peerAuth("approval record failed regular-file / 0600 / size checks")
+        }
+
+        var rawData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fileFd, &buf, buf.count)
+            if n < 0 {
+                throw OwoCtlError.ioError(
+                    context: "read approval record",
+                    code: errno,
+                    message: String(cString: strerror(errno))
+                )
+            }
+            if n == 0 { break }
+            if rawData.count + n > maxRecordBytes {
+                throw OwoCtlError.invalidFrame("approval record exceeded 16 KiB limit")
+            }
+            rawData.append(buf, count: n)
+        }
+
+        var record = try JSONDecoder().decode([String: JSONValue].self, from: rawData)
+        guard record["status"]?.stringValue == "pending" else {
+            throw OwoCtlError.invalidParams("approval record '\(approvalId)' is not pending")
+        }
+        record["status"] = .string("approved")
+
+        let encoded = try JSONEncoder().encode(record)
+        let tmpName = ".\(approvalId).\(Darwin.getpid()).\(UUID().uuidString.prefix(8)).tmp"
+        let tmpFd = Darwin.openat(
+            dirFd,
+            tmpName,
+            O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        guard tmpFd >= 0 else {
+            throw OwoCtlError.ioError(
+                context: "openat approval tmp",
+                code: errno,
+                message: String(cString: strerror(errno))
+            )
+        }
+        var writeOk = false
+        defer {
+            Darwin.close(tmpFd)
+            if !writeOk {
+                _ = Darwin.unlinkat(dirFd, tmpName, 0)
+            }
+        }
+        try encoded.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < encoded.count {
+                let n = Darwin.write(tmpFd, base.advanced(by: written), encoded.count - written)
+                if n <= 0 {
+                    throw OwoCtlError.ioError(
+                        context: "write approval tmp",
+                        code: errno,
+                        message: String(cString: strerror(errno))
+                    )
+                }
+                written += n
+            }
+        }
+        _ = Darwin.fsync(tmpFd)
+        guard Darwin.renameat(dirFd, tmpName, dirFd, filename) == 0 else {
+            throw OwoCtlError.ioError(
+                context: "renameat approval record",
+                code: errno,
+                message: String(cString: strerror(errno))
+            )
+        }
+        writeOk = true
+    }
+
+    private static func isValidApprovalId(_ value: String) -> Bool {
+        guard value.hasPrefix("apr_") else { return false }
+        let suffix = value.dropFirst(4)
+        guard (16...64).contains(suffix.count) else { return false }
+        return suffix.utf8.allSatisfy { b in
+            (0x30...0x39).contains(b) || (0x61...0x66).contains(b)
+        }
     }
 }

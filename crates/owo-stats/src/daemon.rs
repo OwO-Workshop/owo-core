@@ -304,26 +304,53 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         sampler: M,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<(Self, WakeHandle), StatsError> {
-        Self::connect_with_cursor(
+        Self::connect_with_cursor_and_idempotency(
             socket_path,
             connect_timeout,
             config,
             sync_cadence_from_hub,
             sampler,
             clock,
-            SyncCursor::new(),
+            (SyncCursor::new(), owo_ctl::IdempotencyTable::default()),
         )
+        .map_err(|boxed| boxed.0)
     }
 
-    fn connect_with_cursor(
+    fn connect_with_cursor_and_idempotency(
         socket_path: &Path,
         connect_timeout: Duration,
         config: StatsConfig,
         sync_cadence_from_hub: bool,
         sampler: M,
         clock: Arc<dyn Clock + Send + Sync>,
+        state: (SyncCursor, owo_ctl::IdempotencyTable),
+    ) -> Result<(Self, WakeHandle), Box<(StatsError, owo_ctl::IdempotencyTable)>> {
+        let (cursor, idempotency) = state;
+        let mut idem_opt = Some(idempotency);
+        match Self::connect_with_cursor_inner(
+            socket_path,
+            connect_timeout,
+            (config, sync_cadence_from_hub),
+            sampler,
+            clock,
+            cursor,
+            &mut idem_opt,
+        ) {
+            Ok(pair) => Ok(pair),
+            Err(err) => Err(Box::new((err, idem_opt.unwrap_or_default()))),
+        }
+    }
+
+    fn connect_with_cursor_inner(
+        socket_path: &Path,
+        connect_timeout: Duration,
+        cfg_opts: (StatsConfig, bool),
+        sampler: M,
+        clock: Arc<dyn Clock + Send + Sync>,
         cursor: SyncCursor,
+        idem_opt: &mut Option<owo_ctl::IdempotencyTable>,
     ) -> Result<(Self, WakeHandle), StatsError> {
+        let (config, sync_cadence_from_hub) = cfg_opts;
         let pid = std::process::id().max(1);
         let hello = HelloParams::product(
             SERVICE_ID,
@@ -338,6 +365,9 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             &hello,
             cursor,
         )?;
+        if let Some(idem) = idem_opt.take() {
+            host = host.with_idempotency(idem);
+        }
         host.set_drain_unexpected_stream_fds(true);
 
         let watch_out = host.watch_state_with_cursor(None, None, None)?;
@@ -568,32 +598,44 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         .with_socket_path(socket_path);
 
         let cursor_slot = std::cell::RefCell::new(SyncCursor::new());
+        let idempotency_slot = std::cell::RefCell::new(owo_ctl::IdempotencyTable::default());
         let exit = runner.run(
             shutdown,
-            || match Self::connect_with_cursor(
-                socket_path,
-                Duration::from_secs(5),
-                config,
-                sync_cadence_from_hub,
-                sampler_factory(),
-                Arc::clone(&clock),
-                cursor_slot.borrow().clone(),
-            ) {
-                Ok(pair) => {
-                    last_logged_err = None;
-                    Ok(Some(pair))
-                }
-                Err(StatsError::Ctl(err)) => {
-                    let msg = err.to_string();
-                    if last_logged_err.as_deref() != Some(msg.as_str()) {
-                        eprintln!("owo-stats: hub connect/register failed (will retry): {msg}");
-                        last_logged_err = Some(msg);
+            || {
+                let idem = std::mem::take(&mut *idempotency_slot.borrow_mut());
+                match Self::connect_with_cursor_and_idempotency(
+                    socket_path,
+                    Duration::from_secs(5),
+                    config,
+                    sync_cadence_from_hub,
+                    sampler_factory(),
+                    Arc::clone(&clock),
+                    (cursor_slot.borrow().clone(), idem),
+                ) {
+                    Ok(pair) => {
+                        last_logged_err = None;
+                        Ok(Some(pair))
                     }
-                    Err(err)
-                }
-                Err(err) => {
-                    *fatal_error.borrow_mut() = Some(err);
-                    Ok(None)
+                    Err(boxed) => {
+                        let (err, idem_back) = *boxed;
+                        *idempotency_slot.borrow_mut() = idem_back;
+                        match err {
+                            StatsError::Ctl(err) => {
+                                let msg = err.to_string();
+                                if last_logged_err.as_deref() != Some(msg.as_str()) {
+                                    eprintln!(
+                                        "owo-stats: hub connect/register failed (will retry): {msg}"
+                                    );
+                                    last_logged_err = Some(msg);
+                                }
+                                Err(err)
+                            }
+                            err => {
+                                *fatal_error.borrow_mut() = Some(err);
+                                Ok(None)
+                            }
+                        }
+                    }
                 }
             },
             |maybe_pair| {
@@ -624,7 +666,9 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                         SessionExit::Shutdown
                     }
                 };
-                *cursor_slot.borrow_mut() = daemon.host.cursor().clone();
+                let (cursor, idem) = daemon.host.into_cursor_and_idempotency();
+                *cursor_slot.borrow_mut() = cursor;
+                *idempotency_slot.borrow_mut() = idem;
                 if let Some(slot) = signal_wake_fd {
                     slot.store(-1, Ordering::Release);
                 }
@@ -744,7 +788,9 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                 }
             }
         } else if let Some(r) = rev {
-            let _ = self.host.publish_config_applied(SERVICE_ID, r);
+            let _ = self
+                .host
+                .publish_unrelated_config_rev_if_clean(SERVICE_ID, r);
         }
         Ok(())
     }
@@ -779,6 +825,16 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                     );
                     return Ok(());
                 }
+            } else if snap.config.is_some() {
+                // Reset to default cadence when `stats.cadence_ms` was removed/reverted (`F-15`).
+                let default_ms = StatsConfig::default().cadence_ms;
+                if self
+                    .engine
+                    .set_cadence_ms(default_ms, self.clock.now_ms())
+                    .is_ok()
+                {
+                    self.publish_state_notify()?;
+                }
             }
         }
         if let Some(rev) = snap.config_rev {
@@ -807,14 +863,10 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                             self.publish_state_notify()?;
                         }
                     }
-                } else if method == "config.changed" {
-                    self.apply_config_changed(&params)?;
-                } else if matches!(method.as_str(), "event.emit" | "events.emit")
-                    && params.get("topic").and_then(Value::as_str) == Some("config.changed")
+                } else if let Some(payload) =
+                    owo_ctl::extract_config_changed_payload(&method, &params)
                 {
-                    if let Some(payload) = params.get("payload").and_then(Value::as_object) {
-                        self.apply_config_changed(payload)?;
-                    }
+                    self.apply_config_changed(payload)?;
                 }
                 Ok(None)
             }
@@ -849,38 +901,25 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         req_id: u64,
         params: Map<String, Value>,
     ) -> Result<(), StatsError> {
-        if let Some(sid_val) = params.get("service_id") {
-            if sid_val.as_str() != Some(SERVICE_ID) {
-                self.host.reply_err(
-                    req_id,
-                    StatsError::InvalidParams(format!(
-                        "unexpected target service_id, expected '{SERVICE_ID}'"
-                    ))
-                    .to_error_object(),
-                )?;
+        let parsed = match owo_ctl::ForwardedServiceCall::from_params_map(params.clone()) {
+            Ok(c) => c,
+            Err(err) => {
+                self.host.reply_err(req_id, err.to_error_object())?;
                 return Ok(());
             }
+        };
+        if parsed.service_id != SERVICE_ID {
+            self.host.reply_err(
+                req_id,
+                StatsError::InvalidParams(format!(
+                    "unexpected target service_id '{}', expected '{SERVICE_ID}'",
+                    parsed.service_id
+                ))
+                .to_error_object(),
+            )?;
+            return Ok(());
         }
-
-        if let Some(args_val) = params.get("arguments") {
-            if !args_val.is_null() && !args_val.is_object() {
-                self.host.reply_err(
-                    req_id,
-                    StatsError::InvalidParams(
-                        "service.call arguments must be a JSON object".into(),
-                    )
-                    .to_error_object(),
-                )?;
-                return Ok(());
-            }
-        }
-
-        let action = params
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let normalized = action.strip_prefix("stats.").unwrap_or(action);
-
+        let normalized = parsed.action.strip_prefix("stats.").unwrap_or(&parsed.action);
         if normalized == "sync_state" {
             let get_params = to_json_map(&StateGetParams {
                 service_id: None,
@@ -901,13 +940,6 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         let mut state_dirty = false;
         let engine = &mut self.engine;
         let outcome = self.host.dispatch_service_call(params, |call| {
-            if call.service_id != SERVICE_ID {
-                return Err(StatsError::InvalidParams(format!(
-                    "unexpected target service_id '{}', expected '{SERVICE_ID}'",
-                    call.service_id
-                ))
-                .to_error_object());
-            }
             match engine.dispatch_action(&call.action, &call.arguments, now) {
                 Ok(out) => {
                     state_dirty = out.state_dirty;

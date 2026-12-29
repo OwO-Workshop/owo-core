@@ -17,14 +17,13 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 
 use crate::client::{CtlClient, DaemonSession, SyncCursor, SyncStep};
-use crate::clock::{Clock, UptimeClock};
+use crate::clock::UptimeClock;
 use crate::codec::{read_frame, write_frame};
 use crate::error::{CtlError, ErrorCode, ErrorObject};
 use crate::io_poll::{FdPoller, FdPollerWaker, PollEvent, drain_wake_fd};
 use crate::model::{
     Envelope, EventSubscribeParams, EventSubscribeResult, HelloParams, HelloResult, RegisterParams,
-    RegisterResult, ServiceCallParams, StateEntry, StateWatchParams, StateWatchResult,
-    StreamOpenNotify,
+    RegisterResult, StateEntry, StateWatchParams, StateWatchResult, StreamOpenNotify,
 };
 use crate::operate::{ConfigApplyTracker, ForwardedServiceCall, IdempotencyTable};
 use crate::peer::PeerAuthPolicy;
@@ -87,8 +86,7 @@ pub enum StepAction {
     Exit(SessionExit),
 }
 
-/// Outcome returned by [`DaemonHost::watch_state_with_cursor`] /
-/// [`crate::tokio_host::TokioDaemonHost::watch_state_with_cursor`].
+/// Outcome returned by [`DaemonHost::watch_state_with_cursor`].
 #[derive(Debug, Clone)]
 pub struct StateWatchSyncOutcome {
     pub result: StateWatchResult,
@@ -96,8 +94,7 @@ pub struct StateWatchSyncOutcome {
     pub did_resync: bool,
 }
 
-/// Outcome returned by [`DaemonHost::subscribe_events_with_cursor`] /
-/// [`crate::tokio_host::TokioDaemonHost::subscribe_events_with_cursor`].
+/// Outcome returned by [`DaemonHost::subscribe_events_with_cursor`].
 #[derive(Debug, Clone)]
 pub struct EventSubscribeSyncOutcome {
     pub result: EventSubscribeResult,
@@ -260,26 +257,23 @@ impl<S: Read + Write> DaemonHost<S> {
         &mut self.cursor
     }
 
-    /// Borrows the embedded owner-side [`IdempotencyTable`].
+    /// Injects a persisted owner-side [`IdempotencyTable`] across reconnects.
     #[must_use]
-    pub const fn idempotency(&self) -> &IdempotencyTable {
-        &self.idempotency
+    pub fn with_idempotency(mut self, idempotency: IdempotencyTable) -> Self {
+        self.idempotency = idempotency;
+        self
+    }
+
+    /// Consumes the host and returns its updated [`SyncCursor`] and [`IdempotencyTable`]
+    /// for reconnect continuity across `hub.draining` and hub restarts.
+    #[must_use]
+    pub fn into_cursor_and_idempotency(self) -> (SyncCursor, IdempotencyTable) {
+        (self.cursor, self.idempotency)
     }
 
     /// Mutably borrows the embedded owner-side [`IdempotencyTable`].
     pub fn idempotency_mut(&mut self) -> &mut IdempotencyTable {
         &mut self.idempotency
-    }
-
-    /// Borrows the embedded [`ConfigApplyTracker`].
-    #[must_use]
-    pub const fn config_tracker(&self) -> &ConfigApplyTracker {
-        &self.config_tracker
-    }
-
-    /// Mutably borrows the embedded [`ConfigApplyTracker`].
-    pub fn config_tracker_mut(&mut self) -> &mut ConfigApplyTracker {
-        &mut self.config_tracker
     }
 
     /// Parses an inbound `service.call` and dispatches it through the embedded bounded
@@ -295,42 +289,28 @@ impl<S: Read + Write> DaemonHost<S> {
     {
         let call = ForwardedServiceCall::from_params_map(params)
             .map_err(|err| err.to_error_object())?;
-        let now_ms = self.clock.now_ms();
-        self.idempotency.run_call(&call, now_ms, handler)
-    }
-
-    /// Issues an outbound `service.call`, automatically generating a fresh `idempotency_key` when
-    /// `params.idempotency_key` is `None` (preserving caller-supplied keys on explicit retry).
-    pub fn call_service_with_idempotency(
-        &mut self,
-        params: ServiceCallParams,
-        key_prefix: &str,
-    ) -> Result<Map<String, Value>, CtlError> {
-        let keyed = params.with_auto_idempotency_key(key_prefix);
-        keyed.validate()?;
-        let val = serde_json::to_value(&keyed)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize service.call: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "service.call params did not serialize to object".into(),
-            ));
-        };
-        self.call("service.call", map)
+        self.idempotency
+            .run_call_with_clock(&call, &self.clock, handler)
     }
 
     /// Publishes `<service_id>.applied_config` to `StateTable` AFTER the product has successfully
     /// applied configuration revision `rev`, clearing any prior `config_apply_error`.
     pub fn publish_config_applied(&mut self, service_id: &str, rev: u64) -> Result<(), CtlError> {
         let _ = self.config_tracker.record_applied(rev);
-        let pub_params = self.config_tracker.state_publish_params(service_id)?;
-        let val = serde_json::to_value(&pub_params)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize state.publish: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "state.publish params did not serialize to object".into(),
-            ));
-        };
-        self.send_notify("state.publish", map)
+        self.send_applied_config_state(service_id)
+    }
+
+    /// Advances `<service_id>.applied_config` on an unrelated `config.changed` rev bump ONLY when
+    /// no prior `config_apply_error` is active (preserving visible drift until reload succeeds).
+    pub fn publish_unrelated_config_rev_if_clean(
+        &mut self,
+        service_id: &str,
+        rev: u64,
+    ) -> Result<(), CtlError> {
+        if self.config_tracker.record_unrelated_rev_if_clean(rev).is_none() {
+            return Ok(());
+        }
+        self.send_applied_config_state(service_id)
     }
 
     /// Publishes `<service_id>.applied_config` to `StateTable` with `config_apply_error` while
@@ -344,6 +324,10 @@ impl<S: Read + Write> DaemonHost<S> {
         let _ = self
             .config_tracker
             .record_apply_error(attempted_rev, error_msg);
+        self.send_applied_config_state(service_id)
+    }
+
+    fn send_applied_config_state(&mut self, service_id: &str) -> Result<(), CtlError> {
         let pub_params = self.config_tracker.state_publish_params(service_id)?;
         let val = serde_json::to_value(&pub_params)
             .map_err(|err| CtlError::InvalidFrame(format!("serialize state.publish: {err}")))?;
@@ -427,8 +411,9 @@ impl<S: Read + Write> DaemonHost<S> {
         })
     }
 
-    /// Executes `events.subscribe` carrying `(hub_epoch, since_seq)` from [`Self::cursor`] and
-    /// updates cursor tracking based on the returned `(hub_epoch, seq, resync_required)`.
+    /// Executes `events.subscribe` carrying `(hub_epoch, since_seq)` from [`Self::cursor`],
+    /// buffers any in-window `replayed_events` into the inbound queue for ordered delivery, and
+    /// updates cursor tracking based on `(hub_epoch, seq, resync_required)`.
     pub fn subscribe_events_with_cursor(
         &mut self,
         topics: Vec<String>,
@@ -454,13 +439,38 @@ impl<S: Read + Write> DaemonHost<S> {
             .get("resync_required")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let replayed: Vec<Map<String, Value>> = raw
+            .get("replayed_events")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_object().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
         let parsed: EventSubscribeResult = serde_json::from_value(Value::Object(raw))
             .map_err(|err| {
                 CtlError::InvalidFrame(format!("invalid events.subscribe result: {err}"))
             })?;
+        let has_replayed = !replayed.is_empty();
+        for mut ev in replayed {
+            let ev_seq = ev.get("seq").and_then(Value::as_u64);
+            let ev_ts = ev.get("ts_ms").and_then(Value::as_u64);
+            if !ev.contains_key("hub_epoch")
+                && let Some(ep) = parsed.hub_epoch.or(active_epoch)
+            {
+                ev.insert("hub_epoch".to_owned(), Value::from(ep));
+            }
+            self.pending_inbound.push_back(Envelope::Notify {
+                method: "event.emit".to_owned(),
+                seq: ev_seq,
+                ts_ms: ev_ts,
+                params: ev,
+            });
+        }
         if resync_required {
             self.cursor.mark_resync_required();
-        } else {
+        } else if !has_replayed {
             self.cursor
                 .observe_snapshot(parsed.hub_epoch.or(active_epoch), parsed.seq);
         }
@@ -472,15 +482,14 @@ impl<S: Read + Write> DaemonHost<S> {
 
     /// Executes full transition-gap recovery: issues full-snapshot `state.watch` (`since_seq: None`)
     /// for each filter in `watch_filters` (or skips state watch when empty) plus `config.get`,
-    /// clearing `cursor.resync_required` and returning converged state and config snapshots.
+    /// clearing `cursor.resync_required` ONLY when recovery succeeds without epoch/seq poisoning.
     pub fn resync_state_and_config(
         &mut self,
         watch_filters: &[(Option<String>, Option<String>)],
     ) -> Result<ResyncSnapshot, CtlError> {
-        let active_epoch = self.cursor.hub_epoch().or(self.hello.hub_epoch);
         let mut state_entries = Vec::new();
-        let mut latest_epoch = active_epoch;
-        let mut latest_seq = self.cursor.last_seen_seq();
+        let mut latest_epoch = self.cursor.hub_epoch().or(self.hello.hub_epoch);
+        let mut latest_seq: Option<u64> = None;
 
         for (svc, key) in watch_filters {
             let watch = StateWatchParams {
@@ -503,8 +512,11 @@ impl<S: Read + Write> DaemonHost<S> {
                 .map_err(|err| {
                     CtlError::InvalidFrame(format!("invalid state.watch resync result: {err}"))
                 })?;
-            if let Some(ep) = parsed.hub_epoch.filter(|&e| e > 0) {
+            if let Some(ep) = parsed.hub_epoch.filter(|&e| e > 0)
+                && latest_epoch != Some(ep)
+            {
                 latest_epoch = Some(ep);
+                latest_seq = None;
             }
             if let Some(seq) = parsed.seq.filter(|&s| s > 0) {
                 latest_seq = Some(latest_seq.map_or(seq, |prev| prev.max(seq)));
@@ -512,23 +524,23 @@ impl<S: Read + Write> DaemonHost<S> {
             state_entries.extend(parsed.snapshot);
         }
 
-        let (config, config_rev) = match self.call("config.get", Map::new()) {
-            Ok(cfg_res) => {
-                let rev = cfg_res
-                    .get("config_rev")
-                    .and_then(Value::as_u64)
-                    .or_else(|| cfg_res.get("generation").and_then(Value::as_u64));
-                let cfg_map = cfg_res
-                    .get("config")
-                    .and_then(Value::as_object)
-                    .cloned();
-                (cfg_map, rev)
-            }
-            Err(CtlError::Remote(_)) => (None, None),
-            Err(err) => return Err(err),
-        };
+        let cfg_res = self.call("config.get", Map::new())?;
+        let config_rev = cfg_res
+            .get("config_rev")
+            .and_then(Value::as_u64)
+            .or_else(|| cfg_res.get("generation").and_then(Value::as_u64));
+        let config = cfg_res
+            .get("config")
+            .and_then(Value::as_object)
+            .cloned();
 
-        self.cursor.observe_snapshot(latest_epoch, latest_seq);
+        // Reset cursor cleanly to the converged snapshot (if no state.watch ran, clear stale seq).
+        if watch_filters.is_empty() {
+            self.cursor.on_reconnect(latest_epoch);
+            self.cursor.clear_resync();
+        } else {
+            self.cursor.observe_snapshot(latest_epoch, latest_seq);
+        }
         Ok(ResyncSnapshot {
             state_entries,
             config,
@@ -837,6 +849,9 @@ impl<S: Read + Write> DaemonHost<S> {
                         continue;
                     }
                     let sync = self.cursor.observe_notify(&method, seq, &params);
+                    if matches!(sync, SyncStep::Stale) {
+                        continue;
+                    }
                     return Ok(HostEvent::Notify {
                         method,
                         seq,

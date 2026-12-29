@@ -114,7 +114,7 @@ def command_names_from_ability(payload: object) -> list[str]:
     return names
 
 
-LIFECYCLE_PREFIXES = ("lifecycle.", "update.")
+LIFECYCLE_PREFIXES = ("lifecycle.", "update.", "bridge.")
 
 
 def service_control_actions(service: str, names: list[str]) -> list[str]:
@@ -130,7 +130,7 @@ def service_control_actions(service: str, names: list[str]) -> list[str]:
             unexpected.append(name)
     if unexpected:
         raise SpecError(
-            f"{service}: dump contains commands outside {service}.* / lifecycle.* / update.*: "
+            f"{service}: dump contains commands outside {service}.* / lifecycle.* / update.* / bridge.*: "
             + ", ".join(unexpected)
         )
     if not kept:

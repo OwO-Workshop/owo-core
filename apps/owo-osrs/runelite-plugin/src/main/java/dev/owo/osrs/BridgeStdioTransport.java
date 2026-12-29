@@ -319,6 +319,19 @@ public final class BridgeStdioTransport {
             observeSnapshotCursor(OwoCtlFrameCodec.optObject(resyncRes, "result"));
             collectWatchSnapshot(resyncRes, initialSnapshots);
         } else {
+            // Enqueue any in-window replayed events BEFORE advancing cursor so they are never
+            // silently dropped across reconnects (`F-05`).
+            if (subResult != null && subResult.has("replayed_events") && subResult.get("replayed_events").isJsonArray()) {
+                for (JsonElement elem : subResult.getAsJsonArray("replayed_events")) {
+                    if (elem != null && elem.isJsonObject()) {
+                        JsonObject synthetic = new JsonObject();
+                        synthetic.addProperty("type", "notify");
+                        synthetic.addProperty("method", "event.emit");
+                        synthetic.add("params", elem.getAsJsonObject());
+                        bufferedNotifications.add(synthetic);
+                    }
+                }
+            }
             observeSnapshotCursor(subResult);
         }
     }
@@ -385,6 +398,10 @@ public final class BridgeStdioTransport {
                             listener.onStageUpdate(snap);
                         }
                     }
+                } else {
+                    log.warn("owo-ctl resync state.watch {} failed: {}; clearing cursor seq for next retry", resId, frame.get("error"));
+                    cursorLastSeq = null;
+                    listener.onCallError();
                 }
                 return true;
             }
@@ -413,7 +430,11 @@ public final class BridgeStdioTransport {
             return false;
         }
         JsonObject params = OwoCtlFrameCodec.optObject(frame, "params");
-        if (observeNotifyNeedsResync(method, frame, params)) {
+        NotifySyncStep step = observeNotifySyncStep(method, frame, params);
+        if (step == NotifySyncStep.STALE) {
+            return true;
+        }
+        if (step == NotifySyncStep.RESYNC_REQUIRED) {
             triggerFullStageResync(out);
             if ("event.lagged".equals(method) || "state.lagged".equals(method)) {
                 return true;
@@ -450,24 +471,33 @@ public final class BridgeStdioTransport {
         return true;
     }
 
-    private boolean observeNotifyNeedsResync(String method, JsonObject frame, JsonObject params) {
+    private enum NotifySyncStep {
+        ACCEPT,
+        STALE,
+        RESYNC_REQUIRED
+    }
+
+    private NotifySyncStep observeNotifySyncStep(String method, JsonObject frame, JsonObject params) {
         if ("event.lagged".equals(method) || "state.lagged".equals(method)) {
             cursorLastSeq = null;
-            return true;
+            return NotifySyncStep.RESYNC_REQUIRED;
         }
         if (method != null && method.startsWith("log.")) {
-            return false;
+            return NotifySyncStep.ACCEPT;
         }
         if (params != null && Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(params, "resync_required", null))) {
             cursorLastSeq = null;
-            return true;
+            return NotifySyncStep.RESYNC_REQUIRED;
         }
         Long epoch = optNullableLong(params, "hub_epoch");
         if (epoch != null) {
+            if (epoch.longValue() == 0L) {
+                return NotifySyncStep.STALE;
+            }
             if (cursorHubEpoch != null && !cursorHubEpoch.equals(epoch)) {
                 cursorHubEpoch = epoch;
                 cursorLastSeq = null;
-                return true;
+                return NotifySyncStep.RESYNC_REQUIRED;
             }
             cursorHubEpoch = epoch;
         }
@@ -475,12 +505,16 @@ public final class BridgeStdioTransport {
         if (seq == null) {
             seq = optNullableLong(params, "seq");
         }
-        if (seq != null && seq.longValue() > 0L) {
-            if (cursorLastSeq == null || seq.longValue() > cursorLastSeq.longValue()) {
-                cursorLastSeq = seq;
+        if (seq != null) {
+            if (seq.longValue() == 0L) {
+                return NotifySyncStep.STALE;
             }
+            if (cursorLastSeq != null && seq.longValue() <= cursorLastSeq.longValue()) {
+                return NotifySyncStep.STALE;
+            }
+            cursorLastSeq = seq;
         }
-        return false;
+        return NotifySyncStep.ACCEPT;
     }
 
     private void observeSnapshotCursor(JsonObject result) {
@@ -489,7 +523,10 @@ public final class BridgeStdioTransport {
         }
         Long epoch = optNullableLong(result, "hub_epoch");
         if (epoch != null) {
-            cursorHubEpoch = epoch;
+            if (cursorHubEpoch == null || !cursorHubEpoch.equals(epoch)) {
+                cursorHubEpoch = epoch;
+                cursorLastSeq = null;
+            }
         }
         Long seq = optNullableLong(result, "seq");
         if (seq != null && (cursorLastSeq == null || seq.longValue() > cursorLastSeq.longValue())) {

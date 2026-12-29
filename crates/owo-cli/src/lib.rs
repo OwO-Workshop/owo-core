@@ -1769,9 +1769,11 @@ pub fn execute_dynamic_service_call_session<S: Read + Write, W: Write>(
         service,
         action,
         parsed.arguments,
-        None,
-        parsed.approval_token,
-        parsed.idempotency_key,
+        control::DynamicCallOptions {
+            timeout_ms: None,
+            approval_token: parsed.approval_token,
+            idempotency_key: parsed.idempotency_key,
+        },
     )?;
     write_pretty_json(stdout, &Value::Object(result))
 }

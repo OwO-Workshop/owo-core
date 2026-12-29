@@ -205,6 +205,13 @@ impl BridgeEngine {
                     }
                     return Ok(BridgeActions::reply_local_err(id, &err));
                 }
+                if method == "service.call" {
+                    // Never forward local kernel-verified caller metadata across hosts; the remote
+                    // hub stamps verified caller identity on its side.
+                    params.remove("caller_pid");
+                    params.remove("caller_role");
+                    params.remove("caller_service_id");
+                }
 
                 let pending_kind = if method == "stream.open" {
                     // `StreamOpenParams::validate` forbids `origin_host`/`hop_count` in `extra`;
@@ -356,6 +363,9 @@ impl BridgeEngine {
                 if !preserves_peering_fields {
                     params.remove(FIELD_ORIGIN_HOST);
                     params.remove(FIELD_HOP_COUNT);
+                    params.remove("caller_pid");
+                    params.remove("caller_role");
+                    params.remove("caller_service_id");
                 }
 
                 let pending_kind = if method == "stream.open" {

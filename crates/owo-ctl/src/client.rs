@@ -797,6 +797,13 @@ impl HelloParams {
         let service_id = service_id.into();
         let pid = std::process::id().max(1);
         let instance_id = format!("{service_id}-{pid}");
+        let mut feature_list: Vec<String> = features.iter().map(|&s| s.to_owned()).collect();
+        if !feature_list
+            .iter()
+            .any(|f| f == crate::model::FEATURE_CALLER_IDENTITY)
+        {
+            feature_list.push(crate::model::FEATURE_CALLER_IDENTITY.to_owned());
+        }
         Self {
             protocol: PROTOCOL_NAME.to_owned(),
             protocol_version: PROTOCOL_VERSION,
@@ -811,7 +818,7 @@ impl HelloParams {
                 instance_id,
             },
             capabilities: capabilities.iter().map(|&s| s.to_owned()).collect(),
-            features: features.iter().map(|&s| s.to_owned()).collect(),
+            features: feature_list,
             required_features: Vec::new(),
         }
     }
@@ -843,13 +850,20 @@ mod tests {
         assert_eq!(hello.client.pid, expected_pid);
         assert_eq!(hello.client.instance_id, format!("stats-{expected_pid}"));
         assert_eq!(hello.capabilities, vec!["commands", "state.publish"]);
-        assert_eq!(hello.features, vec![FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS]);
+        assert_eq!(
+            hello.features,
+            vec![
+                FEATURE_RPC_CANCEL,
+                FEATURE_SCM_RIGHTS,
+                crate::model::FEATURE_CALLER_IDENTITY
+            ]
+        );
         assert!(hello.required_features.is_empty());
 
         // Empty slices require zero type annotations; invalid service_id still fails validate()
         let empty = HelloParams::product("pty", "2.0.0", &["state"], &[]);
         empty.validate()?;
-        assert!(empty.features.is_empty());
+        assert_eq!(empty.features, vec![crate::model::FEATURE_CALLER_IDENTITY]);
         assert!(HelloParams::product("", "2.0.0", &[], &[]).validate().is_err());
         Ok(())
     }

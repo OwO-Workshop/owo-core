@@ -149,11 +149,11 @@ public final class OwoCtlFrameCodec {
         return buildRequest(id, "hello", params);
     }
 
-    /** Generates a unique caller {@code idempotency_key} compatible with {@code owo-ctl}. */
+    /** Generates a unique caller {@code idempotency_key} compatible with {@code owo-ctl} (`ik_` prefix). */
     public static String generateIdempotencyKey(String prefix) {
         String cleanPrefix = (prefix == null || prefix.isEmpty()) ? "osrs" : prefix;
         String suffix = UUID.randomUUID().toString().replace("-", "");
-        return cleanPrefix + "-" + suffix;
+        return "ik_" + cleanPrefix + "_" + suffix;
     }
 
     public static JsonObject buildStateWatchRequest(long id, String serviceId, String key) {
@@ -220,12 +220,26 @@ public final class OwoCtlFrameCodec {
         JsonObject arguments,
         String idempotencyKey
     ) {
+        return buildServiceCallRequest(id, serviceId, action, arguments, idempotencyKey, null);
+    }
+
+    public static JsonObject buildServiceCallRequest(
+        long id,
+        String serviceId,
+        String action,
+        JsonObject arguments,
+        String idempotencyKey,
+        String approvalToken
+    ) {
         JsonObject params = new JsonObject();
         params.addProperty("service_id", serviceId);
         params.addProperty("action", action);
         params.add("arguments", arguments != null ? arguments : new JsonObject());
         if (idempotencyKey != null && !idempotencyKey.isEmpty()) {
             params.addProperty("idempotency_key", idempotencyKey);
+        }
+        if (approvalToken != null && !approvalToken.isEmpty()) {
+            params.addProperty("approval_token", approvalToken);
         }
         return buildRequest(id, "service.call", params);
     }

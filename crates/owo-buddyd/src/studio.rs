@@ -1972,13 +1972,10 @@ fn connect_persistent_session(
             None,
         )?;
     }
-    let sub_out = host.subscribe_events_with_cursor(vec![
+    let _sub_out = host.subscribe_events_with_cursor(vec![
         EVENT_TOPIC_PACK_UPDATED.to_owned(),
         "config.changed".to_owned(),
     ])?;
-    if sub_out.resync_required {
-        host.cursor_mut().clear_resync();
-    }
     host.stream_mut()
         .set_read_timeout(Some(rpc_timeout))
         .map_err(|err| BuddyError::io("set studio rpc read_timeout", err))?;
@@ -2083,8 +2080,40 @@ fn fetch_snapshot_on_host(
     ))
 }
 
+fn call_config_set_with_cas_retry(
+    host: &mut DaemonHost<UnixStream>,
+    entries: &[(String, Value)],
+    initial_expected_rev: Option<u64>,
+) -> Result<(), BuddyError> {
+    let mut expected_rev = initial_expected_rev;
+    for attempt in 0..2u8 {
+        let cfg = build_config_set_batch_params(entries, expected_rev)?;
+        match host.call("config.set", cfg) {
+            Ok(_) => return Ok(()),
+            Err(CtlError::Remote(err_obj))
+                if err_obj.code == ErrorCode::Conflict && attempt == 0 =>
+            {
+                let Some(cur_rev) = err_obj
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("current_rev"))
+                    .and_then(Value::as_u64)
+                else {
+                    return Err(BuddyError::Ctl(CtlError::Remote(err_obj)));
+                };
+                expected_rev = Some(cur_rev);
+            }
+            Err(err) => return Err(BuddyError::Ctl(err)),
+        }
+    }
+    Err(BuddyError::Ctl(CtlError::Remote(owo_ctl::ErrorObject::new(
+        ErrorCode::Conflict,
+        "config.set conflict",
+    ))))
+}
+
 /// Executes one [`StudioCommand`] mutation RPC on the persistent connection, using optimistic
-/// `expected_rev` on `config.set` transactions.
+/// `expected_rev` on `config.set` transactions with bounded CAS retry (`BR-06`).
 fn execute_studio_command_on_host(
     host: &mut DaemonHost<UnixStream>,
     cmd: &StudioCommand,
@@ -2132,14 +2161,10 @@ fn execute_studio_command_on_host(
             Ok(())
         }
         StudioCommand::SetConfigBatch(entries) => {
-            let cfg = build_config_set_batch_params(entries, expected_rev)?;
-            let _ = host.call("config.set", cfg)?;
-            Ok(())
+            call_config_set_with_cas_retry(host, entries, expected_rev)
         }
         StudioCommand::SetMinimalFocusMode => {
-            let cfg = build_config_set_batch_params(&minimal_focus_config_entries(), expected_rev)?;
-            let _ = host.call("config.set", cfg)?;
-            Ok(())
+            call_config_set_with_cas_retry(host, &minimal_focus_config_entries(), expected_rev)
         }
     }
 }
@@ -2177,9 +2202,28 @@ fn drain_buffered_or_readable_events(
     stream_fd: RawFd,
     read_one_from_wire: bool,
 ) -> StreamDrainOutcome {
+    drain_buffered_or_readable_events_tracking_rev(host, stream_fd, read_one_from_wire, None)
+}
+
+fn drain_buffered_or_readable_events_tracking_rev(
+    host: &mut DaemonHost<UnixStream>,
+    stream_fd: RawFd,
+    read_one_from_wire: bool,
+    mut observed_config_rev: Option<&mut Option<u64>>,
+) -> StreamDrainOutcome {
     let mut saw_relevant = false;
     let mut force_first = read_one_from_wire;
     let max_frame_bytes = host.max_frame_bytes();
+
+    let mut note_rev = |method: &str, params: &Map<String, Value>| {
+        if let Some(payload) = owo_ctl::extract_config_changed_payload(method, params) {
+            if let Some(rev) = payload.get("config_rev").and_then(Value::as_u64) {
+                if let Some(slot) = observed_config_rev.as_deref_mut() {
+                    *slot = Some(slot.unwrap_or(0).max(rev));
+                }
+            }
+        }
+    };
 
     loop {
         if host.has_pending() {
@@ -2192,6 +2236,7 @@ fn drain_buffered_or_readable_events(
                     sync,
                     ..
                 }) => {
+                    note_rev(&method, &params);
                     if matches!(sync, SyncStep::ResyncRequired)
                         || is_relevant_studio_notify(&method, &params)
                     {
@@ -2247,6 +2292,10 @@ fn drain_buffered_or_readable_events(
                     continue;
                 }
                 let step = host.cursor_mut().observe_notify(&method, seq, &params);
+                if matches!(step, SyncStep::Stale) {
+                    continue;
+                }
+                note_rev(&method, &params);
                 if matches!(step, SyncStep::ResyncRequired)
                     || is_relevant_studio_notify(&method, &params)
                 {
@@ -2341,6 +2390,7 @@ impl StudioSessionWorker {
         }
         let mut stream_exited = false;
         let mut saw_notify = false;
+        let mut observed_rev: Option<u64> = None;
         for ev in &self.events {
             if ev.token == Self::TOK_WAKE {
                 let _ = drain_wake_fd(self.wake_fd);
@@ -2348,16 +2398,23 @@ impl StudioSessionWorker {
                 if ev.hangup && !ev.readable {
                     stream_exited = true;
                 } else if let Some(active) = self.conn.as_mut() {
-                    match drain_buffered_or_readable_events(
+                    match drain_buffered_or_readable_events_tracking_rev(
                         &mut active.host,
                         active.stream_fd,
                         ev.readable,
+                        Some(&mut observed_rev),
                     ) {
                         StreamDrainOutcome::Idle => {}
                         StreamDrainOutcome::RelevantNotify => saw_notify = true,
                         StreamDrainOutcome::Exited => stream_exited = true,
                     }
                 }
+            }
+        }
+        if let Some(rev) = observed_rev {
+            if let Some(snap) = self.last_published_snapshot.as_mut() {
+                snap.saved_config.config_rev =
+                    Some(snap.saved_config.config_rev.unwrap_or(0).max(rev));
             }
         }
         if stream_exited {
@@ -2596,12 +2653,23 @@ impl StudioSessionWorker {
 
             let has_pending_frames = self.conn.as_ref().is_some_and(|c| c.host.has_pending());
             if has_pending_frames {
-                if let Some(active) = self.conn.as_mut() {
-                    match drain_buffered_or_readable_events(
+                let mut observed_rev: Option<u64> = None;
+                let outcome = self.conn.as_mut().map(|active| {
+                    drain_buffered_or_readable_events_tracking_rev(
                         &mut active.host,
                         active.stream_fd,
                         false,
-                    ) {
+                        Some(&mut observed_rev),
+                    )
+                });
+                if let Some(rev) = observed_rev {
+                    if let Some(snap) = self.last_published_snapshot.as_mut() {
+                        snap.saved_config.config_rev =
+                            Some(snap.saved_config.config_rev.unwrap_or(0).max(rev));
+                    }
+                }
+                if let Some(outcome) = outcome {
+                    match outcome {
                         StreamDrainOutcome::Exited => {
                             self.teardown_conn();
                             self.fail_disconnected(None, "owod connection closed".into());

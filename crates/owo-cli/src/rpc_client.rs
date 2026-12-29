@@ -638,9 +638,11 @@ impl<S: Read + Write> RpcClient<S> {
             service_id,
             raw_action,
             arguments,
-            timeout_ms,
-            approval_token,
-            idempotency_key,
+            crate::control::DynamicCallOptions {
+                timeout_ms,
+                approval_token,
+                idempotency_key,
+            },
         )
     }
 
@@ -1409,8 +1411,9 @@ pub(crate) fn is_retryable_connect_error(err: &RpcError) -> bool {
     )
 }
 
-/// Returns `true` when an RPC call failure indicates a dead/restarting hub or poisoned stream
-/// eligible for transparent reconnect + retry (never retrying security errors or timeouts).
+/// Returns `true` when an RPC call failure indicates a dead/restarting hub, poisoned stream,
+/// or explicitly retryable remote error (such as `idempotency_in_flight`) eligible for reconnect
+/// or retry (never retrying security errors, timeouts, or non-retryable remote errors).
 pub(crate) fn is_retryable_call_error(err: &RpcError) -> bool {
     if is_security_rpc_error(err) || is_timeout_rpc_error(err) {
         return false;
@@ -1419,6 +1422,7 @@ pub(crate) fn is_retryable_call_error(err: &RpcError) -> bool {
         return true;
     }
     match err {
+        RpcError::Ctl(CtlError::Remote(obj)) => obj.retryable,
         RpcError::Ctl(CtlError::Io { source, .. }) => matches!(
             source.kind(),
             ErrorKind::UnexpectedEof
@@ -1448,6 +1452,11 @@ pub enum RetryPolicy {
     /// Potentially mutating operation: only retry pre-execution failures (`boot_reconciling`,
     /// `hub.draining` rejection, pre-send write errors); never replay post-send timeouts/EOFs.
     AtMostOnce,
+    /// Idempotency-keyed mutation reconciled against the owner's `IdempotencyTable`: retries
+    /// lost replies (EOF, `hub.draining`, timeout, and `retryable: true` remote errors like
+    /// `idempotency_in_flight`), but NEVER replays non-retryable remote errors (`ApprovalRequired`,
+    /// `Forbidden`, `InvalidParams`, arg-mismatch `Conflict`).
+    Reconciled,
 }
 
 type ConnectFn<S> = Box<dyn FnMut() -> Result<RpcClient<S>, RpcError>>;
@@ -1788,11 +1797,27 @@ impl<S: Read + Write> ControlSession<S> {
                         }
                         return Err(err);
                     }
-                    // Never replay a timed-out call (`PROG-104`), but drop the poisoned
-                    // stream so subsequent calls recover cleanly instead of staying wedged.
+                    // Never replay a timed-out call under Idempotent/AtMostOnce (`PROG-104`);
+                    // Reconciled callers carry a stable `idempotency_key` and may reconnect
+                    // to recover a dropped reply from the owner's `IdempotencyTable`.
                     if is_timeout_rpc_error(&err) {
                         if self.connector.is_some() {
                             self.rpc = None;
+                        }
+                        if matches!(policy, RetryPolicy::Reconciled)
+                            && self.connector.is_some()
+                            && attempt + 1 < max_attempts
+                        {
+                            let wait = self
+                                .pending_hub_draining_ms
+                                .take()
+                                .map(Duration::from_millis)
+                                .or_else(|| {
+                                    self.retry_delays.get(attempt).copied()
+                                })
+                                .unwrap_or(Duration::from_millis(IDLE_RECONNECT_INITIAL_MS));
+                            (self.sleep_fn)(wait);
+                            continue;
                         }
                         return Err(err);
                     }
@@ -1802,7 +1827,8 @@ impl<S: Read + Write> ControlSession<S> {
                         return Err(err);
                     }
                     let policy_allows =
-                        matches!(policy, RetryPolicy::Idempotent) || pre_exec;
+                        matches!(policy, RetryPolicy::Idempotent | RetryPolicy::Reconciled)
+                            || pre_exec;
                     let can_retry = policy_allows
                         && is_retryable_call_error(&err)
                         && attempt + 1 < max_attempts;
@@ -1841,9 +1867,11 @@ impl<S: Read + Write> ControlSession<S> {
     }
 
     /// Executes a mutating `service.call` with caller-generated (or preserved) `idempotency_key`
-    /// and lost-reply reconciliation: on `EOF`, `hub.draining`, or timeout, reconnects and replays
-    /// the EXACT SAME `idempotency_key` so the owner's `IdempotencyTable` returns the committed
-    /// result with zero duplicate side effects (`Almanac` Ch 3 Operate).
+    /// and lost-reply reconciliation: on `EOF`, `hub.draining`, timeout, or `retryable: true`
+    /// remote errors (`idempotency_in_flight`), reconnects and replays the EXACT SAME
+    /// `idempotency_key` so the owner's `IdempotencyTable` returns the committed result with zero
+    /// duplicate side effects (`Almanac` Ch 3 Operate). Calls carrying a single-use
+    /// `approval_token` stay `AtMostOnce` because `owod` consumes the token before forwarding.
     pub fn service_call_reconciled(
         &mut self,
         call: ServiceCallParams,
@@ -1851,100 +1879,12 @@ impl<S: Read + Write> ControlSession<S> {
     ) -> Result<Map<String, Value>, RpcError> {
         let keyed = call.with_auto_idempotency_key(key_prefix);
         keyed.validate()?;
-        if self.security_halted {
-            return Err(RpcError::SecurityHalted);
-        }
-        let max_attempts = 1usize.saturating_add(self.retry_delays.len());
-        for attempt in 0..max_attempts {
-            if self.connector.is_some()
-                && (self.pending_hub_draining_ms.is_some()
-                    || self.rpc.as_ref().is_some_and(RpcClient::is_poisoned))
-            {
-                if let Some(wait_ms) = self.pending_hub_draining_ms.take() {
-                    (self.sleep_fn)(Duration::from_millis(wait_ms));
-                }
-                self.rpc = None;
-            }
-
-            if self.rpc.is_none() {
-                if self.connector.is_none() {
-                    return Err(RpcError::Protocol(
-                        "control session has no active owod connection or reconnect connector"
-                            .to_owned(),
-                    ));
-                }
-                if let Err(err) = self.connect_once() {
-                    if is_security_rpc_error(&err) || attempt + 1 >= max_attempts {
-                        return Err(err);
-                    }
-                    let wait = self
-                        .retry_delays
-                        .get(attempt)
-                        .copied()
-                        .unwrap_or(Duration::from_millis(IDLE_RECONNECT_INITIAL_MS));
-                    (self.sleep_fn)(wait);
-                    continue;
-                }
-            }
-
-            let Some(rpc) = self.rpc.as_mut() else {
-                return Err(RpcError::Protocol(
-                    "control session has no active owod connection".to_owned(),
-                ));
-            };
-            let outcome = rpc.service_call(&keyed);
-            let poisoned = rpc.is_poisoned();
-            self.sync_client_flags();
-            let draining = self.pending_hub_draining_ms.is_some();
-
-            match outcome {
-                Ok(val) => {
-                    if self.connector.is_some() && (draining || poisoned) {
-                        self.rpc = None;
-                    }
-                    return Ok(val);
-                }
-                Err(err) => {
-                    if is_security_rpc_error(&err) {
-                        self.security_halted = true;
-                        if self.connector.is_some() {
-                            self.rpc = None;
-                        }
-                        return Err(err);
-                    }
-                    let lost_reply = is_timeout_rpc_error(&err)
-                        || is_retryable_call_error(&err)
-                        || draining
-                        || poisoned;
-                    let can_reconcile =
-                        self.connector.is_some() && lost_reply && attempt + 1 < max_attempts;
-                    if !can_reconcile {
-                        if self.connector.is_some() && (poisoned || draining) {
-                            self.rpc = None;
-                        }
-                        return Err(err);
-                    }
-                    let draining_delay = self
-                        .pending_hub_draining_ms
-                        .take()
-                        .map(Duration::from_millis)
-                        .or_else(|| hub_draining_rpc_delay(&err));
-                    self.rpc = None;
-                    let wait = draining_delay
-                        .or_else(|| boot_reconciling_rpc_delay(&err))
-                        .unwrap_or_else(|| {
-                            self.retry_delays
-                                .get(attempt)
-                                .copied()
-                                .unwrap_or(Duration::from_millis(IDLE_RECONNECT_INITIAL_MS))
-                        });
-                    (self.sleep_fn)(wait);
-                }
-            }
-        }
-        Err(RpcError::Protocol(
-            "exhausted reconciled service.call retry budget".to_owned(),
-        ))
+        let policy = if keyed.approval_token.is_some() {
+            RetryPolicy::AtMostOnce
+        } else {
+            RetryPolicy::Reconciled
+        };
+        self.execute(policy, |rpc| rpc.service_call(&keyed))
     }
 }
 
@@ -2229,5 +2169,26 @@ mod tests {
 
         let english_only = ErrorObject::new(ErrorCode::Unavailable, "hub is draining");
         assert!(is_hub_draining_error(&english_only));
+    }
+
+    #[test]
+    fn retry_classification_honors_remote_retryable_flag_only() {
+        let in_flight = RpcError::Ctl(CtlError::Remote(
+            ErrorObject::new(ErrorCode::Conflict, "in flight").with_retryable(true),
+        ));
+        assert!(is_retryable_call_error(&in_flight));
+
+        for non_retryable in [
+            ErrorObject::new(ErrorCode::ApprovalRequired, "need approval"),
+            ErrorObject::new(ErrorCode::Forbidden, "replayed"),
+            ErrorObject::new(ErrorCode::InvalidParams, "bad args"),
+            ErrorObject::new(ErrorCode::Conflict, "args mismatch"),
+        ] {
+            let err = RpcError::Ctl(CtlError::Remote(non_retryable));
+            assert!(
+                !is_retryable_call_error(&err),
+                "non-retryable remote error must never trigger reconciliation replay"
+            );
+        }
     }
 }

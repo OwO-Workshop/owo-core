@@ -196,6 +196,8 @@ pub struct ValidatedCall {
     pub deadline_unix_ms: u64,
     /// Derived from the matched `CommandSpec.requires_approval` in the target's `AbilityManifest`.
     pub requires_approval: bool,
+    /// True when the target service negotiated `FEATURE_CALLER_IDENTITY` during `hello`.
+    pub caller_identity_enabled: bool,
 }
 
 /// Live or offline service entry tracked by [`ServiceRegistry`].
@@ -214,6 +216,7 @@ pub struct RegisteredService {
     pub negotiated_protocol_version: Option<String>,
     pub protocol_compat: Option<ProtocolCompat>,
     pub online: bool,
+    pub caller_identity_enabled: bool,
     pub registered_at_ms: u64,
     pub last_seen_ms: u64,
     pub health_status: ServiceHealthStatus,
@@ -486,6 +489,7 @@ impl ServiceRegistry {
             negotiated_protocol_version,
             protocol_compat,
             online: true,
+            caller_identity_enabled: false,
             registered_at_ms: now_mono_ms,
             last_seen_ms: now_mono_ms,
             health_status,
@@ -504,6 +508,15 @@ impl ServiceRegistry {
             service_id,
             registry_rev: self.registry_rev,
         })
+    }
+
+    /// Records whether `service_id` negotiated `FEATURE_CALLER_IDENTITY` during `hello` so
+    /// `owod` only stamps `caller_pid`/`caller_role`/`caller_service_id` onto peers that accept
+    /// them (preserving wire compatibility with un-upgraded strict peers like `owo-harness-mcp`).
+    pub fn set_caller_identity_enabled(&mut self, service_id: &str, enabled: bool) {
+        if let Some(svc) = self.services.get_mut(service_id) {
+            svc.caller_identity_enabled = enabled;
+        }
     }
 
     /// Returns an immutable reference to a registered service by `service_id`.
@@ -687,20 +700,11 @@ impl ServiceRegistry {
         // Fail-closed advertised-ability gating (Refs #592): when a service registered a non-empty
         // `AbilityManifest`, reject any unadvertised action with `METHOD_NOT_FOUND` BEFORE touching
         // the circuit breaker or forwarding to the target service.
-        let requires_approval = if svc.abilities.commands.is_empty() {
-            false
-        } else {
-            let Some(spec) = find_advertised_command(&svc.abilities.commands, service_id, action)
-            else {
-                return Err(CtlError::stream(
-                    ErrorCode::MethodNotFound,
-                    format!(
-                        "action '{action}' is not advertised in '{service_id}' AbilityManifest"
-                    ),
-                ));
-            };
-            spec.requires_approval
-        };
+        let requires_approval = check_advertised_command_approval(
+            &svc.abilities.commands,
+            service_id,
+            action,
+        )?;
 
         if let Err(retry_after_ms) = svc.circuit.allow_call(now_mono_ms) {
             return Err(unavailable_service_error(
@@ -720,6 +724,7 @@ impl ServiceRegistry {
             effective_timeout_ms,
             deadline_unix_ms: clamped_deadline_unix_ms,
             requires_approval,
+            caller_identity_enabled: svc.caller_identity_enabled,
         })
     }
 
@@ -1422,19 +1427,43 @@ impl ProcExitWatcher {
     }
 }
 
-/// Resolves an advertised [`owo_ctl::CommandSpec`] matching a `service.call` `action`.
+/// Verifies `action` against `commands` when non-empty and returns whether ANY matching
+/// [`owo_ctl::CommandSpec`] requires Pillar 5 approval (preventing duplicate shadowing).
 ///
-/// Matches bare `<action>`, service-scoped `<service_id>.<action>`, or standard cross-product
-/// `lifecycle.<action>` (e.g., `lifecycle.quit`, `lifecycle.close_windows`).
-#[must_use]
-pub(crate) fn find_advertised_command<'a>(
-    commands: &'a [owo_ctl::CommandSpec],
+/// Matches bare `<action>`, service-scoped `<service_id>.<action>`, or standard internal
+/// namespaces `lifecycle.<action>`, `update.<action>`, and `bridge.<action>`.
+pub(crate) fn check_advertised_command_approval(
+    commands: &[owo_ctl::CommandSpec],
     service_id: &str,
     action: &str,
-) -> Option<&'a owo_ctl::CommandSpec> {
+) -> Result<bool, CtlError> {
+    if commands.is_empty() {
+        return Ok(false);
+    }
     let dotted = format!("{service_id}.{action}");
     let lifecycle = format!("lifecycle.{action}");
-    commands
-        .iter()
-        .find(|cmd| cmd.name == action || cmd.name == dotted || cmd.name == lifecycle)
+    let update = format!("update.{action}");
+    let bridge = format!("bridge.{action}");
+    let mut matched = false;
+    let mut requires_approval = false;
+    for cmd in commands {
+        if cmd.name == action
+            || cmd.name == dotted
+            || cmd.name == lifecycle
+            || cmd.name == update
+            || cmd.name == bridge
+        {
+            matched = true;
+            if cmd.requires_approval {
+                requires_approval = true;
+            }
+        }
+    }
+    if !matched {
+        return Err(CtlError::stream(
+            ErrorCode::MethodNotFound,
+            format!("action '{action}' is not advertised in '{service_id}' AbilityManifest"),
+        ));
+    }
+    Ok(requires_approval)
 }

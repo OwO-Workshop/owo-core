@@ -1,5 +1,5 @@
 {
-  "digest": "fb0abaf54087e6047ffe6637d8a7b7524ab3fcddeaf2a5c134f3f939d9ec2335",
+  "digest": "48acbf6869e479f300a3881704a8b26520fc3b06cb2a6e2dabde70d6278e4c6b",
   "files": [
     {
       "path": "spec/schemas/v2/agent-manifest.schema.json",
@@ -43,7 +43,7 @@
     },
     {
       "path": "spec/schemas/v2/owo-component.schema.json",
-      "sha256": "adbbfe59ce7fa72779edbfc7cc38381fbb3b061fd27638f817700ae63dcc9156"
+      "sha256": "36992091cab007e696d0144a6a1dd46d2444e6df5fabdadcd74f8f5689a24a1f"
     },
     {
       "path": "spec/schemas/v2/print-status.schema.json",
@@ -63,7 +63,7 @@
     },
     {
       "path": "crates/owo-ctl/src/lib.rs",
-      "sha256": "abe57fb497f4f052c252e0d820ab76c5e31f955a0e7854df0ae3d100aa1303a4"
+      "sha256": "fbdfe54783e090b5b7d55d52b61b1192a4b61e4aa32836b2136626e5749b410e"
     }
   ],
   "protocol_version": "2.0.0",

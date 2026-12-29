@@ -18,7 +18,7 @@ use owo_ctl::client::{SyncCursor, SyncStep};
 use owo_ctl::clock::{Clock, UptimeClock};
 use owo_ctl::error::{CtlError, ErrorCode, ErrorObject};
 use owo_ctl::model::{
-    ClientIdentity, ConfigChangedParams, ConfigGetResult, Envelope, EventEmitParams,
+    ClientIdentity, ConfigGetResult, Envelope, EventEmitParams,
     EventSubscribeParams, HelloParams, HubDrainingParams, PeerRole, RegisterParams,
     StatePublishParams,
 };
@@ -128,7 +128,7 @@ fn build_hello_params(pid: u32, version: &str, instance_id: &str) -> HelloParams
             instance_id: instance_id.to_owned(),
         },
         capabilities: capabilities_vec(),
-        features: Vec::new(),
+        features: vec![owo_ctl::FEATURE_CALLER_IDENTITY.to_owned()],
         required_features: Vec::new(),
     }
 }
@@ -500,8 +500,35 @@ where
                 .or_else(|| cursor.hub_epoch());
             let seq = sub_res.get("seq").and_then(Value::as_u64);
             if resync_req {
-                cursor.clear_resync();
+                // Re-fetch config after gap/epoch rollover so writes committed during disconnect
+                // or between initial config.get and events.subscribe are applied cleanly (`F-15`).
+                if let Ok(resynced) =
+                    send_request_expect_ok(reader, stream, 9, "config.get", Map::new(), hooks).await
+                {
+                    if let Err(err) =
+                        apply_config_get_result(service, &resynced, diagnostics, "resync")
+                    {
+                        initial_cfg_err = Some(err);
+                    } else {
+                        initial_cfg_err = None;
+                        cursor.clear_resync();
+                    }
+                }
             } else {
+                if sub_res
+                    .get("replayed_events")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|ev| {
+                            ev.get("topic").and_then(Value::as_str) == Some("config.changed")
+                        })
+                    })
+                    && let Ok(resynced) =
+                        send_request_expect_ok(reader, stream, 9, "config.get", Map::new(), hooks)
+                            .await
+                {
+                    let _ = apply_config_get_result(service, &resynced, diagnostics, "replay");
+                }
                 cursor.observe_snapshot(epoch, seq);
             }
         }
@@ -567,38 +594,10 @@ fn apply_config_get_result(
     }
 }
 
-fn extract_config_changed_rev(method: &str, params: &Map<String, Value>) -> Option<u64> {
-    if method == "config.changed" {
-        return params.get("config_rev").and_then(Value::as_u64);
-    }
-    if params.get("topic").and_then(Value::as_str) == Some("config.changed") {
-        return params
-            .get("payload")
-            .and_then(|p| p.get("config_rev"))
-            .and_then(Value::as_u64);
-    }
-    None
-}
-
 fn config_changed_touches_osrs(method: &str, params: &Map<String, Value>) -> bool {
-    if method == "config.changed" {
-        if let Ok(changed) = serde_json::from_value::<ConfigChangedParams>(Value::Object(params.clone())) {
-            return changed.changed_keys.iter().any(|k| k.starts_with("osrs."));
-        }
-        return changed_keys_touch_osrs(params);
-    }
-
-    if let Ok(event) = serde_json::from_value::<EventEmitParams>(Value::Object(params.clone())) {
-        return event.topic == "config.changed" && changed_keys_touch_osrs(&event.payload);
-    }
-
-    if params.get("topic").and_then(Value::as_str) != Some("config.changed") {
+    let Some(payload) = owo_ctl::extract_config_changed_payload(method, params) else {
         return false;
-    }
-    let payload = params
-        .get("payload")
-        .and_then(Value::as_object)
-        .unwrap_or(params);
+    };
     changed_keys_touch_osrs(payload)
 }
 
@@ -806,25 +805,8 @@ where
                     Envelope::ResOk { id, result } => {
                         if pending_config_get_id == Some(id) {
                             pending_config_get_id = None;
-                            match apply_config_get_result(service, &result, diagnostics, "live") {
-                                Ok(Some(rev)) => {
-                                    let _ = config_tracker.record_applied(rev);
-                                    if let Ok(env) = build_applied_config_envelope(&config_tracker)
-                                        && let Err(err) = write_envelope(&mut stream, &env).await
-                                    {
-                                        break Err(err);
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(err_msg) => {
-                                    let _ = config_tracker.record_apply_error(None, &err_msg);
-                                    if let Ok(env) = build_applied_config_envelope(&config_tracker)
-                                        && let Err(err) = write_envelope(&mut stream, &env).await
-                                    {
-                                        break Err(err);
-                                    }
-                                }
-                            }
+                            let apply_res =
+                                apply_config_get_result(service, &result, diagnostics, "live");
                             if config_reload_dirty {
                                 config_reload_dirty = false;
                                 if let Err(err) = send_config_get_request(
@@ -835,6 +817,31 @@ where
                                 .await
                                 {
                                     break Err(err);
+                                }
+                            } else {
+                                match apply_res {
+                                    Ok(Some(rev)) => {
+                                        cursor.clear_resync();
+                                        let _ = config_tracker.record_applied(rev);
+                                        if let Ok(env) =
+                                            build_applied_config_envelope(&config_tracker)
+                                            && let Err(err) = write_envelope(&mut stream, &env).await
+                                        {
+                                            break Err(err);
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        cursor.clear_resync();
+                                    }
+                                    Err(err_msg) => {
+                                        let _ = config_tracker.record_apply_error(None, &err_msg);
+                                        if let Ok(env) =
+                                            build_applied_config_envelope(&config_tracker)
+                                            && let Err(err) = write_envelope(&mut stream, &env).await
+                                        {
+                                            break Err(err);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -878,8 +885,15 @@ where
                         ..
                     } => {
                         let sync = cursor.observe_notify(&method, seq, &params);
+                        if matches!(sync, SyncStep::Stale)
+                            && !matches!(
+                                method.as_str(),
+                                "stream.open" | "hub.draining" | "lifecycle.quit"
+                            )
+                        {
+                            continue;
+                        }
                         if matches!(sync, SyncStep::ResyncRequired) && method != "stream.open" {
-                            cursor.clear_resync();
                             if pending_config_get_id.is_none() {
                                 if let Err(err) = send_config_get_request(
                                     &mut stream,
@@ -916,10 +930,14 @@ where
                                         config_reload_dirty = true;
                                     }
                                 } else if let Some(rev) =
-                                    extract_config_changed_rev(&method, &params)
+                                    owo_ctl::extract_config_changed_payload(&method, &params)
+                                        .and_then(|p| p.get("config_rev"))
+                                        .and_then(Value::as_u64)
+                                    && config_tracker
+                                        .record_unrelated_rev_if_clean(rev)
+                                        .is_some()
                                 {
                                     diagnostics.applied_config_rev = Some(rev);
-                                    let _ = config_tracker.record_applied(rev);
                                     if let Ok(env) = build_applied_config_envelope(&config_tracker)
                                         && let Err(err) = write_envelope(&mut stream, &env).await
                                     {
@@ -1013,16 +1031,15 @@ where
                                         return;
                                     }
                                 };
+                                // RAII drop guard releases the InFlight reservation if this task
+                                // is cancelled/aborted or panics before completion (`F-09`).
+                                let mut abort_guard =
+                                    owo_ctl::IdempotencyAbortGuard::new(Arc::clone(&idem), token);
                                 let outcome = svc.handle_call(&call.action, &call.arguments).await;
                                 let done_ms = clock.now_ms();
                                 let resp = match outcome {
                                     Ok(result) => {
-                                        if let Some(tok) = token {
-                                            let mut guard = idem
-                                                .lock()
-                                                .unwrap_or_else(PoisonError::into_inner);
-                                            guard.complete_ok(tok, result.clone(), done_ms);
-                                        }
+                                        abort_guard.complete_ok(result.clone(), done_ms);
                                         Envelope::ResOk { id, result }
                                     }
                                     Err(err) => {
@@ -1031,12 +1048,7 @@ where
                                             err.code(),
                                             truncate_error_message(&msg),
                                         );
-                                        if let Some(tok) = token {
-                                            let mut guard = idem
-                                                .lock()
-                                                .unwrap_or_else(PoisonError::into_inner);
-                                            guard.complete_err(tok, err_obj.clone(), done_ms);
-                                        }
+                                        abort_guard.complete_err(err_obj.clone(), done_ms);
                                         Envelope::ResErr { id, error: err_obj }
                                     }
                                 };

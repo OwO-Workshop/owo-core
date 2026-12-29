@@ -1407,27 +1407,70 @@ public enum MacroDaemonRunner {
                 let client = host.client
                 let entries = daemonSession.drainPendingConfigEntries()
                 if !entries.isEmpty {
-                    let curRev = daemonSession.latestConfig.configRev
-                    do {
-                        let setRes = try client.setConfig(ConfigSetParams(
-                            entries: entries,
-                            clientId: client.clientId,
-                            expectedRev: curRev > 0 ? curRev : nil
-                        ))
-                        let cleaned = daemonSession.latestConfig.clearingStandaloneDirtyKeys()
-                        if let vault {
-                            try? vault.saveLKGConfig(cleaned)
+                    var pushed = false
+                    var lastError: Error?
+                    for attempt in 0..<2 {
+                        let curRev = daemonSession.latestConfig.configRev
+                        do {
+                            let setRes = try client.setConfig(ConfigSetParams(
+                                entries: entries,
+                                clientId: client.clientId,
+                                expectedRev: curRev > 0 ? curRev : nil
+                            ))
+                            let newRev = setRes["config_rev"]?.uintValue
+                            var cleaned = daemonSession.latestConfig.clearingStandaloneDirtyKeys()
+                            if let newRev {
+                                cleaned = cleaned.withConfigRev(newRev)
+                            }
+                            if let vault {
+                                try? vault.saveLKGConfig(cleaned)
+                            }
+                            daemonSession.recordConfigFromDaemon(cleaned)
+                            if let newRev {
+                                _ = try? host.publishConfigApplied(
+                                    serviceId: MacroDispatcher.canonicalServiceId,
+                                    rev: newRev
+                                )
+                            }
+                            pushed = true
+                            break
+                        } catch let ctlErr as OwoCtlError {
+                            lastError = ctlErr
+                            if case .remoteError(let errObj) = ctlErr,
+                               errObj.code == .conflict,
+                               attempt == 0
+                            {
+                                // Refresh authoritative config_rev on CAS CONFLICT before retrying once (`F-03`).
+                                if let synced = try? Self.syncConfigWithOwod(
+                                    client: client,
+                                    vault: vault,
+                                    dispatcher: dispatcher,
+                                    hidSource: hidSource,
+                                    logError: logError
+                                ) {
+                                    daemonSession.recordConfigFromDaemon(synced)
+                                } else if let remoteRev = errObj.data?["current_rev"]?.uintValue {
+                                    daemonSession.recordConfigFromDaemon(
+                                        daemonSession.latestConfig.withConfigRev(remoteRev)
+                                    )
+                                }
+                                continue
+                            }
+                            break
+                        } catch {
+                            lastError = error
+                            break
                         }
-                        daemonSession.recordConfigFromDaemon(cleaned)
-                        if let newRev = setRes["config_rev"]?.uintValue {
-                            _ = try? host.publishConfigApplied(
-                                serviceId: MacroDispatcher.canonicalServiceId,
-                                rev: newRev
-                            )
+                    }
+                    if !pushed, let error = lastError {
+                        // Never spin forever on persistent remote rejections (`F-03`); only requeue
+                        // transient transport failures.
+                        if case OwoCtlError.remoteError = error {
+                            logError("config_push_error", error, [:])
+                        } else {
+                            daemonSession.requeuePendingConfigEntries(entries)
+                            logError("config_push_error", error, [:])
                         }
-                    } catch {
-                        daemonSession.requeuePendingConfigEntries(entries)
-                        logError("config_push_error", error, [:])
                     }
                 }
             }
@@ -1701,9 +1744,11 @@ public enum MacroDaemonRunner {
 
             case .control(.req(let id, "service.call", let params)):
                 let actionName = params["action"]?.stringValue ?? ""
+                var executed = false
                 let dispatchResult: Result<[String: JSONValue], ErrorObject>
                 if let host = activeHost {
                     dispatchResult = host.dispatchServiceCall(params: params) { call in
+                        executed = true
                         do {
                             let payload = try daemonSession.handleServiceCall(
                                 action: call.action,
@@ -1728,15 +1773,17 @@ public enum MacroDaemonRunner {
                 do {
                     switch dispatchResult {
                     case .success(let payload):
-                        if actionName == "set_paused" {
-                            let paused = dispatcher.isPaused
-                            daemonSession.hostAdapter.publishPause(paused)
-                            try publishPause(paused, to: client)
-                        } else if actionName == "request_permission" {
-                            try drainRuntimeOutbound(permissionRuntime, logError: logError)
+                        if executed {
+                            if actionName == "set_paused" {
+                                let paused = dispatcher.isPaused
+                                daemonSession.hostAdapter.publishPause(paused)
+                                try publishPause(paused, to: client)
+                            } else if actionName == "request_permission" {
+                                try drainRuntimeOutbound(permissionRuntime, logError: logError)
+                            }
                         }
                         try client.sendEnvelope(.resOk(id: id, result: payload))
-                        if actionName == "quit" || actionName == "lifecycle.quit" {
+                        if executed && actionName == "quit" {
                             daemonSession.hostAdapter.quit()
                             return 0
                         }
@@ -1860,7 +1907,10 @@ public enum MacroDaemonRunner {
     ) throws {
         if let originClientId, let mine = client.clientId, originClientId == mine {
             if let rev = configRev {
-                _ = try? host?.publishConfigApplied(
+                if let session {
+                    session.recordConfigFromDaemon(session.latestConfig.withConfigRev(rev))
+                }
+                _ = try? host?.publishUnrelatedConfigRevIfClean(
                     serviceId: MacroDispatcher.canonicalServiceId,
                     rev: rev
                 )
@@ -1913,7 +1963,10 @@ public enum MacroDaemonRunner {
                 throw error
             }
         } else if let rev = configRev {
-            _ = try? host?.publishConfigApplied(
+            if let session {
+                session.recordConfigFromDaemon(session.latestConfig.withConfigRev(rev))
+            }
+            _ = try? host?.publishUnrelatedConfigRevIfClean(
                 serviceId: MacroDispatcher.canonicalServiceId,
                 rev: rev
             )

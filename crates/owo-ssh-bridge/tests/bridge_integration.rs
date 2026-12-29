@@ -1263,3 +1263,50 @@ fn a8_2_ssh_bridge_kills_hung_child_when_local_socket_closes() -> TestResult {
     );
     Ok(())
 }
+
+/// BR-10 (`PROG-100`): bridged `service.call` frames MUST strip kernel-verified local caller
+/// metadata (`caller_pid`, `caller_role`, `caller_service_id`) so remote hubs never reject
+/// bridged calls under `#[serde(deny_unknown_fields)]` or trust unverified cross-host PIDs.
+#[test]
+fn bridged_service_call_strips_caller_identity_fields() -> TestResult {
+    let cfg = BridgeConfig::new("box-a")?.with_peer_host_id("box-b")?;
+    let mut engine = BridgeEngine::new(cfg)?;
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".into()));
+    params.insert("action".into(), Value::String("list_sessions".into()));
+    params.insert("arguments".into(), json!({}));
+    params.insert("caller_pid".into(), Value::from(4242));
+    params.insert("caller_role".into(), Value::String("client".into()));
+    params.insert("caller_service_id".into(), Value::String("mux".into()));
+
+    let outbound = engine.on_from_local(WireFrame::Control(Envelope::Req {
+        id: 77,
+        method: "service.call".to_owned(),
+        params: params.clone(),
+    }))?;
+    match &outbound.to_stdio[0] {
+        WireFrame::Control(Envelope::Req { params, .. }) => {
+            assert!(!params.contains_key("caller_pid"));
+            assert!(!params.contains_key("caller_role"));
+            assert!(!params.contains_key("caller_service_id"));
+            assert_eq!(params.get("service_id").and_then(Value::as_str), Some("ptyd"));
+        }
+        other => return Err(format!("expected outbound Req, got {other:?}").into()),
+    }
+
+    let inbound = engine.on_from_stdio(WireFrame::Control(Envelope::Req {
+        id: 78,
+        method: "service.call".to_owned(),
+        params,
+    }))?;
+    match &inbound.to_local[0] {
+        WireFrame::Control(Envelope::Req { params, .. }) => {
+            assert!(!params.contains_key("caller_pid"));
+            assert!(!params.contains_key("caller_role"));
+            assert!(!params.contains_key("caller_service_id"));
+        }
+        other => return Err(format!("expected inbound Req, got {other:?}").into()),
+    }
+    Ok(())
+}

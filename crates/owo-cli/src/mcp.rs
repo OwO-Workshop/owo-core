@@ -815,9 +815,11 @@ impl<S: Read + Write> McpServer<S> {
                 service_id,
                 &resolved_action,
                 arguments,
-                None,
-                approval_token,
-                idempotency_key,
+                control::DynamicCallOptions {
+                    timeout_ms: None,
+                    approval_token,
+                    idempotency_key,
+                },
                 "mcp",
             ),
         )

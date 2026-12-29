@@ -286,13 +286,16 @@ public final class FrameAppRuntime: @unchecked Sendable {
     private func dispatchToggleAgentInput(surface: String) {
         // Compute target value inside the serialized dispatch queue from authoritative controller state
         // so concurrent CLI/MCP mutations or rapid double-clicks never commit a stale UI snapshot.
+        // Direct human clicks in OwO Frame's own Menu Bar self-approve the Pillar 5 challenge
+        // minted by `owod` so the toggle works while external CLI/MCP calls remain fail-closed (`BR-04`).
         enqueueDispatch(
             surface: surface,
             action: "set_agent_input",
             argumentsProvider: { [controller] in
                 ["enabled": .bool(!controller.agentInputEnabled)]
             },
-            triggerPermissionPromptIfDenied: false
+            triggerPermissionPromptIfDenied: false,
+            approveOwnerClickIfRequired: true
         )
     }
 
@@ -323,19 +326,43 @@ public final class FrameAppRuntime: @unchecked Sendable {
         surface: String,
         action: String,
         argumentsProvider: @escaping @Sendable () -> [String: JSONValue],
-        triggerPermissionPromptIfDenied: Bool
+        triggerPermissionPromptIfDenied: Bool,
+        approveOwnerClickIfRequired: Bool = false
     ) {
         let opId = nextOpId()
+        let approvalsDir = OwoApprovalStore.approvalsDir(forSocketPath: session?.socketPath)
         dispatchQueue.async { [weak self] in
             guard let self else { return }
             let arguments = argumentsProvider()
             let controllerErrorsBefore = self.controller.errorCount
             do {
-                _ = try self.router.dispatch(
-                    action: action,
-                    arguments: arguments,
-                    triggerPermissionPromptIfDenied: triggerPermissionPromptIfDenied
-                )
+                do {
+                    _ = try self.router.dispatch(
+                        action: action,
+                        arguments: arguments,
+                        triggerPermissionPromptIfDenied: triggerPermissionPromptIfDenied
+                    )
+                } catch let ctlErr as OwoCtlError
+                    where approveOwnerClickIfRequired
+                {
+                    if case .remoteError(let obj) = ctlErr,
+                       obj.code == .approvalRequired,
+                       let aprId = obj.approvalId
+                    {
+                        try OwoApprovalStore.approvePendingRecord(
+                            approvalsDir: approvalsDir,
+                            approvalId: aprId
+                        )
+                        _ = try self.router.dispatch(
+                            action: action,
+                            arguments: arguments,
+                            triggerPermissionPromptIfDenied: triggerPermissionPromptIfDenied,
+                            approvalToken: aprId
+                        )
+                    } else {
+                        throw ctlErr
+                    }
+                }
             } catch {
                 self.handleDispatchFailure(
                     opId: opId,

@@ -5661,25 +5661,16 @@ fn serve_control_loop(host: DaemonHost<UnixStream>, state: &mut ControlLoopState
                     }
                 }
             }
-            HostEvent::Notify { method, params, .. } if method == "config.changed" => {
-                if let Some(rev) = params.get("config_rev").and_then(Value::as_u64) {
-                    let _ = state
-                        .rpc_slot
-                        .with_host(|h| h.publish_config_applied(SERVICE_ID, rev));
-                }
-            }
             HostEvent::Notify { method, params, .. }
-                if matches!(method.as_str(), "event.emit" | "events.emit")
-                    && params.get("topic").and_then(Value::as_str) == Some("config.changed") =>
+                if owo_ctl::extract_config_changed_payload(&method, &params).is_some() =>
             {
-                if let Some(rev) = params
-                    .get("payload")
+                if let Some(rev) = owo_ctl::extract_config_changed_payload(&method, &params)
                     .and_then(|p| p.get("config_rev"))
                     .and_then(Value::as_u64)
                 {
                     let _ = state
                         .rpc_slot
-                        .with_host(|h| h.publish_config_applied(SERVICE_ID, rev));
+                        .with_host(|h| h.publish_unrelated_config_rev_if_clean(SERVICE_ID, rev));
                 }
             }
             HostEvent::Notify { method, params, .. } if method == "state.delta" => {

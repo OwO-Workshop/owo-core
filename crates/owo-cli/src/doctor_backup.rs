@@ -1310,6 +1310,16 @@ fn run_doctor_core(
         let id = format!("layout.{}", rel.replace('/', "."));
         check_or_fix_dir_0700(&id, owo_home, &dir, fix, &mut checks);
     }
+    let approvals_dir = owo_ctl::approvals_dir_for_owo_home(owo_home);
+    if approvals_dir.symlink_metadata().is_ok() {
+        check_or_fix_dir_0700(
+            "layout.global.approvals",
+            owo_home,
+            &approvals_dir,
+            fix,
+            &mut checks,
+        );
+    }
 
     // 2. Validate owod.sock path, permissions, and stale-socket status.
     check_or_fix_socket(owo_home, socket_path, fix, &mut checks);
@@ -2009,7 +2019,7 @@ fn check_applied_config_drift(
         ));
         if let Some(err) = apply_err {
             drifted.push(format!("{svc} apply_error='{err}' (applied={applied_rev:?}, saved={saved_rev})"));
-        } else if applied_rev.is_some_and(|r| r < saved_rev) {
+        } else if saved_rev > 0 && applied_rev.is_none_or(|r| r < saved_rev) {
             drifted.push(format!("{svc} applied={applied_rev:?} < saved={saved_rev}"));
         }
     }

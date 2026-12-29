@@ -95,6 +95,10 @@ pub const MAX_CREDIT_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 /// Canonical feature name advertising idempotent `rpc.cancel` support.
 pub const FEATURE_RPC_CANCEL: &str = "rpc_cancel";
 
+/// Canonical feature name advertising support for kernel-stamped caller identity fields
+/// (`caller_pid`, `caller_role`, `caller_service_id`) on forwarded `service.call` requests.
+pub const FEATURE_CALLER_IDENTITY: &str = "caller_identity";
+
 /// Maximum `service.call` `call_stack` depth (Red-Team Invariant #1).
 pub const MAX_CALL_STACK_DEPTH: usize = 8;
 
@@ -1104,8 +1108,8 @@ pub struct CommandSpec {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub output_schema: Map<String, Value>,
     pub risk_tier: RiskTier,
-    /// Advisory UI metadata indicating a mutating or high-impact command.
-    /// Does NOT block execution or override `~/.config/owo/mcp-policy.toml` (which defaults to `allow`).
+    /// Enforced fail-closed by `owod`: when `true`, `service.call` requires a single-use
+    /// owner-approved Pillar 5 `approval_token` bound to caller, target, action, arguments, and TTL.
     pub requires_approval: bool,
     /// True when the command returns a `job_id` immediately and streams `<service_id>.job.progress`.
     #[serde(default, skip_serializing_if = "is_false")]

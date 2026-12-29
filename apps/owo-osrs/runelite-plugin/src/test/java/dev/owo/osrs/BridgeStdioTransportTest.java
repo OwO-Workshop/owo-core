@@ -236,7 +236,13 @@ final class BridgeStdioTransportTest {
             assertEquals("service.call", callFrame.get("method").getAsString());
             assertEquals("bridge_state", callFrame.getAsJsonObject("params").get("action").getAsString());
             String idemKey = callFrame.getAsJsonObject("params").get("idempotency_key").getAsString();
-            assertTrue(idemKey != null && idemKey.startsWith("osrs-rl-"));
+            assertTrue(idemKey != null && idemKey.startsWith("ik_osrs-rl_"));
+
+            // Also verify approval_token overload emits approval_token cleanly.
+            JsonObject approvedCall = OwoCtlFrameCodec.buildServiceCallRequest(
+                9L, "osrs", "bridge_state", bsArgs, "ik_test_1", "apr_0123456789abcdef");
+            assertEquals("apr_0123456789abcdef",
+                approvedCall.getAsJsonObject("params").get("approval_token").getAsString());
 
             JsonObject errRes = new JsonObject();
             errRes.addProperty("type", "res");
