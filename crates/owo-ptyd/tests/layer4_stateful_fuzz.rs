@@ -130,7 +130,7 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
         role: Some(PeerRole::Client),
     };
 
-    let mut session_ids: Vec<String> = Vec::new();
+    let mut tracked_ptys: Vec<String> = Vec::new();
     let mut folder_ids: BTreeSet<String> = BTreeSet::new();
     let mut last_create_call: Option<(ForwardedServiceCall, u64)> = None;
     let mut ring = ScrollbackRing::new(256, 8);
@@ -173,14 +173,14 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                             .map_err(|e| e.to_error_object())
                     })
                     .map_err(|e| format!("step {step_idx} session_create failed: {e:?}"))?;
-                let sid = first
+                let pty_handle = first
                     .get("session")
                     .and_then(|s| s.get("session_id"))
                     .or_else(|| first.get("session_id"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("step {step_idx}: missing session.session_id in {first:?}"))?
+                    .ok_or_else(|| format!("step {step_idx}: missing created terminal identifier"))?
                     .to_owned();
-                session_ids.push(sid);
+                tracked_ptys.push(pty_handle);
                 let after = read_ptyd_session_count(&db_path)?;
                 if after != before + 1 {
                     return Err(format!(
@@ -248,10 +248,10 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
             } => {
                 let before = read_ptyd_session_count(&db_path)?;
                 if *valid_target {
-                    if let Some(sid) = session_ids.first() {
+                    if let Some(pty_handle) = tracked_ptys.first() {
                         let new_title = format!("renamed-{suffix}");
                         let view = svc
-                            .rename_session(sid, &new_title)
+                            .rename_session(pty_handle, &new_title)
                             .map_err(|e| format!("step {step_idx} rename_session: {e}"))?;
                         if view.session.title != new_title {
                             return Err(format!("step {step_idx}: rename_session title mismatch"));
@@ -282,10 +282,11 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                     }
                 }
                 1 => {
-                    if let (Some(sid), Some(fid)) = (session_ids.first(), folder_ids.iter().next())
+                    if let (Some(pty_handle), Some(fid)) =
+                        (tracked_ptys.first(), folder_ids.iter().next())
                     {
                         let view = svc
-                            .move_session_to_folder(sid, Some(fid))
+                            .move_session_to_folder(pty_handle, Some(fid))
                             .map_err(|e| format!("step {step_idx} move_session: {e}"))?;
                         if view.session.folder_id.as_deref() != Some(fid.as_str()) {
                             return Err(format!(
@@ -317,16 +318,17 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
             },
             PtydFuzzOp::CloseSession { valid_target } => {
                 if *valid_target {
-                    if let Some(sid) = session_ids.pop() {
+                    if let Some(pty_handle) = tracked_ptys.pop() {
                         let closed = svc
-                            .close_session(&sid)
+                            .close_session(&pty_handle)
                             .map_err(|e| format!("step {step_idx} close_session: {e}"))?;
                         if !closed {
                             return Err(format!(
                                 "step {step_idx}: close_session returned false for live session"
                             ));
                         }
-                        if read_ptyd_session_count(&db_path)? != session_ids.len() as u64 {
+                        let expected_count = tracked_ptys.len() as u64;
+                        if read_ptyd_session_count(&db_path)? != expected_count {
                             return Err(format!(
                                 "step {step_idx}: post-close ptyd.db session count mismatch"
                             ));
@@ -454,13 +456,13 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
                                 "step {step_idx}: expired cross-step create replay expected +1 session ({before} -> {after})"
                             ));
                         }
-                        let new_sid = res
+                        let new_handle = res
                             .get("session")
                             .and_then(|s| s.get("session_id"))
                             .and_then(Value::as_str)
-                            .ok_or_else(|| format!("step {step_idx}: missing expired replay sid"))?
+                            .ok_or_else(|| format!("step {step_idx}: missing expired replay handle"))?
                             .to_owned();
-                        session_ids.push(new_sid);
+                        tracked_ptys.push(new_handle);
                         last_create_call = Some((prev_call.clone(), clock.now_ms()));
                     }
                 }
@@ -468,11 +470,11 @@ fn run_ptyd_sequence(ops: &[PtydFuzzOp], fault_mode: PtydFaultMode) -> Result<()
         }
     }
 
-    let final_sessions = read_ptyd_session_count(&db_path)?;
-    if final_sessions != session_ids.len() as u64 {
+    let final_rows = read_ptyd_session_count(&db_path)?;
+    let expected_rows = tracked_ptys.len() as u64;
+    if final_rows != expected_rows {
         return Err(format!(
-            "final ptyd.db session count mismatch ({final_sessions} != {})",
-            session_ids.len()
+            "final ptyd.db session count mismatch ({final_rows} != {expected_rows})"
         ));
     }
     Ok(())
