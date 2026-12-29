@@ -459,4 +459,31 @@ final class CameraOverlayStateTests: XCTestCase {
         )
         XCTAssertEqual(validatedDefault, CameraBridgeConstants.defaultOverlayStateJSON)
     }
+
+    func testSpeakCameraContractIsSoleOwnerOfCompileTimeNativeMinimalOnlyFlag() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sourcesDir = packageRoot.appendingPathComponent("Sources", isDirectory: true)
+        guard let enumerator = FileManager.default.enumerator(
+            at: sourcesDir,
+            includingPropertiesForKeys: [.isRegularFileKey]
+        ) else {
+            return XCTFail("failed to enumerate \(sourcesDir.path)")
+        }
+        var matchingFiles: [String] = []
+        for case let url as URL in enumerator where url.pathExtension == "swift" {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            if text.contains("#if NATIVE_MINIMAL_ONLY") || text.contains("#if !NATIVE_MINIMAL_ONLY") {
+                let rel = url.path.replacingOccurrences(of: sourcesDir.path + "/", with: "")
+                matchingFiles.append(rel)
+            }
+        }
+        XCTAssertEqual(
+            matchingFiles.sorted(),
+            ["SpeakCameraContract/SpeakCameraContract.swift"],
+            "Almanac Ch 2 / #612 invariant: only SpeakDisplayPolicy in SpeakCameraContract.swift may branch on #if NATIVE_MINIMAL_ONLY"
+        )
+    }
 }
