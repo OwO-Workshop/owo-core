@@ -548,6 +548,27 @@ impl SyncCursor {
         self.resync_required = false;
     }
 
+    /// Records the authoritative `(hub_epoch, seq)` returned by a full snapshot (`state.watch` /
+    /// `events.subscribe` with `since_seq: None`), clearing `resync_required` when valid.
+    pub fn observe_snapshot(&mut self, hub_epoch: Option<u64>, seq: Option<u64>) {
+        if let Some(ep) = hub_epoch.filter(|&e| e > 0)
+            && self.hub_epoch != Some(ep)
+        {
+            self.hub_epoch = Some(ep);
+            self.last_seen_seq = None;
+        }
+        if let Some(s) = seq.filter(|&s| s > 0) {
+            self.last_seen_seq = Some(self.last_seen_seq.map_or(s, |prev| prev.max(s)));
+        }
+        self.resync_required = false;
+    }
+
+    /// Marks the cursor as needing a full snapshot resync (e.g. when `state.watch` or
+    /// `events.subscribe` reports `resync_required: true`).
+    pub fn mark_resync_required(&mut self) {
+        self.resync_required = true;
+    }
+
     /// Reconciles the cursor against a new `hello.hub_epoch` after reconnecting.
     ///
     /// Preserves `last_seen_seq` only on a matching non-zero epoch (or when adopting an initial
@@ -596,6 +617,11 @@ impl SyncCursor {
         seq: Option<u64>,
         params: &Map<String, Value>,
     ) -> SyncStep {
+        // `log.record` carries `owo-log.db` SQLite rowids rather than `owod`'s shared bus `seq`;
+        // never let it advance or stall `last_seen_seq`.
+        if method == "log.record" {
+            return SyncStep::Accepted;
+        }
         let lagged = method.ends_with(".lagged")
             || params
                 .get("resync_required")
@@ -771,6 +797,13 @@ impl HelloParams {
         let service_id = service_id.into();
         let pid = std::process::id().max(1);
         let instance_id = format!("{service_id}-{pid}");
+        let mut feature_list: Vec<String> = features.iter().map(|&s| s.to_owned()).collect();
+        if !feature_list
+            .iter()
+            .any(|f| f == crate::model::FEATURE_CALLER_IDENTITY)
+        {
+            feature_list.push(crate::model::FEATURE_CALLER_IDENTITY.to_owned());
+        }
         Self {
             protocol: PROTOCOL_NAME.to_owned(),
             protocol_version: PROTOCOL_VERSION,
@@ -785,7 +818,7 @@ impl HelloParams {
                 instance_id,
             },
             capabilities: capabilities.iter().map(|&s| s.to_owned()).collect(),
-            features: features.iter().map(|&s| s.to_owned()).collect(),
+            features: feature_list,
             required_features: Vec::new(),
         }
     }
@@ -817,13 +850,20 @@ mod tests {
         assert_eq!(hello.client.pid, expected_pid);
         assert_eq!(hello.client.instance_id, format!("stats-{expected_pid}"));
         assert_eq!(hello.capabilities, vec!["commands", "state.publish"]);
-        assert_eq!(hello.features, vec![FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS]);
+        assert_eq!(
+            hello.features,
+            vec![
+                FEATURE_RPC_CANCEL,
+                FEATURE_SCM_RIGHTS,
+                crate::model::FEATURE_CALLER_IDENTITY
+            ]
+        );
         assert!(hello.required_features.is_empty());
 
         // Empty slices require zero type annotations; invalid service_id still fails validate()
         let empty = HelloParams::product("pty", "2.0.0", &["state"], &[]);
         empty.validate()?;
-        assert!(empty.features.is_empty());
+        assert_eq!(empty.features, vec![crate::model::FEATURE_CALLER_IDENTITY]);
         assert!(HelloParams::product("", "2.0.0", &[], &[]).validate().is_err());
         Ok(())
     }

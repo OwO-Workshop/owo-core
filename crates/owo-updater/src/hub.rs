@@ -16,6 +16,13 @@ pub struct Hub {
 
 impl Hub {
     pub fn open_ctl(socket: &Path) -> std::result::Result<Self, CtlError> {
+        Self::open_ctl_with_cursor(socket, SyncCursor::new())
+    }
+
+    pub fn open_ctl_with_cursor(
+        socket: &Path,
+        cursor: SyncCursor,
+    ) -> std::result::Result<Self, CtlError> {
         let timeout = Duration::from_secs(3);
         let pid = std::process::id().max(1);
         let version = env!("CARGO_PKG_VERSION");
@@ -31,20 +38,25 @@ impl Hub {
             abilities,
             extra: Map::new(),
         };
-        let mut host = DaemonHost::connect_and_register(
+        let mut host = DaemonHost::connect(
             socket,
             timeout,
             &PeerAuthPolicy::default(),
             &hello,
-            &register,
-            SyncCursor::new(),
+            cursor,
         )?;
         host.set_drain_unexpected_stream_fds(true);
+        let _ = host.subscribe_events_with_cursor(vec!["config.changed".to_owned()])?;
+        let _ = host.register(&register)?;
         Ok(Self { host })
     }
 
     pub fn open(socket: &Path) -> Result<Self> {
         Ok(Self::open_ctl(socket)?)
+    }
+
+    pub fn cursor(&self) -> SyncCursor {
+        self.host.cursor().clone()
     }
 
     #[cfg(test)]

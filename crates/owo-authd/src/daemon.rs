@@ -20,11 +20,10 @@ use std::thread;
 use std::time::Duration;
 
 use owo_ctl::{
-    BackoffConfig, CtlError, DaemonHost, Envelope, EventSubscribeParams, HelloParams, HostEvent,
-    HostStep, PeerAuthPolicy, ProductDaemonRunner, RegisterParams, RunnerExit, SessionExit,
-    StepAction, SyncCursor, FEATURE_RPC_CANCEL, RESERVED_HOST_LOCAL,
+    generate_idempotency_key, BackoffConfig, CtlError, DaemonHost, Envelope, HelloParams,
+    HostEvent, HostStep, PeerAuthPolicy, ProductDaemonRunner, RegisterParams, RunnerExit,
+    SessionExit, StepAction, SyncCursor, SyncStep, FEATURE_RPC_CANCEL, RESERVED_HOST_LOCAL,
 };
-use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::error::AuthError;
@@ -95,14 +94,6 @@ impl Drop for ProbeSchedulerGuard {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct IncomingServiceCallParams {
-    service_id: String,
-    action: String,
-    #[serde(default)]
-    arguments: Value,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigSyncKey {
     EnabledProviders,
@@ -129,7 +120,14 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         timeout: Duration,
         service: AuthService<K>,
     ) -> Result<Self, AuthError> {
-        Self::connect_returning_service(socket_path, timeout, service).map_err(|boxed| boxed.1)
+        Self::connect_returning_service(
+            socket_path,
+            timeout,
+            service,
+            SyncCursor::new(),
+            owo_ctl::IdempotencyTable::default(),
+        )
+        .map_err(|boxed| boxed.2)
     }
 
     /// Enables running the Zone B2 probe helper (`owo-auth-probe --once`) at daemon startup
@@ -153,6 +151,16 @@ impl<K: KeychainBackend> AuthDaemon<K> {
     #[must_use]
     pub fn into_service(self) -> AuthService<K> {
         self.service
+    }
+
+    /// Consumes the live session and returns the owned [`AuthService`], [`SyncCursor`], and
+    /// [`owo_ctl::IdempotencyTable`] so reconnect loops preserve transition state and dedup.
+    #[must_use]
+    fn into_service_cursor_and_idempotency(
+        self,
+    ) -> (AuthService<K>, SyncCursor, owo_ctl::IdempotencyTable) {
+        let (cursor, idem) = self.host.into_cursor_and_idempotency();
+        (self.service, cursor, idem)
     }
 
     /// Number of reactor wait returns observed in the most recent [`Self::run_session`] /
@@ -243,6 +251,10 @@ impl<K: KeychainBackend> AuthDaemon<K> {
     ) -> Result<(), AuthError> {
         let service_slot: std::cell::RefCell<Option<AuthService<K>>> =
             std::cell::RefCell::new(Some(service));
+        let cursor_slot: std::cell::RefCell<SyncCursor> =
+            std::cell::RefCell::new(SyncCursor::new());
+        let idempotency_slot: std::cell::RefCell<owo_ctl::IdempotencyTable> =
+            std::cell::RefCell::new(owo_ctl::IdempotencyTable::default());
         let fatal_error: std::cell::RefCell<Option<AuthError>> = std::cell::RefCell::new(None);
         let mut last_logged_err: Option<String> = None;
         let mut runner = ProductDaemonRunner::new_uptime(
@@ -260,7 +272,15 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                     ));
                     return Ok(None);
                 };
-                match Self::connect_returning_service(socket_path, Duration::from_secs(2), svc) {
+                let cursor = cursor_slot.borrow().clone();
+                let idem = std::mem::take(&mut *idempotency_slot.borrow_mut());
+                match Self::connect_returning_service(
+                    socket_path,
+                    Duration::from_secs(2),
+                    svc,
+                    cursor,
+                    idem,
+                ) {
                     Ok(mut daemon) => {
                         last_logged_err = None;
                         if let Some(ref schedule) = probe_schedule {
@@ -269,8 +289,9 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                         Ok(Some(daemon))
                     }
                     Err(boxed) => {
-                        let (svc_back, err) = *boxed;
+                        let (svc_back, idem_back, err) = *boxed;
                         *service_slot.borrow_mut() = Some(svc_back);
+                        *idempotency_slot.borrow_mut() = idem_back;
                         match err {
                             AuthError::Ctl(ctl_err) => {
                                 let msg = ctl_err.to_string();
@@ -303,7 +324,10 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                         SessionExit::Shutdown
                     }
                 };
-                *service_slot.borrow_mut() = Some(daemon.into_service());
+                let (svc, cursor, idem) = daemon.into_service_cursor_and_idempotency();
+                *service_slot.borrow_mut() = Some(svc);
+                *cursor_slot.borrow_mut() = cursor;
+                *idempotency_slot.borrow_mut() = idem;
                 outcome
             },
         );
@@ -326,7 +350,9 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         socket_path: &Path,
         timeout: Duration,
         mut service: AuthService<K>,
-    ) -> Result<Self, Box<(AuthService<K>, AuthError)>> {
+        cursor: SyncCursor,
+        idempotency: owo_ctl::IdempotencyTable,
+    ) -> Result<Self, Box<(AuthService<K>, owo_ctl::IdempotencyTable, AuthError)>> {
         let hello = HelloParams::product(
             AUTH_SERVICE_ID,
             env!("CARGO_PKG_VERSION"),
@@ -338,31 +364,37 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             timeout,
             &PeerAuthPolicy::default(),
             &hello,
-            SyncCursor::new(),
+            cursor,
         ) {
-            Ok(h) => h,
-            Err(err) => return Err(Box::new((service, AuthError::Ctl(err)))),
+            Ok(h) => h.with_idempotency(idempotency),
+            Err(err) => return Err(Box::new((service, idempotency, AuthError::Ctl(err)))),
         };
         host.set_drain_unexpected_stream_fds(true);
-        if let Err(err) = sync_config_from_hub(&mut host, &mut service) {
-            return Err(Box::new((service, err)));
-        }
-        let sub = EventSubscribeParams {
-            topics: vec!["config.changed".to_owned()],
-            since_seq: None,
-            hub_epoch: None,
-            extra: Map::new(),
+        // Subscribe BEFORE initial config.get so writes committed during handshake are never missed.
+        let sub_res = match host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
+            Ok(sub) => sub,
+            Err(err) => {
+                let (_, idem) = host.into_cursor_and_idempotency();
+                return Err(Box::new((service, idem, AuthError::Ctl(err))));
+            }
         };
-        let sub_map = match to_json_map(&sub) {
-            Ok(m) => m,
-            Err(err) => return Err(Box::new((service, err))),
-        };
-        if let Err(err) = host.call("events.subscribe", sub_map) {
-            return Err(Box::new((service, AuthError::Ctl(err))));
+        let applied_rev =
+            match sync_config_from_hub(&mut host, &mut service, sub_res.resync_required) {
+                Ok(rev) => rev,
+                Err(err) => {
+                    let (_, idem) = host.into_cursor_and_idempotency();
+                    return Err(Box::new((service, idem, err)));
+                }
+            };
+        if sub_res.resync_required {
+            host.cursor_mut().clear_resync();
         }
         let abilities = match auth_ability_manifest() {
             Ok(a) => a,
-            Err(err) => return Err(Box::new((service, err))),
+            Err(err) => {
+                let (_, idem) = host.into_cursor_and_idempotency();
+                return Err(Box::new((service, idem, err)));
+            }
         };
         let reg = RegisterParams {
             service_id: AUTH_SERVICE_ID.to_owned(),
@@ -374,7 +406,8 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             extra: Map::new(),
         };
         if let Err(err) = host.register(&reg) {
-            return Err(Box::new((service, AuthError::Ctl(err))));
+            let (_, idem) = host.into_cursor_and_idempotency();
+            return Err(Box::new((service, idem, AuthError::Ctl(err))));
         }
 
         let mut daemon = Self {
@@ -388,8 +421,12 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         };
         daemon.refresh_fleet_health_inputs();
         if let Err(err) = daemon.publish_state_snapshots() {
-            return Err(Box::new((daemon.into_service(), err)));
+            let (svc, _, idem) = daemon.into_service_cursor_and_idempotency();
+            return Err(Box::new((svc, idem, err)));
         }
+        let _ = daemon
+            .host
+            .publish_config_applied(AUTH_SERVICE_ID, applied_rev);
         Ok(daemon)
     }
 
@@ -566,6 +603,10 @@ fn dispatch_ptyd_auth_handoff_on<K: KeychainBackend>(
         Value::String("auth_handoff".to_owned()),
     );
     params.insert("arguments".to_owned(), Value::Object(args));
+    params.insert(
+        "idempotency_key".to_owned(),
+        Value::String(generate_idempotency_key("auth-handoff")),
+    );
 
     if let Ok(id) = host.send_request("service.call", params) {
         pending_handoff_calls.insert(id);
@@ -586,19 +627,20 @@ fn handle_host_event<K: KeychainBackend>(
                 return Ok(None);
             }
             if let Some(target) = pending_config_gets.remove(&id) {
+                let config_rev = result.get("config_rev").and_then(Value::as_u64);
                 let found = result.get("found").and_then(Value::as_bool) == Some(true);
-                let updated = if found {
+                let apply_outcome: Result<bool, AuthError> = if found {
                     if let Some(val) = result.get("value") {
                         match target {
                             ConfigSyncKey::EnabledProviders => {
-                                service.apply_enabled_providers_value(val).is_ok()
+                                service.apply_enabled_providers_value(val).map(|()| true)
                             }
                             ConfigSyncKey::SwitchConfirm => {
-                                service.apply_switch_confirm_value(val).is_ok()
+                                service.apply_switch_confirm_value(val).map(|()| true)
                             }
                         }
                     } else {
-                        false
+                        Ok(false)
                     }
                 } else {
                     let defaults = AuthConfig::default();
@@ -610,29 +652,66 @@ fn handle_host_event<K: KeychainBackend>(
                             service.reset_switch_confirm(defaults.switch_confirm);
                         }
                     }
-                    true
+                    Ok(true)
                 };
-                if updated {
-                    let _ = publish_state_snapshots_on(host, service);
-                    refresh_fleet_health_inputs_on(host, service);
-                    let _ = publish_fleet_health_snapshot_on(host, service);
+                match apply_outcome {
+                    Ok(updated) => {
+                        if updated {
+                            let _ = publish_state_snapshots_on(host, service);
+                            refresh_fleet_health_inputs_on(host, service);
+                            let _ = publish_fleet_health_snapshot_on(host, service);
+                        }
+                        // Publish applied_config_rev only once all in-flight config.get refreshes
+                        // for this change batch have succeeded.
+                        if pending_config_gets.is_empty() {
+                            if let Some(rev) = config_rev {
+                                let _ = host.publish_config_applied(AUTH_SERVICE_ID, rev);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = host.publish_config_apply_error(
+                            AUTH_SERVICE_ID,
+                            config_rev,
+                            &err.to_string(),
+                        );
+                    }
                 }
             }
         }
-        HostEvent::Response(Envelope::ResErr { id, .. }) => {
-            let _ = pending_config_gets.remove(&id);
+        HostEvent::Response(Envelope::ResErr { id, error }) => {
+            if pending_config_gets.remove(&id).is_some() {
+                let _ = host.publish_config_apply_error(AUTH_SERVICE_ID, None, &error.message);
+            }
             let _ = pending_handoff_calls.remove(&id);
         }
         HostEvent::Response(_) | HostEvent::StreamOpen(_) => {}
-        HostEvent::Notify { method, params, .. } => {
-            if method == "config.changed" {
-                handle_config_changed_on(host, pending_config_gets, &params)?;
-            } else if matches!(method.as_str(), "event.emit" | "events.emit")
-                && params.get("topic").and_then(Value::as_str) == Some("config.changed")
-            {
-                if let Some(payload) = params.get("payload").and_then(Value::as_object) {
-                    handle_config_changed_on(host, pending_config_gets, payload)?;
+        HostEvent::Notify {
+            method,
+            params,
+            sync,
+            ..
+        } => {
+            if matches!(sync, SyncStep::ResyncRequired) {
+                pending_config_gets.clear();
+                match sync_config_from_hub(host, service, true) {
+                    Ok(rev) => {
+                        host.cursor_mut().clear_resync();
+                        let _ = publish_state_snapshots_on(host, service);
+                        refresh_fleet_health_inputs_on(host, service);
+                        let _ = publish_fleet_health_snapshot_on(host, service);
+                        let _ = host.publish_config_applied(AUTH_SERVICE_ID, rev);
+                    }
+                    Err(err) => {
+                        let _ = host.publish_config_apply_error(
+                            AUTH_SERVICE_ID,
+                            None,
+                            &err.to_string(),
+                        );
+                    }
                 }
+            } else if let Some(payload) = owo_ctl::extract_config_changed_payload(&method, &params) {
+                handle_config_changed_on(host, pending_config_gets, payload)?;
             }
         }
         HostEvent::Request { id, method, params } => {
@@ -644,66 +723,41 @@ fn handle_host_event<K: KeychainBackend>(
                 return Ok(None);
             }
 
+            let mut should_publish = false;
             let mut ptyd_handoff_payload: Option<Map<String, Value>> = None;
-            let (reply, should_publish) =
-                match serde_json::from_value::<IncomingServiceCallParams>(Value::Object(params)) {
-                    Ok(call) if call.service_id == AUTH_SERVICE_ID => {
-                        let normalized_action =
-                            call.action.strip_prefix("auth.").unwrap_or(&call.action);
-                        let is_switch_action =
-                            matches!(normalized_action, "switch" | "switch_confirm");
-                        let args = if call.arguments.is_null() {
-                            Value::Object(Map::new())
-                        } else {
-                            call.arguments
-                        };
-                        match service.dispatch_action(&call.action, args) {
-                            Ok((result, mutated)) => {
-                                if is_switch_action
-                                    && result.get("applied").and_then(Value::as_bool) == Some(true)
-                                {
-                                    ptyd_handoff_payload = Some(result.clone());
-                                }
-                                (Envelope::ResOk { id, result }, mutated)
-                            }
-                            Err(err) => {
-                                let persisted = matches!(
-                                    err,
-                                    AuthError::ConfirmationRequired { .. }
-                                        | AuthError::CommandFailed { .. }
-                                );
-                                (
-                                    Envelope::ResErr {
-                                        id,
-                                        error: err.to_error_object(),
-                                    },
-                                    persisted,
-                                )
-                            }
+            let outcome = host.dispatch_service_call(params, |call| {
+                if call.service_id != AUTH_SERVICE_ID {
+                    return Err(AuthError::InvalidParams(format!(
+                        "unexpected target service_id '{}', expected '{AUTH_SERVICE_ID}'",
+                        call.service_id
+                    ))
+                    .to_error_object());
+                }
+                let normalized_action =
+                    call.action.strip_prefix("auth.").unwrap_or(&call.action);
+                let is_switch_action =
+                    matches!(normalized_action, "switch" | "switch_confirm");
+                let args = Value::Object(call.arguments.clone());
+                match service.dispatch_action(&call.action, args) {
+                    Ok((result, mutated)) => {
+                        should_publish = mutated;
+                        if is_switch_action
+                            && result.get("applied").and_then(Value::as_bool) == Some(true)
+                        {
+                            ptyd_handoff_payload = Some(result.clone());
                         }
+                        Ok(result)
                     }
-                    Ok(call) => (
-                        Envelope::ResErr {
-                            id,
-                            error: AuthError::InvalidParams(format!(
-                                "unexpected target service_id '{}', expected '{AUTH_SERVICE_ID}'",
-                                call.service_id
-                            ))
-                            .to_error_object(),
-                        },
-                        false,
-                    ),
-                    Err(err) => (
-                        Envelope::ResErr {
-                            id,
-                            error: AuthError::InvalidParams(format!(
-                                "invalid service.call params: {err}"
-                            ))
-                            .to_error_object(),
-                        },
-                        false,
-                    ),
-                };
+                    Err(err) => {
+                        should_publish = matches!(
+                            err,
+                            AuthError::ConfirmationRequired { .. }
+                                | AuthError::CommandFailed { .. }
+                        );
+                        Err(err.to_error_object())
+                    }
+                }
+            });
 
             // Publish cached snapshots before the reply so observers see consistent state.
             // Nested service.health/state.get RPCs run after the reply so they cannot delay it.
@@ -712,7 +766,10 @@ fn handle_host_event<K: KeychainBackend>(
             if should_publish {
                 let _ = publish_state_snapshots_on(host, service);
             }
-            host.send_envelope(&reply)?;
+            match outcome {
+                Ok(result) => host.reply_ok(id, result)?,
+                Err(error) => host.reply_err(id, error)?,
+            }
             if should_publish {
                 refresh_fleet_health_inputs_on(host, service);
                 let _ = publish_fleet_health_snapshot_on(host, service);
@@ -747,23 +804,35 @@ fn handle_config_changed_on(
     if refresh_confirm {
         request_config_refresh_on(host, pending_config_gets, ConfigSyncKey::SwitchConfirm)?;
     }
+    if !refresh_enabled && !refresh_confirm {
+        if let Some(rev) = params.get("config_rev").and_then(Value::as_u64) {
+            let _ = host.publish_unrelated_config_rev_if_clean(AUTH_SERVICE_ID, rev);
+        }
+    }
     Ok(())
 }
 
 fn sync_config_from_hub<K: KeychainBackend>(
     host: &mut DaemonHost<UnixStream>,
     service: &mut AuthService<K>,
-) -> Result<(), AuthError> {
+    reset_missing: bool,
+) -> Result<u64, AuthError> {
+    let mut observed_rev = host.hello().snapshot.config_rev;
     let mut enabled_params = Map::new();
     enabled_params.insert(
         "key".to_owned(),
         Value::String("auth.enabled_providers".to_owned()),
     );
     let enabled_res = host.call("config.get", enabled_params)?;
+    if let Some(rev) = enabled_res.get("config_rev").and_then(Value::as_u64) {
+        observed_rev = observed_rev.max(rev);
+    }
     if enabled_res.get("found").and_then(Value::as_bool) == Some(true) {
         if let Some(val) = enabled_res.get("value") {
             service.apply_enabled_providers_value(val)?;
         }
+    } else if reset_missing {
+        service.reset_enabled_providers(AuthConfig::default().enabled_providers);
     }
 
     let mut confirm_params = Map::new();
@@ -772,11 +841,16 @@ fn sync_config_from_hub<K: KeychainBackend>(
         Value::String("auth.switch_confirm".to_owned()),
     );
     let confirm_res = host.call("config.get", confirm_params)?;
+    if let Some(rev) = confirm_res.get("config_rev").and_then(Value::as_u64) {
+        observed_rev = observed_rev.max(rev);
+    }
     if confirm_res.get("found").and_then(Value::as_bool) == Some(true) {
         if let Some(val) = confirm_res.get("value") {
             service.apply_switch_confirm_value(val)?;
         }
+    } else if reset_missing {
+        service.reset_switch_confirm(AuthConfig::default().switch_confirm);
     }
 
-    Ok(())
+    Ok(observed_rev)
 }

@@ -2761,11 +2761,6 @@ impl<K: KeychainBackend> AuthService<K> {
                 out.insert("removed".to_owned(), Value::Bool(removed));
                 Ok((out, false))
             }
-            "quota_report" => {
-                let reading: ProviderQuotaReading = parse_args(arguments, normalized)?;
-                self.set_provider_quota(reading.clone());
-                Ok((to_json_map(&reading)?, true))
-            }
             "perm_list" => {
                 let args: PermListRequest = parse_args(arguments, normalized)?;
                 let res = self.perm_list(&args)?;
@@ -3081,11 +3076,13 @@ pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
                 false,
                 false,
             ),
+            // Exempt from kernel `requires_approval`: `auth.switch_confirm` IS the confirmation step
+            // itself and is already gated by the single-use `handoff_id` minted by `auth.switch`.
             cmd_spec(
                 "auth.switch_confirm",
                 "Confirm or cancel a pending Tier 2/3 Agent Handoff auth switch",
                 RiskTier::Write,
-                true,
+                false,
                 false,
             ),
             cmd_spec(

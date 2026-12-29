@@ -51,9 +51,12 @@ impl HelperAgentRunner for ControlHelper {
             .ok_or("Helper unavailable. Connect Mux to OwO Control and retry.")?;
         let mut client = connect_config_client(socket, "mux-helper").map_err(|e| e.to_string())?;
         let mut call = |arguments: Value| {
-            let params = serde_json::from_value(
-                json!({"service_id":"ptyd","action":"helper","arguments":arguments}),
-            )
+            let params = serde_json::from_value(json!({
+                "service_id": "ptyd",
+                "action": "helper",
+                "arguments": arguments,
+                "idempotency_key": owo_ctl::generate_idempotency_key("mux-helper"),
+            }))
             .map_err(|e| e.to_string())?;
             client
                 .call("service.call", params)

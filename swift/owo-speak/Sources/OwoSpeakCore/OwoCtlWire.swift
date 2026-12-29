@@ -195,7 +195,12 @@ public extension HelloParams {
                 instanceId: instanceId
             ),
             capabilities: ["commands", "state", "events", "streams"],
-            features: [FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, OwoCtlConstants.featureScmRights],
+            features: [
+                FEATURE_INBAND_STREAMS,
+                FEATURE_RPC_CANCEL,
+                FEATURE_CALLER_IDENTITY,
+                OwoCtlConstants.featureScmRights,
+            ],
             requiredFeatures: []
         )
     }

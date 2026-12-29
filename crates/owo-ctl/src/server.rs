@@ -17,10 +17,10 @@ use crate::codec::{
 };
 use crate::error::{CtlError, ErrorCode, ErrorObject};
 use crate::model::{
-    ClientIdentity, Envelope, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
-    FEATURE_STREAM_CREDIT, HelloParams, HelloResult, HelloSnapshot, PeerRole, RESERVED_HOST_LOCAL,
-    RpcCancelParams, RpcCancelResult, ServiceCallParams, StreamOpenParams, default_max_frame_bytes,
-    enforce_call_deadline, is_valid_feature_name, validate_call_stack,
+    ClientIdentity, Envelope, FEATURE_CALLER_IDENTITY, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL,
+    FEATURE_SCM_RIGHTS, FEATURE_STREAM_CREDIT, HelloParams, HelloResult, HelloSnapshot, PeerRole,
+    RESERVED_HOST_LOCAL, RpcCancelParams, RpcCancelResult, ServiceCallParams, StreamOpenParams,
+    default_max_frame_bytes, enforce_call_deadline, is_valid_feature_name, validate_call_stack,
     validate_peering_notification, validate_product_write_scope,
     validate_service_namespace_registration,
 };
@@ -93,6 +93,7 @@ impl Default for ServerConfig {
                 FEATURE_INBAND_STREAMS.into(),
                 FEATURE_STREAM_CREDIT.into(),
                 FEATURE_RPC_CANCEL.into(),
+                FEATURE_CALLER_IDENTITY.into(),
             ],
             hub_epoch: 1,
             direct_local_socket: true,

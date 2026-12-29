@@ -594,6 +594,9 @@ impl SurfaceRegistry {
 
     fn registered_adapter_for_key(&self, service_id: Option<&str>, key: &str) -> Option<usize> {
         let trimmed = key.trim();
+        if trimmed == "applied_config" || trimmed.ends_with(".applied_config") {
+            return None;
+        }
         self.registered.iter().position(|slot| {
             trimmed.starts_with(&slot.adapter.key_prefix)
                 || service_id.is_some_and(|svc| svc == slot.adapter.adapter_id)
@@ -1100,6 +1103,9 @@ fn append_registered_center_scene(
 
 fn is_print_state_key(service_id: Option<&str>, key: &str) -> bool {
     let trimmed = key.trim();
+    if trimmed == "applied_config" || trimmed.ends_with(".applied_config") {
+        return false;
+    }
     matches!(service_id, None | Some("print"))
         && (trimmed == "print" || trimmed.starts_with("print."))
 }
@@ -1450,5 +1456,21 @@ mod tests {
             &mut hits,
         );
         assert!(hits.iter().any(|hit| hit.id == "registered_viewport"));
+    }
+
+    #[test]
+    fn applied_config_state_keys_never_spawn_print_or_registered_surface_tiles() {
+        let mut registry = SurfaceRegistry::new();
+        let mut payload = Map::new();
+        payload.insert("applied_config_rev".into(), Value::from(7u64));
+        let effect = registry.apply_state_delta(
+            Some("print"),
+            "print.applied_config",
+            false,
+            Some(&payload),
+        );
+        assert!(!effect.handled);
+        assert!(effect.upsert_tiles.is_empty());
+        assert!(registry.print_views().is_empty());
     }
 }

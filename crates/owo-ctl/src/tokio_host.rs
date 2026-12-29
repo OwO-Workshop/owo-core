@@ -25,9 +25,7 @@ use crate::codec::{check_json_depth, validate_frame_len};
 use crate::error::{CtlError, ErrorCode, ErrorObject};
 use crate::host::HostEvent;
 use crate::io_poll::DirWatcher;
-use crate::model::{
-    Envelope, HelloParams, HelloResult, RegisterParams, RegisterResult, StreamOpenNotify,
-};
+use crate::model::{Envelope, HelloParams, HelloResult, RegisterParams, RegisterResult, StreamOpenNotify};
 use crate::peer::{
     PeerAuthPolicy, VerifiedPeer, is_launchd_socket_activation_peer, verify_client_peer_with_policy,
 };

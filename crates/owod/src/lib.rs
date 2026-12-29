@@ -1,6 +1,7 @@
 //! The OwO Line v2 `owod` persistence and 5-primitive microkernel library modules
 //! (Zone B1 zero-network).
 
+pub mod approval;
 pub mod config_store;
 pub mod db_migrations;
 pub mod hub;

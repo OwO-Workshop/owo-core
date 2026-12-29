@@ -135,7 +135,7 @@ public func callFrameControl(
             instanceId: "frame-ui-\(UUID().uuidString.lowercased())"
         )
     ))
-    return try client.callService(call)
+    return try client.callService(call.withAutoIdempotencyKey(prefix: "frame"))
 }
 
 /// Routes human UI/Hotkey intents through `owod` when connected (Tier 5 Control parity)
@@ -180,7 +180,8 @@ public final class FrameActionRouter: @unchecked Sendable {
     public func dispatch(
         action: String,
         arguments: [String: JSONValue] = [:],
-        triggerPermissionPromptIfDenied: Bool = true
+        triggerPermissionPromptIfDenied: Bool = true,
+        approvalToken: String? = nil
     ) throws -> [String: JSONValue] {
         let wireAction: String
         switch action {
@@ -198,8 +199,9 @@ public final class FrameActionRouter: @unchecked Sendable {
                 let call = ServiceCallParams(
                     serviceId: FrameController.canonicalServiceId,
                     action: wireAction,
-                    arguments: arguments
-                )
+                    arguments: arguments,
+                    approvalToken: approvalToken
+                ).withAutoIdempotencyKey(prefix: "frame")
                 return try controlCaller(call)
             } else {
                 return try controller.handleServiceCall(action: wireAction, arguments: arguments)
@@ -405,6 +407,8 @@ public final class FrameDaemonSession: @unchecked Sendable {
         var reconnectMachine = ReconnectMachine(
             seed: UInt64(Darwin.getpid()) ^ 0x4F46_524D
         )
+        var syncCursor = SyncCursor()
+        let idempotencyTable = IdempotencyTable()
         var activeHost: OwoDaemonHost?
         var nextReconnectAtMs: UInt64 = 0
         var handledRequests = 0
@@ -415,6 +419,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
         }
 
         func disconnect(closing host: OwoDaemonHost, error: OwoCtlError? = nil) {
+            syncCursor = host.cursor
             host.close()
             activeHost = nil
             onConnectionChanged?(false)
@@ -458,7 +463,11 @@ public final class FrameDaemonSession: @unchecked Sendable {
                 if controller.clock.nowMs() >= nextReconnectAtMs {
                     reconnectMachine.onConnectStart()
                     do {
-                        let host = try connectAndRegister()
+                        let host = try connectAndRegister(
+                            cursor: syncCursor,
+                            idempotency: idempotencyTable
+                        )
+                        syncCursor = host.cursor
                         reconnectMachine.onHandshakeComplete()
                         activeHost = host
                         _ = consumeStateDirty()
@@ -546,6 +555,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
                     _ = try? controller.handleCommand(name: "lifecycle.quit", arguments: [:])
                     requestStop()
                 } else if reason == "hub.draining" {
+                    syncCursor = host.cursor
                     host.close()
                     activeHost = nil
                     onConnectionChanged?(false)
@@ -557,11 +567,45 @@ public final class FrameDaemonSession: @unchecked Sendable {
                     disconnect(closing: host, error: nil)
                 }
 
-            case .notify:
+            case .notify(let method, _, _, let params, let sync):
+                if sync == .resyncRequired {
+                    do {
+                        let resync = try host.resyncStateAndConfig()
+                        let rev = resync.configRev ?? host.hello.snapshot.configRev
+                        _ = try host.publishConfigApplied(
+                            serviceId: FrameController.canonicalServiceId,
+                            rev: rev
+                        )
+                    } catch {
+                        logError("resync_error", error)
+                        _ = try? host.publishConfigApplyError(
+                            serviceId: FrameController.canonicalServiceId,
+                            attemptedRev: nil,
+                            error: "\(error)"
+                        )
+                    }
+                } else {
+                    let configPayload: [String: JSONValue]?
+                    if method == "config.changed" {
+                        configPayload = params
+                    } else if (method == "event.emit" || method == "events.emit"),
+                              params["topic"]?.stringValue == "config.changed"
+                    {
+                        configPayload = params["payload"]?.objectValue
+                    } else {
+                        configPayload = nil
+                    }
+                    if let rev = configPayload?["config_rev"]?.uintValue {
+                        _ = try? host.publishUnrelatedConfigRevIfClean(
+                            serviceId: FrameController.canonicalServiceId,
+                            rev: rev
+                        )
+                    }
+                }
                 continue
 
             case .request(let id, let method, let params):
-                let outcome = handleIncomingRequest(method: method, params: params)
+                let outcome = handleIncomingRequest(host: host, method: method, params: params)
                 let isQuitRequest = Self.isQuitRequest(method: method, params: params)
                 do {
                     switch outcome {
@@ -578,7 +622,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
                         if consumeStateDirty() {
                             try publishDirty(host)
                         }
-                        try host.replyErr(id: id, error: Self.errorObject(for: err))
+                        try host.replyErr(id: id, error: err)
                     }
                     handledRequests += 1
                 } catch {
@@ -591,7 +635,10 @@ public final class FrameDaemonSession: @unchecked Sendable {
         return 0
     }
 
-    private func connectAndRegister() throws -> OwoDaemonHost {
+    private func connectAndRegister(
+        cursor: SyncCursor,
+        idempotency: IdempotencyTable
+    ) throws -> OwoDaemonHost {
         let pid = UInt32(Darwin.getpid())
         let manifest = FrameController.abilityManifest()
         try manifest.validate()
@@ -613,12 +660,30 @@ public final class FrameDaemonSession: @unchecked Sendable {
                 pid: pid,
                 capabilities: ["commands", "state"],
                 abilities: manifest
-            )
+            ),
+            cursor: cursor,
+            idempotency: idempotency
         )
         do {
             for entry in try controller.allStatePublishes() {
                 _ = try host.publishState(entry)
             }
+            var appliedRev = host.hello.snapshot.configRev
+            do {
+                let sub = try host.subscribeEventsWithCursor(topics: ["config.changed"])
+                if sub.resyncRequired {
+                    let resync = try host.resyncStateAndConfig()
+                    if let rev = resync.configRev {
+                        appliedRev = max(appliedRev, rev)
+                    }
+                }
+            } catch OwoCtlError.remoteError {
+                // Minimal mock hubs without EventBus still accept state.publish.
+            }
+            _ = try host.publishConfigApplied(
+                serviceId: FrameController.canonicalServiceId,
+                rev: appliedRev
+            )
             controller.permissions.resetAuthPermReportLatch()
             try refreshAuthServiceOnline(host)
             reportAuthPermIfNeeded(host)
@@ -650,12 +715,15 @@ public final class FrameDaemonSession: @unchecked Sendable {
         guard lock.withLock({ _authServiceOnline }) else { return }
         guard let prepared = controller.permissions.prepareAuthPermReport() else { return }
         do {
-            _ = try host.callService(ServiceCallParams(
-                serviceId: AuthPermReport.serviceId,
-                action: AuthPermReport.action,
-                arguments: prepared.arguments,
-                timeoutMs: 2_000
-            ))
+            _ = try host.callServiceWithIdempotency(
+                ServiceCallParams(
+                    serviceId: AuthPermReport.serviceId,
+                    action: AuthPermReport.action,
+                    arguments: prepared.arguments,
+                    timeoutMs: 2_000
+                ),
+                keyPrefix: "frame-perm"
+            )
             controller.permissions.markAuthPermReported(prepared.token)
         } catch {
             logError("auth_perm_report_failed", error)
@@ -673,24 +741,26 @@ public final class FrameDaemonSession: @unchecked Sendable {
     }
 
     private func handleIncomingRequest(
+        host: OwoDaemonHost,
         method: String,
         params: [String: JSONValue]
-    ) -> Result<[String: JSONValue], Error> {
-        do {
-            if method == "service.call" {
-                // owod pushes our service_id onto call_stack before forwarding; skip outbound cycle-check validation.
-                let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
-                guard call.serviceId == FrameController.canonicalServiceId else {
-                    throw FrameError.invalidArguments("Unexpected target service_id '\(call.serviceId)'")
+    ) -> Result<[String: JSONValue], ErrorObject> {
+        if method == "service.call" {
+            return host.dispatchServiceCall(params: params) { call in
+                do {
+                    guard call.serviceId == FrameController.canonicalServiceId else {
+                        throw FrameError.invalidArguments("Unexpected target service_id '\(call.serviceId)'")
+                    }
+                    return .success(try controller.handleServiceCall(action: call.action, arguments: call.arguments))
+                } catch {
+                    return .failure(Self.errorObject(for: error))
                 }
-                guard !call.action.isEmpty, !call.action.contains(".") else {
-                    throw FrameError.invalidArguments("Invalid action '\(call.action)'")
-                }
-                return .success(try controller.handleServiceCall(action: call.action, arguments: call.arguments))
             }
+        }
+        do {
             return .success(try controller.handleCommand(name: method, arguments: params))
         } catch {
-            return .failure(error)
+            return .failure(Self.errorObject(for: error))
         }
     }
 

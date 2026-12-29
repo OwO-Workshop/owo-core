@@ -714,6 +714,10 @@ impl<S: Read + Write> McpServer<S> {
             Ok(token) => token,
             Err(msg) => return json_rpc_error(req_id, -32602, msg),
         };
+        let idempotency_key = match extract_meta_idempotency_key(params_obj) {
+            Ok(key) => key,
+            Err(msg) => return json_rpc_error(req_id, -32602, msg),
+        };
 
         match tool_name {
             "owo_discover" | "owo_state" => {
@@ -806,13 +810,17 @@ impl<S: Read + Write> McpServer<S> {
 
         format_mcp_call_outcome(
             req_id,
-            control::invoke_resolved_service_call(
+            control::invoke_resolved_service_call_with_idempotency(
                 &mut self.session,
                 service_id,
                 &resolved_action,
                 arguments,
-                None,
-                approval_token,
+                control::DynamicCallOptions {
+                    timeout_ms: None,
+                    approval_token,
+                    idempotency_key,
+                },
+                "mcp",
             ),
         )
     }
@@ -1230,6 +1238,33 @@ fn extract_meta_approval_token(
         );
     }
     Ok(Some(token.to_owned()))
+}
+
+fn extract_meta_idempotency_key(
+    params_obj: &Map<String, Value>,
+) -> Result<Option<String>, &'static str> {
+    let Some(meta_val) = params_obj.get("_meta") else {
+        return Ok(None);
+    };
+    if meta_val.is_null() {
+        return Ok(None);
+    }
+    let Some(meta_obj) = meta_val.as_object() else {
+        return Err("tools/call params._meta must be a JSON object");
+    };
+    let Some(key_val) = meta_obj.get("idempotency_key") else {
+        return Ok(None);
+    };
+    if key_val.is_null() {
+        return Ok(None);
+    }
+    let Some(key) = key_val.as_str() else {
+        return Err("tools/call params._meta.idempotency_key must be a string");
+    };
+    if owo_ctl::validate_idempotency_key(key).is_err() {
+        return Err("invalid tools/call params._meta.idempotency_key: expected 1..=128 printable ASCII bytes");
+    }
+    Ok(Some(key.to_owned()))
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {

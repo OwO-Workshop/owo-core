@@ -227,7 +227,7 @@ final class BridgeStdioTransportTest {
             sendEventEmit(serverToClient, "osrs.cmd.close", closePayload);
             assertTrue(closeForce.get(3, TimeUnit.SECONDS));
 
-            // 7. Outbound service.call uses next odd ID (7); non-OK response triggers onCallError
+            // 7. Outbound service.call uses next odd ID (7) with generated idempotency_key; non-OK triggers onCallError
             JsonObject bsArgs = new JsonObject();
             bsArgs.addProperty("bridge_connected", true);
             assertTrue(transport.sendServiceCall("osrs", "bridge_state", bsArgs));
@@ -235,6 +235,14 @@ final class BridgeStdioTransportTest {
             assertEquals(7L, callFrame.get("id").getAsLong());
             assertEquals("service.call", callFrame.get("method").getAsString());
             assertEquals("bridge_state", callFrame.getAsJsonObject("params").get("action").getAsString());
+            String idemKey = callFrame.getAsJsonObject("params").get("idempotency_key").getAsString();
+            assertTrue(idemKey != null && idemKey.startsWith("ik_osrs-rl_"));
+
+            // Also verify approval_token overload emits approval_token cleanly.
+            JsonObject approvedCall = OwoCtlFrameCodec.buildServiceCallRequest(
+                9L, "osrs", "bridge_state", bsArgs, "ik_test_1", "apr_0123456789abcdef");
+            assertEquals("apr_0123456789abcdef",
+                approvedCall.getAsJsonObject("params").get("approval_token").getAsString());
 
             JsonObject errRes = new JsonObject();
             errRes.addProperty("type", "res");
@@ -243,6 +251,18 @@ final class BridgeStdioTransportTest {
             errRes.addProperty("error", "UNAVAILABLE");
             OwoCtlFrameCodec.writeFrame(serverToClient, errRes);
             assertTrue(callErrorSeen.get(3, TimeUnit.SECONDS));
+
+            // 8. event.lagged triggers automatic full state.watch(since_seq: null) resync
+            JsonObject lagged = new JsonObject();
+            lagged.addProperty("type", "notify");
+            lagged.addProperty("method", "event.lagged");
+            lagged.add("params", new JsonObject());
+            OwoCtlFrameCodec.writeFrame(serverToClient, lagged);
+            JsonObject resyncWatch = OwoCtlFrameCodec.readFrame(serverRead);
+            assertEquals("state.watch", resyncWatch.get("method").getAsString());
+            assertEquals("mux", resyncWatch.getAsJsonObject("params").get("service_id").getAsString());
+            assertTrue(!resyncWatch.getAsJsonObject("params").has("since_seq"));
+            sendOkRes(serverToClient, resyncWatch.get("id").getAsLong(), watchResult);
         } finally {
             transport.stop();
             serverToClient.close();

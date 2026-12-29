@@ -898,6 +898,18 @@ final class MockOwodHub: @unchecked Sendable {
                 lock.withLock { _stateTable[st.key] = st }
                 try? writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
             }
+        case .req(let id, "events.subscribe", let params):
+            let topics = params["topics"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            try? writeEnvelope(.resOk(id: id, result: [
+                "subscribed": .array(topics.map { .string($0) }),
+                "hub_epoch": .uint(1),
+                "seq": .uint(1),
+            ]), to: conn)
+        case .req(let id, "config.get", _):
+            try? writeEnvelope(.resOk(id: id, result: [
+                "config_rev": .uint(1),
+                "config": .object([:]),
+            ]), to: conn)
         case .notify("log.emit", _, _, let params):
             if let log = try? decodeFromJSONObject(LogEmitParams.self, from: params) {
                 lock.withLock { _emittedLogs.append(log) }

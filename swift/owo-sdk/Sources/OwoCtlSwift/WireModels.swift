@@ -21,6 +21,10 @@ public let FEATURE_INBAND_STREAMS = "inband_streams"
 /// Canonical feature name advertising idempotent `rpc.cancel`.
 public let FEATURE_RPC_CANCEL = "rpc_cancel"
 
+/// Canonical feature name opting into uniform kernel-verified caller metadata
+/// (`caller_pid`, `caller_role`, `caller_service_id`) on forwarded `service.call` frames.
+public let FEATURE_CALLER_IDENTITY = "caller_identity"
+
 // MARK: - Boundary Validators
 
 /// Validates `^[a-z0-9][a-z0-9-]{0,31}$` (bans `_` to prevent MCP namespace collisions).
@@ -300,7 +304,7 @@ public struct HelloParams: Codable, Sendable, Equatable {
         role: PeerRole,
         client: ClientIdentity,
         capabilities: [String] = [],
-        features: [String] = [FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL],
+        features: [String] = [FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_CALLER_IDENTITY],
         requiredFeatures: [String] = []
     ) {
         self.protocolName = protocolName
@@ -961,6 +965,7 @@ public struct ServiceCallParams: Codable, Sendable, Equatable {
     public let deadlineUnixMs: UInt64?
     public let idempotencyKey: String?
     public let targetHost: String?
+    public let approvalToken: String?
 
     enum CodingKeys: String, CodingKey {
         case serviceId = "service_id"
@@ -971,6 +976,7 @@ public struct ServiceCallParams: Codable, Sendable, Equatable {
         case deadlineUnixMs = "deadline_unix_ms"
         case idempotencyKey = "idempotency_key"
         case targetHost = "target_host"
+        case approvalToken = "approval_token"
     }
 
     public init(
@@ -981,7 +987,8 @@ public struct ServiceCallParams: Codable, Sendable, Equatable {
         callStack: [String] = [],
         deadlineUnixMs: UInt64? = nil,
         idempotencyKey: String? = nil,
-        targetHost: String? = nil
+        targetHost: String? = nil,
+        approvalToken: String? = nil
     ) {
         self.serviceId = serviceId
         self.action = action
@@ -991,6 +998,7 @@ public struct ServiceCallParams: Codable, Sendable, Equatable {
         self.deadlineUnixMs = deadlineUnixMs
         self.idempotencyKey = idempotencyKey
         self.targetHost = targetHost
+        self.approvalToken = approvalToken
     }
 
     public init(from decoder: Decoder) throws {
@@ -1003,6 +1011,25 @@ public struct ServiceCallParams: Codable, Sendable, Equatable {
         self.deadlineUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .deadlineUnixMs)
         self.idempotencyKey = try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
         self.targetHost = try c.decodeIfPresent(String.self, forKey: .targetHost)
+        self.approvalToken = try c.decodeIfPresent(String.self, forKey: .approvalToken)
+    }
+
+    /// Returns a copy carrying an auto-generated `idempotency_key` if one is not already set.
+    public func withAutoIdempotencyKey(prefix: String) -> ServiceCallParams {
+        if idempotencyKey != nil {
+            return self
+        }
+        return ServiceCallParams(
+            serviceId: serviceId,
+            action: action,
+            arguments: arguments,
+            timeoutMs: timeoutMs,
+            callStack: callStack,
+            deadlineUnixMs: deadlineUnixMs,
+            idempotencyKey: OwoIdempotency.generateKey(prefix: prefix),
+            targetHost: targetHost,
+            approvalToken: approvalToken
+        )
     }
 
     public func validate() throws {
@@ -1018,6 +1045,12 @@ public struct ServiceCallParams: Codable, Sendable, Equatable {
         _ = try validateCallStack(callStack, targetService: serviceId)
         if deadlineUnixMs == 0 {
             throw OwoCtlError.invalidParams("deadline_unix_ms must be >= 1")
+        }
+        if let key = idempotencyKey {
+            try OwoIdempotency.validateKey(key)
+        }
+        if let token = approvalToken, !isValidApprovalId(token) {
+            throw OwoCtlError.invalidParams("invalid approval_token '\(token)'")
         }
     }
 }
@@ -1694,6 +1727,7 @@ public struct ConfigSetParams: Codable, Sendable, Equatable {
     public let expectedRev: UInt64?
     public let batchId: String?
     public let dryRun: Bool
+    public let approvalToken: String?
 
     enum CodingKeys: String, CodingKey {
         case entries
@@ -1701,6 +1735,7 @@ public struct ConfigSetParams: Codable, Sendable, Equatable {
         case expectedRev = "expected_rev"
         case batchId = "batch_id"
         case dryRun = "dry_run"
+        case approvalToken = "approval_token"
     }
 
     public init(
@@ -1708,13 +1743,15 @@ public struct ConfigSetParams: Codable, Sendable, Equatable {
         clientId: String? = nil,
         expectedRev: UInt64? = nil,
         batchId: String? = nil,
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        approvalToken: String? = nil
     ) {
         self.entries = entries
         self.clientId = clientId
         self.expectedRev = expectedRev
         self.batchId = batchId
         self.dryRun = dryRun
+        self.approvalToken = approvalToken
     }
 
     public init(from decoder: Decoder) throws {
@@ -1724,11 +1761,15 @@ public struct ConfigSetParams: Codable, Sendable, Equatable {
         self.expectedRev = try c.decodeIfPresent(UInt64.self, forKey: .expectedRev)
         self.batchId = try c.decodeIfPresent(String.self, forKey: .batchId)
         self.dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        self.approvalToken = try c.decodeIfPresent(String.self, forKey: .approvalToken)
     }
 
     public func validate() throws {
         if entries.isEmpty || entries.count > 128 {
             throw OwoCtlError.invalidParams("config.set entries length must be 1..=128")
+        }
+        if let token = approvalToken, !isValidApprovalId(token) {
+            throw OwoCtlError.invalidParams("invalid approval_token '\(token)'")
         }
         var seen = Set<String>()
         seen.reserveCapacity(entries.count)

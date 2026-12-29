@@ -458,6 +458,10 @@ public enum WireCodec {
             buf.append(contentsOf: #","target_host":"#.utf8)
             JSONValue.appendEscapedString(targetHost, to: &buf)
         }
+        if let approvalToken = params.approvalToken {
+            buf.append(contentsOf: #","approval_token":"#.utf8)
+            JSONValue.appendEscapedString(approvalToken, to: &buf)
+        }
         buf.append(0x7D)
         buf.append(0x7D)
         return try finishFramedBuffer(&buf, maxFrameBytes: maxFrameBytes)

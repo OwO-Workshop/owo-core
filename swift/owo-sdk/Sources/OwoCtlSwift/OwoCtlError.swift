@@ -30,7 +30,7 @@ public enum ErrorCode: String, Codable, Sendable, Equatable, Hashable {
 }
 
 /// Wire error payload returned in failed (`"ok": false`) `owo-ctl` responses.
-public struct ErrorObject: Codable, Sendable, Equatable {
+public struct ErrorObject: Codable, Sendable, Equatable, Error {
     public let code: ErrorCode
     public let message: String
     public let retryable: Bool

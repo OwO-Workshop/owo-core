@@ -117,6 +117,11 @@ pub enum Route {
         action: String,
         args: Vec<String>,
     },
+    /// Local owner Pillar 5 approval commands (`owo approval approve|deny <apr_id>`).
+    Approval {
+        action: String,
+        args: Vec<String>,
+    },
     ServiceCall {
         service: String,
         action: String,
@@ -212,6 +217,14 @@ pub fn parse_route(args: &[&str]) -> Route {
             action: (*action).to_owned(),
             args: rest.iter().map(|s| (*s).to_owned()).collect(),
         },
+        ["approval"] => Route::Approval {
+            action: String::new(),
+            args: Vec::new(),
+        },
+        ["approval", action, rest @ ..] => Route::Approval {
+            action: (*action).to_owned(),
+            args: rest.iter().map(|s| (*s).to_owned()).collect(),
+        },
         [service, action, rest @ ..] => Route::ServiceCall {
             service: (*service).to_owned(),
             action: (*action).to_owned(),
@@ -298,6 +311,7 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
             run_local_bootstrap(&command, &args, stdin, &mut stdout)
         }
         Route::AuthLocal { action, args } => run_auth_local_cmd(&action, &args, &mut stdout),
+        Route::Approval { action, args } => run_approval_cmd(&action, &args, &mut stdout),
         Route::ServiceCall {
             service,
             action,
@@ -1718,8 +1732,8 @@ fn parse_dynamic_service_call(
     parse_service_call_options(service, action, args)
 }
 
-/// Executes `owo <service> <action> [--approval-token <apr_id>] [args...]` against an
-/// already-connected `owod.sock` [`RpcClient`].
+/// Executes `owo <service> <action> [--approval-token <apr_id>] [--idempotency-key <key>] [args...]`
+/// against an already-connected `owod.sock` [`RpcClient`].
 pub fn execute_dynamic_service_call<S: Read + Write, W: Write>(
     rpc: &mut RpcClient<S>,
     service: &str,
@@ -1728,18 +1742,19 @@ pub fn execute_dynamic_service_call<S: Read + Write, W: Write>(
     stdout: &mut W,
 ) -> Result<(), RpcError> {
     let parsed = parse_dynamic_service_call(service, action, args)?;
-    let result = rpc.dispatch_dynamic_with_approval_token(
+    let result = rpc.dispatch_dynamic_with_options(
         service,
         action,
         parsed.arguments,
         None,
         parsed.approval_token,
+        parsed.idempotency_key,
     )?;
     write_pretty_json(stdout, &Value::Object(result))
 }
 
-/// Executes `owo <service> <action> [--approval-token <apr_id>] [args...]` via a unified
-/// [`ControlSession`] with `hub.draining` / restart recovery and `AtMostOnce` non-duplication.
+/// Executes `owo <service> <action> [--approval-token <apr_id>] [--idempotency-key <key>] [args...]`
+/// via a unified [`ControlSession`] with `hub.draining` / restart recovery and `AtMostOnce` non-duplication.
 pub fn execute_dynamic_service_call_session<S: Read + Write, W: Write>(
     session: &mut ControlSession<S>,
     service: &str,
@@ -1748,16 +1763,65 @@ pub fn execute_dynamic_service_call_session<S: Read + Write, W: Write>(
     stdout: &mut W,
 ) -> Result<(), RpcError> {
     let parsed = parse_dynamic_service_call(service, action, args)?;
-    let result = control::dispatch_dynamic(
+    let result = control::dispatch_dynamic_with_idempotency(
         session,
         CallerSurface::Cli,
         service,
         action,
         parsed.arguments,
-        None,
-        parsed.approval_token,
+        control::DynamicCallOptions {
+            timeout_ms: None,
+            approval_token: parsed.approval_token,
+            idempotency_key: parsed.idempotency_key,
+        },
     )?;
     write_pretty_json(stdout, &Value::Object(result))
+}
+
+fn run_approval_cmd<W: Write>(action: &str, args: &[String], stdout: &mut W) -> Result<(), RpcError> {
+    let owo_home = resolve_owo_home()?;
+    let approvals_dir = owo_ctl::approvals_dir_for_owo_home(&owo_home);
+    match action {
+        "approve" => {
+            let mut apr_id: Option<&str> = None;
+            let mut bind_pid: Option<bool> = None;
+            for arg in args {
+                match arg.as_str() {
+                    "--bind-pid" => bind_pid = Some(true),
+                    "--no-bind-pid" => bind_pid = Some(false),
+                    raw if !raw.starts_with('-') && apr_id.is_none() => apr_id = Some(raw),
+                    other => {
+                        return Err(RpcError::InvalidArgument(format!(
+                            "unexpected argument '{other}' for `owo approval approve <apr_id> [--bind-pid|--no-bind-pid]`"
+                        )));
+                    }
+                }
+            }
+            let id = apr_id.ok_or_else(|| {
+                RpcError::InvalidArgument(
+                    "usage: owo approval approve <apr_id> [--bind-pid|--no-bind-pid]".to_owned(),
+                )
+            })?;
+            let record = owo_ctl::approve_pending_record(&approvals_dir, id, bind_pid)?;
+            let val = serde_json::to_value(&record)
+                .map_err(|err| RpcError::Protocol(format!("serialize approval record: {err}")))?;
+            write_pretty_json(stdout, &val)
+        }
+        "deny" => {
+            if args.len() != 1 || args[0].starts_with('-') {
+                return Err(RpcError::InvalidArgument(
+                    "usage: owo approval deny <apr_id>".to_owned(),
+                ));
+            }
+            let record = owo_ctl::deny_pending_record(&approvals_dir, &args[0])?;
+            let val = serde_json::to_value(&record)
+                .map_err(|err| RpcError::Protocol(format!("serialize approval record: {err}")))?;
+            write_pretty_json(stdout, &val)
+        }
+        _ => Err(RpcError::InvalidArgument(
+            "usage: owo approval <approve|deny> <apr_id> [--bind-pid|--no-bind-pid]".to_owned(),
+        )),
+    }
 }
 
 fn run_dynamic_service_call<W: Write>(

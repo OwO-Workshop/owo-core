@@ -196,6 +196,22 @@ pub fn osrs_ability_manifest() -> AbilityManifest {
                 RiskTier::ReadOnly,
                 false,
             ),
+            // Internal RuneLite bridge callbacks (`bridge.*` stays hidden from LLM MCP tools
+            // while passing `owod`'s fail-closed advertised-ability check).
+            command_spec(
+                "bridge.bridge_state",
+                "Internal RuneLite bridge state sync callback (liveness, docking, attention).",
+                empty_object_schema(),
+                RiskTier::Write,
+                true,
+            ),
+            command_spec(
+                "bridge.bridge_screenshot_ready",
+                "Internal RuneLite bridge screenshot completion callback.",
+                empty_object_schema(),
+                RiskTier::Write,
+                false,
+            ),
         ],
         events: vec![
             event_spec(
@@ -650,8 +666,25 @@ mod tests {
     fn ability_manifest_validates_strictly_with_owo_ctl() -> Result<(), Box<dyn std::error::Error>> {
         let manifest = osrs_ability_manifest();
         manifest.validate()?;
-        let names: Vec<&str> = manifest.commands.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, OSRS_TOOL_NAMES);
+        let public_names: Vec<&str> = manifest
+            .commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .filter(|n| !n.starts_with("bridge."))
+            .collect();
+        assert_eq!(public_names, OSRS_TOOL_NAMES);
+        assert!(
+            manifest
+                .commands
+                .iter()
+                .any(|c| c.name == "bridge.bridge_state")
+        );
+        assert!(
+            manifest
+                .commands
+                .iter()
+                .any(|c| c.name == "bridge.bridge_screenshot_ready")
+        );
         assert_eq!(manifest.surfaces.len(), 1);
         assert_eq!(manifest.surfaces[0].surface, "osrs");
         assert!(manifest.surfaces[0].supports_capture);

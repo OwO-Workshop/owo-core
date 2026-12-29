@@ -26,7 +26,7 @@ public final class OwoCtlControlPlaneSink<Transport: OwoCtlTransport>: ControlPl
     }
 
     public func invokeServiceCall(_ params: ServiceCallParams) throws -> [String: JSONValue] {
-        try client.callService(params)
+        try client.callService(params.withAutoIdempotencyKey(prefix: "macros"))
     }
 }
 

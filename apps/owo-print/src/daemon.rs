@@ -13,11 +13,16 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use owo_ctl::client::SyncCursor;
+use owo_ctl::client::{SyncCursor, SyncStep};
+use owo_ctl::clock::{Clock, UptimeClock};
 use owo_ctl::error::{CtlError, ErrorCode, ErrorObject};
 use owo_ctl::model::{
-    Envelope, EventEmitParams, FEATURE_SCM_RIGHTS, HelloParams, PeerRole, RegisterParams,
-    RegisterResult, StatePublishParams, compiled_build_commit,
+    Envelope, EventEmitParams, EventSubscribeParams, FEATURE_SCM_RIGHTS, HelloParams, PeerRole,
+    RegisterParams, RegisterResult, StatePublishParams, compiled_build_commit,
+};
+use owo_ctl::operate::{
+    ConfigApplyTracker, ForwardedServiceCall, IdempotencyDecision, IdempotencyReservation,
+    IdempotencyTable,
 };
 use owo_ctl::peer::{CallerOrigin, PeerAuthPolicy, VerifiedPeer};
 use owo_ctl::reconnect::{
@@ -586,39 +591,84 @@ async fn handle_inbound_stream_open(
     Ok(())
 }
 
-/// Dispatches one inbound `service.call` request against [`PrintService`] and frames either
-/// `ResOk` or a canonical `SCREAMING_SNAKE_CASE` `ResErr` (rejecting non-object `arguments`).
+/// Parses an inbound `service.call` payload, tolerating unit-test frames that omit `service_id`
+/// or prefix `action` with `"print."` while validating real `owod` frames strictly.
+fn parse_print_service_call(mut params: Map<String, Value>) -> Result<ForwardedServiceCall, CtlError> {
+    if !params.contains_key("service_id") {
+        params.insert(
+            "service_id".to_owned(),
+            Value::String(PRINT_SERVICE_ID.to_owned()),
+        );
+    }
+    if let Some(Value::String(raw_action)) = params.get("action")
+        && let Some(stripped) = raw_action.strip_prefix("print.")
+    {
+        params.insert("action".to_owned(), Value::String(stripped.to_owned()));
+    }
+    let call = ForwardedServiceCall::from_params_map(params)?;
+    if call.service_id != PRINT_SERVICE_ID {
+        return Err(CtlError::InvalidParams(format!(
+            "unexpected service_id '{}' routed to '{PRINT_SERVICE_ID}'",
+            call.service_id
+        )));
+    }
+    Ok(call)
+}
+
+/// Dispatches one inbound `service.call` request against [`PrintService`] with owner-side
+/// `idempotency_key` deduplication and frames either `ResOk` or a canonical `ResErr`.
 async fn dispatch_service_call(
     service: &PrintService,
+    idempotency: &Arc<Mutex<IdempotencyTable>>,
     id: u64,
     params: Map<String, Value>,
 ) -> Envelope {
-    let action = params
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let arguments = match params.get("arguments") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(map)) => map.clone(),
-        Some(_) => {
+    let call = match parse_print_service_call(params) {
+        Ok(c) => c,
+        Err(err) => {
             return Envelope::ResErr {
                 id,
-                error: ErrorObject::new(
-                    ErrorCode::InvalidParams,
-                    "service.call arguments must be a JSON object",
-                ),
+                error: err.to_error_object(),
             };
         }
     };
+    let clock = UptimeClock::new();
+    let now_ms = clock.now_ms();
+    let token: Option<IdempotencyReservation> = if let Some(key) = call.idempotency_key.as_deref() {
+        let mut guard = idempotency.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.begin(
+            &call.caller_identity(),
+            &call.action,
+            key,
+            &call.arguments,
+            now_ms,
+        ) {
+            IdempotencyDecision::Execute(tok) => Some(tok),
+            IdempotencyDecision::ReplayOk(cached) => return Envelope::ResOk { id, result: cached },
+            IdempotencyDecision::ReplayErr(err_obj)
+            | IdempotencyDecision::Conflict(err_obj)
+            | IdempotencyDecision::InFlight(err_obj) => {
+                return Envelope::ResErr { id, error: err_obj };
+            }
+        }
+    } else {
+        None
+    };
 
-    match service.handle_call(action, &arguments).await {
-        Ok(result) => Envelope::ResOk { id, result },
+    let mut abort_guard = owo_ctl::IdempotencyAbortGuard::new(Arc::clone(idempotency), token);
+
+    let outcome = service.handle_call(&call.action, &call.arguments).await;
+    let done_ms = clock.now_ms();
+    match outcome {
+        Ok(result) => {
+            abort_guard.complete_ok(result.clone(), done_ms);
+            Envelope::ResOk { id, result }
+        }
         Err(err) => {
             let msg = err.to_string();
-            Envelope::ResErr {
-                id,
-                error: ErrorObject::new(err.error_code(), truncate_error_message(&msg)),
-            }
+            let err_obj = ErrorObject::new(err.error_code(), truncate_error_message(&msg));
+            abort_guard.complete_err(err_obj.clone(), done_ms);
+            Envelope::ResErr { id, error: err_obj }
         }
     }
 }
@@ -721,6 +771,11 @@ pub struct PrintControlSession {
     pending_inbound: VecDeque<Envelope>,
     service: Arc<PrintService>,
     perm_reports: PermReportHandle,
+    idempotency: Arc<Mutex<IdempotencyTable>>,
+    initial_config_rev: u64,
+    config_tracker: ConfigApplyTracker,
+    pending_config_sub_id: Option<u64>,
+    pending_config_get_id: Option<u64>,
 }
 
 /// Outcome of connecting and completing `hello` + `service.register` on a control session.
@@ -853,8 +908,10 @@ impl PrintControlSession {
         register: &RegisterParams,
         service: Arc<PrintService>,
         perm_reports: PermReportHandle,
+        idempotency: Arc<Mutex<IdempotencyTable>>,
         cursor: &mut SyncCursor,
     ) -> Result<HandshakeOutcome, DaemonError> {
+        let initial_config_rev = host.hello().snapshot.config_rev;
         let (mut stream, mut reader, next_cursor, max_frame_bytes) = host.into_parts();
         *cursor = next_cursor;
         match register_over_stream(&mut stream, &mut reader, cursor, max_frame_bytes, register)
@@ -868,6 +925,11 @@ impl PrintControlSession {
                 pending_inbound,
                 service,
                 perm_reports,
+                idempotency,
+                initial_config_rev,
+                config_tracker: ConfigApplyTracker::new(),
+                pending_config_sub_id: None,
+                pending_config_get_id: None,
             }))),
             Err(exit) => Ok(HandshakeOutcome::EarlyExit(exit)),
         }
@@ -879,6 +941,7 @@ impl PrintControlSession {
         policy: &PeerAuthPolicy,
         service: Arc<PrintService>,
         perm_reports: PermReportHandle,
+        idempotency: Arc<Mutex<IdempotencyTable>>,
         cursor: &mut SyncCursor,
     ) -> Result<HandshakeOutcome, DaemonError> {
         let bounded_timeout = connect_timeout.max(Duration::from_millis(1));
@@ -896,7 +959,15 @@ impl PrintControlSession {
                 cursor.clone(),
             )
             .await?;
-            Self::finish_handshake_from_host(host, &register, service, perm_reports, cursor).await
+            Self::finish_handshake_from_host(
+                host,
+                &register,
+                service,
+                perm_reports,
+                idempotency,
+                cursor,
+            )
+            .await
         };
 
         tokio::time::timeout(bounded_timeout, handshake)
@@ -943,7 +1014,15 @@ impl PrintControlSession {
 
         let host =
             TokioDaemonHost::from_stream(stream, peer, policy, &hello, cursor.clone()).await?;
-        Self::finish_handshake_from_host(host, &register, service, perm_reports, cursor).await
+        Self::finish_handshake_from_host(
+            host,
+            &register,
+            service,
+            perm_reports,
+            Arc::new(Mutex::new(IdempotencyTable::default())),
+            cursor,
+        )
+        .await
     }
 
     /// Runs the active non-blocking control-plane loop until shutdown, `hub.draining`,
@@ -1012,6 +1091,15 @@ impl PrintControlSession {
                 return Ok(SessionExit::Disconnected);
             }
             publisher.record_initial(printer_id, payload, telemetry.as_ref());
+        }
+
+        // Publish `print.applied_config` and subscribe to `config.changed` asynchronously via
+        // cursor so config drift and transition gaps are observable without blocking startup.
+        if self.publish_applied_config_rev(self.initial_config_rev).await? {
+            return Ok(SessionExit::Disconnected);
+        }
+        if self.send_config_subscribe(cursor).await? {
+            return Ok(SessionExit::Disconnected);
         }
 
         // Fan in all printer telemetry watches into one coalescing dirty-set + Notify.
@@ -1203,7 +1291,26 @@ impl PrintControlSession {
                 params,
                 ..
             } => {
-                let _sync = cursor.observe_notify(&method, seq, &params);
+                let sync = cursor.observe_notify(&method, seq, &params);
+                if matches!(sync, SyncStep::Stale)
+                    && !matches!(method.as_str(), "stream.open" | "hub.draining" | "lifecycle.quit")
+                {
+                    return Ok(None);
+                }
+                if matches!(sync, SyncStep::ResyncRequired)
+                    && method != "stream.open"
+                    && self.send_config_get().await?
+                {
+                    return Ok(Some(SessionExit::Disconnected));
+                }
+                if let Some(payload) = owo_ctl::extract_config_changed_payload(&method, &params) {
+                    if let Some(rev) = payload.get("config_rev").and_then(Value::as_u64)
+                        && self.publish_unrelated_config_rev_if_clean(rev).await?
+                    {
+                        return Ok(Some(SessionExit::Disconnected));
+                    }
+                    return Ok(None);
+                }
                 match method.as_str() {
                     "stream.open" => {
                         handle_inbound_stream_open(&self.stream, params, &self.service, shutdown)
@@ -1236,11 +1343,12 @@ impl PrintControlSession {
                     match Arc::clone(&inflight.sem).try_acquire_owned() {
                         Ok(permit) => {
                             let svc = Arc::clone(&self.service);
+                            let idem = Arc::clone(&self.idempotency);
                             let tx = inflight.outbound_tx.clone();
                             inflight.tasks.spawn(async move {
                                 let _permit = permit;
                                 let mut panic_guard = PanicReplyGuard::new(id, tx.clone());
-                                let reply = dispatch_service_call(&svc, id, params).await;
+                                let reply = dispatch_service_call(&svc, &idem, id, params).await;
                                 panic_guard.disarm();
                                 let _ = tx.send(reply).await;
                             });
@@ -1279,11 +1387,71 @@ impl PrintControlSession {
                 }
             }
             resp @ (Envelope::ResOk { .. } | Envelope::ResErr { .. }) => {
-                let (id, err_opt) = match resp {
-                    Envelope::ResOk { id, .. } => (id, None),
-                    Envelope::ResErr { id, error } => (id, Some(error)),
+                let (id, res_opt, err_opt) = match resp {
+                    Envelope::ResOk { id, result } => (id, Some(result), None),
+                    Envelope::ResErr { id, error } => (id, None, Some(error)),
                     _ => return Ok(None),
                 };
+                if self.pending_config_sub_id == Some(id) {
+                    self.pending_config_sub_id = None;
+                    if let Some(ref res) = res_opt {
+                        let resync_req = res
+                            .get("resync_required")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let epoch = res.get("hub_epoch").and_then(Value::as_u64);
+                        let seq = res.get("seq").and_then(Value::as_u64);
+                        if resync_req {
+                            if self.send_config_get().await? {
+                                return Ok(Some(SessionExit::Disconnected));
+                            }
+                        } else {
+                            if let Some(replayed) =
+                                res.get("replayed_events").and_then(Value::as_array)
+                            {
+                                let max_replayed_rev = replayed
+                                    .iter()
+                                    .filter(|ev| {
+                                        ev.get("topic").and_then(Value::as_str)
+                                            == Some("config.changed")
+                                    })
+                                    .filter_map(|ev| {
+                                        ev.get("payload")
+                                            .and_then(|p| p.get("config_rev"))
+                                            .and_then(Value::as_u64)
+                                    })
+                                    .max();
+                                if let Some(rev) = max_replayed_rev
+                                    && self.publish_unrelated_config_rev_if_clean(rev).await?
+                                {
+                                    return Ok(Some(SessionExit::Disconnected));
+                                }
+                            }
+                            cursor.observe_snapshot(epoch.or_else(|| cursor.hub_epoch()), seq);
+                        }
+                    }
+                    return Ok(None);
+                }
+                if self.pending_config_get_id == Some(id) {
+                    self.pending_config_get_id = None;
+                    if let Some(err) = err_opt {
+                        let _ = self.config_tracker.record_apply_error(None, &err.message);
+                        if self.publish_config_tracker_state().await? {
+                            return Ok(Some(SessionExit::Disconnected));
+                        }
+                        return Ok(None);
+                    }
+                    cursor.clear_resync();
+                    if let Some(rev) = res_opt
+                        .as_ref()
+                        .and_then(|r| r.get("config_rev"))
+                        .and_then(Value::as_u64)
+                        && self.publish_applied_config_rev(rev).await?
+                    {
+                        return Ok(Some(SessionExit::Disconnected));
+                    }
+                    return Ok(None);
+                }
                 if perm
                     .handle_response(
                         id,
@@ -1300,6 +1468,89 @@ impl PrintControlSession {
             _ => {}
         }
         Ok(None)
+    }
+
+    async fn publish_config_tracker_state(&mut self) -> Result<bool, DaemonError> {
+        let pub_params = self.config_tracker.state_publish_params(PRINT_SERVICE_ID)?;
+        let Value::Object(map) = serde_json::to_value(pub_params)? else {
+            return Err(DaemonError::Protocol(
+                "state.publish params did not serialize to object".to_owned(),
+            ));
+        };
+        let env = Envelope::Notify {
+            method: "state.publish".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: map,
+        };
+        write_result_or_disconnected(
+            write_envelope_async(&mut self.stream, &env, self.max_frame_bytes).await,
+        )
+    }
+
+    async fn publish_applied_config_rev(&mut self, rev: u64) -> Result<bool, DaemonError> {
+        let _ = self.config_tracker.record_applied(rev);
+        self.publish_config_tracker_state().await
+    }
+
+    async fn publish_unrelated_config_rev_if_clean(
+        &mut self,
+        rev: u64,
+    ) -> Result<bool, DaemonError> {
+        if self.config_tracker.record_unrelated_rev_if_clean(rev).is_some() {
+            return self.publish_config_tracker_state().await;
+        }
+        Ok(false)
+    }
+
+    async fn send_config_subscribe(&mut self, cursor: &SyncCursor) -> Result<bool, DaemonError> {
+        let req_id = self.next_odd_id;
+        self.next_odd_id = req_id.saturating_add(2);
+        let active_epoch = cursor.hub_epoch();
+        let since_seq = cursor.since_seq_for_epoch(active_epoch);
+        let sub = EventSubscribeParams {
+            topics: vec!["config.changed".to_owned()],
+            hub_epoch: since_seq.and(active_epoch),
+            since_seq,
+            extra: Map::new(),
+        };
+        let Value::Object(map) = serde_json::to_value(sub)? else {
+            return Err(DaemonError::Protocol(
+                "events.subscribe params did not serialize to object".to_owned(),
+            ));
+        };
+        let env = Envelope::Req {
+            id: req_id,
+            method: "events.subscribe".to_owned(),
+            params: map,
+        };
+        if write_result_or_disconnected(
+            write_envelope_async(&mut self.stream, &env, self.max_frame_bytes).await,
+        )? {
+            return Ok(true);
+        }
+        self.pending_config_sub_id = Some(req_id);
+        Ok(false)
+    }
+
+    async fn send_config_get(&mut self) -> Result<bool, DaemonError> {
+        if self.pending_config_get_id.is_some() {
+            return Ok(false);
+        }
+        let req_id = self.next_odd_id;
+        self.next_odd_id = req_id.saturating_add(2);
+        let env = Envelope::Req {
+            id: req_id,
+            method: "config.get".to_owned(),
+            params: Map::new(),
+        };
+        if write_result_or_disconnected(
+            write_envelope_async(&mut self.stream, &env, self.max_frame_bytes).await,
+        )? {
+            return Ok(true);
+        }
+        self.pending_config_get_id = Some(req_id);
+        Ok(false)
     }
 }
 
@@ -1718,6 +1969,7 @@ async fn connect_and_run_inner(
     owo_ctl::transport::validate_socket_path(socket_path)?;
     let perm_reports = options.perm_reports.unwrap_or_default();
     let connect_timeout = options.connect_timeout.max(Duration::from_millis(1));
+    let idempotency = Arc::new(Mutex::new(IdempotencyTable::default()));
 
     connect_and_run_loop(
         Some(socket_path),
@@ -1728,6 +1980,7 @@ async fn connect_and_run_inner(
             let service = Arc::clone(&service);
             let perm_reports = perm_reports.clone();
             let policy = policy.clone();
+            let idempotency = Arc::clone(&idempotency);
             async move {
                 let res = async {
                     let connect_res = tokio::select! {
@@ -1741,6 +1994,7 @@ async fn connect_and_run_inner(
                             &policy,
                             service,
                             perm_reports,
+                            idempotency,
                             &mut cursor,
                         ) => res?,
                     };
@@ -2016,7 +2270,10 @@ mod tests {
         assert_eq!(hello_json["client"]["service_id"], json!(PRINT_SERVICE_ID));
         assert_eq!(hello_json["client"]["pid"], json!(4242));
         assert_eq!(hello_json["client"]["instance_id"], json!("print-4242-1"));
-        assert_eq!(hello_json["features"], json!(["scm_rights"]));
+        assert_eq!(
+            hello_json["features"],
+            json!(["scm_rights", "caller_identity"])
+        );
         assert_eq!(
             hello_json["capabilities"],
             json!(["commands", "events.emit", "state.publish"])
@@ -2203,11 +2460,19 @@ mod tests {
             )
             .await?;
 
-            // Expect initial state.publish and the preserved Req id=42 response.
-            let _pub0 = read_frame(&mut hub).await?.ok_or("missing state.publish")?;
-            let call_res = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut hub))
-                .await??
-                .ok_or("interleaved Req id=42 was dropped")?;
+            // Drain initial state.publish (`print.status`, `print.applied_config`) + `events.subscribe`,
+            // then expect the preserved Req id=42 response.
+            let mut call_res = None;
+            for _ in 0..8 {
+                let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut hub))
+                    .await??
+                    .ok_or("interleaved Req id=42 was dropped")?;
+                if frame["type"] == json!("res") && frame["id"] == json!(42) {
+                    call_res = Some(frame);
+                    break;
+                }
+            }
+            let call_res = call_res.ok_or("interleaved Req id=42 was dropped")?;
             assert_eq!(call_res["id"], json!(42));
             assert_eq!(call_res["ok"], json!(true));
 
@@ -2310,9 +2575,9 @@ mod tests {
             &json!({ "type": "res", "id": reg["id"], "ok": true, "result": valid_register_ok() }),
         )
         .await?;
-        // Drain 1 default + 120 per-printer initial state.publish frames.
-        for _ in 0..121 {
-            let _ = read_frame(&mut hub).await?.ok_or("missing initial pub")?;
+        // Drain 1 default + 120 per-printer + 1 applied_config state.publish + 1 events.subscribe.
+        for _ in 0..123 {
+            let _ = read_frame(&mut hub).await?.ok_or("missing initial frame")?;
         }
 
         write_frame(
@@ -2576,6 +2841,16 @@ mod tests {
         let init_device = read_frame(&mut hub).await?.ok_or("missing init device")?;
         assert_eq!(init_default["params"]["payload"]["telemetry_stale"], json!(false));
         assert_eq!(init_device["params"]["payload"]["telemetry_stale"], json!(false));
+        let init_applied = read_frame(&mut hub).await?.ok_or("missing init applied_config")?;
+        assert_eq!(init_applied["method"], json!("state.publish"));
+        assert_eq!(init_applied["params"]["key"], json!("print.applied_config"));
+        let sub_req = read_frame(&mut hub).await?.ok_or("missing events.subscribe")?;
+        assert_eq!(sub_req["method"], json!("events.subscribe"));
+        write_frame(
+            &mut hub,
+            &json!({ "type": "res", "id": sub_req["id"], "ok": true, "result": { "subscribed": ["config.changed"], "hub_epoch": 1, "seq": 1 } }),
+        )
+        .await?;
 
         // Sleep a real 60ms so std::time::Instant advances past MAX_TELEMETRY_AGE (50ms left)
         // while Tokio's paused clock advances to the armed freshness deadline.

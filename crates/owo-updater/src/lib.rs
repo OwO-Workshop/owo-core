@@ -3,8 +3,9 @@ mod hub;
 
 use hub::Hub;
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, CtlError, ErrorCode, ErrorObject, FdPollerWaker, HostEvent,
-    HostStep, ProductDaemonRunner, RunnerExit, SessionExit, StepAction,
+    AbilityManifest, BackoffConfig, Clock, CtlError, ErrorCode, ErrorObject, FdPollerWaker,
+    ForwardedServiceCall, HostEvent, HostStep, IdempotencyTable, ProductDaemonRunner, RunnerExit,
+    SessionExit, StepAction, SyncCursor, SyncStep, UptimeClock,
 };
 use serde_json::{json, Map, Value};
 use std::{
@@ -456,6 +457,8 @@ pub struct Updater {
     home: Option<PathBuf>,
     watchdog_timeout: Duration,
     last_session_wakeups: u64,
+    idempotency: IdempotencyTable,
+    clock: UptimeClock,
 }
 
 impl Updater {
@@ -468,6 +471,8 @@ impl Updater {
             home: None,
             watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
             last_session_wakeups: 0,
+            idempotency: IdempotencyTable::default(),
+            clock: UptimeClock::new(),
         }
     }
 
@@ -617,54 +622,91 @@ impl Updater {
                 json!({"service_id": "updater", "key": "status", "payload": status}),
             )?,
         )?;
+        if let Some(rev) = status.get("config_rev").and_then(Value::as_u64) {
+            let _ = host.publish_config_applied("updater", rev);
+        }
         Ok(())
     }
 
     fn invoke(
         &mut self,
         host: &mut owo_ctl::DaemonHost<std::os::unix::net::UnixStream>,
-        params: Value,
+        call: &ForwardedServiceCall,
         worker_waker: Option<FdPollerWaker>,
-    ) -> Result<Value> {
-        if params["service_id"] != "updater" || params["arguments"] != json!({}) {
-            return Err("Expected updater action with no arguments".into());
+    ) -> std::result::Result<Map<String, Value>, ErrorObject> {
+        if call.service_id != "updater" || !call.arguments.is_empty() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "Expected updater action with no arguments",
+            ));
         }
-        let setting = match params["action"].as_str() {
-            Some("enable") => Some(true),
-            Some("disable") => Some(false),
-            Some("status" | "check") => None,
-            _ => return Err("Unknown updater action".into()),
+        let setting = match call.action.as_str() {
+            "enable" => Some(true),
+            "disable" => Some(false),
+            "status" | "check" => None,
+            _ => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    "Unknown updater action",
+                ))
+            }
         };
-        let deadline = params["deadline_unix_ms"]
-            .as_u64()
-            .ok_or("Missing deadline")?;
-        if now()? >= deadline {
-            return Err("Update request expired".into());
+        let deadline = call
+            .deadline_unix_ms
+            .ok_or_else(|| ErrorObject::new(ErrorCode::InvalidParams, "Missing deadline"))?;
+        let now_ms = now().map_err(|e| ErrorObject::new(ErrorCode::InternalError, e.to_string()))?;
+        if now_ms >= deadline {
+            return Err(ErrorObject::new(
+                ErrorCode::Timeout,
+                "Update request expired",
+            ));
         }
-        let mut status = self.status(host, setting.map(|want| (want, deadline)))?;
-        if params["action"] == "check" {
+        let mut status = self
+            .status(host, setting.map(|want| (want, deadline)))
+            .map_err(|e| match e.downcast_ref::<CtlError>() {
+                Some(CtlError::Remote(obj)) if obj.code == ErrorCode::Conflict => {
+                    obj.clone().with_retryable(true)
+                }
+                _ => ErrorObject::new(ErrorCode::InvalidParams, e.to_string()),
+            })?;
+        if call.action == "check" {
             if status["cutting-edge"] != true {
-                return Err("Cutting-edge disabled. Run owo updater enable first".into());
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    "Cutting-edge disabled. Run owo updater enable first",
+                ));
             }
             if self.active.is_some() {
-                return Err("Update already running".into());
+                return Err(ErrorObject::new(
+                    ErrorCode::Conflict,
+                    "Update already running",
+                ));
             }
             let worker = self.worker.clone();
             let home = self.home.clone();
             let timeout = self.watchdog_timeout;
-            if now()? >= deadline {
-                return Err("Update request expired".into());
+            let now_ms =
+                now().map_err(|e| ErrorObject::new(ErrorCode::InternalError, e.to_string()))?;
+            if now_ms >= deadline {
+                return Err(ErrorObject::new(
+                    ErrorCode::Timeout,
+                    "Update request expired",
+                ));
             }
-            self.active = Some(thread::Builder::new().spawn(move || {
-                let res = run_worker(&worker, home.as_deref(), timeout);
-                if let Some(w) = worker_waker {
-                    let _ = w.wake();
-                }
-                res
-            })?);
+            let handle = thread::Builder::new()
+                .spawn(move || {
+                    let res = run_worker(&worker, home.as_deref(), timeout);
+                    if let Some(w) = worker_waker {
+                        let _ = w.wake();
+                    }
+                    res
+                })
+                .map_err(|e| ErrorObject::new(ErrorCode::InternalError, e.to_string()))?;
+            self.active = Some(handle);
             status["running"] = json!(true);
         }
-        Ok(status)
+        serde_json::from_value(status)
+            .map_err(|e| ErrorObject::new(ErrorCode::InternalError, e.to_string()))
     }
 
     pub fn serve(&mut self, socket: &Path) -> Result<()> {
@@ -696,9 +738,10 @@ impl Updater {
         )
         .with_socket_path(socket);
 
+        let cursor_slot = std::cell::RefCell::new(SyncCursor::new());
         let exit = runner.run(
             shutdown,
-            || match Hub::open_ctl(socket) {
+            || match Hub::open_ctl_with_cursor(socket, cursor_slot.borrow().clone()) {
                 Ok(hub) => {
                     *last_logged_err.borrow_mut() = None;
                     Ok(hub)
@@ -715,19 +758,23 @@ impl Updater {
                     Err(err)
                 }
             },
-            |mut hub| match self.serve_session(&mut hub, shutdown, wake_fd) {
-                Ok(session_exit) => session_exit,
-                Err(err) => {
-                    let msg = err.to_string();
-                    let mut logged = last_logged_err.borrow_mut();
-                    if logged.as_deref() != Some(msg.as_str()) {
-                        eprintln!(
-                            "OwO Updater lost Control. Cause: {msg}. Check owod. Retrying with backoff."
-                        );
-                        *logged = Some(msg);
+            |mut hub| {
+                let outcome = match self.serve_session(&mut hub, shutdown, wake_fd) {
+                    Ok(session_exit) => session_exit,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let mut logged = last_logged_err.borrow_mut();
+                        if logged.as_deref() != Some(msg.as_str()) {
+                            eprintln!(
+                                "OwO Updater lost Control. Cause: {msg}. Check owod. Retrying with backoff."
+                            );
+                            *logged = Some(msg);
+                        }
+                        SessionExit::Disconnected
                     }
-                    SessionExit::Disconnected
-                }
+                };
+                *cursor_slot.borrow_mut() = hub.cursor();
+                outcome
             },
         );
 
@@ -791,35 +838,82 @@ impl Updater {
                     }
                     HostStep::Event(ev) => match ev {
                         HostEvent::Request { id, method, params } => {
-                            let w = reactor_waker.lock().ok().and_then(|g| g.clone());
-                            let result = if method == "service.call" {
-                                self.invoke(host, Value::Object(params), w)
-                            } else {
-                                Err("Expected service.call".into())
+                            if method != "service.call" {
+                                host.reply_err(
+                                    id,
+                                    ErrorObject::new(
+                                        ErrorCode::MethodNotFound,
+                                        "Expected service.call",
+                                    ),
+                                )?;
+                                return Ok(StepAction::Continue);
+                            }
+                            let call = match ForwardedServiceCall::from_params_map(params) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    host.reply_err(id, err.to_error_object())?;
+                                    return Ok(StepAction::Continue);
+                                }
                             };
+                            let w = reactor_waker.lock().ok().and_then(|g| g.clone());
+                            let now_mono_ms = self.clock.now_ms();
+                            let mut idempotency = std::mem::take(&mut self.idempotency);
+                            let mut executed = false;
+                            let result = idempotency.run_call(&call, now_mono_ms, |c| {
+                                executed = true;
+                                self.invoke(host, c, w)
+                            });
+                            self.idempotency = idempotency;
                             match result {
-                                Ok(status) => {
-                                    if published != status {
-                                        Self::publish(host, &status)?;
-                                        published = status.clone();
+                                Ok(res_map) => {
+                                    let status_val = Value::Object(res_map.clone());
+                                    if executed && published != status_val {
+                                        Self::publish(host, &status_val)?;
+                                        published = status_val;
                                     }
-                                    let res_map: Map<String, Value> =
-                                        serde_json::from_value(status)?;
                                     host.reply_ok(id, res_map)?;
                                 }
-                                Err(e) => {
-                                    host.reply_err(
-                                        id,
-                                        ErrorObject::new(ErrorCode::InvalidParams, e.to_string()),
-                                    )?;
+                                Err(error) => {
+                                    host.reply_err(id, error)?;
                                 }
                             }
                             Ok(StepAction::Continue)
                         }
                         HostEvent::Exit(exit) => Ok(StepAction::Exit(exit)),
-                        HostEvent::Notify { .. }
-                        | HostEvent::Response(_)
-                        | HostEvent::StreamOpen(_) => Ok(StepAction::Continue),
+                        HostEvent::Notify {
+                            method,
+                            params,
+                            sync,
+                            ..
+                        } => {
+                            if matches!(sync, SyncStep::ResyncRequired) {
+                                published = self.status(host, None)?;
+                                Self::publish(host, &published)?;
+                                host.cursor_mut().clear_resync();
+                            } else if let Some(payload) =
+                                owo_ctl::extract_config_changed_payload(&method, &params)
+                            {
+                                let touches_key = payload
+                                    .get("changed_keys")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|keys| {
+                                        keys.iter().any(|k| k.as_str() == Some(KEY))
+                                    });
+                                if touches_key {
+                                    published = self.status(host, None)?;
+                                    Self::publish(host, &published)?;
+                                } else if let Some(rev) =
+                                    payload.get("config_rev").and_then(Value::as_u64)
+                                {
+                                    let _ =
+                                        host.publish_unrelated_config_rev_if_clean("updater", rev);
+                                }
+                            }
+                            Ok(StepAction::Continue)
+                        }
+                        HostEvent::Response(_) | HostEvent::StreamOpen(_) => {
+                            Ok(StepAction::Continue)
+                        }
                     },
                 },
             );

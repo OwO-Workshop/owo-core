@@ -109,8 +109,9 @@ public enum MacrosCLIOptions: Sendable, Equatable {
 
 /// Use a separate client role so the daemon stays free to handle the forwarded request.
 public func callMacrosControl(_ call: ServiceCallParams, socketPath: String? = nil) async throws -> [String: JSONValue] {
-    try await withMacrosControlClient(socketPath: socketPath) { client in
-        try client.callService(call)
+    let keyed = call.withAutoIdempotencyKey(prefix: "macros-ui")
+    return try await withMacrosControlClient(socketPath: socketPath) { client in
+        try client.callService(keyed)
     }
 }
 
@@ -730,7 +731,7 @@ public enum MacroDaemonRunner {
                 action: AuthPermReport.action,
                 arguments: arguments,
                 callStack: [MacroDispatcher.canonicalServiceId]
-            )
+            ).withAutoIdempotencyKey(prefix: "macros-perm")
             do {
                 _ = try client.callService(params)
             } catch OwoCtlError.remoteError(let errObj) {
@@ -756,6 +757,8 @@ public enum MacroDaemonRunner {
         socketPath: String,
         dispatcher: MacroDispatcher,
         permissionsSnapshot: MacroPermissionsSnapshot,
+        cursor: SyncCursor,
+        idempotency: IdempotencyTable,
         capabilities: [String] = ["commands", "events", "state"]
     ) throws -> ConnectedSession {
         let pid = UInt32(Darwin.getpid())
@@ -778,7 +781,9 @@ public enum MacroDaemonRunner {
                 pid: pid,
                 capabilities: capabilities,
                 abilities: manifest
-            )
+            ),
+            cursor: cursor,
+            idempotency: idempotency
         )
         do {
             guard let reg = host.registration else {
@@ -787,12 +792,17 @@ public enum MacroDaemonRunner {
             let hello = host.hello
             try publishPause(dispatcher.isPaused, to: host.client)
             try publishPermissions(permissionsSnapshot, to: host.client)
-            _ = try host.subscribeEvents(EventSubscribeParams(topics: [
+            _ = try host.subscribeEventsWithCursor(topics: [
                 HwInputKeyParser.topicName,
                 configChangedTopic,
-            ]))
-            let watchRes = try host.watchState(StateWatchParams())
-            return ConnectedSession(host: host, hello: hello, reg: reg, watchSnapshot: watchRes.snapshot)
+            ])
+            let watchOutcome = try host.watchStateWithCursor()
+            return ConnectedSession(
+                host: host,
+                hello: hello,
+                reg: reg,
+                watchSnapshot: watchOutcome.result.snapshot
+            )
         } catch {
             host.close()
             throw error
@@ -816,13 +826,17 @@ public enum MacroDaemonRunner {
         outboundSink: DaemonMacroPermissionOutboundSink,
         initialLKG: MacroLKGConfig,
         syncConfig: Bool,
+        cursor: SyncCursor,
+        idempotency: IdempotencyTable,
         daemonSession: MacroDaemonSession?,
         logError: ErrorLogger
     ) throws -> ConnectedSession {
         let session = try connectAndRegister(
             socketPath: socketPath,
             dispatcher: dispatcher,
-            permissionsSnapshot: permissionsSnapshot
+            permissionsSnapshot: permissionsSnapshot,
+            cursor: cursor,
+            idempotency: idempotency
         )
         permissionRuntime.discardPendingSnapshot()
         do {
@@ -855,6 +869,7 @@ public enum MacroDaemonRunner {
                 }
             }
 
+            var appliedRev = session.hello.snapshot.configRev
             if syncConfig {
                 let synced = try syncConfigWithOwod(
                     client: session.client,
@@ -864,12 +879,17 @@ public enum MacroDaemonRunner {
                     logError: logError
                 )
                 daemonSession?.recordConfigFromDaemon(synced)
+                appliedRev = max(appliedRev, synced.configRev)
             } else {
                 let hinted = applyHelloThemeHint(session.hello.snapshot.themePreset, to: initialLKG)
                 if hinted != initialLKG {
                     daemonSession?.recordConfigFromDaemon(hinted)
                 }
             }
+            _ = try? session.host.publishConfigApplied(
+                serviceId: MacroDispatcher.canonicalServiceId,
+                rev: appliedRev
+            )
             return session
         } catch {
             outboundSink.bind(nil)
@@ -922,13 +942,15 @@ public enum MacroDaemonRunner {
         }
 
         var finalConfig = MacroLKGConfig.parse(fromConfigResult: rawRemote)
+        let remoteRev = rawRemote["config_rev"]?.uintValue
         if let localLKG, !localLKG.standaloneDirtyKeys.isEmpty {
             let plan = MacroLKGConfig.reconcileStandalone(localLKG: localLKG, remoteConfigResult: rawRemote)
             if !plan.entriesToSeed.isEmpty {
                 do {
                     _ = try client.setConfig(ConfigSetParams(
                         entries: plan.entriesToSeed,
-                        clientId: client.clientId
+                        clientId: client.clientId,
+                        expectedRev: (remoteRev ?? 0) > 0 ? remoteRev : nil
                     ))
                     finalConfig = plan.mergedConfig
                 } catch OwoCtlError.remoteError(let errObj) {
@@ -1080,6 +1102,8 @@ public enum MacroDaemonRunner {
         var discoveredLayerIds = Set<String>()
         var cachedState: [String: StateEntry] = [:]
         var authServiceOnline = false
+        var syncCursor = SyncCursor()
+        let idempotencyTable = IdempotencyTable()
         var activeHost: OwoDaemonHost? = nil
         var activeClient: OwoCtlClient<UnixSocketStream>? { activeHost?.client }
         var reconnectMachine = ReconnectMachine(
@@ -1201,6 +1225,9 @@ public enum MacroDaemonRunner {
         let initialPermissions = permissionRuntime.refreshAndNotifyIfChanged(force: true)
 
         func demoteToStandalone(closing client: OwoCtlClient<UnixSocketStream>, error: OwoCtlError? = nil) {
+            if let currentHost = activeHost {
+                syncCursor = currentHost.cursor
+            }
             outboundSink.bind(nil)
             client.close()
             activeHost = nil
@@ -1239,9 +1266,12 @@ public enum MacroDaemonRunner {
                 outboundSink: outboundSink,
                 initialLKG: initialLKG,
                 syncConfig: syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty,
+                cursor: syncCursor,
+                idempotency: idempotencyTable,
                 daemonSession: daemonSession,
                 logError: logError
             )
+            syncCursor = connected.host.cursor
             reconnectMachine.onHandshakeComplete()
             activeHost = connected.host
             switchableSink.replace(with: OwoCtlControlPlaneSink(client: connected.client))
@@ -1373,19 +1403,74 @@ public enum MacroDaemonRunner {
             }
 
             // Flush any queued UI settings changes to `owod` on the daemon loop thread.
-            if let client = activeClient {
+            if let host = activeHost {
+                let client = host.client
                 let entries = daemonSession.drainPendingConfigEntries()
                 if !entries.isEmpty {
-                    do {
-                        _ = try client.setConfig(ConfigSetParams(entries: entries, clientId: client.clientId))
-                        let cleaned = daemonSession.latestConfig.clearingStandaloneDirtyKeys()
-                        if let vault {
-                            try? vault.saveLKGConfig(cleaned)
+                    var pushed = false
+                    var lastError: Error?
+                    for attempt in 0..<2 {
+                        let curRev = daemonSession.latestConfig.configRev
+                        do {
+                            let setRes = try client.setConfig(ConfigSetParams(
+                                entries: entries,
+                                clientId: client.clientId,
+                                expectedRev: curRev > 0 ? curRev : nil
+                            ))
+                            let newRev = setRes["config_rev"]?.uintValue
+                            var cleaned = daemonSession.latestConfig.clearingStandaloneDirtyKeys()
+                            if let newRev {
+                                cleaned = cleaned.withConfigRev(newRev)
+                            }
+                            if let vault {
+                                try? vault.saveLKGConfig(cleaned)
+                            }
+                            daemonSession.recordConfigFromDaemon(cleaned)
+                            if let newRev {
+                                _ = try? host.publishConfigApplied(
+                                    serviceId: MacroDispatcher.canonicalServiceId,
+                                    rev: newRev
+                                )
+                            }
+                            pushed = true
+                            break
+                        } catch let ctlErr as OwoCtlError {
+                            lastError = ctlErr
+                            if case .remoteError(let errObj) = ctlErr,
+                               errObj.code == .conflict,
+                               attempt == 0
+                            {
+                                // Refresh authoritative config_rev on CAS CONFLICT before retrying once.
+                                if let synced = try? Self.syncConfigWithOwod(
+                                    client: client,
+                                    vault: vault,
+                                    dispatcher: dispatcher,
+                                    hidSource: hidSource,
+                                    logError: logError
+                                ) {
+                                    daemonSession.recordConfigFromDaemon(synced)
+                                } else if let remoteRev = errObj.data?["current_rev"]?.uintValue {
+                                    daemonSession.recordConfigFromDaemon(
+                                        daemonSession.latestConfig.withConfigRev(remoteRev)
+                                    )
+                                }
+                                continue
+                            }
+                            break
+                        } catch {
+                            lastError = error
+                            break
                         }
-                        daemonSession.recordConfigFromDaemon(cleaned)
-                    } catch {
-                        daemonSession.requeuePendingConfigEntries(entries)
-                        logError("config_push_error", error, [:])
+                    }
+                    if !pushed, let error = lastError {
+                        // Never spin forever on persistent remote rejections; only requeue
+                        // transient transport failures.
+                        if case OwoCtlError.remoteError = error {
+                            logError("config_push_error", error, [:])
+                        } else {
+                            daemonSession.requeuePendingConfigEntries(entries)
+                            logError("config_push_error", error, [:])
+                        }
                     }
                 }
             }
@@ -1430,9 +1515,12 @@ public enum MacroDaemonRunner {
                             outboundSink: outboundSink,
                             initialLKG: daemonSession.latestConfig,
                             syncConfig: true,
+                            cursor: syncCursor,
+                            idempotency: idempotencyTable,
                             daemonSession: daemonSession,
                             logError: logError
                         )
+                        syncCursor = connected.host.cursor
                         reconnectMachine.onHandshakeComplete()
                         activeHost = connected.host
                         switchableSink.replace(with: OwoCtlControlPlaneSink(client: connected.client))
@@ -1500,7 +1588,38 @@ public enum MacroDaemonRunner {
                     return 0
                 case .request(let id, let method, let params):
                     frame = .control(.req(id: id, method: method, params: params))
-                case .notify(let method, let seq, let tsMs, let params, _):
+                case .notify(let method, let seq, let tsMs, let params, let sync):
+                    if sync == .resyncRequired, let host = activeHost {
+                        do {
+                            let resync = try host.resyncStateAndConfig(watchFilters: [(nil, nil)])
+                            cachedState.removeAll(keepingCapacity: true)
+                            for entry in resync.stateEntries {
+                                cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
+                                try? layerManager.applyStateEntry(entry)
+                            }
+                            let synced = try syncConfigWithOwod(
+                                client: host.client,
+                                vault: vault,
+                                dispatcher: dispatcher,
+                                hidSource: hidSource,
+                                logError: logError
+                            )
+                            daemonSession.recordConfigFromDaemon(synced)
+                            let appliedRev = max(resync.configRev ?? 0, synced.configRev)
+                            _ = try? host.publishConfigApplied(
+                                serviceId: MacroDispatcher.canonicalServiceId,
+                                rev: appliedRev
+                            )
+                        } catch {
+                            logError("resync_error", error, [:])
+                            _ = try? host.publishConfigApplyError(
+                                serviceId: MacroDispatcher.canonicalServiceId,
+                                attemptedRev: nil,
+                                error: "\(error)"
+                            )
+                        }
+                        continue
+                    }
                     frame = .control(.notify(method: method, seq: seq, tsMs: tsMs, params: params))
                 }
             } catch {
@@ -1536,6 +1655,7 @@ public enum MacroDaemonRunner {
                     try handleNormalizedNotification(
                         method: method,
                         params: params,
+                        host: activeHost,
                         client: client,
                         dispatcher: dispatcher,
                         vault: vault,
@@ -1623,46 +1743,51 @@ public enum MacroDaemonRunner {
                 }
 
             case .control(.req(let id, "service.call", let params)):
-                let callResult: Result<(action: String, payload: [String: JSONValue]), Error>
-                do {
-                    let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
-                    let payload = try daemonSession.handleServiceCall(
-                        action: call.action,
-                        arguments: call.arguments,
-                        callStack: call.callStack,
-                        deferQuitSideEffect: true
-                    )
-                    callResult = .success((call.action, payload))
-                } catch {
-                    callResult = .failure(error)
+                let actionName = params["action"]?.stringValue ?? ""
+                var executed = false
+                let dispatchResult: Result<[String: JSONValue], ErrorObject>
+                if let host = activeHost {
+                    dispatchResult = host.dispatchServiceCall(params: params) { call in
+                        executed = true
+                        do {
+                            let payload = try daemonSession.handleServiceCall(
+                                action: call.action,
+                                arguments: call.arguments,
+                                callStack: call.callStack,
+                                deferQuitSideEffect: true
+                            )
+                            return .success(payload)
+                        } catch let ctlErr as OwoCtlError {
+                            if case .remoteError(let obj) = ctlErr {
+                                return .failure(obj)
+                            }
+                            return .failure(ErrorObject(code: ctlErr.errorCode, message: ctlErr.description))
+                        } catch {
+                            return .failure(ErrorObject(code: .internalError, message: "\(error)"))
+                        }
+                    }
+                } else {
+                    dispatchResult = .failure(ErrorObject(code: .unavailable, message: "macros host disconnected"))
                 }
 
                 do {
-                    switch callResult {
-                    case .success(let ok):
-                        if ok.action == "set_paused" {
-                            let paused = dispatcher.isPaused
-                            daemonSession.hostAdapter.publishPause(paused)
-                            try publishPause(paused, to: client)
-                        } else if ok.action == "request_permission" {
-                            try drainRuntimeOutbound(permissionRuntime, logError: logError)
+                    switch dispatchResult {
+                    case .success(let payload):
+                        if executed {
+                            if actionName == "set_paused" {
+                                let paused = dispatcher.isPaused
+                                daemonSession.hostAdapter.publishPause(paused)
+                                try publishPause(paused, to: client)
+                            } else if actionName == "request_permission" {
+                                try drainRuntimeOutbound(permissionRuntime, logError: logError)
+                            }
                         }
-                        try client.sendEnvelope(.resOk(id: id, result: ok.payload))
-                        if ok.action == "quit" || ok.action == "lifecycle.quit" {
+                        try client.sendEnvelope(.resOk(id: id, result: payload))
+                        if executed && actionName == "quit" {
                             daemonSession.hostAdapter.quit()
                             return 0
                         }
-                    case .failure(let err):
-                        let errorObj: ErrorObject
-                        if let ctlErr = err as? OwoCtlError {
-                            if case .remoteError(let obj) = ctlErr {
-                                errorObj = obj
-                            } else {
-                                errorObj = ErrorObject(code: ctlErr.errorCode, message: ctlErr.description)
-                            }
-                        } else {
-                            errorObj = ErrorObject(code: .internalError, message: "\(err)")
-                        }
+                    case .failure(let errorObj):
                         try client.sendEnvelope(.resErr(id: id, error: errorObj))
                     }
                 } catch {
@@ -1703,6 +1828,7 @@ public enum MacroDaemonRunner {
     private static func handleNormalizedNotification<Transport: OwoCtlTransport>(
         method: String,
         params: [String: JSONValue],
+        host: OwoDaemonHost?,
         client: OwoCtlClient<Transport>,
         dispatcher: MacroDispatcher,
         vault: MacroVault?,
@@ -1739,9 +1865,12 @@ public enum MacroDaemonRunner {
         }
         if topic == configChangedTopic {
             let changedKeys = payload["changed_keys"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+            let configRev = payload["config_rev"]?.uintValue
             try handleConfigChanged(
                 originClientId: payload["origin_client_id"]?.stringValue,
                 changedKeys: changedKeys,
+                configRev: configRev,
+                host: host,
                 client: client,
                 vault: vault,
                 dispatcher: dispatcher,
@@ -1761,6 +1890,8 @@ public enum MacroDaemonRunner {
     private static func handleConfigChanged<Transport: OwoCtlTransport>(
         originClientId: String?,
         changedKeys: [String],
+        configRev: UInt64?,
+        host: OwoDaemonHost?,
         client: OwoCtlClient<Transport>,
         vault: MacroVault?,
         dispatcher: MacroDispatcher,
@@ -1775,6 +1906,15 @@ public enum MacroDaemonRunner {
         logError: ErrorLogger
     ) throws {
         if let originClientId, let mine = client.clientId, originClientId == mine {
+            if let rev = configRev {
+                if let session {
+                    session.recordConfigFromDaemon(session.latestConfig.withConfigRev(rev))
+                }
+                _ = try? host?.publishUnrelatedConfigRevIfClean(
+                    serviceId: MacroDispatcher.canonicalServiceId,
+                    rev: rev
+                )
+            }
             return
         }
         let discoveredAuthOnline = try discoverAndSyncLayers(
@@ -1800,14 +1940,36 @@ public enum MacroDaemonRunner {
                 || MacroLKGConfig.isDisplayOrAppearanceKey(key)
         }
         if hasRelevantConfigChange {
-            let synced = try syncConfigWithOwod(
-                client: client,
-                vault: vault,
-                dispatcher: dispatcher,
-                hidSource: hidSource,
-                logError: logError
+            do {
+                let synced = try syncConfigWithOwod(
+                    client: client,
+                    vault: vault,
+                    dispatcher: dispatcher,
+                    hidSource: hidSource,
+                    logError: logError
+                )
+                session?.recordConfigFromDaemon(synced)
+                let rev = max(configRev ?? 0, synced.configRev)
+                _ = try? host?.publishConfigApplied(
+                    serviceId: MacroDispatcher.canonicalServiceId,
+                    rev: rev
+                )
+            } catch {
+                _ = try? host?.publishConfigApplyError(
+                    serviceId: MacroDispatcher.canonicalServiceId,
+                    attemptedRev: configRev,
+                    error: "\(error)"
+                )
+                throw error
+            }
+        } else if let rev = configRev {
+            if let session {
+                session.recordConfigFromDaemon(session.latestConfig.withConfigRev(rev))
+            }
+            _ = try? host?.publishUnrelatedConfigRevIfClean(
+                serviceId: MacroDispatcher.canonicalServiceId,
+                rev: rev
             )
-            session?.recordConfigFromDaemon(synced)
         }
     }
 

@@ -314,7 +314,8 @@
                 }
               },
               "forward_caller_pid": {
-                "type": "boolean"
+                "type": "boolean",
+                "description": "Legacy fallback for peers that do not negotiate hello feature 'caller_identity' (upgraded peers receive caller_pid, caller_role, and caller_service_id uniformly)."
               }
             }
           }

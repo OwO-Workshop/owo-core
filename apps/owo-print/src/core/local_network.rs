@@ -239,6 +239,10 @@ pub fn build_auth_perm_report_service_call_params(
         "timeout_ms".to_owned(),
         json!(timeout_ms.clamp(100, PERM_REPORT_SERVICE_CALL_TIMEOUT_MS)),
     );
+    params.insert(
+        "idempotency_key".to_owned(),
+        Value::String(owo_ctl::generate_idempotency_key("print-perm")),
+    );
     params
 }
 

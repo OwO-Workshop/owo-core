@@ -65,7 +65,7 @@ pub fn extract_print_device_id(key: &str, payload: Option<&Map<String, Value>>) 
     trimmed_key
         .strip_prefix("print.")
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "status")
+        .filter(|s| !s.is_empty() && *s != "status" && *s != "applied_config")
         .map(ToOwned::to_owned)
 }
 

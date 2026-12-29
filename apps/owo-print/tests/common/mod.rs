@@ -110,5 +110,29 @@ pub async fn accept_mock_owod_handshake(
         assert_eq!(per_device.get("method"), Some(&json!("state.publish")));
         initial_pubs.push(per_device);
     }
+    let applied_pub = read_json_frame(server)
+        .await?
+        .ok_or("missing initial print.applied_config state.publish frame")?;
+    assert_eq!(applied_pub.get("method"), Some(&json!("state.publish")));
+    assert_eq!(applied_pub["params"]["key"], json!("print.applied_config"));
+
+    let sub_req = read_json_frame(server)
+        .await?
+        .ok_or("missing initial events.subscribe frame")?;
+    assert_eq!(sub_req.get("method"), Some(&json!("events.subscribe")));
+    write_json_frame(
+        server,
+        &json!({
+            "type": "res",
+            "id": sub_req["id"],
+            "ok": true,
+            "result": {
+                "subscribed": ["config.changed"],
+                "hub_epoch": hub_epoch,
+                "seq": 1
+            }
+        }),
+    )
+    .await?;
     Ok((hello, initial_pubs))
 }

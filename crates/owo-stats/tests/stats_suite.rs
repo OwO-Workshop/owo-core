@@ -837,16 +837,17 @@ fn stats_daemon_zero_idle_wakeups_when_parked_and_wakes_immediately_on_shutdown(
     let shutdown_latency = wake_issued.elapsed();
     let total_elapsed = started.elapsed();
 
-    // Expect at most 2 reactor wait returns over 320 ms:
-    // (1) `owod` echoing the initial `stats.card` `state.delta` to our own `state.watch`, and
-    // (2) our explicit `wake_handle.wake()` — proving 0 idle timer wakeups while parked.
+    // Expect at most 3 reactor wait returns over 320 ms:
+    // (1) `owod` echoing the initial `stats.card` `state.delta`,
+    // (2) `owod` echoing the initial `stats.applied_config` `state.delta`, and
+    // (3) our explicit `wake_handle.wake()` — proving 0 idle timer wakeups while parked.
     assert!(
         total_elapsed >= Duration::from_millis(300),
         "daemon exited prematurely: {total_elapsed:?}"
     );
     assert!(
-        observed_wakeups <= 2,
-        "expected <= 2 EventReactor wakeups (initial state.delta echo + explicit wake), got {observed_wakeups}"
+        observed_wakeups <= 3,
+        "expected <= 3 EventReactor wakeups (initial state.delta echoes + explicit wake), got {observed_wakeups}"
     );
     assert!(
         shutdown_latency < Duration::from_millis(200),
@@ -1404,8 +1405,8 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
         s1.set_write_timeout(Some(Duration::from_secs(2)))
             .map_err(|e| e.to_string())?;
 
-        // Answer `state.watch`, `config.get("stats.cadence_ms")`, and `service.register`.
-        for _ in 0..3 {
+        // Answer `state.watch`, `events.subscribe`, `config.get("stats.cadence_ms")`, and `service.register`.
+        for _ in 0..4 {
             let env = read_frame(&mut s1, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
             let Envelope::Req { id, method, .. } = env else {
                 return Err(format!("expected startup req, got {env:?}"));
@@ -1418,9 +1419,16 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
                     "seq": 1
                 }))
                 .map_err(|e| e.to_string())?,
+                "events.subscribe" => serde_json::from_value(json!({
+                    "subscribed": ["config.changed"],
+                    "hub_epoch": 1,
+                    "seq": 1
+                }))
+                .map_err(|e| e.to_string())?,
                 "config.get" => serde_json::from_value(json!({
                     "found": true,
-                    "value": 500
+                    "value": 500,
+                    "config_rev": 1
                 }))
                 .map_err(|e| e.to_string())?,
                 "service.register" => serde_json::from_value(json!({
@@ -1434,7 +1442,8 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
             write_frame(&mut s1, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES)
                 .map_err(|e| e.to_string())?;
         }
-        // Read initial parked `state.publish`.
+        // Read initial parked `state.publish` (`stats.card` + `stats.applied_config`).
+        let _ = read_frame(&mut s1, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
         let _ = read_frame(&mut s1, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
 
         // Verify invalid `service.call` target service_id and non-object `sync_state` arguments fail closed.
@@ -1593,7 +1602,7 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
             .accept_hello(&srv_cfg, "ses_0000000000000002".to_owned(), snap)
             .map_err(|e| e.to_string())?;
         let mut s2 = sess2.into_inner();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let env = read_frame(&mut s2, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
             let Envelope::Req { id, method, .. } = env else {
                 return Err("expected startup req on conn 2".into());
@@ -1602,6 +1611,12 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
                 "state.watch" => serde_json::from_value(json!({
                     "subscribed": true,
                     "snapshot": [],
+                    "hub_epoch": 1,
+                    "seq": 1
+                }))
+                .map_err(|e| e.to_string())?,
+                "events.subscribe" => serde_json::from_value(json!({
+                    "subscribed": ["config.changed"],
                     "hub_epoch": 1,
                     "seq": 1
                 }))
@@ -1616,6 +1631,7 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
             write_frame(&mut s2, &Envelope::ResOk { id, result }, MAX_FRAME_BYTES)
                 .map_err(|e| e.to_string())?;
         }
+        let _ = read_frame(&mut s2, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
         let _ = read_frame(&mut s2, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
         drop(s2);
         Ok(())
