@@ -517,30 +517,30 @@ final class TranscriptPostProcessorTests: XCTestCase {
         }
     }
 
-    func testSpeakRuntimeConfigAndControllerContractionPlumbing() throws {
+    func testSpeakCoreConfigAndControllerContractionPlumbing() throws {
         // 1. Default config keeps normalizeContractions disabled
-        XCTAssertFalse(SpeakRuntimeConfig.defaultConfig.normalizeContractions)
-        XCTAssertFalse(SpeakRuntimeConfig.defaultConfig.postProcessorConfig.normalizeContractions)
+        XCTAssertFalse(SpeakCoreConfig.defaultConfig.normalizeContractions)
+        XCTAssertFalse(SpeakCoreConfig.defaultConfig.postProcessorConfig.normalizeContractions)
 
         // 2. Flat and nested config.get parsing
-        let flat = SpeakRuntimeConfig.parse(fromConfigResult: ["speak.normalize_contractions": .bool(true)])
+        let flat = SpeakCoreConfig.parse(fromConfigResult: ["speak.normalize_contractions": .bool(true)])
         XCTAssertTrue(flat.normalizeContractions)
-        let nested = SpeakRuntimeConfig.parse(fromConfigResult: [
+        let nested = SpeakCoreConfig.parse(fromConfigResult: [
             "config": .object(["speak": .object(["normalize_contractions": .bool(true)])]),
         ])
         XCTAssertTrue(nested.normalizeContractions)
 
-        // 3. Validated updatingSpeakSetting + invalid type rejection
-        let dirty = try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+        // 3. Validated updatingCoreSetting + invalid type rejection
+        let dirty = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
             key: "speak.normalize_contractions",
             value: .bool(true),
             markStandaloneDirty: true
         )
         XCTAssertTrue(dirty.normalizeContractions)
         XCTAssertEqual(dirty.standaloneDirtyKeys, ["speak.normalize_contractions"])
-        XCTAssertEqual(dirty.jsonValue(forSpeakKey: "speak.normalize_contractions"), .bool(true))
+        XCTAssertEqual(dirty.jsonValue(forCoreKey: "speak.normalize_contractions"), .bool(true))
         XCTAssertThrowsError(
-            try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+            try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
                 key: "speak.normalize_contractions",
                 value: .string("true"),
                 markStandaloneDirty: false
@@ -552,16 +552,16 @@ final class TranscriptPostProcessorTests: XCTestCase {
             .appendingPathComponent("owo-speak-cfg-65-\(UUID().uuidString.lowercased())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
         let lkgURL = tmpRoot.appendingPathComponent("lkg-config.json", isDirectory: false)
-        try SpeakRuntimeConfig.saveLKG(dirty, to: lkgURL)
-        let loaded = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        try SpeakCoreConfig.saveLKG(dirty, to: lkgURL)
+        let loaded = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: lkgURL))
         XCTAssertTrue(loaded.normalizeContractions)
         XCTAssertEqual(loaded.standaloneDirtyKeys, ["speak.normalize_contractions"])
 
-        let seedPlan = SpeakRuntimeConfig.reconcileStandalone(localLKG: loaded, remoteConfigResult: [:])
+        let seedPlan = SpeakCoreConfig.reconcileStandalone(localLKG: loaded, remoteConfigResult: [:])
         XCTAssertEqual(seedPlan.entriesToSeed, [SpeakConfigEntry(key: "speak.normalize_contractions", value: .bool(true))])
         XCTAssertTrue(seedPlan.mergedConfig.normalizeContractions)
 
-        let remoteWins = SpeakRuntimeConfig.reconcileStandalone(
+        let remoteWins = SpeakCoreConfig.reconcileStandalone(
             localLKG: loaded,
             remoteConfigResult: ["speak.normalize_contractions": .bool(false)]
         )
@@ -877,28 +877,28 @@ final class TranscriptPostProcessorTests: XCTestCase {
         }
 
         // 1. Default runtime config keeps filterDisfluencies disabled
-        XCTAssertFalse(SpeakRuntimeConfig.defaultConfig.filterDisfluencies)
-        XCTAssertFalse(SpeakRuntimeConfig.defaultConfig.postProcessorConfig.filterDisfluencies)
+        XCTAssertFalse(SpeakCoreConfig.defaultConfig.filterDisfluencies)
+        XCTAssertFalse(SpeakCoreConfig.defaultConfig.postProcessorConfig.filterDisfluencies)
 
         // 2. Flat and nested config.get parsing
-        let flat = SpeakRuntimeConfig.parse(fromConfigResult: ["speak.filter_disfluencies": .bool(true)])
+        let flat = SpeakCoreConfig.parse(fromConfigResult: ["speak.filter_disfluencies": .bool(true)])
         XCTAssertTrue(flat.filterDisfluencies)
-        let nested = SpeakRuntimeConfig.parse(fromConfigResult: [
+        let nested = SpeakCoreConfig.parse(fromConfigResult: [
             "config": .object(["speak": .object(["filter_disfluencies": .bool(true)])]),
         ])
         XCTAssertTrue(nested.filterDisfluencies)
 
-        // 3. Validated updatingSpeakSetting + invalid type rejection
-        let dirty = try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+        // 3. Validated updatingCoreSetting + invalid type rejection
+        let dirty = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
             key: "speak.filter_disfluencies",
             value: .bool(true),
             markStandaloneDirty: true
         )
         XCTAssertTrue(dirty.filterDisfluencies)
         XCTAssertEqual(dirty.standaloneDirtyKeys, ["speak.filter_disfluencies"])
-        XCTAssertEqual(dirty.jsonValue(forSpeakKey: "speak.filter_disfluencies"), .bool(true))
+        XCTAssertEqual(dirty.jsonValue(forCoreKey: "speak.filter_disfluencies"), .bool(true))
         XCTAssertThrowsError(
-            try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+            try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
                 key: "speak.filter_disfluencies",
                 value: .string("true"),
                 markStandaloneDirty: false
@@ -910,16 +910,16 @@ final class TranscriptPostProcessorTests: XCTestCase {
             .appendingPathComponent("owo-speak-cfg-67-\(UUID().uuidString.lowercased())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
         let lkgURL = tmpRoot.appendingPathComponent("lkg-config.json", isDirectory: false)
-        try SpeakRuntimeConfig.saveLKG(dirty, to: lkgURL)
-        let loaded = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        try SpeakCoreConfig.saveLKG(dirty, to: lkgURL)
+        let loaded = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: lkgURL))
         XCTAssertTrue(loaded.filterDisfluencies)
         XCTAssertEqual(loaded.standaloneDirtyKeys, ["speak.filter_disfluencies"])
 
-        let seedPlan = SpeakRuntimeConfig.reconcileStandalone(localLKG: loaded, remoteConfigResult: [:])
+        let seedPlan = SpeakCoreConfig.reconcileStandalone(localLKG: loaded, remoteConfigResult: [:])
         XCTAssertEqual(seedPlan.entriesToSeed, [SpeakConfigEntry(key: "speak.filter_disfluencies", value: .bool(true))])
         XCTAssertTrue(seedPlan.mergedConfig.filterDisfluencies)
 
-        let remoteWins = SpeakRuntimeConfig.reconcileStandalone(
+        let remoteWins = SpeakCoreConfig.reconcileStandalone(
             localLKG: loaded,
             remoteConfigResult: ["speak.filter_disfluencies": .bool(false)]
         )

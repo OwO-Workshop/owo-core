@@ -89,10 +89,10 @@ public extension OwoSpeakRPCTransport {
         return try sendRequest(method: "config.get", params: params)
     }
 
-    /// Fetches runtime product config from `owod` via `config.get`.
-    func fetchConfig(file: String? = "config") throws -> SpeakRuntimeConfig {
+    /// Fetches display-blind core `speak.*` config from `owod` via `config.get`.
+    func fetchCoreConfig(file: String? = "config") throws -> SpeakCoreConfig {
         let result = try fetchRawConfig(file: file)
-        return SpeakRuntimeConfig.parse(fromConfigResult: result)
+        return SpeakCoreConfig.parse(fromConfigResult: result)
     }
 
     /// Writes `speak.*` config entries to `owod` via `config.set` (must be called on a registered `role=product` session).
@@ -104,28 +104,6 @@ public extension OwoSpeakRPCTransport {
         for entry in entries {
             guard entry.key.hasPrefix("speak.") else {
                 throw OwoCtlError.invalidParams("role=product may only write speak.* keys (refused '\(entry.key)')")
-            }
-        }
-        let wireEntries: [JSONValue] = entries.map {
-            .object(["key": .string($0.key), "value": $0.value])
-        }
-        return try sendRequest(method: "config.set", params: ["entries": .array(wireEntries)])
-    }
-
-    /// Writes `speak.*` or global `display.biome` / `display.color_scheme` / `display.custom_palette`
-    /// config entries via `config.set` on a `role=client` session.
-    @discardableResult
-    func setGlobalConfigEntries(_ entries: [SpeakConfigEntry]) throws -> [String: JSONValue] {
-        guard !entries.isEmpty else {
-            throw OwoCtlError.invalidParams("config.set requires at least one entry")
-        }
-        for entry in entries {
-            guard entry.key.hasPrefix("speak.")
-                || entry.key == "display.biome"
-                || entry.key == "display.color_scheme"
-                || entry.key == "display.custom_palette"
-            else {
-                throw OwoCtlError.invalidParams("unsupported global config.set key '\(entry.key)'")
             }
         }
         let wireEntries: [JSONValue] = entries.map {

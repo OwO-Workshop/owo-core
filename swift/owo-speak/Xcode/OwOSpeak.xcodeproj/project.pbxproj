@@ -20,6 +20,8 @@
 		A10000110000000000000001 /* OwoSpeakXPC in Frameworks */ = {isa = PBXBuildFile; productRef = A90000050000000000000001 /* OwoSpeakXPC */; };
 		A10000120000000000000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* main.swift */; };
 		A10000130000000000000001 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = A20000130000000000000001 /* AppIcon.icns */; };
+		A10000140000000000000001 /* SpeakCameraContract in Frameworks */ = {isa = PBXBuildFile; productRef = A90000060000000000000001 /* SpeakCameraContract */; };
+		A10000150000000000000001 /* SpeakCameraContract in Frameworks */ = {isa = PBXBuildFile; productRef = A90000070000000000000001 /* SpeakCameraContract */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -88,6 +90,7 @@
 			files = (
 				A10000040000000000000001 /* OwoSpeakCore in Frameworks */,
 				A10000050000000000000001 /* OwoSpeakXPC in Frameworks */,
+				A10000140000000000000001 /* SpeakCameraContract in Frameworks */,
 				A10000060000000000000001 /* SpeakSkin in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -105,6 +108,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000150000000000000001 /* SpeakCameraContract in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -178,6 +182,7 @@
 			packageProductDependencies = (
 				A90000010000000000000001 /* OwoSpeakCore */,
 				A90000020000000000000001 /* OwoSpeakXPC */,
+				A90000060000000000000001 /* SpeakCameraContract */,
 				A90000030000000000000001 /* SpeakSkin */,
 			);
 			productName = "OwO Speak";
@@ -216,6 +221,9 @@
 			dependencies = (
 			);
 			name = "OwO Speak Camera Extension";
+			packageProductDependencies = (
+				A90000070000000000000001 /* SpeakCameraContract */,
+			);
 			productName = "dev.owo-workshop.owo-speak.camera-extension";
 			productReference = A20000120000000000000001 /* dev.owo-workshop.owo-speak.camera-extension.systemextension */;
 			productType = "com.apple.product-type.system-extension";
@@ -503,6 +511,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */;
 			productName = OwoSpeakXPC;
+		};
+		A90000060000000000000001 /* SpeakCameraContract */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = SpeakCameraContract;
+		};
+		A90000070000000000000001 /* SpeakCameraContract */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AE0000010000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = SpeakCameraContract;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

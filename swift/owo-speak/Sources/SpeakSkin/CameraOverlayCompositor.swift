@@ -3,7 +3,9 @@ import CoreImage
 import CoreVideo
 import Foundation
 import Metal
+import OwoKit
 import OwoSpeakCore
+import SpeakCameraContract
 
 /// Activation readiness status for an embedded CMIO Camera System Extension.
 public enum CameraExtensionStatus: String, Sendable, Equatable, Hashable, Codable {
@@ -109,6 +111,7 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     private let ciContext: CIContext
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     public let skinGuard: SpeakSkinGuard
+    private let nativeMinimalOnlyProvider: @Sendable () -> Bool
 
     private var cachedKey: CacheKey?
     private var cachedOverlayImage: CIImage?
@@ -116,13 +119,22 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     private var _cacheHitCount: UInt64 = 0
     private var _passthroughCount: UInt64 = 0
 
-    public init(skinGuard: SpeakSkinGuard = SpeakSkinGuard()) {
+    public init(
+        skinGuard: SpeakSkinGuard = SpeakSkinGuard(),
+        nativeMinimalOnlyProvider: (@Sendable () -> Bool)? = nil
+    ) {
         self.skinGuard = skinGuard
+        self.nativeMinimalOnlyProvider = nativeMinimalOnlyProvider ?? { skinGuard.isEnforced }
         if let device = MTLCreateSystemDefaultDevice() {
             self.ciContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
         } else {
             self.ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
         }
+    }
+
+    /// Live `NATIVE_MINIMAL_ONLY` enforcement state combining compile-time, env/CLI guard, and runtime config.
+    public var isNativeMinimalOnlyEnforced: Bool {
+        SpeakDisplayPolicy.isEnforced(runtimeNativeMinimalOnly: skinGuard.runtimeNativeMinimalOnly || nativeMinimalOnlyProvider())
     }
 
     public var overlayRenderCount: UInt64 { lock.withLock { _overlayRenderCount } }
@@ -136,19 +148,20 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         }
     }
 
-    /// Returns `true` when the given `CameraOverlayState` requires zero pixels drawn (disabled or Enterprise Boring idle).
+    /// Returns `true` when the given `CameraOverlayState` requires zero pixels drawn (disabled or minimal idle).
     public func isPassthrough(state: CameraOverlayState) -> Bool {
-        Self.isPassthrough(state: state, skinGuard: skinGuard)
+        Self.isPassthrough(state: state, nativeMinimalOnly: isNativeMinimalOnlyEnforced)
     }
 
     public static func isPassthrough(
         state: CameraOverlayState,
-        skinGuard: SpeakSkinGuard = SpeakSkinGuard()
+        skinGuard: SpeakSkinGuard = SpeakSkinGuard(),
+        nativeMinimalOnly: Bool = false
     ) -> Bool {
         guard state.enabled else { return true }
-        let effectiveSkin = skinGuard.resolveSkinID(state.skin)
-        if effectiveSkin == .nativeMinimal && !state.recording && !state.meeting {
-            return true
+        let enforced = SpeakDisplayPolicy.isEnforced(runtimeNativeMinimalOnly: skinGuard.runtimeNativeMinimalOnly || nativeMinimalOnly)
+        if enforced || state.skin == SpeakDisplayPolicy.nativeMinimalSkinSlug {
+            return !state.recording && !state.meeting
         }
         return false
     }
@@ -157,14 +170,15 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     /// Returns `false` (leaving `pixelBuffer` 100% unmodified) on zero-work passthrough.
     @discardableResult
     public func composite(onto pixelBuffer: CVPixelBuffer, state: CameraOverlayState) -> Bool {
+        let enforced = isNativeMinimalOnlyEnforced
         // Fast-path passthrough BEFORE catalog resolution so idle/disabled frames do zero disk I/O.
-        guard !Self.isPassthrough(state: state, skinGuard: skinGuard) else {
+        guard !Self.isPassthrough(state: state, nativeMinimalOnly: enforced) else {
             lock.withLock { _passthroughCount += 1 }
             return false
         }
-        let catalog = Self.catalogFor(biome: state.biome, palette: state.palette)
-        let normalized = normalizedState(state, catalog: catalog)
-        guard !Self.isPassthrough(state: normalized, skinGuard: skinGuard) else {
+        let catalog = SpeakDisplayPolicy.resolveCatalogForLookup([state.biome, state.palette], explicit: nil)
+        let normalized = normalizedState(state, nativeMinimalOnly: enforced, catalog: catalog)
+        guard !Self.isPassthrough(state: normalized, nativeMinimalOnly: enforced) else {
             lock.withLock { _passthroughCount += 1 }
             return false
         }
@@ -177,6 +191,7 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
             for: normalized,
             width: width,
             height: height,
+            nativeMinimalOnly: enforced,
             catalog: catalog
         ) else {
             return false
@@ -196,13 +211,14 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         destination: CVPixelBuffer,
         state: CameraOverlayState
     ) -> Bool {
-        guard !Self.isPassthrough(state: state, skinGuard: skinGuard) else {
+        let enforced = isNativeMinimalOnlyEnforced
+        guard !Self.isPassthrough(state: state, nativeMinimalOnly: enforced) else {
             lock.withLock { _passthroughCount += 1 }
             return false
         }
-        let catalog = Self.catalogFor(biome: state.biome, palette: state.palette)
-        let normalized = normalizedState(state, catalog: catalog)
-        guard !Self.isPassthrough(state: normalized, skinGuard: skinGuard) else {
+        let catalog = SpeakDisplayPolicy.resolveCatalogForLookup([state.biome, state.palette], explicit: nil)
+        let normalized = normalizedState(state, nativeMinimalOnly: enforced, catalog: catalog)
+        guard !Self.isPassthrough(state: normalized, nativeMinimalOnly: enforced) else {
             lock.withLock { _passthroughCount += 1 }
             return false
         }
@@ -215,6 +231,7 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
             for: normalized,
             width: width,
             height: height,
+            nativeMinimalOnly: enforced,
             catalog: catalog
         ) else {
             return false
@@ -233,28 +250,20 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         height: Int = 720,
         catalog explicitCatalog: BiomeCatalog? = nil
     ) -> CGImage? {
-        let catalog = explicitCatalog ?? Self.catalogFor(biome: state.biome, palette: state.palette)
-        let normalized = normalizedState(state, catalog: catalog)
-        guard !Self.isPassthrough(state: normalized, skinGuard: skinGuard), width > 0, height > 0 else {
+        let enforced = isNativeMinimalOnlyEnforced
+        let catalog = SpeakDisplayPolicy.resolveCatalogForLookup([state.biome, state.palette], explicit: explicitCatalog)
+        let normalized = normalizedState(state, nativeMinimalOnly: enforced, catalog: catalog)
+        guard !Self.isPassthrough(state: normalized, nativeMinimalOnly: enforced), width > 0, height > 0 else {
             return nil
         }
         let primitives = Self.overlayPrimitives(
             for: normalized,
             width: width,
             height: height,
-            skinGuard: skinGuard,
+            nativeMinimalOnly: enforced,
             catalog: catalog
         )
         return Self.rasterizePrimitivesToCGImage(primitives: primitives, width: width, height: height, colorSpace: colorSpace)
-    }
-
-    private static func catalogFor(biome: String, palette: String) -> BiomeCatalog {
-        if BiomeCatalog.canonicalDescriptor(for: biome) != nil,
-           BiomeCatalog.canonicalDescriptor(for: palette) != nil
-        {
-            return BiomeCatalog.shared
-        }
-        return BiomeCatalog.load()
     }
 
     // MARK: - Declarative Primitive Generation
@@ -276,21 +285,24 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         width: Int = 1280,
         height: Int = 720,
         skinGuard: SpeakSkinGuard = SpeakSkinGuard(),
+        nativeMinimalOnly: Bool = false,
         catalog explicitCatalog: BiomeCatalog? = nil
     ) -> [SpeakDrawPrimitive] {
         guard state.enabled, width > 0, height > 0 else { return [] }
 
-        let catalog = explicitCatalog ?? Self.catalogFor(biome: state.biome, palette: state.palette)
-        let effectiveSkin = skinGuard.resolveSkinID(state.skin, catalog: catalog)
+        let catalog = SpeakDisplayPolicy.resolveCatalogForLookup([state.biome, state.palette], explicit: explicitCatalog)
+        let enforced = SpeakDisplayPolicy.isEnforced(runtimeNativeMinimalOnly: skinGuard.runtimeNativeMinimalOnly || nativeMinimalOnly)
+        let normalized = SpeakDisplayPolicy.normalizeAndClamp(state, nativeMinimalOnly: enforced, catalog: catalog)
+        let effectiveSkin = SpeakSkinID(rawValue: normalized.skin) ?? .nativeMinimal
         let w = Double(width)
         let h = Double(height)
         let scale = max(0.5, min(w / 1280.0, h / 720.0))
 
         switch effectiveSkin {
         case .nativeMinimal:
-            return renderEnterpriseBoringPrimitives(state: state, scale: scale, catalog: catalog)
+            return renderEnterpriseBoringPrimitives(state: normalized, scale: scale, catalog: catalog)
         case .pixelBiome:
-            return renderFunBiomePrimitives(state: state, width: w, height: h, scale: scale, catalog: catalog)
+            return renderFunBiomePrimitives(state: normalized, width: w, height: h, scale: scale, catalog: catalog)
         }
     }
 
@@ -301,13 +313,21 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     ) -> [SpeakDrawPrimitive] {
         guard state.recording || state.meeting else { return [] }
 
-        let targetMinimal = catalog.isMinimal(state.biome)
-            ? state.biome
-            : (catalog.isMinimal(state.palette) ? state.palette : SpeakRuntimeConfig.defaultDisplayPalette)
-        let tokens = SpeakThemeTokens.resolve(biome: targetMinimal, catalog: catalog)
+        let targetBiome: String
+        let targetScheme: String?
+        if state.biome != BiomeCatalog.defaultBiomeID && catalog.isMinimal(state.biome) {
+            targetBiome = state.biome
+            targetScheme = nil
+        } else {
+            targetBiome = BiomeCatalog.defaultBiomeID
+            targetScheme = (state.palette != BiomeCatalog.defaultBiomeID && state.palette != BiomeCatalog.customColorSchemeID)
+                ? state.palette
+                : BiomeCatalog.defaultColorSchemeID
+        }
+        let tokens = SpeakThemeTokens.resolve(biome: targetBiome, colorScheme: targetScheme, catalog: catalog)
         let spec = CameraOverlayEnterpriseSpec.from(
             tokens: tokens,
-            palette: SpeakBoringPaletteID.resolve(targetMinimal)
+            palette: SpeakBoringPaletteID.resolve(targetScheme ?? targetBiome)
         )
 
         let x = (24.0 * s).rounded()
@@ -651,32 +671,15 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
 
     // MARK: - Cache & Rasterization
 
-    private func normalizedState(_ state: CameraOverlayState, catalog: BiomeCatalog) -> CameraOverlayState {
-        let clamped = state.clamped(nativeMinimalOnly: skinGuard.isEnforced)
-        let effectiveSkin = skinGuard.resolveSkinID(clamped.skin, catalog: catalog)
-        let lowerBiome = clamped.biome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let safeBiome = catalog.contains(lowerBiome)
-            ? lowerBiome
-            : SpeakRuntimeConfig.defaultDisplayBiome
-        let lowerPalette = clamped.palette.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let safePalette: String
-        if catalog.isMinimal(safeBiome) {
-            safePalette = safeBiome
-        } else if catalog.isMinimal(lowerPalette) {
-            safePalette = lowerPalette
-        } else {
-            safePalette = SpeakRuntimeConfig.defaultDisplayPalette
-        }
-        return CameraOverlayState(
-            enabled: clamped.enabled,
-            recording: clamped.recording,
-            meeting: clamped.meeting,
-            skin: effectiveSkin.rawValue,
-            biome: safeBiome,
-            palette: safePalette,
-            elapsedSec: clamped.elapsedSec,
-            reduceMotion: clamped.reduceMotion,
-            nativeMinimalOnly: skinGuard.isEnforced
+    private func normalizedState(
+        _ state: CameraOverlayState,
+        nativeMinimalOnly: Bool,
+        catalog: BiomeCatalog
+    ) -> CameraOverlayState {
+        SpeakDisplayPolicy.normalizeAndClamp(
+            state,
+            nativeMinimalOnly: nativeMinimalOnly,
+            catalog: catalog
         )
     }
 
@@ -684,6 +687,7 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
         for state: CameraOverlayState,
         width: Int,
         height: Int,
+        nativeMinimalOnly: Bool,
         catalog: BiomeCatalog
     ) -> CIImage? {
         let key = CacheKey(state: state, width: width, height: height)
@@ -701,7 +705,7 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
             for: state,
             width: width,
             height: height,
-            skinGuard: skinGuard,
+            nativeMinimalOnly: nativeMinimalOnly,
             catalog: catalog
         )
         guard let cgImage = Self.rasterizePrimitivesToCGImage(

@@ -4,6 +4,7 @@ import OwoCtlSwift
 import OwoKit
 import OwoSpeakCore
 import OwoSpeakXPC
+import SpeakCameraContract
 
 /// Parsed CLI options for `owo-speak` (`--headless`, `--window`, `--doctor`, `--manifest`, `--self-capture`).
 public struct SpeakCLIOptions: Sendable, Equatable {
@@ -251,13 +252,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         }
         controller.setCameraOverlayEnabled(initialConfig.cameraOverlay)
         controller.setPostProcessorConfig(initialConfig.postProcessorConfig)
-        let appearance = skinRegistry.overlayAppearanceSnapshot()
-        controller.setCameraOverlayAppearance(
-            skin: appearance.skinID.rawValue,
-            biome: appearance.displayBiome,
-            palette: appearance.palette.rawValue,
-            reduceMotion: appearance.reduceMotion
-        )
     }
 
     public var latestConfig: SpeakRuntimeConfig {
@@ -431,8 +425,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let current = latestConfig
             let requestedLower = rawBiome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let next = try current.updatingDisplayBiome(rawBiome)
+            let activeCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([next.displayBiome], explicit: nil)
 
-            if SpeakRuntimeConfig.isPixelBiome(next.displayBiome)
+            if activeCatalog.isPixel(next.displayBiome)
                 && (skinRegistry.isNativeMinimalOnlyEnforced || current.nativeMinimalOnly)
             {
                 // Enterprise hard floor: never write a pixel biome to display.biome; keep minimal active.
@@ -525,14 +520,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         return callbackLock.withLock {
             _latestConfig = config
             let selected = skinRegistry.applyConfig(config)
-            let appearance = skinRegistry.overlayAppearanceSnapshot()
-            controller.setCameraOverlayAppearance(
-                skin: appearance.skinID.rawValue,
-                biome: appearance.displayBiome,
-                palette: appearance.palette.rawValue,
-                reduceMotion: appearance.reduceMotion
-            )
-            controller.setActiveSkinID(selected.id.rawValue)
             return AppliedConfigCallbacks(
                 active: selected,
                 config: config,
@@ -790,21 +777,27 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let report = try injector.inject(batch: batch, context: callContext, preflightAudio: preflightAudio)
             return try JSONValue.fromEncodable(report)
 
+        case "speak.status":
+            var payload = try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
+            payload["skin"] = .string(skinRegistry.currentSkin.id.rawValue)
+            return payload
+
         case "speak.skin_set":
             guard let requested = arguments["skin"]?.stringValue else {
                 throw OwoCtlError.invalidParams("speak.skin_set requires string 'skin'")
             }
             let normalized = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let requestCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([normalized, latestConfig.displayBiome], explicit: nil)
             let targetBiome: String?
-            if SpeakRuntimeConfig.isSupportedBiome(normalized) {
+            if requestCatalog.contains(normalized) {
                 targetBiome = normalized
             } else {
                 switch normalized {
-                case "native-minimal":
+                case SpeakDisplayPolicy.nativeMinimalSkinSlug:
                     targetBiome = SpeakRuntimeConfig.defaultDisplayBiome
-                case "pixel-biome":
+                case SpeakDisplayPolicy.pixelBiomeSkinSlug:
                     let currentBiome = latestConfig.displayBiome
-                    targetBiome = SpeakRuntimeConfig.isPixelBiome(currentBiome)
+                    targetBiome = requestCatalog.isPixel(currentBiome)
                         ? currentBiome
                         : SpeakRuntimeConfig.defaultPixelBiome
                 case "auto":
@@ -841,7 +834,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let active = skinRegistry.currentSkin
             let appearance = skinRegistry.overlayAppearanceSnapshot()
             let currentConfig = latestConfig
-            let effectiveBiome = (appearance.isNativeMinimalOnlyEnforced && !SpeakRuntimeConfig.isMinimalBiome(currentConfig.displayBiome))
+            let currentCatalog = SpeakDisplayPolicy.resolveCatalogForLookup([currentConfig.displayBiome], explicit: nil)
+            let effectiveBiome = (appearance.isNativeMinimalOnlyEnforced && !currentCatalog.isMinimal(currentConfig.displayBiome))
                 ? appearance.displayBiome
                 : currentConfig.displayBiome
             return [
@@ -992,7 +986,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             enabled: cfg.cameraOverlay,
             skin: appearance.skinID.rawValue,
             biome: appearance.displayBiome,
-            palette: appearance.palette.rawValue,
+            palette: appearance.palette,
             reduceMotion: appearance.reduceMotion,
             nativeMinimalOnly: appearance.isNativeMinimalOnlyEnforced
         )

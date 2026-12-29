@@ -175,7 +175,7 @@ public final class SpeakStudioViewModel {
     /// Canonical + installed custom Biome #1 color schemes and pixel biomes selectable in Studio Settings
     /// (restricted to Biome #1 color schemes when `NATIVE_MINIMAL_ONLY` is enforced).
     public var availableDisplayBiomes: [String] {
-        let catalog = SpeakRuntimeConfig.currentCatalog()
+        let catalog = BiomeCatalog.load()
         return isNativeMinimalOnlyEnforced
             ? catalog.colorSchemeIDs
             : (catalog.colorSchemeIDs + catalog.allDescriptors.filter(\.isPixel).map(\.id))
@@ -459,7 +459,8 @@ public final class SpeakStudioViewModel {
     @discardableResult
     public func updateDisplayBiome(_ biome: String) -> Bool {
         let lower = biome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if SpeakRuntimeConfig.isPixelBiome(lower) && isNativeMinimalOnlyEnforced {
+        let activeCatalog = BiomeCatalog.load()
+        if activeCatalog.isPixel(lower) && isNativeMinimalOnlyEnforced {
             return false
         }
         do {
@@ -1380,7 +1381,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         let biomePopup = NSPopUpButton(frame: NSRect(x: rowW - 186, y: 6, width: 174, height: 26), pullsDown: false)
         biomePopup.target = self
         biomePopup.action = #selector(handleDisplayBiomeChanged(_:))
-        let catalog = SpeakRuntimeConfig.currentCatalog()
+        let catalog = BiomeCatalog.load()
         let available = viewModel.availableDisplayBiomes
         for slug in available {
             let item = NSMenuItem(title: catalog.displayName(for: slug), action: nil, keyEquivalent: "")
@@ -1589,7 +1590,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
 
     private static func activeThemePopupSlug(
         for viewModel: SpeakStudioViewModel,
-        catalog: BiomeCatalog = SpeakRuntimeConfig.currentCatalog()
+        catalog: BiomeCatalog = BiomeCatalog.load()
     ) -> String {
         if viewModel.isNativeMinimalOnlyEnforced && catalog.isPixel(viewModel.config.displayBiome) {
             return viewModel.config.displayColorScheme

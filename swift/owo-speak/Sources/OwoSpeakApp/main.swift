@@ -5,6 +5,7 @@ import OwoCtlSwift
 import OwoKit
 import OwoSpeakCore
 import OwoSpeakXPC
+import SpeakCameraContract
 import SpeakSkin
 
 private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStack {
@@ -285,6 +286,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let liveAdapter = LiveMacTccOsAdapter()
         let cameraBridge = HostCameraBridge(
             skinGuard: skinRegistry.skinGuard,
+            nativeMinimalOnlyProvider: skinRegistry.makeNativeMinimalOnlyProvider(),
             cameraAuthorized: { liveAdapter.cameraStatus() == .granted },
             onWarning: logStderr
         )
@@ -303,7 +305,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 enabled: cfg.cameraOverlay,
                 skin: appearance.skinID.rawValue,
                 biome: appearance.displayBiome,
-                palette: appearance.palette.rawValue,
+                palette: appearance.palette,
                 reduceMotion: appearance.reduceMotion,
                 nativeMinimalOnly: appearance.isNativeMinimalOnlyEnforced
             )

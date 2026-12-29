@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .library(name: "OwoSpeakCore", targets: ["OwoSpeakCore"]),
         .library(name: "OwoSpeakXPC", targets: ["OwoSpeakXPC"]),
+        .library(name: "SpeakCameraContract", targets: ["SpeakCameraContract"]),
         .library(name: "SpeakSkin", targets: ["SpeakSkin"]),
         .executable(name: "owo-speak", targets: ["OwoSpeakApp"]),
         .executable(name: "owo-core-xpc", targets: ["OwoSpeakXPCService"]),
@@ -36,10 +37,19 @@ let package = Package(
             path: "Sources/OwoSpeakXPC/Service"
         ),
         .target(
+            name: "SpeakCameraContract",
+            dependencies: [
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
+            ],
+            path: "Sources/SpeakCameraContract"
+        ),
+        .target(
             name: "SpeakSkin",
             dependencies: [
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
+                "SpeakCameraContract",
                 .product(name: "OwoCtlSwift", package: "owo-sdk"),
                 .product(name: "OwoKit", package: "owo-sdk"),
             ],
@@ -50,6 +60,7 @@ let package = Package(
             dependencies: [
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
+                "SpeakCameraContract",
                 "SpeakSkin",
                 .product(name: "OwoCtlSwift", package: "owo-sdk"),
                 .product(name: "OwoKit", package: "owo-sdk"),
@@ -67,10 +78,20 @@ let package = Package(
             path: "Tests/OwoSpeakCoreTests"
         ),
         .testTarget(
+            name: "SpeakCameraContractTests",
+            dependencies: [
+                "SpeakCameraContract",
+                .product(name: "OwoCtlSwift", package: "owo-sdk"),
+                .product(name: "OwoKit", package: "owo-sdk"),
+            ],
+            path: "Tests/SpeakCameraContractTests"
+        ),
+        .testTarget(
             name: "SpeakSkinTests",
             dependencies: [
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
+                "SpeakCameraContract",
                 "SpeakSkin",
                 .product(name: "OwoCtlSwift", package: "owo-sdk"),
                 .product(name: "OwoKit", package: "owo-sdk"),

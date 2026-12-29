@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoSpeakCore
 import SpeakSkin
 import XCTest
@@ -480,7 +481,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(vm.updateSetting(key: "speak.compute_units", value: .string("cpuAndGPU")))
         XCTAssertFalse(vm.updateSetting(key: "speak.skin", value: .string("pixel-biome")))
         if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
-            XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalColorSchemes)
+            XCTAssertEqual(vm.availableDisplayBiomes, BiomeCatalog.canonicalColorSchemeIDs)
             XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
             XCTAssertTrue(vm.updateDisplayBiome("graphite"))
         } else {
@@ -512,7 +513,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         vm.apply(config: stack.dispatcher.latestConfig, isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertTrue(stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertEqual(stack.registry.currentSkin.id, .nativeMinimal)
-        XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalColorSchemes)
+        XCTAssertEqual(vm.availableDisplayBiomes, BiomeCatalog.canonicalColorSchemeIDs)
         XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
         XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
         XCTAssertEqual(stack.dispatcher.latestConfig.displayBiome, "minimal")

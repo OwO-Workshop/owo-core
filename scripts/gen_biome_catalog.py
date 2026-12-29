@@ -2,14 +2,13 @@
 """Deterministic Swift BiomeCatalog data codegen & drift checker from spec/packs/biomes/*/biome.json.
 
 Single source of truth: spec/packs/biomes/*/biome.json (excluding test fixture starter-temple).
-Outputs:
-  1. swift/owo-sdk/Sources/OwoKit/BiomeCatalog.generated.swift (canonical 11-biome + 5 color-scheme
-     data tables only; all Swift types, color parsing, and disk loading live in hand-authored
-     BiomeCatalog.swift)
-  2. Generated canonical allowlist block in swift/owo-speak/Sources/OwoSpeakCameraExtension/main.swift
+Output:
+  swift/owo-sdk/Sources/OwoKit/BiomeCatalog.generated.swift (canonical 11-biome + 5 color-scheme
+  data tables only; all Swift types, color parsing, disk loading, and SpeakCameraContract consume
+  OwoKit.BiomeCatalog directly).
 
 Usage:
-  python3 -B scripts/gen_biome_catalog.py           # regenerate checked-in Swift files
+  python3 -B scripts/gen_biome_catalog.py           # regenerate checked-in Swift file
   python3 -B scripts/gen_biome_catalog.py --check   # fail closed (exit 1) on any drift
 """
 
@@ -31,9 +30,6 @@ COLOR_SCHEME_ORDER = ("slate-dark", "graphite", "paper-light", "nord-clean", "hi
 FALLBACK_OK = (0x34, 0xD3, 0x99, 255)
 FALLBACK_WARN = (0xF5, 0x9E, 0x0B, 255)
 FALLBACK_ERR = (0xF8, 0x71, 0x71, 255)
-
-CMIO_BEGIN = "    // BEGIN GENERATED BIOME CATALOG (scripts/gen_biome_catalog.py)"
-CMIO_END = "    // END GENERATED BIOME CATALOG"
 
 HEX_RE = re.compile(r"^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\Z")
 RGB_RE = re.compile(r"^rgb\(\s*([0-9]{1,3})\s*,\s*([0-9]{1,3})\s*,\s*([0-9]{1,3})\s*\)\Z")
@@ -445,40 +441,6 @@ def render_owokit_generated_swift(
     )
 
 
-def render_cmio_block(
-    minimal: list[dict[str, Any]],
-    schemes: list[dict[str, Any]],
-    pixel: list[dict[str, Any]],
-) -> str:
-    min_and_scheme_ids = [d["id"] for d in minimal] + [s["id"] for s in schemes]
-    min_quoted = ", ".join(swift_str(x) for x in min_and_scheme_ids)
-    pal_quoted = ", ".join(swift_str(x) for x in (min_and_scheme_ids + ["custom"]))
-    pix_rows: list[str] = []
-    pix_ids = [d["id"] for d in pixel]
-    for i in range(0, len(pix_ids), 5):
-        pix_rows.append("        " + ", ".join(swift_str(x) for x in pix_ids[i : i + 5]) + ",")
-    pix_body = "\n".join(pix_rows)
-    return (
-        f"{CMIO_BEGIN}\n"
-        "    static let allowedBiomes: Set<String> = [\n"
-        f"        {min_quoted},\n"
-        f"{pix_body}\n"
-        "    ]\n"
-        "    static let allowedPalettes: Set<String> = [\n"
-        f"        {pal_quoted},\n"
-        "    ]\n"
-        f"{CMIO_END}"
-    )
-
-
-def splice_cmio_file(existing: str, block: str) -> str:
-    begin_idx = existing.find(CMIO_BEGIN)
-    end_idx = existing.find(CMIO_END)
-    if begin_idx < 0 or end_idx < 0 or end_idx < begin_idx:
-        raise CodegenError("OwoSpeakCameraExtension/main.swift missing BEGIN/END GENERATED BIOME CATALOG markers")
-    return existing[:begin_idx] + block + existing[end_idx + len(CMIO_END) :]
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate Swift BiomeCatalog data tables from spec/packs/biomes/*/biome.json."
@@ -501,32 +463,21 @@ def main(argv: list[str] | None = None) -> int:
     owokit_gen_path = (
         repo_root / "swift" / "owo-sdk" / "Sources" / "OwoKit" / "BiomeCatalog.generated.swift"
     )
-    cmio_path = (
-        repo_root / "swift" / "owo-speak" / "Sources" / "OwoSpeakCameraExtension" / "main.swift"
-    )
 
     try:
         minimal, schemes, pixel = load_biomes(biomes_dir)
         expected_owokit = render_owokit_generated_swift(minimal, schemes, pixel)
-        cmio_existing = cmio_path.read_text(encoding="utf-8")
-        expected_cmio = splice_cmio_file(cmio_existing, render_cmio_block(minimal, schemes, pixel))
     except (OSError, KeyError, ValueError, CodegenError) as exc:
         print(f"ERROR: biome catalog codegen failed: {exc}", file=sys.stderr)
         return 1
 
     if args.check:
-        drifted: list[str] = []
         if (
             not owokit_gen_path.is_file()
             or owokit_gen_path.read_text(encoding="utf-8") != expected_owokit
         ):
-            drifted.append(str(owokit_gen_path.relative_to(repo_root)))
-        if cmio_existing != expected_cmio:
-            drifted.append(str(cmio_path.relative_to(repo_root)))
-        if drifted:
             print(
-                "ERROR: BiomeCatalog drift detected in: "
-                + ", ".join(drifted)
+                f"ERROR: BiomeCatalog drift detected in: {owokit_gen_path.relative_to(repo_root)}"
                 + "\nFix: run `python3 -B scripts/gen_biome_catalog.py`",
                 file=sys.stderr,
             )
@@ -539,10 +490,9 @@ def main(argv: list[str] | None = None) -> int:
 
     owokit_gen_path.parent.mkdir(parents=True, exist_ok=True)
     owokit_gen_path.write_text(expected_owokit, encoding="utf-8")
-    cmio_path.write_text(expected_cmio, encoding="utf-8")
     print(
-        f"generated {owokit_gen_path.relative_to(repo_root)} and synced "
-        f"{cmio_path.relative_to(repo_root)} ({len(minimal)} minimal + {len(pixel)} pixel; {len(schemes)} color schemes)"
+        f"generated {owokit_gen_path.relative_to(repo_root)} "
+        f"({len(minimal)} minimal + {len(pixel)} pixel; {len(schemes)} color schemes)"
     )
     return 0
 

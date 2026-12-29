@@ -56,10 +56,6 @@ public final class SpeakController: @unchecked Sendable {
     private var activeStreamingSession: StreamingASRSession?
     private var lastOledDrawMs: UInt64 = 0
     private var activeMeeting: MeetingSession?
-    private var activeSkinID: String = "native-minimal"
-    private var activeBiomeID: String = SpeakRuntimeConfig.defaultDisplayBiome
-    private var activePaletteID: String = SpeakRuntimeConfig.defaultDisplayPalette
-    private var reduceMotionEnabled: Bool = false
     private var cameraOverlayEnabled: Bool = false
     private var postProcessorConfig: TranscriptPostProcessorConfig = TranscriptPostProcessorConfig()
     private var attachedRmsStreams: [UInt32: RmsShmSlot] = [:]
@@ -147,10 +143,6 @@ public final class SpeakController: @unchecked Sendable {
         stateLock.withLock { state }
     }
 
-    public var currentSkinID: String {
-        stateLock.withLock { activeSkinID }
-    }
-
     public var currentMeeting: MeetingSession? {
         stateLock.withLock { activeMeeting }
     }
@@ -176,55 +168,17 @@ public final class SpeakController: @unchecked Sendable {
     }
 
     public func setCameraOverlayEnabled(_ enabled: Bool) {
-        let snapshot = stateLock.withLock { () -> (SpeakState, String, String?) in
+        let snapshot = stateLock.withLock { () -> (SpeakState, String?) in
             cameraOverlayEnabled = enabled
-            return (state, activeSkinID, activeMeeting?.id)
+            return (state, activeMeeting?.id)
         }
-        publishStateProjection(snapshot.0, skin: snapshot.1, meetingID: snapshot.2)
-    }
-
-    public func setCameraOverlayAppearance(
-        skin: String,
-        biome: String,
-        palette: String,
-        reduceMotion: Bool
-    ) {
-        stateLock.withLock {
-            activeSkinID = skin
-            activeBiomeID = biome
-            activePaletteID = palette
-            reduceMotionEnabled = reduceMotion
-        }
-    }
-
-    public func currentCameraOverlayState(nativeMinimalOnly: Bool = false) -> CameraOverlayState {
-        let snap = stateLock.withLock {
-            (state, activeMeeting, cameraOverlayEnabled, activeSkinID, activeBiomeID, activePaletteID, reduceMotionEnabled)
-        }
-        return CameraOverlayState.from(
-            speakState: snap.0,
-            activeMeeting: snap.1,
-            enabled: snap.2,
-            skin: snap.3,
-            biome: snap.4,
-            palette: snap.5,
-            reduceMotion: snap.6,
-            nativeMinimalOnly: nativeMinimalOnly
-        )
-    }
-
-    public func setActiveSkinID(_ skinID: String) {
-        let snapshot = stateLock.withLock { () -> (SpeakState, String, String?) in
-            activeSkinID = skinID
-            return (state, activeSkinID, activeMeeting?.id)
-        }
-        publishStateProjection(snapshot.0, skin: snapshot.1, meetingID: snapshot.2)
+        publishStateProjection(snapshot.0, meetingID: snapshot.1)
     }
 
     /// Re-publishes the current `SpeakState` snapshot to `owod` `StateTable` (e.g. after reconnecting).
     public func republishCurrentState() {
-        let snapshot = stateLock.withLock { (state, activeSkinID, activeMeeting?.id) }
-        publishStateProjection(snapshot.0, skin: snapshot.1, meetingID: snapshot.2)
+        let snapshot = stateLock.withLock { (state, activeMeeting?.id) }
+        publishStateProjection(snapshot.0, meetingID: snapshot.1)
     }
 
     /// Publishes unified `StateTable` key `"permissions"` (`schema_version: 1`) under `service_id: "speak"`.
@@ -1122,7 +1076,6 @@ public final class SpeakController: @unchecked Sendable {
             let muteSnap = hardMute.snapshot
             return [
                 "state": .string(currentState.kindName),
-                "skin": .string(currentSkinID),
                 "encrypt": .bool(vault.isEncryptionEnabled),
                 "camera_overlay": .bool(isCameraOverlayEnabled),
                 "hard_muted": .bool(muteSnap.isMuted),
@@ -1132,14 +1085,6 @@ public final class SpeakController: @unchecked Sendable {
                 "meeting_count": .int(Int64(vault.countRecords(kind: .meeting))),
                 "snippet_count": .int(Int64(vault.countSnippets())),
             ]
-        case "speak.camera_status", "camera.status":
-            return try JSONValue.fromEncodable(currentCameraOverlayState())
-        case "speak.camera_overlay_set", "camera.overlay_set":
-            guard let enabled = arguments["enabled"]?.boolValue else {
-                throw OwoCtlError.invalidParams("speak.camera_overlay_set requires boolean 'enabled'")
-            }
-            setCameraOverlayEnabled(enabled)
-            return try JSONValue.fromEncodable(currentCameraOverlayState())
         default:
             throw OwoCtlError.invalidParams("unsupported command '\(command)'")
         }
@@ -1526,21 +1471,20 @@ public final class SpeakController: @unchecked Sendable {
     }
 
     private func transition(to nextState: SpeakState) {
-        let (skin, meetingID) = stateLock.withLock { () -> (String, String?) in
+        let meetingID = stateLock.withLock { () -> String? in
             state = nextState
             stateSequence &+= 1
-            return (activeSkinID, activeMeeting?.id)
+            return activeMeeting?.id
         }
-        publishStateUpdate(nextState, skin: skin, meetingID: meetingID, emitChange: true)
+        publishStateUpdate(nextState, meetingID: meetingID, emitChange: true)
     }
 
-    private func publishStateProjection(_ nextState: SpeakState, skin: String, meetingID: String?) {
-        publishStateUpdate(nextState, skin: skin, meetingID: meetingID, emitChange: false)
+    private func publishStateProjection(_ nextState: SpeakState, meetingID: String?) {
+        publishStateUpdate(nextState, meetingID: meetingID, emitChange: false)
     }
 
     private func publishStateUpdate(
         _ nextState: SpeakState,
-        skin: String,
         meetingID: String?,
         emitChange: Bool
     ) {
@@ -1550,7 +1494,6 @@ public final class SpeakController: @unchecked Sendable {
                 key: "speak.status",
                 summaryState: SummaryState(rawValue: nextState.summaryState),
                 payload: nextState.toStatePayload(
-                    skin: skin,
                     activeMeetingId: meetingID,
                     dictationCount: vault.countRecords(kind: .dictation),
                     meetingCount: vault.countRecords(kind: .meeting),

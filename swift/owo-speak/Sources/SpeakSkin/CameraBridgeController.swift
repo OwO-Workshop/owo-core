@@ -1,17 +1,7 @@
 import CoreVideo
 import Foundation
 import OwoSpeakCore
-
-/// Shared identifiers and CoreMediaIO custom property FourCCs for the OwO Speak Virtual Camera bridge.
-public enum CameraBridgeConstants {
-    public static let virtualDeviceUID = "dev.owo-workshop.owo-speak.camera-device"
-    public static let virtualDeviceName = "OwO Speak Camera"
-    public static let extensionBundleIdentifier = "dev.owo-workshop.owo-speak.camera-extension"
-    /// Custom CMIO device property `'owoc'` (subscriber count integer).
-    public static let subscriberCountFourCC: UInt32 = 0x6F776F63
-    /// Custom CMIO device property `'owos'` (validated `<= 512 B` UTF-8 JSON overlay state).
-    public static let overlayStateFourCC: UInt32 = 0x6F776F73
-}
+import SpeakCameraContract
 
 public enum CameraBridgeError: Error, Sendable, Equatable, CustomStringConvertible {
     case noPhysicalCameraAvailable
@@ -94,13 +84,21 @@ public final class CameraBridgeController: @unchecked Sendable {
         self.captureBackend = captureBackend
         self.sinkBackend = sinkBackend
         self.compositor = compositor
-        self._overlayState = initialState.clamped(nativeMinimalOnly: compositor.skinGuard.isEnforced)
+        self._overlayState = SpeakDisplayPolicy.normalizeAndClamp(
+            initialState,
+            nativeMinimalOnly: compositor.isNativeMinimalOnlyEnforced
+        )
         self.onWarning = onWarning
     }
 
     public var isCapturing: Bool { lock.withLock { _isCapturing } }
     public var subscriberCount: Int { lock.withLock { _subscriberCount } }
-    public var currentOverlayState: CameraOverlayState { lock.withLock { _overlayState } }
+    public var currentOverlayState: CameraOverlayState {
+        let enforced = compositor.isNativeMinimalOnlyEnforced
+        return lock.withLock {
+            SpeakDisplayPolicy.normalizeAndClamp(_overlayState, nativeMinimalOnly: enforced)
+        }
+    }
     public var lastErrorMessage: String? { lock.withLock { _lastErrorMessage } }
 
     /// Selects the first physical camera device while strictly excluding OwO Speak's own virtual camera.
@@ -117,7 +115,10 @@ public final class CameraBridgeController: @unchecked Sendable {
 
     /// Updates the live overlay state, pushes validated `'owos'` JSON on change, and reconciles capture demand.
     public func updateOverlayState(_ state: CameraOverlayState) {
-        let clamped = state.clamped(nativeMinimalOnly: compositor.skinGuard.isEnforced)
+        let clamped = SpeakDisplayPolicy.normalizeAndClamp(
+            state,
+            nativeMinimalOnly: compositor.isNativeMinimalOnlyEnforced
+        )
         let jsonToPush: String? = lock.withLock {
             _overlayState = clamped
             do {
@@ -144,9 +145,12 @@ public final class CameraBridgeController: @unchecked Sendable {
 
     /// Re-pushes the current validated `'owos'` JSON unconditionally (e.g., once the virtual CMIO device appears).
     public func republishOverlayState() {
+        let enforced = compositor.isNativeMinimalOnlyEnforced
         let jsonToPush: String? = lock.withLock {
+            let clamped = SpeakDisplayPolicy.normalizeAndClamp(_overlayState, nativeMinimalOnly: enforced)
+            _overlayState = clamped
             do {
-                let data = try _overlayState.encodeValidated()
+                let data = try clamped.encodeValidated()
                 guard let json = String(data: data, encoding: .utf8) else { return nil }
                 _lastPushedStateJSON = json
                 return json
@@ -174,9 +178,10 @@ public final class CameraBridgeController: @unchecked Sendable {
 
     /// Composites the active overlay onto a captured physical frame and forwards it to the CMIO sink queue.
     public func handleCapturedFrame(_ pixelBuffer: CVPixelBuffer, presentationTimeNs: UInt64) {
+        let enforced = compositor.isNativeMinimalOnlyEnforced
         let state: CameraOverlayState? = lock.withLock {
             guard _isCapturing, _overlayState.enabled, _subscriberCount > 0 else { return nil }
-            return _overlayState
+            return SpeakDisplayPolicy.normalizeAndClamp(_overlayState, nativeMinimalOnly: enforced)
         }
         guard let state else { return }
 

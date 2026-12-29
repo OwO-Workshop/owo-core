@@ -1,6 +1,5 @@
 import Foundation
 @_exported import OwoCtlSwift
-import OwoKit
 
 /// Canonical `OwO Speak` constants complementing `OwoCtlSwift`.
 public enum OwoCtlConstants {
@@ -904,104 +903,24 @@ public struct SpeakConfigEntry: Sendable, Equatable {
     }
 }
 
-/// Deterministic plan produced when reconciling standalone `lkg-config.json` edits against `owod` `config.get`.
-public struct StandaloneReconciliationPlan: Sendable, Equatable {
-    public let entriesToSeed: [SpeakConfigEntry]
-    public let mergedConfig: SpeakRuntimeConfig
-
-    public init(entriesToSeed: [SpeakConfigEntry], mergedConfig: SpeakRuntimeConfig) {
-        self.entriesToSeed = entriesToSeed
-        self.mergedConfig = mergedConfig
-    }
-}
-
-/// Runtime product configuration hydrated from `owod` `config.get` (`owo-component.json:35-75`)
-/// and persisted atomically (`0600`) to `~/.owo/products/speak/lkg-config.json` for standalone fallback.
-public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
+/// Display-blind core configuration hydrated from `owod` `config.get` (`speak.*` non-visual keys)
+/// and readable directly from `~/.owo/products/speak/lkg-config.json` by `OwoSpeakCore` / `owo-core-xpc`.
+public struct SpeakCoreConfig: Sendable, Equatable, Codable {
     public static let minOverlayTTLMs: UInt64 = 1_000
     public static let maxOverlayTTLMs: UInt64 = OwoCtlConstants.maxOverlayTTLMs
-    public static let defaultDisplayBiome = BiomeCatalog.defaultBiomeID
-    public static let defaultDisplayColorScheme = BiomeCatalog.defaultColorSchemeID
-    public static let defaultPixelBiome = "ancient-temple"
-    public static let defaultDisplayPalette = BiomeCatalog.defaultColorSchemeID
     public static let defaultPanelPosition = "bottom"
     public static let defaultAutoPaste = true
     public static let defaultLanguage = "en-US"
     public static let defaultCameraOverlay = false
     public static let defaultNormalizeContractions = false
     public static let defaultFilterDisfluencies = false
-    public static let canonicalMinimalBiomes: [String] = BiomeCatalog.canonicalMinimalIDs
-    public static let canonicalColorSchemes: [String] = BiomeCatalog.canonicalColorSchemeIDs
-    public static let canonicalBiomes: [String] = BiomeCatalog.canonicalIDs
-    public static let supportedMinimalBiomes: Set<String> = BiomeCatalog.canonicalMinimalIDSet
-        .union(BiomeCatalog.canonicalColorSchemeIDSet)
-    public static let supportedPixelBiomes: Set<String> = BiomeCatalog.canonicalPixelIDSet
-    public static let supportedBiomes: Set<String> = supportedMinimalBiomes
-        .union(BiomeCatalog.canonicalPixelIDSet)
-    public static let supportedPalettes: Set<String> = supportedMinimalBiomes
-        .union([BiomeCatalog.customColorSchemeID])
-    public static let defaultConfig = SpeakRuntimeConfig(catalog: .shared)
+    public static let defaultConfig = SpeakCoreConfig()
 
-    /// Loads the active biome catalog (Biome #1 `minimal` with 5 color schemes + 10 pixel biomes + custom user packs under `$OWO_HOME/packs/biomes/` and `$OWO_HOME/global/palettes/`).
-    public static func currentCatalog(
-        owoHome: URL? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> BiomeCatalog {
-        BiomeCatalog.load(owoHome: owoHome, environment: environment)
-    }
-
-    private static func resolveCatalogForLookup(_ raw: String, explicit: BiomeCatalog?) -> BiomeCatalog {
-        if let explicit { return explicit }
-        if BiomeCatalog.canonicalDescriptor(for: raw) != nil {
-            return BiomeCatalog.shared
-        }
-        return BiomeCatalog.load()
-    }
-
-    public static func isSupportedBiome(
-        _ raw: String,
-        catalog: BiomeCatalog? = nil
-    ) -> Bool {
-        resolveCatalogForLookup(raw, explicit: catalog).contains(raw)
-    }
-
-    public static func isMinimalBiome(
-        _ raw: String,
-        catalog: BiomeCatalog? = nil
-    ) -> Bool {
-        resolveCatalogForLookup(raw, explicit: catalog).isMinimal(raw)
-    }
-
-    public static func isPixelBiome(
-        _ raw: String,
-        catalog: BiomeCatalog? = nil
-    ) -> Bool {
-        resolveCatalogForLookup(raw, explicit: catalog).isPixel(raw)
-    }
-
-    /// Maps any canonical or installed custom `BiomePack` slug to its pill chrome slug
-    /// (`"native-minimal"` or `"pixel-biome"`).
-    public static func skinSlug(
-        forBiome raw: String,
-        catalog: BiomeCatalog? = nil
-    ) -> String {
-        resolveCatalogForLookup(raw, explicit: catalog).skinSlug(for: raw)
-    }
-
-    /// Human-readable title for a canonical or installed custom `BiomePack` slug (used in Studio Settings).
-    public static func displayName(
-        forBiome raw: String,
-        catalog: BiomeCatalog? = nil
-    ) -> String {
-        resolveCatalogForLookup(raw, explicit: catalog).displayName(for: raw)
-    }
-
-    private static let knownSpeakKeys: [(dotted: String, short: String)] = [
+    public static let knownCoreKeys: [(dotted: String, short: String)] = [
         ("speak.position", "position"),
         ("speak.encrypt", "encrypt"),
         ("speak.compute_units", "compute_units"),
         ("speak.overlay_ttl_ms", "overlay_ttl_ms"),
-        ("speak.native_minimal_only", "native_minimal_only"),
         ("speak.auto_paste", "auto_paste"),
         ("speak.language", "language"),
         ("speak.camera_overlay", "camera_overlay"),
@@ -1009,17 +928,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         ("speak.filter_disfluencies", "filter_disfluencies"),
     ]
 
-    /// Legacy `speak.skin` value parsed for backward-compatible LKG decoding and stale-override auto-healing; never overrides `display.biome`.
-    public let skinOverride: String?
-    public let displayBiome: String
-    public let displayColorScheme: String
-    public let displayCustomPalette: [String: JSONValue]?
-    public let displayPalette: String
-    public let reduceMotion: Bool
     public let encrypt: Bool
     public let computeUnits: String
     public let overlayTTLMs: UInt64
-    public let nativeMinimalOnly: Bool
     public let panelPosition: String
     public let autoPaste: Bool
     public let language: String
@@ -1029,7 +940,6 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     /// Opt-in deterministic disfluency filtering (fillers, immediate stutters, simple restarts); defaults to `false`.
     public let filterDisfluencies: Bool
     public let standaloneDirtyKeys: [String]
-    private let resolvedSkinSlug: String
 
     /// Derived post-processing configuration passed to `TranscriptPostProcessor.process`.
     public var postProcessorConfig: TranscriptPostProcessorConfig {
@@ -1039,23 +949,14 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         )
     }
 
-    /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement, derived strictly from unified global `display.biome`.
-    public var skin: String {
-        resolvedSkinSlug
+    public var computeMode: CoreMLANEASREngine.ComputeMode {
+        CoreMLANEASREngine.ComputeMode(rawValue: computeUnits) ?? .cpuAndNeuralEngine
     }
 
     enum CodingKeys: String, CodingKey {
-        case skin = "speak.skin"
-        case displayBiome = "display.biome"
-        case displayColorScheme = "display.color_scheme"
-        case displayCustomPalette = "display.custom_palette"
-        case displayPalette = "display.palette"
-        case reduceMotion = "display.reduce_motion"
-        case accessibilityReduceMotion = "accessibility.reduce_motion"
         case encrypt = "speak.encrypt"
         case computeUnits = "speak.compute_units"
         case overlayTTLMs = "speak.overlay_ttl_ms"
-        case nativeMinimalOnly = "speak.native_minimal_only"
         case panelPosition = "speak.position"
         case autoPaste = "speak.auto_paste"
         case language = "speak.language"
@@ -1066,168 +967,35 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     }
 
     public init(
-        skinOverride: String? = nil,
-        displayBiome: String = SpeakRuntimeConfig.defaultDisplayBiome,
-        displayColorScheme: String? = nil,
-        displayCustomPalette: [String: JSONValue]? = nil,
-        displayPalette: String = SpeakRuntimeConfig.defaultDisplayPalette,
-        reduceMotion: Bool = false,
         encrypt: Bool = false,
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
         overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
-        nativeMinimalOnly: Bool = false,
-        panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition,
-        autoPaste: Bool = SpeakRuntimeConfig.defaultAutoPaste,
-        language: String = SpeakRuntimeConfig.defaultLanguage,
-        cameraOverlay: Bool = SpeakRuntimeConfig.defaultCameraOverlay,
-        normalizeContractions: Bool = SpeakRuntimeConfig.defaultNormalizeContractions,
-        filterDisfluencies: Bool = SpeakRuntimeConfig.defaultFilterDisfluencies,
-        standaloneDirtyKeys: [String] = [],
-        catalog: BiomeCatalog? = nil
-    ) {
-        let activeCatalog = Self.resolveCatalogForLookup(displayBiome, explicit: catalog)
-        self.skinOverride = Self.normalizeSkinOverride(skinOverride)
-        let resolvedBiome = Self.normalizeBiome(displayBiome, catalog: activeCatalog)
-        self.displayBiome = resolvedBiome
-        let effectiveScheme: String
-        if let explicitScheme = displayColorScheme?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           !explicitScheme.isEmpty,
-           BiomeCatalog.isValidColorSchemeSlug(explicitScheme)
-        {
-            effectiveScheme = explicitScheme
-        } else if resolvedBiome != BiomeCatalog.defaultBiomeID,
-                  let inferred = BiomeCatalog.resolveLegacyMinimalAlias(resolvedBiome)
-        {
-            effectiveScheme = inferred
-        } else {
-            effectiveScheme = Self.normalizePalette(displayPalette, catalog: activeCatalog)
-        }
-        self.displayColorScheme = effectiveScheme
-        self.displayCustomPalette = displayCustomPalette
-        self.resolvedSkinSlug = activeCatalog.skinSlug(for: resolvedBiome)
-        let paletteCatalog = activeCatalog.isMinimal(resolvedBiome)
-            ? activeCatalog
-            : Self.resolveCatalogForLookup(displayPalette, explicit: catalog)
-        self.displayPalette = activeCatalog.isMinimal(resolvedBiome)
-            ? (resolvedBiome == BiomeCatalog.defaultBiomeID ? effectiveScheme : resolvedBiome)
-            : Self.normalizePalette(displayPalette, catalog: paletteCatalog)
-        self.reduceMotion = reduceMotion
-        self.encrypt = encrypt
-        self.computeUnits = Self.normalizeComputeUnits(computeUnits)
-        self.overlayTTLMs = Self.clampOverlayTTL(overlayTTLMs)
-        self.nativeMinimalOnly = nativeMinimalOnly
-        self.panelPosition = Self.normalizePanelPosition(panelPosition)
-        self.autoPaste = autoPaste
-        self.language = Self.normalizeLanguage(language)
-        self.cameraOverlay = cameraOverlay
-        self.normalizeContractions = normalizeContractions
-        self.filterDisfluencies = filterDisfluencies
-        self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
-    }
-
-    private init(
-        skinOverride: String?,
-        validatedDisplayBiome: String,
-        validatedDisplayColorScheme: String,
-        validatedDisplayCustomPalette: [String: JSONValue]?,
-        validatedSkinSlug: String,
-        validatedDisplayPalette: String,
-        reduceMotion: Bool,
-        encrypt: Bool,
-        computeUnits: String,
-        overlayTTLMs: UInt64,
-        nativeMinimalOnly: Bool,
-        panelPosition: String,
-        autoPaste: Bool,
-        language: String,
-        cameraOverlay: Bool,
-        normalizeContractions: Bool,
-        filterDisfluencies: Bool,
-        standaloneDirtyKeys: [String]
-    ) {
-        self.skinOverride = Self.normalizeSkinOverride(skinOverride)
-        self.displayBiome = validatedDisplayBiome
-        self.displayColorScheme = validatedDisplayColorScheme
-        self.displayCustomPalette = validatedDisplayCustomPalette
-        self.resolvedSkinSlug = validatedSkinSlug
-        self.displayPalette = validatedDisplayPalette
-        self.reduceMotion = reduceMotion
-        self.encrypt = encrypt
-        self.computeUnits = Self.normalizeComputeUnits(computeUnits)
-        self.overlayTTLMs = Self.clampOverlayTTL(overlayTTLMs)
-        self.nativeMinimalOnly = nativeMinimalOnly
-        self.panelPosition = Self.normalizePanelPosition(panelPosition)
-        self.autoPaste = autoPaste
-        self.language = Self.normalizeLanguage(language)
-        self.cameraOverlay = cameraOverlay
-        self.normalizeContractions = normalizeContractions
-        self.filterDisfluencies = filterDisfluencies
-        self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
-    }
-
-    /// Source-compatible convenience initializer mapping `skin` onto a default `displayBiome`.
-    public init(
-        skin: String,
-        encrypt: Bool = false,
-        computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
-        overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
-        nativeMinimalOnly: Bool = false,
-        panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition,
-        autoPaste: Bool = SpeakRuntimeConfig.defaultAutoPaste,
-        language: String = SpeakRuntimeConfig.defaultLanguage,
-        cameraOverlay: Bool = SpeakRuntimeConfig.defaultCameraOverlay,
-        normalizeContractions: Bool = SpeakRuntimeConfig.defaultNormalizeContractions,
-        filterDisfluencies: Bool = SpeakRuntimeConfig.defaultFilterDisfluencies,
+        panelPosition: String = SpeakCoreConfig.defaultPanelPosition,
+        autoPaste: Bool = SpeakCoreConfig.defaultAutoPaste,
+        language: String = SpeakCoreConfig.defaultLanguage,
+        cameraOverlay: Bool = SpeakCoreConfig.defaultCameraOverlay,
+        normalizeContractions: Bool = SpeakCoreConfig.defaultNormalizeContractions,
+        filterDisfluencies: Bool = SpeakCoreConfig.defaultFilterDisfluencies,
         standaloneDirtyKeys: [String] = []
     ) {
-        let lower = skin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let derivedBiome: String
-        if Self.isSupportedBiome(lower) {
-            derivedBiome = lower
-        } else if lower == "pixel-biome" {
-            derivedBiome = Self.defaultPixelBiome
-        } else {
-            derivedBiome = Self.defaultDisplayBiome
-        }
-        self.init(
-            skinOverride: nil,
-            displayBiome: derivedBiome,
-            displayPalette: Self.defaultDisplayPalette,
-            reduceMotion: false,
-            encrypt: encrypt,
-            computeUnits: computeUnits,
-            overlayTTLMs: overlayTTLMs,
-            nativeMinimalOnly: nativeMinimalOnly,
-            panelPosition: panelPosition,
-            autoPaste: autoPaste,
-            language: language,
-            cameraOverlay: cameraOverlay,
-            normalizeContractions: normalizeContractions,
-            filterDisfluencies: filterDisfluencies,
-            standaloneDirtyKeys: standaloneDirtyKeys
-        )
+        self.encrypt = encrypt
+        self.computeUnits = Self.normalizeComputeUnits(computeUnits)
+        self.overlayTTLMs = Self.clampOverlayTTL(overlayTTLMs)
+        self.panelPosition = Self.normalizePanelPosition(panelPosition)
+        self.autoPaste = autoPaste
+        self.language = Self.normalizeLanguage(language)
+        self.cameraOverlay = cameraOverlay
+        self.normalizeContractions = normalizeContractions
+        self.filterDisfluencies = filterDisfluencies
+        self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let rawSkin = try c.decodeIfPresent(String.self, forKey: .skin)
-        let rawBiome = try c.decodeIfPresent(String.self, forKey: .displayBiome)
-        let rawColorScheme = try c.decodeIfPresent(String.self, forKey: .displayColorScheme)
-        let rawCustomPalette = try c.decodeIfPresent([String: JSONValue].self, forKey: .displayCustomPalette)
-        let rawPalette = try c.decodeIfPresent(String.self, forKey: .displayPalette)
-        let resolvedBiome = Self.resolveBiomeWithLegacyFallback(
-            explicitBiome: rawBiome,
-            legacyPalette: rawPalette,
-            fallback: Self.defaultDisplayBiome
-        )
-        let rawReduceMotion = try c.decodeIfPresent(Bool.self, forKey: .reduceMotion)
-            ?? (try c.decodeIfPresent(Bool.self, forKey: .accessibilityReduceMotion))
-            ?? false
         let rawEncrypt = try c.decodeIfPresent(Bool.self, forKey: .encrypt) ?? false
         let rawUnits = try c.decodeIfPresent(String.self, forKey: .computeUnits)
             ?? CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue
         let rawTTL = try c.decodeIfPresent(UInt64.self, forKey: .overlayTTLMs) ?? OwoCtlConstants.defaultOverlayTTLMs
-        let rawMinimal = try c.decodeIfPresent(Bool.self, forKey: .nativeMinimalOnly) ?? false
         let rawPosition = try c.decodeIfPresent(String.self, forKey: .panelPosition) ?? Self.defaultPanelPosition
         let rawAutoPaste = try c.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? Self.defaultAutoPaste
         let rawLanguage = try c.decodeIfPresent(String.self, forKey: .language) ?? Self.defaultLanguage
@@ -1238,16 +1006,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             ?? Self.defaultFilterDisfluencies
         let rawDirty = try c.decodeIfPresent([String].self, forKey: .standaloneDirtyKeys) ?? []
         self.init(
-            skinOverride: rawSkin,
-            displayBiome: resolvedBiome,
-            displayColorScheme: rawColorScheme,
-            displayCustomPalette: rawCustomPalette,
-            displayPalette: rawPalette ?? Self.defaultDisplayPalette,
-            reduceMotion: rawReduceMotion,
             encrypt: rawEncrypt,
             computeUnits: rawUnits,
             overlayTTLMs: rawTTL,
-            nativeMinimalOnly: rawMinimal,
             panelPosition: rawPosition,
             autoPaste: rawAutoPaste,
             language: rawLanguage,
@@ -1260,16 +1021,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encodeIfPresent(skinOverride, forKey: .skin)
-        try c.encode(displayBiome, forKey: .displayBiome)
-        try c.encode(displayColorScheme, forKey: .displayColorScheme)
-        try c.encodeIfPresent(displayCustomPalette, forKey: .displayCustomPalette)
-        try c.encode(displayPalette, forKey: .displayPalette)
-        try c.encode(reduceMotion, forKey: .reduceMotion)
         try c.encode(encrypt, forKey: .encrypt)
         try c.encode(computeUnits, forKey: .computeUnits)
         try c.encode(overlayTTLMs, forKey: .overlayTTLMs)
-        try c.encode(nativeMinimalOnly, forKey: .nativeMinimalOnly)
         try c.encode(panelPosition, forKey: .panelPosition)
         try c.encode(autoPaste, forKey: .autoPaste)
         try c.encode(language, forKey: .language)
@@ -1281,119 +1035,49 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         }
     }
 
-    public var computeMode: CoreMLANEASREngine.ComputeMode {
-        CoreMLANEASREngine.ComputeMode(rawValue: computeUnits) ?? .cpuAndNeuralEngine
-    }
-
-    /// Parses `owod` `config.get` responses supporting wrapped `{"config": {...}}` and flat/nested `speak.*` + `display.*` maps.
+    /// Parses core non-visual `speak.*` keys from `owod` `config.get` (flat or nested).
     public static func parse(
         fromConfigResult result: [String: JSONValue],
-        defaults: SpeakRuntimeConfig = .defaultConfig,
-        catalog: BiomeCatalog = BiomeCatalog.load()
-    ) -> SpeakRuntimeConfig {
+        defaults: SpeakCoreConfig = .defaultConfig
+    ) -> SpeakCoreConfig {
         let root = result["config"]?.objectValue ?? result
         let nestedSpeak = root["speak"]?.objectValue
-        let nestedDisplay = root["display"]?.objectValue
-        let nestedAccessibility = root["accessibility"]?.objectValue
 
         func lookupSpeak(_ dottedKey: String, shortKey: String) -> JSONValue? {
             if let flat = root[dottedKey] { return flat }
             return nestedSpeak?[shortKey]
         }
 
-        func lookupDisplay(_ dottedKey: String, shortKey: String) -> JSONValue? {
-            if let flat = root[dottedKey] { return flat }
-            return nestedDisplay?[shortKey]
-        }
-
-        let rawSkinOverride = lookupSpeak("speak.skin", shortKey: "skin")?.stringValue
-        let skinOverride = rawSkinOverride != nil ? normalizeSkinOverride(rawSkinOverride) : defaults.skinOverride
-        let rawDisplayBiome = lookupDisplay("display.biome", shortKey: "biome")?.stringValue
-        let rawDisplayColorScheme = lookupDisplay("display.color_scheme", shortKey: "color_scheme")?.stringValue
-        let rawDisplayCustomPalette = lookupDisplay("display.custom_palette", shortKey: "custom_palette")?.objectValue
-        let rawDisplayPalette = lookupDisplay("display.palette", shortKey: "palette")?.stringValue
-        let trimmedExplicitBiome = rawDisplayBiome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let explicitBiomeInvalid = trimmedExplicitBiome != nil && !catalog.contains(trimmedExplicitBiome)
-        let displayBiome = resolveBiomeWithLegacyFallback(
-            explicitBiome: rawDisplayBiome,
-            legacyPalette: rawDisplayPalette,
-            fallback: defaults.displayBiome,
-            catalog: catalog
-        )
-        let effectiveDisplayPalette = explicitBiomeInvalid
-            ? Self.defaultDisplayPalette
-            : (rawDisplayPalette ?? defaults.displayPalette)
-        let isAuthoritativeConfigSnapshot = result["config"]?.objectValue != nil
-        let effectiveDisplayColorScheme: String?
-        if let rawDisplayColorScheme {
-            effectiveDisplayColorScheme = rawDisplayColorScheme
-        } else if explicitBiomeInvalid {
-            effectiveDisplayColorScheme = Self.defaultDisplayColorScheme
-        } else if isAuthoritativeConfigSnapshot {
-            effectiveDisplayColorScheme = (rawDisplayBiome == nil)
-                ? Self.defaultDisplayColorScheme
-                : nil
-        } else {
-            effectiveDisplayColorScheme = (rawDisplayBiome == nil) ? defaults.displayColorScheme : nil
-        }
-        let rawCustomEntry = lookupDisplay("display.custom_palette", shortKey: "custom_palette")
-        let effectiveCustomPalette: [String: JSONValue]?
-        if let rawDisplayCustomPalette {
-            effectiveCustomPalette = rawDisplayCustomPalette
-        } else if rawCustomEntry == .null || isAuthoritativeConfigSnapshot {
-            effectiveCustomPalette = nil
-        } else {
-            effectiveCustomPalette = defaults.displayCustomPalette
-        }
-        let reduceMotion = lookupDisplay("display.reduce_motion", shortKey: "reduce_motion")?.boolValue
-            ?? root["accessibility.reduce_motion"]?.boolValue
-            ?? nestedAccessibility?["reduce_motion"]?.boolValue
-            ?? defaults.reduceMotion
         let encrypt = lookupSpeak("speak.encrypt", shortKey: "encrypt")?.boolValue ?? defaults.encrypt
         let computeUnits = lookupSpeak("speak.compute_units", shortKey: "compute_units")?.stringValue ?? defaults.computeUnits
         let overlayTTL = lookupSpeak("speak.overlay_ttl_ms", shortKey: "overlay_ttl_ms")?.uint64Value ?? defaults.overlayTTLMs
-        let nativeMinimalOnly = lookupSpeak("speak.native_minimal_only", shortKey: "native_minimal_only")?.boolValue
-            ?? defaults.nativeMinimalOnly
-        let panelPosition = lookupSpeak("speak.position", shortKey: "position")?.stringValue
-            ?? defaults.panelPosition
-        let autoPaste = lookupSpeak("speak.auto_paste", shortKey: "auto_paste")?.boolValue
-            ?? defaults.autoPaste
-        let language = lookupSpeak("speak.language", shortKey: "language")?.stringValue
-            ?? defaults.language
-        let cameraOverlay = lookupSpeak("speak.camera_overlay", shortKey: "camera_overlay")?.boolValue
-            ?? defaults.cameraOverlay
+        let panelPosition = lookupSpeak("speak.position", shortKey: "position")?.stringValue ?? defaults.panelPosition
+        let autoPaste = lookupSpeak("speak.auto_paste", shortKey: "auto_paste")?.boolValue ?? defaults.autoPaste
+        let language = lookupSpeak("speak.language", shortKey: "language")?.stringValue ?? defaults.language
+        let cameraOverlay = lookupSpeak("speak.camera_overlay", shortKey: "camera_overlay")?.boolValue ?? defaults.cameraOverlay
         let normalizeContractions = lookupSpeak("speak.normalize_contractions", shortKey: "normalize_contractions")?.boolValue
             ?? defaults.normalizeContractions
         let filterDisfluencies = lookupSpeak("speak.filter_disfluencies", shortKey: "filter_disfluencies")?.boolValue
             ?? defaults.filterDisfluencies
 
-        return SpeakRuntimeConfig(
-            skinOverride: skinOverride,
-            displayBiome: displayBiome,
-            displayColorScheme: effectiveDisplayColorScheme,
-            displayCustomPalette: effectiveCustomPalette,
-            displayPalette: effectiveDisplayPalette,
-            reduceMotion: reduceMotion,
+        return SpeakCoreConfig(
             encrypt: encrypt,
             computeUnits: computeUnits,
             overlayTTLMs: overlayTTL,
-            nativeMinimalOnly: nativeMinimalOnly,
             panelPosition: panelPosition,
             autoPaste: autoPaste,
             language: language,
             cameraOverlay: cameraOverlay,
             normalizeContractions: normalizeContractions,
-            filterDisfluencies: filterDisfluencies,
-            catalog: catalog
+            filterDisfluencies: filterDisfluencies
         )
     }
 
-    /// Returns the set of known `speak.*` keys explicitly present (non-null) in a raw `owod` `config.get` payload.
-    public static func explicitSpeakKeys(inConfigResult result: [String: JSONValue]) -> Set<String> {
+    public static func explicitCoreKeys(inConfigResult result: [String: JSONValue]) -> Set<String> {
         let root = result["config"]?.objectValue ?? result
         let nestedSpeak = root["speak"]?.objectValue
         var present = Set<String>()
-        for (dotted, short) in knownSpeakKeys {
+        for (dotted, short) in knownCoreKeys {
             let val = root[dotted] ?? nestedSpeak?[short]
             if let val, val != .null {
                 present.insert(dotted)
@@ -1402,15 +1086,12 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         return present
     }
 
-    /// Returns the current wire `JSONValue` for a supported `speak.*` setting key.
-    public func jsonValue(forSpeakKey key: String) -> JSONValue? {
+    public func jsonValue(forCoreKey key: String) -> JSONValue? {
         switch key {
-        case "speak.skin": return .string(skinOverride ?? "auto")
         case "speak.position": return .string(panelPosition)
         case "speak.encrypt": return .bool(encrypt)
         case "speak.compute_units": return .string(computeUnits)
         case "speak.overlay_ttl_ms": return .uint(overlayTTLMs)
-        case "speak.native_minimal_only": return .bool(nativeMinimalOnly)
         case "speak.auto_paste": return .bool(autoPaste)
         case "speak.language": return .string(language)
         case "speak.camera_overlay": return .bool(cameraOverlay)
@@ -1420,21 +1101,18 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         }
     }
 
-    /// Returns a validated copy with one `speak.*` setting updated, refusing `display.*` and unknown keys fail-closed.
-    public func updatingSpeakSetting(
+    public func updatingCoreSetting(
         key: String,
         value: JSONValue,
         markStandaloneDirty: Bool
-    ) throws -> SpeakRuntimeConfig {
+    ) throws -> SpeakCoreConfig {
         guard key.hasPrefix("speak.") else {
             throw OwoCtlError.invalidParams("role=product can only write speak.* settings; refused '\(key)'")
         }
 
-        var nextSkin = skinOverride
         var nextEncrypt = encrypt
         var nextComputeUnits = computeUnits
         var nextOverlayTTL = overlayTTLMs
-        var nextNativeMinimalOnly = nativeMinimalOnly
         var nextPanelPosition = panelPosition
         var nextAutoPaste = autoPaste
         var nextLanguage = language
@@ -1443,15 +1121,6 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         var nextFilterDisfluencies = filterDisfluencies
 
         switch key {
-        case "speak.skin":
-            guard let raw = value.stringValue else {
-                throw OwoCtlError.invalidParams("speak.skin requires a string value")
-            }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard trimmed == "auto" || trimmed.isEmpty else {
-                throw OwoCtlError.invalidParams("speak.skin override '\(raw)' is disabled; update global display.biome instead")
-            }
-            nextSkin = nil
         case "speak.position":
             guard let raw = value.stringValue else {
                 throw OwoCtlError.invalidParams("speak.position requires a string value")
@@ -1476,11 +1145,6 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
                 throw OwoCtlError.invalidParams("speak.overlay_ttl_ms must be \(Self.minOverlayTTLMs)...\(Self.maxOverlayTTLMs)")
             }
             nextOverlayTTL = ttl
-        case "speak.native_minimal_only":
-            guard let b = value.boolValue else {
-                throw OwoCtlError.invalidParams("speak.native_minimal_only requires a boolean value")
-            }
-            nextNativeMinimalOnly = b
         case "speak.auto_paste":
             guard let b = value.boolValue else {
                 throw OwoCtlError.invalidParams("speak.auto_paste requires a boolean value")
@@ -1516,19 +1180,10 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         if markStandaloneDirty {
             nextDirty.append(key)
         }
-
-        return SpeakRuntimeConfig(
-            skinOverride: nextSkin,
-            validatedDisplayBiome: displayBiome,
-            validatedDisplayColorScheme: displayColorScheme,
-            validatedDisplayCustomPalette: displayCustomPalette,
-            validatedSkinSlug: resolvedSkinSlug,
-            validatedDisplayPalette: displayPalette,
-            reduceMotion: reduceMotion,
+        return SpeakCoreConfig(
             encrypt: nextEncrypt,
             computeUnits: nextComputeUnits,
             overlayTTLMs: nextOverlayTTL,
-            nativeMinimalOnly: nextNativeMinimalOnly,
             panelPosition: nextPanelPosition,
             autoPaste: nextAutoPaste,
             language: nextLanguage,
@@ -1539,83 +1194,11 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         )
     }
 
-    /// Returns a validated copy with global `display.biome` / `display.color_scheme` updated across
-    /// Biome #1 color schemes and canonical/installed `BiomePack`s, clearing legacy `speak.skin` (`nil`)
-    /// unless specified. Selecting a Biome #1 color scheme preset canonicalizes `displayBiome` to
-    /// `"minimal"` and sets `displayColorScheme` to that preset so all fleet products converge.
-    public func updatingDisplayBiome(
-        _ rawBiome: String,
-        skinOverride nextSkinOverride: String? = nil,
-        catalog: BiomeCatalog? = nil
-    ) throws -> SpeakRuntimeConfig {
-        let lower = rawBiome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let activeCatalog = Self.resolveCatalogForLookup(lower, explicit: catalog)
-        guard activeCatalog.contains(lower) else {
-            throw OwoCtlError.invalidParams("display.biome must be a canonical or installed BiomePack (got '\(rawBiome)')")
-        }
-        let isColorSchemePreset = activeCatalog.colorScheme(for: lower) != nil
-        let canonicalBiome = isColorSchemePreset ? BiomeCatalog.defaultBiomeID : lower
-        let nextScheme = isColorSchemePreset ? lower : displayColorScheme
-        return SpeakRuntimeConfig(
-            skinOverride: nextSkinOverride,
-            validatedDisplayBiome: canonicalBiome,
-            validatedDisplayColorScheme: nextScheme,
-            validatedDisplayCustomPalette: displayCustomPalette,
-            validatedSkinSlug: activeCatalog.skinSlug(for: canonicalBiome),
-            validatedDisplayPalette: activeCatalog.isMinimal(canonicalBiome) ? nextScheme : displayPalette,
-            reduceMotion: reduceMotion,
+    public func withStandaloneDirtyKeys(_ keys: [String]) -> SpeakCoreConfig {
+        SpeakCoreConfig(
             encrypt: encrypt,
             computeUnits: computeUnits,
             overlayTTLMs: overlayTTLMs,
-            nativeMinimalOnly: nativeMinimalOnly,
-            panelPosition: panelPosition,
-            autoPaste: autoPaste,
-            language: language,
-            cameraOverlay: cameraOverlay,
-            normalizeContractions: normalizeContractions,
-            filterDisfluencies: filterDisfluencies,
-            standaloneDirtyKeys: standaloneDirtyKeys
-        )
-    }
-
-    /// Returns a validated copy with legacy `skinOverride` cleared while preserving all other fields.
-    public func clearingSkinOverride() -> SpeakRuntimeConfig {
-        guard skinOverride != nil else { return self }
-        return SpeakRuntimeConfig(
-            skinOverride: nil,
-            validatedDisplayBiome: displayBiome,
-            validatedDisplayColorScheme: displayColorScheme,
-            validatedDisplayCustomPalette: displayCustomPalette,
-            validatedSkinSlug: resolvedSkinSlug,
-            validatedDisplayPalette: displayPalette,
-            reduceMotion: reduceMotion,
-            encrypt: encrypt,
-            computeUnits: computeUnits,
-            overlayTTLMs: overlayTTLMs,
-            nativeMinimalOnly: nativeMinimalOnly,
-            panelPosition: panelPosition,
-            autoPaste: autoPaste,
-            language: language,
-            cameraOverlay: cameraOverlay,
-            normalizeContractions: normalizeContractions,
-            filterDisfluencies: filterDisfluencies,
-            standaloneDirtyKeys: standaloneDirtyKeys
-        )
-    }
-
-    public func withStandaloneDirtyKeys(_ keys: [String]) -> SpeakRuntimeConfig {
-        SpeakRuntimeConfig(
-            skinOverride: skinOverride,
-            validatedDisplayBiome: displayBiome,
-            validatedDisplayColorScheme: displayColorScheme,
-            validatedDisplayCustomPalette: displayCustomPalette,
-            validatedSkinSlug: resolvedSkinSlug,
-            validatedDisplayPalette: displayPalette,
-            reduceMotion: reduceMotion,
-            encrypt: encrypt,
-            computeUnits: computeUnits,
-            overlayTTLMs: overlayTTLMs,
-            nativeMinimalOnly: nativeMinimalOnly,
             panelPosition: panelPosition,
             autoPaste: autoPaste,
             language: language,
@@ -1626,30 +1209,39 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         )
     }
 
-    public func clearingStandaloneDirtyKeys() -> SpeakRuntimeConfig {
+    public func clearingStandaloneDirtyKeys() -> SpeakCoreConfig {
         withStandaloneDirtyKeys([])
     }
 
-    /// Reconciles standalone dirty `speak.*` keys against `owod`'s explicit config:
-    /// keys unset in `owod` are scheduled for `config.set` seeding; explicit `owod` values always win.
+    public struct ReconciliationPlan: Sendable, Equatable {
+        public let entriesToSeed: [SpeakConfigEntry]
+        public let mergedConfig: SpeakCoreConfig
+
+        public init(entriesToSeed: [SpeakConfigEntry], mergedConfig: SpeakCoreConfig) {
+            self.entriesToSeed = entriesToSeed
+            self.mergedConfig = mergedConfig
+        }
+    }
+
+    /// Reconciles standalone dirty core `speak.*` keys against `owod`'s explicit config.
     public static func reconcileStandalone(
-        localLKG: SpeakRuntimeConfig,
+        localLKG: SpeakCoreConfig,
         remoteConfigResult: [String: JSONValue]
-    ) -> StandaloneReconciliationPlan {
-        let remoteExplicit = explicitSpeakKeys(inConfigResult: remoteConfigResult)
+    ) -> ReconciliationPlan {
+        let remoteExplicit = explicitCoreKeys(inConfigResult: remoteConfigResult)
         var merged = parse(fromConfigResult: remoteConfigResult)
         var entriesToSeed: [SpeakConfigEntry] = []
 
         for key in localLKG.standaloneDirtyKeys where key.hasPrefix("speak.") {
-            guard !remoteExplicit.contains(key), let localVal = localLKG.jsonValue(forSpeakKey: key) else {
+            guard !remoteExplicit.contains(key), let localVal = localLKG.jsonValue(forCoreKey: key) else {
                 continue
             }
             entriesToSeed.append(SpeakConfigEntry(key: key, value: localVal))
-            if let applied = try? merged.updatingSpeakSetting(key: key, value: localVal, markStandaloneDirty: false) {
+            if let applied = try? merged.updatingCoreSetting(key: key, value: localVal, markStandaloneDirty: false) {
                 merged = applied
             }
         }
-        return StandaloneReconciliationPlan(
+        return ReconciliationPlan(
             entriesToSeed: entriesToSeed,
             mergedConfig: merged.clearingStandaloneDirtyKeys()
         )
@@ -1664,79 +1256,23 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             .appendingPathComponent("lkg-config.json", isDirectory: false)
     }
 
-    /// Atomically persists validated config snapshot (`0600`, refusing symlinks).
-    public static func saveLKG(_ config: SpeakRuntimeConfig, to url: URL = defaultLKGURL()) throws {
+    /// Atomically persists validated core config snapshot (`0600`, refusing symlinks).
+    public static func saveLKG(_ config: SpeakCoreConfig, to url: URL = defaultLKGURL()) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(config)
         try SpeakVault.atomicWrite0600(data: data, to: url, ensureSecureParent: true)
     }
 
-    /// Loads verified LKG snapshot (`O_NOFOLLOW`, owner-only `0600`). Returns `nil` only on `ENOENT`.
-    public static func loadLKG(from url: URL = defaultLKGURL()) throws -> SpeakRuntimeConfig? {
+    /// Loads verified core LKG snapshot (`O_NOFOLLOW`, owner-only `0600`). Returns `nil` only on `ENOENT`.
+    public static func loadLKG(from url: URL = defaultLKGURL()) throws -> SpeakCoreConfig? {
         let data: Data
         do {
             data = try SpeakVault.safeReadNoFollow(at: url, maxBytes: 64 * 1024, requirePrivateOwnerOnly: true)
         } catch OwoeVaultError.ioError(_, let code) where code == ENOENT {
             return nil
         }
-        return try JSONDecoder().decode(SpeakRuntimeConfig.self, from: data)
-    }
-
-    private static func normalizeSkinOverride(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !trimmed.isEmpty,
-              trimmed != "auto"
-        else {
-            return nil
-        }
-        switch trimmed {
-        case "native-minimal", "pixel-biome": return trimmed
-        default: return nil
-        }
-    }
-
-    private static func resolveBiomeWithLegacyFallback(
-        explicitBiome: String?,
-        legacyPalette: String?,
-        fallback: String,
-        catalog: BiomeCatalog? = nil
-    ) -> String {
-        if let explicitBiome {
-            let active = resolveCatalogForLookup(explicitBiome, explicit: catalog)
-            return normalizeBiome(explicitBiome, catalog: active)
-        }
-        if let legacyPalette {
-            let trimmed = legacyPalette.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let active = resolveCatalogForLookup(trimmed, explicit: catalog)
-            if active.isMinimal(trimmed) {
-                return trimmed
-            }
-        }
-        let active = resolveCatalogForLookup(fallback, explicit: catalog)
-        return normalizeBiome(fallback, catalog: active)
-    }
-
-    private static func normalizeBiome(
-        _ raw: String,
-        catalog: BiomeCatalog = BiomeCatalog.load()
-    ) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return catalog.contains(trimmed) ? trimmed : defaultDisplayBiome
-    }
-
-    private static func normalizePalette(
-        _ raw: String,
-        catalog: BiomeCatalog = BiomeCatalog.load()
-    ) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed == BiomeCatalog.customColorSchemeID
-            || catalog.colorScheme(for: trimmed) != nil
-            || catalog.isMinimal(trimmed)
-        {
-            return trimmed
-        }
-        return defaultDisplayPalette
+        return try JSONDecoder().decode(SpeakCoreConfig.self, from: data)
     }
 
     private static func normalizeComputeUnits(_ raw: String) -> String {
@@ -1765,7 +1301,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     }
 
     private static func normalizeDirtyKeys(_ raw: [String]) -> [String] {
-        let allowed = Set(knownSpeakKeys.map(\.dotted))
+        let allowed = Set(knownCoreKeys.map(\.dotted))
         return Array(Set(raw.filter { allowed.contains($0) })).sorted()
     }
 }

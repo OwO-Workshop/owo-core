@@ -831,7 +831,6 @@ public final class OwodProductLink: @unchecked Sendable {
             skinGuard: skinGuard
         )
         _ = skinRegistry.setConfigNativeMinimalOnly(runtimeConfig.nativeMinimalOnly)
-        controller.setActiveSkinID(skinRegistry.currentSkin.id.rawValue)
 
         let coordinator = SpeakInteractionCoordinator(controller: controller)
         let injector = SpeakInputInjector(
