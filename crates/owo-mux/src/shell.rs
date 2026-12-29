@@ -2781,8 +2781,11 @@ impl BoringShell {
     pub fn apply_capture_state(&mut self, state: &HeadlessCaptureState, now_ms: u64) {
         if let Some(ref biome) = state.biome {
             let _ = self.select_biome_recorded(biome, now_ms);
-        } else if let Some(ref palette) = state.palette {
-            let _ = self.select_biome_recorded(palette, now_ms);
+        }
+        if let Some(ref palette) = state.palette {
+            if state.biome.is_none() || self.active_biome_id == DEFAULT_BIOME {
+                let _ = self.select_color_scheme_recorded(palette, now_ms);
+            }
         }
 
         if let Some(tab) = state.tab {
