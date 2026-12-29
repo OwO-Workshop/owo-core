@@ -12890,7 +12890,7 @@ impl ConnectedSessionState {
                     if had_live || clear_if_empty {
                         guard.set_last_ptyd_error(None);
                     }
-                    if first_list {
+                    if first_list && self.config_sync.last_workspace.is_none() {
                         self.config_sync
                             .arm_workspace_baseline(guard.persisted_workspace_state());
                     }
@@ -21459,6 +21459,107 @@ mod tests {
             Some("/sim/home/Documents/repo"),
             "#597 regression: apply_auth_permissions_payload must preserve newly_unlocked_folders and enqueue workspace_refresh"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pty_session_list_recovery_does_not_overwrite_armed_workspace_baseline(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rt = Arc::new(Mutex::new(MuxRuntime::new_live_with_probe(
+            ManualClock::new(10_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(PathBuf::from("/sim/ws")),
+            Arc::new(crate::host_probe::FakeHostProbe::new()),
+        )?));
+        let (mut mux_stream, _hub_stream) = UnixStream::pair()?;
+        let (mut state, _cfg_rx) = ConnectedSessionState::new_for_test(
+            PathBuf::from("/tmp/owo-ws-recovery-nonexistent.sock"),
+            MAX_FRAME_BYTES,
+        );
+        state.ptyd_seen = true;
+        state.pty_list_checked = true;
+        state.bootstrapped_initial_pty = true;
+
+        // Arm initial display + workspace baselines as after startup hydration.
+        let active_id = {
+            let guard = rt.lock().map_err(|_| "lock")?;
+            state
+                .config_sync
+                .arm_display_baseline(guard.persisted_display_state());
+            state
+                .config_sync
+                .arm_workspace_baseline(guard.persisted_workspace_state());
+            guard.shell().left_rail().active_session_id().to_owned()
+        };
+
+        // Transient PTY attach failure resets `pty_list_checked` while user edits workspace.
+        state.pty_list_checked = false;
+        {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.shell_mut().right_panel_mut().is_open = false;
+            guard
+                .shell_mut()
+                .right_panel_mut()
+                .set_tab(crate::right_panel::RightPanelTab::Speak);
+        }
+
+        // Recovery PtySessionList reply arrives: must NOT re-arm baseline and swallow the edit.
+        state.pending.insert(
+            77,
+            InFlightMuxReq {
+                kind: PendingMuxReq::PtySessionList {
+                    requested_active: active_id.clone(),
+                },
+                method: "service.call".into(),
+                dst: "ptyd".into(),
+                sent_at_ms: 10_000,
+                req_bytes: 0,
+            },
+        );
+        let list_result = json!({
+            "sessions": [{
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": active_id,
+                    "title": "zsh",
+                    "host_id": "local",
+                    "cwd": "/sim/ws"
+                }
+            }]
+        });
+        let mut cursor = SyncCursor::new();
+        let _ = state.handle_inbound_envelope(
+            &mut mux_stream,
+            &rt,
+            &mut cursor,
+            Envelope::ResOk {
+                id: 77,
+                result: list_result
+                    .as_object()
+                    .cloned()
+                    .ok_or("sessions obj")?,
+            },
+        )?;
+        assert!(state.pty_list_checked);
+
+        // Next observe must detect the pending workspace edit and queue `mux.workspace`.
+        let (disp, ws) = {
+            let guard = rt.lock().map_err(|_| "lock")?;
+            (
+                guard.persisted_display_state(),
+                guard.persisted_workspace_state(),
+            )
+        };
+        state.config_sync.observe(disp, Some(ws), 10_200);
+        let persisted = state
+            .config_sync
+            .pending_entries
+            .get("mux.workspace")
+            .ok_or("recovery PtySessionList must not swallow unpersisted workspace edits")?;
+        assert_eq!(persisted["right_panel_open"], json!(false));
+        assert_eq!(persisted["right_panel_tab"], json!("speak"));
         Ok(())
     }
 }

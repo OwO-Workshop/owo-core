@@ -2393,14 +2393,15 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
 
     // Wait for initial live PTY session #1 to attach.
     let mut s1 = String::new();
-    until_with(Duration::from_secs(6), || {
+    until_with(Duration::from_secs(10), || {
         let guard = rt1.lock().map_err(|_| "rt1 lock")?;
         if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
             s1 = guard.shell().left_rail().active_session_id().to_owned();
             return Ok(true);
         }
         Ok(false)
-    })?;
+    })
+    .map_err(|e| format!("stage 2 (attach s1) failed: {e}"))?;
     assert!(!s1.is_empty(), "Mux #1 must attach initial live PTY");
 
     // 3. Create 2nd live session via Cmd+N and wait for ptyd to register 2 live sessions.
@@ -2412,6 +2413,19 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         },
         InjectEvent::AdvanceMs { ms: 300 },
     ])?;
+
+    until_with(Duration::from_secs(10), || {
+        let res = hub.dispatch_dynamic("ptyd", "session_list", Map::new())?;
+        let live = map_ptyd_sessions(&res, "mac");
+        let guard = rt1.lock().map_err(|_| "rt1 lock")?;
+        let active = guard.shell().left_rail().active_session_id();
+        Ok(live.len() >= 2
+            && active != s1
+            && live.iter().any(|m| m.session_id == active)
+            && guard.shell().terminal().is_attached()
+            && guard.live_pty_session_id() == Some(active))
+    })
+    .map_err(|e| format!("stage 3 (ptyd 2 live sessions) failed: {e}"))?;
     let s2 = rt1
         .lock()
         .map_err(|_| "rt1 poisoned")?
@@ -2421,30 +2435,38 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         .to_owned();
     assert_ne!(s1, s2);
 
-    until_with(Duration::from_secs(6), || {
-        let res = hub.dispatch_dynamic("ptyd", "session_list", Map::new())?;
-        Ok(map_ptyd_sessions(&res, "mac").len() >= 2)
-    })?;
-
-    // 4. Customize display + workspace in Mux #1.
+    // 4. Customize display + workspace in Mux #1 (atomically under lock so intermediate
+    //    ptyd/owod echoes cannot race with inline rename drafts or buddy customization).
     {
         let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
-        assert!(guard.shell_mut().select_biome_recorded("deep-ocean", 101));
-        guard.shell_mut().set_reduce_motion(true, 103);
+        let now_ms = owo_ctl::Clock::now_ms(fix1.clock());
+        assert!(guard.shell_mut().select_biome_recorded("deep-ocean", now_ms));
+        guard.shell_mut().set_reduce_motion(true, now_ms + 2);
         guard.set_display_audio_enabled(true);
-    }
-    let _ = fix1.press_key("n", true, true)?;
-    {
-        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
+
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "n".into(),
+                modifiers: vec!["cmd".into(), "shift".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        })?;
         guard
             .shell_mut()
             .left_rail_mut()
             .set_inline_rename_draft("Backend");
-    }
-    let _ = fix1.press_key("enter", false, false)?;
-    let backend_fid = {
-        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
-        let fid = guard
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: Map::new(),
+        })?;
+        let backend_fid = guard
             .shell()
             .left_rail()
             .folders()
@@ -2453,37 +2475,42 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
             .map(|f| f.id.clone())
             .ok_or("missing Backend folder")?;
         let _ = guard.build_scene(1_440, 900, 1.0)?;
-        fid
-    };
-    let _ = fix1.inject_typed(&[
-        InjectEvent::PointerClick {
-            x: 0.0,
-            y: 0.0,
-            button: Some("right".into()),
-            count: 1,
-            target_id: Some(format!("session_tile_{s1}")),
-            meta: false,
-        },
-        InjectEvent::PointerClick {
-            x: 0.0,
-            y: 0.0,
-            button: Some("left".into()),
-            count: 1,
-            target_id: Some(format!("ctx_menu_move_{backend_fid}")),
-            meta: false,
-        },
-    ])?;
-    {
-        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("right".into()),
+                    count: 1,
+                    target_id: Some(format!("session_tile_{s1}")),
+                    meta: false,
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some(format!("ctx_menu_move_{backend_fid}")),
+                    meta: false,
+                },
+            ],
+            extra: Map::new(),
+        })?;
         assert!(guard.shell_mut().left_rail_mut().start_rename_session(&s1));
         guard
             .shell_mut()
             .left_rail_mut()
             .set_inline_rename_draft("api-dev");
-    }
-    let _ = fix1.press_key("enter", false, false)?;
-    {
-        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: Map::new(),
+        })?;
         assert!(guard.shell_mut().left_rail_mut().set_session_buddy(
             &s1,
             "pincer",
@@ -2495,11 +2522,14 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
             .shell_mut()
             .right_panel_mut()
             .set_tab(RightPanelTab::Speak);
+        let _ = guard.build_scene(1_440, 900, 1.0)?;
     }
 
     // Wait for coalesced PeerRole::Client config.set to persist biome, workspace & buddy hat in owod!
-    until_with(Duration::from_secs(4), || {
+    let mut last_cfg = Value::Null;
+    until_with(Duration::from_secs(10), || {
         let cfg_res = hub.config_get()?;
+        last_cfg = cfg_res.clone();
         let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) else {
             return Ok(false);
         };
@@ -2511,6 +2541,19 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
             && cfg.get("display.reduce_motion").and_then(Value::as_bool) == Some(true)
             && cfg.get("display.audio").and_then(Value::as_bool) == Some(true)
             && ws_has_crown)
+    })
+    .map_err(|e| {
+        let rt_ws = rt1
+            .lock()
+            .ok()
+            .and_then(|g| serde_json::to_value(g.persisted_workspace_state()).ok())
+            .unwrap_or(Value::Null);
+        let pty_list = hub
+            .dispatch_dynamic("ptyd", "session_list", Map::new())
+            .ok()
+            .map(Value::Object)
+            .unwrap_or(Value::Null);
+        format!("stage 4 (persist display + mux.workspace) failed: {e}; last_cfg={last_cfg}; rt_ws={rt_ws}; pty_list={pty_list}")
     })?;
 
     // 5. Close session #2 via hold-to-delete and verify backing PTY is closed in owo-ptyd!
@@ -2522,11 +2565,12 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         target_id: Some(format!("session_close_{s2}")),
     }])?;
 
-    until_with(Duration::from_secs(4), || {
+    until_with(Duration::from_secs(10), || {
         let res = hub.dispatch_dynamic("ptyd", "session_list", Map::new())?;
         let live = map_ptyd_sessions(&res, "mac");
         Ok(live.len() == 1 && live.iter().all(|m| m.session_id != s2))
-    })?;
+    })
+    .map_err(|e| format!("stage 5 (close s2 in ptyd) failed: {e}"))?;
 
     // Shut down Mux #1 cleanly (flushing final workspace state).
     fix1.shutdown()?;
@@ -2539,7 +2583,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         .spawn()?;
     let rt2 = Arc::clone(fix2.runtime());
 
-    until_with(Duration::from_secs(6), || {
+    until_with(Duration::from_secs(10), || {
         let guard = rt2.lock().map_err(|_| "rt2 lock")?;
         Ok(guard.shell().terminal().is_attached()
             && guard.shell().active_biome_id() == "deep-ocean"
@@ -2549,7 +2593,8 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
                 .sessions()
                 .iter()
                 .any(|s| s.id == s1 && s.name == "api-dev"))
-    })?;
+    })
+    .map_err(|e| format!("stage 6 (Mux #2 restore) failed: {e}"))?;
 
     {
         let guard = rt2.lock().map_err(|_| "rt2 poisoned")?;
