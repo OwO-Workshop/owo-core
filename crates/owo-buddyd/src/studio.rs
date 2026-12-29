@@ -1486,24 +1486,39 @@ impl StudioSessionConfig {
 
 /// Lock-protected mailbox and command queue shared between UI caller and worker thread.
 struct StudioSessionState {
+    /// Lock-coupled shutdown flag paired with [`StudioSessionShared::condvar`].
     shutdown: bool,
+    /// Next monotonic command ID to assign on [`StudioControlSession::enqueue`].
     next_command_id: u64,
+    /// Bounded FIFO queue of pending `(command_id, command)` intents.
     queue: VecDeque<(u64, StudioCommand)>,
+    /// Monotonic update revision incremented on every published snapshot or command outcome.
     revision: u64,
+    /// Highest command ID completed by the worker so far.
     completed_command_id: u64,
+    /// Completion feedback latched from the most recent command across passive watch refreshes.
     last_cmd_feedback: Option<String>,
+    /// Completion error latched from the most recent command across passive watch refreshes.
     last_cmd_error: Option<String>,
+    /// Bounded ring buffer of exact per-command completion updates for `wait_for_command`.
     completed_outcomes: VecDeque<(u64, StudioSessionUpdate)>,
+    /// Most recently published update delivered by `take_update` / `wait_for_update`.
     latest: Option<StudioSessionUpdate>,
 }
 
 /// Shared state backing [`StudioControlSession`].
 struct StudioSessionShared {
+    /// Mutex guarding the command queue, shutdown predicate, and published mailbox.
     state: Mutex<StudioSessionState>,
+    /// Condition variable signaled on publish and shutdown transitions.
     condvar: Condvar,
+    /// Lock-free shutdown mirror shared with the worker loop and embedded `BuddyService` hook.
     shutdown: Arc<AtomicBool>,
+    /// Cumulative count of persistent `owod.sock` connections established by this session.
     connect_count: AtomicU64,
+    /// Non-blocking write end of the worker's [`WakePipe`].
     wake_waker: WakePipeWaker,
+    /// Optional UI wake callback invoked off the UI thread after each publish.
     on_update: Option<SessionWakeCallback>,
 }
 
@@ -1575,7 +1590,7 @@ impl StudioSessionShared {
         }
     }
 
-    /// Marks shutdown under the mutex before waking the condvar and worker pipe (`Correctness #8`).
+    /// Marks shutdown under the mutex before waking the condvar and worker pipe to prevent lost wakeups.
     fn mark_shutdown(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.shutdown = true;
@@ -1828,24 +1843,33 @@ impl Drop for StudioControlSession {
 
 /// Active persistent `owod.sock` connection held by [`StudioSessionWorker`].
 struct PersistentStudioConn {
+    /// Full-duplex `owo-ctl` session host over the single reused `AF_UNIX` stream.
     host: DaemonHost<UnixStream>,
+    /// Cached raw file descriptor registered with [`FdPoller`].
     stream_fd: RawFd,
 }
 
 /// Explicit worker lifecycle phase preventing invalid combinations of connection/sync flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerPhase {
+    /// No active `owod.sock` connection; must dial and subscribe before syncing.
     Disconnected,
+    /// Connected to `owod`, waiting for `service_id = "buddy"` to register.
     WaitingForBuddy,
+    /// Connected with `buddy` registered; snapshot refresh is required before parking idle.
     NeedsSync,
+    /// Connected and caught up; safe to park indefinitely (`0 Hz` idle) until wake or notify.
     Ready,
 }
 
 /// Outcome of draining buffered or readable frames from the persistent control socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamDrainOutcome {
+    /// No Studio-relevant notifications arrived and the socket remains healthy.
     Idle,
+    /// At least one Studio-relevant `state.delta`, `config.changed`, or `buddy.pack.updated` arrived.
     RelevantNotify,
+    /// Peer closed, errored, or sent `hub.draining` / `lifecycle.quit`; teardown and reconnect.
     Exited,
 }
 
@@ -2146,7 +2170,7 @@ fn is_buddy_unavailable_error(err: &BuddyError) -> bool {
 }
 
 /// Drains buffered `DaemonHost` events and readable wire frames without blocking on lone `Ping`,
-/// `Pong`, or drained `stream.open` frames (`Correctness #4`).
+/// `Pong`, or drained `stream.open` frames.
 fn drain_buffered_or_readable_events(
     host: &mut DaemonHost<UnixStream>,
     stream_fd: RawFd,
@@ -2231,8 +2255,9 @@ fn drain_buffered_or_readable_events(
     }
 }
 
-/// Ensures any early worker exit signals shutdown so waiters never hang (`Correctness #13`).
+/// Ensures any early worker exit signals shutdown so condvar waiters never hang.
 struct WorkerExitGuard {
+    /// Shared session state marked shut down when this guard drops.
     shared: Arc<StudioSessionShared>,
 }
 
@@ -2271,7 +2296,7 @@ impl StudioSessionWorker {
         self.last_published_snapshot = None;
     }
 
-    /// Fails an active command plus all queued intents in one `Disconnected` publish (`Correctness #14`).
+    /// Fails an active command plus all queued intents in one `Disconnected` publish.
     fn fail_disconnected(&mut self, active_cmd_id: Option<u64>, msg: String) {
         self.last_published_snapshot = None;
         let mut failed_ids = Vec::new();
@@ -2654,7 +2679,9 @@ pub struct BuddyStudioViewModel {
     pub last_feedback: Option<String>,
     pub last_error: Option<String>,
     pub buddy_root_display: String,
+    /// Command ID of the currently in-flight Studio mutation, guarding stale toggle/cycle flips.
     pub pending_command_id: Option<u64>,
+    /// Highest `completed_command_id` whose feedback/error has already been applied to this ViewModel.
     last_applied_command_id: u64,
 }
 

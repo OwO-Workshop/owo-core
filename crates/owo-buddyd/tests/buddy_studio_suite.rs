@@ -1087,7 +1087,7 @@ fn studio_enqueue_is_non_blocking_on_hung_socket() -> Result<(), Box<dyn std::er
     thread::sleep(Duration::from_millis(30));
 
     // Enqueue 5 commands against the hung socket: all must enqueue in < 5 ms and batch-fail within
-    // ~1x connect_timeout instead of stalling 5x connect_timeout (`Correctness #14`).
+    // ~1x connect_timeout instead of stalling 5x connect_timeout.
     let started = Instant::now();
     let _c1 = session.enqueue(StudioCommand::Care(CareAction::Pet))?;
     let _c2 = session.enqueue(StudioCommand::Care(CareAction::Pet))?;
