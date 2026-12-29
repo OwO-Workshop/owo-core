@@ -199,11 +199,11 @@ fn exercise(entry: TelemetryEntry, inject_duplicate_leaf: bool) -> Result<Value>
             let usage = read_state(&mut observer, "ptyd", STATE_KEY_USAGE)?;
             Ok(usage["clear"] == json!(true) && usage["ctx_pct"].is_null())
         })?;
-        let seq_after_clear = hub.state_seq()?;
 
         if inject_duplicate_leaf {
             // REAL fixture-level duplicate patch+clear bounce through `owod`: final cleared state
-            // matches identically while `owod` StateTable `state_seq` advances.
+            // stays identical while `owod`'s RPC journal records 4 valid `ptyd.session_telemetry`
+            // calls instead of 2.
             let _ = invoke_telemetry(
                 entry,
                 &socket,
@@ -220,13 +220,26 @@ fn exercise(entry: TelemetryEntry, inject_duplicate_leaf: bool) -> Result<Value>
             )?;
             until(|| {
                 let usage = read_state(&mut observer, "ptyd", STATE_KEY_USAGE)?;
-                Ok(usage["clear"] == json!(true)
-                    && usage["ctx_pct"].is_null()
-                    && hub.state_seq()? > seq_after_clear)
+                Ok(usage["clear"] == json!(true) && usage["ctx_pct"].is_null())
             })?;
         }
 
-        let state_seq = hub.state_seq()?;
+        let valid_telemetry_calls = hub.count_service_calls_where(
+            "ptyd",
+            "session_telemetry",
+            if inject_duplicate_leaf { 4 } else { 2 },
+            |args| {
+                args.get("session_id") == Some(&json!("t5-sess"))
+                    && args
+                        .get("ctx_pct")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|v| v <= 100)
+                    && args
+                        .get("cost_usd")
+                        .and_then(Value::as_f64)
+                        .is_none_or(|v| v >= 0.0)
+            },
+        )?;
         let mut telemetry_after_clear = read_state(&mut observer, "ptyd", STATE_KEY_TELEMETRY)?;
         let mut usage_after_clear = read_state(&mut observer, "ptyd", STATE_KEY_USAGE)?;
 
@@ -249,7 +262,7 @@ fn exercise(entry: TelemetryEntry, inject_duplicate_leaf: bool) -> Result<Value>
             "cleared": cleared,
             "telemetry_after_clear": telemetry_after_clear,
             "usage_after_clear": usage_after_clear,
-            "state_seq": state_seq,
+            "valid_telemetry_calls": valid_telemetry_calls,
         }))
     })();
 

@@ -108,11 +108,6 @@ fn normalize_timestamps(val: &mut Value) {
     }
 }
 
-fn read_state_seq(observer: &mut RpcClient<UnixStream>) -> Result<u64> {
-    let res = observer.call_raw("state.watch", serde_json::Map::new())?;
-    Ok(res.get("seq").and_then(Value::as_u64).unwrap_or(0))
-}
-
 fn read_permissions_state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
     read_auth_state(observer, STATE_KEY_PERMISSIONS_LOCAL)
 }
@@ -158,7 +153,7 @@ fn run_single_parity_case(
     prefix: &str,
     entry: Option<Entry>,
     inject_duplicate_leaf: bool,
-    mut exercise: impl FnMut(&Path, Option<Entry>, &Path, &mut RpcClient<UnixStream>, bool) -> Result<Value>,
+    mut exercise: impl FnMut(&IsolatedHub, Option<Entry>, &mut RpcClient<UnixStream>, bool) -> Result<Value>,
     mut setup: impl FnMut(&Path, &mut AuthService<MemoryKeychainBackend>) -> Result,
 ) -> Result<Value> {
     let hub = IsolatedHub::start(prefix)?;
@@ -175,7 +170,7 @@ fn run_single_parity_case(
     let trace = (|| -> Result<Value> {
         let mut observer = hub.connect_client()?;
         until(|| Ok(!read_permissions_state(&mut observer)?.is_null()))?;
-        exercise(&root, entry, &socket, &mut observer, inject_duplicate_leaf)
+        exercise(&hub, entry, &mut observer, inject_duplicate_leaf)
     })();
     stop.store(true, Ordering::Release);
     worker.join().map_err(|_| "authd thread panicked")??;
@@ -188,7 +183,7 @@ fn run_single_parity_case(
 fn run_parity_case(
     prefix: &str,
     same_final_state_keys: &[&str],
-    mut exercise: impl FnMut(&Path, Option<Entry>, &Path, &mut RpcClient<UnixStream>, bool) -> Result<Value>,
+    mut exercise: impl FnMut(&IsolatedHub, Option<Entry>, &mut RpcClient<UnixStream>, bool) -> Result<Value>,
     mut setup: impl FnMut(&Path, &mut AuthService<MemoryKeychainBackend>) -> Result,
 ) -> Result<Value> {
     let mut traces = Vec::new();
@@ -222,7 +217,8 @@ pub(super) fn perm_list() -> Result {
     let cli = run_parity_case(
         "ap-list",
         &["all", "filtered", "print_alias", "summary_state", "rejection"],
-        |_root, entry, socket, observer, inject_duplicate_leaf| {
+        |hub, entry, observer, inject_duplicate_leaf| {
+            let socket = hub.socket();
             let before_state = read_permissions_state(observer)?;
             let rejection = classify_invalid_rejection(&invoke_perm(
                 entry,
@@ -233,8 +229,8 @@ pub(super) fn perm_list() -> Result {
 
             if inject_duplicate_leaf {
                 // REAL fixture-level spurious write+restore during read-only perm_list: final
-                // permission rows & summary_state are identical while `state_seq` advances.
-                let seq0 = read_state_seq(observer)?;
+                // permission rows & summary_state stay identical while `owod`'s RPC journal
+                // records 2 real `auth.perm_report` writes instead of 0.
                 let _ = invoke_perm(
                     None,
                     socket,
@@ -247,7 +243,6 @@ pub(super) fn perm_list() -> Result {
                     "perm_report",
                     json!({"host_id": "local", "bundle_id": "dev.owo.speak", "permission": "microphone", "status": "granted"}),
                 )?;
-                until(|| Ok(read_state_seq(observer)? > seq0))?;
             }
 
             let mut all = invoke_perm(entry, socket, "perm_list", json!({"host_id": "local"}))?;
@@ -277,6 +272,12 @@ pub(super) fn perm_list() -> Result {
                     .unwrap_or(0)
                     >= 1
             );
+            let perm_report_calls = hub.count_service_calls_where(
+                "auth",
+                "perm_report",
+                if inject_duplicate_leaf { 2 } else { 0 },
+                |_| true,
+            )?;
 
             normalize_timestamps(&mut all);
             normalize_timestamps(&mut filtered);
@@ -288,7 +289,7 @@ pub(super) fn perm_list() -> Result {
                 "print_alias": print_alias,
                 "fleet_health": fleet["payload"],
                 "summary_state": after_state["summary_state"],
-                "state_seq": read_state_seq(observer)?,
+                "perm_report_calls": perm_report_calls,
                 "rejection": rejection,
             }))
         },
@@ -407,7 +408,8 @@ pub(super) fn perm_report() -> Result {
     let cli = run_parity_case(
         "ap-report",
         &["rejections", "denied", "print_alias", "granted", "happy_payload", "happy_summary"],
-        |_root, entry, socket, observer, inject_duplicate_leaf| {
+        |hub, entry, observer, inject_duplicate_leaf| {
+            let socket = hub.socket();
             until(|| Ok(read_permissions_state(observer)?["summary_state"] == "idle"))?;
             let initial_state = read_permissions_state(observer)?;
 
@@ -460,11 +462,11 @@ pub(super) fn perm_report() -> Result {
                 }),
             )?;
             until(|| Ok(read_permissions_state(observer)?["summary_state"] == "happy"))?;
-            let seq_happy = read_state_seq(observer)?;
 
             if inject_duplicate_leaf {
                 // REAL fixture-level duplicate report bounce through `owod`: final happy payload
-                // and summary match identically while StateTable `state_seq` advances.
+                // and summary stay identical while `owod`'s RPC journal records 5 valid
+                // `auth.perm_report` writes instead of 3.
                 let _ = invoke_perm(
                     entry,
                     socket,
@@ -477,11 +479,14 @@ pub(super) fn perm_report() -> Result {
                     "perm_report",
                     json!({"host_id": "local", "bundle_id": "dev.owo.speak", "permission": "microphone", "status": "granted"}),
                 )?;
-                until(|| {
-                    let st = read_permissions_state(observer)?;
-                    Ok(st["summary_state"] == "happy" && read_state_seq(observer)? > seq_happy)
-                })?;
+                until(|| Ok(read_permissions_state(observer)?["summary_state"] == "happy"))?;
             }
+            let perm_report_calls = hub.count_service_calls_where(
+                "auth",
+                "perm_report",
+                if inject_duplicate_leaf { 5 } else { 3 },
+                |args| args.get("host_id") == Some(&json!("local")),
+            )?;
             let mut happy_state = read_permissions_state(observer)?;
 
             assert!(serde_json::to_vec(&happy_state["payload"])?.len() <= 4_096);
@@ -498,7 +503,7 @@ pub(super) fn perm_report() -> Result {
                 "alert_payload": alert_state["payload"],
                 "happy_payload": happy_state["payload"],
                 "happy_summary": happy_state["summary_state"],
-                "state_seq": read_state_seq(observer)?,
+                "perm_report_calls": perm_report_calls,
             }))
         },
         |_root, _owner| Ok(()),
@@ -565,7 +570,9 @@ pub(super) fn perm_audit() -> Result {
     let cli = run_parity_case(
         "ap-audit",
         &["rejection", "stable", "unstable", "final_summary"],
-        |root, entry, socket, observer, inject_duplicate_leaf| {
+        |hub, entry, observer, inject_duplicate_leaf| {
+            let root = hub.root();
+            let socket = hub.socket();
             until(|| Ok(read_permissions_state(observer)?["summary_state"] == "idle"))?;
             let adhoc_bundle = root.join("OwO Mux.app").to_string_lossy().into_owned();
             let team_bundle = root.join("OwO Speak.app").to_string_lossy().into_owned();
@@ -746,7 +753,8 @@ pub(super) fn perm_guide() -> Result {
     let cli = run_parity_case(
         "ap-guide",
         &["rejection", "screen", "notif", "camera"],
-        |_root, entry, socket, observer, inject_duplicate_leaf| {
+        |hub, entry, observer, inject_duplicate_leaf| {
+            let socket = hub.socket();
             let before_state = read_permissions_state(observer)?;
             let rejection = classify_invalid_rejection(&invoke_perm(
                 entry,
@@ -757,8 +765,8 @@ pub(super) fn perm_guide() -> Result {
 
             if inject_duplicate_leaf {
                 // REAL fixture-level spurious write+restore during read-only perm_guide: final
-                // guide responses match identically while StateTable `state_seq` advances.
-                let seq0 = read_state_seq(observer)?;
+                // guide responses stay identical while `owod`'s RPC journal records 2 real
+                // `auth.perm_report` writes instead of 0.
                 let _ = invoke_perm(
                     None,
                     socket,
@@ -771,7 +779,6 @@ pub(super) fn perm_guide() -> Result {
                     "perm_report",
                     json!({"host_id": "local", "bundle_id": "dev.owo.mux", "permission": "screen_recording", "status": "denied"}),
                 )?;
-                until(|| Ok(read_state_seq(observer)? > seq0))?;
             }
 
             let screen = invoke_perm(
@@ -796,6 +803,12 @@ pub(super) fn perm_guide() -> Result {
             if !inject_duplicate_leaf {
                 assert_eq!(before_state, after_state, "perm_guide must be read-only");
             }
+            let perm_report_calls = hub.count_service_calls_where(
+                "auth",
+                "perm_report",
+                if inject_duplicate_leaf { 2 } else { 0 },
+                |_| true,
+            )?;
             let why = camera["why_copy"].as_str().unwrap_or("");
             assert!(why.contains("OwO Speak"), "{why}");
             assert!(!why.contains("OwO Frame"), "{why}");
@@ -816,7 +829,7 @@ pub(super) fn perm_guide() -> Result {
                 "screen": screen,
                 "notif": notif,
                 "camera": camera,
-                "state_seq": read_state_seq(observer)?,
+                "perm_report_calls": perm_report_calls,
             }))
         },
         |root, owner| {
